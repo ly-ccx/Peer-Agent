@@ -612,13 +612,7 @@ impl ClaudeStreamJsonDriver {
         if fresh
             && !cancel.is_cancelled()
             && super::launch_resources::control_endpoint().is_some()
-            && matches!(
-                request.tool_name.as_str(),
-                "mcp__peer_control__workspace_read"
-                    | "mcp__peer_control__memory_read"
-                    | "mcp__peer_control__memory_propose"
-                    | "mcp__peer_control__matter_update"
-            )
+            && super::launch_resources::allows_control_tool(&request.tool_name)
         {
             // This releases only the native forwarding hook. The private
             // server still checks its scope and the Core tool admission.

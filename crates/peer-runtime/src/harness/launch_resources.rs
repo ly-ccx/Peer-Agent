@@ -208,10 +208,19 @@ impl ExternalLaunchResources {
         self.control = Some(ControlMount {
             http: mount,
             broker,
-            id: uuid::Uuid::new_v4().simple().to_string(),
+            id: uuid::Uuid::new_v4().simple().to_string()[..12].to_owned(),
             tools,
         });
         Ok(())
+    }
+
+    pub(crate) fn allows_control_tool(&self, tool_name: &str) -> bool {
+        let Some(tool) = parse_claude_control_tool(tool_name) else {
+            return false;
+        };
+        self.control
+            .as_ref()
+            .is_some_and(|mount| mount.tools.contains(&tool))
     }
 
     pub fn model(&self) -> Option<&str> {
@@ -356,6 +365,17 @@ pub(super) fn gateway_environment() -> Vec<(String, String)> {
                 .unwrap_or_default()
         })
         .unwrap_or_default()
+}
+
+pub(super) fn parse_claude_control_tool(tool_name: &str) -> Option<ControlTool> {
+    let bare = tool_name.strip_prefix("mcp__peer_control__")?;
+    ControlTool::from_wire_name(bare)
+}
+
+pub(crate) fn allows_control_tool(tool_name: &str) -> bool {
+    LAUNCH_RESOURCES
+        .try_with(|resources| resources.allows_control_tool(tool_name))
+        .unwrap_or(false)
 }
 
 pub(super) fn acp_control_name() -> String {

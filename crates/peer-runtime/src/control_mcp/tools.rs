@@ -1,9 +1,11 @@
 //! Decode external arguments into the limited requests Core can admit.
 use super::{ControlError, MailScope, McpScopeSpec};
+use crate::harness::HarnessRole;
 use peer_protocol::{
     bot_bus::{self, MailKind},
     browser::BrowserCapability,
     memory::{MemoryScopeKey, MemorySourceOrigin},
+    runtime_harness::WorkerRuntimeSpec,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -21,12 +23,90 @@ pub enum ControlTool {
     GlobalBotsList,
     GlobalBotInspect,
     GlobalBotCreate,
+    MatterList,
     MatterRead,
+    MatterDispatch,
     MatterPost,
     MatterSubmit,
+    MatterCancel,
+    MatterResolve,
+    MatterHandoffRun,
 }
 
 impl ControlTool {
+    pub const ALL: [Self; 18] = [
+        Self::WorkspaceRead,
+        Self::MemoryRead,
+        Self::MemoryPropose,
+        Self::MatterUpdate,
+        Self::InterBotMail,
+        Self::BrowserUse,
+        Self::RoutineManage,
+        Self::GlobalBotsList,
+        Self::GlobalBotInspect,
+        Self::GlobalBotCreate,
+        Self::MatterList,
+        Self::MatterRead,
+        Self::MatterDispatch,
+        Self::MatterPost,
+        Self::MatterSubmit,
+        Self::MatterCancel,
+        Self::MatterResolve,
+        Self::MatterHandoffRun,
+    ];
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::WorkspaceRead => "workspace_read",
+            Self::MemoryRead => "memory_read",
+            Self::MemoryPropose => "memory_propose",
+            Self::MatterUpdate => "matter_update",
+            Self::InterBotMail => "inter_bot_mail",
+            Self::BrowserUse => "browser_use",
+            Self::RoutineManage => "routine_manage",
+            Self::GlobalBotsList => "global_bots_list",
+            Self::GlobalBotInspect => "global_bot_inspect",
+            Self::GlobalBotCreate => "global_bot_create",
+            Self::MatterList => "matter_list",
+            Self::MatterRead => "matter_read",
+            Self::MatterDispatch => "matter_dispatch",
+            Self::MatterPost => "matter_post",
+            Self::MatterSubmit => "matter_submit",
+            Self::MatterCancel => "matter_cancel",
+            Self::MatterResolve => "matter_resolve",
+            Self::MatterHandoffRun => "matter_handoff_run",
+        }
+    }
+
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|tool| tool.wire_name().eq_ignore_ascii_case(name))
+    }
+
+    pub fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::WorkspaceRead
+                | Self::MemoryRead
+                | Self::MatterList
+                | Self::MatterRead
+                | Self::GlobalBotsList
+                | Self::GlobalBotInspect
+        )
+    }
+
+    pub fn is_lead_only(self) -> bool {
+        matches!(
+            self,
+            Self::MatterList
+                | Self::MatterDispatch
+                | Self::MatterCancel
+                | Self::MatterResolve
+                | Self::MatterHandoffRun
+        )
+    }
+
     fn description(self) -> &'static str {
         match self {
             Self::WorkspaceRead => "Read a file within the current workspace.",
@@ -45,9 +125,28 @@ impl ControlTool {
             Self::GlobalBotCreate => {
                 "Request one-time approval to bind a local folder or create a managed project Bot."
             }
-            Self::MatterRead => "Read Matter lifecycle, events and artifact pointers for this run.",
-            Self::MatterPost => "Post worker progress or a question on this Matter.",
+            Self::MatterList => {
+                "List this Bot's active, needs-attention, and optionally closed Matters with their latest Run status."
+            }
+            Self::MatterRead => {
+                "Read Matter lifecycle, waiting owner, events, latest Run state, and artifact pointers (spec.md, report.md, diff.json)."
+            }
+            Self::MatterDispatch => {
+                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports selecting Peer, Codex, Claude Code, or ACP engine via runtime_spec)."
+            }
+            Self::MatterPost => {
+                "Post a message on a Matter: lead replies, revision requests, needs_you, or progress; workers post progress or questions."
+            }
             Self::MatterSubmit => "Submit this run. The host writes report.md and diff.json.",
+            Self::MatterCancel => {
+                "Cancel an active Worker Run (scope='run_only') or stop its active Run and cancel the entire Matter (scope='matter')."
+            }
+            Self::MatterResolve => {
+                "Accept and settle a Matter (outcome='done', requires report evidence) or cancel it (outcome='cancelled')."
+            }
+            Self::MatterHandoffRun => {
+                "Stop the active Run on a Matter and hand off to a new Run on the target engine/model."
+            }
         }
     }
 
@@ -60,15 +159,24 @@ impl ControlTool {
     }
 
     fn input_schema(self, scope: &McpScopeSpec) -> Value {
-        if let Some(schema) = self.custom_schema() {
-            return schema;
-        }
         let scope_schema = || {
             let mut domains = vec!["project"];
             if scope.allow_global_memory {
                 domains.push("global");
             }
             json!({"type":"string","enum":domains})
+        };
+        let runtime_spec_schema = || {
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "required":["instance_id"],
+                "properties":{
+                    "instance_id":{"type":"string","minLength":1,"maxLength":64},
+                    "model":{"type":"string","minLength":1,"maxLength":256},
+                    "effort":{"type":"string","minLength":1,"maxLength":256}
+                }
+            })
         };
         let (properties, required) = match self {
             Self::WorkspaceRead => (
@@ -84,7 +192,11 @@ impl ControlTool {
                 json!(["domain", "candidate"]),
             ),
             Self::MatterUpdate => (
-                json!({"matter_id":{"type":"string","const":scope.matter_id},"summary":{"type":"string","maxLength":2048},"candidate_links":{"type":"array","maxItems":8,"items":{"type":"string","format":"uri"}}}),
+                json!({
+                    "matter_id":{"type":"string","maxLength":128},
+                    "summary":{"type":"string","maxLength":2048},
+                    "candidate_links":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":2048}}
+                }),
                 json!(["matter_id"]),
             ),
             Self::InterBotMail => (
@@ -105,47 +217,139 @@ impl ControlTool {
                 json!({"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","maxLength":256}}),
                 json!([]),
             ),
-            Self::GlobalBotInspect | Self::GlobalBotCreate => {
-                unreachable!("custom schema")
-            }
-            Self::MatterRead => (
-                json!({"matter_id":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}),
+            Self::GlobalBotInspect => (
+                json!({
+                    "workspaceId":{"type":"string","maxLength":128,"description":"Exact project Bot workspace UUID (provide exactly one of workspaceId or displayName)."},
+                    "displayName":{"type":"string","maxLength":40,"description":"Exact project Bot display name (provide exactly one of workspaceId or displayName)."}
+                }),
                 json!([]),
             ),
-            Self::MatterPost => (
-                json!({"matter_id":{"type":"string"},"kind":{"type":"string","enum":["progress","question"]},"body":{"type":"string","maxLength":8192},"operation_id":{"type":"string","maxLength":160}}),
-                json!(["kind", "body", "operation_id"]),
+            Self::GlobalBotCreate => (
+                json!({
+                    "mode":{"type":"string","enum":["bind","managed"]},
+                    "folderPath":{"type":"string","maxLength":4096,"description":"Required when mode is 'bind'; omit when mode is 'managed'."},
+                    "displayName":{"type":"string","maxLength":40},
+                    "avatar":{"type":"object"}
+                }),
+                json!(["mode"]),
             ),
+            Self::MatterList => (
+                json!({
+                    "include_closed":{"type":"boolean","description":"Include recently delivered or cancelled Matters."},
+                    "limit":{"type":"integer","minimum":1,"maximum":50}
+                }),
+                json!([]),
+            ),
+            Self::MatterRead => {
+                let required =
+                    if matches!(scope.role, HarnessRole::Direct) && scope.matter_id.is_none() {
+                        json!(["matter_id"])
+                    } else {
+                        json!([])
+                    };
+                (
+                    json!({
+                        "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
+                        "after_seq":{"type":"integer","minimum":0},
+                        "limit":{"type":"integer","minimum":1,"maximum":200}
+                    }),
+                    required,
+                )
+            }
+            Self::MatterDispatch => (
+                json!({
+                    "operation_id":{"type":"string","maxLength":160},
+                    "title":{"type":"string","maxLength":200},
+                    "goal":{"type":"string","maxLength":4000},
+                    "done_means":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":16},
+                    "spec_body":{"type":"string","maxLength":32768},
+                    "constraints":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":16},
+                    "instruction":{"type":"string","maxLength":8192},
+                    "workspace_mode":{"type":"string","enum":["worktree","read_only"]},
+                    "isolation":{"type":"string","enum":["auto","none","worktree"]},
+                    "target_repo":{"type":"string","maxLength":512},
+                    "base_ref":{"type":"string","maxLength":256},
+                    "base_sha":{"type":"string","maxLength":64},
+                    "runtime_spec":runtime_spec_schema()
+                }),
+                json!(["operation_id", "title", "goal", "done_means", "spec_body"]),
+            ),
+            Self::MatterPost => {
+                if matches!(scope.role, HarnessRole::Direct) {
+                    let required = if scope.matter_id.is_none() {
+                        json!(["matter_id", "kind", "body", "operation_id"])
+                    } else {
+                        json!(["kind", "body", "operation_id"])
+                    };
+                    (
+                        json!({
+                            "matter_id":{"type":"string","maxLength":128},
+                            "kind":{"type":"string","enum":["progress","reply","needs_you","revision_request"]},
+                            "body":{"type":"string","maxLength":8192},
+                            "operation_id":{"type":"string","maxLength":160},
+                            "expected_revision":{"type":"integer","minimum":1},
+                            "detail_markdown":{"type":"string","maxLength":16384},
+                            "blocking":{"type":"boolean"},
+                            "reply_to":{"type":"string","maxLength":160,"description":"Event ID being answered (required when kind is 'reply')."},
+                            "must_fix":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":16}
+                        }),
+                        required,
+                    )
+                } else {
+                    (
+                        json!({
+                            "matter_id":{"type":"string","maxLength":128},
+                            "kind":{"type":"string","enum":["progress","question"]},
+                            "body":{"type":"string","maxLength":8192},
+                            "operation_id":{"type":"string","maxLength":160}
+                        }),
+                        json!(["kind", "body", "operation_id"]),
+                    )
+                }
+            }
             Self::MatterSubmit => (
-                json!({"matter_id":{"type":"string"},"short_summary":{"type":"string","maxLength":1000},"report_body":{"type":"string"},"operation_id":{"type":"string","maxLength":160}}),
+                json!({"matter_id":{"type":"string","maxLength":128},"short_summary":{"type":"string","maxLength":1000},"report_body":{"type":"string"},"operation_id":{"type":"string","maxLength":160}}),
                 json!(["short_summary", "operation_id"]),
+            ),
+            Self::MatterCancel => (
+                json!({
+                    "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
+                    "operation_id":{"type":"string","maxLength":160},
+                    "reason":{"type":"string","maxLength":2000},
+                    "scope":{"type":"string","enum":["matter","run_only"],"description":"'matter' (default) stops active Run and cancels the Matter; 'run_only' stops only the active Run."},
+                    "expected_revision":{"type":"integer","minimum":1},
+                    "cleanup_worktree":{"type":"boolean"}
+                }),
+                json!(["matter_id", "operation_id", "reason"]),
+            ),
+            Self::MatterResolve => (
+                json!({
+                    "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
+                    "operation_id":{"type":"string","maxLength":160},
+                    "expected_revision":{"type":"integer","minimum":1},
+                    "outcome":{"type":"string","enum":["done","cancelled"]},
+                    "summary":{"type":"string","maxLength":4000},
+                    "cleanup_worktree":{"type":"boolean"}
+                }),
+                json!([
+                    "matter_id",
+                    "operation_id",
+                    "expected_revision",
+                    "outcome",
+                    "summary"
+                ]),
+            ),
+            Self::MatterHandoffRun => (
+                json!({
+                    "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
+                    "operation_id":{"type":"string","maxLength":160},
+                    "brief":{"type":"string","maxLength":16384},
+                    "target_runtime":runtime_spec_schema()
+                }),
+                json!(["matter_id", "operation_id", "brief"]),
             ),
         };
         json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
-    }
-
-    fn custom_schema(self) -> Option<Value> {
-        let name = json!({"type":"string","maxLength":40});
-        match self {
-            Self::GlobalBotInspect => Some(json!({"oneOf":[
-                {"type":"object","additionalProperties":false,"required":["workspaceId"],"properties":{"workspaceId":{"type":"string","format":"uuid"}}},
-                {"type":"object","additionalProperties":false,"required":["displayName"],"properties":{"displayName":name}}
-            ]})),
-            Self::GlobalBotCreate => Some(json!({"oneOf":[
-                {"type":"object","additionalProperties":false,"required":["mode","folderPath"],"properties":{
-                    "mode":{"const":"bind"},
-                    "folderPath":{"type":"string","maxLength":4096},
-                    "displayName":name,
-                    "avatar":{"type":"object"}
-                }},
-                {"type":"object","additionalProperties":false,"required":["mode"],"properties":{
-                    "mode":{"const":"managed"},
-                    "displayName":name,
-                    "avatar":{"type":"object"}
-                }}
-            ]})),
-            _ => None,
-        }
     }
 }
 
@@ -205,18 +409,42 @@ pub enum ControlCall {
     GlobalBotCreate {
         arguments: Value,
     },
+    MatterList {
+        include_closed: bool,
+        limit: u32,
+    },
     MatterRead {
         matter_id: String,
-        run_id: String,
+        run_id: Option<String>,
         after_seq: i64,
         limit: u32,
     },
+    MatterDispatch {
+        operation_id: String,
+        title: String,
+        goal: String,
+        done_means: Vec<String>,
+        spec_body: String,
+        constraints: Vec<String>,
+        instruction: Option<String>,
+        workspace_mode: Option<String>,
+        isolation: Option<String>,
+        target_repo: Option<String>,
+        base_ref: Option<String>,
+        base_sha: Option<String>,
+        runtime_spec: Option<WorkerRuntimeSpec>,
+    },
     MatterPost {
         matter_id: String,
-        run_id: String,
+        run_id: Option<String>,
         kind: String,
         body: String,
         operation_id: String,
+        expected_revision: Option<u64>,
+        detail_markdown: Option<String>,
+        blocking: Option<bool>,
+        reply_to: Option<String>,
+        must_fix: Vec<String>,
     },
     MatterSubmit {
         matter_id: String,
@@ -224,6 +452,28 @@ pub enum ControlCall {
         short_summary: String,
         report_body: Option<String>,
         operation_id: String,
+    },
+    MatterCancel {
+        matter_id: String,
+        operation_id: String,
+        reason: String,
+        scope: String,
+        expected_revision: Option<u64>,
+        cleanup_worktree: bool,
+    },
+    MatterResolve {
+        matter_id: String,
+        operation_id: String,
+        expected_revision: u64,
+        outcome: String,
+        summary: String,
+        cleanup_worktree: bool,
+    },
+    MatterHandoffRun {
+        matter_id: String,
+        operation_id: String,
+        brief: String,
+        target_runtime: Option<WorkerRuntimeSpec>,
     },
 }
 
@@ -416,6 +666,73 @@ fn bound_matter(scope: &McpScopeSpec) -> Result<String, ControlError> {
         .ok_or(ControlError::ResourceDenied)
 }
 
+fn direct_matter_id(scope: &McpScopeSpec, input: &Value) -> Result<String, ControlError> {
+    if let Some(raw) = optional_text(input, "matter_id", 128)? {
+        Ok(raw)
+    } else {
+        bound_matter(scope).map_err(|_| ControlError::InvalidArguments)
+    }
+}
+
+fn decode_string_list(
+    input: &Value,
+    key: &str,
+    max_items: usize,
+    max_len: usize,
+) -> Result<Vec<String>, ControlError> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) if items.len() <= max_items => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .filter(|text| valid_text(text, max_len))
+                    .map(str::to_owned)
+                    .ok_or(ControlError::InvalidArguments)
+            })
+            .collect(),
+        Some(_) => Err(ControlError::InvalidArguments),
+    }
+}
+
+fn decode_runtime_spec(
+    input: &Value,
+    key: &str,
+) -> Result<Option<WorkerRuntimeSpec>, ControlError> {
+    let Some(raw) = input.get(key).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(fields) = raw.as_object() else {
+        return Err(ControlError::InvalidArguments);
+    };
+    if fields
+        .keys()
+        .any(|field| !matches!(field.as_str(), "instance_id" | "model" | "effort"))
+    {
+        return Err(ControlError::InvalidArguments);
+    }
+    let Some(instance_id) = optional_text(raw, "instance_id", 64)? else {
+        return Err(ControlError::InvalidArguments);
+    };
+    let model = optional_text(raw, "model", 256)?;
+    let effort = optional_text(raw, "effort", 256)?;
+    Ok(Some(WorkerRuntimeSpec {
+        instance_id,
+        model,
+        effort,
+    }))
+}
+
+fn check_allowed_keys(input: &Value, allowed: &[&str]) -> Result<(), ControlError> {
+    let Some(fields) = input.as_object() else {
+        return Err(ControlError::InvalidArguments);
+    };
+    if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(ControlError::InvalidArguments);
+    }
+    Ok(())
+}
+
 fn mail_call(
     scope: &McpScopeSpec,
     settings: &MailScope,
@@ -523,32 +840,211 @@ pub(super) fn call(
                 req,
             )?
         }
-        ControlTool::MatterRead => {
-            let matter_id = bound_matter(scope)?;
-            ControlCall::MatterRead {
-                matter_id,
-                run_id: scope.run_id.clone(),
-                after_seq: input["after_seq"].as_i64().unwrap_or(0),
-                limit: input["limit"].as_u64().unwrap_or(50).clamp(1, 200) as u32,
+        ControlTool::MatterList => {
+            if !matches!(scope.role, HarnessRole::Direct) {
+                return Err(ControlError::ToolNotAllowed);
+            }
+            check_allowed_keys(&input, &["include_closed", "limit"])?;
+            let include_closed = match input.get("include_closed") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return Err(ControlError::InvalidArguments),
+            };
+            let limit = input
+                .get("limit")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|limit| (1..=50).contains(limit))
+                        .map(|limit| limit as u32)
+                        .ok_or(ControlError::InvalidArguments)
+                })
+                .transpose()?
+                .unwrap_or(20);
+            ControlCall::MatterList {
+                include_closed,
+                limit,
             }
         }
-        ControlTool::MatterPost => {
-            let matter_id = bound_matter(scope)?;
-            let kind = input["kind"].as_str().unwrap_or("");
-            let body = input["body"].as_str().unwrap_or("");
-            let operation_id = input["operation_id"].as_str().unwrap_or("");
-            if !matches!(kind, "progress" | "question")
-                || !valid_text(body, 8192)
-                || !valid_text(operation_id, 160)
+        ControlTool::MatterRead => {
+            check_allowed_keys(&input, &["matter_id", "after_seq", "limit"])?;
+            let (matter_id, run_id) = if matches!(scope.role, HarnessRole::Direct) {
+                (direct_matter_id(scope, &input)?, None)
+            } else {
+                (bound_matter(scope)?, Some(scope.run_id.clone()))
+            };
+            let after_seq = match input.get("after_seq") {
+                None | Some(Value::Null) => 0,
+                Some(value) => value
+                    .as_i64()
+                    .filter(|seq| *seq >= 0)
+                    .ok_or(ControlError::InvalidArguments)?,
+            };
+            let limit = match input.get("limit") {
+                None | Some(Value::Null) => 50,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|limit| (1..=200).contains(limit))
+                    .map(|limit| limit as u32)
+                    .ok_or(ControlError::InvalidArguments)?,
+            };
+            ControlCall::MatterRead {
+                matter_id,
+                run_id,
+                after_seq,
+                limit,
+            }
+        }
+        ControlTool::MatterDispatch => {
+            if !matches!(scope.role, HarnessRole::Direct) {
+                return Err(ControlError::ToolNotAllowed);
+            }
+            check_allowed_keys(
+                &input,
+                &[
+                    "operation_id",
+                    "title",
+                    "goal",
+                    "done_means",
+                    "spec_body",
+                    "constraints",
+                    "instruction",
+                    "workspace_mode",
+                    "isolation",
+                    "target_repo",
+                    "base_ref",
+                    "base_sha",
+                    "runtime_spec",
+                ],
+            )?;
+            let operation_id = optional_text(&input, "operation_id", 160)?
+                .ok_or(ControlError::InvalidArguments)?;
+            let title =
+                optional_text(&input, "title", 200)?.ok_or(ControlError::InvalidArguments)?;
+            let goal =
+                optional_text(&input, "goal", 4000)?.ok_or(ControlError::InvalidArguments)?;
+            let spec_body =
+                optional_text(&input, "spec_body", 32768)?.ok_or(ControlError::InvalidArguments)?;
+            let done_means = match input.get("done_means") {
+                Some(Value::String(text)) if valid_text(text, 2000) => vec![text.clone()],
+                Some(Value::Array(_)) => {
+                    let list = decode_string_list(&input, "done_means", 16, 500)?;
+                    if list.is_empty() {
+                        return Err(ControlError::InvalidArguments);
+                    }
+                    list
+                }
+                _ => return Err(ControlError::InvalidArguments),
+            };
+            let constraints = decode_string_list(&input, "constraints", 16, 500)?;
+            let instruction = optional_text(&input, "instruction", 8192)?;
+            let workspace_mode = optional_text(&input, "workspace_mode", 32)?;
+            if let Some(mode) = workspace_mode.as_deref()
+                && !matches!(mode, "worktree" | "read_only")
             {
                 return Err(ControlError::InvalidArguments);
             }
-            ControlCall::MatterPost {
-                matter_id,
-                run_id: scope.run_id.clone(),
-                kind: kind.to_owned(),
-                body: body.to_owned(),
-                operation_id: operation_id.to_owned(),
+            let isolation = optional_text(&input, "isolation", 32)?;
+            if let Some(mode) = isolation.as_deref()
+                && !matches!(mode, "auto" | "none" | "worktree")
+            {
+                return Err(ControlError::InvalidArguments);
+            }
+            let target_repo = optional_text(&input, "target_repo", 512)?;
+            let base_ref = optional_text(&input, "base_ref", 256)?;
+            let base_sha = optional_text(&input, "base_sha", 64)?;
+            let runtime_spec = decode_runtime_spec(&input, "runtime_spec")?;
+            ControlCall::MatterDispatch {
+                operation_id,
+                title,
+                goal,
+                done_means,
+                spec_body,
+                constraints,
+                instruction,
+                workspace_mode,
+                isolation,
+                target_repo,
+                base_ref,
+                base_sha,
+                runtime_spec,
+            }
+        }
+        ControlTool::MatterPost => {
+            let body =
+                optional_text(&input, "body", 8192)?.ok_or(ControlError::InvalidArguments)?;
+            let operation_id = optional_text(&input, "operation_id", 160)?
+                .ok_or(ControlError::InvalidArguments)?;
+            let kind = optional_text(&input, "kind", 32)?.ok_or(ControlError::InvalidArguments)?;
+            if matches!(scope.role, HarnessRole::Direct) {
+                check_allowed_keys(
+                    &input,
+                    &[
+                        "matter_id",
+                        "kind",
+                        "body",
+                        "operation_id",
+                        "expected_revision",
+                        "detail_markdown",
+                        "blocking",
+                        "reply_to",
+                        "must_fix",
+                    ],
+                )?;
+                if !matches!(
+                    kind.as_str(),
+                    "progress" | "reply" | "needs_you" | "revision_request"
+                ) {
+                    return Err(ControlError::InvalidArguments);
+                }
+                let matter_id = direct_matter_id(scope, &input)?;
+                let expected_revision = match input.get("expected_revision") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(
+                        value
+                            .as_u64()
+                            .filter(|rev| *rev >= 1)
+                            .ok_or(ControlError::InvalidArguments)?,
+                    ),
+                };
+                let detail_markdown = optional_text(&input, "detail_markdown", 16384)?;
+                let blocking = match input.get("blocking") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(flag)) => Some(*flag),
+                    Some(_) => return Err(ControlError::InvalidArguments),
+                };
+                let reply_to = optional_text(&input, "reply_to", 160)?;
+                let must_fix = decode_string_list(&input, "must_fix", 16, 500)?;
+                ControlCall::MatterPost {
+                    matter_id,
+                    run_id: None,
+                    kind,
+                    body,
+                    operation_id,
+                    expected_revision,
+                    detail_markdown,
+                    blocking,
+                    reply_to,
+                    must_fix,
+                }
+            } else {
+                check_allowed_keys(&input, &["matter_id", "kind", "body", "operation_id"])?;
+                let matter_id = bound_matter(scope)?;
+                if !matches!(kind.as_str(), "progress" | "question") {
+                    return Err(ControlError::InvalidArguments);
+                }
+                ControlCall::MatterPost {
+                    matter_id,
+                    run_id: Some(scope.run_id.clone()),
+                    kind,
+                    body,
+                    operation_id,
+                    expected_revision: None,
+                    detail_markdown: None,
+                    blocking: None,
+                    reply_to: None,
+                    must_fix: Vec::new(),
+                }
             }
         }
         ControlTool::MatterSubmit => {
@@ -564,6 +1060,119 @@ pub(super) fn call(
                 short_summary: short_summary.to_owned(),
                 report_body: input["report_body"].as_str().map(str::to_owned),
                 operation_id: operation_id.to_owned(),
+            }
+        }
+        ControlTool::MatterCancel => {
+            if !matches!(scope.role, HarnessRole::Direct) {
+                return Err(ControlError::ToolNotAllowed);
+            }
+            check_allowed_keys(
+                &input,
+                &[
+                    "matter_id",
+                    "operation_id",
+                    "reason",
+                    "scope",
+                    "expected_revision",
+                    "cleanup_worktree",
+                ],
+            )?;
+            let matter_id = direct_matter_id(scope, &input)?;
+            let operation_id = optional_text(&input, "operation_id", 160)?
+                .ok_or(ControlError::InvalidArguments)?;
+            let reason =
+                optional_text(&input, "reason", 2000)?.ok_or(ControlError::InvalidArguments)?;
+            let cancel_scope =
+                optional_text(&input, "scope", 32)?.unwrap_or_else(|| "matter".to_owned());
+            if !matches!(cancel_scope.as_str(), "matter" | "run_only") {
+                return Err(ControlError::InvalidArguments);
+            }
+            let expected_revision = match input.get("expected_revision") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .filter(|rev| *rev >= 1)
+                        .ok_or(ControlError::InvalidArguments)?,
+                ),
+            };
+            let cleanup_worktree = match input.get("cleanup_worktree") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return Err(ControlError::InvalidArguments),
+            };
+            ControlCall::MatterCancel {
+                matter_id,
+                operation_id,
+                reason,
+                scope: cancel_scope,
+                expected_revision,
+                cleanup_worktree,
+            }
+        }
+        ControlTool::MatterResolve => {
+            if !matches!(scope.role, HarnessRole::Direct) {
+                return Err(ControlError::ToolNotAllowed);
+            }
+            check_allowed_keys(
+                &input,
+                &[
+                    "matter_id",
+                    "operation_id",
+                    "expected_revision",
+                    "outcome",
+                    "summary",
+                    "cleanup_worktree",
+                ],
+            )?;
+            let matter_id = direct_matter_id(scope, &input)?;
+            let operation_id = optional_text(&input, "operation_id", 160)?
+                .ok_or(ControlError::InvalidArguments)?;
+            let expected_revision = input
+                .get("expected_revision")
+                .and_then(Value::as_u64)
+                .filter(|rev| *rev >= 1)
+                .ok_or(ControlError::InvalidArguments)?;
+            let outcome =
+                optional_text(&input, "outcome", 32)?.ok_or(ControlError::InvalidArguments)?;
+            if !matches!(outcome.as_str(), "done" | "cancelled") {
+                return Err(ControlError::InvalidArguments);
+            }
+            let summary =
+                optional_text(&input, "summary", 4000)?.ok_or(ControlError::InvalidArguments)?;
+            let cleanup_worktree = match input.get("cleanup_worktree") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(_) => return Err(ControlError::InvalidArguments),
+            };
+            ControlCall::MatterResolve {
+                matter_id,
+                operation_id,
+                expected_revision,
+                outcome,
+                summary,
+                cleanup_worktree,
+            }
+        }
+        ControlTool::MatterHandoffRun => {
+            if !matches!(scope.role, HarnessRole::Direct) {
+                return Err(ControlError::ToolNotAllowed);
+            }
+            check_allowed_keys(
+                &input,
+                &["matter_id", "operation_id", "brief", "target_runtime"],
+            )?;
+            let matter_id = direct_matter_id(scope, &input)?;
+            let operation_id = optional_text(&input, "operation_id", 160)?
+                .ok_or(ControlError::InvalidArguments)?;
+            let brief =
+                optional_text(&input, "brief", 16384)?.ok_or(ControlError::InvalidArguments)?;
+            let target_runtime = decode_runtime_spec(&input, "target_runtime")?;
+            ControlCall::MatterHandoffRun {
+                matter_id,
+                operation_id,
+                brief,
+                target_runtime,
             }
         }
         ControlTool::GlobalBotsList => {
@@ -671,6 +1280,7 @@ mod host_binding {
             run_id: "run-host".into(),
             attempt_id: "attempt".into(),
             instance_id: "engine".into(),
+            role: crate::harness::HarnessRole::Worker,
             matter_id: Some("matter-host".into()),
             session_id: Some("session-host".into()),
             spec_path: Some("spec.md".into()),
@@ -697,7 +1307,7 @@ mod host_binding {
         .unwrap();
         assert!(matches!(
             rebound,
-            ControlCall::MatterPost { matter_id, run_id, .. }
+            ControlCall::MatterPost { matter_id, run_id: Some(run_id), .. }
                 if matter_id == "matter-host" && run_id == "run-host"
         ));
         let posted = call(
@@ -714,7 +1324,7 @@ mod host_binding {
                 ..
             } => {
                 assert_eq!(matter_id, "matter-host");
-                assert_eq!(run_id, "run-host");
+                assert_eq!(run_id.as_deref(), Some("run-host"));
                 assert_eq!(kind, "question");
             }
             _ => panic!("unexpected matter call"),
@@ -777,6 +1387,183 @@ mod host_binding {
                 json!({"domain":"global","query":"notes"}),
             ),
             Ok(ControlCall::MemoryRead { .. })
+        ));
+    }
+
+    fn assert_schema_cross_engine_safe(tool_name: &str, value: &serde_json::Value, path: &str) {
+        if let Some(obj) = value.as_object() {
+            for forbidden in ["oneOf", "anyOf", "allOf", "const", "format"] {
+                assert!(
+                    !obj.contains_key(forbidden),
+                    "tool {tool_name} contains forbidden schema keyword `{forbidden}` at {path}: {value}"
+                );
+            }
+            if obj.contains_key("enum") {
+                assert_eq!(
+                    obj.get("type").and_then(serde_json::Value::as_str),
+                    Some("string"),
+                    "tool {tool_name} enum missing `type: \"string\"` at {path}: {value}"
+                );
+            }
+            for (k, v) in obj {
+                assert_schema_cross_engine_safe(tool_name, v, &format!("{path}.{k}"));
+            }
+        } else if let Some(arr) = value.as_array() {
+            for (idx, item) in arr.iter().enumerate() {
+                assert_schema_cross_engine_safe(tool_name, item, &format!("{path}[{idx}]"));
+            }
+        }
+    }
+
+    #[test]
+    fn all_control_tool_schemas_are_flat_and_within_length_limits() {
+        for role in [
+            crate::harness::HarnessRole::Direct,
+            crate::harness::HarnessRole::Worker,
+        ] {
+            let mut s = scope();
+            s.role = role;
+            s.matter_id = if matches!(role, crate::harness::HarnessRole::Worker) {
+                Some("matter-host".into())
+            } else {
+                None
+            };
+            s.allow_global_memory = true;
+            for tool in ControlTool::ALL {
+                let name = tool.wire_name();
+                assert!(name.len() <= 18, "tool name too long: {name}");
+                assert_eq!(ControlTool::from_wire_name(name), Some(tool));
+                let opencode_name = format!("peer_control_0123456789ab_{name}");
+                assert!(
+                    opencode_name.len() <= 64,
+                    "opencode tool name exceeds 64 chars: {opencode_name}"
+                );
+                let claude_name = format!("mcp__peer_control__{name}");
+                assert!(
+                    claude_name.len() <= 64,
+                    "claude tool name exceeds 64 chars: {claude_name}"
+                );
+                let def = tool.definition(&s);
+                assert_eq!(def["name"], name);
+                let schema = &def["inputSchema"];
+                assert_eq!(
+                    schema["type"], "object",
+                    "tool {name} root schema must be object: {schema}"
+                );
+                assert_eq!(
+                    schema["additionalProperties"], false,
+                    "tool {name} root schema must forbid additionalProperties"
+                );
+                assert_schema_cross_engine_safe(name, schema, "$");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_and_worker_roles_enforce_matter_call_boundaries() {
+        let worker = scope();
+        for lead_tool in [
+            ControlTool::MatterList,
+            ControlTool::MatterDispatch,
+            ControlTool::MatterCancel,
+            ControlTool::MatterResolve,
+            ControlTool::MatterHandoffRun,
+        ] {
+            assert!(
+                matches!(
+                    call(lead_tool, &worker, json!({})),
+                    Err(ControlError::ToolNotAllowed)
+                ),
+                "worker must be denied {lead_tool:?}"
+            );
+        }
+
+        let mut direct = scope();
+        direct.role = crate::harness::HarnessRole::Direct;
+        direct.matter_id = None;
+        assert!(matches!(
+            call(
+                ControlTool::MatterList,
+                &direct,
+                json!({"include_closed": true, "limit": 10})
+            ),
+            Ok(ControlCall::MatterList {
+                include_closed: true,
+                limit: 10
+            })
+        ));
+        assert!(matches!(
+            call(ControlTool::MatterRead, &direct, json!({"matter_id": "#4"})),
+            Ok(ControlCall::MatterRead { matter_id, run_id: None, .. }) if matter_id == "#4"
+        ));
+        let dispatched = call(
+            ControlTool::MatterDispatch,
+            &direct,
+            json!({
+                "operation_id": "op-dispatch-1",
+                "title": "Fix layout",
+                "goal": "Update cards",
+                "done_means": ["tests pass"],
+                "spec_body": "Full spec body.",
+                "workspace_mode": "worktree",
+                "runtime_spec": {"instance_id": "codex-default", "model": "gpt-5.3-codex"}
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            dispatched,
+            ControlCall::MatterDispatch { runtime_spec: Some(spec), .. }
+                if spec.instance_id == "codex-default" && spec.model.as_deref() == Some("gpt-5.3-codex")
+        ));
+        // String fallback for done_means still accepted
+        assert!(matches!(
+            call(
+                ControlTool::MatterDispatch,
+                &direct,
+                json!({
+                    "operation_id": "op-dispatch-2",
+                    "title": "Fix layout",
+                    "goal": "Update cards",
+                    "done_means": "tests pass",
+                    "spec_body": "Full spec body."
+                }),
+            ),
+            Ok(ControlCall::MatterDispatch { done_means, .. }) if done_means == vec!["tests pass"]
+        ));
+        assert!(matches!(
+            call(
+                ControlTool::MatterPost,
+                &direct,
+                json!({"matter_id": "4", "kind": "revision_request", "body": "Please add tests.", "operation_id": "op-post-1", "must_fix": ["add test"]}),
+            ),
+            Ok(ControlCall::MatterPost { matter_id, run_id: None, kind, must_fix, .. })
+                if matter_id == "4" && kind == "revision_request" && must_fix == vec!["add test"]
+        ));
+        assert!(matches!(
+            call(
+                ControlTool::MatterCancel,
+                &direct,
+                json!({"matter_id": "4", "operation_id": "op-cancel-1", "reason": "No longer needed", "scope": "run_only"}),
+            ),
+            Ok(ControlCall::MatterCancel { matter_id, scope, .. }) if matter_id == "4" && scope == "run_only"
+        ));
+        assert!(matches!(
+            call(
+                ControlTool::MatterResolve,
+                &direct,
+                json!({"matter_id": "4", "operation_id": "op-res-1", "expected_revision": 29, "outcome": "done", "summary": "Verified"}),
+            ),
+            Ok(ControlCall::MatterResolve { matter_id, expected_revision: 29, outcome, .. })
+                if matter_id == "4" && outcome == "done"
+        ));
+        assert!(matches!(
+            call(
+                ControlTool::MatterHandoffRun,
+                &direct,
+                json!({"matter_id": "4", "operation_id": "op-ho-1", "brief": "Continue on Claude", "target_runtime": {"instance_id": "claude-default"}}),
+            ),
+            Ok(ControlCall::MatterHandoffRun { matter_id, target_runtime: Some(spec), .. })
+                if matter_id == "4" && spec.instance_id == "claude-default"
         ));
     }
 }

@@ -1618,6 +1618,256 @@ impl MatterService {
         self.remember(turn.scope, operation, &fingerprint, receipt)
     }
 
+    /// Resolve a Matter UUID or numeric shorthand (`"4"` / `"#4"`) strictly
+    /// within `scope`.
+    pub fn resolve_matter_id(&self, scope: &str, raw: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(invalid());
+        }
+        let numeric = trimmed
+            .strip_prefix('#')
+            .unwrap_or(trimmed)
+            .parse::<u64>()
+            .ok();
+        Ok(self.store.read(scope, |read| {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            if let Some(number) = numeric {
+                let doc = read.get_by_number(number)?;
+                return doc["matterId"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or(MatterStoreError::NotFound);
+            }
+            let doc = read.get(trimmed)?;
+            doc["matterId"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(MatterStoreError::NotFound)
+        })?)
+    }
+
+    fn stop_active_run_if_live(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        scope: &str,
+        matter_id: &str,
+        run_id: &str,
+        reason: &str,
+        holds_lease: bool,
+    ) -> bool {
+        let mut stopped_live = false;
+        if let Some(plan) = supervisor.find_plan_by_session(scope, run_id) {
+            let status = plan["status"].as_str().unwrap_or("");
+            if !matches!(status, "cancelled" | "accepted" | "superseded")
+                && supervisor
+                    .cancel_session_by_agent(scope, run_id, reason, holds_lease)
+                    .is_ok()
+            {
+                stopped_live = true;
+            }
+        }
+        let mut meta = self.meta(matter_id, run_id);
+        meta["closed"] = json!(true);
+        let _ = MatterFiles::new(&self.home).write_run_meta(matter_id, run_id, &meta.to_string());
+        self.release_active_lease(scope, matter_id, Some(run_id));
+        stopped_live
+    }
+
+    pub fn resolve_supervised(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        scope: &str,
+        holds_lease: bool,
+        args: &Value,
+    ) -> Result<Value> {
+        let raw_id = required_text(args, "matterId")?;
+        let id = self.resolve_matter_id(scope, raw_id)?;
+        let mut resolved = args.clone();
+        resolved["matterId"] = json!(id);
+        if resolved["outcome"].as_str() == Some("cancelled") {
+            let operation = required_text(&resolved, "operationId")?;
+            validate_key(operation)?;
+            let summary = required_text(&resolved, "summary")?;
+            validate_text(summary, MAX_TEXT)?;
+            let expected = resolved["expectedRevision"].as_u64().ok_or_else(invalid)?;
+            let cleanup = resolved["cleanupWorktree"].as_bool().unwrap_or(false);
+            let fingerprint = json!(["resolve", id, expected, "cancelled", summary, cleanup]);
+            if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
+                return Ok(receipt);
+            }
+            let doc = self.store.read(scope, |read| {
+                read.ok_or(MatterStoreError::NotFound)?.get(&id)
+            })?;
+            if doc["revision"].as_u64() != Some(expected) {
+                return Err(MatterError::Store(MatterStoreError::RevisionConflict {
+                    revision: doc["revision"].as_u64().unwrap_or_default(),
+                    brief_revision: doc["briefRevision"].as_u64().unwrap_or_default(),
+                }));
+            }
+            if let Some(run_id) = self.active_run_id(scope, &id)? {
+                self.stop_active_run_if_live(supervisor, scope, &id, &run_id, summary, holds_lease);
+            }
+        }
+        self.matter_resolve(scope, &resolved)
+    }
+
+    pub fn cancel_supervised(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        scope: &str,
+        holds_lease: bool,
+        args: &Value,
+    ) -> Result<Value> {
+        let raw_id = required_text(args, "matterId")?;
+        let id = self.resolve_matter_id(scope, raw_id)?;
+        let operation = required_text(args, "operationId")?;
+        validate_key(operation)?;
+        let reason = required_text(args, "reason")?;
+        validate_text(reason, MAX_TEXT)?;
+        let cancel_scope = args["scope"].as_str().unwrap_or("matter");
+        if !matches!(cancel_scope, "matter" | "run_only") {
+            return Err(invalid());
+        }
+        let expected_opt = match args.get("expectedRevision") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(invalid)?),
+        };
+        let cleanup = args["cleanupWorktree"].as_bool().unwrap_or(false);
+        if cancel_scope == "run_only" {
+            let fingerprint = json!(["cancel-run", id, reason]);
+            if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
+                return Ok(receipt);
+            }
+            let doc = self.store.read(scope, |read| {
+                read.ok_or(MatterStoreError::NotFound)?.get(&id)
+            })?;
+            if let Some(expected) = expected_opt
+                && doc["revision"].as_u64() != Some(expected)
+            {
+                return Err(MatterError::Store(MatterStoreError::RevisionConflict {
+                    revision: doc["revision"].as_u64().unwrap_or_default(),
+                    brief_revision: doc["briefRevision"].as_u64().unwrap_or_default(),
+                }));
+            }
+            let active = self.active_run_id(scope, &id)?;
+            let mut stopped_live = false;
+            if let Some(run_id) = active.as_deref() {
+                stopped_live = self.stop_active_run_if_live(
+                    supervisor,
+                    scope,
+                    &id,
+                    run_id,
+                    reason,
+                    holds_lease,
+                );
+                let meta = self.meta(&id, run_id);
+                let mode = meta["executionMode"].as_str().unwrap_or("write");
+                let epoch = meta["epoch"].as_u64().unwrap_or(0);
+                self.with_doc(scope, &id, |tx, doc| {
+                    if doc["activeRunId"].as_str() == Some(run_id) {
+                        doc.as_object_mut()
+                            .ok_or_else(invalid)?
+                            .remove("activeRunId");
+                    }
+                    tx.link_run(
+                        &id,
+                        run_id,
+                        epoch,
+                        &run_document(mode, "cancelled", "cancelled", run_id),
+                    )?;
+                    Ok(())
+                })?;
+                self.append_event(
+                    scope,
+                    &id,
+                    CollaborationEvent {
+                        kind: "progress",
+                        role: "parent_bot",
+                        author: "parent",
+                        run_id: Some(run_id.to_owned()),
+                        reply_to: None,
+                        blocking: false,
+                        body: &format!("Cancelled active run {run_id}: {reason}"),
+                        payload: json!({
+                            "action": "cancel_run",
+                            "runId": run_id,
+                            "reason": reason,
+                            "stoppedLive": stopped_live,
+                        }),
+                        artifact_path: None,
+                        artifact_sha: None,
+                        event_id: &event_id(operation, "cancel_run"),
+                    },
+                )?;
+            }
+            let detail = self.get(scope, &id, &DetailPage::default())?;
+            return self.remember(
+                scope,
+                operation,
+                &fingerprint,
+                json!({
+                    "ok": true,
+                    "deduped": false,
+                    "matterId": id,
+                    "scope": "run_only",
+                    "cancelledRunId": active,
+                    "stoppedLive": stopped_live,
+                    "lifecycleState": detail["matter"]["lifecycleState"],
+                    "status": detail["matter"]["status"],
+                    "revision": detail["matter"]["revision"],
+                }),
+            );
+        }
+        let revision = match expected_opt {
+            Some(rev) => rev,
+            None => {
+                let doc = self.store.read(scope, |read| {
+                    read.ok_or(MatterStoreError::NotFound)?.get(&id)
+                })?;
+                doc["revision"].as_u64().ok_or_else(invalid)?
+            }
+        };
+        let resolve_args = json!({
+            "matterId": id,
+            "operationId": operation,
+            "expectedRevision": revision,
+            "outcome": "cancelled",
+            "summary": reason,
+            "cleanupWorktree": cleanup,
+        });
+        let mut receipt = self.resolve_supervised(supervisor, scope, holds_lease, &resolve_args)?;
+        receipt["scope"] = json!("matter");
+        Ok(receipt)
+    }
+
+    pub fn post_supervised(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        scope: &str,
+        holds_lease: bool,
+        args: &Value,
+    ) -> Result<Value> {
+        let raw_id = required_text(args, "matterId")?;
+        let id = self.resolve_matter_id(scope, raw_id)?;
+        let mut resolved = args.clone();
+        resolved["matterId"] = json!(id);
+        let value = self.matter_post(scope, &resolved, "parent_bot")?;
+        let _ = self.deliver_run_message(
+            supervisor,
+            RunDelivery {
+                scope,
+                matter_id: value["matterId"].as_str().unwrap_or(&id),
+                kind: resolved["kind"].as_str().unwrap_or_default(),
+                body: resolved["body"].as_str().unwrap_or_default(),
+                must_fix: &resolved["mustFix"],
+                event_id: value["eventId"].as_str(),
+                holds_lease,
+            },
+        )?;
+        Ok(value)
+    }
+
     fn record_supervised_run(&self, run: SupervisedRun<'_>) -> Result<Value> {
         let SupervisedRun {
             scope,

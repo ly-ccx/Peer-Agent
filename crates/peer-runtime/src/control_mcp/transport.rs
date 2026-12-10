@@ -17,9 +17,8 @@ const MAX_MESSAGE: usize = 64 * 1024;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const COMPAT_PROTOCOL_VERSION: &str = "2025-03-26";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
-/// Keep this sentence identical to `DIRECT_LEAD_NOTE` in peer-project-agent.
-/// Peer Control does not expose `matter_dispatch`, so this note must not name it.
-const DIRECT_LEAD_INSTRUCTIONS: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
+/// Keep this sentence aligned with `DIRECT_LEAD_NOTE` in peer-project-agent.
+const DIRECT_LEAD_INSTRUCTIONS: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools (matter_list, matter_read, matter_dispatch, matter_post, matter_cancel, matter_resolve, matter_handoff_run) to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools for Peer Matters. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
 
 pub struct ControlHttpMount {
     server: Loopback,
@@ -214,7 +213,9 @@ impl PeerControlMcpServer {
                 }
                 *state = Handshake::Negotiated(protocol);
                 let mut result = json!({"protocolVersion":protocol,"serverInfo":{"name":"peer-control","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}});
-                if self.scope.spec().matter_id.is_none() && self.scope.spec().session_id.is_none() {
+                if matches!(self.scope.spec().role, crate::harness::HarnessRole::Direct)
+                    && self.scope.spec().matter_id.is_none()
+                {
                     result["instructions"] = json!(DIRECT_LEAD_INSTRUCTIONS);
                 }
                 result
@@ -287,13 +288,18 @@ mod tests {
         fn audit(&self, _event: ControlAuditEvent<'_>) {}
     }
 
-    fn spec(matter_id: Option<&str>, session_id: Option<&str>) -> McpScopeSpec {
+    fn spec(
+        role: crate::harness::HarnessRole,
+        matter_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> McpScopeSpec {
         McpScopeSpec {
             bot_id: "bot".into(),
             workspace_id: "workspace".into(),
             run_id: "run".into(),
             attempt_id: "try".into(),
             instance_id: "engine".into(),
+            role,
             matter_id: matter_id.map(str::to_owned),
             session_id: session_id.map(str::to_owned),
             spec_path: None,
@@ -305,10 +311,14 @@ mod tests {
         }
     }
 
-    async fn initialize(matter_id: Option<&str>, session_id: Option<&str>) -> Value {
+    async fn initialize(
+        role: crate::harness::HarnessRole,
+        matter_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Value {
         let server = PeerControlMcpServer::mount(
             ManifestCatalog::get("codex").expect("codex manifest"),
-            spec(matter_id, session_id),
+            spec(role, matter_id, session_id),
             Arc::new(SilentHost),
         )
         .expect("control mount");
@@ -328,12 +338,14 @@ mod tests {
 
     #[tokio::test]
     async fn lead_instructions_reach_only_an_unbound_direct_chat() {
-        let direct = initialize(None, None).await;
+        use crate::harness::HarnessRole;
+        let direct = initialize(HarnessRole::Direct, None, Some("conv-1")).await;
         assert_eq!(direct["result"]["instructions"], DIRECT_LEAD_INSTRUCTIONS);
-        assert!(!DIRECT_LEAD_INSTRUCTIONS.contains("matter_dispatch"));
-        let worker = initialize(None, Some("sess-1")).await;
+        assert!(DIRECT_LEAD_INSTRUCTIONS.contains("matter_dispatch"));
+        assert!(DIRECT_LEAD_INSTRUCTIONS.contains("matter_list"));
+        let worker = initialize(HarnessRole::Worker, None, Some("sess-1")).await;
         assert!(worker["result"].get("instructions").is_none(), "{worker}");
-        let matter = initialize(Some("m-1"), None).await;
+        let matter = initialize(HarnessRole::Direct, Some("m-1"), Some("m-1")).await;
         assert!(matter["result"].get("instructions").is_none(), "{matter}");
     }
 }

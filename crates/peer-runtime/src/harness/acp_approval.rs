@@ -4,6 +4,7 @@
 use super::{AcpEvent, AcpPermission, GenericAcpClientDriver};
 use crate::{
     CancellationToken,
+    control_mcp::ControlTool,
     conversation_host::DirectTurnToolExecutor,
     harness::{
         AcpPermissions, RuntimePermissionDecision, RuntimePermissionTranslator, RuntimeToolAccess,
@@ -223,6 +224,21 @@ fn admit_acp_tool(
     {
         return AcpAdmission::Deny;
     }
+    if let Some(control_tool) = classify_peer_control_tool(tool) {
+        if control_tool.is_read_only() {
+            return AcpAdmission::Allow;
+        }
+        return match permissions.translator() {
+            RuntimePermissionTranslator::ReadOnly => AcpAdmission::Deny,
+            // Peer Control write/dispatch tools are enforced and approved once
+            // inside Peer Core's DirectTurnToolExecutor (avoiding double prompts
+            // while keeping Ask / AutoWorkspace / FullAccess identical across
+            // ACP, Codex, and Claude Code).
+            RuntimePermissionTranslator::Ask
+            | RuntimePermissionTranslator::AutoWorkspace
+            | RuntimePermissionTranslator::FullAccess => AcpAdmission::Allow,
+        };
+    }
     let (class, mcp_read) = classify(tool);
     let in_workspace = match inspect_locations(workspace, tool, &class) {
         LocationScope::Blocked => return AcpAdmission::Deny,
@@ -297,6 +313,65 @@ fn vote(
             }
         }
     }
+}
+
+fn is_peer_control_server(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower == "peer_control" {
+        return true;
+    }
+    lower.strip_prefix("peer_control_").is_some_and(|suffix| {
+        (1..=32).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+fn extract_peer_control_tool(candidate: &str, server_matched: bool) -> Option<ControlTool> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let token = lower
+        .split_whitespace()
+        .find(|part| part.contains("peer_control"))
+        .unwrap_or(lower.as_str());
+    if let Some(bare) = token.strip_prefix("mcp__peer_control__") {
+        return ControlTool::from_wire_name(bare);
+    }
+    for sep in ['/', ':'] {
+        if let Some((prefix, bare)) = token.split_once(sep)
+            && is_peer_control_server(prefix)
+        {
+            return ControlTool::from_wire_name(bare);
+        }
+    }
+    if let Some(rest) = token.strip_prefix("peer_control_") {
+        if let Some(tool) = ControlTool::from_wire_name(rest) {
+            return Some(tool);
+        }
+        if let Some((hex, bare)) = rest.split_once('_')
+            && (1..=32).contains(&hex.len())
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return ControlTool::from_wire_name(bare);
+        }
+    }
+    if server_matched {
+        let bare = token.rsplit(['/', ':']).next().unwrap_or(token);
+        if let Some(tool) = ControlTool::from_wire_name(bare) {
+            return Some(tool);
+        }
+    }
+    None
+}
+
+fn classify_peer_control_tool(tool: &Value) -> Option<ControlTool> {
+    let server = tool["rawInput"]["serverName"].as_str().unwrap_or("");
+    let raw_name = tool["rawInput"]["toolName"].as_str().unwrap_or("");
+    let title = tool["title"].as_str().unwrap_or("");
+    let server_matched = is_peer_control_server(server);
+    extract_peer_control_tool(raw_name, server_matched)
+        .or_else(|| extract_peer_control_tool(title, server_matched))
 }
 
 fn classify(tool: &Value) -> (AcpClass, bool) {
@@ -1195,5 +1270,78 @@ mod tests {
                 prepared.err()
             );
         }
+    }
+
+    #[test]
+    fn peer_control_mcp_tools_classify_precisely_without_double_prompting() {
+        let (_dir, workspace) = workspace();
+        let readonly = RuntimePermissionTranslator::ReadOnly.generic_acp();
+        let ask = RuntimePermissionTranslator::Ask.generic_acp();
+        let auto_ws = RuntimePermissionTranslator::AutoWorkspace.generic_acp();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+
+        let read_cases = [
+            json!({"toolCallId": "r1", "kind": "mcp", "title": "peer_control/matter_list"}),
+            json!({"toolCallId": "r2", "kind": "other", "title": "peer_control:matter_read"}),
+            json!({"toolCallId": "r3", "kind": "other", "title": "peer_control_matter_list"}),
+            json!({"toolCallId": "r4", "kind": "other", "title": "peer_control_0123456789ab_matter_read"}),
+            json!({"toolCallId": "r5", "kind": "mcp", "title": "Read matter", "rawInput": {"serverName": "peer_control", "toolName": "matter_read"}}),
+        ];
+        for tool in read_cases {
+            let req = permission(tool.clone(), &["allow_once", "reject_once"]);
+            for policy in [readonly, ask, auto_ws, full] {
+                assert!(
+                    matches!(
+                        admit_acp_tool(&workspace, &req, policy),
+                        AcpAdmission::Allow
+                    ),
+                    "expected read peer_control tool allowed: {tool}"
+                );
+            }
+        }
+
+        let write_cases = [
+            json!({"toolCallId": "w1", "kind": "mcp", "title": "peer_control/matter_dispatch"}),
+            json!({"toolCallId": "w2", "kind": "other", "title": "peer_control_matter_cancel"}),
+            json!({"toolCallId": "w3", "kind": "other", "title": "peer_control_0123456789ab_matter_handoff_run"}),
+            json!({"toolCallId": "w4", "kind": "mcp", "title": "Settle", "rawInput": {"serverName": "peer_control", "toolName": "matter_resolve"}}),
+            json!({"toolCallId": "w5", "kind": "other", "title": "mcp__peer_control__matter_post"}),
+        ];
+        for tool in write_cases {
+            let req = permission(tool.clone(), &["allow_once", "reject_once"]);
+            assert!(
+                matches!(
+                    admit_acp_tool(&workspace, &req, readonly),
+                    AcpAdmission::Deny
+                ),
+                "expected write peer_control tool denied in ReadOnly: {tool}"
+            );
+            for policy in [ask, auto_ws, full] {
+                assert!(
+                    matches!(
+                        admit_acp_tool(&workspace, &req, policy),
+                        AcpAdmission::Allow
+                    ),
+                    "expected write peer_control tool handed to Core without double prompt: {tool}"
+                );
+            }
+        }
+
+        let third_party = permission(
+            json!({"toolCallId": "ext1", "kind": "mcp", "title": "github/create_issue"}),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &third_party, readonly),
+            AcpAdmission::Deny
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &third_party, ask),
+            AcpAdmission::Ask { .. }
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &third_party, auto_ws),
+            AcpAdmission::Ask { .. }
+        ));
     }
 }

@@ -1,9 +1,14 @@
 //! Core adapter for the capabilities offered to a scoped external turn.
-use crate::{ProjectError, matter::MatterService, memory};
+use crate::{
+    ProjectError,
+    matter::{DetailPage, ListPage, LiveDispatch, MatterService},
+    memory,
+};
 use peer_protocol::{ExecutionResourceScope, memory::MemoryScopeKey};
 use peer_runtime::{
     CancellationToken,
     capability::{CapabilityError, ProviderPermission},
+    harness::HarnessRole,
     providers::{
         CapabilityProvider, EffectAdmission, EffectFuture, EffectOutcome, PreparedEffect,
         ProviderCall, ProviderRegistry, RuntimeMode,
@@ -20,9 +25,14 @@ const WORKSPACE: &str = "local.peer_control.workspace_read";
 const READ: &str = "local.peer_control.memory_read";
 const PROPOSE: &str = "local.peer_control.memory_propose";
 const PROGRESS: &str = "local.peer_control.matter_progress";
+const MATTER_LIST: &str = "local.peer_control.matter_list";
 const MATTER_READ: &str = "local.peer_control.matter_read";
+const MATTER_DISPATCH: &str = "local.peer_control.matter_dispatch";
 const MATTER_POST: &str = "local.peer_control.matter_post";
 const MATTER_SUBMIT: &str = "local.peer_control.matter_submit";
+const MATTER_CANCEL: &str = "local.peer_control.matter_cancel";
+const MATTER_RESOLVE: &str = "local.peer_control.matter_resolve";
+const MATTER_HANDOFF_RUN: &str = "local.peer_control.matter_handoff_run";
 const GLOBAL_LIST: &str = "local.peer_control.global_bots_list";
 const GLOBAL_INSPECT: &str = "local.peer_control.global_bot_inspect";
 const GLOBAL_CREATE: &str = "local.peer_control.global_bot_create";
@@ -43,15 +53,28 @@ pub(crate) struct GlobalSteward {
     pub main_conversation_id: String,
 }
 
+/// Live supervisor and lease ports for a direct lead Bot's Matter control.
+/// Workers leave this empty, so lead Matter mutation/dispatch tools stay closed.
+#[derive(Clone)]
+pub(crate) struct MatterControlHost {
+    pub supervisor: Arc<crate::SessionSupervisor>,
+    pub coordination: Arc<crate::CoordinationHub>,
+    pub epoch: String,
+    pub holds_lease: bool,
+    pub anchors: Vec<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ExternalControlProvider {
     pub workspace_id: String,
     pub conversation_id: String,
     pub root: PathBuf,
+    pub role: HarnessRole,
     pub matter_id: Option<String>,
     pub run_id: String,
     pub is_global: bool,
     pub steward: Option<GlobalSteward>,
+    pub matter_host: Option<MatterControlHost>,
 }
 
 impl CapabilityProvider for ExternalControlProvider {
@@ -61,9 +84,14 @@ impl CapabilityProvider for ExternalControlProvider {
             ("peer_control_memory_read", READ),
             ("peer_control_memory_propose", PROPOSE),
             ("peer_control_matter_progress", PROGRESS),
+            ("peer_control_matter_list", MATTER_LIST),
             ("peer_control_matter_read", MATTER_READ),
+            ("peer_control_matter_dispatch", MATTER_DISPATCH),
             ("peer_control_matter_post", MATTER_POST),
             ("peer_control_matter_submit", MATTER_SUBMIT),
+            ("peer_control_matter_cancel", MATTER_CANCEL),
+            ("peer_control_matter_resolve", MATTER_RESOLVE),
+            ("peer_control_matter_handoff_run", MATTER_HANDOFF_RUN),
             ("peer_control_global_bots_list", GLOBAL_LIST),
             ("peer_control_global_bot_inspect", GLOBAL_INSPECT),
             ("peer_control_global_bot_create", GLOBAL_CREATE),
@@ -71,7 +99,7 @@ impl CapabilityProvider for ExternalControlProvider {
             ("peer_control_routine_manage", ROUTINE),
         ].into_iter().map(|(name, id)| (name.into(), json!({
             "capabilityId":id,"displayName":name,"description":"Peer control for the active external attempt.",
-            "sideEffectLevel":if matches!(id, WORKSPACE | READ | MATTER_READ | GLOBAL_LIST | GLOBAL_INSPECT) {"L1"} else {"L2"},
+            "sideEffectLevel":if matches!(id, WORKSPACE | READ | MATTER_LIST | MATTER_READ | GLOBAL_LIST | GLOBAL_INSPECT) {"L1"} else {"L2"},
             "modeScopes":["project_agent"],"inputSchema":{"type":"object"},
         }))).collect()
     }
@@ -138,12 +166,61 @@ impl CapabilityProvider for ExternalControlProvider {
             {
                 Effect::Progress
             }
-            MATTER_READ if self.bound_matter(&args) && self.run_matches(&args) => {
-                Effect::MatterRead
+            MATTER_LIST => {
+                if !matches!(self.role, HarnessRole::Direct) {
+                    return Err(CapabilityError("runtime_scope_mismatch"));
+                }
+                Effect::MatterList
             }
-            MATTER_POST if self.bound_matter(&args) && self.bound_run(&args) => Effect::MatterPost,
+            MATTER_READ => {
+                if matches!(self.role, HarnessRole::Direct) {
+                    if args["matterId"]
+                        .as_str()
+                        .is_none_or(|id| id.trim().is_empty())
+                    {
+                        return Err(CapabilityError("tool_arguments_invalid"));
+                    }
+                    Effect::MatterRead
+                } else if self.bound_matter(&args) && self.run_matches(&args) {
+                    Effect::MatterRead
+                } else {
+                    return Err(CapabilityError("tool_arguments_invalid"));
+                }
+            }
+            MATTER_DISPATCH => {
+                self.require_lead_matter_host()?;
+                Effect::MatterDispatch
+            }
+            MATTER_POST => {
+                if matches!(self.role, HarnessRole::Direct) {
+                    self.require_lead_matter_host()?;
+                    if args["matterId"]
+                        .as_str()
+                        .is_none_or(|id| id.trim().is_empty())
+                    {
+                        return Err(CapabilityError("tool_arguments_invalid"));
+                    }
+                    Effect::MatterPost
+                } else if self.bound_matter(&args) && self.bound_run(&args) {
+                    Effect::MatterPost
+                } else {
+                    return Err(CapabilityError("tool_arguments_invalid"));
+                }
+            }
             MATTER_SUBMIT if self.bound_matter(&args) && self.bound_run(&args) => {
                 Effect::MatterSubmit
+            }
+            MATTER_CANCEL => {
+                self.require_lead_matter_host()?;
+                Effect::MatterCancel
+            }
+            MATTER_RESOLVE => {
+                self.require_lead_matter_host()?;
+                Effect::MatterResolve
+            }
+            MATTER_HANDOFF_RUN => {
+                self.require_lead_matter_host()?;
+                Effect::MatterHandoffRun
             }
             _ => return Err(CapabilityError("tool_arguments_invalid")),
         };
@@ -162,13 +239,26 @@ enum Effect {
     Read,
     Propose,
     Progress,
+    MatterList,
     MatterRead,
+    MatterDispatch,
     MatterPost,
     MatterSubmit,
+    MatterCancel,
+    MatterResolve,
+    MatterHandoffRun,
     Mail,
 }
 
 impl ExternalControlProvider {
+    fn require_lead_matter_host(&self) -> Result<&MatterControlHost, CapabilityError> {
+        if !matches!(self.role, HarnessRole::Direct) {
+            return Err(CapabilityError("runtime_scope_mismatch"));
+        }
+        self.matter_host
+            .as_ref()
+            .ok_or(CapabilityError("runtime_scope_mismatch"))
+    }
     fn bound_matter(&self, args: &Value) -> bool {
         self.matter_id.is_some() && self.matter_id.as_deref() == args["matterId"].as_str()
     }
@@ -303,14 +393,25 @@ impl PreparedEffect for ControlEffect {
         self.admission.replace(port);
     }
     fn permission(&self) -> ProviderPermission {
-        if matches!(self.kind, Effect::Read | Effect::MatterRead) {
+        if matches!(
+            self.kind,
+            Effect::Read | Effect::MatterList | Effect::MatterRead
+        ) {
             ProviderPermission::Read
         } else {
             ProviderPermission::ProjectControl
         }
     }
     fn requires_scoped_approval(&self) -> bool {
-        matches!(self.kind, Effect::Mail)
+        match self.kind {
+            Effect::Mail
+            | Effect::MatterDispatch
+            | Effect::MatterCancel
+            | Effect::MatterResolve
+            | Effect::MatterHandoffRun => true,
+            Effect::MatterPost => matches!(self.host.role, HarnessRole::Direct),
+            _ => false,
+        }
     }
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, CapabilityError> {
         Ok(vec![])
@@ -487,24 +588,113 @@ impl ControlEffect {
                     )
                     .map_err(|_| ProjectError::code("matter_update_unavailable"))
             }
+            Effect::MatterList => {
+                let service = MatterService::new(&self.home);
+                let include_closed = self.args["includeClosed"].as_bool().unwrap_or(false);
+                let limit = self.args["limit"].as_u64().unwrap_or(20).clamp(1, 50) as u32;
+                let listed = service
+                    .list(
+                        workspace,
+                        &ListPage {
+                            limit: Some(limit),
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|error| ProjectError::code(error_code(&error)))?;
+                let summarize = |group: &str| -> Vec<Value> {
+                    listed[group]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(limit as usize)
+                        .map(|row| summarize_matter_row(&service, workspace, row))
+                        .collect()
+                };
+                let mut out = json!({
+                    "ok": true,
+                    "needsYou": summarize("needsYou"),
+                    "active": summarize("active"),
+                });
+                if include_closed {
+                    let mut closed = summarize("delivered");
+                    closed.extend(summarize("cancelled"));
+                    closed.truncate(limit as usize);
+                    out["closed"] = json!(closed);
+                }
+                Ok(out)
+            }
             Effect::MatterRead => {
-                let matter = self.bound()?;
+                let service = MatterService::new(&self.home);
+                if matches!(self.host.role, HarnessRole::Direct) {
+                    let raw = self.args["matterId"]
+                        .as_str()
+                        .ok_or_else(|| ProjectError::code("tool_arguments_invalid"))?;
+                    let matter_id = service
+                        .resolve_matter_id(workspace, raw)
+                        .map_err(|error| ProjectError::code(error_code(&error)))?;
+                    let mut args = self.args.clone();
+                    args["matterId"] = json!(matter_id);
+                    let mut value = service
+                        .matter_read(workspace, &args)
+                        .map_err(|error| ProjectError::code(error_code(&error)))?;
+                    if let Ok(detail) = service.get(
+                        workspace,
+                        &matter_id,
+                        &DetailPage {
+                            run_limit: Some(3),
+                            activity_limit: Some(1),
+                            ..Default::default()
+                        },
+                    ) {
+                        value["number"] = detail["matter"]["number"].clone();
+                        value["title"] = detail["matter"]["title"].clone();
+                        value["activeRunId"] = detail["matter"]["activeRunId"].clone();
+                        value["latestRun"] = detail["runs"]
+                            .as_array()
+                            .and_then(|runs| runs.first())
+                            .map(summarize_run)
+                            .unwrap_or(Value::Null);
+                    }
+                    Ok(value)
+                } else {
+                    let matter = self.bound()?;
+                    service
+                        .matter_read(workspace, &self.args)
+                        .map_err(|error| ProjectError::code(error_code(&error)))
+                        .map(|mut value| {
+                            value["matterId"] = json!(matter);
+                            value["runId"] = json!(self.host.run_id);
+                            value
+                        })
+                }
+            }
+            Effect::MatterDispatch => {
+                let host = self.live_matter_host()?;
+                let turn = LiveDispatch {
+                    scope: workspace,
+                    workspace: &self.host.root,
+                    conversation_id: &self.host.conversation_id,
+                    anchors: &host.anchors,
+                    holds_lease: host.holds_lease,
+                };
                 MatterService::new(&self.home)
-                    .matter_read(workspace, &self.args)
+                    .dispatch_supervised(&host.supervisor, &turn, &self.args)
                     .map_err(|error| ProjectError::code(error_code(&error)))
-                    .map(|mut value| {
-                        value["matterId"] = json!(matter);
-                        value["runId"] = json!(self.host.run_id);
-                        value
-                    })
             }
             Effect::MatterPost => {
-                self.bound()?;
-                let mut args = self.args.clone();
-                args["authorRole"] = json!("worker");
-                MatterService::new(&self.home)
-                    .matter_post(workspace, &args, "worker")
-                    .map_err(|error| ProjectError::code(error_code(&error)))
+                if matches!(self.host.role, HarnessRole::Direct) {
+                    let host = self.live_matter_host()?;
+                    MatterService::new(&self.home)
+                        .post_supervised(&host.supervisor, workspace, host.holds_lease, &self.args)
+                        .map_err(|error| ProjectError::code(error_code(&error)))
+                } else {
+                    self.bound()?;
+                    let mut args = self.args.clone();
+                    args["authorRole"] = json!("worker");
+                    MatterService::new(&self.home)
+                        .matter_post(workspace, &args, "worker")
+                        .map_err(|error| ProjectError::code(error_code(&error)))
+                }
             }
             Effect::MatterSubmit => {
                 self.bound()?;
@@ -512,7 +702,60 @@ impl ControlEffect {
                     .matter_submit(workspace, &self.args, false)
                     .map_err(|error| ProjectError::code(error_code(&error)))
             }
+            Effect::MatterCancel => {
+                let host = self.live_matter_host()?;
+                MatterService::new(&self.home)
+                    .cancel_supervised(&host.supervisor, workspace, host.holds_lease, &self.args)
+                    .map_err(|error| ProjectError::code(error_code(&error)))
+            }
+            Effect::MatterResolve => {
+                let host = self.live_matter_host()?;
+                MatterService::new(&self.home)
+                    .resolve_supervised(&host.supervisor, workspace, host.holds_lease, &self.args)
+                    .map_err(|error| ProjectError::code(error_code(&error)))
+            }
+            Effect::MatterHandoffRun => {
+                let host = self.live_matter_host()?;
+                let service = MatterService::new(&self.home);
+                let raw = self.args["matterId"]
+                    .as_str()
+                    .ok_or_else(|| ProjectError::code("tool_arguments_invalid"))?;
+                let matter_id = service
+                    .resolve_matter_id(workspace, raw)
+                    .map_err(|error| ProjectError::code(error_code(&error)))?;
+                let mut args = self.args.clone();
+                args["matterId"] = json!(matter_id);
+                let turn = LiveDispatch {
+                    scope: workspace,
+                    workspace: &self.host.root,
+                    conversation_id: &self.host.conversation_id,
+                    anchors: &host.anchors,
+                    holds_lease: host.holds_lease,
+                };
+                service
+                    .handoff_supervised(&host.supervisor, &turn, &args)
+                    .map_err(|error| ProjectError::code(error_code(&error)))
+            }
         }
+    }
+
+    fn live_matter_host(&self) -> Result<&MatterControlHost, ProjectError> {
+        if !matches!(self.host.role, HarnessRole::Direct) {
+            return Err(ProjectError::code("runtime_scope_mismatch"));
+        }
+        let host = self
+            .host
+            .matter_host
+            .as_ref()
+            .ok_or_else(|| ProjectError::code("runtime_scope_mismatch"))?;
+        if !host.holds_lease
+            || !host
+                .coordination
+                .holds_generation(&self.host.workspace_id, &host.epoch)
+        {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        Ok(host)
     }
 
     fn bound(&self) -> Result<&str, ProjectError> {
@@ -528,12 +771,66 @@ impl ControlEffect {
     }
 }
 
+fn summarize_run(run: &Value) -> Value {
+    let runtime = &run["runtimeIdentity"];
+    json!({
+        "sessionId": run["sessionId"],
+        "state": run["state"],
+        "hostStatus": run["hostStatus"],
+        "engine": runtime["manifestId"].as_str().or_else(|| runtime["runRuntimeKind"].as_str()),
+        "model": runtime["model"],
+        "startedAt": run["startedAt"],
+        "endedAt": run["endedAt"],
+    })
+}
+
+fn summarize_matter_row(service: &MatterService, workspace: &str, row: &Value) -> Value {
+    let matter_id = row["matterId"].as_str().unwrap_or_default();
+    let mut item = json!({
+        "matterId": row["matterId"],
+        "number": row["number"],
+        "title": row["title"],
+        "status": row["status"],
+        "lifecycleState": row["lifecycleState"],
+        "revision": row["revision"],
+        "activeRunId": row["activeRunId"],
+        "latestRunHostStatus": row["latestRunHostStatus"],
+        "updatedAt": row["updatedAt"],
+    });
+    if !matter_id.is_empty()
+        && let Ok(detail) = service.get(
+            workspace,
+            matter_id,
+            &DetailPage {
+                run_limit: Some(1),
+                activity_limit: Some(1),
+                ..Default::default()
+            },
+        )
+    {
+        if let Some(run) = detail["runs"].as_array().and_then(|runs| runs.first()) {
+            item["latestRun"] = summarize_run(run);
+        }
+        if let Some(report) = detail["matter"]["latestReportArtifact"]["relativePath"]
+            .as_str()
+            .or_else(|| detail["matter"]["latestReportArtifact"]["path"].as_str())
+        {
+            item["reportPath"] = json!(report);
+        }
+    }
+    item
+}
+
 fn error_code(error: &crate::matter::MatterError) -> &'static str {
     match error {
         crate::matter::MatterError::Rejected(code) => code,
+        crate::matter::MatterError::RuntimeRejected(err) => err.code,
         crate::matter::MatterError::Store(
             peer_store::matter::MatterStoreError::OperationConflict,
         ) => "OPERATION_CONFLICT",
+        crate::matter::MatterError::Store(
+            peer_store::matter::MatterStoreError::RevisionConflict { .. },
+        ) => "REVISION_CONFLICT",
         crate::matter::MatterError::Store(peer_store::matter::MatterStoreError::NotFound) => {
             "NOT_FOUND"
         }
@@ -624,10 +921,12 @@ mod tests {
             workspace_id: SCOPE.into(),
             conversation_id: "conv-ext".into(),
             root: repo.path().to_owned(),
+            role: HarnessRole::Worker,
             matter_id: Some(matter.to_owned()),
             run_id: session.to_owned(),
             is_global: false,
             steward: None,
+            matter_host: None,
         };
         let mut mismatched = provider.clone();
         assert!(
@@ -769,10 +1068,12 @@ mod tests {
             workspace_id: global.workspace_id.clone(),
             conversation_id: main,
             root: root.clone(),
+            role: HarnessRole::Direct,
             matter_id: None,
             run_id: "run-global".into(),
             is_global: true,
             steward: Some(steward),
+            matter_host: None,
         };
         let protected = root.join("private");
         std::fs::create_dir_all(&protected).unwrap();
@@ -885,10 +1186,12 @@ mod tests {
             workspace_id: global.workspace_id.clone(),
             conversation_id: main.clone(),
             root: sandbox.clone(),
+            role: HarnessRole::Direct,
             matter_id: None,
             run_id: "run-global".into(),
             is_global: true,
             steward: Some(steward),
+            matter_host: None,
         };
         let runtime = NativeConversationRuntime::new(
             home.path(),
@@ -1052,6 +1355,534 @@ mod tests {
             inbox.iter().any(|item| item.title == "Sandbox note"
                 && item.summary == "The global Peer delivered this."),
             "{inbox:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_control_mcp_http_loopback_end_to_end_matter_lifecycle() {
+        use peer_protocol::{LocalAccessLevel, runtime_manifest::RuntimePermissionLevel};
+        use peer_runtime::control_mcp::{
+            ControlBroker, ControlTool, McpScopeSpec, PeerControlMcpServer,
+            project_control_capabilities,
+        };
+        use std::collections::BTreeSet;
+
+        let home = tempfile::tempdir().unwrap();
+        let (repo_a, _base_a) = git_change();
+        let repo_b = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (ws_a, profile_a) = host.bind_workspace(repo_a.path(), Some("Peer A")).unwrap();
+        let (ws_b, _) = host.bind_workspace(repo_b.path(), Some("Peer B")).unwrap();
+        host.ensure_lease(&ws_a.workspace_id).unwrap();
+        host.ensure_lease(&ws_b.workspace_id).unwrap();
+        let epoch_a = host.coordination().lease_epoch(&ws_a.workspace_id).unwrap();
+        let conv_a = profile_a
+            .agent_conversation_id
+            .clone()
+            .unwrap_or_else(|| "conv-direct-a".into());
+
+        // Seed a Matter in workspace B to prove cross-workspace isolation.
+        let service = MatterService::new(home.path());
+        let foreign = service
+            .matter_dispatch(
+                &ws_b.workspace_id,
+                &json!({
+                    "operationId": "op-foreign-b",
+                    "title": "Workspace B secret matter",
+                    "goal": "Must not be visible from workspace A.",
+                    "doneMeans": ["Stay isolated."],
+                    "specBody": "Foreign spec.\n",
+                }),
+            )
+            .unwrap();
+        let foreign_id = foreign["matterId"].as_str().unwrap().to_owned();
+
+        // Also seed a second Matter in workspace A with a submitted report to test
+        // matter_resolve(outcome = "done") success path.
+        let ready = service
+            .matter_dispatch(
+                &ws_a.workspace_id,
+                &json!({
+                    "operationId": "op-ready-a",
+                    "title": "Ready to settle",
+                    "goal": "Submit a report and settle done.",
+                    "doneMeans": ["Report submitted."],
+                    "specBody": "Ready spec.\n",
+                }),
+            )
+            .unwrap();
+        let ready_id = ready["matterId"].as_str().unwrap().to_owned();
+        service
+            .matter_submit(
+                &ws_a.workspace_id,
+                &json!({
+                    "matterId": ready_id,
+                    "operationId": "op-ready-submit",
+                    "shortSummary": "All checks passed.",
+                    "reportBody": "Verified report body.\n",
+                }),
+                false,
+            )
+            .unwrap();
+
+        let allowed_tools: BTreeSet<ControlTool> = [
+            ControlTool::WorkspaceRead,
+            ControlTool::MatterList,
+            ControlTool::MatterRead,
+            ControlTool::MatterDispatch,
+            ControlTool::MatterPost,
+            ControlTool::MatterCancel,
+            ControlTool::MatterResolve,
+            ControlTool::MatterHandoffRun,
+        ]
+        .into();
+        let scope_spec = McpScopeSpec {
+            bot_id: ws_a.workspace_id.clone(),
+            workspace_id: ws_a.workspace_id.clone(),
+            run_id: "run-direct-a".into(),
+            attempt_id: "attempt-direct-a".into(),
+            instance_id: "acp-antigravity".into(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            session_id: Some(conv_a.clone()),
+            spec_path: None,
+            report_target_path: None,
+            allowed_tools,
+            permission_tier: RuntimePermissionLevel::Ask,
+            allow_global_memory: false,
+            mail: None,
+        };
+        let binding = peer_protocol::runtime_harness::RuntimeBinding {
+            kind: peer_protocol::runtime_harness::RuntimeKind::Codex,
+            ..Default::default()
+        };
+        let instance_store = peer_runtime::manifest::RuntimeInstanceStore::new(home.path());
+        let instance = instance_store.freeze(Some(&binding)).unwrap();
+        let mut codex_settings = instance.instance.settings.clone();
+        codex_settings.instance_id = "codex-default".into();
+        let snapshot = instance_store.list().unwrap();
+        instance_store
+            .upsert(
+                peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput {
+                    expected_revision: Some(snapshot.revision),
+                    instance: codex_settings,
+                },
+            )
+            .unwrap();
+        let allowlist = project_control_capabilities(&scope_spec);
+        let broker = std::sync::Arc::new(ControlBroker::default());
+        let server =
+            PeerControlMcpServer::mount(instance.manifest(), scope_spec, broker.clone()).unwrap();
+        let mount = server.bind_http().await.unwrap();
+        let addr = mount.local_addr();
+        let token = mount.bearer_token().to_owned();
+
+        let repo_a_root = repo_a.path().canonicalize().unwrap();
+        let provider = ExternalControlProvider {
+            workspace_id: ws_a.workspace_id.clone(),
+            conversation_id: conv_a.clone(),
+            root: repo_a_root.clone(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            run_id: "run-direct-a".into(),
+            is_global: false,
+            steward: None,
+            matter_host: Some(MatterControlHost {
+                supervisor: std::sync::Arc::clone(host.runner().supervisor()),
+                coordination: std::sync::Arc::clone(host.coordination()),
+                epoch: epoch_a.clone(),
+                holds_lease: true,
+                anchors: vec!["msg-direct-1".into()],
+            }),
+        };
+
+        let runtime = NativeConversationRuntime::new(
+            home.path(),
+            crate::verifier::delegated_access(home.path(), &ws_a.workspace_id).unwrap(),
+        );
+        let prompts = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut approval = Review {
+            decision: LocalPermissionDecision::Approve,
+            prompts: std::sync::Arc::clone(&prompts),
+        };
+        let lease = || host.holds_lease(&ws_a.workspace_id);
+        let cancel = CancellationToken::new();
+        let mut executor = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: &ws_a.workspace_id,
+                    workspace: &repo_a_root,
+                    conversation_id: &conv_a,
+                    turn_id: "turn-mcp-e2e-1",
+                    host_epoch: &epoch_a,
+                    holds_lease: &lease,
+                    allowlist: &allowlist,
+                },
+                &mut approval,
+                None,
+                &cancel,
+                vec![Box::new(provider.clone())],
+            )
+            .await
+            .unwrap();
+
+        async fn http_post_json(
+            addr: std::net::SocketAddr,
+            token: &str,
+            body: Value,
+        ) -> (u16, String) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let payload = body.to_string();
+            let raw = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            let text = String::from_utf8(response).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, body.to_owned())
+        }
+        let mcp_rpc = |method: &'static str, params: Value| {
+            let token = token.clone();
+            async move {
+                let (status, body) = http_post_json(
+                    addr,
+                    &token,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": method,
+                        "params": params,
+                    }),
+                )
+                .await;
+                assert_eq!(status, 200, "unexpected HTTP status {status}: {body}");
+                serde_json::from_str::<Value>(&body).unwrap()
+            }
+        };
+        let parse_tool_payload = |response: &Value| -> Value {
+            let text = response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("MCP tool response must contain text content");
+            serde_json::from_str(text).expect("MCP tool text must be valid JSON")
+        };
+
+        // Drive AskBeforeLocal phase through the real HTTP MCP loopback + ControlBroker.
+        let dispatched_id: String = broker
+            .drive(&mut executor, async {
+                // 1. initialize: must carry DIRECT_LEAD_INSTRUCTIONS even with session_id=Some(...)
+                let init = mcp_rpc(
+                    "initialize",
+                    json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test-acp", "version": "1.0"}
+                    }),
+                )
+                .await;
+                let instructions = init["result"]["instructions"]
+                    .as_str()
+                    .expect("direct unbound MCP init must emit lead instructions");
+                assert!(instructions.contains("matter_list"));
+                assert!(instructions.contains("matter_dispatch"));
+                assert!(instructions.contains("matter_cancel"));
+                assert!(instructions.contains("matter_resolve"));
+                let (notify_status, notify_body) = http_post_json(
+                    addr,
+                    &token,
+                    json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                )
+                .await;
+                assert!(
+                    (200..300).contains(&notify_status),
+                    "unexpected notify status {notify_status}: {notify_body}"
+                );
+
+                // 2. tools/list: all 7 Matter tools visible.
+                let listed_tools = mcp_rpc("tools/list", json!({})).await;
+                let names: BTreeSet<&str> = listed_tools["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect();
+                for expected in [
+                    "matter_list",
+                    "matter_read",
+                    "matter_dispatch",
+                    "matter_post",
+                    "matter_cancel",
+                    "matter_resolve",
+                    "matter_handoff_run",
+                ] {
+                    assert!(
+                        names.contains(expected),
+                        "tools/list missing {expected}: {names:?}"
+                    );
+                }
+
+                // 3. matter_list (read-only: 0 prompts under AskBeforeLocal).
+                let list_resp = mcp_rpc(
+                    "tools/call",
+                    json!({"name": "matter_list", "arguments": {}}),
+                )
+                .await;
+                let list_env = parse_tool_payload(&list_resp);
+                let list_out = &list_env["output"];
+                assert_eq!(list_out["ok"], true, "{list_env:?}");
+                assert!(list_env["evidenceRef"].is_string(), "{list_env:?}");
+                assert_eq!(prompts.lock().unwrap().len(), 0);
+                assert!(
+                    list_out["needsYou"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .chain(list_out["active"].as_array().into_iter().flatten())
+                        .any(|row| row["matterId"] == ready_id),
+                    "matter_list should include seeded matter: {list_env:?}"
+                );
+
+                // 4. matter_read by shorthand "#1" and cross-workspace isolation check (still 0 prompts).
+                let read_num = mcp_rpc(
+                    "tools/call",
+                    json!({"name": "matter_read", "arguments": {"matter_id": "#1"}}),
+                )
+                .await;
+                let read_env = parse_tool_payload(&read_num);
+                let read_out = &read_env["output"];
+                assert_eq!(read_out["ok"], true, "{read_env:?}");
+                assert_eq!(read_out["matterId"], ready_id);
+                assert_eq!(prompts.lock().unwrap().len(), 0);
+
+                let read_foreign = mcp_rpc(
+                    "tools/call",
+                    json!({"name": "matter_read", "arguments": {"matter_id": foreign_id}}),
+                )
+                .await;
+                let foreign_env = parse_tool_payload(&read_foreign);
+                assert_eq!(foreign_env["ok"], false, "{foreign_env:?}");
+                assert_eq!(foreign_env["error"], "NOT_FOUND", "{foreign_env:?}");
+                assert_eq!(prompts.lock().unwrap().len(), 0);
+
+                // 5. matter_dispatch with explicit runtime_spec (1 approval prompt under AskBeforeLocal).
+                let dispatch_resp = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_dispatch",
+                        "arguments": {
+                            "operation_id": "op-mcp-dispatch-1",
+                            "title": "MCP dispatched work",
+                            "goal": "Exercise external engine matter_dispatch.",
+                            "done_means": ["Worker run is recorded."],
+                            "spec_body": "Full spec over MCP.\n",
+                            "workspace_mode": "read_only",
+                            "isolation": "worktree",
+                            "runtime_spec": {"instance_id": "codex-default"}
+                        }
+                    }),
+                )
+                .await;
+                let dispatch_env = parse_tool_payload(&dispatch_resp);
+                let dispatch_out = &dispatch_env["output"];
+                assert_eq!(
+                    dispatch_out["ok"], true,
+                    "matter_dispatch failed: {dispatch_env:?}"
+                );
+                assert_eq!(prompts.lock().unwrap().len(), 1);
+                let new_matter_id = dispatch_out["matterId"].as_str().unwrap().to_owned();
+                let new_run_id = dispatch_out["runId"].as_str().unwrap().to_owned();
+                assert!(!new_run_id.is_empty());
+
+                // 6. matter_post (revision_request) to the dispatched Matter by shorthand "2" (prompt #2).
+                let post_resp = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_post",
+                        "arguments": {
+                            "matter_id": "2",
+                            "kind": "revision_request",
+                            "body": "Please double-check edge cases.",
+                            "must_fix": ["Verify boundary conditions"],
+                            "operation_id": "op-mcp-post-1"
+                        }
+                    }),
+                )
+                .await;
+                let post_env = parse_tool_payload(&post_resp);
+                assert_eq!(post_env["output"]["ok"], true, "{post_env:?}");
+                assert_eq!(prompts.lock().unwrap().len(), 2);
+
+                // 7. matter_resolve(outcome = "done") without report must fail with MATTER_EVIDENCE_REQUIRED (prompt #3).
+                let read_new = mcp_rpc(
+                    "tools/call",
+                    json!({"name": "matter_read", "arguments": {"matter_id": new_matter_id}}),
+                )
+                .await;
+                let new_rev = parse_tool_payload(&read_new)["output"]["revision"]
+                    .as_u64()
+                    .unwrap();
+                let premature_resolve = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_resolve",
+                        "arguments": {
+                            "matter_id": new_matter_id,
+                            "operation_id": "op-mcp-resolve-premature",
+                            "expected_revision": new_rev,
+                            "outcome": "done",
+                            "summary": "Trying to settle without report."
+                        }
+                    }),
+                )
+                .await;
+                let err_env = parse_tool_payload(&premature_resolve);
+                assert_eq!(err_env["ok"], false, "{err_env:?}");
+                assert_eq!(err_env["error"], "MATTER_EVIDENCE_REQUIRED", "{err_env:?}");
+                assert_eq!(prompts.lock().unwrap().len(), 3);
+
+                // 8. matter_cancel(scope = "run_only") stops active run while keeping Matter open (prompt #4).
+                let cancel_run = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_cancel",
+                        "arguments": {
+                            "matter_id": new_matter_id,
+                            "operation_id": "op-mcp-cancel-run",
+                            "reason": "Stop stuck worker run only.",
+                            "scope": "run_only"
+                        }
+                    }),
+                )
+                .await;
+                let cancel_run_env = parse_tool_payload(&cancel_run);
+                let cancel_run_out = &cancel_run_env["output"];
+                assert_eq!(cancel_run_out["ok"], true, "{cancel_run_env:?}");
+                assert_eq!(cancel_run_out["scope"], "run_only");
+                assert_eq!(cancel_run_out["cancelledRunId"], new_run_id);
+                assert_ne!(cancel_run_out["status"], "cancelled");
+                assert_eq!(prompts.lock().unwrap().len(), 4);
+
+                let after_run_cancel = mcp_rpc(
+                    "tools/call",
+                    json!({"name": "matter_read", "arguments": {"matter_id": new_matter_id}}),
+                )
+                .await;
+                let after_run_env = parse_tool_payload(&after_run_cancel);
+                assert!(
+                    after_run_env["output"]["activeRunId"].is_null(),
+                    "run_only cancel must clear activeRunId: {after_run_env:?}"
+                );
+
+                // 9. matter_cancel(scope = "matter") cancels the Matter cleanly (prompt #5).
+                let cancel_matter = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_cancel",
+                        "arguments": {
+                            "matter_id": new_matter_id,
+                            "operation_id": "op-mcp-cancel-matter",
+                            "reason": "Superseded by another plan.",
+                            "scope": "matter"
+                        }
+                    }),
+                )
+                .await;
+                let cancel_matter_env = parse_tool_payload(&cancel_matter);
+                assert_eq!(
+                    cancel_matter_env["output"]["ok"], true,
+                    "{cancel_matter_env:?}"
+                );
+                assert_eq!(cancel_matter_env["output"]["status"], "cancelled");
+                assert_eq!(prompts.lock().unwrap().len(), 5);
+
+                new_matter_id
+            })
+            .await;
+        executor.finish().await.unwrap();
+        assert!(!dispatched_id.is_empty());
+
+        // Phase 2: switch workspace A to FullLocal -> matter_resolve(done) succeeds with 0 prompts!
+        peer_store::PolicyStore::new(home.path())
+            .update_existing(
+                &ws_a.workspace_id,
+                1,
+                LocalAccessLevel::FullLocal,
+                &crate::now_iso(),
+            )
+            .unwrap();
+        let full_prompts = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut full_approval = Review {
+            decision: LocalPermissionDecision::Approve,
+            prompts: std::sync::Arc::clone(&full_prompts),
+        };
+        let mut full_executor = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: &ws_a.workspace_id,
+                    workspace: &repo_a_root,
+                    conversation_id: &conv_a,
+                    turn_id: "turn-mcp-e2e-full",
+                    host_epoch: &epoch_a,
+                    holds_lease: &lease,
+                    allowlist: &allowlist,
+                },
+                &mut full_approval,
+                None,
+                &cancel,
+                vec![Box::new(provider)],
+            )
+            .await
+            .unwrap();
+        broker
+            .drive(&mut full_executor, async {
+                let read_ready = mcp_rpc(
+                    "tools/call",
+                    json!({"name": "matter_read", "arguments": {"matter_id": ready_id}}),
+                )
+                .await;
+                let rev = parse_tool_payload(&read_ready)["output"]["revision"]
+                    .as_u64()
+                    .unwrap();
+                let resolved = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_resolve",
+                        "arguments": {
+                            "matter_id": "#1",
+                            "operation_id": "op-mcp-resolve-done",
+                            "expected_revision": rev,
+                            "outcome": "done",
+                            "summary": "Accepted via external engine MCP."
+                        }
+                    }),
+                )
+                .await;
+                let resolved_env = parse_tool_payload(&resolved);
+                assert_eq!(resolved_env["output"]["ok"], true, "{resolved_env:?}");
+                assert_eq!(resolved_env["output"]["status"], "delivered");
+                assert!(
+                    resolved_env["evidenceRef"].is_string(),
+                    "FullLocal execution must return Evidence ref: {resolved_env:?}"
+                );
+            })
+            .await;
+        full_executor.finish().await.unwrap();
+        assert_eq!(
+            full_prompts.lock().unwrap().len(),
+            0,
+            "FullLocal must not prompt for Peer Control Matter settlement"
         );
     }
 }

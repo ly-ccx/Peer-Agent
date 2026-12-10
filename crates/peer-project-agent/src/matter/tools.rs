@@ -395,9 +395,10 @@ impl MatterService {
                 }
                 value
             }
-            "local.matter.matter_read"
-            | "local.matter.matter_submit"
-            | "local.matter.matter_resolve" => {
+            "local.matter.matter_resolve" => {
+                self.resolve_supervised(supervisor, &state.workspace_id, state.holds_lease, args)?
+            }
+            "local.matter.matter_read" | "local.matter.matter_submit" => {
                 self.execute_primitive(&state.workspace_id, capability, args)?
             }
             _ => return Err(invalid()),

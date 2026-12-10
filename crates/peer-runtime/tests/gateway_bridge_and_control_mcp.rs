@@ -884,6 +884,7 @@ fn scope(allowed: &[ControlTool]) -> McpScopeSpec {
         run_id: "run".into(),
         attempt_id: "try".into(),
         instance_id: "engine".into(),
+        role: peer_runtime::harness::HarnessRole::Direct,
         matter_id: Some("matter".into()),
         session_id: None,
         spec_path: None,
