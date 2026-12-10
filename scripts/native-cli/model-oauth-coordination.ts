@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
-import { withModelConfigLock } from '../../packages/runtime-node/src/model-config-file.mjs';
+import { withModelConfigLock } from '../../apps/desktop/electron/main/host-runtime/model-config-file.mjs';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { createServer } from 'node:http';
@@ -12,7 +12,7 @@ import { resolveProviderCredential } from '../../apps/desktop/electron/main/prov
 import { ensureFreshTokens } from '../../apps/desktop/electron/main/llm-oauth/openai-oauth.mjs';
 import { DEFAULT_SUBSCRIPTION_MODEL } from '../../apps/desktop/electron/main/provider-adapters/openai-model-catalog.mjs';
 import { modelOauthCredentialKey, readModelOAuthTokens, refreshModelOAuthTokens } from '../../packages/credential-helper/src/index.ts';
-import { loadSharedModelSelection } from '../../packages/runtime-node/dist/models-public.js';
+import { loadSharedModelSelection } from '../../apps/desktop/electron/main/host-runtime/models.mjs';
 
 function gate() {
   let resolve!: () => void;

@@ -9,9 +9,9 @@
   "type": "module",
   "main": "electron/main/main.mjs",
   "scripts": {
-    "dev": "pnpm ipc:generate && pnpm --filter @peer-agent/protocol build && pnpm --filter @peer-agent/runtime-core build && pnpm --filter @peer-agent/runtime-sdk build && pnpm --filter @peer-agent/runtime-node build && pnpm --filter @peer-agent/credential-helper build && pnpm --filter @peer-agent/conversation-store build && node ../../scripts/build-credential-helper.mjs --profile debug && node ../../scripts/build-peer-core.mjs --profile debug && concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
-    "build": "pnpm ipc:check && pnpm --filter @peer-agent/protocol build && pnpm --filter @peer-agent/runtime-core build && pnpm --filter @peer-agent/runtime-sdk build && pnpm --filter @peer-agent/runtime-node build && pnpm --filter @peer-agent/credential-helper build && pnpm --filter @peer-agent/conversation-store build && vite build && node scripts/verify-overlay-backdrop-filter.mjs",
-    "test": "pnpm ipc:check && node --test \"electron/main/**/*.test.mjs\" \"renderer/src/**/*.test.ts\" \"scripts/webview-keepalive-probe.test.mjs\" \"scripts/lab-process-identity.test.mjs\" \"scripts/lab-workspace-isolate.test.mjs\" \"scripts/lab-experiment-idle.test.mjs\" \"scripts/seed-bot-shell-home.test.mjs\" \"scripts/runtime-engine-rendering.test.mjs\" \"scripts/motion-capture.test.mjs\" \"scripts/bot-history-motion-checks.test.mjs\" \"scripts/perf-project-agent.test.mjs\" \"electron/preload/*.test.mjs\" && node --test --test-concurrency=1 --test-timeout=60000 scripts/check-project-agent-i18n.test.mjs scripts/bot-cancel-fixture.test.mjs scripts/openui-sdk-policy.test.mjs && node --test --test-concurrency=1 --test-timeout=240000 scripts/interactive-renderer.test.mjs scripts/interactive-native.test.mjs scripts/interactive-workspace.test.mjs scripts/motion-capture-electron.test.mjs scripts/craft-wave0-electron.test.mjs scripts/craft-wave1-electron.test.mjs scripts/sidebar-subtasks-electron.test.mjs scripts/craft-wave2-electron.test.mjs scripts/reasoning-effort-electron.test.mjs scripts/matter25-electron.test.mjs scripts/usage-quota-electron.test.mjs scripts/desktop-shell-retirement-electron.test.mjs",
+    "dev": "pnpm ipc:generate && pnpm --filter @peer-agent/protocol build && pnpm --filter @peer-agent/runtime-core build && pnpm --filter @peer-agent/runtime-sdk build && pnpm --filter @peer-agent/credential-helper build && pnpm --filter @peer-agent/conversation-store build && node ../../scripts/build-credential-helper.mjs --profile debug && node ../../scripts/build-peer-core.mjs --profile debug && concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5173 electron .\"",
+    "build": "pnpm ipc:check && pnpm --filter @peer-agent/protocol build && pnpm --filter @peer-agent/runtime-core build && pnpm --filter @peer-agent/runtime-sdk build && pnpm --filter @peer-agent/credential-helper build && pnpm --filter @peer-agent/conversation-store build && vite build && node scripts/verify-overlay-backdrop-filter.mjs",
+    "test": "pnpm ipc:check && node --test \"electron/main/**/*.test.mjs\" \"renderer/src/**/*.test.ts\" \"scripts/webview-keepalive-probe.test.mjs\" \"scripts/lab-process-identity.test.mjs\" \"scripts/lab-workspace-isolate.test.mjs\" \"scripts/lab-experiment-idle.test.mjs\" \"scripts/seed-bot-shell-home.test.mjs\" \"scripts/runtime-engine-rendering.test.mjs\" \"scripts/motion-capture.test.mjs\" \"scripts/bot-history-motion-checks.test.mjs\" \"electron/preload/*.test.mjs\" && node --test --test-concurrency=1 --test-timeout=60000 scripts/check-project-agent-i18n.test.mjs scripts/bot-cancel-fixture.test.mjs scripts/openui-sdk-policy.test.mjs && node --test --test-concurrency=1 --test-timeout=240000 scripts/interactive-renderer.test.mjs scripts/interactive-native.test.mjs scripts/interactive-workspace.test.mjs scripts/motion-capture-electron.test.mjs scripts/craft-wave0-electron.test.mjs scripts/craft-wave1-electron.test.mjs scripts/sidebar-subtasks-electron.test.mjs scripts/craft-wave2-electron.test.mjs scripts/reasoning-effort-electron.test.mjs scripts/matter25-electron.test.mjs scripts/usage-quota-electron.test.mjs scripts/desktop-shell-retirement-electron.test.mjs",
     "test:webview-probe": "node --test scripts/webview-keepalive-probe.test.mjs",
     "test:interactive-sdk": "node --test scripts/openui-sdk-policy.test.mjs",
     "test:interactive-renderer": "node --test scripts/interactive-renderer.test.mjs",
@@ -33,14 +33,12 @@
     "publish:stable": "bash scripts/publish.sh stable",
     "publish:beta": "bash scripts/publish.sh beta",
     "dev:lab": "node ../../scripts/build-credential-helper.mjs --profile debug && node ../../scripts/build-peer-core.mjs --profile debug && concurrently -k \"cross-env PEER_DEV_PORT=5273 vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5273 && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5273 PEER_AGENT_HOME=$HOME/.peer-agent-lab electron .\"",
-    "smoke:coordination": "node scripts/adr-143-coordination-electron.mjs",
     "smoke:bots": "node scripts/bot-shell-electron-smoke.mjs",
-    "perf:bots": "node scripts/perf-project-agent.mjs",
-    "perf:bots:live": "node scripts/perf-project-agent-real-model.mjs",
     "check:project-i18n": "node scripts/check-project-agent-i18n.mjs",
     "test:property": "node --test \"renderer/src/**/*.property.test.ts\""
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
     "@openuidev/react-lang": "1.0.0",
     "@peer-agent/conversation-store": "workspace:*",
     "@peer-agent/credential-helper": "workspace:*",
@@ -48,7 +46,6 @@
     "@peer-agent/interactive-content": "workspace:*",
     "@peer-agent/protocol": "workspace:*",
     "@peer-agent/runtime-core": "workspace:*",
-    "@peer-agent/runtime-node": "workspace:*",
     "@peer-agent/runtime-sdk": "workspace:*",
     "@peer-agent/system-context": "workspace:*",
     "@peer-agent/ui": "workspace:*",
@@ -63,6 +60,7 @@
     "react-dom": "^19.2.0",
     "thinking-orbs": "^0.3.1",
     "vite": "^7.2.4",
+    "ws": "^8.21.0",
     "yaml": "^2.9.0"
   },
   "devDependencies": {

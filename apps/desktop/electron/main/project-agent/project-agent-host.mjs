@@ -6,11 +6,11 @@ import {
   createBotAccessPolicyAuthority,
   createProjectInputDraftStore,
   readInputImageBlob,
-} from '@peer-agent/runtime-node/project-agent';
-import { createProjectRegistry } from '@peer-agent/runtime-node/providers';
-import { createInteractiveRuntime, createInteractiveTextReader } from '@peer-agent/runtime-node/interactive-results';
+} from '../host-runtime/project-agent.mjs';
+import { createProjectRegistry } from '../host-runtime/providers.mjs';
+import { createInteractiveRuntime, createInteractiveTextReader } from '../host-runtime/interactive-results.mjs';
 import { readStoredWorkHistory } from '@peer-agent/conversation-store/persisted-history';
-import { flushObligationLog } from '@peer-agent/runtime-node/obligation-log';
+import { flushObligationLog } from '../host-runtime/project-agent/obligation-log.mjs';
 import { defaultChromeEndpoint } from './chrome-endpoint-path.mjs';
 import { createProjectAgentApplicationService } from './project-agent-application-service.mjs';
 import { createEvidenceReader } from './evidence-reader.mjs';

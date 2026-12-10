@@ -1,7 +1,7 @@
 import { updateComputerUsePolicy } from './computer-use-hotkey.mjs';
 import { PARENT_COORDINATION_VERSION } from '@peer-agent/protocol';
 import { randomUUID } from 'node:crypto';
-import { runInteractiveValidation } from '@peer-agent/runtime-node/interactive-results';
+import { runInteractiveValidation } from './host-runtime/interactive-results.mjs';
 import {
   createRuntimeProjectionFromToolRegistry,
   createRuntimeToolRegistry,

@@ -731,8 +731,11 @@ function assertDesktopMainCompositionRootIsGoverned() {
     }
   }
 
-  const runtimeNodeFiles = collectFiles('packages/runtime-node/src', ['.ts', '.js', '.mjs']);
-  for (const filePath of runtimeNodeFiles) {
+  if (existsSync(path.join(repoRoot, 'packages/runtime-node'))) {
+    fail('packages/runtime-node is retired per ADR 133 and must not be recreated.');
+  }
+  const hostRuntimeFiles = collectFiles('apps/desktop/electron/main/host-runtime', ['.ts', '.js', '.mjs']);
+  for (const filePath of hostRuntimeFiles) {
     const content = readFileSync(filePath, 'utf8');
     if (/from\s+['"]electron['"]|require\(\s*['"]electron['"]\s*\)/.test(content)) {
       fail(`${relative(filePath)} must stay host-neutral and must not import Electron.`);

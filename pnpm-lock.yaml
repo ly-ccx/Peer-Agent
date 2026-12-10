@@ -26,6 +26,9 @@ importers:
 
   apps/desktop:
     dependencies:
+      '@modelcontextprotocol/sdk':
+        specifier: ^1.29.0
+        version: 1.29.0(zod@4.4.3)
       '@openuidev/react-lang':
         specifier: 1.0.0
         version: 1.0.0(@modelcontextprotocol/sdk@1.29.0(zod@4.4.3))(react-dom@19.2.7(react@19.2.7))(react@19.2.7)(zod@4.4.3)
@@ -47,9 +50,6 @@ importers:
       '@peer-agent/runtime-core':
         specifier: workspace:*
         version: link:../../packages/runtime-core
-      '@peer-agent/runtime-node':
-        specifier: workspace:*
-        version: link:../../packages/runtime-node
       '@peer-agent/runtime-sdk':
         specifier: workspace:*
         version: link:../../packages/runtime-sdk
@@ -92,6 +92,9 @@ importers:
       vite:
         specifier: ^7.2.4
         version: 7.3.5(@types/node@24.13.1)(jiti@2.7.0)(lightningcss@1.32.0)(yaml@2.9.0)
+      ws:
+        specifier: ^8.21.0
+        version: 8.21.0
       yaml:
         specifier: ^2.9.0
         version: 2.9.0
@@ -211,43 +214,6 @@ importers:
       ajv:
         specifier: 8.20.0
         version: 8.20.0
-
-  packages/runtime-node:
-    dependencies:
-      '@modelcontextprotocol/sdk':
-        specifier: ^1.29.0
-        version: 1.29.0(zod@4.4.3)
-      '@peer-agent/conversation-store':
-        specifier: workspace:*
-        version: link:../conversation-store
-      '@peer-agent/interactive-content':
-        specifier: workspace:*
-        version: link:../interactive-content
-      '@peer-agent/protocol':
-        specifier: workspace:*
-        version: link:../protocol
-      '@peer-agent/runtime-core':
-        specifier: workspace:*
-        version: link:../runtime-core
-      '@peer-agent/runtime-sdk':
-        specifier: workspace:*
-        version: link:../runtime-sdk
-      adm-zip:
-        specifier: ^0.5.17
-        version: 0.5.17
-      ws:
-        specifier: ^8.21.0
-        version: 8.21.0
-      yaml:
-        specifier: ^2.9.0
-        version: 2.9.0
-    devDependencies:
-      esbuild:
-        specifier: 0.27.7
-        version: 0.27.7
-      typescript:
-        specifier: ^5.9.3
-        version: 5.9.3
 
   packages/runtime-sdk:
     dependencies:
@@ -2015,9 +1981,6 @@ packages:
   jose@6.2.12:
     resolution: {integrity: sha512-9NiFmJEex0sy2Dk58j2UGBSHgUs2ypF9eZSu4L6vjOX3Dp96Sw1F3uL+H+D1sx02jZZdzUT0HgvCy59CuvXcWw==}
 
-  jose@6.2.3:
-    resolution: {integrity: sha512-YYVDInQKFJfR/xa3ojUTl8c2KoTwiL1R5Wg9YCydwH0x0B9grbzlg5HC7mMjCtUJjbQ/YnGEZIhI5tCgfTb4Hw==}
-
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
 
@@ -3298,7 +3261,7 @@ snapshots:
       express: 5.2.1
       express-rate-limit: 8.5.2(express@5.2.1)
       hono: 4.12.23
-      jose: 6.2.3
+      jose: 6.2.12
       json-schema-typed: 8.0.2
       pkce-challenge: 5.0.1
       raw-body: 3.0.2
@@ -4798,8 +4761,6 @@ snapshots:
       '@standard-schema/spec': 1.1.0
 
   jose@6.2.12: {}
-
-  jose@6.2.3: {}
 
   js-tokens@4.0.0: {}
 

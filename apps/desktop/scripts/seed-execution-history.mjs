@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync, openSync, writeSync, closeSync,
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createGoalPlanStore } from '@peer-agent/runtime-node';
+import { createGoalPlanStore } from '../electron/main/host-runtime/index.mjs';
 
 export const EXECUTION_HISTORY_SCALE = Object.freeze({ plans: 1100, sessions: 8, parentBytes: 9_500_000,
   childBytes: 46_300_000, journalBytes: 185_000_000, failures: 32, recoveryWorks: 200, deliveredWorks: 100 });

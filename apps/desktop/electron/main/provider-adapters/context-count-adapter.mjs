@@ -2,7 +2,7 @@ import {
   contextCountCapabilityForProvider,
   countAnthropicCanonicalRequest as countSharedAnthropicCanonicalRequest,
   countGeminiCanonicalRequest as countSharedGeminiCanonicalRequest,
-} from '@peer-agent/runtime-node';
+} from '../host-runtime/index.mjs';
 import { fetchWithConnectionRecovery } from '../provider-transports/recovering-fetch.mjs';
 
 export { contextCountCapabilityForProvider };

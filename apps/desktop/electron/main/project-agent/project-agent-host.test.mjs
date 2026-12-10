@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createConversationStore } from '../../../../../packages/conversation-store/src/index.mjs';
-import { createGoalPlanStore, createProjectRegistry } from '../../../../../packages/runtime-node/dist/index.js';
+import { createGoalPlanStore, createProjectRegistry } from '../host-runtime/index.mjs';
 import { registerDesktopProjectAgent } from './project-agent-host.mjs';
 
 test('registerDesktopProjectAgent converges onto Rust Core without booting a dormant Node Bot runner', async t => {

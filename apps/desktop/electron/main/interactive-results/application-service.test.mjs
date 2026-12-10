@@ -5,14 +5,14 @@ import path from 'node:path';
 import os from 'node:os';
 import test from 'node:test';
 import { validateDraft } from '@peer-agent/interactive-content';
-import { createInteractiveResultStore, createInteractiveStateStore, createInteractiveRetention, INTERACTIVE_RETENTION_SOURCES } from '@peer-agent/runtime-node/interactive-results';
+import { createInteractiveResultStore, createInteractiveStateStore, createInteractiveRetention, INTERACTIVE_RETENTION_SOURCES } from '../host-runtime/interactive-results.mjs';
 import { createDesktopInteractiveApplication } from './application-service.mjs';
 import { createResourceWindowController } from '../resource-window-controller.mjs';
 import { createTrustedWindowRegistry } from '../ipc/trusted-window-registry.mjs';
 import { getDesktopIpcPolicy } from '../../ipc/channels.mjs';
 import { createResourceFeedbackPreparation } from '../resource-feedback-preparation.mjs';
-import { createInteractiveFeedbackAdmission } from '../../../../../packages/runtime-node/src/interactive-results/feedback-admission.mjs';
-import { createProjectInputDraftStore } from '../../../../../packages/runtime-node/src/project-agent/input-draft-store.mjs';
+import { createInteractiveFeedbackAdmission } from '../host-runtime/interactive-results/feedback-admission.mjs';
+import { createProjectInputDraftStore } from '../host-runtime/project-agent/input-draft-store.mjs';
 
 const owner = { workspaceId: 'bot-a', conversationId: 'parent-a' }, location = 'https://app.local/index.html';
 const tick = () => new Promise(resolve => setImmediate(resolve));

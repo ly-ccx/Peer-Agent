@@ -5,7 +5,7 @@ import {
   fetchGrokQuota as fetchGrokQuotaShared,
   fetchProviderSubscriptionQuota as fetchProviderSubscriptionQuotaShared,
   supportsSubscriptionQuota,
-} from '@peer-agent/runtime-node';
+} from './host-runtime/index.mjs';
 
 import {
   getProviderCredentialErrorCode,

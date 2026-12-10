@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { lstat, mkdir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { createWorkPanelGitRead } from '@peer-agent/runtime-node/git-read';
+import { createWorkPanelGitRead } from '../host-runtime/git-read.mjs';
 import { presentWorkPanelGit, summarizeWorkPanelGit } from './work-panel-git-status.mjs';
 
 const REPO_LIMIT = 16;

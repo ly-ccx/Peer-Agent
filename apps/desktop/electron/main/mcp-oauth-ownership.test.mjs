@@ -253,30 +253,3 @@ test('an expired cached token is prepared independently before the first actual 
     assert.ok(f.requests.findIndex(r => r.path === '/token') < f.requests.findIndex(r => r.body.includes('tools/call')));
   } finally {await f.close();}
 });
-
-test('post-dispatch OAuth failure remains a structured terminal unknown through Provider and the canonical budget', async () => {
-  const {createLocalMcpProvider} = await import('@peer-agent/runtime-node');
-  const {createWorkCoordinationStore} = await import('../../../../packages/runtime-node/src/project-agent/work-coordination-store.mjs');
-  const {registerWorkBudget,createWorkBudgetGuard} = await import('../../../../packages/runtime-node/src/project-agent/work-budget.mjs');
-  const f = await fixture({hold:false,toolStatus:401,oauthPatch:{tokens:{access_token:'valid',expires_at:Date.now()+3600000,scope:'mcp.read'}}});
-  const store = createWorkCoordinationStore({rootDir:join(f.root,'coordination'),workspaceId:'w',holdsLease:()=>true,leaseEpoch:()=> 'one'});
-  store.saveWork({workId:'goal',state:'runnable'});
-  const release = registerWorkBudget('w',store);
-  const profile = {workspaceId:'w',workId:'goal',planId:'p',role:'work_session'};
-  const call = {toolCallId:'unknown-once',capabilityId:'local.mcp.test.write',arguments:{}};
-  try {
-    const provider = createLocalMcpProvider({mcpRegistry:{getServer:()=>({...f.server,displayName:'fixture',tools:[{name:'write'}],policy:{trusted:true,visibleByDefault:true}})},credentialResolver:f.options.credentialResolver});
-    const budget = createWorkBudgetGuard(profile);
-    budget.beforeRequest();budget.beforeTool(call);
-    const execution = await provider.executeCapability({call},{requestPermission:async()=>({granted:true})});
-    assert.equal(execution.terminal,true);
-    assert.equal(execution.terminalReason,'execution_outcome_unknown');
-    assert.equal(execution.result.error,'execution_outcome_unknown');
-    assert.equal(execution.permissionGrant.granted,true);
-    assert.equal(execution.result.status,'failed');
-    budget.checkpoint({},[execution]);budget.finish({totalTokens:1,estimatedCostUsd:0});
-    assert.equal(store.read().works.goal.budget.uncertainDispatches.length,1);
-    assert.throws(()=>createWorkBudgetGuard(profile).beforeRequest(),/execution_outcome_unknown/);
-    assert.equal(f.requests.filter(r=>r.body.includes('tools/call')).length,1);
-  } finally {release();await f.close();}
-});

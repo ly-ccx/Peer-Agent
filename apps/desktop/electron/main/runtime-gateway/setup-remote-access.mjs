@@ -31,12 +31,12 @@ import {
   isRemoteWorkspaceId,
   readRemoteAliases,
   startRemoteDeviceConnector,
-} from '@peer-agent/runtime-node';
+} from '../host-runtime/index.mjs';
 import { createRemoteGoalReader } from './remote-goal-read.mjs';
 import { createRemoteIdentityStore } from './remote-identity-keychain.mjs';
 import {mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
-import {createRemoteReceiptStore} from '@peer-agent/runtime-node';
+import {createRemoteReceiptStore} from '../host-runtime/index.mjs';
 import {createRemoteProjectAccess} from './remote-project-access.mjs';
 import {normalizeRemoteSettings} from './remote-access-controller.mjs';
 

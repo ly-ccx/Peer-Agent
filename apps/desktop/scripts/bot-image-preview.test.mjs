@@ -68,7 +68,7 @@ function writeMain(dir, state) {
     import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import path from 'node:path';
     import { createConversationStore } from ${url('../../packages/conversation-store/src/index.mjs')};
-    import { createInputQueue } from ${url('../../packages/runtime-node/src/project-agent/input-queue.mjs')};
+    import { createInputQueue } from ${url('../electron/main/host-runtime/project-agent/input-queue.mjs')};
     import { createProjectAgentApplicationService } from ${url('electron/main/project-agent/project-agent-application-service.mjs')};
     import { createProjectAgentIpcRegistrations } from ${url('electron/main/ipc/register-project-agent-ipc.mjs')};
     const state = ${JSON.stringify(state)}, workspaceId = ${JSON.stringify(workspaceId)};

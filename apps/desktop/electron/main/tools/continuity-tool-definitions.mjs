@@ -1,4 +1,4 @@
-import { CONTINUITY_TOOL_SPECS, WORKING_CONTEXT_DESCRIPTION } from '@peer-agent/runtime-node/project-agent';
+import { CONTINUITY_TOOL_SPECS, WORKING_CONTEXT_DESCRIPTION } from '../host-runtime/project-agent.mjs';
 
 export const CONTINUITY_TOOL_DEFINITIONS = CONTINUITY_TOOL_SPECS.map(spec => ({
   name: spec.name, capabilityId: spec.capabilityId, inputSchema: spec.inputSchema,

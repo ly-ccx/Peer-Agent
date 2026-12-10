@@ -48,7 +48,6 @@ const REPORT_DIR = path.join(DEFAULT_LAB_HOME, 'experiments');
 const FINGERPRINT_PATHS = [
   'apps/desktop/dist',
   'apps/desktop/electron/main',
-  'packages/runtime-node/dist',
 ];
 
 function git(args) {

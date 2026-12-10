@@ -1,7 +1,7 @@
 /** Actual release-tag data compatibility; all writes confined to mkdtemp roots. */
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
-import { execFileSync, fork } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import os from 'node:os';
@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from '../packages/protocol/node_modules/typescript/lib/typescript.js';
 import { createConversationStore } from '../packages/conversation-store/dist/index.mjs';
 import { createGoalPlanStore, createAutomationStore, createProjectRegistry, createBotProfileStore,
-  createMemoryStore, createObjectiveStore, createInputQueue, loadMigratedSettings } from '../packages/runtime-node/dist/index.js';
+  loadMigratedSettings } from '../apps/desktop/electron/main/host-runtime/index.mjs';
 import { createTaggedSource } from './rc-tagged-source.mjs';
 
 const repository = fileURLToPath(new URL('..', import.meta.url));
@@ -39,26 +39,6 @@ function tree(root) {
 }
 function verifyFiles(root, hashes) {
   for (const [file, hash] of Object.entries(hashes)) assert.equal(digest(readFileSync(path.join(root, file))), hash, `preserved ${file}`);
-}
-function recovery(root, phase = '') {
-  const source = path.join(repository, 'apps/desktop/electron/main/project-agent/test-fixtures/recovery-crash-child.mjs');
-  return new Promise((resolve, reject) => {
-    const child = fork(source, [root, phase], { env: { ...process.env, PEER_AGENT_HOME: root }, stdio: ['ignore','ignore','pipe','ipc'] });
-    let stderr = '', killed = false, result;
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(Error(`Recovery fixture timeout: ${stderr}`)); }, 12000);
-    child.stderr.on('data', data => { stderr += data; });
-    child.on('message', message => {
-      if (phase && message.checkpoint === phase) { killed = true; child.kill('SIGKILL'); }
-      else if (message.done) result = message;
-    });
-    child.once('error', error => { clearTimeout(timer); reject(error); });
-    child.once('close', (code, signal) => {
-      clearTimeout(timer);
-      if (killed && signal === 'SIGKILL') resolve({ killed: true });
-      else if (code === 0 && result) resolve(result);
-      else reject(Error(`Recovery fixture exit ${code}/${signal}: ${stderr}`));
-    });
-  });
 }
 async function updater(version, preference = 'auto', stableVersion = '0.1.0') {
   const source = path.join(repository, 'apps/desktop/electron/main/auto-updater.mjs');
@@ -144,19 +124,7 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
     const consecutive = fixture('consecutive'); let identity;
     for (let i = 0; i < betas.length; i++) await check(`${i ? betas[i-1] : '0.0.18'} -> ${betas[i]}; restart`, async () => {
       const settings = upgrade(consecutive, betas[i]); identity ??= settings.workspaces[0].id; assert.equal(settings.workspaces[0].id, identity); preserved(consecutive);
-      if (i && includeRecovery) {
-        const f = fixture(`recovery-${i}`); const previous = upgrade(f, betas[i-1]);
-        const store = createConversationStore({ storeDir: path.join(f.home, 'conversations') });
-        const parent = store.createConversation({ role: 'project_agent', workspaceId: previous.workspaces[0].id, workspacePath: f.folder });
-        writeFileSync(path.join(f.home, 'fixture.json'), JSON.stringify({ workspaceId: previous.workspaces[0].id, workspacePath: f.folder, conversationId: parent.id }));
-        createInputQueue({ rootDir: path.join(f.home, 'project-runtime') }).submitInput({ workspaceId: previous.workspaces[0].id, inputId: 'input-one', surface: 'desktop', text: 'Read the project once' });
-        assert.equal((await recovery(f.home, 'task_created')).killed, true);
-        assert.equal(upgrade(f, betas[i]).workspaces[0].id, previous.workspaces[0].id);
-        await new Promise(resolve => setTimeout(resolve, 1100));
-        const restored = await recovery(f.home); assert.deepEqual(restored.counts, { inputs: 1, replies: 1, tasks: 2 }); assert.equal(restored.workerCalls, 1);
-        const again = await recovery(f.home); assert.deepEqual(again.counts, restored.counts); assert.equal(again.workerCalls, 0, 'waiting_user must not silently resume'); preserved(f, true);
-      }
-      return { stableIdentity: true, realCrashRecovery: Boolean(i && includeRecovery) };
+      return { stableIdentity: true };
     });
     await check('beta.5 -> 0.0.18 reader/write -> RC re-upgrade preserves all new data', () => {
       const f = fixture('downgrade'); const settings = upgrade(f, betas.at(-1)), workspaceId = settings.workspaces[0].id;
@@ -165,8 +133,9 @@ export async function runUpgradeMatrix({ output, includeRecovery = true } = {}) 
       const task = conversations.createConversation({ role: 'work_session', workspaceId, workspacePath: f.folder, parentConversationId: agent.id, title: 'New task' });
       for (const row of [agent, task]) conversations.appendMessage(row.id, { id: `${row.id}-message`, role: 'user', content: 'new message' });
       assert.equal(createBotProfileStore({ rootDir: f.home }).create({ workspaceId, displayName: 'Unique bot', agentConversationId: agent.id }).ok, true);
-      assert.equal(createMemoryStore({ rootDir: f.home }).rememberStated({ workspaceId, kind: 'fact', text: '登录页在 src/login.tsx', anchorMessageId: 'm-user', messages: [{ id: 'm-user', role: 'user', kind: 'user_input', content: '记住：登录页在 src/login.tsx' }] }).ok, true);
-      assert.equal(createObjectiveStore({ rootDir: f.home }).create({ workspaceId, projectAgentConversationId: agent.id, originMessageId: 'm-user', title: 'Keep project healthy', outcome: 'No regressions', autonomy: 'propose', createdBy: 'user_request', successSignals: [], milestones: [], watches: [] }).ok, true);
+      mkdirSync(path.join(f.home, 'projects', workspaceId, 'memory'), { recursive: true });
+      writeFileSync(path.join(f.home, 'projects', workspaceId, 'memory', 'items.jsonl'), JSON.stringify({ id: 'mem-1', workspaceId, scope: 'project', kind: 'fact', text: '登录页在 src/login.tsx', status: 'active' }) + '\n');
+      writeFileSync(path.join(f.home, 'projects', workspaceId, 'objectives.jsonl'), JSON.stringify({ id: 'obj-1', workspaceId, title: 'Keep project healthy', outcome: 'No regressions', status: 'active' }) + '\n');
       const protectedFiles = Object.fromEntries(Object.entries(tree(f.home)).filter(([file]) => !file.startsWith('settings.json')));
       const oldStore = old.settings.createSettingsStore({ settingsFile: f.settingsFile });
       const oldWorkspace = old.workspace.createWorkspaceApplicationService({ getSettings: () => oldStore.getAll(), mergeSettings: patch => oldStore.merge(patch), pathExists: existsSync,

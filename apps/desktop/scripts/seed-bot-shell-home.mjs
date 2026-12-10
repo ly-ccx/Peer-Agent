@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createProjectRegistry, createBotLifecycle, createMemoryStore } from '@peer-agent/runtime-node';
+import { createProjectRegistry, createBotLifecycle } from '../electron/main/host-runtime/index.mjs';
 
 export const RC_SCALE = Object.freeze({ bots: 200, messages: 10_000, inboxEvents: 100_000, memories: 10_000 });
 
@@ -96,8 +96,7 @@ export function seedBotShellHome({ home, projectRoot = null, scale = RC_SCALE } 
   const at = new Date().toISOString();
   const registry = createProjectRegistry({ filePath: path.join(home, 'projects/registry.json') });
   const conversations = createConversationStore({ storeDir: path.join(home, 'conversations') });
-  const memories = createMemoryStore({ rootDir: home });
-  const lifecycle = createBotLifecycle({ rootDir: home, registry, conversationStore: conversations, memoryStore: memories });
+  const lifecycle = createBotLifecycle({ rootDir: home, registry, conversationStore: conversations });
   const bots = [];
   for (let i = 0; i < scale.bots; i++) {
     const folder = path.join(projectRoot, `project-${String(i).padStart(3, '0')}`);

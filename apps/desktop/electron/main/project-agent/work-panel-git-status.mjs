@@ -1,6 +1,6 @@
 import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { createWorkPanelGitRead } from '@peer-agent/runtime-node/git-read';
+import { createWorkPanelGitRead } from '../host-runtime/git-read.mjs';
 
 const ENTRY_LIMIT = 50;
 const conflictCodes = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);

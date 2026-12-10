@@ -1,1 +1,1 @@
-export { conversationPrefersWorktree, preparePlanExecutionWorkspace } from '@peer-agent/runtime-node';
+export { conversationPrefersWorktree, preparePlanExecutionWorkspace } from './host-runtime/index.mjs';

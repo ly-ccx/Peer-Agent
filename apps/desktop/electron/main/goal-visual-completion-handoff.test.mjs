@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { decideIntakeConvergence } from '../../../../packages/runtime-node/src/goal-intake-convergence.mjs';
+import { decideIntakeConvergence } from './host-runtime/goal-intake-convergence.mjs';
 import { createGoalVisualCompletionHandoff } from './goal-visual-completion-handoff.mjs';
 
 const done = { terminalStatus: 'done' };

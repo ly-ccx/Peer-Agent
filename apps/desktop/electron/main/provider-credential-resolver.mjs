@@ -1,4 +1,4 @@
-import { retiredModelConfigCode } from '@peer-agent/runtime-node/storage';
+import { retiredModelConfigCode } from './host-runtime/storage.mjs';
 import { ensureFreshTokens } from './llm-oauth/openai-oauth.mjs';
 import { ensureFreshGrokTokens } from './llm-oauth/grok-oauth.mjs';
 

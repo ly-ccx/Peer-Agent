@@ -122,11 +122,22 @@ test('UnifiedRuntimeModelCapsule renders without lock/handoff chrome and switche
   const compiled = ts.transpileModule(readFileSync(new URL('./UnifiedRuntimeModelCapsule.tsx', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText;
+  let openStateIntercepted = false;
+  const reactWithOpen = {
+    ...react,
+    useState<T>(initial: T | (() => T)) {
+      if (!openStateIntercepted && initial === false) {
+        openStateIntercepted = true;
+        return react.useState(true as unknown as T);
+      }
+      return react.useState(initial);
+    },
+  };
   runInNewContext(compiled, {
     exports,
     document: { body: {} },
     require(id: string) {
-      if (id === 'react') return react;
+      if (id === 'react') return reactWithOpen;
       if (id === 'react/jsx-runtime') return jsxRuntime;
       if (id === 'react-dom') return { createPortal: (node: ReactNode) => { portalTree = node; return node; } };
       if (id.endsWith('.css')) return {};

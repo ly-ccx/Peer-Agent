@@ -1,1 +1,1 @@
-export { createProviderStreamTrace } from '@peer-agent/runtime-node/providers';
+export { createProviderStreamTrace } from '../host-runtime/providers.mjs';

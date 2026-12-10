@@ -4,22 +4,13 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createConversationStore, projectConversationHistory } from '../../../../../packages/conversation-store/src/index.mjs';
+import { createConversationStore } from '../../../../../packages/conversation-store/src/index.mjs';
+import { projectConversationHistory } from '@peer-agent/runtime-core';
 import { selectionTextHash } from '../../../../../packages/conversation-store/src/selection-reference.mjs';
 import { createSelectionIpcRegistrations } from './register-selection-ipc.mjs';
 import { createCatalogIpcMain } from './catalog-ipc-main.mjs';
 import { createTrustedWindowRegistry } from './trusted-window-registry.mjs';
-
-function appendSelectionQuote(existing, reference) {
-  return [...existing, {
-    id: `selection-quote-${reference.messageId}`,
-    name: 'selection-quote',
-    kind: 'text',
-    mimeType: 'text/plain',
-    size: reference.exactText.length,
-    selectionReference: reference,
-  }];
-}
+import { appendSelectionQuote } from '../../../renderer/src/chat/state/composerQuote.ts';
 
 function toApiMessages(messages) {
   return projectConversationHistory(messages).messages;

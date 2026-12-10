@@ -7,8 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createProjectRegistry } from '@peer-agent/runtime-node/providers';
-import { createGoalPlanStore, readModelConfigFile } from '@peer-agent/runtime-node/storage';
+import { createProjectRegistry } from './host-runtime/providers.mjs';
+import { createGoalPlanStore, readModelConfigFile } from './host-runtime/storage.mjs';
 
 import {
   modelApiKeyCredentialKey,

@@ -3,4 +3,4 @@ export {
   createFailedClientToolResult,
   createPermissionGrant,
   nowIso,
-} from '@peer-agent/runtime-node';
+} from '../host-runtime/index.mjs';

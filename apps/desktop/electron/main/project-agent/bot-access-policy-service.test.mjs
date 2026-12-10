@@ -45,7 +45,7 @@ test('approval decisions delegate exclusively to Rust Core authority and reject 
   service.dispose();
 
   const unavailable = createProjectAgentApplicationService({ enabled: () => true });
-  assert.equal((await unavailable.decideApproval({ workspaceId: 'a', approvalId: 'old-tool', decision: 'approve' })).code, 'RUNTIME_UNAVAILABLE');
+  assert.equal((await unavailable.decideApproval({ workspaceId: 'a', approvalId: 'old-tool', decision: 'approve' })).code, 'HOST_OFFLINE');
   unavailable.dispose();
 });
 

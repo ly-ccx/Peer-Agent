@@ -3,7 +3,7 @@ import { readFileRevision } from './file-revision.mjs';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { loadMigratedSettings, normalizeProjectAgentSettings, SETTINGS_MIGRATIONS } from '@peer-agent/runtime-node';
+import { loadMigratedSettings, normalizeProjectAgentSettings, SETTINGS_MIGRATIONS } from './host-runtime/index.mjs';
 import { pathOf } from './data-store.mjs';
 
 /**

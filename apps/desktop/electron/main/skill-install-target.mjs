@@ -1,6 +1,6 @@
 import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { createBotProfileStore, createProjectRegistry, isRemoteWorkspaceId } from '@peer-agent/runtime-node';
+import { createBotProfileStore, createProjectRegistry, isRemoteWorkspaceId } from './host-runtime/index.mjs';
 
 function workspacePath(value) {
   if (typeof value !== 'string' || !value.trim()) return null;

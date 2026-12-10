@@ -1,1 +1,1 @@
-export { resolveGoalSitePath, createGoalWorktreeAdapter } from '@peer-agent/runtime-node';
+export { resolveGoalSitePath, createGoalWorktreeAdapter } from './host-runtime/index.mjs';

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync, statSync } from 'node:fs';
 import path from 'node:path';
-import { createApprovalStore, digestApprovalArgs } from '../../../packages/runtime-node/src/project-agent/approval-store.mjs';
-import { projectCards } from '../../../packages/runtime-node/src/project-agent/card-projection.mjs';
+import { createApprovalStore, digestApprovalArgs } from '../electron/main/host-runtime/project-agent/approval-store.mjs';
+import { projectCards } from '../electron/main/host-runtime/project-agent/card-projection.mjs';
 import { checkConversationTypography } from './bot-conversation-typography-checks.mjs';
 
 /** Production approval card/IPC/storage; synthetic pictures, no cloud model. */

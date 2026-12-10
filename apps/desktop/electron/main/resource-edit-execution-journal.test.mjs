@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, writeFileSync, readFileSync, rmSync } from '
 import path from 'node:path';
 import os from 'node:os';
 import { RESOURCE_FILE_REPLACE_PROVIDER as providerId } from '@peer-agent/protocol';
-import { createResourceEditStorage } from '../../../../packages/runtime-node/src/project-agent/resource-edit-storage.mjs';
+import { createResourceEditStorage } from './host-runtime/project-agent/resource-edit-storage.mjs';
 import { createResourceEditRuntime } from './resource-edit-runtime.mjs';
 import { createResourceEditExecutionJournal } from './resource-edit-execution-journal.mjs';
 const hash = value => `sha256:${createHash('sha256').update(value).digest('hex')}`;

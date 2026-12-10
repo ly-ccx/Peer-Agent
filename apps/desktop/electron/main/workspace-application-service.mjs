@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { createProjectRegistry, pathOf } from '@peer-agent/runtime-node';
+import { createProjectRegistry, pathOf } from './host-runtime/index.mjs';
 
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);

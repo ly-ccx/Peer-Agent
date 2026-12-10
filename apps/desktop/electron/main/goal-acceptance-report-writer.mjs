@@ -7,7 +7,7 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { buildGoalAcceptanceReport, getDataHome } from '@peer-agent/runtime-node';
+import { buildGoalAcceptanceReport, getDataHome } from './host-runtime/index.mjs';
 
 export function createGoalAcceptanceReportWriter({
   goalPlanStore,

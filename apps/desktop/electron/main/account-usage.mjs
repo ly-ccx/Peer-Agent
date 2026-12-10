@@ -1,4 +1,4 @@
-import { createAccountUsageAdapters } from '@peer-agent/runtime-node';
+import { createAccountUsageAdapters } from './host-runtime/index.mjs';
 import { fetchProviderSubscriptionQuota, supportsSubscriptionQuota } from './subscription-quota.mjs';
 import { resolveProviderCredential } from './provider-credential-resolver.mjs';
 import { createUsageRequestLog } from './usage-request-log.mjs';

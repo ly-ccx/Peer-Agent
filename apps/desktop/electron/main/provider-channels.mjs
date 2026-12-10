@@ -1,6 +1,6 @@
 import { isModelReasoningEffort, sortReasoningEfforts } from '@peer-agent/protocol';
-import { retiredModelConfigCode } from '@peer-agent/runtime-node/storage';
-import { resolveOpenCodeGoWire, resolveOpenCodeGoBaseUrl, GROK_SUBSCRIPTION_BASE_URL, GROK_SUBSCRIPTION_HEADERS } from '@peer-agent/runtime-node';
+import { retiredModelConfigCode } from './host-runtime/storage.mjs';
+import { resolveOpenCodeGoWire, resolveOpenCodeGoBaseUrl, GROK_SUBSCRIPTION_BASE_URL, GROK_SUBSCRIPTION_HEADERS } from './host-runtime/index.mjs';
 import { randomUUID } from 'node:crypto';
 
 import { buildClaudeCliIdentityHeaders } from './provider-adapters/anthropic-cli-identity.mjs';

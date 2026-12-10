@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createExecutionScheduler } from '@peer-agent/runtime-node/project-agent';
+import { createExecutionScheduler } from '../host-runtime/project-agent.mjs';
 import { createBotGitService } from './bot-git-service.mjs';
 
 function fixture(t) {

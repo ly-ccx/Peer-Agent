@@ -4,14 +4,13 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync,
 import os from 'node:os';
 import path from 'node:path';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createBotDirectory, createMemoryStore, createProjectInbox, createProjectRegistry, createGoalPlanStore, createSessionSupervisor } from '@peer-agent/runtime-node';
+import { createBotDirectory, createProjectRegistry, createGoalPlanStore } from '../electron/main/host-runtime/index.mjs';
 import { assertIsolatedHome, seedBotShellHome, RC_SCALE } from './seed-bot-shell-home.mjs';
 import { seedExecutionHistory, EXECUTION_HISTORY_SCALE } from './seed-execution-history.mjs';
 import { seedExecutionWorkload } from './seed-execution-workload.mjs';
 import { seedHistoryFixtures, refreshHistoryFixtureDates } from './bot-history-motion-checks.mjs';
 import { presentHistory } from '../renderer/src/project-agent/state/historyPresentation.ts';
 import { execFileSync } from 'node:child_process';
-import { reduceCoordination } from '../../../packages/runtime-node/src/project-agent/work-coordination.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'peer-rc-seed-test-'));
@@ -51,18 +50,24 @@ test('execution history represents cancelled real-shaped sessions and refuses a 
   assert.throws(() => seedExecutionHistory({ home: os.homedir(), bot }));
   const result = seedExecutionHistory({ home, bot, scale: { plans: 16, sessions: 8, parentBytes: 20000, childBytes: 20000, journalBytes: 20000, failures: 8, recoveryWorks: 20, deliveredWorks: 10 } });
   assert.equal(result.actualPlans, 16);
-  const state = readFileSync(path.join(home, 'project-runtime', bot.workspaceId, 'coordination.jsonl'), 'utf8')
-    .trim().split('\n').map(line=>JSON.parse(line)).reduce(reduceCoordination, undefined);
-  assert.equal(Object.keys(state.works).length, 20);
-  assert.equal(Object.values(state.works).filter(work => work.state === 'delivered').length, 10);
-  assert.equal(Object.values(state.deliveries).filter(row => row.state === 'delivered').length, 10);
+  const coordLines = readFileSync(path.join(home, 'project-runtime', bot.workspaceId, 'coordination.jsonl'), 'utf8')
+    .trim().split('\n').map(line => JSON.parse(line));
+  const worksById = new Map();
+  const deliveredIds = new Set();
+  for (const row of coordLines) {
+    if (row.kind === 'work' && row.work?.workId) worksById.set(row.work.workId, row.work);
+    if (row.kind === 'reply_delivered' && row.messageId) deliveredIds.add(row.messageId);
+  }
+  assert.equal(worksById.size, 20);
+  assert.equal([...worksById.values()].filter(work => work.state === 'delivered').length, 10);
+  assert.equal(deliveredIds.size, 10);
   const turns = createConversationStore({storeDir:path.join(home,'conversations')}).getPersistedConversationHistory(bot.conversationId).messages.filter(row=>row.kind==='agent_turn');
   assert.ok(turns.length && turns.every(row=>row.turnId===row.id));
   assert.equal(EXECUTION_HISTORY_SCALE.recoveryWorks, 200);
-  const supervisor = createSessionSupervisor({ conversationStore: createConversationStore({ storeDir: path.join(home, 'conversations') }),
-    goalPlanStore: createGoalPlanStore({ storeDir: path.join(home, 'goal-plans') }), deferRecovery: true, canManageWorkspace: () => false });
-  const sessions = supervisor.sessionsForProject(bot.workspaceId);
-  assert.equal(sessions.length, 8); assert.ok(sessions.every(row => row.status === 'cancelled'));
+  const goalPlans = createGoalPlanStore({ storeDir: path.join(home, 'goal-plans') });
+  const planMetas = readFileSync(path.join(home, 'goal-plans', 'index.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const delegatedPlans = planMetas.map(meta => goalPlans.getPlan(meta.planId)).filter(plan => plan?.delegationOrigin?.workspaceId === bot.workspaceId);
+  assert.equal(delegatedPlans.length, 8); assert.ok(delegatedPlans.every(plan => plan.status === 'cancelled'));
   assert.equal(EXECUTION_HISTORY_SCALE.plans, 1100);
   assert.ok(EXECUTION_HISTORY_SCALE.childBytes >= 46_300_000 && EXECUTION_HISTORY_SCALE.journalBytes >= 185_000_000);
 });
@@ -88,9 +93,10 @@ test('scaled fixture is accepted by production bot, conversation, inbox and memo
   const directory = createBotDirectory({ rootDir: home, registry, readMessages });
   assert.equal(directory.list().length, scale.bots);
   assert.equal(result.bots.reduce((n, b) => n + readMessages(b.conversationId).length, 0), scale.messages);
-  assert.equal(createMemoryStore({ rootDir: home }).list({ workspaceId: result.bots[0].workspaceId }).length, scale.memories);
-  const inbox = createProjectInbox({ rootDir: path.join(home, 'project-runtime') });
-  assert.equal(inbox.cursor(result.bots[0].workspaceId).seq, scale.inboxEvents);
+  const memoryLines = readFileSync(path.join(home, 'projects', result.bots[0].workspaceId, 'memory', 'items.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(memoryLines.length, scale.memories);
+  const cursor = JSON.parse(readFileSync(path.join(home, 'project-runtime', result.bots[0].workspaceId, 'inbox-cursor.json'), 'utf8'));
+  assert.equal(cursor.seq, scale.inboxEvents);
   const lines = readFileSync(path.join(home, 'project-runtime', result.bots[0].workspaceId, 'inbox.jsonl'), 'utf8').trim().split('\n');
   assert.equal(lines.length, scale.inboxEvents);
   assert.equal(JSON.parse(lines.at(-1)).seq, scale.inboxEvents);

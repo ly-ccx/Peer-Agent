@@ -29,7 +29,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import os from 'node:os';
 const execFileAsync = promisify(execFile);
-import { resolveRoleRoute } from '@peer-agent/runtime-node/models';
+import { resolveRoleRoute } from './host-runtime/models.mjs';
 import { createUsageRequestLog } from './usage-request-log.mjs';
 import { startOfLocalDayMs, sumRoleSpendUsd } from './usage-stats.mjs';
 import { createCapabilityRegistry } from './capability-registry.mjs';
@@ -120,7 +120,7 @@ import {
   createApprovalStore,
   createHostLease,
   listBotWorkspaceIds
-} from "@peer-agent/runtime-node/storage";
+} from "./host-runtime/storage.mjs";
 import {
   resolveWorkspaceHead,
   decideIntakeConvergence,
@@ -131,15 +131,15 @@ import {
   shouldRearmFailedGoalPlanFromChange,
   shouldResumeGoalRunnerAfterUserDecision,
   shouldRecoverAcceptedGoalRunnerOnConversationOpen
-} from "@peer-agent/runtime-node/project-agent";
+} from "./host-runtime/project-agent.mjs";
 import {
   removeConversationToolArtifacts
-} from "@peer-agent/runtime-node/providers";
+} from "./host-runtime/providers.mjs";
 import {
   createResourceEditStorage,
   createBotProfileStore,
   createBotAccessPolicyAuthority
-} from "@peer-agent/runtime-node/project-agent";
+} from "./host-runtime/project-agent.mjs";
 import {
   createContextAccountingCompactionPipeline,
   createRestoredObservedContextAccountingSnapshot,

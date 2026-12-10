@@ -146,7 +146,7 @@ function emitConnectionRecovery(webContents, payload) {
 }
 
 import { observeVisualTransportAttempt } from './visual-request-context.mjs';
-import { grokSubscriptionTransport } from '@peer-agent/runtime-node';
+import { grokSubscriptionTransport } from '../host-runtime/index.mjs';
 import { dispatchProviderRequest, hasManagedProviderRequest,
   providerRequestDispatchIndex } from './provider-request-recovery.mjs';
 

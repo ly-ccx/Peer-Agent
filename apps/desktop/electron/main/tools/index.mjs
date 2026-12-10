@@ -6,7 +6,7 @@ import { LEGACY_LOCAL_TOOL_DEFINITIONS } from './legacy-local-tool-definitions.m
 import {
   LOCAL_IMAGE_TOOL_DEFINITIONS,
   LOCAL_GIT_TOOL_DEFINITIONS
-} from "@peer-agent/runtime-node/providers";
+} from "../host-runtime/providers.mjs";
 import { createMcpToolDefinitionsFromRegistry } from './mcp-tool-definitions.mjs';
 import { createSkillToolDefinitionsFromStore } from './skill-tool-definitions.mjs';
 import { DELEGATION_TOOL_DEFINITIONS } from './delegation-tool-definitions.mjs';
@@ -30,7 +30,7 @@ import {
 } from './runtime-projection-tool-materializer.mjs';
 import { createToolRegistry } from './tool-registry.mjs';
 import { desktopInteractiveToolDefinitions } from '../interactive-results/runtime-port.mjs';
-import { admitInteractiveToolSet } from '@peer-agent/runtime-node/interactive-results';
+import { admitInteractiveToolSet } from '../host-runtime/interactive-results.mjs';
 
 export { TOOL_NAMES } from './legacy-local-tool-definitions.mjs';
 export { createToolRegistry } from './tool-registry.mjs';
@@ -79,10 +79,39 @@ export function createRuntimeToolRegistry({ mcpRegistry, skillStore, turnProfile
   });
 }
 
+import { INTERACTIVE_INSPECT_CAPABILITY, INTERACTIVE_PUBLISH_CAPABILITY } from '@peer-agent/protocol';
 import { isSelectionDiscussion } from '../selection-background-context.mjs';
-import {
-  readOnlyWorkCapabilityAllowed
-} from "@peer-agent/runtime-node/project-agent";
+import { interactiveRoleAllows } from '../host-runtime/interactive-results.mjs';
+
+const WRITE_CAPABILITIES = new Set(['local.file.write', 'local.file.edit', 'local.shell.exec']);
+const WRITE_KINDS = new Set(['file-write', 'shell']);
+const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'bash']);
+const READ_ONLY_CAPABILITIES = new Set([
+  ...CONTINUITY_TOOL_DEFINITIONS.map((t) => t.runtime?.executorCapabilityId || t.capabilityId).filter(Boolean),
+  'local.file.read', 'local.file.list', 'local.file.search', 'local.search.aggregate', 'local.image.read',
+  'local.git.query',
+  INTERACTIVE_INSPECT_CAPABILITY,
+  'local.goal.get_plan', 'local.goal.update_task', 'local.goal.revise_plan',
+  'local.goal.record_evidence', 'local.interaction.request_user_input',
+  'local.goal.explore',
+  'local.delegation.send_agent_message',
+]);
+
+function readOnlyWorkCapabilityAllowed(action = {}, requiredCapabilities = undefined) {
+  const capabilityId = typeof action.capabilityId === 'string' ? action.capabilityId : '';
+  const permissionKind = typeof action.permissionKind === 'string' ? action.permissionKind : '';
+  const toolName = typeof action.toolName === 'string'
+    ? action.toolName
+    : (typeof action.name === 'string' ? action.name : '');
+  const writing = WRITE_CAPABILITIES.has(capabilityId)
+    || WRITE_KINDS.has(permissionKind)
+    || WRITE_TOOLS.has(toolName);
+  const reading = READ_ONLY_CAPABILITIES.has(capabilityId) || capabilityId.startsWith('local.skill.')
+    || (capabilityId.startsWith('local.mcp.') && ['L0_inert', 'L1_local_read'].includes(action.riskLevel));
+  const internalPublication = capabilityId === INTERACTIVE_PUBLISH_CAPABILITY
+    && (action.riskLevel === undefined || ['L2_local_write', 'L2_low_write'].includes(action.riskLevel));
+  return !writing && (reading || internalPublication) && interactiveRoleAllows(capabilityId, action.turnProfile, requiredCapabilities);
+}
 
 function excludeCapabilityPrefixes(value) {
   if (!Array.isArray(value)) return [];

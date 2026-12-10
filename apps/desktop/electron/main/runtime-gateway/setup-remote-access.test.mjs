@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createProjectRegistry } from '@peer-agent/runtime-node';
+import { createProjectRegistry } from '../host-runtime/index.mjs';
 import { setupRemoteAccess, readRemoteAccessSummary } from './setup-remote-access.mjs';
 
 /** Each case gets a real (empty) data dir so the binding SQLite can open. */

@@ -3,7 +3,7 @@ import electron from 'electron';
 import { createPredictionCredentialResolver } from './input-prediction/credential-resolver.mjs';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { modelReasoningLevels } from '@peer-agent/protocol';
-import { readModelConfigFile, replaceModelConfigFile, withModelConfigLock, modelConfigBinding, retiredModelConfigCode } from '@peer-agent/runtime-node/storage';
+import { readModelConfigFile, replaceModelConfigFile, withModelConfigLock, modelConfigBinding, retiredModelConfigCode } from './host-runtime/storage.mjs';
 import {
   modelApiKeyCredentialKey,
   modelOauthCredentialKey,

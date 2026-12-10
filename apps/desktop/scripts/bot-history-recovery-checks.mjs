@@ -3,9 +3,7 @@ import { appendFileSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createGoalPlanStore } from '@peer-agent/runtime-node';
-import { createWorkCoordinationStore } from '../../../packages/runtime-node/src/project-agent/work-coordination-store.mjs';
-import { readRecoveredCoordination } from '../../../packages/runtime-node/src/project-agent/coordination-fork-recovery.mjs';
+import { createGoalPlanStore } from '../electron/main/host-runtime/index.mjs';
 
 export const recoveryShots = [[1280, 'dark'], [760, 'light']].flatMap(([width, theme]) =>
   ['inspection', 'held', 'confirm', 'confirm-all', 'settled'].map(stage => `recovery-${stage}-${width}-${theme}.png`));

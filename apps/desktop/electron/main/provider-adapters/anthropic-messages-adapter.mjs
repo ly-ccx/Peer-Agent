@@ -1,4 +1,4 @@
-import { sendAnthropicMessagesStream as sendSharedAnthropicMessagesStream } from '@peer-agent/runtime-node';
+import { sendAnthropicMessagesStream as sendSharedAnthropicMessagesStream } from '../host-runtime/index.mjs';
 import { fetchWithConnectionRecovery } from '../provider-transports/recovering-fetch.mjs';
 import { trackVisualAdapterResponse } from '../provider-transports/visual-request-context.mjs';
 

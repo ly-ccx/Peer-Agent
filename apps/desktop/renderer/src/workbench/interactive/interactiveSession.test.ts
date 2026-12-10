@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import test, { type TestContext } from 'node:test';
 import { prepareEvaluator, validateDraft } from '@peer-agent/interactive-content';
-import { createInteractiveResultStore, createInteractiveStateStore, createInteractiveViewService } from '@peer-agent/runtime-node/interactive-results';
+import { createInteractiveResultStore, createInteractiveStateStore, createInteractiveViewService } from '../../../../electron/main/host-runtime/interactive-results.mjs';
 import type { InteractiveOpenView, InteractiveResultsApi } from '@peer-agent/protocol';
 import { createInteractiveSession } from './interactiveSession.ts';
 

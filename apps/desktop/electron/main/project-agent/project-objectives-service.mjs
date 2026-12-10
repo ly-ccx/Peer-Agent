@@ -1,4 +1,7 @@
-import { isMemoryWorkspaceId } from '@peer-agent/runtime-node';
+const WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+function isMemoryWorkspaceId(value) {
+  return typeof value === 'string' && WORKSPACE_ID.test(value);
+}
 
 /** Project objectives IPC service: delegates all objective reads and mutations to Rust Peer Core. */
 export function createProjectObjectivesService({

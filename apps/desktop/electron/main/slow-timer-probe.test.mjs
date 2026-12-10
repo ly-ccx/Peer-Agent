@@ -402,7 +402,7 @@ test('the real event-loop monitor and idle watches write zero log lines in three
 });
 
 test('empty obligation list skips disk writes while failures and state changes are retained', async t => {
-  const { appendObligationLog, obligationLogPath } = await import('@peer-agent/runtime-node/obligation-log');
+  const { appendObligationLog, obligationLogPath } = await import('./host-runtime/project-agent/obligation-log.mjs');
   const home = mkdtempSync(path.join(tmpdir(), 'peer-obligation-log-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const env = { PEER_AGENT_HOME: home };

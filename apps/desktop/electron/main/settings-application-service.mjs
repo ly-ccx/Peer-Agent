@@ -4,7 +4,7 @@ import {
   normalizeProjectAgentSettings,
   resolveRoleRoute,
   resolveStoredModelRouting,
-} from '@peer-agent/runtime-node';
+} from './host-runtime/index.mjs';
 
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);

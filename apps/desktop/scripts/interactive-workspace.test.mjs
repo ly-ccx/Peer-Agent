@@ -89,9 +89,9 @@ test('the main workspace opens canonical interactive deliveries, restores result
     import{app,BrowserWindow,ipcMain}from'electron';
     import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import{validateDraft}from${JSON.stringify(pathToFileURL(require.resolve('@peer-agent/interactive-content')).href)};
-    import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveFeedbackAdmission,createInteractivePublicationSource,createInteractiveRetention,INTERACTIVE_RETENTION_SOURCES}from${JSON.stringify(href('packages/runtime-node/dist/interactive-results-public.js'))};
-    import{createProjectInputDraftStore}from${JSON.stringify(href('packages/runtime-node/src/project-agent/input-draft-store.mjs'))};
-    import{createInputQueue}from${JSON.stringify(href('packages/runtime-node/src/project-agent/input-queue.mjs'))};
+    import{createInteractiveResultStore,createInteractiveStateStore,createInteractiveFeedbackAdmission,createInteractivePublicationSource,createInteractiveRetention,INTERACTIVE_RETENTION_SOURCES}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/interactive-results.mjs'))};
+    import{createProjectInputDraftStore}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/input-draft-store.mjs'))};
+    import{createInputQueue}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/project-agent/input-queue.mjs'))};
     import{createConversationStore}from${JSON.stringify(href('packages/conversation-store/src/index.mjs'))};
     import{createResourceFeedbackPreparation}from${JSON.stringify(href('apps/desktop/electron/main/resource-feedback-preparation.mjs'))};
     import{createResourceFeedbackIpcRegistrations}from${JSON.stringify(href('apps/desktop/electron/main/ipc/register-resource-feedback-ipc.mjs'))};

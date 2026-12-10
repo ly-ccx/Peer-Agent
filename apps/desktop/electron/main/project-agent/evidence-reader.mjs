@@ -1,4 +1,4 @@
-import { evidenceBodyFromRecord, evidenceBodyFromHistory, evidenceSourceDescription } from '@peer-agent/runtime-node';
+import { evidenceBodyFromRecord, evidenceBodyFromHistory, evidenceSourceDescription } from '../host-runtime/index.mjs';
 
 /** Local, read-only retrieval scoped to the host's conversation or Plan. */
 export function createEvidenceReader({ findRecords, readMessages, readArtifact, readExternal = () => null, readScopedExternal, projectDeliveries, resolveScopedRecord }) {

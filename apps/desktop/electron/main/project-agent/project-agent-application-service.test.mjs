@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { createInputQueue } from '../../../../../packages/runtime-node/src/project-agent/input-queue.mjs';
+import { createInputQueue } from '../host-runtime/project-agent/input-queue.mjs';
 import { createProjectAgentApplicationService } from './project-agent-application-service.mjs';
 
 const METHODS = [

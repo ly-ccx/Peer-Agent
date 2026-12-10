@@ -1,1 +1,1 @@
-export { encodeGeminiGenerateContentRequest } from '@peer-agent/runtime-node/providers';
+export { encodeGeminiGenerateContentRequest } from '../host-runtime/providers.mjs';

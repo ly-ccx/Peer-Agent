@@ -1,4 +1,4 @@
-// Generated from runtime-node/sqlite/connection.mjs. Do not edit.
+// Generated from apps/desktop/electron/main/host-runtime/sqlite/connection.mjs. Do not edit.
 import { createRequire } from 'node:module';
 
 const sqliteRequire = createRequire(import.meta.url);

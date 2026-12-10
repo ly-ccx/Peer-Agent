@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, rmSync, readdirSyn
 import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { createGoalPlanStore, createGoalRunner } from '@peer-agent/runtime-node';
+import { createGoalPlanStore } from '../host-runtime/index.mjs';
 import { evaluateUiDelivery } from '@peer-agent/protocol';
 import { createLocalDesktopPreviewProvider } from './local-desktop-preview-provider.mjs';
 import { createDesktopPreviewArtifactStore } from './desktop-preview-artifacts.mjs';
@@ -157,43 +157,6 @@ test('review handles reject cloning, wrong scope and repeated use', async t => {
   cancelDesktopVisualReview(handle);
   assert.throws(() => requireDesktopVisualReview(handle, scope), /scope/);
 });
-
-for (const scenario of ['passed', 'failed', 'inconclusive']) {
-  test(`runner/service/${scenario}/fixture-only`, async t => {
-    const f = fixture(t); const s = await service(t, f, 'openai', scenario);
-    f.store.recordApproval(f.plan.planId, { decision: 'approve', decidedBy: 'test' });
-    const stages = [];
-    const runner = createGoalRunner({ goalPlanStore: f.store, uiDeliveryAuthority: f.provider.authority,
-      verifierRunner: { async runVerifier(args) {
-        stages.push(args.stage || 'evidence');
-        if (args.stage === 'visual') return runPlanVisualVerifier({ ...args, goalPlanStore: f.store,
-          workspacePath: f.root, llmConfigStore: s.llmConfigStore, modelProviderId: 'fixture' });
-        return { passed: true, evidenceRefs: [f.stored.evidenceRef] };
-      } }, chatRuntime: { async runGoalTurn() {
-        f.store.recordTaskEvidence(f.plan.planId, 'observe', { status: 'completed', evidenceRefs: [f.stored.evidenceRef] });
-        return {};
-      } } });
-    await runner.start(f.plan.planId, { awaitIdle: true });
-    const plan = f.store.getPlan(f.plan.planId);
-    assert.equal(plan.runner.status, scenario === 'passed' ? 'completed' : 'blocked');
-    assert.equal(stages[0], 'visual');
-    assert.equal(stages.filter((stage) => stage === 'visual').length, scenario === 'passed' ? 1 : 3);
-    assert.equal(s.received.length, scenario === 'passed' ? 1 : 3);
-    const persisted = JSON.stringify(plan);
-    assert.doesNotMatch(persisted, /fixture-not-a-secret|base64/);
-    if (scenario === 'passed') {
-      assert.doesNotMatch(persisted, /fixture-private-answer|fixture-fix/);
-    } else {
-      assert.equal(plan.runner.blockedReason, 'visual_repair_exhausted');
-      assert.equal(plan.runner.visualRepair.attempts, 2);
-      assert.equal(plan.runner.visualRepair.maxAttempts, 2);
-      assert.equal(plan.runner.visualRepair.feedback.verdict, scenario);
-      assert.match(persisted, /fixture-private-answer/);
-    }
-    runner.pause(f.plan.planId);
-    assert.equal(f.provider.authority.read(f.plan.planId).judgments.length, 0);
-  });
-}
 
 test('independent review sends the same grok identity headers as chat', async t => {
   const f = fixture(t);

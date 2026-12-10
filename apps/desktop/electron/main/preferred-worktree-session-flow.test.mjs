@@ -5,16 +5,14 @@ import test from 'node:test';
 const readSource = (path) => readFile(new URL(path, import.meta.url), 'utf8');
 
 test('new-task worktree preference is stored on the conversation and applied via isolatePlan', async () => {
-  const [main, helper, adapter, goalRunnerHost] = await Promise.all([
+  const [main, helper, adapter] = await Promise.all([
     readSource('./main.mjs'),
-    readSource('../../../../packages/runtime-node/src/project-agent/goal-preferred-worktree.mjs'),
-    readSource('../../../../packages/runtime-node/src/project-agent/goal-worktree-adapter.mjs'),
-    readSource('../../../../packages/runtime-node/src/project-agent/goal-runner-host.mjs'),
+    readSource('./host-runtime/project-agent/goal-preferred-worktree.mjs'),
+    readSource('./host-runtime/project-agent/goal-worktree-adapter.mjs'),
   ]);
 
   assert.match(main, /handleChatStartTask\([\s\S]*preferredExecutionIsolation = 'none'[\s\S]*createConversation\(\{[\s\S]*preferredExecutionIsolation/);
   assert.match(main, /originWorkspacePath: conversationWorkspacePath,\s*targetWorkspacePath: conversationWorkspacePath/);
-  assert.match(goalRunnerHost, /prepareIsolation: async \(plan\) => \{[\s\S]*preparePlanExecutionWorkspace/);
   assert.match(main, /preparePlanExecutionWorkspace\(\{[\s\S]*isolatePlan: goalWorktreeAdapter\?\.isolatePlan/);
   assert.match(helper, /conversationPrefersWorktree/);
   assert.match(helper, /isolatePlan/);

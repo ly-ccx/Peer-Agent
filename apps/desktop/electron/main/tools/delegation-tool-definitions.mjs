@@ -1,4 +1,4 @@
-import { DELEGATION_TOOL_SPECS, projectToolDescription } from '@peer-agent/runtime-node';
+import { DELEGATION_TOOL_SPECS, projectToolDescription } from '../host-runtime/index.mjs';
 
 const DELEGATION_RUNTIME = Object.freeze({
   adapter: 'runtime-gateway.local-delegation-provider',

@@ -1,5 +1,4 @@
-import { createDelegationProvider, createMemoryProvider, createWorkingContextProvider } from '@peer-agent/runtime-node/project-agent';
-import { createNodeRuntimeHostAdapter } from '@peer-agent/runtime-node/providers';
+import { createNodeRuntimeHostAdapter } from '../host-runtime/providers.mjs';
 import { createRuntimeSdk } from '@peer-agent/runtime-sdk';
 import { createCapabilityProviderRegistry } from './capability-provider-registry.mjs';
 import { createLocalAutomationProposalProvider } from './local-automation-proposal-provider.mjs';
@@ -9,22 +8,19 @@ import { createConfiguredHookRunner } from './hook-config.mjs';
 import { appendHookEvidence } from './hook-evidence.mjs';
 import { createFailedClientToolResult, createPermissionGrant } from './tool-result-factory.mjs';
 import { createDesktopInteractiveProvider } from '../interactive-results/runtime-port.mjs';
-import { delegationStoreDir, liveDelegationSupervisor, liveObjectiveService } from '../project-agent/delegation-port.mjs';
 
 /**
  * Desktop Host Capability Gateway (ADR 133):
- * Hosts Electron-native reverse capabilities invoked by Rust Peer Core
+ * Hosts ONLY Electron-native reverse capabilities invoked by Rust Peer Core
  * (`local.web.control.*`, `local.desktop_preview.*`, `local.image.*`, `local.automation.propose`,
- * and desktop interactive results) plus lightweight descriptor bridges for delegation/memory
- * rehearsal seams. File, shell, search, goal, MCP and skill execution are owned by Rust `peer-runtime`.
+ * and desktop interactive results). File, shell, search, goal, delegation, memory, MCP and skill
+ * execution are owned by Rust `crates/peer-runtime`.
  */
 export function createLocalToolHost({
   workspaceRoot,
   userDataPath,
   sessionStore,
   imageProvider = createDesktopLocalImageProvider({ workspaceRoot }),
-  delegationProvider = null,
-  memoryProvider = null,
   webProvider = createLocalWebProvider({ userDataPath }),
   automationProposalService = null,
   automationProposalProvider = createLocalAutomationProposalProvider({
@@ -36,20 +32,11 @@ export function createLocalToolHost({
   onRuntimeEvent = null,
   executionGate = null,
 }) {
-  const activeMemoryProvider = memoryProvider ?? createMemoryProvider({ enabled: () => false });
-  const activeDelegationProvider = delegationProvider ?? createDelegationProvider({
-    supervisor: liveDelegationSupervisor(),
-    objectives: liveObjectiveService(),
-    storeDir: delegationStoreDir,
-  });
   const activeHookRunner = hookRunner ?? createConfiguredHookRunner({ userDataPath, workspaceRoot });
   const providerRegistry = createCapabilityProviderRegistry({
     providers: providers ?? [
       imageProvider,
-      activeDelegationProvider,
       createDesktopInteractiveProvider(),
-      activeMemoryProvider,
-      createWorkingContextProvider({ supervisor: liveDelegationSupervisor() }),
       automationProposalProvider,
       webProvider,
       ...extraProviders,

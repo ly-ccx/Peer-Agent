@@ -1,4 +1,4 @@
-import { sendGeminiStream as sendSharedGeminiStream } from '@peer-agent/runtime-node';
+import { sendGeminiStream as sendSharedGeminiStream } from '../host-runtime/index.mjs';
 import { fetchWithConnectionRecovery } from '../provider-transports/recovering-fetch.mjs';
 import { trackVisualAdapterResponse } from '../provider-transports/visual-request-context.mjs';
 

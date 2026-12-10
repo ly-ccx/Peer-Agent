@@ -5,7 +5,7 @@
  * 送达策略不看 foreground。没写明的主动性按标准档。安静时段把打断降成消息，需要你除外。
  * 回执沿用任务通知的存储，键是 eventId，版本固定为 1。
  */
-import { planDelivery } from '@peer-agent/runtime-node';
+import { planDelivery } from '../host-runtime/index.mjs';
 
 import { createTaskNotificationReceiptStore } from '../task-notification-receipt-store.mjs';
 

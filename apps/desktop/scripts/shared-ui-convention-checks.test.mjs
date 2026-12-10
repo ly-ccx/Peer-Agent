@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { createAutomationStore } from '@peer-agent/runtime-node';
+import { createAutomationStore } from '../electron/main/host-runtime/index.mjs';
 import { seedUiAutomation, seedSharedUiFixture, sharedUiShots } from './shared-ui-convention-checks.mjs';
 
 test('UI fixtures persist a paused receipt and an actual renamed Git file', t => {

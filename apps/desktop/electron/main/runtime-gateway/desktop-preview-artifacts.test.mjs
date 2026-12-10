@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, realpathSync, readFileSync, writeFileSync, rmSync, renameSync, symlinkSync, mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createGoalPlanStore } from '@peer-agent/runtime-node';
+import { createGoalPlanStore } from '../host-runtime/index.mjs';
 import { evaluateUiDelivery } from '@peer-agent/protocol';
 import { createDesktopPreviewArtifactStore } from './desktop-preview-artifacts.mjs';
 import { createUiDeliveryAuthority } from './ui-delivery-authority.mjs';
