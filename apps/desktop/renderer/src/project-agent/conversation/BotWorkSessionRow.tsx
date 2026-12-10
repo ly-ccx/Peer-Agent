@@ -11,6 +11,7 @@ const paths: Record<WorkPanelStatus, React.ReactNode> = {
   attention: <><path d="M8 5.2v3.2" /><circle cx="8" cy="10.8" r=".7" fill="currentColor" stroke="none" /></>,
   running: <path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor" stroke="none" />,
   review: null,
+  verification_failed: <path d="m6 6 4 4m0-4-4 4" />,
   blocked: null,
   waiting: <path d="M8 4.8V8l2 1.4" />,
   idle: null,
@@ -23,6 +24,7 @@ const sessionStatusKey: Record<WorkPanelStatus, TranslationKey> = {
   attention: 'projectAgent.workPanel.row.attention',
   running: 'projectAgent.workPanel.row.running',
   review: 'projectAgent.workPanel.matter.review',
+  verification_failed: 'projectAgent.workPanel.matter.verificationFailed',
   blocked: 'projectAgent.workPanel.matter.blocked',
   waiting: 'projectAgent.workPanel.row.waiting',
   idle: 'projectAgent.workPanel.matter.idle',
@@ -55,7 +57,11 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   const signal = row.status === 'attention' || !unread ? null
     : i18n.t(row.status === 'failed' ? 'projectAgent.workPanel.unreadFailure' : 'projectAgent.workPanel.unreadProgress');
   const isMatter = row.matterNumber !== undefined;
-  const presented = isMatter && row.target.kind === 'matter' ? matterPresentation(row.target.matter) : null;
+  const presented = isMatter && row.target.kind === 'matter'
+    ? matterPresentation(row.target.workSessions?.length
+      ? { ...row.target.matter, workSessions: row.target.workSessions }
+      : row.target.matter)
+    : null;
   const matterStatus = presented ? i18n.t(presented.labelKey) : i18n.t(matterDisplayKey(matterState(row.status)));
   const matterHint = presented?.hintKey ? i18n.t(presented.hintKey) : '';
   const stamp = relative && absoluteTime ? new Date(row.timestamp).toLocaleTimeString(i18n.locale,

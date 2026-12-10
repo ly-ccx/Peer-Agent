@@ -1127,6 +1127,166 @@ fn blank_worker_output_is_not_a_report_and_real_delivery_settles() {
     assert!(!checkout.path().join("spec.md").exists());
 }
 
+#[test]
+fn legacy_result_ready_run_projects_verification_failed_and_syncs_write_side() {
+    let home = tempfile::tempdir().unwrap();
+    let scope = "matter-vf-projection";
+    let service = MatterService::new(home.path());
+    let supervisor = crate::SessionSupervisor::new(home.path(), None);
+
+    let failed_matter = service
+        .create_user(scope, "create-vf-failed", brief())
+        .unwrap();
+    let failed_id = failed_matter.receipt["matterId"].as_str().unwrap();
+    let passed_matter = service
+        .create_user(scope, "create-vf-passed", brief())
+        .unwrap();
+    let passed_id = passed_matter.receipt["matterId"].as_str().unwrap();
+
+    // Seed on-disk goal plans matching real GoalStore snapshots.
+    let failed_plan = json!({
+        "planId": "plan-legacy-vf",
+        "title": "Run 5 verification failed",
+        "status": "completed",
+        "updatedAt": "2026-12-10T01:00:00Z",
+        "delegationOrigin": {
+            "workspaceId": scope,
+            "matterId": failed_id,
+            "sessionId": "sess-legacy-vf",
+            "followUpEpoch": 0,
+            "phase": "completed",
+            "independentVerifier": "failed"
+        },
+        "verificationReport": {
+            "passed": false,
+            "summary": "Independent verifier rejected the output"
+        }
+    });
+    let passed_plan = json!({
+        "planId": "plan-legacy-pass",
+        "title": "Normal review ready",
+        "status": "completed",
+        "updatedAt": "2026-12-10T01:05:00Z",
+        "delegationOrigin": {
+            "workspaceId": scope,
+            "matterId": passed_id,
+            "sessionId": "sess-legacy-pass",
+            "followUpEpoch": 0,
+            "phase": "completed",
+            "independentVerifier": "passed"
+        },
+        "verificationReport": {
+            "passed": true,
+            "summary": "All checks passed"
+        }
+    });
+    supervisor.save_plan_json(&failed_plan).unwrap();
+    supervisor.save_plan_json(&passed_plan).unwrap();
+
+    // Seed legacy SQLite matter_runs rows where hostStatus is still "result_ready".
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                failed_id,
+                "sess-legacy-vf",
+                0,
+                &json!({
+                    "sessionId": "sess-legacy-vf",
+                    "planId": "plan-legacy-vf",
+                    "followUpEpoch": 0,
+                    "executionMode": "write",
+                    "role": "worker",
+                    "state": "settled",
+                    "hostStatus": "result_ready",
+                    "briefRevision": 1,
+                }),
+            )?;
+            tx.link_run(
+                passed_id,
+                "sess-legacy-pass",
+                0,
+                &json!({
+                    "sessionId": "sess-legacy-pass",
+                    "planId": "plan-legacy-pass",
+                    "followUpEpoch": 0,
+                    "executionMode": "write",
+                    "role": "worker",
+                    "state": "settled",
+                    "hostStatus": "result_ready",
+                    "briefRevision": 1,
+                }),
+            )
+        })
+        .unwrap();
+
+    // Read projection must immediately surface "verification_failed" for legacy rows without mutating SQLite.
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    let active = listed["active"].as_array().unwrap();
+    let failed_row = active
+        .iter()
+        .find(|row| row["matterId"] == failed_id)
+        .unwrap();
+    let passed_row = active
+        .iter()
+        .find(|row| row["matterId"] == passed_id)
+        .unwrap();
+    assert_eq!(failed_row["latestRunHostStatus"], "verification_failed");
+    assert_eq!(passed_row["latestRunHostStatus"], "result_ready");
+    assert_eq!(passed_row["lifecycleState"], "in_review");
+
+    let detail = service
+        .get(scope, failed_id, &DetailPage::default())
+        .unwrap();
+    assert_eq!(detail["runs"][0]["hostStatus"], "verification_failed");
+
+    // Verify SQLite row was NOT rewritten by read-only projection.
+    let raw_signal = service
+        .read(scope, |read| {
+            Ok(read.unwrap().run_summary_signal(failed_id)?)
+        })
+        .unwrap();
+    assert_eq!(raw_signal.1.as_deref(), Some("result_ready"));
+
+    // Write-side sync persists "verification_failed" on failure and restores "result_ready" on re-verify pass.
+    assert!(
+        service
+            .sync_run_verification_status(scope, &failed_plan)
+            .unwrap()
+    );
+    let synced_signal = service
+        .read(scope, |read| {
+            Ok(read.unwrap().run_summary_signal(failed_id)?)
+        })
+        .unwrap();
+    assert_eq!(synced_signal.1.as_deref(), Some("verification_failed"));
+
+    let mut recovered_plan = failed_plan.clone();
+    recovered_plan["delegationOrigin"]["independentVerifier"] = json!("passed");
+    recovered_plan["verificationReport"] = json!({"passed": true, "summary": "Re-verified"});
+    supervisor.save_plan_json(&recovered_plan).unwrap();
+    assert!(
+        service
+            .sync_run_verification_status(scope, &recovered_plan)
+            .unwrap()
+    );
+    let restored = service.list(scope, &ListPage::default()).unwrap();
+    let restored_row = restored["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["matterId"] == failed_id)
+        .unwrap();
+    assert_eq!(restored_row["latestRunHostStatus"], "result_ready");
+    assert_eq!(restored_row["lifecycleState"], "in_review");
+
+    // run_fact also writes hostStatus = "verification_failed" directly.
+    let summary = supervisor.summarize(&failed_plan);
+    let fact = super::execution::run_fact(&failed_plan, &summary, "write", 1);
+    assert_eq!(fact["hostStatus"], "verification_failed");
+    assert_eq!(fact["state"], "settled");
+}
+
 fn join_relative(root: &std::path::Path, relative: &str) -> std::path::PathBuf {
     relative
         .split('/')

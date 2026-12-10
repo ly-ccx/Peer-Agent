@@ -75,7 +75,29 @@ impl Cursor {
     }
 }
 
+fn run_plan_snapshot(home: &Path, scope: &str, run: &Value) -> Option<Value> {
+    if let Some(plan_id) = run["planId"].as_str().filter(|id| !id.is_empty())
+        && let Ok(Some(plan)) = peer_store::GoalStore::new(home).read_plan_snapshot(plan_id)
+    {
+        return Some(plan);
+    }
+    let session_id = run["sessionId"].as_str().filter(|id| !id.is_empty())?;
+    crate::SessionSupervisor::new(home, None).find_plan_by_session(scope, session_id)
+}
+
+fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
+    if run["hostStatus"].as_str() != Some("result_ready") {
+        return;
+    }
+    if let Some(plan) = run_plan_snapshot(home, scope, run)
+        && execution::plan_verification_failed(&plan)
+    {
+        run["hostStatus"] = json!("verification_failed");
+    }
+}
+
 fn slice(
+    home: &Path,
     read: Option<&MatterRead<'_>>,
     scope: &str,
     group: MatterGroup,
@@ -99,17 +121,31 @@ fn slice(
         .flatten();
     let items = rows
         .iter()
-        .map(|row| row_summary(read, row))
+        .map(|row| row_summary(home, scope, read, row))
         .collect::<Result<Vec<_>>>()?;
     Ok((items, next))
 }
 
-fn row_summary(read: Option<&MatterRead<'_>>, doc: &Value) -> Result<Value> {
+fn row_summary(
+    home: &Path,
+    scope: &str,
+    read: Option<&MatterRead<'_>>,
+    doc: &Value,
+) -> Result<Value> {
     let id = doc["matterId"].as_str().unwrap_or("");
-    let (run_count, latest_host_status) = match read {
+    let (run_count, mut latest_host_status) = match read {
         Some(read) if !id.is_empty() => read.run_summary_signal(id)?,
         _ => (0, None),
     };
+    if latest_host_status.as_deref() == Some("result_ready")
+        && let Some(read) = read
+        && let Some(mut latest_run) = read.runs(id, 0, 1, false)?.into_iter().next()
+    {
+        project_run_host_status(home, scope, &mut latest_run);
+        if let Some(status) = latest_run["hostStatus"].as_str() {
+            latest_host_status = Some(status.to_owned());
+        }
+    }
     let events = read
         .filter(|_| !id.is_empty())
         .map(|read| read.open_collaboration_events(id))
@@ -254,7 +290,15 @@ impl MatterService {
                 "cancelledCount":cancelled,
             });
             for (group, key, cursor_key, cursor, limit) in groups {
-                let (items, next) = slice(read, scope, group, key, cursor.as_deref(), limit)?;
+                let (items, next) = slice(
+                    &self.home,
+                    read,
+                    scope,
+                    group,
+                    key,
+                    cursor.as_deref(),
+                    limit,
+                )?;
                 result[key] = json!(items);
                 result[cursor_key] = json!(next);
             }
@@ -312,6 +356,9 @@ impl MatterService {
             } else {
                 None
             };
+            for run in &mut runs {
+                project_run_host_status(&self.home, scope, run);
+            }
             if !activity::protected_history(&doc) {
                 for item in &mut activities {
                     if matches!(
@@ -633,6 +680,7 @@ impl MatterService {
             let mut runs = read.runs(id, 0, 8, false)?;
             let provenance = peer_store::ToolProvenance::new(&self.home);
             for run in &mut runs {
+                project_run_host_status(&self.home, scope, run);
                 let indexed = run["planId"].as_str()
                     .and_then(|plan| provenance.list_for_plan(plan, None).ok()).unwrap_or_default();
                 let accepted = acceptance_evidence_refs(&self.home, run);

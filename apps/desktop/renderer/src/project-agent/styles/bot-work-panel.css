@@ -464,10 +464,9 @@
 }
 .bot-work-matter-status { display: flex; align-items: center; gap: var(--space-1); flex: none; font-size: 11px; color: var(--graphite-soft); }
 .bot-work-status-dot { width: 6px; height: 6px; flex: none; border-radius: var(--ui-radius-circle); background: var(--graphite-soft); box-sizing: border-box; }
-.bot-work-status-dot[data-status="attention"] { background: var(--state-warning); }
-.bot-work-status-dot:is([data-status="running"], [data-status="delivered"], [data-status="review"]) { background: var(--state-success); }
-.bot-work-status-dot:is([data-status="blocked"], [data-status="failed"]) { background: var(--state-danger); }
-.bot-work-status-dot[data-status="waiting"] { background: var(--graphite-soft); }
+.bot-work-status-dot:is([data-status="attention"], [data-status="review"], [data-status="waiting"]) { background: var(--state-warning); }
+.bot-work-status-dot:is([data-status="running"], [data-status="delivered"]) { background: var(--state-success); }
+.bot-work-status-dot:is([data-status="verification_failed"], [data-status="blocked"], [data-status="failed"]) { background: var(--state-danger); }
 .bot-work-status-dot[data-status="idle"] { background: transparent; box-shadow: inset 0 0 0 1.5px var(--graphite-soft); }
 .bot-work-panel-toggle[data-needs-user="false"] .bot-work-panel-notice { background: var(--state-success); }
 .bot-work-panel-foundation .bot-work-panel-link { color: var(--graphite-base); }

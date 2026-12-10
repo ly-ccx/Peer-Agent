@@ -629,6 +629,10 @@ impl SessionSupervisor {
         // settle this revision until it is delivered through the normal reply path.
         let decision =
             self.settle_session(workspace_id, session_id, false, false, None, holds_lease())?;
+        if updated["delegationOrigin"]["matterId"].is_string() {
+            let _ = crate::matter::MatterService::new(&self.data_home)
+                .sync_run_verification_status(workspace_id, &updated);
+        }
         Ok(json!({
             "ok": true,
             "sessionId": session_id,

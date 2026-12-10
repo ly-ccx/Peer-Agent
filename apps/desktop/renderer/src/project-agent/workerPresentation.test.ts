@@ -159,6 +159,7 @@ test('sidebar renders one semantic status dot and exposes the full worker status
     { status: 'failed', tone: 'danger', label: '执行失败' },
     { status: 'result_ready', owner: 'bot', reason: 'verification_failed', tone: 'danger', label: '结果未通过检查' },
     { status: 'result_ready', owner: 'bot', reason: 'awaiting_acceptance_technical', tone: 'waiting', label: '等待主机器人汇报结果' },
+    { status: 'result_ready', tone: 'waiting' },
     { status: 'queued', tone: 'queued' },
     { status: 'paused', tone: 'muted' },
     { status: 'accepted', tone: 'good', label: '已完成' },

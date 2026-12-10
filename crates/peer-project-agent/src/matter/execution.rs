@@ -896,6 +896,18 @@ fn hex_cache_basename(stem: &str) -> bool {
     (32..=64).contains(&stem.len()) && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+pub(super) fn plan_verification_failed(plan: &Value) -> bool {
+    let origin = &plan["delegationOrigin"];
+    let accepted = plan["resultAcceptance"]["acceptedAt"]
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty());
+    let verifying = origin["phase"].as_str() == Some("verifying");
+    !accepted
+        && !verifying
+        && (origin["independentVerifier"].as_str() == Some("failed")
+            || plan["verificationReport"]["passed"].as_bool() == Some(false))
+}
+
 pub(super) fn run_fact(
     plan: &Value,
     summary: &crate::WorkSessionSummary,
@@ -903,7 +915,12 @@ pub(super) fn run_fact(
     brief_revision: u64,
 ) -> Value {
     let phase = summary.phase.as_str();
-    let state = match (summary.status.as_str(), phase) {
+    let host_status = if summary.status == "result_ready" && plan_verification_failed(plan) {
+        "verification_failed"
+    } else {
+        summary.status.as_str()
+    };
+    let state = match (host_status, phase) {
         ("awaiting_outcome" | "interrupted", _) => "unknown",
         ("stopping", _) => "stopping",
         ("blocked", _) => "blocked",
@@ -925,7 +942,7 @@ pub(super) fn run_fact(
         "sessionId":summary.session_id,"followUpEpoch":epoch,
         "workspaceId":summary.workspace_id,"planId":summary.plan_id,
         "workerConversationId":plan["delegationOrigin"]["workerConversationId"],
-        "role":"worker","executionMode":mode,"state":state,"hostStatus":summary.status,
+        "role":"worker","executionMode":mode,"state":state,"hostStatus":host_status,
         "approvalId":summary.approval_id,
         "startedAt":run_started_at(plan, epoch),"endedAt": if state == "settled" { plan["updatedAt"].clone() } else { Value::Null },
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],

@@ -36,6 +36,6 @@ export function workerStatus(
   const knownStatus = WORK_SESSION_STATUSES.find(known => known === status);
   return {
     text: knownStatus ? i18n.t(`projectAgent.chat.sessionState.${knownStatus}`) : i18n.t('projectAgent.chat.work.unavailable'),
-    tone: status === 'queued' ? 'queued' : status === 'result_ready' ? 'good' : 'muted',
+    tone: status === 'queued' ? 'queued' : status === 'result_ready' ? 'waiting' : 'muted',
   };
 }

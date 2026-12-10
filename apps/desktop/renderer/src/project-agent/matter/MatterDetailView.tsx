@@ -172,7 +172,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const presented = matter ? matterPresentation({ ...matter, runs: detail?.runs ?? [] }) : null;
   const botReview = presented?.display === 'review';
   const ownerWait = presented?.display === 'attention';
-  const stalled = presented?.display === 'blocked' || presented?.display === 'idle';
+  const stalled = presented?.display === 'blocked' || presented?.display === 'verification_failed' || presented?.display === 'idle';
   const canCancel = Boolean(matter && (actions?.cancel ?? (matter.status !== 'cancelled' && !matter.cancelSettling)));
   useEffect(() => {
     if (!askCancelRef) return undefined;
