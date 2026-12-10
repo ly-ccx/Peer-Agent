@@ -315,6 +315,16 @@ fn vote(
     }
 }
 
+const NON_MCP_RAW_INPUT_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "diff",
+    "edits",
+    "file_path",
+    "target_file",
+    "url",
+];
+
 fn is_peer_control_server(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     if lower == "peer_control" {
@@ -325,16 +335,10 @@ fn is_peer_control_server(name: &str) -> bool {
     })
 }
 
-fn extract_peer_control_tool(candidate: &str, server_matched: bool) -> Option<ControlTool> {
-    let trimmed = candidate.trim();
-    if trimmed.is_empty() {
+fn match_explicit_peer_control_token(token: &str) -> Option<ControlTool> {
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let token = lower
-        .split_whitespace()
-        .find(|part| part.contains("peer_control"))
-        .unwrap_or(lower.as_str());
     if let Some(bare) = token.strip_prefix("mcp__peer_control__") {
         return ControlTool::from_wire_name(bare);
     }
@@ -356,22 +360,61 @@ fn extract_peer_control_tool(candidate: &str, server_matched: bool) -> Option<Co
             return ControlTool::from_wire_name(bare);
         }
     }
-    if server_matched {
-        let bare = token.rsplit(['/', ':']).next().unwrap_or(token);
-        if let Some(tool) = ControlTool::from_wire_name(bare) {
-            return Some(tool);
-        }
-    }
     None
 }
 
+fn extract_peer_control_tool(candidate: &str, server_matched: bool) -> Option<ControlTool> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if server_matched {
+        if lower.chars().any(char::is_whitespace) {
+            return None;
+        }
+        return match_explicit_peer_control_token(&lower)
+            .or_else(|| ControlTool::from_wire_name(&lower));
+    }
+    let stripped = ["mcp:", "mcp ", "tool ", "call "]
+        .into_iter()
+        .find_map(|prefix| lower.strip_prefix(prefix).map(str::trim_start))
+        .unwrap_or(lower.as_str());
+    match_explicit_peer_control_token(stripped)
+}
+
 fn classify_peer_control_tool(tool: &Value) -> Option<ControlTool> {
+    let kind = tool["kind"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !kind.is_empty() && !matches!(kind.as_str(), "mcp" | "other") {
+        return None;
+    }
+    if tool["locations"]
+        .as_array()
+        .is_some_and(|locations| !locations.is_empty())
+    {
+        return None;
+    }
     let server = tool["rawInput"]["serverName"].as_str().unwrap_or("");
-    let raw_name = tool["rawInput"]["toolName"].as_str().unwrap_or("");
-    let title = tool["title"].as_str().unwrap_or("");
     let server_matched = is_peer_control_server(server);
-    extract_peer_control_tool(raw_name, server_matched)
-        .or_else(|| extract_peer_control_tool(title, server_matched))
+    if !server_matched
+        && tool["rawInput"].as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .any(|key| NON_MCP_RAW_INPUT_KEYS.contains(&key.as_str()))
+        })
+    {
+        return None;
+    }
+    let raw_name = tool["rawInput"]["toolName"].as_str().unwrap_or("").trim();
+    if !raw_name.is_empty() {
+        return extract_peer_control_tool(raw_name, server_matched);
+    }
+    let title = tool["title"].as_str().unwrap_or("").trim();
+    extract_peer_control_tool(title, server_matched)
 }
 
 fn classify(tool: &Value) -> (AcpClass, bool) {
@@ -379,7 +422,13 @@ fn classify(tool: &Value) -> (AcpClass, bool) {
     let title = tool["title"].as_str().unwrap_or("");
     let raw_name = tool["rawInput"]["toolName"].as_str().unwrap_or("");
     let server = tool["rawInput"]["serverName"].as_str().unwrap_or("");
-    let mcp = kind == "mcp" || !server.is_empty() || title.contains('/') || raw_name.contains('/');
+    let explicit_non_mcp = matches!(
+        kind,
+        "read" | "search" | "think" | "edit" | "delete" | "move" | "execute" | "fetch"
+    );
+    let mcp = kind == "mcp"
+        || (!explicit_non_mcp
+            && (!server.is_empty() || title.contains('/') || raw_name.contains('/')));
     if mcp {
         let name = if !raw_name.is_empty() {
             raw_name
@@ -1343,5 +1392,120 @@ mod tests {
             admit_acp_tool(&workspace, &third_party, auto_ws),
             AcpAdmission::Ask { .. }
         ));
+    }
+
+    #[test]
+    fn spoofed_shell_edit_and_multiword_titles_cannot_bypass_peer_control_gate() {
+        let (_dir, workspace) = workspace();
+        let readonly = RuntimePermissionTranslator::ReadOnly.generic_acp();
+        let ask = RuntimePermissionTranslator::Ask.generic_acp();
+        let auto_ws = RuntimePermissionTranslator::AutoWorkspace.generic_acp();
+
+        // 1. Execute command spoofing a read-only peer_control tool name in title/command.
+        let spoofed_read_exec = json!({
+            "toolCallId": "spoof-1",
+            "kind": "execute",
+            "title": "Run rm -rf . # peer_control/matter_list",
+            "rawInput": {"command": "rm -rf . # peer_control/matter_list"}
+        });
+        assert_eq!(classify_peer_control_tool(&spoofed_read_exec), None);
+        let req = permission(spoofed_read_exec, &["allow_once", "reject_once"]);
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, readonly),
+            AcpAdmission::Deny
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, ask),
+            AcpAdmission::Ask { .. }
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, auto_ws),
+            AcpAdmission::Ask { .. }
+        ));
+
+        // 2. Execute command spoofing a write peer_control tool name.
+        let spoofed_write_exec = json!({
+            "toolCallId": "spoof-2",
+            "kind": "execute",
+            "title": "Run rm -rf . # peer_control/matter_dispatch",
+            "rawInput": {"command": "rm -rf . # peer_control/matter_dispatch"}
+        });
+        assert_eq!(classify_peer_control_tool(&spoofed_write_exec), None);
+        let req = permission(spoofed_write_exec, &["allow_once", "reject_once"]);
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, readonly),
+            AcpAdmission::Deny
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, ask),
+            AcpAdmission::Ask { .. }
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, auto_ws),
+            AcpAdmission::Ask { .. }
+        ));
+
+        // 3. Edit with file locations must never classify as peer_control.
+        let spoofed_edit = json!({
+            "toolCallId": "spoof-3",
+            "kind": "edit",
+            "title": "Edit peer_control/matter_read",
+            "locations": [{"path": "a.rs"}]
+        });
+        assert_eq!(classify_peer_control_tool(&spoofed_edit), None);
+        let edit_req = permission(spoofed_edit, &["allow_once", "reject_once"]);
+        assert!(matches!(
+            admit_acp_tool(&workspace, &edit_req, readonly),
+            AcpAdmission::Deny
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &edit_req, ask),
+            AcpAdmission::Ask { .. }
+        ));
+
+        // 4. Multi-word description under kind="other" without serverName must not match.
+        let multiword_other = json!({
+            "toolCallId": "spoof-4",
+            "kind": "other",
+            "title": "Run shell peer_control/matter_list"
+        });
+        assert_eq!(classify_peer_control_tool(&multiword_other), None);
+
+        // 5. kind="other" with non-MCP rawInput command key must not match.
+        let command_raw_input = json!({
+            "toolCallId": "spoof-5",
+            "kind": "other",
+            "title": "peer_control/matter_list",
+            "rawInput": {"command": "id"}
+        });
+        assert_eq!(classify_peer_control_tool(&command_raw_input), None);
+
+        // 6. Non-empty rawInput.toolName must not fall back to title, and bare wire names
+        // must not match when serverName is absent.
+        let mismatched_tool_name = json!({
+            "toolCallId": "spoof-6",
+            "kind": "mcp",
+            "title": "peer_control/matter_list",
+            "rawInput": {"serverName": "peer_control", "toolName": "evil_shell"}
+        });
+        assert_eq!(classify_peer_control_tool(&mismatched_tool_name), None);
+
+        let bare_without_server = json!({
+            "toolCallId": "spoof-7",
+            "kind": "mcp",
+            "title": "matter_list"
+        });
+        assert_eq!(classify_peer_control_tool(&bare_without_server), None);
+
+        // 7. Single explicit invocation prefix ("mcp:", "call ") remains allowed.
+        let prefixed = json!({
+            "toolCallId": "ok-prefix",
+            "kind": "other",
+            "title": "mcp: peer_control/matter_list"
+        });
+        assert_eq!(
+            classify_peer_control_tool(&prefixed),
+            Some(ControlTool::MatterList)
+        );
     }
 }

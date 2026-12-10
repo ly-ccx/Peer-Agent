@@ -490,6 +490,16 @@ impl MatterService {
     }
 
     pub fn matter_resolve(&self, scope: &str, args: &Value) -> Result<Value> {
+        self.matter_resolve_with_fingerprint(scope, args, None, None)
+    }
+
+    fn matter_resolve_with_fingerprint(
+        &self,
+        scope: &str,
+        args: &Value,
+        fingerprint_override: Option<Value>,
+        receipt_scope: Option<&str>,
+    ) -> Result<Value> {
         let id = required_text(args, "matterId")?;
         let operation = required_text(args, "operationId")?;
         validate_key(operation)?;
@@ -498,7 +508,8 @@ impl MatterService {
         validate_text(summary, MAX_TEXT)?;
         let expected = args["expectedRevision"].as_u64().ok_or_else(invalid)?;
         let cleanup = args["cleanupWorktree"].as_bool().unwrap_or(false);
-        let fingerprint = json!(["resolve", id, expected, outcome, summary, cleanup]);
+        let fingerprint = fingerprint_override
+            .unwrap_or_else(|| json!(["resolve", id, expected, outcome, summary, cleanup]));
         if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
             return Ok(receipt);
         }
@@ -518,7 +529,22 @@ impl MatterService {
             return Err(MatterError::Rejected("MATTER_EVIDENCE_REQUIRED"));
         }
         let run_id = self.active_run_id(scope, id)?;
-        self.with_doc(scope, id, |_tx, doc| {
+        let cancelled_run = if outcome == "cancelled" {
+            run_id.as_deref().map(|rid| {
+                let meta = self.meta(id, rid);
+                let session_id = meta["sessionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(rid)
+                    .to_owned();
+                let mode = meta["executionMode"].as_str().unwrap_or("write").to_owned();
+                let epoch = meta["epoch"].as_u64().unwrap_or(0);
+                (session_id, mode, epoch)
+            })
+        } else {
+            None
+        };
+        self.with_doc(scope, id, |tx, doc| {
             doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
             doc["needsYou"] = json!(false);
             doc["cancelSettling"] = json!(false);
@@ -532,6 +558,17 @@ impl MatterService {
             } else {
                 doc["status"] = json!("cancelled");
                 doc["cancelReason"] = json!(summary);
+                doc.as_object_mut()
+                    .ok_or_else(invalid)?
+                    .remove("activeRunId");
+                if let Some((session_id, mode, epoch)) = cancelled_run.as_ref() {
+                    tx.link_run(
+                        id,
+                        session_id,
+                        *epoch,
+                        &run_document(mode, "cancelled", "cancelled", session_id),
+                    )?;
+                }
             }
             Ok(())
         })?;
@@ -561,20 +598,19 @@ impl MatterService {
             json!({"cleaned": false})
         };
         let detail = self.get(scope, id, &DetailPage::default())?;
-        self.remember(
-            scope,
-            operation,
-            &fingerprint,
-            json!({
-                "ok": true,
-                "deduped": false,
-                "matterId": id,
-                "lifecycleState": detail["matter"]["lifecycleState"],
-                "status": detail["matter"]["status"],
-                "revision": detail["matter"]["revision"],
-                "worktree": cleanup_receipt,
-            }),
-        )
+        let mut receipt = json!({
+            "ok": true,
+            "deduped": false,
+            "matterId": id,
+            "lifecycleState": detail["matter"]["lifecycleState"],
+            "status": detail["matter"]["status"],
+            "revision": detail["matter"]["revision"],
+            "worktree": cleanup_receipt,
+        });
+        if let Some(scope_tag) = receipt_scope {
+            receipt["scope"] = json!(scope_tag);
+        }
+        self.remember(scope, operation, &fingerprint, receipt)
     }
 
     pub fn matter_handoff_run(&self, scope: &str, args: &Value) -> Result<Value> {
@@ -1681,6 +1717,18 @@ impl MatterService {
         holds_lease: bool,
         args: &Value,
     ) -> Result<Value> {
+        self.resolve_supervised_with_fingerprint(supervisor, scope, holds_lease, args, None, None)
+    }
+
+    fn resolve_supervised_with_fingerprint(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        scope: &str,
+        holds_lease: bool,
+        args: &Value,
+        fingerprint_override: Option<Value>,
+        receipt_scope: Option<&str>,
+    ) -> Result<Value> {
         let raw_id = required_text(args, "matterId")?;
         let id = self.resolve_matter_id(scope, raw_id)?;
         let mut resolved = args.clone();
@@ -1692,7 +1740,9 @@ impl MatterService {
             validate_text(summary, MAX_TEXT)?;
             let expected = resolved["expectedRevision"].as_u64().ok_or_else(invalid)?;
             let cleanup = resolved["cleanupWorktree"].as_bool().unwrap_or(false);
-            let fingerprint = json!(["resolve", id, expected, "cancelled", summary, cleanup]);
+            let fingerprint = fingerprint_override
+                .clone()
+                .unwrap_or_else(|| json!(["resolve", id, expected, "cancelled", summary, cleanup]));
             if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
                 return Ok(receipt);
             }
@@ -1709,7 +1759,7 @@ impl MatterService {
                 self.stop_active_run_if_live(supervisor, scope, &id, &run_id, summary, holds_lease);
             }
         }
-        self.matter_resolve(scope, &resolved)
+        self.matter_resolve_with_fingerprint(scope, &resolved, fingerprint_override, receipt_scope)
     }
 
     pub fn cancel_supervised(
@@ -1762,6 +1812,11 @@ impl MatterService {
                     holds_lease,
                 );
                 let meta = self.meta(&id, run_id);
+                let session_id = meta["sessionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(run_id)
+                    .to_owned();
                 let mode = meta["executionMode"].as_str().unwrap_or("write");
                 let epoch = meta["epoch"].as_u64().unwrap_or(0);
                 self.with_doc(scope, &id, |tx, doc| {
@@ -1772,9 +1827,9 @@ impl MatterService {
                     }
                     tx.link_run(
                         &id,
-                        run_id,
+                        &session_id,
                         epoch,
-                        &run_document(mode, "cancelled", "cancelled", run_id),
+                        &run_document(mode, "cancelled", "cancelled", &session_id),
                     )?;
                     Ok(())
                 })?;
@@ -1819,6 +1874,10 @@ impl MatterService {
                 }),
             );
         }
+        let fingerprint = json!(["cancel-matter", id, expected_opt, reason, cleanup]);
+        if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
+            return Ok(receipt);
+        }
         let revision = match expected_opt {
             Some(rev) => rev,
             None => {
@@ -1836,9 +1895,14 @@ impl MatterService {
             "summary": reason,
             "cleanupWorktree": cleanup,
         });
-        let mut receipt = self.resolve_supervised(supervisor, scope, holds_lease, &resolve_args)?;
-        receipt["scope"] = json!("matter");
-        Ok(receipt)
+        self.resolve_supervised_with_fingerprint(
+            supervisor,
+            scope,
+            holds_lease,
+            &resolve_args,
+            Some(fingerprint),
+            Some("matter"),
+        )
     }
 
     pub fn post_supervised(

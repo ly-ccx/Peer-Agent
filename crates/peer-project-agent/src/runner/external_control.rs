@@ -1876,6 +1876,106 @@ mod tests {
                     resolved_env["evidenceRef"].is_string(),
                     "FullLocal execution must return Evidence ref: {resolved_env:?}"
                 );
+
+                // Direct matter_cancel(scope = "matter") on a Matter with a live active Run
+                // must clear activeRunId, mark latestRun cancelled, and retry idempotently
+                // without expected_revision.
+                let live_dispatch = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_dispatch",
+                        "arguments": {
+                            "operation_id": "op-mcp-dispatch-direct-cancel",
+                            "title": "Direct full cancel test",
+                            "goal": "Verify scope=matter cancel clears activeRunId and retries idempotently.",
+                            "done_means": ["Cancelled cleanly."],
+                            "spec_body": "Spec for direct cancel.\n",
+                            "workspace_mode": "read_only",
+                            "isolation": "worktree",
+                            "runtime_spec": {"instance_id": "codex-default"}
+                        }
+                    }),
+                )
+                .await;
+                let live_matter_id = parse_tool_payload(&live_dispatch)["output"]["matterId"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let first_cancel = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_cancel",
+                        "arguments": {
+                            "matter_id": live_matter_id,
+                            "operation_id": "op-mcp-cancel-direct-active",
+                            "reason": "Abort live run and close matter.",
+                            "scope": "matter"
+                        }
+                    }),
+                )
+                .await;
+                let first_env = parse_tool_payload(&first_cancel);
+                assert_eq!(first_env["output"]["ok"], true, "{first_env:?}");
+                assert_eq!(first_env["output"]["deduped"], false, "{first_env:?}");
+                assert_eq!(first_env["output"]["status"], "cancelled", "{first_env:?}");
+                assert_eq!(first_env["output"]["scope"], "matter", "{first_env:?}");
+
+                let read_cancelled = mcp_rpc(
+                    "tools/call",
+                    json!({"name": "matter_read", "arguments": {"matter_id": live_matter_id}}),
+                )
+                .await;
+                let read_cancelled_env = parse_tool_payload(&read_cancelled);
+                assert!(
+                    read_cancelled_env["output"]["activeRunId"].is_null(),
+                    "matter_cancel(scope=matter) must clear activeRunId: {read_cancelled_env:?}"
+                );
+                assert_eq!(
+                    read_cancelled_env["output"]["latestRun"]["state"], "cancelled",
+                    "matter_cancel(scope=matter) must mark latestRun state cancelled: {read_cancelled_env:?}"
+                );
+                assert_eq!(
+                    read_cancelled_env["output"]["latestRun"]["hostStatus"], "cancelled",
+                    "matter_cancel(scope=matter) must mark latestRun hostStatus cancelled: {read_cancelled_env:?}"
+                );
+
+                // Retrying the exact same operation_id without expected_revision must be idempotent.
+                let retry_cancel = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_cancel",
+                        "arguments": {
+                            "matter_id": live_matter_id,
+                            "operation_id": "op-mcp-cancel-direct-active",
+                            "reason": "Abort live run and close matter.",
+                            "scope": "matter"
+                        }
+                    }),
+                )
+                .await;
+                let retry_env = parse_tool_payload(&retry_cancel);
+                assert_eq!(retry_env["output"]["ok"], true, "{retry_env:?}");
+                assert_eq!(retry_env["output"]["deduped"], true, "{retry_env:?}");
+                assert_eq!(retry_env["output"]["status"], "cancelled", "{retry_env:?}");
+                assert_eq!(retry_env["output"]["scope"], "matter", "{retry_env:?}");
+
+                // Reusing the same operation_id with a different reason must still conflict.
+                let conflict_cancel = mcp_rpc(
+                    "tools/call",
+                    json!({
+                        "name": "matter_cancel",
+                        "arguments": {
+                            "matter_id": live_matter_id,
+                            "operation_id": "op-mcp-cancel-direct-active",
+                            "reason": "Different reason.",
+                            "scope": "matter"
+                        }
+                    }),
+                )
+                .await;
+                let conflict_env = parse_tool_payload(&conflict_cancel);
+                assert_eq!(conflict_env["ok"], false, "{conflict_env:?}");
+                assert_eq!(conflict_env["error"], "OPERATION_CONFLICT", "{conflict_env:?}");
             })
             .await;
         full_executor.finish().await.unwrap();
