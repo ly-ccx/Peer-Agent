@@ -191,7 +191,8 @@ impl MatterFiles {
         }
         let mut file = crate::platform::open_readonly_nofollow(&path)?;
         let total_bytes = file.metadata()?.len();
-        if offset > total_bytes {
+        let offset = offset.min(total_bytes);
+        if offset == total_bytes {
             return Ok(ArtifactSlice {
                 bytes: Vec::new(),
                 offset,

@@ -754,6 +754,29 @@ impl MatterRead<'_> {
         decode(&doc)
     }
 
+    /// Finds the most recent exact identity match. A verified legacy session
+    /// may identify an older row that lacks an explicit Run ID.
+    pub fn run_by_identity(
+        &self,
+        id: &str,
+        run_id: &str,
+        legacy_session_id: Option<&str>,
+    ) -> MatterStoreResult<Option<Value>> {
+        let doc: Option<String> = self
+            .db
+            .query_row(
+                "SELECT document FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND (
+                session_id=?3 OR json_extract(document, '$.runId')=?3
+                OR (session_id=?4 AND json_extract(document, '$.runId') IS NULL))
+             ORDER BY (session_id=?3 OR json_extract(document, '$.runId') IS ?3) DESC,
+                rowid DESC LIMIT 1",
+                params![self.scope, id, run_id, legacy_session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        doc.map(|doc| decode(&doc)).transpose()
+    }
+
     pub fn session_owner(&self, session_id: &str) -> MatterStoreResult<Option<String>> {
         Ok(self
             .db

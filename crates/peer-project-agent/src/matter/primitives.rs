@@ -17,6 +17,21 @@ use std::{
 const HANDOFF_PACK_LIMIT: usize = 8192;
 const MATTER_PREVIEW_BYTES: u64 = 16 * 1024;
 
+pub(crate) fn normalize_matter_read_offsets(args: &mut Value) {
+    const MAX_SAFE_INTEGER: u64 = (1 << f64::MANTISSA_DIGITS) - 1;
+    // The permission digest requires JS-safe integers. Both values already
+    // request EOF because the managed artifact size limit is much smaller.
+    for key in ["reportOffset", "specOffset"] {
+        if let Some(value) = args.get_mut(key)
+            && value
+                .as_u64()
+                .is_some_and(|offset| offset > MAX_SAFE_INTEGER)
+        {
+            *value = json!(MAX_SAFE_INTEGER);
+        }
+    }
+}
+
 struct CollaborationEvent<'a> {
     kind: &'a str,
     role: &'a str,
@@ -168,7 +183,7 @@ impl MatterService {
                 &matter_id,
                 &session_id,
                 0,
-                &run_document(execution_mode, "running", "running", &session_id),
+                &run_document(execution_mode, "running", "running", &session_id, &run_id),
             )?;
             Ok(())
         })?;
@@ -218,7 +233,7 @@ impl MatterService {
         let spec_offset = offset("specOffset")?;
         let after = args["afterSeq"].as_i64().unwrap_or(0).max(0);
         let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as u32;
-        let detail = self.get(
+        let detail = self.get_detail(
             scope,
             id,
             &DetailPage {
@@ -226,6 +241,7 @@ impl MatterService {
                 activity_limit: Some(1),
                 ..Default::default()
             },
+            true,
         )?;
         let events = self.collaboration_events(scope, id, after, limit)?;
         let matter = &detail["matter"];
@@ -240,7 +256,8 @@ impl MatterService {
             "number": matter["number"],
             "title": matter["title"],
             "activeRunId": matter["activeRunId"],
-            "activeRun": detail["runs"].get(0).map(summarize_run),
+            "activeRun": detail["activeRun"],
+            "latestRun": detail["runs"].get(0).map(summarize_run),
             "events": events["events"],
             "latestSeq": events["latestSeq"],
             "specArtifact": matter.get("specArtifact").cloned().unwrap_or(Value::Null),
@@ -285,7 +302,7 @@ impl MatterService {
                 let slice = files
                     .read_artifact_slice(id, path, offset, MATTER_PREVIEW_BYTES)
                     .map_err(file_error)?;
-                let skip = if offset == 0 {
+                let skip = if slice.offset == 0 {
                     0
                 } else {
                     slice
@@ -442,7 +459,7 @@ impl MatterService {
                         id,
                         session,
                         meta["epoch"].as_u64().unwrap_or(0),
-                        &run_document(mode, "running", "running", session),
+                        &run_document(mode, "running", "running", session, run),
                     )?;
                     let files = MatterFiles::new(&self.home);
                     files
@@ -574,7 +591,7 @@ impl MatterService {
                     id,
                     session,
                     meta["epoch"].as_u64().unwrap_or(0),
-                    &run_document(mode, "running", "result_ready", session),
+                    &run_document(mode, "running", "result_ready", session, &run_id),
                 )?;
                 Ok(())
             })?;
@@ -650,7 +667,7 @@ impl MatterService {
                     .to_owned();
                 let mode = meta["executionMode"].as_str().unwrap_or("write").to_owned();
                 let epoch = meta["epoch"].as_u64().unwrap_or(0);
-                (session_id, mode, epoch)
+                (rid, session_id, mode, epoch)
             })
         } else {
             None
@@ -684,8 +701,8 @@ impl MatterService {
                     doc.as_object_mut()
                         .ok_or_else(invalid)?
                         .remove("activeRunId");
-                    if let Some((session_id, mode, epoch)) = cancelled_run.as_ref() {
-                        link_cancelled_run(tx, id, session_id, *epoch, mode, summary)?;
+                    if let Some((run_id, session_id, mode, epoch)) = cancelled_run.as_ref() {
+                        link_cancelled_run(tx, id, session_id, *epoch, mode, run_id, summary)?;
                     }
                 }
                 Ok(())
@@ -865,7 +882,7 @@ impl MatterService {
                 id,
                 &session_id,
                 0,
-                &run_document("write", "running", "running", &session_id),
+                &run_document("write", "running", "running", &session_id, &run_id),
             )?;
             Ok(())
         })?;
@@ -1203,7 +1220,7 @@ impl MatterService {
         Ok(doc["activeRunId"].as_str().map(str::to_owned))
     }
 
-    fn meta(&self, matter_id: &str, run_id: &str) -> Value {
+    pub(super) fn meta(&self, matter_id: &str, run_id: &str) -> Value {
         let relative = format!("runs/{run_id}/meta.json");
         let Ok(slice) = MatterFiles::new(&self.home).read_artifact_slice(
             matter_id,
@@ -2017,7 +2034,7 @@ impl MatterService {
                             .ok_or_else(invalid)?
                             .remove("activeRunId");
                     }
-                    link_cancelled_run(tx, &id, &session_id, epoch, mode, reason)?;
+                    link_cancelled_run(tx, &id, &session_id, epoch, mode, run_id, reason)?;
                     Ok(())
                 })?;
                 self.append_event(
@@ -2482,13 +2499,19 @@ fn link_cancelled_run(
     session_id: &str,
     epoch: u64,
     mode: &str,
+    run_id: &str,
     reason: &str,
 ) -> Result<()> {
     let mut run = match tx.run(matter_id, session_id, epoch) {
         Ok(run) => run,
-        Err(MatterStoreError::NotFound) => run_document(mode, "cancelled", "cancelled", session_id),
+        Err(MatterStoreError::NotFound) => {
+            run_document(mode, "cancelled", "cancelled", session_id, run_id)
+        }
         Err(error) => return Err(error.into()),
     };
+    if run["runId"].is_null() {
+        run["runId"] = json!(run_id);
+    }
     run["state"] = json!("cancelled");
     run["hostStatus"] = json!("cancelled");
     run["endedAt"] = json!(now());
@@ -2497,12 +2520,13 @@ fn link_cancelled_run(
     Ok(())
 }
 
-fn run_document(mode: &str, state: &str, host_status: &str, session: &str) -> Value {
+fn run_document(mode: &str, state: &str, host_status: &str, session: &str, run_id: &str) -> Value {
     json!({
         "role": "worker",
         "executionMode": mode,
         "state": state,
         "hostStatus": host_status,
+        "runId": run_id,
         "sessionId": session,
         "startedAt": now(),
     })
@@ -2761,6 +2785,13 @@ mod tests {
             .unwrap();
         assert_eq!(resolved["lifecycleState"], "done");
         assert_eq!(resolved["status"], "delivered");
+        let delivered = service
+            .matter_read(SCOPE, &json!({"matterId":matter}))
+            .unwrap();
+        assert_eq!(delivered.get("activeRunId"), Some(&Value::Null));
+        assert_eq!(delivered.get("activeRun"), Some(&Value::Null));
+        assert_eq!(delivered["latestRun"]["runId"], run);
+        assert_eq!(delivered["latestRun"]["hostStatus"], "result_ready");
     }
 
     #[test]
@@ -2838,8 +2869,13 @@ mod tests {
         let opened = dispatch(&service, "op-projection", "Short spec.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let session = format!("s-{}", opened["runId"].as_str().unwrap());
-        let mut run = run_document("write", "running", "running", &session);
-        run["runId"] = opened["runId"].clone();
+        let mut run = run_document(
+            "write",
+            "running",
+            "running",
+            &session,
+            opened["runId"].as_str().unwrap(),
+        );
         run["deliveryBinding"] = json!({
             "worktreePath": "goal-plans/worktrees/plan/plan",
             "branch": "PeerAgent/task/example",
@@ -2861,6 +2897,8 @@ mod tests {
             .matter_read(SCOPE, &json!({"matterId":matter}))
             .unwrap();
         let summary = &read["activeRun"];
+        assert_eq!(read["activeRunId"], opened["runId"]);
+        assert_eq!(summary, &read["latestRun"]);
         assert_eq!(summary["runId"], opened["runId"]);
         assert_eq!(summary["sessionId"], session);
         assert_eq!(summary["state"], "running");
@@ -2871,12 +2909,66 @@ mod tests {
             summary["worktreePath"],
             run["deliveryBinding"]["worktreePath"]
         );
+        assert_eq!(summary["branch"], run["deliveryBinding"]["branch"]);
+        assert_eq!(summary["startedAt"], run["startedAt"]);
         for field in ["deliveryBinding", "runtimeIdentity", "launchSpec"] {
             assert!(summary.get(field).is_none(), "{summary}");
         }
-        assert!(read.to_string().len() < 1500, "{read}");
+        assert!(read.to_string().len() < 1800, "{read}");
         let detail = service.get(SCOPE, matter, &DetailPage::default()).unwrap();
         assert_eq!(detail["runs"][0], run);
+
+        let mut legacy_run = run;
+        legacy_run.as_object_mut().unwrap().remove("runId");
+        service
+            .with_doc(SCOPE, matter, |tx, _| {
+                tx.link_run(matter, &session, 0, &legacy_run)?;
+                let review = "later-review";
+                tx.link_run(
+                    matter,
+                    review,
+                    0,
+                    &run_document(
+                        "read_only_review",
+                        "settled",
+                        "result_ready",
+                        review,
+                        review,
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let read = service
+            .matter_read(SCOPE, &json!({"matterId":matter}))
+            .unwrap();
+        assert_eq!(read["activeRunId"], opened["runId"]);
+        assert_eq!(&read["activeRun"], summary);
+        assert_eq!(read["latestRun"]["runId"], "later-review");
+    }
+
+    #[test]
+    fn matter_read_keeps_only_the_latest_run_after_cancellation() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MatterService::new(home.path());
+        let opened = dispatch(&service, "op-cancel-summary", "Specification.\n");
+        let matter = &opened["matterId"];
+        service
+            .matter_resolve(
+                SCOPE,
+                &json!({"matterId":matter,"operationId":"op-cancel-summary-done",
+                    "expectedRevision":opened["revision"],"outcome":"cancelled","summary":"Stop."}),
+            )
+            .unwrap();
+        let read = service
+            .matter_read(SCOPE, &json!({"matterId":matter}))
+            .unwrap();
+        assert_eq!(read.get("activeRunId"), Some(&Value::Null));
+        assert_eq!(read.get("activeRun"), Some(&Value::Null));
+        assert_eq!(read["latestRun"]["runId"], opened["runId"]);
+        assert_eq!(read["latestRun"]["state"], "cancelled");
+        assert_eq!(read["latestRun"]["hostStatus"], "cancelled");
+        assert!(read["latestRun"]["endedAt"].is_string());
     }
 
     #[test]
@@ -3032,7 +3124,13 @@ mod tests {
                             matter,
                             review,
                             0,
-                            &run_document("read_only_review", "settled", "result_ready", review),
+                            &run_document(
+                                "read_only_review",
+                                "settled",
+                                "result_ready",
+                                review,
+                                review,
+                            ),
                         )?;
                         Ok(())
                     })
@@ -3374,7 +3472,7 @@ mod tests {
         let service = MatterService::new(home.path());
         let heading = "# Ship the bus\n\nHand the full specification to the worker.\n\n";
         let boundary = MATTER_PREVIEW_BYTES as usize - 2;
-        let tail = format!("🦀中文{}\n", "后续".repeat(1300));
+        let tail = format!("🦀中文{}🦀", "后续".repeat(1300));
         let spec_body = format!("{}{}", "s".repeat(boundary - heading.len()), tail);
         let spec = format!("{heading}{spec_body}");
         let report = format!("{}{tail}", "r".repeat(boundary));
@@ -3401,7 +3499,8 @@ mod tests {
         assert_eq!(next, boundary as u64);
         assert_eq!(first["specNextOffset"], next);
         let second = page(next);
-        let mid_scalar = page(next + 1);
+        let mid_emoji = page(next + 1);
+        let mid_chinese = page(next + 5);
         for (kind, original) in [("report", report), ("spec", spec)] {
             let content = format!("{kind}Content");
             let next_offset = format!("{kind}NextOffset");
@@ -3421,12 +3520,23 @@ mod tests {
                 .as_bytes(),
                 original.as_bytes()
             );
-            assert_eq!(mid_scalar[&offset], next + 4);
-            assert_eq!(mid_scalar[&content], &original[(next + 4) as usize..]);
-            for at in [original.len() as u64, original.len() as u64 + 7, u64::MAX] {
+            assert_eq!(mid_emoji[&offset], next + 4);
+            assert_eq!(mid_emoji[&content], &original[(next + 4) as usize..]);
+            assert_eq!(mid_chinese[&offset], next + 7);
+            assert_eq!(mid_chinese[&content], &original[(next + 7) as usize..]);
+            let bytes = original.len() as u64;
+            for at in [
+                bytes - 3,
+                bytes - 2,
+                bytes - 1,
+                bytes,
+                bytes + 7,
+                999999,
+                u64::MAX,
+            ] {
                 let empty = page(at);
                 assert_eq!(empty[&content], "");
-                assert_eq!(empty[&offset], at);
+                assert_eq!(empty[&offset], bytes);
                 assert_eq!(empty[&truncated], false);
                 assert!(empty[&next_offset].is_null());
             }

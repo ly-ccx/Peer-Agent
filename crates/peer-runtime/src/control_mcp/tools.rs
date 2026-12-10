@@ -180,7 +180,11 @@ impl ControlTool {
         };
         let (properties, required) = match self {
             Self::WorkspaceRead => (
-                json!({"path":{"type":"string","maxLength":2048}}),
+                json!({
+                    "path":{"type":"string","maxLength":2048},
+                    "start_line":{"type":"integer","minimum":1,"description":"Optional 1-based starting line number."},
+                    "end_line":{"type":"integer","minimum":1,"description":"Optional 1-based inclusive ending line number."}
+                }),
                 json!(["path"]),
             ),
             Self::MemoryRead => (
@@ -369,6 +373,8 @@ pub enum ExternalMemorySource {
 pub enum ControlCall {
     WorkspaceRead {
         path: String,
+        start_line: Option<u64>,
+        end_line: Option<u64>,
     },
     MemoryRead {
         scope: MemoryScopeKey,
@@ -492,12 +498,6 @@ pub enum ControlCall {
 enum MemoryDomain {
     Project,
     Global,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkspaceRead {
-    path: String,
 }
 
 #[derive(Deserialize)]
@@ -788,17 +788,42 @@ pub(super) fn call(
 ) -> Result<ControlCall, ControlError> {
     Ok(match tool {
         ControlTool::WorkspaceRead => {
-            let req: WorkspaceRead = decode(input)?;
-            if !valid_text(&req.path, 2048)
-                || req.path.contains(['\\', ':'])
-                || req
-                    .path
+            check_allowed_keys(&input, &["path", "start_line", "end_line"])?;
+            let path = input["path"]
+                .as_str()
+                .ok_or(ControlError::InvalidArguments)?;
+            let line = |key| {
+                input
+                    .get(key)
+                    .map(|value| {
+                        value
+                            .as_u64()
+                            .filter(|line| *line > 0)
+                            .ok_or(ControlError::InvalidArguments)
+                    })
+                    .transpose()
+            };
+            let start_line = line("start_line")?;
+            let end_line = line("end_line")?;
+            if start_line
+                .zip(end_line)
+                .is_some_and(|(start, end)| end < start)
+            {
+                return Err(ControlError::InvalidArguments);
+            }
+            if !valid_text(path, 2048)
+                || path.contains(['\\', ':'])
+                || path
                     .split('/')
                     .any(|part| part.is_empty() || part.starts_with('.'))
             {
                 return Err(ControlError::ResourceDenied);
             }
-            ControlCall::WorkspaceRead { path: req.path }
+            ControlCall::WorkspaceRead {
+                path: path.to_owned(),
+                start_line,
+                end_line,
+            }
         }
         ControlTool::MemoryRead => {
             let req: MemoryRead = decode(input)?;
@@ -1337,6 +1362,60 @@ mod host_binding {
             permission_tier: RuntimePermissionLevel::Ask,
             allow_global_memory: false,
             mail: None,
+        }
+    }
+
+    #[test]
+    fn workspace_read_requires_positive_inclusive_line_ranges() {
+        let scope = scope();
+        let definition = ControlTool::WorkspaceRead.definition(&scope);
+        for key in ["start_line", "end_line"] {
+            let property = &definition["inputSchema"]["properties"][key];
+            assert_eq!(property["type"], "integer");
+            assert_eq!(property["minimum"], 1);
+        }
+        assert_eq!(definition["inputSchema"]["required"], json!(["path"]));
+        for (args, expected_start, expected_end) in [
+            (json!({"path":"data.txt"}), None, None),
+            (json!({"path":"data.txt","start_line":3}), Some(3), None),
+            (json!({"path":"data.txt","end_line":3}), None, Some(3)),
+            (
+                json!({"path":"data.txt","start_line":3,"end_line":3}),
+                Some(3),
+                Some(3),
+            ),
+        ] {
+            assert!(matches!(
+                call(ControlTool::WorkspaceRead, &scope, args),
+                Ok(ControlCall::WorkspaceRead { path, start_line, end_line })
+                    if path == "data.txt" && start_line == expected_start && end_line == expected_end
+            ));
+        }
+        for key in ["start_line", "end_line"] {
+            for value in [
+                json!(0),
+                json!(-1),
+                json!(1.5),
+                json!(1.0),
+                json!("1"),
+                json!(null),
+            ] {
+                let mut args = json!({"path":"data.txt"});
+                args[key] = value;
+                assert!(matches!(
+                    call(ControlTool::WorkspaceRead, &scope, args),
+                    Err(ControlError::InvalidArguments)
+                ));
+            }
+        }
+        for args in [
+            json!({"path":"data.txt","start_line":4,"end_line":3}),
+            json!({"path":"data.txt","startLine":3}),
+        ] {
+            assert!(matches!(
+                call(ControlTool::WorkspaceRead, &scope, args),
+                Err(ControlError::InvalidArguments)
+            ));
         }
     }
 

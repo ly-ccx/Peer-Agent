@@ -968,6 +968,55 @@ async fn call(client: &Client, http: &ControlHttpMount, name: &str, args: Value)
 }
 
 #[tokio::test]
+async fn control_mcp_workspace_read_dispatches_valid_line_ranges_only() {
+    let host = Arc::new(ControlHost::default());
+    let server = mcp_host(scope(&[ControlTool::WorkspaceRead]), host.clone());
+    let http = server.bind_http().await.unwrap();
+    let client = client();
+    initialize(&client, &http).await;
+
+    for (args, expected_start, expected_end) in [
+        (json!({"path":"data.txt","start_line":3}), Some(3), None),
+        (json!({"path":"data.txt","end_line":5}), None, Some(5)),
+        (
+            json!({"path":"data.txt","start_line":3,"end_line":5}),
+            Some(3),
+            Some(5),
+        ),
+    ] {
+        let result = call(&client, &http, "workspace_read", args).await;
+        assert_eq!(
+            result["result"]["structuredContent"]["receipt"],
+            "host-owned"
+        );
+        assert!(matches!(
+            host.calls.lock().unwrap().last(),
+            Some(ControlCall::WorkspaceRead { path, start_line, end_line })
+                if path == "data.txt" && *start_line == expected_start && *end_line == expected_end
+        ));
+    }
+    for value in [json!(0), json!(-1), json!(1.5), json!("1"), Value::Null] {
+        let result = call(
+            &client,
+            &http,
+            "workspace_read",
+            json!({"path":"data.txt","start_line":value}),
+        )
+        .await;
+        assert_eq!(result["error"]["message"], "INVALID_ARGUMENTS");
+    }
+    let reversed = call(
+        &client,
+        &http,
+        "workspace_read",
+        json!({"path":"data.txt","start_line":5,"end_line":3}),
+    )
+    .await;
+    assert_eq!(reversed["error"]["message"], "INVALID_ARGUMENTS");
+    assert_eq!(host.calls.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn control_mcp_accepts_client_metadata_and_reinitialization() {
     let host = Arc::new(ControlHost::default());
     let server = mcp_host(

@@ -977,7 +977,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
     fn prepare(
         &mut self,
         capability: &str,
-        args: Value,
+        mut args: Value,
         _workspace: &Path,
         _home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
@@ -1005,6 +1005,9 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         if capability == crate::matter::tools::CANCEL_CAPABILITY {
             crate::matter::cancel_cleanup_flags(&args)
                 .map_err(|_| HostError("INVALID_ARGUMENTS"))?;
+        }
+        if capability == "local.matter.matter_read" {
+            crate::matter::normalize_matter_read_offsets(&mut args);
         }
         Ok(Box::new(PreparedProjectEffect {
             capability: capability.to_owned(),
