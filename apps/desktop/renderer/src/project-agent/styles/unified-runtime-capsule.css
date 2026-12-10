@@ -286,7 +286,6 @@
 .unified-runtime-hit,
 .unified-runtime-action,
 .unified-runtime-link,
-.unified-runtime-card button,
 .unified-runtime-seg button {
   font: inherit;
   cursor: pointer;
@@ -365,11 +364,6 @@ button.unified-runtime-model .pa-dropdown-item-label {
   gap: 4px;
 }
 
-.unified-runtime-lock {
-  flex: none;
-  color: var(--graphite-mute);
-}
-
 .unified-runtime-pop .pa-dropdown-item-hint,
 .unified-runtime-hit-subtitle {
   align-self: flex-start;
@@ -446,15 +440,6 @@ button.unified-runtime-model .pa-dropdown-item-label {
   background: transparent;
   color: var(--graphite-base);
   text-align: left;
-}
-
-.unified-runtime-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--chrome-hairline);
 }
 
 .unified-runtime-action {
@@ -635,85 +620,6 @@ button.unified-runtime-model .pa-dropdown-item-label {
 .unified-runtime-effort-label strong {
   color: var(--graphite-base);
   font-weight: 600;
-}
-
-.unified-runtime-collapse {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  transform: translateY(-4px);
-  transition:
-    grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.unified-runtime-collapse.is-open {
-  grid-template-rows: 1fr;
-  opacity: 1;
-  transform: none;
-}
-
-.unified-runtime-collapse-inner {
-  min-height: 0;
-  overflow: hidden;
-}
-
-.unified-runtime-card {
-  margin-top: 6px;
-  padding: 8px;
-  border-radius: var(--ui-radius-control);
-  background: var(--control-fill);
-}
-
-.unified-runtime-card p {
-  margin: 0 0 8px;
-  color: var(--graphite-soft);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.unified-runtime-card strong {
-  color: var(--graphite-base);
-  font-weight: 620;
-}
-
-.unified-runtime-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.unified-runtime-card button,
-.unified-runtime-link {
-  border: 0;
-  background: transparent;
-}
-
-.unified-runtime-card button {
-  min-height: 28px;
-  padding: 4px 8px;
-  border-radius: var(--ui-radius-pill);
-  background: var(--paper-sheet);
-  color: var(--graphite-base);
-  font-size: 12px;
-  font-weight: 560;
-}
-
-.unified-runtime-card button.is-primary,
-.unified-runtime-card button.is-primary:hover {
-  background: var(--chrome-keycap-bg);
-  color: var(--chrome-keycap-fg);
-}
-
-.unified-runtime-card button.is-cancel,
-.unified-runtime-card button.is-cancel:hover {
-  background: transparent;
-  color: var(--graphite-soft);
-}
-
-.unified-runtime-card button:not(.is-primary, .is-cancel):hover {
-  background: var(--control-fill-hover);
 }
 
 .unified-runtime-sep {

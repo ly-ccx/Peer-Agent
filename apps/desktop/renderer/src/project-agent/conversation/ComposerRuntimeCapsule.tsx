@@ -17,8 +17,7 @@ import { botFixedModelPolicy, botInheritModelPolicy, botConfiguredModelSelection
 import { botModelPolicyKey } from '../state/botModelState';
 import type { BotModelsControlState } from '../state/useBotModels';
 import { UnifiedRuntimeModelCapsule } from './UnifiedRuntimeModelCapsule';
-import type { ThreadAction } from './ConversationRuntimeControls';
-import { allowConversationHandoff, capsuleEngineListed, engineMcpHint } from './globalPeerEngines';
+import { capsuleEngineListed, engineMcpHint } from './globalPeerEngines';
 import { externalEffortLevels, type CapsuleCommit, type CapsuleEngineChoice, type CapsuleModelChoice, type CapsuleModelGroup } from './unifiedRuntimeCapsuleModel';
 
 const ROLE = 'project_agent';
@@ -49,8 +48,8 @@ function engineSubtitle(entry: RuntimeDirectoryEntry, zh: boolean, showMcpHint: 
 }
 
 export function ComposerRuntimeCapsule({
-  session, directory, threadRuntime, row, binding, runtimeReady, global, preserved, generating,
-  policy, modelControls, i18n, zh, onPending, onOpenRuntimes, onOpenThread, onRequestDialog,
+  session, directory, threadRuntime, row, binding, runtimeReady, global, generating,
+  policy, modelControls, i18n, zh, onPending, onOpenRuntimes, onPersistRuntime,
 }: {
   readonly session: ProjectInputRecovery;
   readonly directory: ReturnType<typeof useRuntimeDirectory>;
@@ -59,7 +58,6 @@ export function ComposerRuntimeCapsule({
   readonly binding?: RuntimeBinding;
   readonly runtimeReady: boolean;
   readonly global: boolean;
-  readonly preserved: boolean;
   readonly generating: boolean;
   readonly policy?: ProjectModelPolicy | null;
   readonly modelControls: BotModelsControlState;
@@ -67,8 +65,7 @@ export function ComposerRuntimeCapsule({
   readonly zh: boolean;
   readonly onPending: (pending: boolean) => void;
   readonly onOpenRuntimes?: (trigger?: HTMLElement) => void;
-  readonly onOpenThread?: (conversationId: string) => void;
-  readonly onRequestDialog: (action: ThreadAction, engineId?: string) => void;
+  readonly onPersistRuntime?: (binding: RuntimeBinding) => void | Promise<void>;
 }) {
   const view = modelControls.views.project_agent;
   const isPeer = !binding || binding.kind === 'peer';
@@ -128,8 +125,6 @@ export function ComposerRuntimeCapsule({
   const externalDefault = !isPeer && !binding?.model;
   const effortLevels = isPeer ? modelEffortLevels(found?.model) : runtimeModelEfforts(row, binding?.model);
   const externalEffort = isEffortLevel(binding?.effort) && effortLevels.includes(binding.effort) ? binding.effort : 'default';
-  const handedOff = Boolean(threadRuntime?.handoffDestinationId);
-  const locked = Boolean(threadRuntime && threadRuntime.runtimeState !== 'empty');
   const pendingRole = Boolean(modelControls.pending
     && botModelPolicyKey({ overrides: { [ROLE]: modelControls.pending.overrides?.[ROLE] } })
       !== botModelPolicyKey({ overrides: { [ROLE]: policy?.overrides?.[ROLE] } }));
@@ -164,18 +159,6 @@ export function ComposerRuntimeCapsule({
   }
 
   async function onCommit(action: CapsuleCommit) {
-    if (action.type === 'open') {
-      onOpenThread?.(action.conversationId);
-      return undefined;
-    }
-    if (action.type === 'dialog') {
-      if (action.engineId) {
-        const failure = await ensureConfigured(action.engineId);
-        if (failure) return failure;
-      }
-      onRequestDialog(action.action, action.engineId);
-      return undefined;
-    }
     if (action.type === 'model') {
       if (isPeer) {
         await changeModel(action.modelId);
@@ -185,7 +168,9 @@ export function ComposerRuntimeCapsule({
       const model = action.modelId === ':runtime-default' ? undefined : action.modelId;
       const effort = isEffortLevel(binding.effort) && binding.effort !== 'default'
         && runtimeModelEfforts(row, model).includes(binding.effort) ? binding.effort : undefined;
-      session.edit({ runtimeOverride: { ...binding, model, effort } });
+      const nextBinding: RuntimeBinding = { ...binding, model, effort };
+      session.edit({ runtimeOverride: nextBinding });
+      void onPersistRuntime?.(nextBinding);
       return undefined;
     }
     const failure = await ensureConfigured(action.engineId);
@@ -195,11 +180,14 @@ export function ComposerRuntimeCapsule({
     const next = bindingForRuntime(entry);
     if (next.kind === 'peer') {
       session.edit({ runtimeOverride: next });
+      void onPersistRuntime?.(next);
       if (action.modelId) await changeModel(action.modelId);
       return undefined;
     }
     const model = action.modelId && action.modelId !== ':runtime-default' ? action.modelId : undefined;
-    session.edit({ runtimeOverride: { ...next, ...(model ? { model } : {}) } });
+    const nextBinding: RuntimeBinding = { ...next, ...(model ? { model } : {}) };
+    session.edit({ runtimeOverride: nextBinding });
+    void onPersistRuntime?.(nextBinding);
     return undefined;
   }
 
@@ -221,7 +209,9 @@ export function ComposerRuntimeCapsule({
       }
       : level => {
         if (!binding) return undefined;
-        session.edit({ runtimeOverride: { ...binding, effort: level === 'default' ? undefined : level } });
+        const nextBinding: RuntimeBinding = { ...binding, effort: level === 'default' ? undefined : level };
+        session.edit({ runtimeOverride: nextBinding });
+        void onPersistRuntime?.(nextBinding);
         return undefined;
       }) : undefined}
     fastMode={fastMode}
@@ -230,12 +220,7 @@ export function ComposerRuntimeCapsule({
       if (!peerModel || !view?.eligibleModelIds.includes(peerModel.id)) return undefined;
       return modelControls.save(botFixedModelPolicy(policy, ROLE, peerModel, effortValue, enabled));
     } : undefined}
-    locked={locked}
-    history={preserved}
-    allowHandoff={allowConversationHandoff(locked, handedOff)}
-    destinationId={threadRuntime?.handoffDestinationId ?? undefined}
-    selectionEnabled={runtimeReady && !preserved && !generating}
-    unavailableDiagnostic={threadRuntime?.runtimeState === 'unavailable' ? threadRuntime.runtimeDiagnostic ?? '' : null}
+    selectionEnabled={runtimeReady && !generating}
     disabled={generating || !threadRuntime}
     busy={isPeer && modelControls.busy}
     zh={zh}

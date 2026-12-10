@@ -187,26 +187,22 @@ impl ProjectAgentRunner {
             if !is_external_text_input(input) {
                 return Err(ProjectError::code("runtime_attachment_unsupported"));
             }
-            let prompt = external_launch::with_context_note(
-                context_note,
-                crate::runtime_binding::external_direct_prompt(&store, opts.conversation_id, input)?,
-            );
             if previous.as_ref().is_some_and(|identity| !same_instance(
                 identity, runtime_id, &config_fingerprint, legacy_account,
             )) {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
-            let (resume, _) = store.fold_committed(opts.conversation_id, || None, |latest, row, _| {
-                if row.get("runtimeIdentity").and_then(|identity| {
-                    serde_json::from_value::<RuntimeFrozenIdentity>(identity.clone()).ok()
-                }).is_some_and(|identity| same_instance(&identity, runtime_id, &config_fingerprint, legacy_account))
-                    && row["runtimeProtocol"]["phase"] == "dispatch"
-                    && let Some(session) = row["runtimeProtocol"]["sessionId"].as_str()
-                {
-                    *latest = Some(session.to_owned());
-                }
-                Ok(())
-            })?;
+            let prepared = crate::runtime_binding::prepare_external_direct_turn(
+                &store,
+                &workspace,
+                opts.conversation_id,
+                input,
+                &selection.instance.manifest().id,
+                |identity| same_instance(identity, runtime_id, &config_fingerprint, legacy_account),
+                crate::runtime_binding::ExternalResumeMode::DispatchSession,
+            )?;
+            let prompt = external_launch::with_context_note(context_note, prepared.prompt);
+            let resume = prepared.resume_session_id;
             let mut lease = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),

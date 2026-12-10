@@ -92,4 +92,24 @@ test('the open thread wins, a peer lock stays blank, and the global Peer bot wea
     { lockedRuntime: { kind: 'peer', instanceId: 'peer-builtin', manifestId: 'peer' } },
   );
   assert.equal(resolveBotChannelBadge(globalPeer), null);
+
+  // In-place engine switch (draftBinding) immediately updates the badge over the previous thread runtime.
+  const switchedToCodex = botAvatarRuntimeProps(
+    { kind: 'project', runtimeBinding: { kind: 'peer' } },
+    {
+      lockedRuntime: { kind: 'acp', instanceId: 'antigravity-acp-default', manifestId: 'antigravity_acp' },
+      draftBinding: { kind: 'codex', instanceId: 'codex-default' },
+    },
+  );
+  assert.equal(switchedToCodex.runtimeManifestId, 'codex');
+
+  // Switching back to Peer Core immediately clears the engine badge.
+  const switchedToPeer = botAvatarRuntimeProps(
+    { kind: 'project', runtimeBinding: { kind: 'codex' } },
+    {
+      lockedRuntime: { kind: 'codex', instanceId: 'codex-default', manifestId: 'codex' },
+      draftBinding: { kind: 'peer', instanceId: 'peer-builtin' },
+    },
+  );
+  assert.equal(resolveBotChannelBadge(switchedToPeer), null);
 });

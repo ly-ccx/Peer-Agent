@@ -152,6 +152,7 @@ const unavailableApi: ClientApi = {
   projectAgentListAttention: unavailableMethod('projectAgentListAttention'),
   projectAgentNewConversation: unavailableMethod('projectAgentNewConversation'),
   projectAgentCreateDirectConversation: unavailableMethod('projectAgentCreateDirectConversation'),
+  projectAgentSetConversationRuntime: unavailableMethod('projectAgentSetConversationRuntime'),
   projectConversationHandoffPreview: unavailableMethod('projectConversationHandoffPreview'),
   projectConversationHandoffCommit: unavailableMethod('projectConversationHandoffCommit'),
   projectAgentEnsureGlobal: unavailableMethod('projectAgentEnsureGlobal'),

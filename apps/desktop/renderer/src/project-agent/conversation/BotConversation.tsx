@@ -200,9 +200,8 @@ function BotConversationContent({
     () => session.getSnapshot().draft.runtimeOverride ?? null,
   );
   const lockedRuntime = conversation.threadRuntime?.lockedRuntime ?? null;
-  const draftBinding = lockedRuntime
-    ? null
-    : runtimeOverride ?? (conversation.threadRuntime?.runtimeState === 'empty' ? conversation.threadRuntime.runtimeCandidate ?? null : null);
+  const draftBinding = runtimeOverride
+    ?? (conversation.threadRuntime?.runtimeState === 'empty' ? conversation.threadRuntime.runtimeCandidate ?? null : null);
   const channel = botAvatarRuntimeProps(profile, { activeRuntimeBinding, lockedRuntime, draftBinding, entries });
   const { executorKind, runtimeManifestId } = channel;
   useEffect(() => {
@@ -475,7 +474,6 @@ function BotConversationContent({
       <BotConversationComposer key={`composer:${workspaceId}`} workspaceId={workspaceId}
         conversation={conversation} profile={profile} waitingForModel={waitingForModel} modelControls={modelControls} label={label} i18n={i18n} taskRequest={taskRequest}
         citeRequest={citeRequest} onOpenTask={onLocateSession} onOpenRuntimes={onOpenRuntimes}
-        onOpenThread={id => onOpenThread(id, true)}
         onJump={messageId => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }} />
     </div>
     {matterPane}

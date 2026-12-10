@@ -1,6 +1,6 @@
 //! Core-owned routing and transfer of direct Bot conversations.
 use super::*;
-use crate::runtime_binding::{check_conversation_override, direct_conversation_owned};
+use crate::runtime_binding::{direct_conversation_owned, same_runtime_target};
 use peer_protocol::{
     ConversationDispatchPhase,
     runtime_harness::{
@@ -34,7 +34,6 @@ pub struct ConversationHandoffRequest {
 enum RuntimeState {
     Empty,
     Locked(Box<LockedConversationRuntime>),
-    LegacyReadonly,
 }
 
 fn is_user_conversation_input(row: &Value) -> bool {
@@ -47,93 +46,30 @@ fn is_user_conversation_input(row: &Value) -> bool {
 #[derive(Default)]
 struct HistoricalRuntime {
     user_inputs: usize,
-    unmatched_inputs: HashSet<String>,
     identity: Option<(RuntimeFrozenIdentity, String)>,
     lock: Option<LockedConversationRuntime>,
-    mixed: bool,
 }
 
 impl HistoricalRuntime {
     fn observe(&mut self, row: &Value) {
         if is_user_conversation_input(row) {
             self.user_inputs += 1;
-            if let Some(anchor) = row["id"].as_str().filter(|id| id.starts_with("input-")) {
-                if self.unmatched_inputs.len() < 4096 {
-                    self.unmatched_inputs.insert(crate::sha256_json(
-                        &json!({"kind":"user","anchors":[anchor],"events":[]}),
-                    ));
-                } else {
-                    self.mixed = true;
-                }
-            } else {
-                self.mixed = true;
+            if let Some(raw) = row.get("lockedRuntime")
+                && let Ok(lock) = serde_json::from_value(raw.clone())
+            {
+                self.lock = Some(lock);
             }
-            if let Some(raw) = row.get("lockedRuntime") {
-                match serde_json::from_value(raw.clone()) {
-                    Ok(lock) if self.lock.as_ref().is_none_or(|previous| previous == &lock) => {
-                        self.lock = Some(lock);
-                    }
-                    _ => self.mixed = true,
-                }
-            }
-        }
-        if let Some(digest) = row["directIntakeDigest"].as_str() {
-            self.unmatched_inputs.remove(digest);
         }
         if !row["directIntakeDigest"].is_string() && row["runtimeProtocol"]["phase"] != "dispatch" {
             return;
         }
-        let Some((identity, at)) = row.get("runtimeIdentity").and_then(|value| {
+        if let Some((identity, at)) = row.get("runtimeIdentity").and_then(|value| {
             let identity: RuntimeFrozenIdentity = serde_json::from_value(value.clone()).ok()?;
             Some((identity, row["createdAt"].as_str()?.to_owned()))
-        }) else {
-            self.mixed = true;
-            return;
-        };
-        if let Some((first, _)) = &self.identity {
-            self.mixed |= first.run_runtime_kind != identity.run_runtime_kind
-                || first.runtime_instance_id != identity.runtime_instance_id
-                || first.manifest_id != identity.manifest_id
-                || first.instance_config_fingerprint != identity.instance_config_fingerprint
-                || first.account_scope != identity.account_scope
-                || first.account_usage_revision != identity.account_usage_revision;
-        } else {
+        }) {
             self.identity = Some((identity, at));
         }
     }
-}
-
-fn external_session_established(
-    store: &ConversationStore,
-    conversation_id: &str,
-) -> Result<bool, ProjectError> {
-    let (established, _) = store.fold_committed(
-        conversation_id,
-        || false,
-        |established, row, _| {
-            if *established {
-                return Ok(());
-            }
-            let protocol = &row["runtimeProtocol"];
-            let session = protocol["sessionId"]
-                .as_str()
-                .is_some_and(|value| !value.trim().is_empty())
-                || protocol["threadId"]
-                    .as_str()
-                    .is_some_and(|value| !value.trim().is_empty());
-            let reply = row["kind"] == "agent_reply";
-            let completed = row["kind"] == "agent_turn"
-                && matches!(
-                    row["meta"]["diagnosticTiming"]["outcome"].as_str(),
-                    Some("done" | "success" | "completed")
-                );
-            if session || reply || completed {
-                *established = true;
-            }
-            Ok(())
-        },
-    )?;
-    Ok(established)
 }
 
 pub(super) fn adopt_locked_selection(
@@ -145,13 +81,8 @@ pub(super) fn adopt_locked_selection(
     preference: Option<&RuntimeBinding>,
 ) -> Result<DirectRuntimeSelection, ProjectError> {
     let locked = conversation_lock_for_turn(store, conversation_id, locked);
-    let resolved = DirectRuntimeSelection::resolve_locked_turn(
-        home,
-        workspace_path,
-        &locked,
-        preference,
-        || external_session_established(store, conversation_id),
-    )?;
+    let resolved =
+        DirectRuntimeSelection::resolve_locked_turn(home, workspace_path, &locked, preference)?;
     if let Some(lock) = &resolved.refreshed
         && store
             .refresh_locked_runtime(conversation_id, lock)?
@@ -235,13 +166,13 @@ impl NativeProjectHost {
         meta: &Value,
         queued: &[ProjectInput],
     ) -> Result<RuntimeState, ProjectError> {
-        if let Some(lock) = meta.get("lockedRuntime") {
+        if let Some(lock) = meta.get("lockedRuntime").filter(|v| !v.is_null()) {
             return Ok(RuntimeState::Locked(
                 serde_json::from_value(lock.clone())
                     .map_err(|_| ProjectError::code("CONVERSATION_RUNTIME_INVALID"))?,
             ));
         }
-        if let Some(lock) = queued.iter().find_map(|row| {
+        if let Some(lock) = queued.iter().rev().find_map(|row| {
             (row.thread_target == *target)
                 .then_some(row.locked_runtime.as_ref())
                 .flatten()
@@ -268,15 +199,11 @@ impl NativeProjectHost {
         if facts.user_inputs == 0 && !queued.iter().any(|row| row.thread_target == *target) {
             return Ok(RuntimeState::Empty);
         }
-        if facts.mixed {
-            return Ok(RuntimeState::LegacyReadonly);
-        }
         if let Some(lock) = facts.lock {
             return Ok(RuntimeState::Locked(Box::new(lock)));
         }
-        let Some((identity, at)) = facts.identity.filter(|_| facts.unmatched_inputs.is_empty())
-        else {
-            return Ok(RuntimeState::LegacyReadonly);
+        let Some((identity, at)) = facts.identity else {
+            return Ok(RuntimeState::Empty);
         };
         let instance_id = match identity.runtime_instance_id.as_str() {
             "local:peer" => "peer-builtin",
@@ -285,33 +212,10 @@ impl NativeProjectHost {
             id => id,
         };
         let Some(manifest_id) = identity.manifest_id else {
-            return Ok(RuntimeState::LegacyReadonly);
+            return Ok(RuntimeState::Empty);
         };
         let fingerprint = if identity.run_runtime_kind == RuntimeKind::Peer {
-            if identity.account_scope.is_none()
-                || identity.account_usage_revision.is_none()
-                || identity.model_provider_id.is_none()
-            {
-                return Ok(RuntimeState::LegacyReadonly);
-            }
-            let account = crate::runtime_binding::read_account_generation(
-                &self.data_home,
-                identity
-                    .model_provider_id
-                    .as_deref()
-                    .expect("verified provider"),
-            )?;
-            if account.is_some_and(|current| {
-                Some(current.account_scope) == identity.account_scope
-                    && Some(current.account_usage_revision) == identity.account_usage_revision
-            }) {
-                crate::sha256_json(&json!(["peer-builtin"]))
-            } else {
-                crate::sha256_json(&json!([
-                    identity.account_scope,
-                    identity.account_usage_revision
-                ]))
-            }
+            crate::sha256_json(&json!(["peer-builtin"]))
         } else if let Some(fingerprint) = identity.instance_config_fingerprint {
             let path =
                 self.direct_workspace_path(meta["workspaceId"].as_str().unwrap_or_default())?;
@@ -324,7 +228,7 @@ impl NativeProjectHost {
                 })
                 .map_or(fingerprint, |current| current.account_fingerprint(&path))
         } else {
-            return Ok(RuntimeState::LegacyReadonly);
+            return Ok(RuntimeState::Empty);
         };
         Ok(RuntimeState::Locked(Box::new(LockedConversationRuntime {
             kind: identity.run_runtime_kind,
@@ -365,21 +269,18 @@ impl NativeProjectHost {
         });
         match state {
             RuntimeState::Empty => result["runtimeState"] = json!("empty"),
-            RuntimeState::LegacyReadonly => {
-                result["runtimeState"] = json!("legacy_mixed_readonly");
-            }
             RuntimeState::Locked(lock) => {
                 let projected = self.direct_workspace_path(workspace).and_then(|path| {
-                    DirectRuntimeSelection::project_locked(&self.data_home, &path, &lock, || {
-                        external_session_established(&self.conversations, &id)
-                    })
+                    DirectRuntimeSelection::project_locked(&self.data_home, &path, &lock)
                 });
                 result["lockedRuntime"] = json!(lock);
-                if let Some(binding) = queued
-                    .iter()
-                    .rev()
-                    .find(|row| row.thread_target == target)
-                    .and_then(|row| row.runtime_override.as_ref())
+                if meta["runtimeCandidate"].is_null()
+                    && let Some(binding) = queued
+                        .iter()
+                        .rev()
+                        .find(|row| row.thread_target == target)
+                        .and_then(|row| row.runtime_override.as_ref())
+                        .filter(|binding| same_runtime_target(&lock, binding))
                 {
                     result["runtimeCandidate"] = json!(binding);
                 }
@@ -401,6 +302,41 @@ impl NativeProjectHost {
         Ok(result)
     }
 
+    /// Persist a user's in-place runtime switch for a direct conversation so
+    /// sidebar badges, navigation, and restarts remember the chosen engine.
+    pub fn set_direct_thread_runtime(
+        &self,
+        workspace: &str,
+        conversation: Option<&str>,
+        binding: &RuntimeBinding,
+    ) -> Result<Value, ProjectError> {
+        binding.validate().map_err(ProjectError::code)?;
+        let (profile, id, meta) = self.direct_scope(workspace, conversation)?;
+        let workspace_path = self.direct_workspace_path(workspace)?;
+        let target = thread_target(&profile, &id);
+        let queued = self.inputs.list(workspace)?;
+        let state = self.thread_runtime(&id, &target, &meta, &queued)?;
+        let selection = DirectRuntimeSelection::resolve_or_discovered(&self.data_home, binding)?;
+        self.check_direct_target(&profile, &selection)?;
+        let selection = selection.persist_discovered(&self.data_home)?;
+        let exact = selection.exact_binding();
+        if matches!(state, RuntimeState::Empty)
+            && meta.get("lockedRuntime").is_none_or(Value::is_null)
+        {
+            self.conversations
+                .set_conversation_runtime(&id, None, Some(&exact))?;
+        } else {
+            let next_lock = selection.conversation_lock(&workspace_path, now_iso());
+            self.conversations
+                .set_conversation_runtime(&id, Some(&next_lock), Some(&exact))?;
+        }
+        Ok(json!({
+            "ok": true,
+            "conversationId": id,
+            "threadRuntime": self.direct_thread_projection(workspace, Some(&id))?,
+        }))
+    }
+
     pub(super) fn submit_locked_conversation_input(
         &self,
         req: &SubmitInputRequest<'_>,
@@ -415,19 +351,33 @@ impl NativeProjectHost {
             .submit_guarded(req, target.clone(), requested, |row, queued| {
                 let (profile, _, meta) = self.direct_scope(req.workspace_id, Some(&id))?;
                 let state = self.thread_runtime(&id, &target, &meta, queued)?;
-                if let (RuntimeState::Locked(locked), Some(requested)) = (&state, requested) {
-                    check_conversation_override(locked, requested)?;
-                }
-                if !meta["handoffDestinationId"].is_null() {
-                    return Err(ProjectError::code("CONVERSATION_HANDED_OFF_READONLY"));
-                }
                 let (locked, selection) = match state {
-                    RuntimeState::LegacyReadonly => {
-                        return Err(ProjectError::code("CONVERSATION_LEGACY_READONLY"));
+                    RuntimeState::Locked(locked)
+                        if requested.is_some_and(|req| !same_runtime_target(&locked, req)) =>
+                    {
+                        let requested = requested.expect("checked requested binding");
+                        let selection = DirectRuntimeSelection::resolve_or_discovered(
+                            &self.data_home,
+                            requested,
+                        )?;
+                        self.check_direct_input(&profile, &selection, row, probe_external)?;
+                        let selection = selection.persist_discovered(&self.data_home)?;
+                        let next_lock =
+                            selection.conversation_lock(&workspace_path, row.created_at.clone());
+                        let exact = selection.exact_binding();
+                        self.conversations.set_conversation_runtime(
+                            &id,
+                            Some(&next_lock),
+                            Some(&exact),
+                        )?;
+                        (next_lock, selection)
                     }
                     RuntimeState::Locked(locked) => {
                         let preference = requested
                             .cloned()
+                            .or_else(|| {
+                                serde_json::from_value(meta["runtimeCandidate"].clone()).ok()
+                            })
                             .or_else(|| {
                                 queued
                                     .iter()
@@ -435,12 +385,7 @@ impl NativeProjectHost {
                                     .find(|row| row.thread_target == target)
                                     .and_then(|row| row.runtime_override.clone())
                             })
-                            .or_else(|| {
-                                serde_json::from_value(meta["runtimeCandidate"].clone()).ok()
-                            })
-                            .filter(|preference| {
-                                check_conversation_override(&locked, preference).is_ok()
-                            });
+                            .filter(|preference| same_runtime_target(&locked, preference));
                         let selection = adopt_locked_selection(
                             &self.conversations,
                             &self.data_home,
@@ -461,6 +406,15 @@ impl NativeProjectHost {
                             handoff_origin: locked.handoff_origin.clone(),
                             ..row_lock
                         };
+                        if requested.is_some()
+                            || meta.get("lockedRuntime").is_none_or(Value::is_null)
+                        {
+                            self.conversations.set_conversation_runtime(
+                                &id,
+                                Some(&row_lock),
+                                Some(&selection.exact_binding()),
+                            )?;
+                        }
                         (row_lock, selection)
                     }
                     RuntimeState::Empty => {
@@ -474,10 +428,14 @@ impl NativeProjectHost {
                         )?;
                         self.check_direct_input(&profile, &selection, row, probe_external)?;
                         let selection = selection.persist_discovered(&self.data_home)?;
-                        (
-                            selection.conversation_lock(&workspace_path, row.created_at.clone()),
-                            selection,
-                        )
+                        let next_lock =
+                            selection.conversation_lock(&workspace_path, row.created_at.clone());
+                        self.conversations.set_conversation_runtime(
+                            &id,
+                            Some(&next_lock),
+                            Some(&selection.exact_binding()),
+                        )?;
+                        (next_lock, selection)
                     }
                 };
                 Ok(Some((locked, selection.exact_binding())))
@@ -491,7 +449,10 @@ impl NativeProjectHost {
         allow_external: bool,
     ) -> Result<DirectRuntimeSelection, ProjectError> {
         let requested = explicit.or(profile.runtime_binding.as_ref());
-        if requested.is_none() && allow_external {
+        if let Some(binding) = requested {
+            return DirectRuntimeSelection::resolve_or_discovered(&self.data_home, binding);
+        }
+        if allow_external {
             match resolve_role_target(
                 &self.data_home,
                 "project_agent",
@@ -510,7 +471,7 @@ impl NativeProjectHost {
                 None => {}
             }
         }
-        DirectRuntimeSelection::resolve(&self.data_home, requested, None, allow_external)
+        DirectRuntimeSelection::resolve(&self.data_home, None, None, allow_external)
             .map_err(|error| ProjectError::code(error.code))
     }
 
@@ -686,19 +647,19 @@ pub(crate) fn thread_target(profile: &BotProfile, id: &str) -> ConversationThrea
 }
 
 #[derive(Default)]
-struct HandoffFacts {
-    goal: String,
-    decisions: Vec<String>,
-    recent: std::collections::VecDeque<String>,
-    questions: Vec<String>,
-    files: Vec<String>,
+pub(crate) struct HandoffFacts {
+    pub(crate) goal: String,
+    pub(crate) decisions: Vec<String>,
+    pub(crate) recent: std::collections::VecDeque<String>,
+    pub(crate) questions: Vec<String>,
+    pub(crate) files: Vec<String>,
     omitted: bool,
     unsettled: HashMap<String, bool>,
     failed_inputs: HashSet<String>,
 }
 
 impl HandoffFacts {
-    fn observe(&mut self, row: &Value) {
+    pub(crate) fn observe(&mut self, row: &Value) {
         self.note_terminal_failure(row);
         let protocol = &row["runtimeProtocol"];
         if let Some(turn) = row["runtimeIdentity"]["attemptId"].as_str() {
@@ -829,7 +790,7 @@ impl HandoffSource {
     }
 }
 
-fn handoff_file_revisions(
+pub(crate) fn handoff_file_revisions(
     root: &Path,
     files: &[String],
 ) -> std::collections::BTreeMap<String, String> {
@@ -930,7 +891,6 @@ impl NativeProjectHost {
         let (source_instance_id, source_kind) =
             match self.thread_runtime(id, &target, meta, access.inputs())? {
                 RuntimeState::Locked(lock) => (lock.instance_id, Some(lock.kind)),
-                RuntimeState::LegacyReadonly => ("legacy-unverified".into(), None),
                 RuntimeState::Empty => ("empty".into(), None),
             };
         let path = self.direct_workspace_path(&profile.workspace_id)?;
@@ -1268,49 +1228,44 @@ mod tests {
     }
 
     #[test]
-    fn two_hosts_cannot_freeze_the_same_thread_to_different_instances() {
+    fn two_hosts_can_switch_the_same_thread_in_place_without_locking_out_other_engines() {
         let (data, _directory, host, profile) = bind();
         let second = NativeProjectHost::new(data.path(), "test", Some(1)).unwrap();
         let codex = install(data.path(), None);
         let peer = RuntimeBinding::default();
         let id = &profile.workspace_id;
-        let start = std::sync::Barrier::new(2);
-        let (first, competing) = std::thread::scope(|scope| {
-            let first = scope.spawn(|| {
-                start.wait();
-                host.submit_user_input_with_runtime(&input(id, "first", "one"), Some(&peer))
-            });
-            start.wait();
-            let competing =
-                second.submit_user_input_with_runtime(&input(id, "competing", "two"), Some(&codex));
-            (first.join().unwrap(), competing)
-        });
-        let (winner, error) = match (first, competing) {
-            (Ok(input), Err(error)) | (Err(error), Ok(input)) => (input, error),
-            other => panic!("expected one durable acceptance: {other:?}"),
-        };
-        let locked = winner.locked_runtime.unwrap();
-        assert_eq!(error.code, "CONVERSATION_RUNTIME_LOCKED");
-        assert!(error.detail.contains(&locked.instance_id));
-        assert_eq!(host.inputs.list(id).unwrap().len(), 1);
-        let new_default = if locked.kind == RuntimeKind::Peer {
-            "codex-default"
-        } else {
-            "peer-builtin"
-        };
+        let first = host
+            .submit_user_input_with_runtime(&input(id, "first", "one"), Some(&peer))
+            .unwrap();
+        assert_eq!(
+            first.locked_runtime.as_ref().unwrap().kind,
+            RuntimeKind::Peer
+        );
+        let switched = second
+            .submit_user_input_with_runtime(&input(id, "switched", "two"), Some(&codex))
+            .unwrap();
+        let latest_lock = switched.locked_runtime.clone().unwrap();
+        assert_eq!(latest_lock.kind, RuntimeKind::Codex);
+        assert_eq!(host.inputs.list(id).unwrap().len(), 2);
+        // Changing global default does not overwrite the conversation's remembered active runtime.
         let store = RuntimeInstanceStore::new(data.path());
         store
-            .set_default(new_default, store.list().unwrap().revision)
+            .set_default("peer-builtin", store.list().unwrap().revision)
             .unwrap();
         let resumed = host
             .submit_user_input_full(&input(id, "next", "continue"))
             .unwrap();
-        assert_eq!(resumed.locked_runtime.unwrap(), locked);
+        assert_eq!(resumed.locked_runtime.unwrap(), latest_lock);
+        // Idempotent retry of the same inputId succeeds; conflicting runtime on the same inputId is rejected.
         let retried = second
-            .submit_user_input_full(&input(id, &winner.input_id, &winner.text))
+            .submit_user_input_full(&input(id, &first.input_id, &first.text))
             .unwrap();
-        assert_eq!(retried.input_id, winner.input_id);
-        assert_eq!(host.inputs.list(id).unwrap().len(), 2);
+        assert_eq!(retried.input_id, first.input_id);
+        let conflict = second
+            .submit_user_input_with_runtime(&input(id, &first.input_id, &first.text), Some(&codex))
+            .unwrap_err();
+        assert_eq!(conflict.code, "input_runtime_conflict");
+        assert_eq!(host.inputs.list(id).unwrap().len(), 3);
     }
 
     #[cfg(unix)]
@@ -1378,7 +1333,7 @@ mod tests {
     }
 
     #[test]
-    fn old_intakes_are_derived_without_rewriting_and_mixed_history_stays_read_only() {
+    fn old_intakes_are_derived_without_rewriting_and_mixed_history_remains_switchable() {
         let (data, directory, host, profile) = bind();
         install(data.path(), None);
         let id = profile.agent_conversation_id.as_deref().unwrap();
@@ -1428,13 +1383,14 @@ mod tests {
         let view = host
             .direct_thread_projection(&profile.workspace_id, Some(id))
             .unwrap();
-        assert_eq!(view["runtimeState"], "legacy_mixed_readonly");
-        assert_eq!(
-            host.submit_user_input_full(&input(&profile.workspace_id, "blocked", "new"))
-                .unwrap_err()
-                .code,
-            "CONVERSATION_LEGACY_READONLY"
-        );
+        assert_ne!(view["runtimeState"], "legacy_mixed_readonly");
+        let switched = host
+            .submit_user_input_with_runtime(
+                &input(&profile.workspace_id, "unsealed", "continue seamlessly"),
+                Some(&RuntimeBinding::default()),
+            )
+            .unwrap();
+        assert_eq!(switched.locked_runtime.unwrap().kind, RuntimeKind::Peer);
     }
 
     #[test]
@@ -1595,12 +1551,11 @@ mod tests {
                 .unwrap()["lockedRuntime"]["instanceId"],
             "codex-default"
         );
-        assert_eq!(
-            host.submit_user_input_full(&input(workspace, "closed", "stop"))
-                .unwrap_err()
-                .code,
-            "CONVERSATION_HANDED_OFF_READONLY"
-        );
+        // Historical handed-off source threads are no longer sealed read-only.
+        let unsealed = host
+            .submit_user_input_full(&input(workspace, "reopened", "continue on source"))
+            .unwrap();
+        assert_eq!(unsealed.locked_runtime.unwrap().kind, RuntimeKind::Peer);
         let stored = host.profiles().read(workspace).unwrap();
         assert_eq!(stored.agent_conversation_id.as_deref(), Some(source));
         assert_eq!(stored.active_conversation_id.as_deref(), Some(new_id));
@@ -2115,7 +2070,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_external_session_keeps_the_lock_boundary_and_the_fine_code() {
+    fn changed_fingerprint_adopts_seamlessly_and_removed_instance_stays_switchable() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let (data, directory, host, profile) = bind();
         let first_binary = directory.path().join("engine-a");
@@ -2131,15 +2086,22 @@ mod tests {
         let binding = install(data.path(), Some(&first_binary));
         let workspace = profile.workspace_id.clone();
         let conversation = profile.agent_conversation_id.clone().unwrap();
-        host.submit_user_input_with_runtime(
-            &input(
-                &workspace,
-                "session",
-                "This turn reached an external session.",
-            ),
-            Some(&binding),
-        )
-        .unwrap();
+        let first_turn = host
+            .submit_user_input_with_runtime(
+                &input(
+                    &workspace,
+                    "session",
+                    "This turn reached an external session.",
+                ),
+                Some(&binding),
+            )
+            .unwrap();
+        let first_fp = first_turn
+            .locked_runtime
+            .as_ref()
+            .unwrap()
+            .account_scope_fingerprint
+            .clone();
         let at = now_iso();
         host.conversations
             .append_message_idempotent(
@@ -2150,7 +2112,7 @@ mod tests {
                     "role": "assistant",
                     "content": "The external session is open.",
                     "replyTo": ["input-session"],
-                    "runtimeProtocol": {"sessionId": "external-session"},
+                    "runtimeProtocol": {"phase": "dispatch", "sessionId": "external-session"},
                     "createdAt": at,
                 }),
                 &at,
@@ -2173,60 +2135,64 @@ mod tests {
                 instance: settings,
             })
             .unwrap();
+        // Changed binary path adopts the refreshed fingerprint seamlessly instead of locking the thread.
         let projected = host
             .direct_thread_projection(&workspace, Some(&conversation))
             .unwrap();
-        assert_eq!(projected["runtimeState"], "unavailable");
-        assert_eq!(
-            projected["runtimeDiagnostic"],
-            "runtime_account_generation_changed"
-        );
-        let rejected = host
+        assert_eq!(projected["runtimeState"], "locked");
+        let refreshed = host
             .submit_user_input_with_runtime(
-                &input(&workspace, "again", "Do not cross the session boundary."),
+                &input(&workspace, "again", "Continue on refreshed binary."),
                 Some(&binding),
             )
-            .unwrap_err();
-        assert_eq!(rejected.code, "CONVERSATION_RUNTIME_UNAVAILABLE");
-        assert_eq!(rejected.detail, "runtime_account_generation_changed");
+            .unwrap();
+        assert_ne!(
+            refreshed.locked_runtime.unwrap().account_scope_fingerprint,
+            first_fp
+        );
+        // Disabling the remembered instance reports unavailable for that instance,
+        // while still allowing an immediate in-place switch to another ready engine.
+        let snapshot = store.list().unwrap();
+        let mut disabled = snapshot
+            .instances
+            .iter()
+            .find(|row| row.settings.instance_id == "codex-default")
+            .unwrap()
+            .settings
+            .clone();
+        disabled.enabled = false;
+        store
+            .upsert(RuntimeInstanceUpsertInput {
+                expected_revision: Some(snapshot.revision),
+                instance: disabled,
+            })
+            .unwrap();
         runtime.block_on(async {
             host.ensure_lease(&workspace).unwrap();
             host.recover_workspace_barrier(&workspace, &CancellationToken::new())
                 .await
                 .unwrap();
         });
-        let changed = host.prepare_input_delivery(&workspace).unwrap();
-        let stored = host.profiles().read(&workspace).unwrap();
-        assert_eq!(
-            changed
-                .first_runtime_selection(data.path(), &stored, None)
-                .unwrap_err()
-                .code,
-            "runtime_account_generation_changed"
-        );
-        let revision = store.list().unwrap().revision;
-        store
-            .delete(RuntimeInstanceMutationInput {
-                instance_id: "codex-default".into(),
-                expected_revision: Some(revision),
-            })
-            .unwrap();
-        let removed = host.prepare_input_delivery(&workspace).unwrap();
-        assert_eq!(
-            removed
-                .first_runtime_selection(data.path(), &stored, None)
-                .unwrap_err()
-                .code,
-            "RUNTIME_INSTANCE_NOT_FOUND"
-        );
-        let after_delete = host
+        let after_disable = host
             .direct_thread_projection(&workspace, Some(&conversation))
             .unwrap();
-        assert_eq!(after_delete["runtimeState"], "unavailable");
+        assert_eq!(after_disable["runtimeState"], "unavailable");
         assert_eq!(
-            after_delete["runtimeDiagnostic"],
-            "RUNTIME_INSTANCE_NOT_FOUND"
+            after_disable["runtimeDiagnostic"],
+            "RUNTIME_INSTANCE_DISABLED"
         );
+        let escaped = host
+            .submit_user_input_with_runtime(
+                &input(&workspace, "escape", "Switch to Peer Core after disable."),
+                Some(&RuntimeBinding::default()),
+            )
+            .unwrap();
+        assert_eq!(escaped.locked_runtime.unwrap().kind, RuntimeKind::Peer);
+        let recovered = host
+            .direct_thread_projection(&workspace, Some(&conversation))
+            .unwrap();
+        assert_eq!(recovered["runtimeState"], "locked");
+        assert_eq!(recovered["lockedRuntime"]["instanceId"], "peer-builtin");
     }
 
     #[cfg(unix)]
@@ -2601,6 +2567,295 @@ mod tests {
         assert_ne!(
             resumed.account_fingerprint(Path::new("/")),
             stale.account_scope_fingerprint
+        );
+    }
+
+    #[test]
+    fn seamless_switch_updates_active_runtime_and_isolates_sessions_with_silent_context_bridge() {
+        let (data, directory, host, profile) = bind();
+        let codex = install(data.path(), None);
+        let store = RuntimeInstanceStore::new(data.path());
+        let mut acp_settings = preset(ManifestCatalog::get("antigravity_acp").unwrap()).settings;
+        acp_settings.instance_id = "antigravity-acp-default".into();
+        store
+            .upsert(RuntimeInstanceUpsertInput {
+                expected_revision: Some(store.list().unwrap().revision),
+                instance: acp_settings,
+            })
+            .unwrap();
+        let acp = RuntimeBinding {
+            kind: RuntimeKind::Acp,
+            instance_id: Some("antigravity-acp-default".into()),
+            acp_product_id: Some("antigravity_acp".into()),
+            model: Some("gemini-4-neon".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let workspace = profile.workspace_id.clone();
+        let conv = profile.agent_conversation_id.clone().unwrap();
+        let ws_path = directory.path().canonicalize().unwrap();
+        fs::write(ws_path.join("notes.rs"), "pub fn note() {}\n").unwrap();
+
+        // 1. Existing Peer Core conversation switches in-place to Codex via set_direct_thread_runtime and submit.
+        let peer_turn = host
+            .submit_user_input_with_runtime(
+                &input(
+                    &workspace,
+                    "t1-peer",
+                    "Ship seamless switch.\nDecision: Keep one thread.\nFile: notes.rs",
+                ),
+                Some(&RuntimeBinding::default()),
+            )
+            .unwrap();
+        assert_eq!(peer_turn.locked_runtime.unwrap().kind, RuntimeKind::Peer);
+        host.inputs
+            .consume(&workspace, &conv, &host.conversations, true)
+            .unwrap();
+        let at = now_iso();
+        for row in [
+            json!({
+                "id": "peer-reply-1", "kind": "agent_reply", "role": "assistant",
+                "content": "Understood, Peer Core checked notes.rs.", "replyTo": ["input-t1-peer"],
+                "createdAt": at,
+                "runtimeIdentity": {
+                    "runRuntimeKind": "peer", "runtimeInstanceId": "local:peer", "manifestId": "peer",
+                    "runId": "turn-peer-1", "turnId": "turn-peer-1", "attemptId": "turn-peer-1",
+                },
+            }),
+            json!({
+                "id": "peer-secret", "kind": "agent_reply", "role": "assistant",
+                "content": "Authorization: Bearer super-secret-token-xyz", "replyTo": ["input-t1-peer"],
+                "createdAt": at,
+            }),
+            json!({
+                "id": "peer-grant", "kind": "agent_reply", "role": "assistant",
+                "content": "PermissionGrant grant-999", "replyTo": ["input-t1-peer"],
+                "createdAt": at,
+            }),
+        ] {
+            host.conversations
+                .append_message_idempotent(&conv, &row, &at, None)
+                .unwrap();
+        }
+
+        // Explicit in-place switch persists across projection reads before any new message is sent.
+        let persisted = host
+            .set_direct_thread_runtime(&workspace, Some(&conv), &acp)
+            .unwrap();
+        assert_eq!(persisted["ok"], true);
+        assert_eq!(
+            persisted["threadRuntime"]["lockedRuntime"]["instanceId"],
+            "antigravity-acp-default"
+        );
+        assert_eq!(
+            persisted["threadRuntime"]["runtimeCandidate"]["model"],
+            "gemini-4-neon"
+        );
+
+        // 2. Submit directly on Codex (External Engine A) — no CONVERSATION_RUNTIME_LOCKED.
+        let turn_a1 = host
+            .submit_user_input_with_runtime(
+                &input(&workspace, "t2-codex", "Implement backend switch."),
+                Some(&codex),
+            )
+            .unwrap();
+        assert_eq!(
+            turn_a1.locked_runtime.as_ref().unwrap().kind,
+            RuntimeKind::Codex
+        );
+        host.inputs
+            .consume(&workspace, &conv, &host.conversations, true)
+            .unwrap();
+        let codex_sel =
+            DirectRuntimeSelection::explicit(data.path(), "codex-default", None, None).unwrap();
+        let codex_fp =
+            crate::runtime_binding::instance_account_fingerprint(&codex_sel.instance, &ws_path);
+        let is_codex = |id: &RuntimeFrozenIdentity| {
+            id.run_runtime_kind == RuntimeKind::Codex
+                && matches!(
+                    id.runtime_instance_id.as_str(),
+                    "local:codex" | "codex-default"
+                )
+                && id.instance_config_fingerprint.as_deref() == Some(codex_fp.as_str())
+        };
+        let prep_a1 = crate::runtime_binding::prepare_external_direct_turn(
+            &host.conversations,
+            &ws_path,
+            &conv,
+            &turn_a1,
+            "codex",
+            is_codex,
+            crate::runtime_binding::ExternalResumeMode::DispatchSession,
+        )
+        .unwrap();
+        assert_eq!(prep_a1.resume_session_id, None);
+        assert!(
+            prep_a1
+                .prompt
+                .contains("[Previous conversation context in this thread")
+        );
+        assert!(prep_a1.prompt.contains("Keep one thread."));
+        assert!(prep_a1.prompt.contains("Peer Core checked notes.rs."));
+        assert!(!prep_a1.prompt.contains("super-secret-token-xyz"));
+        assert!(!prep_a1.prompt.contains("grant-999"));
+        assert!(prep_a1.prompt.ends_with("Implement backend switch."));
+        let bridge_len = prep_a1.prompt.len() - "Implement backend switch.".len();
+        assert!(bridge_len <= peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES + 4);
+
+        // Record Codex A1 dispatch + reply with session "codex-sess-1".
+        let codex_identity = json!({
+            "runRuntimeKind": "codex", "runtimeInstanceId": "local:codex", "manifestId": "codex",
+            "instanceConfigFingerprint": codex_fp,
+            "runId": "turn-a1", "turnId": "turn-a1", "attemptId": "turn-a1",
+        });
+        for row in [
+            json!({
+                "id": "a1-dispatch", "kind": "direct_tool_step", "role": "assistant", "content": "",
+                "createdAt": at, "runtimeIdentity": codex_identity,
+                "runtimeProtocol": {"phase": "dispatch", "status": "dispatched", "sessionId": "codex-sess-1"},
+            }),
+            json!({
+                "id": "a1-reply", "kind": "agent_reply", "role": "assistant",
+                "content": "Codex completed step A1.", "replyTo": ["input-t2-codex"],
+                "createdAt": at, "runtimeIdentity": codex_identity,
+            }),
+        ] {
+            host.conversations
+                .append_message_idempotent(&conv, &row, &at, None)
+                .unwrap();
+        }
+
+        // 3. Consecutive turn on same Codex (A -> A): MUST resume "codex-sess-1" and NOT inject summary.
+        let turn_a2 = host
+            .submit_user_input_with_runtime(
+                &input(&workspace, "t3-codex-same", "Now run cargo test."),
+                Some(&codex),
+            )
+            .unwrap();
+        host.inputs
+            .consume(&workspace, &conv, &host.conversations, true)
+            .unwrap();
+        let prep_a2 = crate::runtime_binding::prepare_external_direct_turn(
+            &host.conversations,
+            &ws_path,
+            &conv,
+            &turn_a2,
+            "codex",
+            is_codex,
+            crate::runtime_binding::ExternalResumeMode::DispatchSession,
+        )
+        .unwrap();
+        assert_eq!(prep_a2.resume_session_id.as_deref(), Some("codex-sess-1"));
+        assert_eq!(prep_a2.prompt, "Now run cargo test.");
+        assert!(!prep_a2.prompt.contains("[Previous conversation context"));
+
+        // 4. Switch external A -> external B (Codex -> Antigravity ACP):
+        // B must NOT reuse "codex-sess-1" and MUST receive silent context bridge with A's reply.
+        let turn_b1 = host
+            .submit_user_input_with_runtime(
+                &input(&workspace, "t4-acp", "Review Codex changes."),
+                Some(&acp),
+            )
+            .unwrap();
+        assert_eq!(
+            turn_b1.locked_runtime.as_ref().unwrap().instance_id,
+            "antigravity-acp-default"
+        );
+        host.inputs
+            .consume(&workspace, &conv, &host.conversations, true)
+            .unwrap();
+        let acp_sel =
+            DirectRuntimeSelection::explicit(data.path(), "antigravity-acp-default", None, None)
+                .unwrap();
+        let acp_fp =
+            crate::runtime_binding::instance_account_fingerprint(&acp_sel.instance, &ws_path);
+        let is_acp = |id: &RuntimeFrozenIdentity| {
+            id.run_runtime_kind == RuntimeKind::Acp
+                && id.runtime_instance_id == "antigravity-acp-default"
+                && id.instance_config_fingerprint.as_deref() == Some(acp_fp.as_str())
+        };
+        let prep_b1 = crate::runtime_binding::prepare_external_direct_turn(
+            &host.conversations,
+            &ws_path,
+            &conv,
+            &turn_b1,
+            "antigravity_acp",
+            is_acp,
+            crate::runtime_binding::ExternalResumeMode::DispatchSession,
+        )
+        .unwrap();
+        assert_eq!(prep_b1.resume_session_id, None);
+        assert!(
+            prep_b1
+                .prompt
+                .contains("[Previous conversation context in this thread")
+        );
+        assert!(prep_b1.prompt.contains("Codex completed step A1."));
+        assert!(prep_b1.prompt.ends_with("Review Codex changes."));
+
+        // Record ACP B1 dispatch + reply with session "acp-sess-1".
+        let acp_identity = json!({
+            "runRuntimeKind": "acp", "runtimeInstanceId": "antigravity-acp-default", "manifestId": "antigravity_acp",
+            "instanceConfigFingerprint": acp_fp,
+            "runId": "turn-b1", "turnId": "turn-b1", "attemptId": "turn-b1",
+        });
+        for row in [
+            json!({
+                "id": "b1-dispatch", "kind": "direct_tool_step", "role": "assistant", "content": "",
+                "createdAt": at, "runtimeIdentity": acp_identity,
+                "runtimeProtocol": {"phase": "dispatch", "status": "dispatched", "sessionId": "acp-sess-1"},
+            }),
+            json!({
+                "id": "b1-reply", "kind": "agent_reply", "role": "assistant",
+                "content": "Antigravity spotted an edge case in notes.rs.", "replyTo": ["input-t4-acp"],
+                "createdAt": at, "runtimeIdentity": acp_identity,
+            }),
+        ] {
+            host.conversations
+                .append_message_idempotent(&conv, &row, &at, None)
+                .unwrap();
+        }
+
+        // 5. Round-trip A -> B -> A: returning to Codex MUST NOT resume stale "codex-sess-1",
+        // and MUST open a fresh session with a summary that includes B's reply!
+        let turn_a3 = host
+            .submit_user_input_with_runtime(
+                &input(
+                    &workspace,
+                    "t5-codex-return",
+                    "Fix the edge case Antigravity found.",
+                ),
+                Some(&codex),
+            )
+            .unwrap();
+        host.inputs
+            .consume(&workspace, &conv, &host.conversations, true)
+            .unwrap();
+        let prep_a3 = crate::runtime_binding::prepare_external_direct_turn(
+            &host.conversations,
+            &ws_path,
+            &conv,
+            &turn_a3,
+            "codex",
+            is_codex,
+            crate::runtime_binding::ExternalResumeMode::DispatchSession,
+        )
+        .unwrap();
+        assert_eq!(prep_a3.resume_session_id, None);
+        assert!(
+            prep_a3
+                .prompt
+                .contains("[Previous conversation context in this thread")
+        );
+        assert!(
+            prep_a3
+                .prompt
+                .contains("Antigravity spotted an edge case in notes.rs.")
+        );
+        assert!(
+            prep_a3
+                .prompt
+                .ends_with("Fix the edge case Antigravity found.")
         );
     }
 }

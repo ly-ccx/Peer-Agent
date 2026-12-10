@@ -1091,6 +1091,11 @@ export interface BootstrapPreloadApi {
   readonly botBus: import('@peer-agent/protocol').BotBusApi;
   readonly projectAgentListAttention: (params?: import('@peer-agent/protocol').BotAttentionRequest) => Promise<import('@peer-agent/protocol').BotAttentionResult>;
   readonly projectAgentCreateDirectConversation: (payload: { readonly workspaceId: string; readonly targetInstanceId?: string }) => Promise<import('@peer-agent/protocol').CreateDirectConversationResult>;
+  readonly projectAgentSetConversationRuntime: (payload: {
+    readonly workspaceId: string;
+    readonly conversationId?: string;
+    readonly runtimeBinding: import('@peer-agent/protocol').RuntimeBinding;
+  }) => Promise<{ readonly ok: true; readonly conversationId: string; readonly threadRuntime: import('@peer-agent/protocol').DirectConversationRuntime } | { readonly ok: false; readonly code: string; readonly message?: string }>;
   readonly projectConversationHandoffPreview: (payload: import('@peer-agent/protocol').ConversationHandoffPreviewRequest) => Promise<import('@peer-agent/protocol').ConversationHandoffPreviewResult>;
   readonly projectConversationHandoffCommit: (payload: import('@peer-agent/protocol').ConversationHandoffCommitRequest) => Promise<import('@peer-agent/protocol').ConversationHandoffCommitResult>;
   readonly projectAgentNewConversation: (payload: { readonly workspaceId: string }) => Promise<import('@peer-agent/protocol').NewBotConversationResult>;

@@ -329,6 +329,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentReadAvatar: (params) => ipcRenderer.invoke('project-agent:read-avatar', params),
   projectAgentNewConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', payload),
   projectAgentCreateDirectConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', { ...payload, separateThread: true }),
+  projectAgentSetConversationRuntime: (payload) => ipcRenderer.invoke('project-agent:set-conversation-runtime', payload),
   projectConversationHandoffPreview: (payload) => ipcRenderer.invoke('project-agent:conversation-handoff-preview', payload),
   projectConversationHandoffCommit: (payload) => ipcRenderer.invoke('project-agent:conversation-handoff-commit', payload),
   projectAgentEnsureGlobal: () => ipcRenderer.invoke('project-agent:ensure-global'),
