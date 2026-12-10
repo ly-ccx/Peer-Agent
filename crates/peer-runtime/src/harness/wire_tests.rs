@@ -102,6 +102,7 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
                 identity: Box::new(identity(RuntimeKind::Codex)),
                 transcript: Box::new(transcript()),
                 input: mode.into(),
+                images: Vec::new(),
             })
             .await;
         if mode == "disconnect" {
@@ -274,6 +275,7 @@ async fn codex_resume_replaces_only_a_missing_rollout_and_checks_reviewer() {
                             "unauthorized"
                         }
                         .into(),
+                        images: Vec::new(),
                     })
                     .await,
                 Ok(Event::Turn("u".into()))
@@ -401,6 +403,7 @@ async fn managed_file_callbacks_revalidate_worker_claim_and_physical_diff() {
             .drive(Op::Start {
                 identity: Box::new(frozen.clone()),
                 input: mode.into(),
+                images: Vec::new(),
                 transcript: Box::new(super::HarnessTranscript::new(
                     &home,
                     &cid,
@@ -503,4 +506,260 @@ fi
     .expect("both probe attempts must stop inside their hard deadlines");
     assert_eq!(handshake.unwrap_err(), "runtime_probe_timeout");
     assert_eq!(schema.unwrap_err(), "runtime_probe_timeout");
+}
+
+#[tokio::test]
+async fn codex_local_image_uses_isolated_tempdir_cleans_up_and_schema_detects_image_support() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let capture = home.join("codex-turn-start.json");
+    let script = install(
+        &home,
+        "codex-image-mock",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, stat, sys
+
+capture_path = {capture:?}
+if len(sys.argv) >= 3 and sys.argv[2] == "generate-json-schema":
+    out = sys.argv[sys.argv.index("--out") + 1]
+    os.makedirs(os.path.join(out, "v2"), exist_ok=True)
+    with open(os.path.join(out, "v2", "ThreadStartParams.json"), "w") as f:
+        json.dump({{"properties": {{"cwd": {{}}, "model": {{}}, "sandbox": {{}}, "approvalPolicy": {{}}, "approvalsReviewer": {{}}}}}}, f)
+    with open(os.path.join(out, "v2", "TurnStartParams.json"), "w") as f:
+        json.dump({{
+            "properties": {{"threadId": {{}}, "input": {{}}, "model": {{}}, "effort": {{}}}},
+            "definitions": {{
+                "UserInput": {{
+                    "oneOf": [
+                        {{"properties": {{"type": {{"enum": ["text"]}}}}}},
+                        {{"properties": {{"type": {{"enum": ["localImage"]}}, "path": {{"type": "string"}}}}}},
+                    ]
+                }}
+            }}
+        }}, f)
+    sys.exit(0)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"id": mid, "result": {{"userAgent": "codex-mock/1.0"}}}}) + "\n")
+    elif method == "thread/start":
+        cwd = msg["params"]["cwd"]
+        sys.stdout.write(json.dumps({{
+            "id": mid,
+            "result": {{
+                "thread": {{"id": "thr-img"}},
+                "model": "gpt-5",
+                "cwd": cwd,
+                "sandbox": {{"type": "readOnly"}},
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+            }}
+        }}) + "\n")
+    elif method == "turn/start":
+        inp = msg["params"]["input"]
+        img_item = [x for x in inp if x.get("type") == "localImage"][0]
+        p = img_item["path"]
+        st_file = os.stat(p)
+        st_dir = os.stat(os.path.dirname(p))
+        with open(capture_path, "w") as f:
+            json.dump({{
+                "input": inp,
+                "exists": os.path.isfile(p),
+                "fileMode": stat.S_IMODE(st_file.st_mode),
+                "dirMode": stat.S_IMODE(st_dir.st_mode),
+                "dirPath": os.path.dirname(p),
+            }}, f)
+        sys.stdout.write(json.dumps({{"id": mid, "result": {{"turn": {{"id": "turn-img"}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "method": "turn/completed",
+            "params": {{"threadId": "thr-img", "turn": {{"id": "turn-img", "status": "completed"}}}},
+        }}) + "\n")
+    sys.stdout.flush()
+"#,
+            capture = capture.to_string_lossy()
+        ),
+    );
+    let launch = super::cli_resolve::fixture_launch(&script);
+    let caps = super::codex::schema(&launch, &home).await.unwrap();
+    assert_eq!(caps.supports_image_input, Some(true));
+
+    let cid = conversation(&home);
+    let transcript =
+        super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
+    let mut harness = super::CodexAppServerHarness::connect(&launch, &home, &home)
+        .await
+        .unwrap();
+    harness
+        .drive(Op::Open {
+            model: None,
+            resume: None,
+        })
+        .await
+        .unwrap();
+    let img = super::ExternalImageAttachment {
+        mime_type: "image/png".into(),
+        bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
+        name: Some("secret.png".into()),
+    };
+    harness
+        .drive(Op::Start {
+            identity: Box::new(identity(RuntimeKind::Codex)),
+            transcript: Box::new(transcript),
+            input: "check image".into(),
+            images: vec![img],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        harness.drive(Op::Next).await.unwrap(),
+        Event::Completed { status, .. } if status == "completed"
+    ));
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+    assert_eq!(recorded["exists"], true);
+    assert_eq!(recorded["dirMode"], 0o700);
+    assert_eq!(recorded["fileMode"], 0o600);
+    let dir_path = PathBuf::from(recorded["dirPath"].as_str().unwrap());
+    assert!(!dir_path.to_string_lossy().contains(".peer-agent"));
+    // Tempdir must already be deleted once turn/completed finished.
+    assert!(!dir_path.exists());
+    let items = recorded["input"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["type"], "localImage");
+    assert_eq!(
+        items[1],
+        serde_json::json!({"type": "text", "text": "check image"})
+    );
+    harness.drive(Op::Close).await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_stream_json_sends_image_content_blocks_image_only_and_preserves_text_only_string() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let ws = home.join("ws");
+    fs::create_dir(&ws).unwrap();
+    let capture = home.join("claude-stdin.jsonl");
+    let script = install(
+        &home,
+        "claude-mock",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+capture_path = {capture:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        rid = msg["request_id"]
+        sys.stdout.write(json.dumps({{
+            "type": "control_response",
+            "response": {{"subtype": "success", "request_id": rid, "response": {{"models": []}}}},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("type") == "user":
+        sid = msg.get("session_id", "")
+        with open(capture_path, "a") as f:
+            f.write(json.dumps(msg) + "\n")
+        sys.stdout.write(json.dumps({{
+            "type": "system",
+            "subtype": "init",
+            "session_id": sid,
+            "model": "claude-sonnet-4-6",
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "session_id": sid,
+            "is_error": False,
+            "result": "done",
+        }}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+            capture = capture.to_string_lossy()
+        ),
+    );
+    let manifest = crate::manifest::ManifestCatalog::get("claude_code").unwrap();
+    let mut config = crate::manifest::preset(manifest);
+    config.settings.binary_path = Some(script.to_string_lossy().into_owned());
+    let frozen_inst = crate::manifest::FrozenRuntimeInstance {
+        revision: 1,
+        instance: config,
+    };
+    let cid = conversation(&home);
+    let png = super::ExternalImageAttachment {
+        mime_type: "image/png".into(),
+        bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
+        name: Some("pic.png".into()),
+    };
+
+    for (tag, prompt, imgs) in [
+        ("text-only", "hello plain", vec![]),
+        ("img-text", "describe it", vec![png.clone()]),
+        ("img-only", "   ", vec![png.clone()]),
+    ] {
+        let mut launch = super::cli_resolve::fixture_launch(&script);
+        let cfg_dir = home.join(format!("cfg-{tag}"));
+        fs::create_dir(&cfg_dir).unwrap();
+        launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
+        let mut driver = super::ClaudeStreamJsonDriver::connect(
+            super::AdmittedClaudeLaunch(launch),
+            &frozen_inst,
+            &ws,
+            &home,
+            super::RuntimePermissionTranslator::ReadOnly,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut id = identity(RuntimeKind::ClaudeCode);
+        id.attempt_id = format!("attempt-{tag}");
+        let tr =
+            super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
+        driver.start(id, tr, prompt, &imgs).await.unwrap();
+        let cancel = crate::CancellationToken::new();
+        assert!(matches!(
+            driver.next(&cancel).await.unwrap(),
+            super::ClaudeObservation::Completed { success: true, .. }
+        ));
+        driver.stop().await.unwrap();
+    }
+
+    let lines: Vec<serde_json::Value> = fs::read_to_string(&capture)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    // 1. text-only keeps plain string content (zero regression)
+    assert_eq!(
+        lines[0]["message"]["content"],
+        serde_json::json!("hello plain")
+    );
+    // 2. image + text uses Anthropic content blocks array
+    let c1 = lines[1]["message"]["content"].as_array().unwrap();
+    assert_eq!(c1.len(), 2);
+    assert_eq!(c1[0]["type"], "image");
+    assert_eq!(c1[0]["source"]["type"], "base64");
+    assert_eq!(c1[0]["source"]["media_type"], "image/png");
+    assert_eq!(c1[0]["source"]["data"], png.base64());
+    assert_eq!(
+        c1[1],
+        serde_json::json!({"type": "text", "text": "describe it"})
+    );
+    // 3. image-only omits empty text block
+    let c2 = lines[2]["message"]["content"].as_array().unwrap();
+    assert_eq!(c2.len(), 1);
+    assert_eq!(c2[0]["type"], "image");
 }

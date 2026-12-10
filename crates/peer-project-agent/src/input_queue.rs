@@ -461,18 +461,19 @@ impl InputQueue {
             if let Some(binding) = runtime_override {
                 binding.validate().map_err(ProjectError::code)?;
             }
-            let normalized_attachments = if request.attachments.is_empty() {
-                None
-            } else {
-                lock.check_owned()?;
-                Some(crate::attachments::persist_input_attachments(
-                    &self.runtime_root.join(ws),
-                    &request.attachments,
-                )?)
-            };
             if text.len() > MAX_TEXT_BYTES {
                 return Err(ProjectError::code("INPUT_TOO_LARGE"));
             }
+            let staged_attachments = if request.attachments.is_empty() {
+                None
+            } else {
+                Some(crate::attachments::normalize_input_attachments_with_bytes(
+                    &request.attachments,
+                )?)
+            };
+            let normalized_attachments = staged_attachments
+                .as_ref()
+                .map(|items| items.iter().map(|(item, _)| item.clone()).collect());
             let history_ref =
                 optional_history_token(request.history_ref.as_deref()).map(Value::String);
             let history_snapshot_id =
@@ -521,6 +522,13 @@ impl InputQueue {
             if let Some((locked, binding)) = admit(&row, &existing)? {
                 row.locked_runtime = Some(locked);
                 row.runtime_override = Some(binding);
+            }
+            if let Some(staged) = staged_attachments {
+                lock.check_owned()?;
+                row.attachments = Some(crate::attachments::spill_normalized_attachments(
+                    &self.runtime_root.join(ws),
+                    staged,
+                )?);
             }
             let file = self.queue_file(ws)?;
             let mut line = serde_json::to_string(&row)

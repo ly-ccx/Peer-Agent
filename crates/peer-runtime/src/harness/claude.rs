@@ -4,7 +4,8 @@ pub use approval::ClaudeApprovalBridge;
 pub use hook::run_claude_hook;
 
 use super::{
-    ClaudePermissions, HarnessTranscript, RuntimePermissionDecision, RuntimePermissionTranslator,
+    ClaudePermissions, ExternalImageAttachment, HarnessTranscript, MULTIMODAL_FRAME_LIMIT,
+    MULTIMODAL_WRITE_TIMEOUT, RuntimePermissionDecision, RuntimePermissionTranslator,
     RuntimeToolAccess,
     cli_resolve::ResolvedLaunch,
     permissions::protected_runtime_path,
@@ -137,6 +138,7 @@ pub(super) fn capabilities() -> RuntimeCapabilities {
             target_os = "linux",
             windows
         )),
+        supports_image_input: Some(true),
         quota_source: QuotaSource::Subscription,
         models: vec![],
         efforts: vec![],
@@ -466,6 +468,7 @@ impl ClaudeStreamJsonDriver {
         identity: RuntimeFrozenIdentity,
         transcript: HarnessTranscript,
         prompt: &str,
+        images: &[ExternalImageAttachment],
     ) -> Result<(), &'static str> {
         if self.attempt.is_some()
             || self.closed
@@ -479,16 +482,48 @@ impl ClaudeStreamJsonDriver {
         }
         transcript.begin(&identity, &self.session)?;
         self.attempt = Some((identity, transcript));
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            self.cli.send(&json!({
-                "type":"user","session_id":self.session,"parent_tool_use_id":null,
-                "message":{"role":"user","content":prompt},
-            })),
-        )
-        .await
-        .map_err(|_| "runtime_disconnected")?
-        .map_err(|_| "runtime_disconnected")
+        let content = if images.is_empty() {
+            json!(prompt)
+        } else {
+            let mut blocks = Vec::with_capacity(images.len() + 1);
+            for image in images {
+                blocks.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image.mime_type,
+                        "data": image.base64(),
+                    },
+                }));
+            }
+            if !prompt.trim().is_empty() {
+                blocks.push(json!({"type": "text", "text": prompt}));
+            }
+            Value::Array(blocks)
+        };
+        let payload = json!({
+            "type": "user",
+            "session_id": self.session,
+            "parent_tool_use_id": null,
+            "message": { "role": "user", "content": content },
+        });
+        if images.is_empty() {
+            tokio::time::timeout(Duration::from_secs(2), self.cli.send(&payload))
+                .await
+                .map_err(|_| "runtime_disconnected")?
+                .map_err(|_| "runtime_disconnected")
+        } else {
+            self.cli
+                .send_with_limit(&payload, MULTIMODAL_FRAME_LIMIT, MULTIMODAL_WRITE_TIMEOUT)
+                .await
+                .map_err(|err| {
+                    if err.to_string().contains("oversize") {
+                        "CONVERSATION_ATTACHMENT_TOO_LARGE"
+                    } else {
+                        "runtime_disconnected"
+                    }
+                })
+        }
     }
 
     pub async fn next(

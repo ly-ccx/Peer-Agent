@@ -985,6 +985,16 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             if err.code.starts_with("CONVERSATION_") || err.code.starts_with("HANDOFF_") {
                 return Ok(conversation_runtime_error(err));
             }
+            if matches!(
+                err.code,
+                "RUNTIME_ATTACHMENT_UNSUPPORTED" | "runtime_attachment_unsupported"
+            ) {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "RUNTIME_ATTACHMENT_UNSUPPORTED",
+                    "message": err.detail,
+                }));
+            }
             let code = if matches!(
                 err.code,
                 "RESOURCE_FEEDBACK_RECIPIENT_CHANGED" | "INVALID_RESOURCE_FEEDBACK"

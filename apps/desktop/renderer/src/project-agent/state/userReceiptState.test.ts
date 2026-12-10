@@ -59,6 +59,24 @@ test('definitive rejection hides retry, maps specific causes, and only disables 
   const invalid = userReceipt({ inputId: 'i1', pending: 'rejected', rejectionCode: 'INVALID_INPUT', dispositions: [] }, false);
   assert.equal(invalid.labelKey, 'projectAgent.chat.inputRejected');
   assert.equal(invalid.restoreInputId, 'i1');
+
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  for (const [code, expectedKey] of [
+    ['CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED', 'projectAgent.chat.inputRejectedImageUnsupported'],
+    ['CONVERSATION_ATTACHMENT_MIME_UNSUPPORTED', 'projectAgent.chat.inputRejectedAttachmentMimeUnsupported'],
+    ['CONVERSATION_ATTACHMENT_TOO_LARGE', 'projectAgent.chat.inputRejectedAttachmentTooLarge'],
+    ['CONVERSATION_ATTACHMENT_UNSUPPORTED', 'projectAgent.chat.inputRejectedAttachmentUnsupported'],
+    ['RUNTIME_ATTACHMENT_UNSUPPORTED', 'projectAgent.chat.inputRejectedAttachmentUnsupported'],
+  ] as const) {
+    const receipt = userReceipt({ inputId: `att-${code}`, pending: 'rejected', rejectionCode: code, dispositions: [] }, false);
+    assert.equal(receipt.labelKey, expectedKey, code);
+    assert.equal(receipt.restoreInputId, `att-${code}`, code);
+    assert.equal(receipt.discardInputId, `att-${code}`, code);
+    assert.equal(receipt.retryInputId, undefined, code);
+    assert.notEqual(zh.t(receipt.labelKey!), zh.t('projectAgent.chat.inputRejected'), code);
+    assert.notEqual(en.t(receipt.labelKey!), en.t('projectAgent.chat.inputRejected'), code);
+  }
 });
 
 test('waiting receipt has localized copy without implying queued execution', () => {

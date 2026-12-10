@@ -1,7 +1,8 @@
 //! Bounded ACP NDJSON client. Setup, turn and reverse RPC IDs have separate
 //! lifetimes. The transport never dispatches a local capability on its own.
 use super::{
-    HarnessTranscript, RuntimePool,
+    ExternalImageAttachment, HarnessTranscript, MULTIMODAL_FRAME_LIMIT, MULTIMODAL_WRITE_TIMEOUT,
+    RuntimePool,
     cli_resolve::ResolvedLaunch,
     pool::{LaunchKey, Lease, Process},
     process::ManagedCli,
@@ -432,13 +433,14 @@ impl GenericAcpClientDriver {
                 target_os = "linux",
                 windows
             )),
+            supports_image_input: Some(self.supports_image_prompt()),
             quota_source: QuotaSource::Log,
             models: vec![],
             efforts: vec![],
         }
     }
 
-    pub(super) fn supports_image_prompt(&self) -> bool {
+    pub fn supports_image_prompt(&self) -> bool {
         self.agent["agentCapabilities"]["promptCapabilities"]["image"] == true
             || self.agent["capabilities"]["prompt"]["image"] == true
     }
@@ -635,6 +637,28 @@ impl GenericAcpClientDriver {
         let id = self.sequence;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
+        Ok(id)
+    }
+
+    async fn call_multimodal(&mut self, method: &str, params: Value) -> Result<u64, &'static str> {
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or("runtime_message_limit")?;
+        let id = self.sequence;
+        let payload = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        self.cli
+            .send_with_limit(&payload, MULTIMODAL_FRAME_LIMIT, MULTIMODAL_WRITE_TIMEOUT)
+            .await
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::TimedOut {
+                    "runtime_protocol_timeout"
+                } else if err.to_string().contains("oversize") {
+                    "CONVERSATION_ATTACHMENT_TOO_LARGE"
+                } else {
+                    "runtime_disconnected"
+                }
+            })?;
         Ok(id)
     }
 
@@ -844,15 +868,35 @@ impl GenericAcpClientDriver {
         identity: RuntimeFrozenIdentity,
         transcript: HarnessTranscript,
         input: &str,
+        images: &[ExternalImageAttachment],
     ) -> Result<(), &'static str> {
         if self.turn.is_some() || self.pending.is_some() || input.len() > FRAME_LIMIT / 8 {
             return Err("runtime_invalid_transition");
+        }
+        if !images.is_empty() && !self.supports_image_prompt() {
+            return Err("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED");
         }
         let session = self
             .session
             .as_deref()
             .ok_or("runtime_invalid_transition")?;
-        let mut params = json!({"sessionId":session,"prompt":[{"type":"text","text":input}]});
+        let prompt_blocks = if images.is_empty() {
+            vec![json!({"type":"text","text":input})]
+        } else {
+            let mut blocks = Vec::with_capacity(images.len() + 1);
+            for image in images {
+                blocks.push(json!({
+                    "type": "image",
+                    "mimeType": image.mime_type,
+                    "data": image.base64(),
+                }));
+            }
+            if !input.trim().is_empty() {
+                blocks.push(json!({"type":"text","text":input}));
+            }
+            blocks
+        };
+        let mut params = json!({"sessionId":session,"prompt":prompt_blocks});
         if self.wire_version == 2 {
             params["idempotencyKey"] = json!(identity.attempt_id);
         }
@@ -869,7 +913,11 @@ impl GenericAcpClientDriver {
             identity,
             transcript,
         });
-        self.call("session/prompt", params).await?;
+        if images.is_empty() {
+            self.call("session/prompt", params).await?;
+        } else {
+            self.call_multimodal("session/prompt", params).await?;
+        }
         Ok(())
     }
 

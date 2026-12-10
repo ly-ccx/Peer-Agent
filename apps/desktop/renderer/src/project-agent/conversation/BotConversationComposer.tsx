@@ -1,7 +1,7 @@
 import { bindingForRuntime, findRuntime, runtimeSelectable } from '../../settings/runtimeDirectoryState';
 import { probeRuntimeDirectory, useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { isGlobalBotProfile, type BotProfile, type InputDraftTaskRef, type RuntimeBinding } from '@peer-agent/protocol';
+import { isGlobalBotProfile, resolveRuntimeImageInputSupport, type BotProfile, type InputDraftTaskRef, type RuntimeBinding } from '@peer-agent/protocol';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { quoteRefsFor } from '../state/botConversationState';
 import { composerDraftKeys, composerStatusKeys } from '../state/inputRecoveryProjection';
@@ -41,6 +41,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   onDraftPrepared,
   permissionControls,
   modelControls,
+  imageUnsupportedHint,
   taskRefLimit,
   onOpenTask,
   onJump,
@@ -64,6 +65,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
   readonly onDraftPrepared: (id: number) => void;
   readonly permissionControls: (onSavingChange: (saving: boolean) => void) => ReactNode;
   readonly modelControls: ReactNode;
+  readonly imageUnsupportedHint?: string | null;
   readonly taskRefLimit: boolean;
   readonly onOpenTask?: (sessionId: string) => void;
   readonly onJump: (messageId: string) => void;
@@ -122,6 +124,7 @@ const BotComposerDraftBridge = memo(function BotComposerDraftBridge({
       draftRequest={draftRequest}
       onDraftPrepared={onDraftPrepared}
       modelControls={modelControls}
+      imageUnsupportedHint={imageUnsupportedHint}
       quote={quote?.text ?? ''}
       quoteSource={quoteSource}
       onQuoteLocate={handleQuoteLocate}
@@ -185,6 +188,8 @@ export function BotConversationComposer({
   const chosenRuntime = requestedRuntime ?? (row ? bindingForRuntime(row) : undefined);
   const runtimeKind = chosenRuntime?.kind ?? 'peer';
   const runtimeReady = row ? runtimeSelectable(row) : !requestedRuntime;
+  const imageUnsupported = runtimeKind !== 'peer'
+    && resolveRuntimeImageInputSupport(runtimeKind, row?.probe?.capabilities, row?.probe?.routingModels) === false;
   const awaitingModel = runtimePending || !threadRuntime || (runtimeKind === 'peer' ? Boolean(waitingForModel) : !runtimeReady);
   const probeId = row && row.manifest.category !== 'builtin' && row.source !== 'catalog' && !row.probe ? row.instance.instanceId : undefined;
   useEffect(() => {
@@ -316,6 +321,7 @@ export function BotConversationComposer({
       onDraftPrepared={handleDraftPrepared}
       permissionControls={permissionControls}
       modelControls={modelControlsNode}
+      imageUnsupportedHint={imageUnsupported ? i18n.t('projectAgent.chat.composerImageUnsupportedHint') : null}
       taskRefLimit={taskRefLimit}
       onOpenTask={onOpenTask}
       onJump={onJump}

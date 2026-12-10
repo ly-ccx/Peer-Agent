@@ -108,27 +108,30 @@ pub(super) async fn schema(
         super::process::CliEnvironment::Native,
     )
     .await?;
-    let verified = |filename: &str, required: &[&str]| {
+    let read_schema = |filename: &str| -> Option<Value> {
         let path = if filename.contains("RequestApprovalParams") {
             output.join(filename)
         } else {
             output.join("v2").join(filename)
         };
-        let Ok(meta) = path.symlink_metadata() else {
-            return false;
-        };
+        let meta = path.symlink_metadata().ok()?;
         if !meta.is_file() || meta.len() > 512 * 1024 {
-            return false;
+            return None;
         }
-        let Some(doc) = std::fs::read(path)
+        std::fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        else {
+    };
+    let verified = |filename: &str, required: &[&str]| {
+        let Some(doc) = read_schema(filename) else {
             return false;
         };
         required
             .iter()
             .all(|field| doc["properties"].get(field).is_some())
+    };
+    let Some(turn_start_doc) = read_schema("TurnStartParams.json") else {
+        return Err("runtime_schema_incompatible");
     };
     if !verified(
         "ThreadStartParams.json",
@@ -139,12 +142,13 @@ pub(super) async fn schema(
             "approvalPolicy",
             "approvalsReviewer",
         ],
-    ) || !verified(
-        "TurnStartParams.json",
-        &["threadId", "input", "model", "effort"],
-    ) {
+    ) || !["threadId", "input", "model", "effort"]
+        .iter()
+        .all(|field| turn_start_doc["properties"].get(field).is_some())
+    {
         return Err("runtime_schema_incompatible");
     }
+    let supports_image_input = schema_supports_image_user_input(&turn_start_doc);
     Ok(RuntimeCapabilities {
         supports_direct_chat: true,
         supports_persistent_thread: verified(
@@ -188,9 +192,32 @@ pub(super) async fn schema(
             target_os = "macos",
             target_os = "linux"
         )),
+        supports_image_input: Some(supports_image_input),
         quota_source: QuotaSource::Combined,
         models: vec![],
         efforts: vec![],
+    })
+}
+
+fn schema_supports_image_user_input(doc: &Value) -> bool {
+    let Some(user_input) = doc.pointer("/definitions/UserInput") else {
+        return false;
+    };
+    let variants = user_input["oneOf"]
+        .as_array()
+        .or_else(|| user_input["anyOf"].as_array());
+    let Some(variants) = variants else {
+        return false;
+    };
+    variants.iter().any(|variant| {
+        variant
+            .pointer("/properties/type/enum")
+            .and_then(Value::as_array)
+            .is_some_and(|kinds| {
+                kinds
+                    .iter()
+                    .any(|kind| matches!(kind.as_str(), Some("localImage" | "image")))
+            })
     })
 }
 
@@ -213,6 +240,7 @@ pub enum CodexOperation<'a> {
         identity: Box<RuntimeFrozenIdentity>,
         transcript: Box<super::HarnessTranscript>,
         input: String,
+        images: Vec<super::ExternalImageAttachment>,
     },
     Steer(String),
     Interrupt,
@@ -330,6 +358,7 @@ pub struct CodexAppServerHarness {
     sandbox: Sandbox,
     model: Option<String>,
     usage: Option<CodexUsage>,
+    turn_images_dir: Option<tempfile::TempDir>,
 }
 
 struct Production {
@@ -482,6 +511,7 @@ impl CodexAppServerHarness {
     }
 
     pub(super) async fn stop_process(&mut self) -> Result<(), &'static str> {
+        self.turn_images_dir = None;
         self.poisoned = true;
         self.cli
             .stop()
@@ -498,6 +528,7 @@ impl CodexAppServerHarness {
         {
             return false;
         }
+        self.turn_images_dir = None;
         self.thread = None;
         self.model = None;
         true
@@ -531,6 +562,7 @@ impl CodexAppServerHarness {
             sandbox: Sandbox::ReadOnly,
             model: None,
             usage: None,
+            turn_images_dir: None,
         }
     }
     pub fn unresolved_attempt(&self) -> Option<&RuntimeFrozenIdentity> {
@@ -712,6 +744,7 @@ impl CodexAppServerHarness {
             })
             .await;
         }
+        self.turn_images_dir = None;
         self.poisoned = true;
         self.cli
             .stop()
@@ -951,6 +984,7 @@ impl CodexAppServerHarness {
                 transcript.finish(identity, &status, thread)?;
                 self.transcript = None;
                 self.turn = None;
+                self.turn_images_dir = None;
                 self.items.clear();
                 self.approved_items.clear();
                 self.seen.clear();
@@ -1033,6 +1067,7 @@ impl CodexAppServerHarness {
                 identity,
                 transcript,
                 input,
+                images,
             } if self.attempt.is_none() && self.thread.is_some() => {
                 self.progress = transcript.progress(&identity)?;
                 if self.progress.stalled() {
@@ -1043,8 +1078,23 @@ impl CodexAppServerHarness {
                 } else {
                     input
                 };
-                let mut params =
-                    json!({"threadId":self.thread,"input":[{"type":"text","text":input}]});
+                let mut input_items = Vec::with_capacity(images.len() + 1);
+                let staged_dir = if images.is_empty() {
+                    None
+                } else {
+                    let (dir, paths) = super::media::materialize_codex_turn_images(&images)?;
+                    for path in paths {
+                        input_items.push(json!({
+                            "type": "localImage",
+                            "path": path.to_string_lossy(),
+                        }));
+                    }
+                    Some(dir)
+                };
+                if !input.trim().is_empty() || input_items.is_empty() {
+                    input_items.push(json!({"type": "text", "text": input}));
+                }
+                let mut params = json!({"threadId": self.thread, "input": input_items});
                 let (model, effort) = match &self.production {
                     Some(selection) => (&selection.model, &selection.effort),
                     None => (&identity.model, &identity.effort),
@@ -1061,6 +1111,7 @@ impl CodexAppServerHarness {
                 )?;
                 self.transcript = Some(transcript);
                 self.attempt = Some(*identity);
+                self.turn_images_dir = staged_dir;
                 let result = self.request("turn/start", params).await?;
                 let id = wire_id(&result["turn"]["id"])?;
                 self.turn = Some(id.clone());
@@ -1143,6 +1194,7 @@ impl<'a> HarnessRuntime<CodexOperation<'a>> for CodexAppServerHarness {
                 .await;
             }
             self.pending.take();
+            self.turn_images_dir = None;
             self.poisoned = true;
             self.cli
                 .stop()
@@ -1158,6 +1210,7 @@ impl<'a> HarnessRuntime<CodexOperation<'a>> for CodexAppServerHarness {
             .unwrap_or(Err("runtime_protocol_timeout"));
         if result.is_err() {
             self.pending.take();
+            self.turn_images_dir = None;
             self.poisoned = true;
             self.cli
                 .stop()

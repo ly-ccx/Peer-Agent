@@ -201,9 +201,13 @@ impl ProjectAgentRunner {
                     }
                     return Err(ProjectError::code("runtime_attempt_effect_unknown"));
             }
-            if !is_external_text_input(input) {
-                return Err(ProjectError::code("runtime_attachment_unsupported"));
-            }
+            let prepared_attachments = crate::attachments::validate_external_input_attachments(
+                RuntimeKind::Codex,
+                &self.data_home,
+                opts.workspace_id,
+                input.attachments.as_deref(),
+                &input.attachment_refs,
+            )?;
             if previous.as_ref().is_some_and(|identity| !same_instance(
                 identity, runtime_id, &config_fingerprint, legacy_account,
             )) {
@@ -218,7 +222,10 @@ impl ProjectAgentRunner {
                 |identity| same_instance(identity, runtime_id, &config_fingerprint, legacy_account),
                 crate::runtime_binding::ExternalResumeMode::DispatchSession,
             )?;
-            let prompt = external_launch::with_context_note(context_note, prepared.prompt);
+            let prompt = crate::attachments::append_external_text_attachments(
+                external_launch::with_context_note(context_note, prepared.prompt),
+                &prepared_attachments.text_blocks,
+            );
             let resume = prepared.resume_session_id;
             let mut lease = tokio::select! {
                 biased;
@@ -267,7 +274,10 @@ impl ProjectAgentRunner {
                     biased;
                     _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
                     result = harness.drive(CodexOperation::Start {
-                        identity: Box::new(frozen.clone()), transcript: Box::new(transcript), input: prompt,
+                        identity: Box::new(frozen.clone()),
+                        transcript: Box::new(transcript),
+                        input: prompt,
+                        images: prepared_attachments.images,
                     }) => result.map_err(ProjectError::code)?,
                 };
                 let mut guard = tokio::time::interval(std::time::Duration::from_millis(100));
@@ -548,10 +558,6 @@ impl ProjectAgentRunner {
             halt_foreground,
         })
     }
-}
-
-pub(super) fn is_external_text_input(input: &ProjectInput) -> bool {
-    input.attachments.as_ref().is_none_or(Vec::is_empty) && input.attachment_refs.is_empty()
 }
 
 pub(super) fn classify_acp_interruption(

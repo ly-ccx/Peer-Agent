@@ -12,14 +12,48 @@ use crate::manifest::{
 use peer_protocol::{
     runtime_harness::{
         ApprovalBridge, RuntimeAdmissionDiagnostic, RuntimeBinding, RuntimeCapabilities,
-        RuntimeKind, RuntimeProbeResult,
+        RuntimeKind, RuntimeProbeResult, resolve_image_input_support,
     },
     runtime_manifest::*,
 };
 use std::{
     cmp::Ordering,
+    collections::HashMap,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
 };
+
+static IMAGE_INPUT_SUPPORT_CACHE: LazyLock<Mutex<HashMap<String, Option<bool>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn image_support_cache_key(instance: &FrozenRuntimeInstance) -> String {
+    let settings = &instance.instance.settings;
+    format!(
+        "{}:{}:{}:{}",
+        settings.instance_id,
+        settings.manifest_id,
+        settings.binary_path.as_deref().unwrap_or(""),
+        settings.launch_args.join("\u{1f}"),
+    )
+}
+
+/// Return the last observed image-input support for this runtime instance in this process.
+/// Returns `None` when not yet probed (or legacy ACP cache without vision metadata).
+pub fn cached_image_input_support(instance: &FrozenRuntimeInstance) -> Option<bool> {
+    let key = image_support_cache_key(instance);
+    IMAGE_INPUT_SUPPORT_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&key).copied().flatten())
+}
+
+/// Record an observed image-input capability for this runtime instance in this process.
+pub fn record_image_input_support(instance: &FrozenRuntimeInstance, supported: Option<bool>) {
+    let key = image_support_cache_key(instance);
+    if let Ok(mut cache) = IMAGE_INPUT_SUPPORT_CACHE.lock() {
+        cache.insert(key, supported);
+    }
+}
 
 pub fn validate_binary_override(path: &Path) -> Result<(), InstanceStoreError> {
     cli_resolve::validate_override(path)
@@ -148,6 +182,15 @@ pub async fn admit_direct_instance(
 ) -> Result<(), RuntimeDenied> {
     let (_, admission, _) = observe_instance(instance, Some(binding)).await;
     admission
+}
+
+pub async fn admit_direct_instance_with_probe(
+    instance: &FrozenRuntimeInstance,
+    binding: &RuntimeBinding,
+) -> Result<RuntimeInstanceProbeResult, RuntimeDenied> {
+    let (probe, admission, _) = observe_instance(instance, Some(binding)).await;
+    admission?;
+    Ok(probe)
 }
 
 pub async fn probe_instance(instance: &FrozenRuntimeInstance) -> RuntimeInstanceProbeResult {
@@ -443,6 +486,11 @@ async fn observe_instance(
     };
     if let Err(denial) = &admission {
         observed.admission_blockers.clone_from(&denial.blockers);
+    }
+    if observed.capabilities.is_some() || !routing_models.is_empty() {
+        let resolved =
+            resolve_image_input_support(kind, observed.capabilities.as_ref(), &routing_models);
+        record_image_input_support(instance, resolved);
     }
     let result = RuntimeInstanceProbeResult {
         observed,
@@ -999,6 +1047,7 @@ mod tests {
             supports_cancel: true,
             supports_pre_dispatch_round_limit: false,
             supports_process_tree_containment: true,
+            supports_image_input: Some(false),
             quota_source: peer_protocol::runtime_harness::QuotaSource::Log,
             models: vec![],
             efforts: vec![],

@@ -243,9 +243,34 @@ pub struct RuntimeCapabilities {
     pub supports_cancel: bool,
     pub supports_pre_dispatch_round_limit: bool,
     pub supports_process_tree_containment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_image_input: Option<bool>,
     pub quota_source: QuotaSource,
     pub models: Vec<String>,
     pub efforts: Vec<String>,
+}
+
+/// Three-state resolution of whether a runtime instance supports native image
+/// attachments without misclassifying unrefreshed legacy probe caches as `false`.
+///
+/// - `Some(true)` / `Some(false)`: authoritative capability or safe kind default.
+/// - `None`: ACP runtime whose legacy cache lacks `supportsImageInput` and has
+///   no vision-marked routing models yet; defer authoritative check to live handshake.
+pub fn resolve_image_input_support(
+    kind: RuntimeKind,
+    capabilities: Option<&RuntimeCapabilities>,
+    routing_models: &[crate::model_routing::RoutingRuntimeModel],
+) -> Option<bool> {
+    if let Some(supported) = capabilities.and_then(|caps| caps.supports_image_input) {
+        return Some(supported);
+    }
+    match kind {
+        RuntimeKind::Peer | RuntimeKind::Codex | RuntimeKind::ClaudeCode => Some(true),
+        RuntimeKind::Acp => routing_models
+            .iter()
+            .any(|model| model.supports_vision)
+            .then_some(true),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,6 +396,93 @@ mod tests {
             }
             .validate()
             .is_err()
+        );
+    }
+
+    #[test]
+    fn runtime_capabilities_image_input_deserializes_backward_compatibly_and_resolves_three_states()
+    {
+        use super::{RuntimeCapabilities, RuntimeKind, resolve_image_input_support};
+        use crate::model_routing::RoutingRuntimeModel;
+
+        let legacy_json = serde_json::json!({
+            "supportsDirectChat": true,
+            "supportsPersistentThread": true,
+            "supportsMidTurnSteer": false,
+            "supportsApprovalBridge": "callback",
+            "supportsMcpPassthrough": false,
+            "supportsBrowserNative": false,
+            "supportsResume": true,
+            "supportsCancel": true,
+            "supportsPreDispatchRoundLimit": false,
+            "supportsProcessTreeContainment": true,
+            "quotaSource": "log",
+            "models": [],
+            "efforts": []
+        });
+        let legacy: RuntimeCapabilities = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(legacy.supports_image_input, None);
+        assert!(
+            !serde_json::to_value(&legacy)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("supportsImageInput")
+        );
+
+        let mut explicit_true = legacy_json.clone();
+        explicit_true["supportsImageInput"] = serde_json::json!(true);
+        let parsed_true: RuntimeCapabilities = serde_json::from_value(explicit_true).unwrap();
+        assert_eq!(parsed_true.supports_image_input, Some(true));
+
+        let mut explicit_false = legacy_json;
+        explicit_false["supportsImageInput"] = serde_json::json!(false);
+        let parsed_false: RuntimeCapabilities = serde_json::from_value(explicit_false).unwrap();
+        assert_eq!(parsed_false.supports_image_input, Some(false));
+
+        // Legacy cache (`None`) never falsely blocks Peer / Codex / Claude.
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Peer, Some(&legacy), &[]),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Codex, Some(&legacy), &[]),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::ClaudeCode, Some(&legacy), &[]),
+            Some(true)
+        );
+        // Legacy ACP cache with no vision models stays None (deferred to live handshake).
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Acp, Some(&legacy), &[]),
+            None
+        );
+        // Legacy ACP cache with a vision-capable model resolves to Some(true).
+        let vision_model = RoutingRuntimeModel {
+            id: "gemini-4-neon".into(),
+            label: "Gemini".into(),
+            family: String::new(),
+            supports_vision: true,
+            reasoning_effort_levels: vec![],
+            default_reasoning_effort: None,
+        };
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Acp, Some(&legacy), &[vision_model]),
+            Some(true)
+        );
+        // Explicit observed values always win.
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Codex, Some(&parsed_false), &[]),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Acp, Some(&parsed_false), &[]),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Acp, Some(&parsed_true), &[]),
+            Some(true)
         );
     }
 }

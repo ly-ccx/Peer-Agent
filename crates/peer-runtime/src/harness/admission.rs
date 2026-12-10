@@ -377,6 +377,7 @@ mod tests {
             supports_cancel: false,
             supports_pre_dispatch_round_limit: false,
             supports_process_tree_containment: false,
+            supports_image_input: None,
             quota_source: QuotaSource::Log,
             models: vec![],
             efforts: vec![],
