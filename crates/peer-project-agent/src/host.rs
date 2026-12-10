@@ -1191,13 +1191,7 @@ impl NativeProjectHost {
                     .filter(|input| input.thread_target.conversation(&conv_id) == thread)
                     .cloned()
                     .collect();
-                settled.extend(self.settled_user_inputs(
-                    workspace_id,
-                    thread,
-                    &inputs,
-                    None,
-                    false,
-                )?);
+                settled.extend(self.settled_user_inputs(workspace_id, thread, &inputs)?);
             }
             if !settled.is_empty() {
                 pending = self
@@ -1382,28 +1376,10 @@ impl NativeProjectHost {
                     | crate::runner::TurnEndKind::UserStopped
                     | crate::runner::TurnEndKind::Yielded
             );
-            let same_thread_successor = (!deferred.is_empty() && outcome.failure_hold.is_none())
-                || self
-                    .inputs
-                    .unread_inputs(workspace_id)
-                    .is_ok_and(|(inputs, through)| {
-                        inputs[through..]
-                            .iter()
-                            .any(|next| next.thread_target == input.thread_target)
-                    });
-            let settled_failure = stop_tick
-                && !should_mark_executed
-                && !matches!(outcome.end, TurnEndKind::Yielded)
-                && same_thread_successor
-                && !self
-                    .settled_user_inputs(
-                        workspace_id,
-                        input_conversation,
-                        std::slice::from_ref(input),
-                        Some(&outcome.turn_id),
-                        true,
-                    )?
-                    .is_empty();
+            let settled_failure = matches!(outcome.end, TurnEndKind::Failed { .. })
+                && outcome.has_in_thread_failure_card()
+                && outcome.failure_hold.is_none()
+                && !outcome.delivery_commit_failed;
             if should_mark_executed || settled_failure {
                 self.inputs.mark_executed(
                     workspace_id,
@@ -1455,92 +1431,82 @@ impl NativeProjectHost {
         Ok(Some((conv_id, ws_path, report, false)))
     }
 
-    /// Use records scoped to user attempts. A stopped input is terminal even when
-    /// alone; a failed input remains retryable, and only yields its queue slot
-    /// when another input follows it. Explicit retries keep their own admission.
+    /// Recover the execution cursor from terminal user receipts after an interrupted tick.
+    /// Host setup cards keep the input pending. Explicit retries own a separate attempt.
     fn settled_user_inputs(
         &self,
         workspace_id: &str,
         conversation_id: &str,
         pending: &[ProjectInput],
-        current_turn: Option<&str>,
-        has_unconsumed_successor: bool,
     ) -> Result<Vec<String>, ProjectError> {
-        let pending_anchors: HashSet<_> = pending
-            .iter()
-            .map(|input| format!("input-{}", input.input_id))
-            .collect();
-        let ((latest, failures), _) = self.conversations.fold_committed(
+        let mut attempts = HashMap::new();
+        for input in pending {
+            let retry = self
+                .inputs
+                .explicit_retry_turn(workspace_id, &input.input_id)?;
+            attempts.insert(
+                format!("input-{}", input.input_id),
+                retry.as_deref().map(|token| {
+                    crate::runner::user_attempt_turn_id(
+                        conversation_id,
+                        &input.input_id,
+                        Some(token),
+                    )
+                }),
+            );
+        }
+        let (settled, _) = self.conversations.fold_committed(
             conversation_id,
-            || (HashMap::new(), HashSet::new()),
-            |(latest, failures), message, _| {
-                if message["kind"] == "system_card"
-                    && message["card"] == "agent_unavailable"
-                    && message["meta"]["errorCode"]
-                        .as_str()
-                        .and_then(account_admission_code)
-                        .is_none()
-                    && let Some(turn) = message["turnId"].as_str()
-                {
-                    failures.insert(turn.to_owned());
-                }
-                let Some(turn) = message["turnId"]
-                    .as_str()
-                    .or_else(|| message["id"].as_str())
-                else {
-                    return Ok(());
+            HashSet::new,
+            |settled, message, _| {
+                let terminal = match (message["kind"].as_str(), message["card"].as_str()) {
+                    (Some("agent_turn"), _) => {
+                        message["turnKind"] == "user"
+                            && matches!(
+                                message["meta"]["diagnosticTiming"]["outcome"].as_str(),
+                                Some("stopped" | "done")
+                            )
+                    }
+                    (Some("system_card"), Some("agent_stopped")) => message["turnKind"] != "wake",
+                    (Some("system_card"), Some("agent_unavailable")) => {
+                        message["turnKind"] == "user"
+                            && message["meta"]["inputAdmissionHeld"] != true
+                            && message["meta"]["inputAutoRetryHeld"] != true
+                            && message["meta"]["httpStatus"] != 429
+                            && !message["meta"]["errorCode"].as_str().is_some_and(|code| {
+                                matches!(
+                                    code,
+                                    "model_auth_rejected"
+                                        | "codex_unauthorized"
+                                        | "claude_unauthorized"
+                                        | "runtime_acp_auth_required"
+                                        | "codex_usage_limit"
+                                        | "claude_usage_limit"
+                                ) || code.contains("rate_limit")
+                            })
+                            && message["meta"]["errorCode"]
+                                .as_str()
+                                .and_then(account_admission_code)
+                                .is_none()
+                    }
+                    _ => false,
                 };
-                if current_turn.is_some_and(|id| id != turn) {
-                    return Ok(());
-                }
-                let status = if message["kind"] == "agent_turn" && message["turnKind"] == "user" {
-                    message["meta"]["diagnosticTiming"]["outcome"].as_str()
-                } else if message["kind"] == "system_card" && message["card"] == "agent_stopped" {
-                    Some("stopped")
-                } else if message["kind"] == "system_card"
-                    && message["turnKind"] == "user"
-                    && message["card"] == "agent_unavailable"
-                {
-                    Some("error")
-                } else {
-                    return Ok(());
-                };
-                // A host-level setup failure may refer to an entire batch.
-                // Only a single exact input anchor can establish settlement.
-                if let Some(anchors) = message["replyTo"].as_array()
-                    && let [anchor] = anchors.as_slice()
+                if terminal
+                    && let Some([anchor]) = message["replyTo"].as_array().map(Vec::as_slice)
                     && let Some(anchor) = anchor.as_str()
-                    && pending_anchors.contains(anchor)
+                    && let Some(attempt) = attempts.get(anchor)
+                    && attempt.as_deref().is_none_or(|id| message["turnId"] == id)
                 {
-                    latest.insert(
-                        anchor.to_owned(),
-                        (turn.to_owned(), status.map(str::to_owned)),
-                    );
+                    settled.insert(anchor.to_owned());
                 }
                 Ok(())
             },
         )?;
-        let mut settled = Vec::new();
-        for (idx, item) in pending.iter().enumerate() {
-            let anchor = format!("input-{}", item.input_id);
-            let Some((turn, status)) = latest.get(anchor.as_str()) else {
-                continue;
-            };
-            let has_successor = idx + 1 < pending.len() || has_unconsumed_successor;
-            if current_turn.is_none()
-                && self
-                    .inputs
-                    .explicit_retry_turn(workspace_id, &item.input_id)?
-                    .is_some()
-            {
-                continue;
-            }
-            if matches!(status.as_deref(), Some("stopped" | "done"))
-                || (status.as_deref() == Some("error") && has_successor && failures.contains(turn))
-            {
-                settled.push(item.input_id.clone());
-            }
-        }
+        let settled = pending
+            .iter()
+            .filter(|input| settled.contains(&format!("input-{}", input.input_id)))
+            .map(|input| input.input_id.clone())
+            .collect();
         Ok(settled)
     }
 
@@ -1590,13 +1556,35 @@ impl NativeProjectHost {
         let Some(first) = pending.first() else {
             return Ok(false);
         };
-        let anchors: Vec<String> = pending
+        let conv_id = first.thread_target.conversation(&conv_id);
+        let Some(_admission) = self.admit_conversation(workspace_id, conv_id, None)? else {
+            return Ok(false);
+        };
+        let (reported, _) =
+            self.conversations
+                .fold_committed(conv_id, HashSet::new, |reported, row, _| {
+                    if row["card"] == "agent_unavailable"
+                        && row["turnKind"].is_null()
+                        && row["meta"]["errorCode"] == code
+                        && let Some(anchors) = row["replyTo"].as_array()
+                    {
+                        reported
+                            .extend(anchors.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                    Ok(())
+                })?;
+        let anchors: Vec<_> = pending
             .iter()
             .filter(|input| input.thread_target == first.thread_target)
-            .map(|inp| format!("input-{}", inp.input_id))
+            .map(|input| format!("input-{}", input.input_id))
+            .filter(|anchor| !reported.contains(anchor))
             .collect();
-        let conv_id = first.thread_target.conversation(&conv_id).to_owned();
-        let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
+        let Some(first_anchor) = anchors.first() else {
+            return Ok(false);
+        };
+        let key = crate::sha256_json(&json!([conv_id, first_anchor, code]));
+        let turn_id = format!("turn-host-failure-{key}");
+        let card_id = format!("{turn_id}-card");
         // Host and loader details may contain provider response bodies or private endpoints.
         let content = if code == "MODEL_UNAVAILABLE" {
             "代理暂时无法加载模型，请检查模型配置后重试。"
@@ -1609,9 +1597,9 @@ impl NativeProjectHost {
             meta["runtimeAdmission"] = json!(denial);
         }
         self.conversations.append_message_idempotent(
-            &conv_id,
+            conv_id,
             &json!({
-                "id": format!("{turn_id}-card"),
+                "id": card_id,
                 "role": "assistant",
                 "kind": "system_card",
                 "card": "agent_unavailable",
@@ -1638,37 +1626,6 @@ impl NativeProjectHost {
             &at,
             None,
         )?;
-        if let Err(err) = self.conversations.append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": turn_id,
-                "role": "assistant",
-                "kind": "agent_turn",
-                "turnId": turn_id,
-                "turnKind": "user",
-                "userInputs": anchors,
-                "replyTo": anchors,
-                "content": "",
-                "createdAt": at,
-                "meta": {
-                    "diagnosticTiming": {
-                        "startedAt": at,
-                        "finishedAt": at,
-                        "durationMs": 0,
-                        "outcome": "error",
-                    }
-                },
-            }),
-            &at,
-            None,
-        ) {
-            // The card already carries the input anchors and retry action.
-            let err = ProjectError::from(err);
-            peer_runtime::diagnostics::stderr_line(format_args!(
-                "project-host failed to record failure timing for {turn_id}: {}",
-                err.code
-            ));
-        }
         self.runner.set_error_status(workspace_id);
         Ok(true)
     }
@@ -3379,7 +3336,7 @@ impl NativeProjectHost {
                                         cancel,
                                     )
                                     .await?;
-                                    // A standalone stopped input settles even when no
+                                    // A standalone terminal input settles even when no
                                     // model can load. The foreground phase reconciles a
                                     // backlog and grants its next input a fresh trial.
                                     if pending.len() == 1 {
@@ -3387,8 +3344,6 @@ impl NativeProjectHost {
                                             workspace_id,
                                             pending[0].thread_target.conversation(conv_id),
                                             &pending,
-                                            None,
-                                            false,
                                         )?;
                                         if !settled.is_empty() {
                                             self.inputs.mark_executed(
@@ -5214,6 +5169,29 @@ mod tests {
             host.record_host_input_failure(ws, "MODEL_UNAVAILABLE")
                 .unwrap()
         );
+        assert!(
+            !host
+                .record_host_input_failure(ws, "MODEL_UNAVAILABLE")
+                .unwrap()
+        );
+        let ((fallback_cards, fallback_turns), _) = host
+            .conversations
+            .fold_committed(
+                &id,
+                || (0, 0),
+                |(cards, turns), row, _| {
+                    *cards += usize::from(row["meta"]["errorCode"] == "MODEL_UNAVAILABLE");
+                    *turns += usize::from(
+                        row["kind"] == "agent_turn"
+                            && row["id"]
+                                .as_str()
+                                .is_some_and(|id| id.starts_with("turn-host-failure-")),
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!((fallback_cards, fallback_turns), (1, 0));
         let first_pending = first
             .pending_execution
             .iter()
@@ -5236,7 +5214,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            host.settled_user_inputs(ws, &id, &first.pending_execution, None, false)
+            host.settled_user_inputs(ws, &id, &first.pending_execution)
                 .unwrap(),
             [PENDING[0]]
         );

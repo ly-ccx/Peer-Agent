@@ -268,16 +268,12 @@ export function traceFooter(reply: BotReplyRow): ReplyTraceSummary | undefined {
   if (!current) return undefined;
   const turn = reply.messages.find(message => message.kind === 'agent_turn' && (message.turnId ?? message.id) === current.turnId);
   const aggregate = current.meta.workTrace ?? turn?.meta.workTrace;
-  if (aggregate) return aggregate.summary;
-  const summary = current.meta.traceSummary ?? turn?.meta.traceSummary;
-  if (summary?.steps || summary?.failures) return summary;
+  const summary = aggregate?.summary ?? current.meta.traceSummary ?? turn?.meta.traceSummary;
+  if (summary?.steps) return summary;
   // The interaction window carries legacy direct steps, not full tool I/O.
   const steps = current.directSteps ?? [];
   if (steps.length) return { steps: steps.length, failures: steps.filter(step => step.status === 'failed' || step.status === 'skipped').length,
     totalDurationMs: summary?.totalDurationMs ?? current.meta.diagnosticTiming?.durationMs };
-  if (current.cards.some(card => card.kind === 'agent_stopped' || card.kind === 'agent_unavailable')) {
-    return { steps: 0, failures: 1, totalDurationMs: summary?.totalDurationMs };
-  }
   return undefined;
 }
 

@@ -18,7 +18,7 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 const COMPAT_PROTOCOL_VERSION: &str = "2025-03-26";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 /// Keep this sentence aligned with `DIRECT_LEAD_NOTE` in peer-project-agent.
-const DIRECT_LEAD_INSTRUCTIONS: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools (matter_list, matter_read, matter_dispatch, matter_post, matter_cancel, matter_resolve, matter_handoff_run) to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools for Peer Matters. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
+const DIRECT_LEAD_INSTRUCTIONS: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use Peer Control MCP tools (matter_list, matter_read, matter_dispatch, matter_post, matter_cancel, matter_resolve, matter_handoff_run) to inspect, dispatch, steer, cancel, or settle Peer Matters and background workers; do not use private engine task tools for Peer Matters. Use only tools listed for this turn. Do not invent a tool that is not in that list. Managed goal-plans/worktrees/ belong to their Matter and authorized worker. Use Peer Control to dispatch, inspect, or cancel their work and never directly edit those worktrees with engine file tools.";
 
 pub struct ControlHttpMount {
     server: Loopback,

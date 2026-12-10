@@ -1675,6 +1675,7 @@ impl ProjectHostRuntime {
                     .as_ref()
                     .is_some_and(|turn| turn.has_pending_matter_wake());
                 if ended_in_failure
+                    && self.host.inputs().has_pending(workspace_id)
                     && !held
                     && !delivery_retry_scheduled
                     && !matter_wake_pending

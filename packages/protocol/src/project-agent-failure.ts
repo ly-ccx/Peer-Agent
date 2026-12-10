@@ -11,6 +11,13 @@ export interface ProjectAgentFailureFacts {
   readonly providerCode?: string;
   readonly httpDetail?: string;
   readonly providerParam?: string;
+  readonly diagnostic?: {
+    readonly denialReasonCode?: 'managed_worktree_write_denied' | 'protected_tool_target_denied'
+      | 'protected_payload_denied' | 'protected_command_denied' | 'read_only_tool_denied' | 'runtime_policy_denied';
+    readonly deniedTool?: 'file_edit' | 'file_delete' | 'file_move' | 'file_read' | 'search'
+      | 'command' | 'mcp' | 'fetch' | 'external_tool';
+    readonly upstreamRpcCode?: number;
+  };
 }
 
 /** Produced by the host request boundary; never inferred from assistant prose. */

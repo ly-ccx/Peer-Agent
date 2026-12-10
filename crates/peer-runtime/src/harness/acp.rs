@@ -49,6 +49,7 @@ pub struct GenericAcpClientDriver {
     turn: Option<Turn>,
     pending: Option<AcpPermission>,
     deferred: VecDeque<Value>,
+    prompt_rpc_error_code: Option<i64>,
 }
 
 struct Turn {
@@ -63,6 +64,10 @@ struct Turn {
 }
 
 impl GenericAcpClientDriver {
+    pub fn prompt_rpc_error_code(&self) -> Option<i64> {
+        self.prompt_rpc_error_code
+    }
+
     pub fn session_id(&self) -> Option<&str> {
         self.session.as_deref()
     }
@@ -101,10 +106,29 @@ struct OfferedModel {
 pub enum AcpEvent {
     Text(String),
     Thought(String),
-    Tool { id: String, update: Value },
-    Usage { used: u64, size: u64 },
+    Tool {
+        id: String,
+        update: Value,
+    },
+    Usage {
+        used: u64,
+        size: u64,
+    },
     Permission(AcpPermission),
-    Completed { reason: String },
+    PermissionDenied {
+        id: Option<String>,
+        denial: AcpPermissionDenial,
+    },
+    Completed {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpPermissionDenial {
+    pub denial_reason_code: &'static str,
+    pub denied_tool: &'static str,
 }
 
 #[derive(Clone, Debug)]
@@ -385,6 +409,7 @@ impl GenericAcpClientDriver {
             turn: None,
             pending: None,
             deferred: VecDeque::new(),
+            prompt_rpc_error_code: None,
         };
         let info = json!({"name":"peer", "version":env!("CARGO_PKG_VERSION")});
         // V1 servers recognize clientInfo/clientCapabilities and explicitly
@@ -903,6 +928,7 @@ impl GenericAcpClientDriver {
             params["idempotencyKey"] = json!(identity.attempt_id);
         }
         transcript.begin(&identity, session)?;
+        self.prompt_rpc_error_code = None;
         // Record dispatch before the interruptible write. A partially sent
         // prompt never returns this connection to the idle pool.
         self.turn = Some(Turn {
@@ -955,6 +981,7 @@ impl GenericAcpClientDriver {
             if frame["id"] != turn.request_id || turn.acknowledged {
                 return Err("runtime_invalid_frame");
             }
+            self.prompt_rpc_error_code = frame["error"]["code"].as_i64();
             let reply = result(frame)?;
             if self.wire_version == 1 {
                 if let Some(usage) = reported_usage(&reply["_meta"]["usage"]) {

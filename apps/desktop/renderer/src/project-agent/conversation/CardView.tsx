@@ -119,7 +119,8 @@ function CardItem({
   const resolved = card.resolvedState === 'resolved';
   const failure = card.kind === 'agent_unavailable' ? agentFailurePresentation(card) : undefined;
   const failureTitle = failure ? i18n.t(failure.messageKey) : '';
-  const failureDetail = failure && !failure.recovering ? agentFailureDetail(card, failureTitle) : null;
+  const failureDetail = failure?.detailKey ? i18n.t(failure.detailKey)
+    : failure && !failure.recovering ? agentFailureDetail(card, failureTitle) : null;
   const budgetDetail = failure && !failure.recovering ? budgetFailureDetail(card.recoveryAction) : null;
   const planApproval = card.kind === 'plan_approval';
   const projectCreation = card.kind === 'approval' && isProjectCreationCapability(card.refs?.capabilityId)

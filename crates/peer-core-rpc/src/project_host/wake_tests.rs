@@ -847,3 +847,233 @@ for raw in sys.stdin:
     assert!(log.contains("worker-sess-99"), "{log}");
     engine.shutdown_and_drain().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_terminal_denial_does_not_replay_on_heartbeats_and_retry_uses_a_new_attempt() {
+    use peer_protocol::{
+        runtime_harness::{RuntimeBinding, RuntimeKind},
+        runtime_manifest::RuntimeInstanceUpsertInput,
+    };
+    use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let binary = home.path().join("acp-denial-fixture");
+    let prompt_log = home.path().join("prompts.log");
+    let protected = home
+        .path()
+        .join(".peer-agent/goal-plans/worktrees/fixture/test-marker");
+    let script = r#"#!/usr/bin/env python3
+import json, pathlib, sys
+
+if "--version" in sys.argv:
+    print("fixture v2.4.5")
+    sys.exit(0)
+
+home = pathlib.Path(__file__).parent
+log = home / "prompts.log"
+protected = str(home / ".peer-agent/goal-plans/worktrees/fixture/test-marker")
+session = "session-denial"
+prompt = None
+
+def emit(**fields):
+    print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
+
+def reply(id_, **result):
+    emit(id=id_, result=result)
+
+def update(variant, **fields):
+    emit(method="session/update", params={
+        "sessionId": session, "update": {"sessionUpdate": variant, **fields}
+    })
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method, id_ = frame.get("method"), frame.get("id")
+    if method == "initialize":
+        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True},
+              agentInfo={"name": "fixture", "version": "2.4.5"})
+    elif method in ("session/new", "session/load"):
+        reply(id_, sessionId=session, models={"currentModelId": "fixture-model",
+              "availableModels": [{"modelId": "fixture-model", "name": "Fixture"}]})
+    elif method == "session/prompt":
+        text = "".join(part.get("text", "") for part in frame["params"]["prompt"])
+        wake = text.rfind("[Host background wake notification") > text.rfind("smoke-test-request")
+        previous = log.read_text() if log.exists() else ""
+        with log.open("a") as journal:
+            journal.write("wake\n" if wake else "user\n")
+        if wake or "user\n" in previous:
+            text = "Background result delivered." if wake else "Explicit retry completed."
+            update("agent_message_chunk", content={"type": "text", "text": text})
+            reply(id_, stopReason="end_turn")
+            continue
+        prompt = id_
+        call = {"toolCallId": "blocked-edit", "kind": "edit", "title": "File " + protected,
+                "locations": [{"path": protected}], "rawInput": {"path": protected}, "status": "pending"}
+        update("tool_call", **call)
+        emit(id="review-write", method="session/request_permission", params={
+            "sessionId": session, "toolCall": call, "options": [
+                {"optionId": "accept", "name": "Accept", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+            ]
+        })
+    elif id_ == "review-write":
+        assert frame["result"]["outcome"]["optionId"] == "deny", frame
+        update("tool_call_update", toolCallId="blocked-edit", status="failed",
+               rawOutput={"error": "permission denied for " + protected})
+        reply(prompt, stopReason="end_turn")
+    elif id_ is not None:
+        reply(id_)
+"#;
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = RuntimeInstanceStore::new(home.path());
+    let mut settings = preset(ManifestCatalog::get("opencode").unwrap()).settings;
+    settings.binary_path = Some(binary.to_str().unwrap().into());
+    let instance_id = settings.instance_id.clone();
+    store
+        .upsert(RuntimeInstanceUpsertInput {
+            expected_revision: Some(store.list().unwrap().revision),
+            instance: settings,
+        })
+        .unwrap();
+
+    let engine = start_engine(home.path(), None);
+    let runtime = &engine.project_host;
+    let (entry, profile) = runtime
+        .host
+        .bind_workspace(project.path(), Some("ACP denial"))
+        .unwrap();
+    let workspace = &entry.workspace_id;
+    let conversation = profile.agent_conversation_id.unwrap();
+    runtime
+        .host
+        .profiles()
+        .set_runtime_binding(
+            workspace,
+            Some(RuntimeBinding {
+                kind: RuntimeKind::Acp,
+                instance_id: Some(instance_id),
+                acp_product_id: Some("opencode".into()),
+                model: Some("fixture-model".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+    let history = || {
+        runtime
+            .host
+            .conversations()
+            .read_committed(&conversation, None, 1024 * 1024)
+            .unwrap()
+            .history
+            .messages
+    };
+    runtime
+        .host
+        .submit_user_input(workspace, "denied-input", "smoke-test-request", None)
+        .unwrap();
+    runtime.wake_workspace_for_user_input(workspace);
+    wait_for_pump_exit(runtime, workspace).await;
+    let before = history();
+    let failure = before
+        .iter()
+        .find(|row| row["card"] == "agent_unavailable")
+        .expect("first attempt must record its failure");
+    assert_eq!(failure["meta"]["errorCode"], "acp_permission_interrupted");
+    assert_eq!(
+        failure["meta"]["diagnostic"],
+        json!({"denialReasonCode":"managed_worktree_write_denied","deniedTool":"file_edit"})
+    );
+    let original = failure["turnId"].as_str().unwrap();
+    assert!(!before.iter().any(|row| row["kind"] == "agent_reply"));
+    assert!(before.iter().any(|row| row["turnId"] == original && row["runtimeProtocol"]["status"] == "completed"));
+    assert!(
+        !serde_json::to_string(&before)
+            .unwrap()
+            .contains(protected.to_str().unwrap())
+    );
+    assert!(!protected.exists());
+    assert!(!runtime.host.inputs().has_pending(workspace));
+
+    // Rewind only the execution cursor to exercise recovery of old persisted input
+    // and then drive the actual heartbeat scheduler with a Worker inbox event.
+    assert!(
+        runtime
+            .host
+            .inputs()
+            .requeue_executed(workspace, "denied-input", true)
+            .unwrap()
+    );
+    for pass in 0..5 {
+        if pass == 1 {
+            runtime
+                .host
+                .inbox()
+                .append(
+                    workspace,
+                    &[json!({
+                        "eventId": "item-357-background-result", "kind": "session_ended",
+                        "workspaceId": workspace, "sessionId": "worker-item-357",
+                        "at": "2026-12-10T00:00:00.000Z",
+                        "payload": {"status": "completed", "summary": "Build passed."}
+                    })],
+                )
+                .unwrap();
+        }
+        runtime.heartbeat_and_check_takeovers().await;
+        wait_for_pump_exit(runtime, workspace).await;
+        let rows = history();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["card"] == "agent_unavailable")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["kind"] == "agent_turn" && row["turnKind"] == "user")
+                .count(),
+            1
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["meta"]["errorCode"] == "BACKGROUND_VERSION_CHANGED")
+        );
+    }
+    assert_eq!(fs::read_to_string(&prompt_log).unwrap(), "user\nwake\n");
+    assert!(
+        history().iter().any(
+            |row| row["turnKind"] == "wake" && row["content"] == "Background result delivered."
+        )
+    );
+
+    for expected in ["user\nwake\nuser\n", "user\nwake\nuser\nuser\n"] {
+        assert_eq!(
+            runtime.host.retry_turn(workspace, original).unwrap()["requeued"],
+            1
+        );
+        runtime.wake_workspace_for_user_input(workspace);
+        wait_for_pump_exit(runtime, workspace).await;
+        assert_eq!(fs::read_to_string(&prompt_log).unwrap(), expected);
+    }
+    let rows = history();
+    let retries: Vec<_> = rows
+        .iter()
+        .filter(|row| row["kind"] == "agent_reply" && row["content"] == "Explicit retry completed.")
+        .collect();
+    assert_eq!(retries.len(), 2);
+    assert_ne!(retries[0]["turnId"], original);
+    assert_ne!(retries[0]["turnId"], retries[1]["turnId"]);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["card"] == "agent_unavailable")
+            .count(),
+        1
+    );
+    engine.shutdown_and_drain().await;
+}
