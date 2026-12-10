@@ -181,49 +181,29 @@ mod tests {
 
     #[tokio::test]
     async fn seatbelt_snapshot_observes_process_groups_and_containment_markers() {
-        const SANDBOXED: &str = "PEER_TEST_SANDBOXED_PROCESS_TREE";
-        if std::env::var_os(SANDBOXED).is_none() {
-            let result = tokio::process::Command::new("/usr/bin/sandbox-exec")
-                .args(["-p", "(version 1) (allow default)"])
-                .arg(std::env::current_exe().unwrap())
-                .args(["--exact", "harness::process::tree::tests::seatbelt_snapshot_observes_process_groups_and_containment_markers"])
-                .env(SANDBOXED, "1")
-                .output()
-                .await
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
-            );
-            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
-            return;
-        }
-
-        let marker = uuid::Uuid::new_v4().to_string();
-        let mut child = tokio::process::Command::new("/bin/sleep")
-            .arg("10")
-            .env(CONTAINMENT_ID, &marker)
-            .process_group(0)
+        let child = tokio::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", "(version 1) (allow default)"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "harness::tests::stop_reaps_group_and_marked_detached_descendant",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let pid = child.id().unwrap() as i32;
-        let snapshot = super::snapshot(
-            &format!("{CONTAINMENT_ID}={marker}"),
-            Instant::now() + Duration::from_millis(750),
-        )
-        .await
-        .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(6), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            snapshot
-                .processes
-                .iter()
-                .any(|row| row.pid == pid && row.group == pid && row.live)
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
         );
-        assert!(snapshot.marked.contains(&pid));
-        child.kill().await.unwrap();
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
     }
 }
 

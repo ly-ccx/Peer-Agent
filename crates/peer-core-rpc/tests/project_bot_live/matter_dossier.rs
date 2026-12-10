@@ -420,8 +420,8 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
                 .inspect_owned_resources(&[peer_store::checkout_write_scope(checkout).unwrap()])
                 .unwrap();
             assert!(
-                claim.is_some(),
-                "The original worktree claim must remain held"
+                claim.is_none(),
+                "An exited worker must release its worktree claim"
             );
         }
         if expected_state == "running" {
