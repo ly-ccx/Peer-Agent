@@ -3,6 +3,46 @@
 use super::*;
 
 impl SessionSupervisor {
+    pub(crate) fn admit_matter_dispatch(
+        &self,
+        (workspace_id, workspace): (&str, &Path),
+        isolation: &str,
+        read_only: bool,
+        (target_repo, base_ref): (Option<&str>, Option<&str>),
+        runtime_spec: Option<&peer_protocol::runtime_harness::WorkerRuntimeSpec>,
+    ) -> Result<Option<String>, ProjectError> {
+        if !self.workspace_binding_current(workspace_id, workspace) {
+            return Err(ProjectError::code("target_not_authorized"));
+        }
+        let selection = self.resolve_worker_selection_for_isolation(
+            workspace_id,
+            runtime_spec,
+            read_only,
+            isolation != "none",
+        )?;
+        let external = selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer;
+        if external && isolation == "none" {
+            return Err(ProjectError::code("runtime_worker_worktree_required"));
+        }
+        let effective = if external || isolation == "worktree" {
+            "worktree"
+        } else if read_only {
+            "none"
+        } else {
+            isolation
+        };
+        if effective == "none" && target_repo.is_none() && base_ref.is_none() {
+            return Ok(None);
+        }
+        worktree::admit_matter_dispatch(
+            &self.data_home,
+            (workspace_id, workspace),
+            effective,
+            target_repo,
+            base_ref,
+        )
+    }
+
     pub(super) fn workspace_binding_current(&self, workspace_id: &str, workspace: &Path) -> bool {
         // Native ports normally carry the registration's path. A lower-level
         // caller may run without a registry, but a known scope cannot change roots.

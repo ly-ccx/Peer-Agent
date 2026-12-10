@@ -1,6 +1,6 @@
 //! Matter collaboration events, artifact pointers, and run leases (schema v3).
 
-use super::{MatterRead, MatterStore, MatterStoreError, MatterStoreResult};
+use super::{MatterRead, MatterStore, MatterStoreError, MatterStoreResult, MatterWrite};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -75,6 +75,61 @@ pub struct MatterRunLease {
     pub state: String,
 }
 
+impl MatterWrite<'_> {
+    pub fn append_matter_event(
+        &self,
+        matter_id: &str,
+        draft: MatterEventDraft,
+    ) -> MatterStoreResult<MatterEventRow> {
+        validate_event(matter_id, &draft)?;
+        require_matter(&self.read, matter_id)?;
+        let seq: i64 = self.read.db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM matter_events WHERE matter_id=?1",
+            [matter_id],
+            |row| row.get(0),
+        )?;
+        self.read.db.execute(
+            "INSERT INTO matter_events (
+                matter_id, seq, event_id, kind, author_role, author_id, run_id,
+                reply_to_event_id, blocking, body, payload_json, artifact_path,
+                artifact_sha256, created_at
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                matter_id,
+                seq,
+                draft.event_id,
+                draft.kind,
+                draft.author_role,
+                draft.author_id,
+                draft.run_id,
+                draft.reply_to_event_id,
+                i64::from(draft.blocking),
+                draft.body,
+                draft.payload_json,
+                draft.artifact_path,
+                draft.artifact_sha256,
+                draft.created_at,
+            ],
+        )?;
+        Ok(MatterEventRow {
+            matter_id: matter_id.to_owned(),
+            seq,
+            event_id: draft.event_id,
+            kind: draft.kind,
+            author_role: draft.author_role,
+            author_id: draft.author_id,
+            run_id: draft.run_id,
+            reply_to_event_id: draft.reply_to_event_id,
+            blocking: draft.blocking,
+            body: draft.body,
+            payload_json: draft.payload_json,
+            artifact_path: draft.artifact_path,
+            artifact_sha256: draft.artifact_sha256,
+            created_at: draft.created_at,
+        })
+    }
+}
+
 impl MatterStore {
     pub fn append_matter_event(
         &self,
@@ -82,54 +137,7 @@ impl MatterStore {
         matter_id: &str,
         draft: MatterEventDraft,
     ) -> MatterStoreResult<MatterEventRow> {
-        validate_event(matter_id, &draft)?;
-        self.write(scope, |tx| {
-            require_matter(&tx.read, matter_id)?;
-            let seq: i64 = tx.read.db.query_row(
-                "SELECT COALESCE(MAX(seq), 0) + 1 FROM matter_events WHERE matter_id=?1",
-                [matter_id],
-                |row| row.get(0),
-            )?;
-            tx.read.db.execute(
-                "INSERT INTO matter_events (
-                    matter_id, seq, event_id, kind, author_role, author_id, run_id,
-                    reply_to_event_id, blocking, body, payload_json, artifact_path,
-                    artifact_sha256, created_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-                params![
-                    matter_id,
-                    seq,
-                    draft.event_id,
-                    draft.kind,
-                    draft.author_role,
-                    draft.author_id,
-                    draft.run_id,
-                    draft.reply_to_event_id,
-                    i64::from(draft.blocking),
-                    draft.body,
-                    draft.payload_json,
-                    draft.artifact_path,
-                    draft.artifact_sha256,
-                    draft.created_at,
-                ],
-            )?;
-            Ok(MatterEventRow {
-                matter_id: matter_id.to_owned(),
-                seq,
-                event_id: draft.event_id,
-                kind: draft.kind,
-                author_role: draft.author_role,
-                author_id: draft.author_id,
-                run_id: draft.run_id,
-                reply_to_event_id: draft.reply_to_event_id,
-                blocking: draft.blocking,
-                body: draft.body,
-                payload_json: draft.payload_json,
-                artifact_path: draft.artifact_path,
-                artifact_sha256: draft.artifact_sha256,
-                created_at: draft.created_at,
-            })
-        })
+        self.write(scope, |tx| tx.append_matter_event(matter_id, draft))
     }
 
     pub fn list_matter_events(

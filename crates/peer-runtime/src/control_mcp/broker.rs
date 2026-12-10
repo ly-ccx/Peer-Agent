@@ -436,11 +436,20 @@ impl Request {
                 ) =>
             {
                 if let Some(code) = result.result["error"]["code"].as_str() {
-                    return Ok(ControlResult::HostResult(json!({
+                    let mut failure = json!({
                         "ok": false,
                         "error": code,
                         "evidenceRef": result.evidence_ref,
-                    })));
+                    });
+                    if matches!(self.call, ControlCall::MatterDispatch { .. }) {
+                        let output = &result.result["output"];
+                        for field in ["message", "reasonCode", "candidateRepos"] {
+                            if let Some(value) = output.get(field) {
+                                failure[field] = value.clone();
+                            }
+                        }
+                    }
+                    return Ok(ControlResult::HostResult(failure));
                 }
                 return Err(ControlError::HostUnavailable);
             }

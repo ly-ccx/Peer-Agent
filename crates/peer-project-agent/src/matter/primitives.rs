@@ -46,6 +46,25 @@ struct CollaborationEvent<'a> {
     event_id: &'a str,
 }
 
+impl From<CollaborationEvent<'_>> for MatterEventDraft {
+    fn from(event: CollaborationEvent<'_>) -> Self {
+        Self {
+            event_id: event.event_id.to_owned(),
+            kind: event.kind.to_owned(),
+            author_role: event.role.to_owned(),
+            author_id: event.author.to_owned(),
+            run_id: event.run_id,
+            reply_to_event_id: event.reply_to,
+            blocking: event.blocking,
+            body: event.body.to_owned(),
+            payload_json: event.payload.to_string(),
+            artifact_path: event.artifact_path,
+            artifact_sha256: event.artifact_sha,
+            created_at: now(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CleanupAuthority<'a> {
     supervisor: &'a crate::SessionSupervisor,
@@ -116,6 +135,9 @@ impl MatterService {
 
     pub fn matter_dispatch(&self, scope: &str, args: &Value) -> Result<Value> {
         let request = self.dispatch_request(args)?;
+        if args["isolation"] == "worktree" {
+            return Err(MatterError::Rejected("SUPERVISED_WORKTREE_REQUIRED"));
+        }
         let fingerprint = json!({
             "title": request.title,
             "goal": request.goal,
@@ -1069,6 +1091,10 @@ impl MatterService {
         if let Some(instruction) = args["instruction"].as_str() {
             validate_artifact_text(instruction, "instruction")?;
         }
+        let target_repo = match args.get("targetRepo") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str().ok_or_else(invalid)?),
+        };
         Ok(DispatchRequest {
             operation_id,
             title,
@@ -1078,7 +1104,7 @@ impl MatterService {
             spec_body,
             instruction: args["instruction"].as_str(),
             workspace_mode,
-            target_repo: args["targetRepo"].as_str(),
+            target_repo,
             base_ref: args["baseRef"].as_str(),
             base_sha: args["baseSha"].as_str(),
         })
@@ -1283,29 +1309,18 @@ impl MatterService {
         if let Some(existing) = self.find_event(scope, matter_id, event.event_id)? {
             return Ok(existing);
         }
-        let row = self.store.append_matter_event(
-            scope,
-            matter_id,
-            MatterEventDraft {
-                event_id: event.event_id.to_owned(),
-                kind: event.kind.to_owned(),
-                author_role: event.role.to_owned(),
-                author_id: event.author.to_owned(),
-                run_id: event.run_id,
-                reply_to_event_id: event.reply_to,
-                blocking: event.blocking,
-                body: event.body.to_owned(),
-                payload_json: event.payload.to_string(),
-                artifact_path: event.artifact_path.clone(),
-                artifact_sha256: event.artifact_sha.clone(),
-                created_at: now(),
-            },
-        )?;
-        let line = serde_json::to_string(&event_json(&row)).unwrap_or_default();
+        let row = self
+            .store
+            .append_matter_event(scope, matter_id, event.into())?;
+        self.mirror_event(matter_id, &row);
+        Ok(row)
+    }
+
+    fn mirror_event(&self, matter_id: &str, row: &MatterEventRow) {
+        let line = serde_json::to_string(&event_json(row)).unwrap_or_default();
         if !line.is_empty() && !line.contains('\n') {
             let _ = MatterFiles::new(&self.home).append_thread_mirror(matter_id, &line);
         }
-        Ok(row)
     }
 
     fn find_event(
@@ -1392,7 +1407,6 @@ struct SupervisedRun<'a> {
     summary: &'a crate::WorkSessionSummary,
     plan: &'a Value,
     execution_mode: &'a str,
-    workspace: &'a Path,
     operation: &'a str,
     spec: &'a WrittenArtifact,
     previous: Option<String>,
@@ -1457,10 +1471,18 @@ impl MatterService {
             return Err(invalid());
         }
         let request = self.dispatch_request(args)?;
-        let isolation = args["isolation"].as_str().unwrap_or("auto");
-        if !matches!(isolation, "auto" | "none" | "worktree") {
-            return Err(invalid());
-        }
+        let (isolation, read_only) = match args.get("isolation") {
+            None | Some(Value::Null) => ("auto", request.workspace_mode == "read_only"),
+            Some(value) => match value.as_str() {
+                Some("auto") => ("auto", request.workspace_mode == "read_only"),
+                Some("none" | "shared_workspace") => {
+                    ("none", request.workspace_mode == "read_only")
+                }
+                Some("read_only") => ("none", true),
+                Some("worktree") => ("worktree", request.workspace_mode == "read_only"),
+                _ => return Err(invalid()),
+            },
+        };
         let runtime_spec = match args.get("runtimeSpec").filter(|value| !value.is_null()) {
             Some(value) => Some(
                 serde_json::from_value::<peer_protocol::runtime_harness::WorkerRuntimeSpec>(
@@ -1481,12 +1503,32 @@ impl MatterService {
             "targetRepo": request.target_repo,
             "baseRef": request.base_ref,
             "baseSha": request.base_sha,
-            "isolation": isolation,
+            "isolation": args["isolation"].as_str().unwrap_or("auto"),
             "runtimeSpec": args.get("runtimeSpec").cloned().unwrap_or(Value::Null),
         });
-        if let Some(receipt) = self.replay(turn.scope, request.operation_id, &fingerprint)? {
+        if let Some(mut receipt) = self.replay(turn.scope, request.operation_id, &fingerprint)? {
+            let plan = receipt["runId"]
+                .as_str()
+                .and_then(|run| supervisor.find_plan_by_session(turn.scope, run));
+            if isolation == "worktree"
+                || plan
+                    .as_ref()
+                    .is_some_and(|plan| plan["deliveryBinding"]["requestedIsolation"] == "worktree")
+            {
+                require_worktree_receipt(&mut receipt, plan.as_ref());
+            }
             return Ok(receipt);
         }
+        let worktree_target = supervisor
+            .admit_matter_dispatch(
+                (turn.scope, turn.workspace),
+                isolation,
+                read_only,
+                (request.target_repo, request.base_ref),
+                runtime_spec.as_ref(),
+            )
+            .map_err(MatterError::RuntimeRejected)?;
+        let expects_worktree = worktree_target.is_some();
         let created = self.create_user(
             turn.scope,
             &create_operation(request.operation_id),
@@ -1510,7 +1552,7 @@ impl MatterService {
             read.ok_or(MatterStoreError::NotFound)?.get(&matter_id)
         })?;
         let criteria = super::execution::criteria_from_brief(&doc)?;
-        let execution_mode: &'static str = if request.workspace_mode == "read_only" {
+        let execution_mode: &'static str = if read_only {
             "read_only_research"
         } else {
             "write"
@@ -1559,7 +1601,7 @@ impl MatterService {
                     supersedes: None,
                     objective_id: None,
                     isolation: isolation.to_owned(),
-                    target_repo: request.target_repo.map(str::to_owned),
+                    target_repo: worktree_target.or_else(|| request.target_repo.map(str::to_owned)),
                     base_ref: request.base_ref.map(str::to_owned),
                     runtime_spec,
                     worker_model_selection: Value::Null,
@@ -1580,17 +1622,21 @@ impl MatterService {
         let plan = supervisor
             .find_plan_by_session(turn.scope, &summary.session_id)
             .ok_or(MatterStoreError::NotFound)?;
-        let receipt = self.record_supervised_run(SupervisedRun {
+        let mut receipt = self.record_supervised_run(SupervisedRun {
             scope: turn.scope,
             matter_id: &matter_id,
             summary: &summary,
             plan: &plan,
             execution_mode,
-            workspace: turn.workspace,
             operation: request.operation_id,
             spec: &written,
             previous: None,
         })?;
+        let worktree_required =
+            expects_worktree || plan["deliveryBinding"]["requestedIsolation"] == "worktree";
+        if worktree_required {
+            require_worktree_receipt(&mut receipt, Some(&plan));
+        }
         self.remember(turn.scope, request.operation_id, &fingerprint, receipt)
     }
 
@@ -1841,7 +1887,6 @@ impl MatterService {
             summary: &summary,
             plan: &next,
             execution_mode: "write",
-            workspace: turn.workspace,
             operation,
             spec: &written,
             previous: Some(previous_id),
@@ -2148,24 +2193,22 @@ impl MatterService {
             summary,
             plan,
             execution_mode,
-            workspace,
             operation,
             spec,
             previous,
         } = run;
         let session_id = &summary.session_id;
-        let worktree = plan["deliveryBinding"]["worktreePath"]
+        let binding = &plan["deliveryBinding"];
+        let worktree = binding["worktreePath"].as_str().or_else(|| {
+            (binding["effectiveIsolation"] == "none")
+                .then(|| binding["executionRoot"].as_str())
+                .flatten()
+        });
+        let base_sha = binding["baselineCommit"]
             .as_str()
-            .or_else(|| plan["deliveryBinding"]["executionRoot"].as_str())
-            .or_else(|| plan["targetWorkspacePath"].as_str())
-            .or_else(|| plan["originWorkspacePath"].as_str())
             .map(str::to_owned)
-            .unwrap_or_else(|| workspace.display().to_string());
-        let base_sha = plan["deliveryBinding"]["baselineCommit"]
-            .as_str()
-            .filter(|sha| !sha.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| head_sha(Path::new(&worktree)));
+            .or_else(|| worktree.map(|path| head_sha(Path::new(path))))
+            .filter(|sha| !sha.is_empty());
         let base_ref = plan["deliveryBinding"]["baseRef"]
             .as_str()
             .unwrap_or("")
@@ -2191,55 +2234,59 @@ impl MatterService {
         files
             .write_run_meta(matter_id, session_id, &meta.to_string())
             .map_err(file_error)?;
+        let started_id = event_id(
+            operation,
+            if previous.is_some() { "handoff" } else { "run" },
+        );
+        let started = CollaborationEvent {
+            kind: if previous.is_some() {
+                "handoff_run"
+            } else {
+                "run_started"
+            },
+            role: "host",
+            author: "host",
+            run_id: Some(session_id.to_owned()),
+            reply_to: None,
+            blocking: false,
+            body: if previous.is_some() {
+                "Run handoff recorded."
+            } else if summary.status == "blocked" {
+                "Run recorded."
+            } else {
+                "Run started."
+            },
+            payload: json!({
+                "runId": session_id,
+                "sessionId": session_id,
+                "previousRunId": previous,
+            }),
+            artifact_path: Some(spec.relative_path.clone()),
+            artifact_sha: Some(spec.sha256.clone()),
+            event_id: &started_id,
+        };
+        let mut started_row = None;
+        let started_exists = self.find_event(scope, matter_id, &started_id)?.is_some();
         self.with_doc(scope, matter_id, |tx, doc| {
+            let run = super::execution::run_fact(
+                plan,
+                summary,
+                execution_mode,
+                doc["briefRevision"].as_u64().unwrap_or(1),
+            );
+            let epoch = meta["epoch"].as_u64().unwrap_or(0);
             doc["status"] = json!("in_progress");
             doc["activeRunId"] = json!(session_id);
             doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
-            tx.link_run(
-                matter_id,
-                session_id,
-                meta["epoch"].as_u64().unwrap_or(0),
-                &super::execution::run_fact(
-                    plan,
-                    summary,
-                    execution_mode,
-                    doc["briefRevision"].as_u64().unwrap_or(1),
-                ),
-            )?;
-            Ok(())
+            if !started_exists {
+                started_row = Some(tx.append_matter_event(matter_id, started.into())?);
+            }
+            tx.link_run(matter_id, session_id, epoch, &run)?;
+            super::execution::record_run_blocker(tx, matter_id, &run, None)
         })?;
-        self.append_event(
-            scope,
-            matter_id,
-            CollaborationEvent {
-                kind: if previous.is_some() {
-                    "handoff_run"
-                } else {
-                    "run_started"
-                },
-                role: "host",
-                author: "host",
-                run_id: Some(session_id.to_owned()),
-                reply_to: None,
-                blocking: false,
-                body: if previous.is_some() {
-                    "Run handoff recorded."
-                } else {
-                    "Run started."
-                },
-                payload: json!({
-                    "runId": session_id,
-                    "sessionId": session_id,
-                    "previousRunId": previous,
-                }),
-                artifact_path: Some(spec.relative_path.clone()),
-                artifact_sha: Some(spec.sha256.clone()),
-                event_id: &event_id(
-                    operation,
-                    if previous.is_some() { "handoff" } else { "run" },
-                ),
-            },
-        )?;
+        if let Some(row) = started_row {
+            self.mirror_event(matter_id, &row);
+        }
         let lease = self
             .store
             .acquire_run_lease(scope, matter_id, session_id, now_ms())?;
@@ -2261,6 +2308,36 @@ impl MatterService {
             "baseSha": base_sha,
         }))
     }
+}
+
+fn require_worktree_receipt(receipt: &mut Value, plan: Option<&Value>) {
+    if receipt["ok"] != true {
+        return;
+    }
+    // A replay can describe a checkout that has already been cleaned. Its
+    // recorded path still distinguishes a managed checkout from the old fallback.
+    let checkout_is_bound = plan.is_some_and(|plan| {
+        let binding = &plan["deliveryBinding"];
+        receipt["worktree"].is_string()
+            && (receipt["worktree"] == binding["worktreePath"]
+                || receipt["worktree"] == binding["priorWorktreePath"])
+    });
+    let has_frozen_base = receipt["baseSha"]
+        .as_str()
+        .is_some_and(crate::worktree::valid_oid);
+    if checkout_is_bound && has_frozen_base {
+        return;
+    }
+    let reason = plan
+        .and_then(super::execution::run_block_reason)
+        .unwrap_or(super::execution::UNKNOWN_BLOCK_REASON);
+    receipt["ok"] = json!(false);
+    receipt["error"] = json!("WORKTREE_PREPARATION_BLOCKED");
+    receipt["worktree"] = Value::Null;
+    if !has_frozen_base {
+        receipt["baseSha"] = Value::Null;
+    }
+    receipt["blockReason"] = json!(crate::runner::clip_utf8_bytes(reason, 160));
 }
 
 fn head_sha(path: &Path) -> String {
@@ -2695,6 +2772,16 @@ mod tests {
             conflict,
             Err(MatterError::Store(MatterStoreError::OperationConflict))
         ));
+    }
+
+    #[test]
+    fn legacy_worktree_receipt_does_not_claim_the_workspace_as_a_checkout() {
+        let mut receipt = json!({"ok":true,"worktree":"workspace","baseSha":""});
+        let plan = json!({"deliveryBinding":{"isolationDiagnostic":{"reasonCode":"needs-target"}}});
+        require_worktree_receipt(&mut receipt, Some(&plan));
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["blockReason"], "needs-target");
+        assert!(receipt["worktree"].is_null() && receipt["baseSha"].is_null());
     }
 
     #[test]

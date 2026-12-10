@@ -274,8 +274,8 @@ impl ControlTool {
                     "constraints":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":16},
                     "instruction":{"type":"string","maxLength":8192},
                     "workspace_mode":{"type":"string","enum":["worktree","read_only"]},
-                    "isolation":{"type":"string","enum":["auto","none","worktree"]},
-                    "target_repo":{"type":"string","maxLength":512},
+                    "isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."},
+                    "target_repo":{"type":"string","maxLength":512,"description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},
                     "base_ref":{"type":"string","maxLength":256},
                     "base_sha":{"type":"string","maxLength":64},
                     "runtime_spec":runtime_spec_schema()
@@ -1005,7 +1005,10 @@ pub(super) fn call(
             }
             let isolation = optional_text(&input, "isolation", 32)?;
             if let Some(mode) = isolation.as_deref()
-                && !matches!(mode, "auto" | "none" | "worktree")
+                && !matches!(
+                    mode,
+                    "auto" | "none" | "worktree" | "shared_workspace" | "read_only"
+                )
             {
                 return Err(ControlError::InvalidArguments);
             }

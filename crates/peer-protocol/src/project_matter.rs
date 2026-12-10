@@ -260,6 +260,29 @@ pub fn derive_matter_lifecycle(
     ) {
         return (MatterLifecycleState::InReview, None);
     }
+    if latest.is_some_and(|run| {
+        run["state"] == "blocked"
+            || matches!(
+                run["hostStatus"].as_str(),
+                Some("blocked" | "waiting_agent")
+            )
+    }) {
+        return (
+            MatterLifecycleState::WaitingInput,
+            Some(MatterWaitingOn::ParentBot),
+        );
+    }
+    if latest.is_some_and(|run| {
+        matches!(
+            run["hostStatus"].as_str(),
+            Some("awaiting_approval" | "waiting_user")
+        )
+    }) {
+        return (
+            MatterLifecycleState::WaitingInput,
+            Some(MatterWaitingOn::Owner),
+        );
+    }
     // A stopped run is not a live execution. WaitingInput without a role keeps
     // it out of Working; the desktop maps the failed host status to blocked.
     if latest.is_some_and(run_stopped) {
@@ -424,7 +447,6 @@ mod lifecycle_tests {
         for host_status in [
             "failed",
             "verification_failed",
-            "blocked",
             "unknown",
             "interrupted",
             "awaiting_outcome",
@@ -442,7 +464,6 @@ mod lifecycle_tests {
         for run_state in [
             "failed",
             "verification_failed",
-            "blocked",
             "unknown",
             "interrupted",
             "awaiting_outcome",
@@ -459,7 +480,10 @@ mod lifecycle_tests {
         }
         assert_eq!(
             derive_matter_lifecycle(&pending, &[json!({"state":"blocked"})], &[],),
-            (MatterLifecycleState::WaitingInput, None)
+            (
+                MatterLifecycleState::WaitingInput,
+                Some(MatterWaitingOn::ParentBot)
+            )
         );
         assert_eq!(
             derive_matter_lifecycle(

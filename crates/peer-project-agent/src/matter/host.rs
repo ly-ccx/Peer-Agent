@@ -601,6 +601,7 @@ impl MatterService {
                 let mut doc = tx.get(id)?;
                 let versions = current_versions(&doc);
                 tx.link_run(id, &summary.session_id, epoch, &run)?;
+                execution::record_run_blocker(tx, id, &run, Some(&old))?;
                 let accepted = run["acceptance"]["acceptedAt"].is_string()
                     && run["acceptance"] != old["acceptance"];
                 let settled = run["state"] == "settled"
