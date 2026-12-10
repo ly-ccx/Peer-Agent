@@ -16,6 +16,7 @@
   --usage-chart-height: 114px;
   display: grid;
   grid-template-columns: 218px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   width: min(824px, calc(100vw - 48px));
   min-height: min(516px, calc(100vh - 72px));
   max-height: calc(100vh - 72px);
@@ -49,11 +50,17 @@
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  gap: var(--space-3);
-  padding: 18px var(--space-3) var(--space-4);
   background: var(--usage-rail);
   border-inline-end: 1px solid var(--chrome-hairline);
-  overflow: auto;
+  overflow: hidden;
+}
+
+.usage-quota-nav-head {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: 18px var(--space-3) var(--space-2);
 }
 
 .usage-quota-nav h2 {
@@ -97,11 +104,18 @@
 
 .usage-quota-nav-list {
   display: flex;
+  flex: 1 1 0;
   flex-direction: column;
   gap: 3px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 var(--space-3) var(--space-3);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .usage-quota-nav-list p {
+  flex: none;
   margin: 0;
   padding: var(--space-3) var(--space-2) 2px;
   color: var(--graphite-fade);
@@ -109,8 +123,13 @@
   font-weight: 600;
 }
 
+.usage-quota-nav-list p:first-child {
+  padding-top: var(--space-1);
+}
+
 .usage-quota-modal .usage-quota-nav-row {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
@@ -179,13 +198,16 @@
 
 .usage-quota-total {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 3px;
-  margin-top: auto;
-  padding: var(--space-3) 6px 0;
+  height: auto;
+  min-width: 0;
+  padding: var(--space-3) 14px 14px;
   border-top: 1px solid var(--chrome-hairline);
   color: var(--graphite-fade);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .usage-quota-total > strong,
@@ -196,7 +218,26 @@
   letter-spacing: -0.04em;
 }
 
-.usage-quota-total > strong { font-size: 19px; line-height: 1.2; }
+.usage-quota-total > strong {
+  font-size: 19px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.usage-quota-total-sub,
+.usage-quota-total-meta {
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-quota-total-sub {
+  color: var(--graphite-soft);
+}
 
 .usage-quota-modal .usage-quota-settings {
   display: inline-flex;
@@ -204,6 +245,7 @@
   align-self: flex-start;
   gap: var(--space-1);
   min-height: 24px;
+  max-width: 100%;
   padding: 0 3px;
   margin-inline-start: -3px;
   border: 0;
@@ -222,8 +264,9 @@
   min-width: 0;
   min-height: 0;
   gap: var(--space-4);
-  padding: 14px 22px var(--space-4);
+  padding: 14px 22px var(--space-5);
   overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .usage-quota-header {
@@ -724,8 +767,9 @@
 }
 
 @media (max-width: 600px) {
-  .usage-quota-modal { grid-template-columns: minmax(0, 1fr); max-height: calc(100vh - 36px); overflow: auto; }
+  .usage-quota-modal { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; max-height: calc(100vh - 36px); overflow: auto; }
   .usage-quota-nav { border-inline-end: 0; border-bottom: 1px solid var(--chrome-hairline); overflow: visible; }
+  .usage-quota-nav-list { flex: none; overflow-y: visible; }
   .usage-quota-content { overflow: visible; }
   .usage-quota-bars { gap: 2px; }
   .usage-quota-opt-in { align-items: flex-start; flex-direction: column; }
