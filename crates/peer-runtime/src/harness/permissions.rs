@@ -85,7 +85,10 @@ impl RuntimePermissionTranslator {
                 Self::ReadOnly | Self::Ask => "read-only",
                 Self::AutoWorkspace | Self::FullAccess => "workspace-write",
             },
-            approval_policy: "on-request",
+            approval_policy: match self {
+                Self::FullAccess => "never",
+                _ => "on-request",
+            },
             approvals_reviewer: "user",
         }
     }
@@ -97,7 +100,7 @@ impl RuntimePermissionTranslator {
         use peer_sandbox::claude_shell_gate::{
             ClaudeShellAdmission, DenialReason, evaluate_claude_shell_admission,
         };
-        if matches!(self, Self::ReadOnly | Self::FullAccess) {
+        if matches!(self, Self::ReadOnly) {
             return DenialReason::PermissionTier;
         }
         match evaluate_claude_shell_admission(observed) {
@@ -111,17 +114,17 @@ impl RuntimePermissionTranslator {
             // A failed or absent hook must not auto-approve a sensitive tool.
             permission_mode: "dontAsk",
             allowed_tools: "",
-            tools: if self == Self::ReadOnly {
-                "Read"
-            } else {
-                "Read,Write,Edit"
+            tools: match self {
+                Self::ReadOnly => "Read,Glob,Grep,LS",
+                Self::Ask | Self::AutoWorkspace => "Read,Glob,Grep,LS,Write,Edit",
+                Self::FullAccess => "Read,Glob,Grep,LS,Write,Edit,Bash",
             },
-            // Shell cannot be admitted until its filesystem and environment
-            // constraints are enforced independently of the CLI's classifier.
-            disallowed_tools: if self == Self::ReadOnly {
-                "Write,Edit,NotebookEdit,Bash,PowerShell"
-            } else {
-                "NotebookEdit,Bash,PowerShell"
+            // ReadOnly never admits writes or shell; Ask/AutoWorkspace keep shell gated;
+            // FullAccess admits Bash subject to hook and protected-path/secret checks.
+            disallowed_tools: match self {
+                Self::ReadOnly => "Write,Edit,NotebookEdit,Bash,PowerShell",
+                Self::Ask | Self::AutoWorkspace => "NotebookEdit,Bash,PowerShell",
+                Self::FullAccess => "NotebookEdit,PowerShell",
             },
             policy: self,
         }
@@ -145,8 +148,9 @@ impl RuntimePermissionTranslator {
         match (self, access, in_workspace) {
             (Self::ReadOnly, Read, true) => CheckGrant,
             (Self::ReadOnly, _, _) => Deny,
+            (Self::FullAccess, _, _) => CheckGrant,
             (_, Read, true) => CheckGrant,
-            (Self::AutoWorkspace | Self::FullAccess, Write, true) => CheckGrant,
+            (Self::AutoWorkspace, Write, true) => CheckGrant,
             _ => Ask,
         }
     }
@@ -160,6 +164,14 @@ impl ClaudePermissions {
         protected: bool,
     ) -> RuntimePermissionDecision {
         self.policy.decide(access, in_workspace, protected)
+    }
+
+    /// Bash under `FullAccess` still enforces the non-negotiable secret and
+    /// protected-path red line across all modes.
+    pub fn allows_bash_command(self, command: &str) -> bool {
+        self.policy == RuntimePermissionTranslator::FullAccess
+            && !command.trim().is_empty()
+            && !command_accesses_protected_resource(command)
     }
 }
 
@@ -261,12 +273,19 @@ fn is_single_link(path: &Path) -> bool {
     })
 }
 
+pub(super) fn is_env_template_name(lower_name: &str) -> bool {
+    matches!(lower_name, ".env.example" | ".env.sample" | ".env.template")
+}
+
 pub(super) fn protected_runtime_path(path: &Path) -> bool {
     path.components().any(|component| {
         let Component::Normal(name) = component else {
             return false;
         };
         let name = name.to_string_lossy().to_ascii_lowercase();
+        if is_env_template_name(&name) {
+            return false;
+        }
         matches!(
             name.as_str(),
             ".git"
@@ -279,8 +298,54 @@ pub(super) fn protected_runtime_path(path: &Path) -> bool {
                 | ".git-credentials"
                 | ".netrc"
                 | ".aws"
+                | "id_rsa"
         ) || name.starts_with(".env")
+            || name.starts_with("id_rsa.")
     })
+}
+
+pub(super) fn command_accesses_protected_resource(command: &str) -> bool {
+    if crate::manifest::contains_secret(command) {
+        return true;
+    }
+    let lower = command.to_ascii_lowercase();
+    if [
+        ".ssh",
+        "credentials.json",
+        "credentials.vault.json",
+        ".git-credentials",
+        ".aws",
+        ".peer-agent",
+        ".netrc",
+        "id_rsa",
+    ]
+    .iter()
+    .any(|token| lower.contains(token))
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"'
+                        | ';'
+                        | '&'
+                        | '|'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '='
+                        | ':'
+                        | ','
+                        | '`'
+                        | '/'
+                        | '\\'
+                )
+        })
+        .any(|segment| segment.starts_with(".env") && !is_env_template_name(segment))
 }
 
 #[cfg(test)]
@@ -289,36 +354,44 @@ mod tests {
 
     #[test]
     fn four_access_levels_for_four_engines() {
-        use RuntimePermissionDecision::{CheckGrant, Deny};
+        use RuntimePermissionDecision::{Ask as AskDecision, CheckGrant, Deny};
         use RuntimePermissionTranslator::*;
         use RuntimeToolAccess::*;
-        for (level, native, sandbox, tools, expected) in [
+        for (level, native, sandbox, approval_policy, tools, disallowed, write_in_ws) in [
             (
                 ReadOnly,
                 LocalAccessLevel::RestrictedLocal,
                 "read-only",
-                "Read",
+                "on-request",
+                "Read,Glob,Grep,LS",
+                "Write,Edit,NotebookEdit,Bash,PowerShell",
                 Deny,
             ),
             (
                 Ask,
                 LocalAccessLevel::AskBeforeLocal,
                 "read-only",
-                "Read,Write,Edit",
-                RuntimePermissionDecision::Ask,
+                "on-request",
+                "Read,Glob,Grep,LS,Write,Edit",
+                "NotebookEdit,Bash,PowerShell",
+                AskDecision,
             ),
             (
                 AutoWorkspace,
                 LocalAccessLevel::SessionLocal,
                 "workspace-write",
-                "Read,Write,Edit",
+                "on-request",
+                "Read,Glob,Grep,LS,Write,Edit",
+                "NotebookEdit,Bash,PowerShell",
                 CheckGrant,
             ),
             (
                 FullAccess,
                 LocalAccessLevel::FullLocal,
                 "workspace-write",
-                "Read,Write,Edit",
+                "never",
+                "Read,Glob,Grep,LS,Write,Edit,Bash",
+                "NotebookEdit,PowerShell",
                 CheckGrant,
             ),
         ] {
@@ -328,36 +401,83 @@ mod tests {
                 level.codex(),
                 CodexPermissions {
                     sandbox,
-                    approval_policy: "on-request",
+                    approval_policy,
                     approvals_reviewer: "user",
                 }
             );
             let claude = level.claude();
             assert_eq!(claude.permission_mode, "dontAsk");
             assert_eq!(claude.tools, tools);
-            assert_eq!(claude.decide(Write, true, false), expected);
+            assert_eq!(claude.disallowed_tools, disallowed);
+            for read_tool in ["Read", "Glob", "Grep", "LS"] {
+                assert!(
+                    claude.tools.split(',').any(|t| t == read_tool),
+                    "{level:?} must include {read_tool}"
+                );
+            }
+            assert_eq!(claude.decide(Write, true, false), write_in_ws);
             let acp = level.generic_acp();
-            assert_eq!(acp.decide(Write, true, false), expected);
+            assert_eq!(acp.decide(Write, true, false), write_in_ws);
             for (access, inside, protected) in [
                 (Read, true, false),
+                (Read, false, false),
                 (Write, false, false),
                 (Execute, true, false),
+                (Execute, false, false),
                 (Read, true, true),
+                (Write, true, true),
+                (Execute, true, true),
             ] {
                 assert_eq!(
                     claude.decide(access, inside, protected),
-                    acp.decide(access, inside, protected)
+                    acp.decide(access, inside, protected),
+                    "{level:?} ({access:?}, inside={inside}, protected={protected})"
                 );
             }
-            assert_ne!(acp.decide(Write, false, false), CheckGrant);
-            assert_ne!(acp.decide(Execute, true, false), CheckGrant);
-            assert_eq!(acp.decide(Read, true, true), Deny);
+            // Protected resources are denied across every tier, including FullAccess.
+            assert_eq!(claude.decide(Read, true, true), Deny);
+            assert_eq!(claude.decide(Write, true, true), Deny);
+            assert_eq!(claude.decide(Execute, true, true), Deny);
+            if level == FullAccess {
+                assert_eq!(claude.decide(Execute, true, false), CheckGrant);
+                assert_eq!(claude.decide(Write, false, false), CheckGrant);
+                assert!(claude.allows_bash_command("git status --short"));
+                for blocked in [
+                    "cat .env",
+                    "cat ~/.ssh/id_rsa",
+                    "cat ~/.aws/credentials",
+                    "cat ~/.netrc",
+                    "cat ~/.peer-agent/credentials.json",
+                    "echo sk-1234567890abcdefghijklmnop",
+                ] {
+                    assert!(
+                        !claude.allows_bash_command(blocked),
+                        "FullAccess must still refuse protected command: {blocked}"
+                    );
+                }
+            } else {
+                assert_ne!(acp.decide(Write, false, false), CheckGrant);
+                assert_ne!(acp.decide(Execute, true, false), CheckGrant);
+                assert!(!claude.allows_bash_command("git status --short"));
+            }
+            if level == ReadOnly {
+                assert_eq!(claude.decide(Read, false, false), Deny);
+                assert_eq!(claude.decide(Write, true, false), Deny);
+                assert_eq!(claude.decide(Execute, true, false), Deny);
+            }
         }
         assert_eq!(
             RuntimePermissionTranslator::from_label(Some("full_access ")),
             Ask
         );
         assert_eq!(RuntimePermissionTranslator::from_label(None), Ask);
+        assert!(protected_runtime_path(Path::new(".env")));
+        assert!(protected_runtime_path(Path::new(".env.local")));
+        assert!(protected_runtime_path(Path::new(".ssh/id_rsa")));
+        assert!(protected_runtime_path(Path::new(".aws/credentials")));
+        assert!(protected_runtime_path(Path::new(".peer-agent/state.json")));
+        assert!(protected_runtime_path(Path::new("credentials.json")));
+        assert!(!protected_runtime_path(Path::new(".env.example")));
     }
 
     #[test]

@@ -84,13 +84,7 @@ fn is_digestible_handoff_verdict(verdict: Option<&str>) -> bool {
 fn is_non_cancelable_status(status: &str) -> bool {
     matches!(
         status,
-        "accepted"
-            | "failed"
-            | "cancelled"
-            | "superseded"
-            | "result_ready"
-            | "stopping"
-            | "awaiting_outcome"
+        "accepted" | "failed" | "cancelled" | "superseded" | "result_ready" | "stopping"
     )
 }
 
@@ -459,12 +453,12 @@ fn lifecycle_presentation(
             status_label: "工作树准入受阻",
             action_label: "诊断 →",
         },
-        "awaiting_outcome" => ProjectionDecision {
-            action_right: "peer_advancing",
+        "awaiting_outcome" | "interrupted" => ProjectionDecision {
+            action_right: "paused",
             needs_you_reason: None,
-            next_action: "none",
-            status_label: "执行结果待核实",
-            action_label: "查看 →",
+            next_action: "resume",
+            status_label: "执行中断",
+            action_label: "继续 →",
         },
         "waiting_agent" => {
             if legacy.action_right == "needs_you" || (delegated && legacy.action_right == "paused")
@@ -3672,5 +3666,26 @@ mod tests {
             ["worker"];
         assert_eq!(kept_worker["modelId"], "glm-5.4");
         assert_eq!(kept_worker["reasoningEffort"], "high");
+    }
+
+    #[test]
+    fn awaiting_outcome_and_interrupted_sessions_remain_resumable_and_cancelable() {
+        let awaiting = json!({
+            "planId": "plan-awaiting",
+            "status": "paused",
+            "delegationOrigin": {
+                "phase": "awaiting_outcome",
+                "runtimeOutcome": "unknown",
+            },
+            "runner": {
+                "status": "blocked",
+                "blockedReason": "execution_outcome_unknown",
+            }
+        });
+        let decision = decide_lifecycle(&awaiting, false, false, None, None);
+        assert_eq!(decision.status, "awaiting_outcome");
+        assert_eq!(decision.action_right, "paused");
+        assert_eq!(decision.next_action, "resume");
+        assert!(decision.cancelable);
     }
 }

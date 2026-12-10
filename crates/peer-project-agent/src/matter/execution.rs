@@ -921,7 +921,7 @@ pub(super) fn run_fact(
         summary.status.as_str()
     };
     let state = match (host_status, phase) {
-        ("awaiting_outcome" | "interrupted", _) => "unknown",
+        ("awaiting_outcome" | "interrupted", _) | (_, "awaiting_outcome") => "unknown",
         ("stopping", _) => "stopping",
         ("blocked", _) => "blocked",
         (
@@ -944,7 +944,7 @@ pub(super) fn run_fact(
         "workerConversationId":plan["delegationOrigin"]["workerConversationId"],
         "role":"worker","executionMode":mode,"state":state,"hostStatus":host_status,
         "approvalId":summary.approval_id,
-        "startedAt":run_started_at(plan, epoch),"endedAt": if state == "settled" { plan["updatedAt"].clone() } else { Value::Null },
+        "startedAt":run_started_at(plan, epoch),"endedAt": if matches!(state, "settled" | "unknown" | "blocked") { plan["updatedAt"].clone() } else { Value::Null },
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,
     });
@@ -1687,5 +1687,92 @@ mod tests {
         let mut bare = json!({"state": "running"});
         retain_human_timeline_evidence(&mut bare);
         assert!(bare.get("evidenceRefs").is_none());
+    }
+
+    #[test]
+    fn run_fact_stamps_ended_at_for_settled_unknown_and_blocked_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("EndedAtBot"))
+            .unwrap();
+        let scope = entry.workspace_id;
+        let parent = profile.agent_conversation_id.unwrap();
+        let updated_at = "2026-12-10T08:00:00.000Z";
+        let cases = [
+            (
+                "completed",
+                "completed",
+                "completed",
+                Value::Null,
+                "settled",
+                true,
+            ),
+            (
+                "paused",
+                "awaiting_outcome",
+                "blocked",
+                json!("unknown"),
+                "unknown",
+                true,
+            ),
+            (
+                "accepted",
+                "blocked",
+                "blocked",
+                Value::Null,
+                "blocked",
+                true,
+            ),
+            (
+                "executing",
+                "running",
+                "running",
+                Value::Null,
+                "running",
+                false,
+            ),
+        ];
+        for (plan_status, phase, runner_status, runtime_outcome, expected_state, expect_ended) in
+            cases
+        {
+            let mut runner = json!({ "status": runner_status });
+            if phase == "awaiting_outcome" {
+                runner["blockedReason"] = json!("execution_outcome_unknown");
+            }
+            let plan = json!({
+                "planId": "plan-ended",
+                "title": "EndedAt check",
+                "status": plan_status,
+                "createdAt": "2026-12-10T07:00:00.000Z",
+                "updatedAt": updated_at,
+                "tasks": [],
+                "runner": runner,
+                "delegationOrigin": {
+                    "workspaceId": scope,
+                    "sessionId": "sess-1",
+                    "parentConversationId": parent,
+                    "workerConversationId": "worker-1",
+                    "phase": phase,
+                    "runtimeOutcome": runtime_outcome,
+                    "followUpEpoch": 0,
+                }
+            });
+            let summary = host.supervisor().summarize(&plan);
+            let run = run_fact(&plan, &summary, "write", 1);
+            assert_eq!(run["state"], expected_state, "{plan_status}/{phase}");
+            if expect_ended {
+                assert_eq!(
+                    run["endedAt"], updated_at,
+                    "{plan_status}/{phase} must stamp endedAt"
+                );
+            } else {
+                assert!(
+                    run["endedAt"].is_null(),
+                    "{plan_status}/{phase} must keep endedAt null"
+                );
+            }
+        }
     }
 }

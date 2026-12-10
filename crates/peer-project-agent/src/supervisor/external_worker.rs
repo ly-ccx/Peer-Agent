@@ -1,5 +1,5 @@
 use super::*;
-use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind, WorkerEvent};
+use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, WorkerEvent};
 use peer_runtime::{
     conversation_host::{ConversationAccess, DirectTurnOptions},
     harness::{
@@ -103,7 +103,7 @@ impl SessionSupervisor {
         if crate::session_projection::frozen_runtime_identity(plan).is_some() {
             return self.retain_external_unknown(plan, workspace, session, owns);
         }
-        let frozen = RuntimeFrozenIdentity {
+        let mut frozen = RuntimeFrozenIdentity {
             run_runtime_kind: instance.kind(),
             runtime_instance_id: instance.instance.settings.instance_id.clone(),
             manifest_id: Some(selection.manifest_id),
@@ -139,15 +139,13 @@ impl SessionSupervisor {
             last_frozen = Some(identity.clone());
             Ok(())
         };
-        let bridge = WorkerBridge::new(instance.kind()).map_err(ProjectError::code)?;
-        let (mut allowed, provider) = bridge.projection();
+        let bridge = WorkerBridge::with_access(instance.kind(), permissions.peer_native())
+            .map_err(ProjectError::code)?;
+        let (allowed, provider) = bridge.projection();
         let capabilities = crate::resolve_work_session_profile(plan, "worker")
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
-        allowed.retain(|capability| {
-            capabilities.allowlist.contains(capability)
-                && (!read_only || capability == "local.file.read")
-                && (instance.kind() != RuntimeKind::Codex || capability == "local.file.read")
-        });
+        let mut allowed =
+            filter_worker_bridge_capabilities(&allowed, &capabilities.allowlist, read_only);
         let runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
             .with_worker_runtime(frozen.clone(), workspace, origin["matterId"].as_str())
             .with_delegated_contract(DelegatedTaskContract {
@@ -181,6 +179,7 @@ impl SessionSupervisor {
         } = launched;
         if let Some(model) = launch.model() {
             selection.binding.model = Some(model.to_owned());
+            frozen.model = Some(model.to_owned());
         }
         let mut providers = vec![provider];
         crate::runner::external_launch::ControlProjection::include(
@@ -317,8 +316,12 @@ impl SessionSupervisor {
                 spec_sha256,
                 events,
             }) => {
-                prompt.push_str(&format!(
-                    "\n\nThe previous external session is unavailable. Continue from the Matter specification at {spec_path} sha256 {spec_sha256}. Read it with read_file. Do not copy it into the worktree. Latest Matter events:\n{events}\n"
+                prompt.push_str(&build_degraded_resume_section(
+                    &self.data_home,
+                    matter_id,
+                    &spec_path,
+                    &spec_sha256,
+                    &events,
                 ));
                 None
             }
@@ -493,6 +496,70 @@ fn spawn_lease_heartbeat(
     })
 }
 
+fn filter_worker_bridge_capabilities(
+    capabilities: &[String],
+    profile_allowlist: &[String],
+    read_only: bool,
+) -> Vec<String> {
+    capabilities
+        .iter()
+        .filter(|capability| {
+            profile_allowlist.contains(capability)
+                && (!read_only || capability.as_str() == "local.file.read")
+        })
+        .cloned()
+        .collect()
+}
+
+fn build_degraded_resume_section(
+    home: &Path,
+    matter_id: Option<&str>,
+    spec_path: &str,
+    spec_sha256: &str,
+    events: &str,
+) -> String {
+    const MAX_INLINE_SPEC_BYTES: usize = 3_500;
+    let logical_name = Path::new(spec_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("spec.md");
+    let inline_spec = matter_id.and_then(|id| {
+        let slice = peer_store::MatterFiles::new(home)
+            .read_artifact_slice(id, logical_name, 0, peer_store::MAX_MATTER_ARTIFACT_BYTES)
+            .ok()?;
+        let text = String::from_utf8(slice.bytes).ok()?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let redacted = crate::redact_shell_output(trimmed);
+        let clipped = crate::runner::clip_utf8_bytes(&redacted, MAX_INLINE_SPEC_BYTES);
+        let truncated = clipped.len() < redacted.len();
+        Some((clipped.to_owned(), truncated))
+    });
+    let mut section = String::from(
+        "\n\nThe previous external session is unavailable. Continue the Matter in this worktree without copying specification files into the repository.",
+    );
+    if !spec_sha256.trim().is_empty() {
+        section.push_str(&format!(" ({logical_name} sha256: {spec_sha256})"));
+    }
+    if let Some((spec_body, truncated)) = inline_spec {
+        section.push_str("\n\nMatter specification (inlined):\n");
+        section.push_str(&spec_body);
+        if truncated {
+            section.push_str("\n[Specification truncated to fit prompt budget.]");
+        }
+    }
+    let events = crate::redact_shell_output(events.trim());
+    if !events.is_empty() {
+        section.push_str("\n\nLatest Matter events:\n");
+        section.push_str(&events);
+    }
+    section.push('\n');
+    section
+}
+
 pub(super) fn mark_unknown(plan: &mut Value) {
     plan["status"] = json!("paused");
     plan["delegationOrigin"]["phase"] = json!("awaiting_outcome");
@@ -517,5 +584,65 @@ fn outcome(
         usage: peer_runtime::usage_accounting::RuntimeUsageAccounting::default().snapshot(),
         lifetime_usage: None,
         context_accounting: json!({}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_protocol::runtime_harness::RuntimeKind;
+
+    #[test]
+    fn codex_write_worker_retains_edit_and_shell_capabilities_while_readonly_stays_read_only() {
+        let bridge = WorkerBridge::new(RuntimeKind::Codex).unwrap();
+        let (projected, _) = bridge.projection();
+        let write_allowlist = vec![
+            "local.file.read".to_owned(),
+            "local.file.edit".to_owned(),
+            "local.shell.exec".to_owned(),
+        ];
+        let write_caps = filter_worker_bridge_capabilities(&projected, &write_allowlist, false);
+        assert!(write_caps.iter().any(|cap| cap == "local.file.edit"));
+        assert!(write_caps.iter().any(|cap| cap == "local.shell.exec"));
+
+        let readonly_caps = filter_worker_bridge_capabilities(&projected, &write_allowlist, true);
+        assert!(readonly_caps.iter().all(|cap| cap == "local.file.read"));
+        assert!(readonly_caps.is_empty());
+    }
+
+    #[test]
+    fn degraded_resume_prompt_inlines_spec_without_read_file_or_home_path() {
+        let home = tempfile::tempdir().unwrap();
+        let matter_id = "matter-degrade-1";
+        let files = peer_store::MatterFiles::new(home.path());
+        let written = files
+            .write_spec(
+                matter_id,
+                1,
+                "# Fix auth flow\n\n## Goal\nDeliver the patch cleanly.\n",
+            )
+            .unwrap();
+        let abs_spec = format!(
+            "{}/.peer-agent/matters/{matter_id}/spec.md",
+            home.path().display()
+        );
+        let section = build_degraded_resume_section(
+            home.path(),
+            Some(matter_id),
+            &abs_spec,
+            &written.sha256,
+            "progress worker_started",
+        );
+        assert!(section.contains("Deliver the patch cleanly."));
+        assert!(section.contains(&written.sha256));
+        assert!(section.contains("Latest Matter events:"));
+        assert!(
+            !section.contains("read_file"),
+            "degraded prompt must not tell external engines to call read_file: {section}"
+        );
+        assert!(
+            !section.contains(".peer-agent"),
+            "degraded prompt must not point external engines at ~/.peer-agent path: {section}"
+        );
     }
 }

@@ -291,7 +291,7 @@ fn vote(
         || matches!(class, AcpClass::Mcp) && mcp_read;
     match policy {
         RuntimePermissionTranslator::ReadOnly => {
-            if read {
+            if in_workspace && read {
                 Vote::Allow
             } else {
                 Vote::Deny
@@ -959,6 +959,21 @@ mod tests {
         assert!(matches!(
             admit_acp_tool(&workspace, &read, readonly),
             AcpAdmission::Allow
+        ));
+
+        // ReadOnly must deny outside-workspace reads and searches.
+        let outside_file = workspace.parent().unwrap().join("outside-readme.txt");
+        std::fs::write(&outside_file, "external").unwrap();
+        let outside_read = permission(
+            json!({
+                "toolCallId": "read-out", "kind": "read", "title": "read_file",
+                "locations": [{"path": outside_file}],
+            }),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &outside_read, readonly),
+            AcpAdmission::Deny
         ));
     }
 
