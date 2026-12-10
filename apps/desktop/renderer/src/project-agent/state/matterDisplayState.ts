@@ -6,6 +6,7 @@ export type MatterDisplayState =
   | 'attention'
   | 'running'
   | 'review'
+  | 'verification_failed'
   | 'blocked'
   | 'waiting'
   | 'idle'
@@ -23,7 +24,15 @@ export type MatterDisplayInput = {
   } | null;
   readonly runCount?: number;
   readonly latestRunHostStatus?: string | null;
-  readonly runs?: readonly { readonly hostStatus?: string | null; readonly state?: string | null }[];
+  readonly runs?: readonly {
+    readonly hostStatus?: string | null;
+    readonly state?: string | null;
+    readonly followUp?: { readonly reason?: string | null } | null;
+  }[];
+  readonly workSessions?: readonly {
+    readonly status?: string | null;
+    readonly followUp?: { readonly reason?: string | null } | null;
+  }[];
   readonly lifecycleState?: MatterLifecycleState;
   readonly waitingOn?: unknown;
 };
@@ -32,6 +41,7 @@ const KEYS: Record<MatterDisplayState, TranslationKey> = {
   attention: 'projectAgent.workPanel.matter.attention',
   running: 'projectAgent.workPanel.matter.running',
   review: 'projectAgent.workPanel.matter.review',
+  verification_failed: 'projectAgent.workPanel.matter.verificationFailed',
   blocked: 'projectAgent.workPanel.matter.blocked',
   waiting: 'projectAgent.workPanel.matter.waiting',
   idle: 'projectAgent.workPanel.matter.idle',
@@ -97,7 +107,8 @@ export function matterPresentation(matter: MatterDisplayInput): MatterPresentati
   if (!isMatterLifecycleState(matter.lifecycleState)) return { display, labelKey: matterDisplayKey(display) };
   const waiting = collaborationWaitingOn(matter.waitingOn);
   const unstarted = matter.lifecycleState === 'queued' && isUnstartedMatterDraft(matter);
-  const labelKey = display === 'blocked' ? matterDisplayKey('blocked')
+  const labelKey = display === 'verification_failed' ? matterDisplayKey('verification_failed')
+    : display === 'blocked' ? matterDisplayKey('blocked')
     : unstarted ? matterDisplayKey('idle')
     : display === 'attention' ? matterDisplayKey('attention')
     : display === 'review' && matter.lifecycleState !== 'in_review' ? matterDisplayKey('review')
@@ -106,12 +117,33 @@ export function matterPresentation(matter: MatterDisplayInput): MatterPresentati
     display,
     lifecycle: matter.lifecycleState,
     labelKey,
-    hintKey: display !== 'blocked' && display !== 'attention' && matter.lifecycleState === 'waiting_input' && waiting ? WAIT_KEYS[waiting] : undefined,
+    hintKey: display !== 'verification_failed' && display !== 'blocked' && display !== 'attention' && matter.lifecycleState === 'waiting_input' && waiting ? WAIT_KEYS[waiting] : undefined,
   };
 }
 
 function failedHost(value: string | null | undefined): boolean {
   return value === 'failed' || value === 'verification_failed' || value === 'blocked';
+}
+
+function verificationFailedValue(value: string | null | undefined): boolean {
+  return value === 'verification_failed';
+}
+
+function sessionVerificationFailed(session: {
+  readonly status?: string | null;
+  readonly followUp?: { readonly reason?: string | null } | null;
+} | undefined): boolean {
+  if (!session) return false;
+  if (session.status === 'accepted' || session.status === 'cancelled' || session.status === 'superseded') return false;
+  return session.status === 'verification_failed' || session.followUp?.reason === 'verification_failed';
+}
+
+function hostVerificationFailed(matter: MatterDisplayInput): boolean {
+  if (verificationFailedValue(matter.latestRunHostStatus)) return true;
+  const latestRun = matter.runs?.[0];
+  if (verificationFailedValue(latestRun?.hostStatus) || verificationFailedValue(latestRun?.state)) return true;
+  if (latestRun?.followUp?.reason === 'verification_failed') return true;
+  return Boolean(matter.workSessions?.some(sessionVerificationFailed));
 }
 
 function unresolvedDecision(matter: MatterDisplayInput): boolean {
@@ -153,12 +185,14 @@ function isUnstartedMatterDraft(matter: MatterDisplayInput): boolean {
 export function deriveMatterDisplayState(matter: MatterDisplayInput): MatterDisplayState {
   if (isMatterLifecycleState(matter.lifecycleState)) {
     const waiting = collaborationWaitingOn(matter.waitingOn);
-    if (matter.lifecycleState === 'done' || matter.lifecycleState === 'cancelled' || matter.lifecycleState === 'in_review') {
+    if (matter.lifecycleState === 'done' || matter.lifecycleState === 'cancelled') {
       return lifecycleDisplayState(matter.lifecycleState, waiting);
     }
     if (matter.lifecycleState === 'waiting_input' && (waiting === 'parent_bot' || waiting === 'external')) return 'waiting';
     const person = Boolean(matter.needsYou || unresolvedDecision(matter));
     if (matter.lifecycleState === 'waiting_input' && waiting === 'owner' && (person || !hostFailed(matter))) return 'attention';
+    if (hostVerificationFailed(matter)) return 'verification_failed';
+    if (matter.lifecycleState === 'in_review') return 'review';
     if (hostReady(matter) && waiting !== 'owner') return 'review';
     if (hostFailed(matter)) return 'blocked';
     if (matter.lifecycleState === 'queued' && isUnstartedMatterDraft(matter)) return 'idle';
@@ -167,6 +201,7 @@ export function deriveMatterDisplayState(matter: MatterDisplayInput): MatterDisp
   if (matter.status === 'delivered') return 'delivered';
   if (matter.status === 'cancelled') return 'cancelled';
   if (matter.needsYou || unresolvedDecision(matter)) return 'attention';
+  if (hostVerificationFailed(matter)) return 'verification_failed';
   if (hostReady(matter) && collaborationWaitingOn(matter.waitingOn) !== 'owner') return 'review';
   if (hostFailed(matter)) return 'blocked';
   if (matter.status === 'in_progress') return 'running';

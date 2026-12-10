@@ -589,6 +589,43 @@ impl MatterService {
         Ok(changes)
     }
 
+    pub(crate) fn sync_run_verification_status(&self, scope: &str, plan: &Value) -> Result<bool> {
+        let origin = &plan["delegationOrigin"];
+        let Some(matter_id) = origin["matterId"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(false);
+        };
+        let Some(session_id) = origin["sessionId"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(false);
+        };
+        let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
+        let target = if execution::plan_verification_failed(plan) {
+            Some("verification_failed")
+        } else if plan["verificationReport"]["passed"].as_bool() == Some(true) {
+            Some("result_ready")
+        } else {
+            None
+        };
+        let Some(target) = target else {
+            return Ok(false);
+        };
+        self.store.write(scope, |tx| -> Result<bool> {
+            let mut run = match tx.run(matter_id, session_id, epoch) {
+                Ok(run) => run,
+                Err(MatterStoreError::NotFound) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            };
+            let current = run["hostStatus"].as_str();
+            if !matches!(current, Some("result_ready" | "verification_failed"))
+                || current == Some(target)
+            {
+                return Ok(false);
+            }
+            run["hostStatus"] = json!(target);
+            tx.link_run(matter_id, session_id, epoch, &run)?;
+            Ok(true)
+        })
+    }
+
     pub(super) fn finish_cancellation(&self, scope: &str, id: &str) -> Result<Option<Value>> {
         let operation = format!("cancel-settled:{id}");
         let op = Operation {

@@ -495,10 +495,9 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-ledger-meta .matter-text-button { min-height: 22px; }
 .matter-ledger-status { display: inline-flex; align-items: center; gap: var(--space-1); font-weight: 600; color: var(--graphite-base); }
 .matter-ledger-status::before { content: ''; width: 6px; height: 6px; background: var(--graphite-soft); border-radius: var(--ui-radius-circle); box-sizing: border-box; }
-.matter-ledger-status[data-status="attention"]::before { background: var(--state-warning); }
-.matter-ledger-status:is([data-status="running"], [data-status="delivered"], [data-status="review"])::before { background: var(--state-success); }
-.matter-ledger-status[data-status="blocked"]::before { background: var(--state-danger); }
-.matter-ledger-status[data-status="waiting"]::before { background: var(--graphite-soft); }
+.matter-ledger-status:is([data-status="attention"], [data-status="review"], [data-status="waiting"])::before { background: var(--state-warning); }
+.matter-ledger-status:is([data-status="running"], [data-status="delivered"])::before { background: var(--state-success); }
+.matter-ledger-status:is([data-status="verification_failed"], [data-status="blocked"])::before { background: var(--state-danger); }
 .matter-ledger-status[data-status="idle"]::before { background: transparent; box-shadow: inset 0 0 0 1.5px var(--graphite-soft); }
 .matter-ledger-section { display: flex; flex-direction: column; min-width: 0; gap: var(--space-2); padding-block-start: 11px; border-block-start: 1px solid var(--graphite-hairline); overflow-wrap: anywhere; }
 .matter-ledger-section:empty { display: none; }

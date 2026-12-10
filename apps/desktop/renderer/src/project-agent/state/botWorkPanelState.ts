@@ -65,7 +65,7 @@ export interface WorkPanelCard {
 }
 
 type WorkPanelTarget =
-  | { kind: 'matter'; matter: MatterSummary }
+  | { kind: 'matter'; matter: MatterSummary; workSessions?: readonly DrawerSession[] }
   | { kind: 'task' | 'blocker' | 'grant'; id: string }
   | { kind: 'card'; card: WorkPanelCard };
 
@@ -195,6 +195,7 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
 
   const sessions = index.available ? index.byId : new Map<string, DrawerSession>();
   const linkedDecisions = new Map<string, { target: WorkPanelTarget; timestamp: string; session: DrawerSession }>();
+  const linkedSessions = new Map<string, { timestamp: string; session: DrawerSession }>();
   const rows: WorkPanelRow[] = [];
   for (const session of sessions.values()) {
     if (session.followUp?.reason === 'obligation_indexed' && !decisions.has(session.sessionId)
@@ -205,6 +206,12 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
     const closed = status === 'failed' || status === 'delivered' || status === 'cancelled' || canResumeArchivedSession(session);
     const target = decisions.get(sessionId) ?? ((session.coordinationDecision || (!closed && workPanelNeedsUser(session))) ? { kind: 'blocker', id: sessionId } as const : undefined);
     if (matterId && matters.has(matterId)) {
+      if (!session.supersededBy && session.status !== 'superseded') {
+        const previousSession = linkedSessions.get(matterId);
+        if (!previousSession || time(timestamp) >= time(previousSession.timestamp)) {
+          linkedSessions.set(matterId, { timestamp, session });
+        }
+      }
       const previous = linkedDecisions.get(matterId);
       if (target && (!previous || time(timestamp) > time(previous.timestamp))) linkedDecisions.set(matterId, { target, timestamp, session });
       continue;
@@ -217,14 +224,16 @@ export function workPanelGroups(list: MatterList | null, index: BotWorkIndex,
   }
   for (const matter of matters.values()) {
     const decision = linkedDecisions.get(matter.matterId);
+    const latestSession = linkedSessions.get(matter.matterId)?.session;
+    const workSessions = latestSession ? [latestSession] : undefined;
     const needsYou = matter.needsYou;
-    const display = deriveMatterDisplayState(matter);
+    const display = deriveMatterDisplayState(workSessions ? { ...matter, workSessions } : matter);
     const closed = display === 'delivered' || display === 'cancelled';
     rows.push({ id: `matter:${matter.matterId}`, matterId: matter.matterId, matterNumber: matter.number, title: matter.title,
       timestamp: decision && time(decision.timestamp) > time(matter.lastEffectiveChangeAt) ? decision.timestamp : matter.lastEffectiveChangeAt,
       lane: display === 'attention' ? 'needsYou' : closed ? 'closed' : 'doing',
       status: display,
-      target: { kind: 'matter', matter } });
+      target: workSessions ? { kind: 'matter', matter, workSessions } : { kind: 'matter', matter } });
     if (decision && !needsYou) {
       const { session, target, timestamp } = decision;
       rows.push({ id: `session:${session.sessionId}`, sessionId: session.sessionId, session, title: session.title, timestamp,

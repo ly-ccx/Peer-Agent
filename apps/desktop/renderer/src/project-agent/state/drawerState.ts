@@ -250,7 +250,8 @@ export function groupDrawerSessions(sessions: readonly DrawerSession[]): Record<
 export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive' | 'blockedReason'> & { readonly status: string | null };
 
 export function isVerificationFailed(session: TaskStatusFacts): boolean {
-  return session.status === 'result_ready' && session.followUp?.reason === 'verification_failed';
+  return session.status === 'verification_failed'
+    || (session.status === 'result_ready' && session.followUp?.reason === 'verification_failed');
 }
 
 export function isActivelyVerifying(session: TaskStatusFacts): boolean {

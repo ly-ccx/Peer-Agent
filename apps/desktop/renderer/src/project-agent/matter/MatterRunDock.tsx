@@ -27,7 +27,10 @@ export function MatterRunDock({ runs, workIndex, onRun, loadMore, i18n }: {
     const engine = runtime && engines[runtime];
     const status = run.hostStatus ?? run.state;
     const failed = ['failed', 'verification_failed', 'blocked'].includes(status);
-    const dot = failed ? 'failed' : ['accepted', 'completed', 'succeeded', 'running'].includes(status) ? 'running'
+    const dot = status === 'verification_failed' ? 'verification_failed'
+      : failed ? 'failed'
+      : ['accepted', 'completed', 'succeeded', 'running'].includes(status) ? 'running'
+      : status === 'result_ready' ? 'review'
       : status === 'waiting_user' ? 'attention' : 'waiting';
     return <div key={matterRunKey(run)} className="matter-ledger-run">
       <button type="button" className="matter-ledger-link" data-matter-run={matterRunKey(run)} onClick={() => onRun(run)}>

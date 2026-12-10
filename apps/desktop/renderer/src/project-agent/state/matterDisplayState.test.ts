@@ -29,7 +29,7 @@ test('one display state covers the honest matrix', () => {
   })), 'blocked');
   assert.equal(deriveMatterDisplayState(matter({
     status: 'pending', runs: [{ hostStatus: 'verification_failed' }],
-  })), 'blocked');
+  })), 'verification_failed');
   assert.equal(deriveMatterDisplayState(matter({
     status: 'pending', runs: [{ state: 'blocked' }, { hostStatus: 'failed' }],
   })), 'blocked');
@@ -68,8 +68,8 @@ test('authoritative lifecycle and waiting role stay aligned across list, card an
   assert.equal(matterPresentation(matter({ status: 'pending' })).labelKey, 'projectAgent.workPanel.matter.idle');
 });
 
-test('a failed run stays blocked when lifecycle still says working', () => {
-  for (const latestRunHostStatus of ['failed', 'verification_failed', 'blocked']) {
+test('a failed run stays blocked when lifecycle still says working and verification_failed is never masked by in_review', () => {
+  for (const latestRunHostStatus of ['failed', 'blocked']) {
     const failed = matter({ status: 'in_progress', lifecycleState: 'working', runCount: 1, latestRunHostStatus });
     assert.equal(deriveMatterDisplayState(failed), 'blocked');
     const presented = matterPresentation(failed);
@@ -77,6 +77,31 @@ test('a failed run stays blocked when lifecycle still says working', () => {
     assert.equal(presented.labelKey, 'projectAgent.workPanel.matter.blocked');
     assert.equal(presented.hintKey, undefined);
   }
+  for (const lifecycleState of ['in_review', 'working', 'waiting_input'] as const) {
+    const vf = matter({ status: 'pending', lifecycleState, runCount: 1, latestRunHostStatus: 'verification_failed' });
+    assert.equal(deriveMatterDisplayState(vf), 'verification_failed');
+    const presented = matterPresentation(vf);
+    assert.equal(presented.display, 'verification_failed');
+    assert.equal(presented.labelKey, 'projectAgent.workPanel.matter.verificationFailed');
+    assert.equal(presented.hintKey, undefined);
+  }
+  const sessionFallback = matterPresentation(matter({
+    status: 'pending', lifecycleState: 'in_review', runCount: 1, latestRunHostStatus: 'result_ready',
+    workSessions: [{ status: 'result_ready', followUp: { reason: 'verification_failed' } }],
+  }));
+  assert.equal(sessionFallback.display, 'verification_failed');
+  assert.equal(sessionFallback.labelKey, 'projectAgent.workPanel.matter.verificationFailed');
+  assert.equal(deriveMatterDisplayState(matter({
+    status: 'delivered', lifecycleState: 'done', runCount: 1, latestRunHostStatus: 'verification_failed',
+  })), 'delivered');
+  assert.equal(deriveMatterDisplayState(matter({
+    status: 'cancelled', lifecycleState: 'cancelled', runCount: 1, latestRunHostStatus: 'verification_failed',
+  })), 'cancelled');
+  const normalReview = matterPresentation(matter({
+    status: 'pending', lifecycleState: 'in_review', runCount: 1, latestRunHostStatus: 'result_ready',
+  }));
+  assert.equal(normalReview.display, 'review');
+  assert.equal(normalReview.labelKey, 'projectAgent.workPanel.lifecycle.in_review');
   const stopped = matter({ status: 'pending', lifecycleState: 'waiting_input', runCount: 1, runs: [{ hostStatus: 'failed' }] });
   assert.equal(deriveMatterDisplayState(stopped), 'blocked');
   assert.equal(matterPresentation(stopped).labelKey, 'projectAgent.workPanel.matter.blocked');

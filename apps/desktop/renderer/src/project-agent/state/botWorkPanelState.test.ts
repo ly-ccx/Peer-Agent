@@ -214,3 +214,34 @@ test('unrelated same-title failures stay separate while host replacements collap
   assert.equal(canResumeArchivedSession({ status: 'paused' }), true);
   assert.equal(canResumeArchivedSession({ status: 'paused', supersededBy: 'third' }), false);
 });
+
+test('linked verification_failed session propagates to Matter row without letting superseded attempts mask a fresh run', () => {
+  const m = {
+    ...matter('m-vf', 'pending', { number: 4 }),
+    lifecycleState: 'in_review' as const,
+    latestRunHostStatus: 'result_ready',
+  };
+  const failedSession = readDrawerSession({
+    sessionId: 's-vf', matterId: 'm-vf', title: 'Run 5', status: 'result_ready',
+    updatedAt: '2026-12-10T01:00:00Z',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'verification_failed' },
+  })!;
+  const groups = workPanelGroups(list({ active: [m] }), indexBotWork([failedSession], true));
+  assert.equal(groups.doing[0]?.status, 'verification_failed');
+  assert.equal(groups.doing[0]?.target.kind, 'matter');
+  assert.equal(groups.doing[0]?.target.kind === 'matter' ? groups.doing[0].target.workSessions?.[0]?.sessionId : undefined, 's-vf');
+
+  const supersededFail = readDrawerSession({
+    sessionId: 's-old', matterId: 'm-vf', title: 'Old run', status: 'result_ready', supersededBy: 's-new',
+    updatedAt: '2026-12-10T01:00:00Z',
+    followUp: { owner: 'bot', inCurrentList: false, reason: 'verification_failed' },
+  })!;
+  const freshRun = readDrawerSession({
+    sessionId: 's-new', matterId: 'm-vf', title: 'Fresh run', status: 'running',
+    updatedAt: '2026-12-10T01:05:00Z',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
+  })!;
+  const freshMatter = { ...matter('m-vf', 'in_progress', { number: 4 }), lifecycleState: 'working' as const, latestRunHostStatus: 'running' };
+  const freshGroups = workPanelGroups(list({ active: [freshMatter] }), indexBotWork([supersededFail, freshRun], true));
+  assert.equal(freshGroups.doing[0]?.status, 'running');
+});
