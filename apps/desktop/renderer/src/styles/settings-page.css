@@ -518,13 +518,18 @@
 .settings-help-link {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  padding: 6px 12px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
   border: 0;
-  border-radius: var(--ui-radius-row);
+  border-radius: var(--ui-radius-control);
   background: var(--control-fill);
   color: var(--graphite-base);
   font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   transition: background var(--za-motion-fast);
 }
@@ -573,6 +578,7 @@
 }
 
 .archived-conversation-copy {
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -580,11 +586,23 @@
   overflow: hidden;
   margin: 0;
   color: var(--graphite-base);
-  font-size: 0.92rem;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 550;
   line-height: 1.4;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.archived-conversation-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  color: var(--graphite-soft);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
 }
 
 .archived-conversation-actions {
@@ -595,14 +613,20 @@
 }
 
 .archived-conversation-actions button {
-  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  min-height: 30px;
   padding: 0 12px;
   border: 0;
   border-radius: var(--ui-radius-control);
   background: var(--control-fill);
-  color: var(--graphite-soft);
+  color: var(--graphite-base);
   cursor: pointer;
-  font-size: 0.78rem;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
   transition: background var(--za-motion-fast), color var(--za-motion-fast);
 }
 
@@ -612,10 +636,15 @@
 }
 
 .archived-conversation-actions .archived-conversation-restore {
-  color: var(--azure-seal);
+  color: var(--graphite-base);
 }
 
 .archived-conversation-actions .archived-conversation-delete {
+  color: var(--state-danger);
+}
+
+.archived-conversation-actions .archived-conversation-delete:hover:not(:disabled) {
+  background: var(--state-danger-soft);
   color: var(--state-danger);
 }
 
@@ -826,7 +855,8 @@
 .shortcut-state.is-ok .shortcut-state__dot { background: var(--state-success); }
 .shortcut-state.is-error .shortcut-state__dot { background: var(--state-danger); }
 
-.shortcut-reset { color: var(--azure-seal); }
+.shortcut-reset { color: var(--graphite-soft); }
+.shortcut-reset:hover:not(:disabled) { color: var(--graphite-base); }
 .shortcut-reset:disabled { color: var(--graphite-mute); cursor: default; }
 
 .shortcut-send-choice {

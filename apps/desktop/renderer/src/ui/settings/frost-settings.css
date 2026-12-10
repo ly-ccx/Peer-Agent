@@ -1,5 +1,5 @@
 /* Frost settings: paper groups and A × G sidebar/control hierarchy. */
-.settings-page { --settings-panel-max-width: none; --settings-group-inset: 18px; --settings-row-padding: 10px var(--settings-group-inset); --settings-heading-padding: 12px var(--settings-group-inset); }
+.settings-page { --settings-panel-max-width: none; --settings-group-inset: 20px; --settings-row-padding: 10px var(--settings-group-inset); --settings-heading-padding: 12px var(--settings-group-inset); }
 .settings-nav { background: var(--glass-chrome); backdrop-filter: blur(var(--blur-chrome)); }
 .settings-content { --settings-panel-max-width: none; --settings-help-size: .75rem; --settings-help-color: color-mix(in srgb, var(--graphite-soft) 84%, var(--paper-sheet)); container: settings / inline-size; background: var(--paper-sheet); }
 .settings-content > * {
@@ -22,7 +22,7 @@
 }
 .frost-settings-group {
   display: flex; flex-direction: column; min-width: 0;
-  margin: 0 0 18px; padding: 2px 18px 8px;
+  margin: 0 0 18px; padding: 4px 20px 14px;
   border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-panel);
   background: var(--paper-raised); box-shadow: var(--shadow-row);
 }
@@ -40,15 +40,26 @@
 }
 .frost-settings-group > .frost-group-heading p { margin: 4px 0 0; max-width: 60ch; color: var(--settings-help-color, var(--graphite-soft)); font-size: var(--settings-help-size, .8125rem); font-weight: 400; line-height: 1.55; }
 .frost-group-content { min-width: 0; }
-.settings-content .general-card { margin: 0; padding: 0; }
+.settings-content .general-card:not(.frost-settings-group) { margin: 0; padding: 0; }
 .settings-content .general-setting-row {
   display: grid; grid-template-columns: minmax(0, 1fr) 224px; align-items: center; gap: 24px;
   min-height: 0; padding: 13px 0; margin-inline: 0;
   border: 0; border-radius: 0; background: transparent;
 }
-.settings-content .general-setting-row + .general-setting-row { border-top: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent); }
+.settings-content .general-setting-row + .general-setting-row { border-top: 0; }
 .settings-content .general-setting-row:hover { background: transparent; }
 .settings-content .general-setting-row > :last-child { justify-self: end; }
+.settings-content .updates-action-control { display: flex; align-items: center; justify-content: flex-end; width: 100%; min-width: 0; }
+.settings-content .updates-action-control .updater-btn,
+.settings-content .settings-diagnostics-export .ui-button {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 32px; min-height: 32px; padding: 0 14px;
+  border: 0; border-radius: var(--ui-radius-control);
+  font-size: var(--ui-font-control); font-weight: 500; line-height: 1;
+}
+.settings-content .frost-settings-group .general-setting-error { padding: 4px 0 6px; }
+.settings-content .frost-settings-group .ui-settings-row { padding-inline: 0; border-block-start: 0; }
+.settings-content .frost-settings-group .ui-editor-body { padding: 4px 0 6px; }
 .settings-content .general-setting-copy h3 { margin: 0; font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
 .settings-content .general-setting-copy p { margin: 3px 0 0; font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
 .settings-content .general-language-select { width: 100%; min-width: 0; }
@@ -90,21 +101,21 @@
 :is(.settings-content, .bot-drawer-body) .peer-switch[data-state='checked'] .peer-switch-thumb { background: var(--paper-sheet); transform: translateX(17px); }
 /* Existing complex forms keep their controls, while using the same group surfaces. */
 .settings-content .frost-settings-group :is(.settings-card, .llm-instructions-card, .appearance-settings-card, .llm-provider-group) { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
-.settings-content :is(.shortcut-group, .llm-instructions-card) { padding: 2px 18px 8px; gap: 0; }
+.settings-content :is(.shortcut-group, .llm-instructions-card) { padding: 4px 20px 14px; gap: 0; }
 .settings-content :is(.llm-instructions-header, .llm-group-header) { padding: 14px 0 8px; background: transparent; border: 0; border-radius: 0; }
 .settings-content :is(.llm-instructions-header strong, .llm-group-header strong) { font-size: 13px; font-weight: 620; color: var(--graphite-base); }
 .settings-content :is(.llm-instructions-hint) { font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
 .settings-content .llm-instructions-card > :is(.llm-instructions-hint, textarea, .llm-instructions-actions) { margin: 12px 0; width: auto; }
-.settings-content .settings-help-links { padding: var(--settings-row-padding); }
-.settings-content .appearance-group { padding: 2px 18px 8px; gap: 0; }
+.settings-content .settings-help-links { padding: 8px 0 16px; }
+.settings-content .appearance-group { padding: 4px 20px 16px; gap: 0; }
 .settings-content .appearance-group .frost-group-content { padding: 0; }
 .settings-content .appearance-settings-card { padding: 0; border: 0; background: transparent; border-radius: 0; box-shadow: none; }
 .settings-content .appearance-settings-row { padding: 13px 0; min-height: 0; margin-inline: 0; border-radius: 0; background: transparent; }
-.settings-content .appearance-settings-row + .appearance-settings-row { border-top: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent); }
+.settings-content .appearance-settings-row + .appearance-settings-row { border-top: 0; }
 .settings-content .appearance-settings-row:hover { background: transparent; }
 .settings-content .appearance-settings-row-title { font-size: .875rem; font-weight: 600; }
 .settings-content .model-routing-card .frost-group-content { padding: 0; }
-.settings-content .remote-access-card { padding: 2px 18px 8px; }
+.settings-content .remote-access-card { padding: 4px 20px 14px; }
 .settings-content .remote-access-enable, .settings-content .remote-access-section-title, .settings-content .remote-access-activity > h3 { padding: 14px 0 8px; margin: 0; background: transparent; border: 0; border-radius: 0; }
 .settings-content .remote-access-card h3 { font-size: 13px; font-weight: 620; color: var(--graphite-base); }
 .settings-content .remote-access-card p { font-size: var(--ui-font-control); line-height: 1.6; }
@@ -200,6 +211,44 @@ html[data-vibrancy='true'] .settings-content {
   padding-inline: 0;
   margin-inline: 0;
 }
+.settings-content .ui-choice-strip.settings-segmented {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 2px;
+  padding: 3px;
+  margin: 0 0 16px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: var(--segment-track);
+}
+.settings-content .ui-choice-strip.settings-segmented > button {
+  min-block-size: 28px;
+  padding: 4px 12px;
+  border: none;
+  border-radius: calc(var(--ui-radius-control) - 3px);
+  background: transparent;
+  box-shadow: none;
+  color: var(--graphite-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  transition:
+    background-color var(--za-motion-fast) var(--za-ease-standard),
+    color var(--za-motion-fast) var(--za-ease-standard);
+}
+.settings-content .ui-choice-strip.settings-segmented > button:hover:not(:disabled):not([aria-selected='true']):not([aria-checked='true']) {
+  background: transparent;
+  color: var(--graphite-base);
+}
+.settings-content .ui-choice-strip.settings-segmented > button:is([aria-selected='true'], [aria-checked='true']) {
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
+  font-weight: 600;
+}
 .settings-content :is(.shortcuts-panel, .appearance-panel, .security-page, .remote-access-panel, .model-routing-panel, .personalization-panel) { gap: 0; }
 .settings-content :is(
   .security-section,
@@ -207,6 +256,7 @@ html[data-vibrancy='true'] .settings-content {
   .remote-access-card,
   .routing-section-block,
   .archived-conversations-panel,
+  .settings-unassigned-history,
   .provider-detail,
   .usage-summary,
   .usage-trend,
@@ -220,9 +270,23 @@ html[data-vibrancy='true'] .settings-content {
   box-shadow: var(--shadow-row);
   margin: 0 0 18px;
 }
-.settings-content :is(.security-section, .shortcut-group, .remote-access-card, .routing-section-block, .archived-conversations-panel, .settings-user-memory) { padding: 2px 18px 8px; }
-.settings-content .provider-detail { padding: 14px 18px 16px; }
-.settings-content :is(.usage-summary, .usage-trend, .usage-channel-section, .usage-attribution) { margin-bottom: 0; padding: 14px 18px; }
+.settings-content .settings-permissions .ws-approval-rules {
+  background: var(--paper-raised);
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-panel);
+  box-shadow: var(--shadow-row);
+  padding: 16px 20px;
+  margin: 18px 0 0;
+}
+.settings-content :is(.security-section, .shortcut-group, .remote-access-card) { padding: 4px 20px 14px; }
+.settings-content .routing-section-block { padding: 4px 20px 18px; }
+.settings-content .archived-conversations-panel { padding: 10px 20px; }
+.settings-content .settings-unassigned-history { padding: 16px 20px; margin-bottom: 0; }
+.settings-content .settings-user-memory { padding: 16px 20px 14px; }
+.settings-content .settings-permissions .ws-approval-heading h2 { color: var(--graphite-base); font-weight: 620; }
+.settings-content .security-standing-approvals .settings-permissions-guidance { margin-top: 16px; }
+.settings-content .provider-detail { padding: 16px 20px 18px; }
+.settings-content :is(.usage-summary, .usage-trend, .usage-channel-section, .usage-attribution) { margin-bottom: 0; padding: 16px 20px; }
 .settings-content .usage-channel-section .quota-channel-card {
   border: 0;
   background: var(--paper-sunken);
@@ -274,7 +338,7 @@ html[data-vibrancy='true'] .settings-content {
 .settings-content .archived-conversation-row { padding: 13px 0; }
 .settings-content :is(.security-row, .shortcut-row, .archived-conversation-row):hover { background: transparent; }
 .settings-content :is(.security-row, .shortcut-row, .archived-conversation-row) + :is(.security-row, .shortcut-row, .archived-conversation-row) {
-  border-top: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent);
+  border-top: 0;
 }
 .settings-content .security-pairing,
 .settings-content .routing-tier-card,
