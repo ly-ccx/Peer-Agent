@@ -692,7 +692,7 @@ impl Host<'_> {
                     "sourceVersion": source_version,
                     "workspaceId": output["bot"]["workspaceId"],
                     "count": output["items"].as_array().map(Vec::len),
-                    "hasNextPage": output["nextCursor"].is_string(),
+                    "hasNextPage": output["nextCursor"].is_string() || output["hasOlderMessages"] == true,
                     "truncated": output["truncated"],
                 });
                 result["output"] = json!({

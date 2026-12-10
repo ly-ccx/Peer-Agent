@@ -782,6 +782,18 @@ impl ControlEffect {
 const CONTROL_OUTPUT_BYTES: usize = MAX_CONTROL_RESULT_BYTES - 1024;
 
 pub(super) fn project_control_output(call: &ControlCall, mut output: Value) -> Value {
+    match call {
+        ControlCall::GlobalBotInspect { .. } => {
+            return super::global_tools::trim_inspect(
+                output,
+                super::global_tools::fits_control_observation,
+            );
+        }
+        // The list builds its nextCursor while bounding the page to the
+        // transport budget, so the broker must return that page intact.
+        ControlCall::GlobalBotsList { .. } => return output,
+        _ => {}
+    }
     if output.to_string().len() <= CONTROL_OUTPUT_BYTES {
         return output;
     }
@@ -1132,6 +1144,424 @@ mod tests {
         run(&["add", "note.txt"]);
         run(&["commit", "-m", "edit"]);
         base.trim().to_owned()
+    }
+
+    const LATEST_UNREAD: &str = "LATEST_UNREAD_REPLY_2026_12_11";
+    const LATEST_AT: &str = "2026-12-11T00:18:00.000Z";
+
+    #[tokio::test]
+    async fn global_steward_reads_latest_unread_on_native_and_mcp_http() {
+        use crate::runner::global_tools::{GlobalTools, INSPECT};
+        use peer_protocol::runtime_manifest::RuntimePermissionLevel;
+        use peer_runtime::control_mcp::{
+            ControlBroker, ControlTool, McpScopeSpec, PeerControlMcpServer,
+            project_control_capabilities,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let global = host.ensure_global_bot().unwrap();
+        host.ensure_lease(&global.workspace_id).unwrap();
+        let (target, profile) = host
+            .bind_workspace(folder.path(), Some("Target Bot"))
+            .unwrap();
+        crate::routines::RoutineService::new(home.path())
+            .create(
+                "item-355-scheduled-check",
+                serde_json::from_value(json!({
+                    "name":"Scheduled check","prompt":"ROUTINE_PRIVATE_PROMPT",
+                    "trigger":{"kind":"manual"},
+                    "targetKind":"bot","targetId":target.workspace_id,"outputMode":"chat_only",
+                    "enabled":true,"misfirePolicy":"skip_to_next"
+                }))
+                .unwrap(),
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let active = host
+            .create_direct_thread(&target.workspace_id, None)
+            .unwrap();
+        let active = active["conversationId"].as_str().unwrap();
+        let old_at = "2026-12-05T12:00:00.000Z";
+        let store = host.conversations();
+        let append = |conversation: &str, id: &str, role: &str, text: &str, at: &str| {
+            let kind = if role == "user" {
+                "user_input"
+            } else {
+                "agent_reply"
+            };
+            store
+                .append_message_idempotent(
+                    conversation,
+                    &json!({
+                        "id":id,"createdAt":at,"role":role,"kind":kind,"content":text,
+                    }),
+                    at,
+                    None,
+                )
+                .unwrap();
+        };
+        append(
+            profile.agent_conversation_id.as_deref().unwrap(),
+            "root-only",
+            "user",
+            "STALE_ROOT_THREAD",
+            old_at,
+        );
+        let old_text = "旧日期的公开进度。".repeat(65);
+        assert!(old_text.len() * 90 > 80 * 1024);
+        for index in 0..90 {
+            append(active, &format!("prior-{index}"), "user", &old_text, old_at);
+        }
+        append(
+            active,
+            "large-old",
+            "assistant",
+            &"长篇公开内容。".repeat(10_000),
+            old_at,
+        );
+        let long = format!("长回复的安全开头。{}", "接下来核对进度。".repeat(700));
+        assert!((12 * 1024..32 * 1024).contains(&long.len()));
+        append(
+            active,
+            "long-reply",
+            "assistant",
+            &long,
+            "2026-12-11T00:17:54.000Z",
+        );
+        let fragmented = format!("分片回复的安全开头。{}", "接下来核对进度。".repeat(1800));
+        assert!(fragmented.len() > 32 * 1024);
+        append(
+            active,
+            "fragmented-reply",
+            "assistant",
+            &fragmented,
+            "2026-12-11T00:17:55.000Z",
+        );
+        append(
+            active,
+            "code-only",
+            "assistant",
+            "```rust\nSOURCE_SENTINEL\n```",
+            "2026-12-11T00:17:56.000Z",
+        );
+        append(
+            active,
+            "credential",
+            "assistant",
+            "apiKey=sk-123456789012abcdef",
+            "2026-12-11T00:17:57.000Z",
+        );
+        for (id, at, content) in [
+            ("attachment-only", "2026-12-11T00:17:58.000Z", ""),
+            (
+                "latest-question",
+                "2026-12-11T00:17:59.000Z",
+                "看看这个样式",
+            ),
+        ] {
+            store.append_message_idempotent(active, &json!({
+                "id":id,"createdAt":at,"role":"user","kind":"user_input","content":content,
+                "attachments":[{"id":"image","kind":"image","dataUrl":"data:image/png;base64,ATTACHMENT_IMAGE_SENTINEL",
+                    "name":"ATTACHMENT_NAME_SENTINEL","text":"ATTACHMENT_TEXT_SENTINEL"}]
+            }), at, None).unwrap();
+        }
+        append(
+            active,
+            "latest-unread",
+            "assistant",
+            &format!(
+                "{LATEST_UNREAD} 已验证\n  - 子列表进度\n```json\n{{\"code\":\"SOURCE_SENTINEL\"}}\n```\n继续回归"
+            ),
+            LATEST_AT,
+        );
+        let main = global.profile.agent_conversation_id.unwrap();
+        let workspace = global.workspace_id;
+        let root = home.path().join("global-workspace").canonicalize().unwrap();
+        let epoch = host.coordination().lease_epoch(&workspace).unwrap();
+        let tools = GlobalTools {
+            home: home.path().to_path_buf(),
+            workspace_id: workspace.clone(),
+            conversation_id: main.clone(),
+            main_conversation_id: main.clone(),
+            supervisor: Arc::clone(host.runner().supervisor()),
+            activities: Arc::default(),
+            statuses: Arc::default(),
+            coordination: Arc::clone(host.coordination()),
+            epoch: epoch.clone(),
+            review_available: false,
+        };
+        tools
+            .statuses
+            .lock()
+            .unwrap()
+            .insert(target.workspace_id.clone(), "idle".into());
+        let lease = || host.holds_lease(&workspace);
+        let cancel = CancellationToken::new();
+        let runtime = NativeConversationRuntime::new(
+            home.path(),
+            crate::verifier::delegated_access(home.path(), &workspace).unwrap(),
+        );
+        let mut review = Review {
+            decision: LocalPermissionDecision::Approve,
+            prompts: Arc::default(),
+        };
+        let assert_latest = |output: &Value| {
+            assert_eq!(output["ok"], true, "{output}");
+            assert_eq!(output["bot"]["workspaceId"], target.workspace_id);
+            assert_eq!(output["bot"]["unread"], 1);
+            assert_eq!(output["bot"]["agentStatus"], "idle");
+            assert_eq!(output["routines"][0]["name"], "Scheduled check");
+            assert_eq!(output["hasOlderMessages"], true);
+            let messages = output["conversation"].as_array().unwrap();
+            assert_eq!(
+                messages.last().unwrap()["summary"],
+                format!("{LATEST_UNREAD} 已验证 - 子列表进度 继续回归")
+            );
+            assert_eq!(messages.last().unwrap()["at"], LATEST_AT);
+            assert_eq!(messages.last().unwrap()["role"], "assistant");
+            for (row, expected) in messages
+                .iter()
+                .rev()
+                .skip(1)
+                .zip(["看看这个样式", "[含附件]"])
+            {
+                assert_eq!(row["summary"], expected);
+                assert_eq!(row["hasAttachments"], true);
+            }
+            for (row, expected) in messages
+                .iter()
+                .rev()
+                .skip(3)
+                .zip(["分片回复的安全开头。", "长回复的安全开头。"])
+            {
+                let preview = row["summary"].as_str().unwrap();
+                assert!(preview.starts_with(expected));
+                assert!(preview.len() <= 320);
+                assert_eq!(row["summaryTruncated"], true);
+            }
+            assert!(messages.windows(2).all(|pair| {
+                pair[0]["seq"].as_u64() < pair[1]["seq"].as_u64()
+                    && pair[0]["at"].as_str() <= pair[1]["at"].as_str()
+            }));
+            assert_eq!(output["olderBeforeSeq"], messages[0]["seq"]);
+            let response = output.to_string();
+            for private in [
+                "STALE_ROOT_THREAD",
+                "ROUTINE_PRIVATE_PROMPT",
+                "SOURCE_SENTINEL",
+                "ATTACHMENT_",
+                "dataUrl",
+                "sk-123456789012abcdef",
+            ] {
+                assert!(!response.contains(private));
+            }
+        };
+        let assert_older = |output: &Value, before: u64| {
+            let messages = output["conversation"].as_array().unwrap();
+            let last = messages.last().unwrap();
+            assert!(last["seq"].as_u64().unwrap() < before);
+            assert_eq!(last["at"], old_at);
+            assert!(last["summary"].as_str().unwrap().starts_with("旧日期"));
+        };
+        let native_allow = [INSPECT.to_owned()];
+        let mut native = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: &workspace,
+                    workspace: &root,
+                    conversation_id: &main,
+                    turn_id: "native-355",
+                    host_epoch: &epoch,
+                    holds_lease: &lease,
+                    allowlist: &native_allow,
+                },
+                &mut review,
+                None,
+                &cancel,
+                vec![Box::new(tools.clone())],
+            )
+            .await
+            .unwrap();
+        let result = native
+            .execute(ModelToolCall {
+                name: "inspect_project_bot".into(),
+                arguments: json!({"workspaceId":target.workspace_id}),
+                native_chat: None,
+            })
+            .await
+            .unwrap();
+        let output = &result.result["output"];
+        assert_latest(output);
+        assert_eq!(
+            result.result["evidence"]["observation"]["hasNextPage"],
+            true
+        );
+        assert_eq!(output["conversation"].as_array().unwrap().len(), 20);
+        let before = output["olderBeforeSeq"].as_u64().unwrap();
+        let older = native
+            .execute(ModelToolCall {
+                name: "inspect_project_bot".into(),
+                arguments: json!({"workspaceId":target.workspace_id,"beforeSeq":before}),
+                native_chat: None,
+            })
+            .await
+            .unwrap();
+        assert_older(&older.result["output"], before);
+        native.finish().await.unwrap();
+
+        let scope = McpScopeSpec {
+            bot_id: workspace.clone(),
+            workspace_id: workspace.clone(),
+            run_id: "mcp-355".into(),
+            attempt_id: "attempt-355".into(),
+            instance_id: "acp-antigravity".into(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            session_id: Some(main.clone()),
+            spec_path: None,
+            report_target_path: None,
+            allowed_tools: [ControlTool::GlobalBotInspect, ControlTool::GlobalBotsList].into(),
+            permission_tier: RuntimePermissionLevel::Ask,
+            allow_global_memory: true,
+            mail: None,
+        };
+        let allowlist = project_control_capabilities(&scope);
+        let manifest = peer_runtime::manifest::ManifestCatalog::get("antigravity_acp").unwrap();
+        let broker = Arc::new(ControlBroker::new(project_control_output));
+        let server = PeerControlMcpServer::mount(manifest, scope, broker.clone()).unwrap();
+        let mount = server.bind_http().await.unwrap();
+        let provider = ExternalControlProvider {
+            workspace_id: workspace.clone(),
+            conversation_id: main.clone(),
+            root: root.clone(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            run_id: "mcp-355".into(),
+            is_global: true,
+            steward: Some(GlobalSteward {
+                supervisor: tools.supervisor,
+                activities: tools.activities,
+                statuses: tools.statuses,
+                coordination: tools.coordination,
+                epoch: epoch.clone(),
+                review_available: false,
+                routine_hooks: Default::default(),
+                main_conversation_id: main.clone(),
+            }),
+            matter_host: None,
+        };
+        let mut external = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: &workspace,
+                    workspace: &root,
+                    conversation_id: &main,
+                    turn_id: "mcp-355",
+                    host_epoch: &epoch,
+                    holds_lease: &lease,
+                    allowlist: &allowlist,
+                },
+                &mut review,
+                None,
+                &cancel,
+                vec![Box::new(provider)],
+            )
+            .await
+            .unwrap();
+        let addr = mount.local_addr();
+        let token = mount.bearer_token();
+        broker.drive(&mut external, async {
+            let (status, _) = http_post_json(addr, token, json!({
+                "jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test-acp","version":"1.0"}
+                }
+            })).await;
+            assert_eq!(status, 200);
+            let (status, _) = http_post_json(addr, token, json!({
+                "jsonrpc":"2.0","method":"notifications/initialized"
+            })).await;
+            assert!((200..300).contains(&status));
+            let call = |name: &str, arguments: Value| {
+                let request = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                    "name":name,"arguments":arguments
+                }});
+                async move {
+                    let (status, body) = http_post_json(addr, token, request).await;
+                    assert_eq!(status, 200);
+                    assert!(body.len() <= MAX_CONTROL_RESULT_BYTES, "HTTP body: {}", body.len());
+                    assert!(!body.contains("local_tool_result_ref"));
+                    assert!(!body.contains("read_tool_result"));
+                    let result: Value = serde_json::from_str(&body).unwrap();
+                    let text = result["result"]["content"][0]["text"].as_str().unwrap();
+                    let receipt: Value = serde_json::from_str(text).unwrap();
+                    assert_eq!(receipt, result["result"]["structuredContent"]);
+                    assert!(receipt["evidenceRef"].as_str().unwrap().starts_with("tool-result://mcp-"));
+                    receipt["output"].clone()
+                }
+            };
+            let listed = call("global_bots_list", json!({})).await;
+            assert_eq!(listed["items"][0]["unread"], 1);
+            let latest = call("global_bot_inspect", json!({"displayName":"Target Bot"})).await;
+            assert_latest(&latest);
+            assert_eq!(latest["conversation"].as_array().unwrap().len(), 20);
+            let before = latest["olderBeforeSeq"].as_u64().unwrap();
+            let older = call("global_bot_inspect", json!({"workspaceId":target.workspace_id,"beforeSeq":before})).await;
+            assert_older(&older, before);
+            let wide = call("global_bot_inspect", json!({"workspaceId":target.workspace_id,"limit":100})).await;
+            assert_latest(&wide);
+            assert_eq!(wide["olderMessagesTruncated"], true);
+            let before = wide["olderBeforeSeq"].as_u64().unwrap();
+            let older = call("global_bot_inspect", json!({"workspaceId":target.workspace_id,"beforeSeq":before})).await;
+            assert_older(&older, before);
+        }).await;
+        external.finish().await.unwrap();
+        assert!(host.directory().read_cursor(&target.workspace_id).is_none());
+        let global_history = store.read_committed(&main, None, 512 * 1024).unwrap();
+        assert!(
+            !json!(global_history.history.messages)
+                .to_string()
+                .contains(LATEST_UNREAD)
+        );
+    }
+
+    #[test]
+    fn global_steward_mcp_projection_drops_oversized_old_message_first() {
+        let bot = json!({"workspaceId":"bot","agentStatus":"idle","unread":1,
+            "lastActiveAt":LATEST_AT,"livePhase":"tool","activeItems":[{"kind":"matter"}]});
+        let matters = json!([{"title":"Active Matter"}]);
+        let routines = json!([{"name":"Scheduled check"}]);
+        let oversized = "中文".repeat(MAX_CONTROL_RESULT_BYTES);
+        let output = project_control_output(
+            &ControlCall::GlobalBotInspect {
+                workspace_id: None,
+                display_name: Some("Bot".into()),
+                limit: 20,
+                before_seq: None,
+            },
+            json!({
+                "ok":true,"bot":bot,"matters":matters,"routines":routines,
+                "conversation":[
+                    {"seq":1,"summary":oversized},
+                    {"seq":2,"summary":"最新问题"},
+                    {"seq":3,"summary":LATEST_UNREAD,"at":LATEST_AT},
+                ],
+                "hasOlderMessages":false,
+            }),
+        );
+        assert_eq!(output["bot"], bot);
+        assert_eq!(output["matters"], matters);
+        assert_eq!(output["routines"], routines);
+        assert_eq!(output["olderMessagesTruncated"], true);
+        assert_eq!(output["hasOlderMessages"], true);
+        assert_eq!(output["olderBeforeSeq"], 2);
+        assert_eq!(output["conversation"].as_array().unwrap().len(), 2);
+        assert_eq!(output["conversation"][1]["summary"], LATEST_UNREAD);
+        assert_eq!(output["conversation"][1]["at"], LATEST_AT);
+        assert!(super::super::global_tools::fits_control_observation(
+            &output
+        ));
     }
 
     #[test]

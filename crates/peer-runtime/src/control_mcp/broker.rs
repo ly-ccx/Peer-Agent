@@ -246,14 +246,20 @@ pub(crate) fn control_model_call(
         ControlCall::GlobalBotInspect {
             workspace_id,
             display_name,
+            limit,
+            before_seq,
         } => {
-            let arguments = if let Some(id) = workspace_id {
+            let mut arguments = if let Some(id) = workspace_id {
                 json!({"workspaceId": id})
             } else if let Some(name) = display_name {
                 json!({"displayName": name})
             } else {
                 return Err(ControlError::InvalidArguments);
             };
+            arguments["limit"] = json!(limit);
+            if let Some(before_seq) = before_seq {
+                arguments["beforeSeq"] = json!(before_seq);
+            }
             ("peer_control_global_bot_inspect", arguments)
         }
         ControlCall::GlobalBotCreate { arguments } => {

@@ -120,7 +120,7 @@ impl ControlTool {
             Self::RoutineManage => "Request an action through the Core routine permission host.",
             Self::GlobalBotsList => "List local project Bots and their bounded public status.",
             Self::GlobalBotInspect => {
-                "Read one local project Bot's bounded public facts, active work, recent runs, and memory overview."
+                "Read one local project Bot's status, active work, and latest public messages. Pass olderBeforeSeq as beforeSeq to read older messages."
             }
             Self::GlobalBotCreate => {
                 "Request one-time approval to bind a local folder or create a managed project Bot."
@@ -224,7 +224,9 @@ impl ControlTool {
             Self::GlobalBotInspect => (
                 json!({
                     "workspaceId":{"type":"string","maxLength":128,"description":"Exact project Bot workspace UUID (provide exactly one of workspaceId or displayName)."},
-                    "displayName":{"type":"string","maxLength":40,"description":"Exact project Bot display name (provide exactly one of workspaceId or displayName)."}
+                    "displayName":{"type":"string","maxLength":40,"description":"Exact project Bot display name (provide exactly one of workspaceId or displayName)."},
+                    "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
+                    "beforeSeq":{"type":"integer","minimum":1,"maximum":9_007_199_254_740_991u64,"description":"Exclusive sequence from olderBeforeSeq. Omit for the latest window."}
                 }),
                 json!([]),
             ),
@@ -414,6 +416,8 @@ pub enum ControlCall {
     GlobalBotInspect {
         workspace_id: Option<String>,
         display_name: Option<String>,
+        limit: u32,
+        before_seq: Option<u64>,
     },
     /// Arguments already match `global_tools` create schema. The host rechecks
     /// the path, approval, and protected-root gates.
@@ -1274,30 +1278,43 @@ pub(super) fn call(
         }
         ControlTool::GlobalBotInspect => {
             if input.as_object().is_none_or(|fields| {
-                fields
-                    .keys()
-                    .any(|key| key != "workspaceId" && key != "displayName")
+                fields.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "workspaceId" | "displayName" | "limit" | "beforeSeq"
+                    )
+                })
             }) {
                 return Err(ControlError::InvalidArguments);
             }
             let workspace_id = optional_text(&input, "workspaceId", 128)?;
             let display_name = optional_text(&input, "displayName", 40)?;
-            match (workspace_id, display_name) {
-                (Some(workspace_id), None) if uuid_like(&workspace_id) => {
-                    ControlCall::GlobalBotInspect {
-                        workspace_id: Some(workspace_id),
-                        display_name: None,
-                    }
-                }
-                (None, Some(display_name))
-                    if (1..=40).contains(&display_name.trim().chars().count()) =>
-                {
-                    ControlCall::GlobalBotInspect {
-                        workspace_id: None,
-                        display_name: Some(display_name),
-                    }
-                }
+            match (workspace_id.as_deref(), display_name.as_deref()) {
+                (Some(id), None) if uuid_like(id) => {}
+                (None, Some(name)) if (1..=40).contains(&name.trim().chars().count()) => {}
                 _ => return Err(ControlError::InvalidArguments),
+            }
+            let limit = match input.get("limit") {
+                None => 20,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|n| (1..=100).contains(n))
+                    .ok_or(ControlError::InvalidArguments)? as u32,
+            };
+            let before_seq = input
+                .get("beforeSeq")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+                        .ok_or(ControlError::InvalidArguments)
+                })
+                .transpose()?;
+            ControlCall::GlobalBotInspect {
+                workspace_id,
+                display_name,
+                limit,
+                before_seq,
             }
         }
         ControlTool::GlobalBotCreate => {
@@ -1499,6 +1516,42 @@ mod host_binding {
             ),
             Err(ControlError::InvalidArguments)
         ));
+        assert!(matches!(
+            call(
+                ControlTool::GlobalBotInspect,
+                &scope,
+                json!({"displayName":"Notes"})
+            ),
+            Ok(ControlCall::GlobalBotInspect {
+                limit: 20,
+                before_seq: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            call(
+                ControlTool::GlobalBotInspect,
+                &scope,
+                json!({"displayName":"Notes","limit":12,"beforeSeq":83})
+            ),
+            Ok(ControlCall::GlobalBotInspect {
+                limit: 12,
+                before_seq: Some(83),
+                ..
+            })
+        ));
+        for args in [
+            json!({"displayName":"Notes","limit":0}),
+            json!({"displayName":"Notes","limit":101}),
+            json!({"displayName":"Notes","beforeSeq":0}),
+            json!({"displayName":"Notes","beforeSeq":-1}),
+            json!({"displayName":"Notes","beforeSeq":9_007_199_254_740_992u64}),
+        ] {
+            assert!(matches!(
+                call(ControlTool::GlobalBotInspect, &scope, args),
+                Err(ControlError::InvalidArguments)
+            ));
+        }
         let created = call(
             ControlTool::GlobalBotCreate,
             &scope,

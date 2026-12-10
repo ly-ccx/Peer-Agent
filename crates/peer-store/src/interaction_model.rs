@@ -690,6 +690,109 @@ impl InteractionReader<'_> {
         Ok(value)
     }
 
+    /// Read a chronological page of projected, committed messages. The
+    /// exclusive cursor uses the canonical record sequence, including rows
+    /// filtered by the public projection. An append leaves earlier positions
+    /// unchanged. A replacement history uses its own positions.
+    pub fn recent_visible<T>(
+        &self,
+        limit: usize,
+        before_seq: Option<u64>,
+        project: impl Fn(&Value) -> Option<T>,
+    ) -> Result<(Vec<(u64, T)>, bool), StoreError> {
+        if !(1..=200).contains(&limit)
+            || before_seq.is_some_and(|seq| seq == 0 || seq > i64::MAX as u64)
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let before = before_seq.unwrap_or(i64::MAX as u64);
+        let mut newest = Vec::new();
+        match self.checked_model() {
+            Ok((db, _)) => {
+                let mut stmt = db
+                    .prepare("SELECT seq, payload FROM visible WHERE seq < ?1 ORDER BY seq DESC")
+                    .map_err(invalid)?;
+                let mut rows = stmt.query([before]).map_err(invalid)?;
+                while let Some(row) = rows.next().map_err(invalid)? {
+                    let message = decode(
+                        row.get_ref(1)
+                            .map_err(invalid)?
+                            .as_str()
+                            .map_err(|_| StoreError::HistoryCorrupt)?,
+                    )?;
+                    if let Some(message) = project(&message) {
+                        newest.push((row.get(0).map_err(invalid)?, message));
+                        if newest.len() > limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(StoreError::ReadModelRebuilding) => {
+                match self.tail() {
+                    Ok(tail) => {
+                        let count = if tail.complete {
+                            Some(tail.rows.len() as u64)
+                        } else {
+                            self.records.row.metadata["messageCount"].as_u64()
+                        };
+                        if let Some(count) = count {
+                            newest.extend(
+                                (1..=count)
+                                    .rev()
+                                    .zip(tail.rows.into_iter().rev())
+                                    .filter_map(|(seq, (_, _, record))| {
+                                        (seq < before)
+                                            .then_some(record.visible)
+                                            .flatten()
+                                            .as_ref()
+                                            .and_then(&project)
+                                            .map(|message| (seq, message))
+                                    })
+                                    .take(limit + 1),
+                            );
+                            if tail.complete || newest.len() > limit {
+                                self.confirm_read()?;
+                                return Ok(chronological_page(newest, limit));
+                            }
+                        }
+                    }
+                    Err(StoreError::ReadModelRebuilding) => {}
+                    Err(error) => return Err(error),
+                }
+
+                // A cold index can lack the requested cursor or have an active
+                // commit marker. Verify the canonical source with one row and
+                // at most one page of safe projections in memory.
+                let mut page = VecDeque::new();
+                let mut seq = 0;
+                let count = self.records.scan(None, |_, row, committed| {
+                    if let Some(row) = row {
+                        seq += 1;
+                        if committed
+                            && seq < before
+                            && let Some(message) = (self.project)(&self.root, self.workspace, row)
+                                .visible
+                                .as_ref()
+                                .and_then(&project)
+                        {
+                            if page.len() > limit {
+                                page.pop_front();
+                            }
+                            page.push_back((seq, message));
+                        }
+                    }
+                    Ok(())
+                })?;
+                verify_count(&self.records, count)?;
+                newest = page.into_iter().rev().collect();
+            }
+            Err(error) => return Err(error),
+        }
+        self.confirm_read()?;
+        Ok(chronological_page(newest, limit))
+    }
+
     pub fn delivered(
         &self,
         ids: &HashSet<&str>,
@@ -973,6 +1076,13 @@ impl InteractionReader<'_> {
 struct Tail {
     complete: bool,
     rows: Vec<(u64, String, InteractionRecord)>,
+}
+
+fn chronological_page<T>(mut newest: Vec<T>, limit: usize) -> (Vec<T>, bool) {
+    let has_older = newest.len() > limit;
+    newest.truncate(limit);
+    newest.reverse();
+    (newest, has_older)
 }
 
 fn verify_count(records: &ConversationRecords<'_>, actual: u64) -> Result<(), StoreError> {
@@ -1869,6 +1979,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(page.messages[0]["id"], "first");
+    }
+
+    #[test]
+    fn recent_visible_pages_match_before_and_after_index_publication() {
+        let fixture = Fixture::new();
+        fixture.append_content("large", &"旧历史".repeat(TAIL_BYTES as usize / 8), 3);
+        fixture.append("latest", 4);
+        let project = |row: &Value| {
+            row["content"]
+                .as_str()
+                .filter(|text| text.len() <= 320)
+                .map(str::to_owned)
+        };
+        let reader = fixture.reader();
+        assert_eq!(
+            reader.recent_visible(2, None, project).unwrap(),
+            (
+                vec![(2, "reply-2".to_owned()), (4, "latest".to_owned())],
+                true
+            ),
+        );
+        assert_eq!(
+            reader.recent_visible(2, Some(2), project).unwrap(),
+            (vec![(1, "input-1".to_owned())], false),
+        );
+        fixture.ready(&reader);
+        assert_eq!(
+            reader.recent_visible(2, None, project).unwrap(),
+            (
+                vec![(2, "reply-2".to_owned()), (4, "latest".to_owned())],
+                true
+            ),
+        );
+        fs::write(
+            fixture.dir.join("bot.stream.json"),
+            br#"{"version":1,"conversationId":"bot","messageId":"latest","patch":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.reader().recent_visible(2, None, project).unwrap(),
+            (
+                vec![(1, "input-1".to_owned()), (2, "reply-2".to_owned())],
+                false
+            ),
+        );
     }
 
     #[test]

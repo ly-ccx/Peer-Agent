@@ -1152,18 +1152,21 @@ impl BotDirectory {
     }
 
     fn presented_profile(&self, mut profile: BotProfile) -> BotProfile {
-        let resolved =
-            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
-                self.conversations
-                    .read_metadata(id)
-                    .ok()
-                    .and_then(|snapshot| snapshot.metadata)
-            });
+        let resolved = self.resolve_summary_conversation(&profile);
         crate::runtime_binding::assign_resolved_active_conversation(
             &mut profile,
             resolved.as_deref(),
         );
         profile
+    }
+
+    fn resolve_summary_conversation(&self, profile: &BotProfile) -> Option<String> {
+        crate::runtime_binding::resolve_active_direct_conversation_id(profile, |id| {
+            self.conversations
+                .read_metadata(id)
+                .ok()
+                .and_then(|snapshot| snapshot.metadata)
+        })
     }
 
     fn summary_conversation_id(profile: &BotProfile) -> Option<&str> {
@@ -1570,6 +1573,36 @@ impl BotDirectory {
             &ReadConversationOptions::default(),
             true,
         )
+    }
+
+    /// Use the same owned direct thread as the live status and unread badge.
+    pub(crate) fn recent_steward_messages<T>(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+        before_seq: Option<u64>,
+        project: impl Fn(&Value) -> Option<T>,
+    ) -> Result<(Vec<(u64, T)>, bool), ProjectError> {
+        read_settling(Instant::now() + REBUILD_WAIT, || {
+            retry_version_changed(|| {
+                let snapshot = self.active_profile_snapshot(workspace_id)?;
+                let conversation = self.resolve_summary_conversation(&snapshot.profile);
+                let profile = BotProfile {
+                    agent_conversation_id: conversation.clone(),
+                    ..snapshot.profile.clone()
+                };
+                let page = self
+                    .interaction_reader(&profile)?
+                    .map(|reader| reader.recent_visible(limit, before_seq, &project))
+                    .transpose()?
+                    .unwrap_or_default();
+                if self.resolve_summary_conversation(&snapshot.profile) != conversation {
+                    return Err(StoreError::VersionChanged.into());
+                }
+                snapshot.check()?;
+                Ok(page)
+            })
+        })
     }
 
     fn read_interaction_window(
