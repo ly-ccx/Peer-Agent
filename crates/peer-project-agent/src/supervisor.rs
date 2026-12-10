@@ -5587,6 +5587,23 @@ impl SessionSupervisor {
         Ok(self.summarize(&plan))
     }
 
+    pub(crate) fn mark_expired_lease_plan_interrupted(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<bool, ProjectError> {
+        let _transition = self.transition_lock()?;
+        let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
+            return Ok(false);
+        };
+        if plan["delegationOrigin"]["phase"] != "running" {
+            return Ok(false);
+        }
+        external_worker::mark_unknown(&mut plan);
+        self.write_plan(&plan)?;
+        Ok(true)
+    }
+
     /// Startup recovery for an owned workspace: marks orphaned `open` approvals as `stale`/`expired`,
     /// reconciles scheduler queue, and runs native plan recovery on interrupted delegated plans.
     pub async fn recover_workspace(
@@ -5598,7 +5615,9 @@ impl SessionSupervisor {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
-        let _ = crate::matter::MatterService::new(&self.data_home).reclaim_expired_run_leases();
+        let matter_service = crate::matter::MatterService::new(&self.data_home);
+        let _ = matter_service.reclaim_expired_runs(self, workspace_id);
+        let _ = matter_service.reclaim_expired_run_leases();
         let at = now_iso();
         let summaries = self.list_sessions(workspace_id);
         let mut plans = Vec::new();

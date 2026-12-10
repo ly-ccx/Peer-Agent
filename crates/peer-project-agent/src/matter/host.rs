@@ -34,6 +34,49 @@ impl MatterError {
     }
 }
 
+fn wake_intent_is_due(intent: &OutboxIntent, now_ms: i64) -> bool {
+    if intent.state != "pending" {
+        return false;
+    }
+    let retry = &intent.payload["wakeRetry"];
+    if retry["exhausted"].as_bool() == Some(true) || retry["status"].as_str() == Some("exhausted") {
+        return false;
+    }
+    retry["nextAttemptMs"]
+        .as_i64()
+        .is_none_or(|next_ms| next_ms <= now_ms)
+}
+
+fn is_run_process_alive(
+    home: &Path,
+    supervisor: &SessionSupervisor,
+    scope: &str,
+    session_id: &str,
+) -> bool {
+    let Some(plan) = supervisor.find_plan_by_session(scope, session_id) else {
+        return false;
+    };
+    let Some(host_plan) = crate::host_resource_plan_from_plan(&plan) else {
+        return false;
+    };
+    let Ok(rstore) = peer_store::ExecutionResourceStore::open_existing(home) else {
+        return false;
+    };
+    rstore
+        .claims_for(&host_plan)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|claim| {
+            if claim["state"].as_str() != Some("active") {
+                return false;
+            }
+            claim["claimId"]
+                .as_str()
+                .and_then(|id| rstore.owner_status(id).ok().flatten())
+                .is_none_or(|status| status.live)
+        })
+}
+
 fn run_wait(doc: &Value, human: Option<&Value>, runs: &[Value]) -> Option<Waiting> {
     if unresolved_decision(doc) {
         let decision = &doc["needsYouDecision"];
@@ -125,7 +168,12 @@ impl MatterService {
     }
 
     pub(crate) fn has_work(&self, scope: &str) -> bool {
-        let at = crate::parse_iso_ms(&now()).unwrap_or_default().to_string();
+        let now_ms = crate::parse_iso_ms(&now()).unwrap_or_default();
+        self.has_work_at(scope, now_ms)
+    }
+
+    pub(crate) fn has_work_at(&self, scope: &str, now_ms: i64) -> bool {
+        let at = now_ms.to_string();
         if self
             .read(scope, |read| match read {
                 Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()),
@@ -137,14 +185,54 @@ impl MatterService {
         }
         self.outbox(scope).is_ok_and(|intents| {
             intents.iter().any(|intent| {
-                intent.state == "pending" && intent.kind != "memory_delivery_candidate"
-                    || intent.kind == "dispatch_run"
-                        && matches!(intent.state.as_str(), "dispatched" | "unknown")
-                        && self
-                            .rejected_initial_dispatch(scope, intent)
-                            .unwrap_or(false)
+                if intent.kind == "wake_matter_thread" {
+                    wake_intent_is_due(intent, now_ms)
+                } else {
+                    intent.state == "pending" && intent.kind != "memory_delivery_candidate"
+                        || intent.kind == "dispatch_run"
+                            && matches!(intent.state.as_str(), "dispatched" | "unknown")
+                            && self
+                                .rejected_initial_dispatch(scope, intent)
+                                .unwrap_or(false)
+                }
             })
         })
+    }
+
+    pub(crate) fn reclaim_expired_runs(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+    ) -> Result<usize> {
+        let now_iso = now();
+        let now_ms = crate::parse_iso_ms(&now_iso).unwrap_or_default();
+        self.reclaim_expired_runs_at(supervisor, scope, now_ms, &now_iso)
+    }
+
+    pub(crate) fn reclaim_expired_runs_at(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+        now_ms: i64,
+        ended_at: &str,
+    ) -> Result<usize> {
+        if !self
+            .home
+            .join(peer_store::matter::MATTER_DATABASE)
+            .is_file()
+        {
+            return Ok(0);
+        }
+        let reclaimed = self.store.reclaim_expired_run_leases_with_filter(
+            Some(scope),
+            now_ms,
+            ended_at,
+            |lease| is_run_process_alive(&self.home, supervisor, scope, &lease.run_id),
+        )?;
+        for lease in &reclaimed {
+            let _ = supervisor.mark_expired_lease_plan_interrupted(scope, &lease.run_id);
+        }
+        Ok(reclaimed.len())
     }
 
     pub(crate) fn pump(
@@ -153,6 +241,7 @@ impl MatterService {
         scope: &str,
         main: &str,
     ) -> Result<Vec<Value>> {
+        let _ = self.reclaim_expired_runs(supervisor, scope)?;
         let intents = self.outbox(scope)?;
         let mut changed = Vec::new();
         for intent in &intents {
@@ -509,11 +598,30 @@ impl MatterService {
                 let accepted = run["acceptance"]["acceptedAt"].is_string()
                     && run["acceptance"] != old["acceptance"];
                 let settled = run["state"] == "settled"
-                    && (old["state"] != "settled" || run["resultRevision"] != old["resultRevision"]
+                    && (old["state"] != "settled"
+                        || run["resultRevision"] != old["resultRevision"]
                         || run["hostStatus"] != old["hostStatus"]);
                 let gate_changed = run["state"] != old["state"]
-                    && ["waiting", "blocked", "unknown"].contains(&old["state"].as_str().unwrap_or_default());
-                let kind = if accepted { "run_accepted" } else if settled { "run_settled" } else { "status_changed" };
+                    && ["waiting", "blocked", "unknown"]
+                        .contains(&old["state"].as_str().unwrap_or_default());
+                let run_degraded = (run["state"] != old["state"]
+                    || run["hostStatus"] != old["hostStatus"])
+                    && matches!(
+                        old["state"].as_str(),
+                        Some("running" | "queued" | "stopping")
+                    )
+                    && (matches!(run["state"].as_str(), Some("unknown" | "blocked"))
+                        || matches!(
+                            run["hostStatus"].as_str(),
+                            Some("interrupted" | "awaiting_outcome" | "blocked")
+                        ));
+                let kind = if accepted {
+                    "run_accepted"
+                } else if settled {
+                    "run_settled"
+                } else {
+                    "status_changed"
+                };
                 let updated = op.record(tx, &doc, kind, "", run.clone())?;
                 let live = tx.runs(id, 0, 100, true)?;
                 let human_run = live.iter().find(|run| {
@@ -546,7 +654,18 @@ impl MatterService {
                         set_state(&mut doc, Status::Pending, None)?;
                     }
                 }
-                if (accepted || settled || gate_changed) && require_active(&doc).is_ok() {
+                if (accepted || settled || gate_changed || run_degraded)
+                    && require_active(&doc).is_ok()
+                {
+                    let wake_kind = if accepted {
+                        "matter_run_accepted"
+                    } else if settled {
+                        "session_ended"
+                    } else if run_degraded {
+                        "matter_run_interrupted"
+                    } else {
+                        "matter_run_gate_settled"
+                    };
                     tx.enqueue(
                         id,
                         &updated.activity_id,
@@ -554,7 +673,7 @@ impl MatterService {
                         &json!({
                             "sessionId":summary.session_id, "followUpEpoch":epoch,
                             "status":summary.status,
-                            "wakeKind": if accepted { "matter_run_accepted" } else if settled { "session_ended" } else { "matter_run_gate_settled" },
+                            "wakeKind": wake_kind,
                             "resultRevision":run["resultRevision"],
                             "acceptance":run["acceptance"],
                         }),
@@ -626,6 +745,72 @@ impl MatterService {
         })
     }
 
+    pub(crate) fn notify_verification_timeout(&self, scope: &str, plan: &Value) -> Result<bool> {
+        let origin = &plan["delegationOrigin"];
+        let Some(matter_id) = origin["matterId"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(false);
+        };
+        let Some(session_id) = origin["sessionId"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(false);
+        };
+        let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
+        let verifier_run_id = plan["runner"]["verifierRuns"]
+            .as_array()
+            .and_then(|runs| runs.last())
+            .and_then(|run| run["verifierRunId"].as_str())
+            .unwrap_or("timeout");
+        let operation = format!("verification-timeout:{session_id}:{epoch}:{verifier_run_id}");
+        let op = Operation {
+            scope,
+            id: &operation,
+            actor: Actor::Host,
+            memory_refs: &[],
+        };
+        let commit = self.mutate(
+            &op,
+            &json!([matter_id, session_id, epoch, verifier_run_id]),
+            |tx| {
+                let mut doc = tx.get(matter_id)?;
+                let versions = current_versions(&doc);
+                if let Ok(mut run) = tx.run(matter_id, session_id, epoch) {
+                    run["hostStatus"] = json!("verification_failed");
+                    if run["endedAt"].is_null() {
+                        run["endedAt"] = plan["updatedAt"].clone();
+                    }
+                    tx.link_run(matter_id, session_id, epoch, &run)?;
+                }
+                let payload = json!({
+                    "sessionId": session_id,
+                    "followUpEpoch": epoch,
+                    "status": "verification_failed",
+                    "error": "verifier_timeout",
+                    "recommendedNextAction": "reverify_or_confirm_manually",
+                    "verificationReport": plan["verificationReport"],
+                });
+                let activity = op.record(tx, &doc, "status_changed", "", payload.clone())?;
+                if require_active(&doc).is_ok() {
+                    tx.enqueue(
+                        matter_id,
+                        &activity.activity_id,
+                        "wake_matter_thread",
+                        &json!({
+                            "sessionId": session_id,
+                            "followUpEpoch": epoch,
+                            "status": "verification_failed",
+                            "wakeKind": "verification_timeout",
+                            "error": "verifier_timeout",
+                            "recommendedNextAction": "reverify_or_confirm_manually",
+                        }),
+                    )?;
+                }
+                bump(&mut doc, true);
+                tx.replace(matter_id, versions, &doc)?;
+                Ok(receipt(&doc, &activity))
+            },
+        )?;
+        Ok(!commit.replay)
+    }
+
     pub(super) fn finish_cancellation(&self, scope: &str, id: &str) -> Result<Option<Value>> {
         let operation = format!("cancel-settled:{id}");
         let op = Operation {
@@ -656,14 +841,38 @@ impl MatterService {
     }
 
     pub(crate) fn wake_events(&self, scope: &str) -> Result<Vec<Value>> {
+        let now_ms = crate::parse_iso_ms(&now()).unwrap_or_default();
+        self.wake_events_at(scope, now_ms)
+    }
+
+    pub(crate) fn wake_events_at(&self, scope: &str, now_ms: i64) -> Result<Vec<Value>> {
         Ok(self.outbox(scope)?.into_iter().filter(|intent| {
-            intent.kind == "wake_matter_thread" && intent.state == "pending"
+            intent.kind == "wake_matter_thread" && wake_intent_is_due(intent, now_ms)
         }).map(|intent| json!({
             "eventId":format!("matter-wake-{}", intent.activity_id),
             "matterOutboxId":intent.id,"targetConversationId":intent.matter_id,
             "kind":intent.payload["wakeKind"].as_str().unwrap_or("matter_updated"),
             "workspaceId":scope, "sessionId":intent.payload["sessionId"],"payload":intent.payload
         })).collect())
+    }
+
+    pub fn record_wake_failure(
+        &self,
+        scope: &str,
+        events: &[Value],
+        now_ms: i64,
+        reason: &str,
+    ) -> Result<usize> {
+        let ids: Vec<i64> = events
+            .iter()
+            .filter_map(|event| event["matterOutboxId"].as_i64())
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        Ok(self
+            .store
+            .record_wake_outbox_failure(scope, &ids, now_ms, reason)?)
     }
 
     pub(crate) fn reconcile_wake_receipts(
@@ -1165,5 +1374,360 @@ mod fair_delivery_tests {
             .unwrap();
         let pending:i64=db.query_row("SELECT count(*) FROM matter_outbox WHERE kind='memory_delivery_candidate' AND state='pending'",[],|r|r.get(0)).unwrap();
         assert_eq!(pending, 120);
+    }
+
+    #[test]
+    fn expired_run_lease_reclaims_zombie_running_run_stops_timer_and_wakes_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("LeaseBot"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main = profile.agent_conversation_id.as_deref().unwrap();
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create-lease-matter",
+                Brief {
+                    title: "Lease expiry recovery".into(),
+                    goal: "Ensure crashed worker stops showing Working".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Recover cleanly".into()),
+                },
+            )
+            .unwrap();
+        let matter = matter_id(&opened.receipt).unwrap();
+        let session_id = "run-expired-1";
+        let plan_id = "plan-expired-1";
+        let started_at = "2026-12-10T01:00:00.000Z";
+        let plan = json!({
+            "planId": plan_id,
+            "title": "Worker run",
+            "status": "executing",
+            "createdAt": started_at,
+            "updatedAt": started_at,
+            "tasks": [],
+            "runner": { "status": "running" },
+            "delegationOrigin": {
+                "workspaceId": scope,
+                "sessionId": session_id,
+                "parentConversationId": main,
+                "phase": "running",
+                "matterId": matter,
+                "matterExecutionMode": "write",
+                "matterBriefRevision": 1,
+                "followUpEpoch": 0,
+            }
+        });
+        host.supervisor().save_plan_json(&plan).unwrap();
+        let running_run = json!({
+            "sessionId": session_id,
+            "followUpEpoch": 0,
+            "workspaceId": scope,
+            "planId": plan_id,
+            "role": "worker",
+            "executionMode": "write",
+            "state": "running",
+            "hostStatus": "running",
+            "startedAt": started_at,
+            "endedAt": null,
+            "git": { "isolation": "worktree" },
+            "briefRevision": 1,
+        });
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                let mut doc = tx.get(matter)?;
+                let versions = current_versions(&doc);
+                set_state(&mut doc, Status::InProgress, None)?;
+                doc["activeRunId"] = json!(session_id);
+                bump(&mut doc, true);
+                tx.replace(matter, versions, &doc)?;
+                tx.link_run(matter, session_id, 0, &running_run)?;
+                Ok(())
+            })
+            .unwrap();
+        let start_ms = 1_765_328_400_000_i64;
+        let lease = service
+            .store
+            .acquire_run_lease(scope, matter, session_id, start_ms)
+            .unwrap();
+        assert_eq!(lease.state, "active");
+
+        // Before TTL expires, nothing is reclaimed.
+        assert_eq!(
+            service
+                .reclaim_expired_runs_at(
+                    host.supervisor(),
+                    scope,
+                    start_ms + 30_000,
+                    "2026-12-10T01:00:30.000Z",
+                )
+                .unwrap(),
+            0
+        );
+
+        // After TTL expires with no live OS process, lease + run + plan exit running and wake parent.
+        let ended_at = "2026-12-10T01:02:00.000Z";
+        assert_eq!(
+            service
+                .reclaim_expired_runs_at(host.supervisor(), scope, start_ms + 120_000, ended_at)
+                .unwrap(),
+            1
+        );
+        let detail = service.get(scope, matter, &DetailPage::default()).unwrap();
+        assert!(
+            detail["matter"]["activeRunId"].is_null(),
+            "expired run lease must clear stale activeRunId, got {}",
+            detail["matter"]["activeRunId"]
+        );
+        let run = &detail["runs"][0];
+        assert_eq!(run["state"], "unknown");
+        assert_eq!(run["hostStatus"], "interrupted");
+        assert_eq!(run["endedAt"], ended_at);
+
+        let (lifecycle, _) = peer_protocol::project_matter::derive_matter_lifecycle(
+            &detail["matter"],
+            detail["runs"].as_array().unwrap(),
+            &[],
+        );
+        assert_ne!(
+            lifecycle,
+            peer_protocol::project_matter::MatterLifecycleState::Working
+        );
+
+        let events = service
+            .store
+            .list_matter_events(scope, matter, 0, 20)
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|ev| ev.run_id.as_deref() == Some(session_id) && ev.kind == "progress")
+        );
+
+        let wakes = service.wake_events(scope).unwrap();
+        assert!(
+            wakes
+                .iter()
+                .any(|ev| ev["kind"] == "worker_lease_expired" && ev["sessionId"] == session_id),
+            "expected worker_lease_expired wake, got {wakes:?}"
+        );
+
+        // Subsequent pump must not revert the run back to running.
+        service.pump(host.supervisor(), scope, main).unwrap();
+        let after_pump = service.get(scope, matter, &DetailPage::default()).unwrap();
+        assert_eq!(after_pump["runs"][0]["state"], "unknown");
+        assert!(after_pump["runs"][0]["endedAt"].is_string());
+    }
+
+    #[test]
+    fn wake_matter_thread_outbox_uses_bounded_backoff_and_stops_after_exhaustion() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, _profile) = host
+            .bind_workspace(workspace.path(), Some("BackoffBot"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create-backoff",
+                Brief {
+                    title: "Bounded wake backoff".into(),
+                    goal: "Stop infinite wake storms".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Back off 15s -> 60s -> exhausted".into()),
+                },
+            )
+            .unwrap();
+        let matter = matter_id(&opened.receipt).unwrap();
+        let at = "2026-12-10T02:00:00.000Z";
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                tx.activity(
+                    matter,
+                    &mut peer_store::matter::Activity {
+                        activity_id: "act-wake-1".into(),
+                        seq: 0,
+                        kind: "status_changed".into(),
+                        actor_kind: "host".into(),
+                        body: String::new(),
+                        payload: json!({}),
+                        operation_id: "op-wake-1".into(),
+                        created_at: at.into(),
+                    },
+                )?;
+                tx.enqueue(
+                    matter,
+                    "act-wake-1",
+                    "wake_matter_thread",
+                    &json!({"sessionId":"sess-1","wakeKind":"session_ended"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let t0 = 1_765_332_000_000_i64;
+        // Attempt 0: immediately due.
+        assert!(service.has_work_at(scope, t0));
+        let due0 = service.wake_events_at(scope, t0).unwrap();
+        assert_eq!(due0.len(), 1);
+
+        // Failure 1 -> 15s backoff.
+        assert_eq!(
+            service
+                .record_wake_failure(scope, &due0, t0, "model_unavailable")
+                .unwrap(),
+            1
+        );
+        assert!(!service.has_work_at(scope, t0 + 14_999));
+        assert!(
+            service
+                .wake_events_at(scope, t0 + 14_999)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(service.has_work_at(scope, t0 + 15_000));
+        let due1 = service.wake_events_at(scope, t0 + 15_000).unwrap();
+        assert_eq!(due1.len(), 1);
+
+        // Failure 2 -> 60s backoff.
+        let t1 = t0 + 15_000;
+        assert_eq!(
+            service
+                .record_wake_failure(scope, &due1, t1, "model_unavailable")
+                .unwrap(),
+            1
+        );
+        assert!(!service.has_work_at(scope, t1 + 59_999));
+        assert!(
+            service
+                .wake_events_at(scope, t1 + 59_999)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(service.has_work_at(scope, t1 + 60_000));
+        let due2 = service.wake_events_at(scope, t1 + 60_000).unwrap();
+        assert_eq!(due2.len(), 1);
+
+        // Failure 3 -> exhausted, no more retries ever.
+        let t2 = t1 + 60_000;
+        assert_eq!(
+            service
+                .record_wake_failure(scope, &due2, t2, "model_unavailable")
+                .unwrap(),
+            1
+        );
+        assert!(!service.has_work_at(scope, t2 + 10_000_000));
+        assert!(
+            service
+                .wake_events_at(scope, t2 + 10_000_000)
+                .unwrap()
+                .is_empty()
+        );
+        let intents = service.outbox(scope).unwrap();
+        let intent = intents
+            .iter()
+            .find(|i| i.activity_id == "act-wake-1")
+            .unwrap();
+        assert_eq!(intent.payload["wakeRetry"]["attempts"], 3);
+        assert_eq!(intent.payload["wakeRetry"]["exhausted"], true);
+        assert_eq!(intent.payload["wakeRetry"]["status"], "exhausted");
+    }
+
+    #[test]
+    fn reconcile_runs_emits_wake_when_running_worker_transitions_to_unknown() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("TransitionBot"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main = profile.agent_conversation_id.as_deref().unwrap();
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create-transition",
+                Brief {
+                    title: "Abnormal transition wake".into(),
+                    goal: "Notify parent when worker crashes into unknown".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Emit wake_matter_thread".into()),
+                },
+            )
+            .unwrap();
+        let matter = matter_id(&opened.receipt).unwrap();
+        let session_id = "run-crash-1";
+        let plan_id = "plan-crash-1";
+        let t0 = "2026-12-10T03:00:00.000Z";
+        let t1 = "2026-12-10T03:05:00.000Z";
+        let running_run = json!({
+            "sessionId": session_id,
+            "followUpEpoch": 0,
+            "workspaceId": scope,
+            "planId": plan_id,
+            "role": "worker",
+            "executionMode": "write",
+            "state": "running",
+            "hostStatus": "running",
+            "startedAt": t0,
+            "endedAt": null,
+            "git": { "isolation": "worktree" },
+            "briefRevision": 1,
+        });
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                tx.link_run(matter, session_id, 0, &running_run)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Plan transitions to awaiting_outcome / unknown.
+        let crashed_plan = json!({
+            "planId": plan_id,
+            "title": "Crashed worker",
+            "status": "paused",
+            "createdAt": t0,
+            "updatedAt": t1,
+            "tasks": [],
+            "runner": {
+                "status": "blocked",
+                "blockedReason": "execution_outcome_unknown",
+            },
+            "delegationOrigin": {
+                "workspaceId": scope,
+                "sessionId": session_id,
+                "parentConversationId": main,
+                "phase": "awaiting_outcome",
+                "runtimeOutcome": "unknown",
+                "matterId": matter,
+                "matterExecutionMode": "write",
+                "matterBriefRevision": 1,
+                "followUpEpoch": 0,
+            }
+        });
+        host.supervisor().save_plan_json(&crashed_plan).unwrap();
+
+        service.pump(host.supervisor(), scope, main).unwrap();
+        let detail = service.get(scope, matter, &DetailPage::default()).unwrap();
+        assert_eq!(detail["runs"][0]["state"], "unknown");
+        assert_eq!(detail["runs"][0]["endedAt"], t1);
+        let wakes = service.wake_events(scope).unwrap();
+        assert!(
+            wakes
+                .iter()
+                .any(|ev| ev["kind"] == "matter_run_interrupted" && ev["sessionId"] == session_id),
+            "expected matter_run_interrupted wake, got {wakes:?}"
+        );
     }
 }

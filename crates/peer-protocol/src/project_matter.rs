@@ -275,14 +275,32 @@ pub fn derive_matter_lifecycle(
     (MatterLifecycleState::Queued, None)
 }
 
-/// `failed`, `verification_failed`, and `blocked` are terminal for the latest run.
+/// Non-running states for the latest run must never project as `Working`.
 fn run_stopped(run: &serde_json::Value) -> bool {
     matches!(
         run["hostStatus"].as_str(),
-        Some("failed" | "verification_failed" | "blocked")
+        Some(
+            "failed"
+                | "verification_failed"
+                | "blocked"
+                | "unknown"
+                | "interrupted"
+                | "awaiting_outcome"
+                | "paused"
+                | "cancelled"
+        )
     ) || matches!(
         run["state"].as_str(),
-        Some("failed" | "verification_failed" | "blocked")
+        Some(
+            "failed"
+                | "verification_failed"
+                | "blocked"
+                | "unknown"
+                | "interrupted"
+                | "awaiting_outcome"
+                | "paused"
+                | "cancelled"
+        )
     )
 }
 
@@ -398,13 +416,40 @@ mod lifecycle_tests {
             derive_matter_lifecycle(&pending, &[], &[]),
             (MatterLifecycleState::Queued, None)
         );
-        for host_status in ["failed", "verification_failed", "blocked"] {
+        for host_status in [
+            "failed",
+            "verification_failed",
+            "blocked",
+            "unknown",
+            "interrupted",
+            "awaiting_outcome",
+            "paused",
+            "cancelled",
+        ] {
             let stopped = derive_matter_lifecycle(
                 &json!({"status":"in_progress"}),
                 &[json!({"hostStatus": host_status, "state": "settled"})],
                 &[],
             );
             assert_ne!(stopped.0, MatterLifecycleState::Working, "{host_status}");
+            assert_eq!(stopped, (MatterLifecycleState::WaitingInput, None));
+        }
+        for run_state in [
+            "failed",
+            "verification_failed",
+            "blocked",
+            "unknown",
+            "interrupted",
+            "awaiting_outcome",
+            "paused",
+            "cancelled",
+        ] {
+            let stopped = derive_matter_lifecycle(
+                &json!({"status":"in_progress"}),
+                &[json!({"state": run_state})],
+                &[],
+            );
+            assert_ne!(stopped.0, MatterLifecycleState::Working, "{run_state}");
             assert_eq!(stopped, (MatterLifecycleState::WaitingInput, None));
         }
         assert_eq!(

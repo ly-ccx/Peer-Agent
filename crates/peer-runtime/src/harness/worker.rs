@@ -54,7 +54,19 @@ pub enum WorkerBridge {
 impl WorkerBridge {
     pub fn new(kind: RuntimeKind) -> Result<Self, &'static str> {
         match kind {
-            RuntimeKind::Codex => Ok(Self::Codex(CodexApprovalBridge::default())),
+            RuntimeKind::Codex => Ok(Self::Codex(CodexApprovalBridge::for_worker(None))),
+            RuntimeKind::ClaudeCode => Ok(Self::Claude(ClaudeApprovalBridge::default())),
+            RuntimeKind::Acp => Ok(Self::Acp(AcpApprovalBridge::worker())),
+            RuntimeKind::Peer => Err("runtime_instance_manifest_mismatch"),
+        }
+    }
+
+    pub fn with_access(
+        kind: RuntimeKind,
+        level: peer_protocol::LocalAccessLevel,
+    ) -> Result<Self, &'static str> {
+        match kind {
+            RuntimeKind::Codex => Ok(Self::Codex(CodexApprovalBridge::for_worker(Some(level)))),
             RuntimeKind::ClaudeCode => Ok(Self::Claude(ClaudeApprovalBridge::default())),
             RuntimeKind::Acp => Ok(Self::Acp(AcpApprovalBridge::worker())),
             RuntimeKind::Peer => Err("runtime_instance_manifest_mismatch"),
@@ -210,7 +222,8 @@ impl WorkerTransport<'_> {
         }
         .await;
         revoke_managed_launch();
-        lease.finish(false).await?;
+        let reusable = codex_lease_reusable(&run);
+        lease.finish(reusable).await?;
         run
     }
 
@@ -230,7 +243,7 @@ impl WorkerTransport<'_> {
     async fn claude(
         &self,
         bridge: &ClaudeApprovalBridge,
-        episode: WorkerEpisode<'_, '_>,
+        mut episode: WorkerEpisode<'_, '_>,
     ) -> Result<WorkerCompletion, &'static str> {
         let mut driver = tokio::select! {
             _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
@@ -257,6 +270,7 @@ impl WorkerTransport<'_> {
         if let Ok(mut slot) = self.external_session.lock() {
             *slot = Some(driver.session_id().to_owned());
         }
+        apply_claude_binding(&mut episode.identity, self.binding);
         let mut observe = |event| match event {
             ClaudeObservation::Text(text) => (episode.observe)(WorkerObservation::Text(text)),
             ClaudeObservation::Thinking { text, .. } => {
@@ -339,7 +353,10 @@ impl WorkerTransport<'_> {
             let opened = driver
                 .open(
                     self.resume.as_deref(),
-                    episode.identity.model.as_deref(),
+                    self.binding
+                        .model
+                        .as_deref()
+                        .or(episode.identity.model.as_deref()),
                     self.binding
                         .effort
                         .as_deref()
@@ -398,7 +415,8 @@ impl WorkerTransport<'_> {
         }
         .await;
         revoke_managed_launch();
-        lease.finish(false).await?;
+        let reusable = codex_lease_reusable(&run);
+        lease.finish(reusable).await?;
         run
     }
 
@@ -416,9 +434,39 @@ impl WorkerTransport<'_> {
     }
 }
 
+pub(crate) fn codex_lease_reusable(result: &Result<WorkerCompletion, &'static str>) -> bool {
+    matches!(result, Ok(WorkerCompletion::Completed))
+}
+
+pub(crate) fn apply_claude_binding(identity: &mut RuntimeFrozenIdentity, binding: &RuntimeBinding) {
+    if let Some(model) = binding
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        identity.model = Some(model.to_owned());
+    }
+    if let Some(effort) = binding
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        identity.effort = Some(effort.to_owned());
+    }
+}
+
 #[cfg(test)]
 mod resume_tests {
-    use super::codex_open_resume;
+    use super::{
+        WorkerBridge, WorkerCompletion, apply_claude_binding, codex_lease_reusable,
+        codex_open_resume,
+    };
+    use peer_protocol::{
+        LocalAccessLevel,
+        runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind},
+    };
 
     #[test]
     fn external_session_resumes_until_it_is_dead_or_unknown() {
@@ -436,5 +484,48 @@ mod resume_tests {
             codex_open_resume(Some("thread-1"), true, false),
             Err("unknown_outcome")
         );
+    }
+
+    #[test]
+    fn codex_lease_is_reusable_only_after_clean_completion() {
+        assert!(codex_lease_reusable(&Ok(WorkerCompletion::Completed)));
+        assert!(!codex_lease_reusable(&Ok(WorkerCompletion::Failed)));
+        assert!(!codex_lease_reusable(&Ok(WorkerCompletion::Cancelled)));
+        assert!(!codex_lease_reusable(&Err("runtime_disconnected")));
+    }
+
+    #[test]
+    fn claude_worker_binding_propagates_model_and_effort() {
+        let mut identity = RuntimeFrozenIdentity {
+            run_runtime_kind: RuntimeKind::ClaudeCode,
+            runtime_instance_id: "local:claude_code".into(),
+            manifest_id: None,
+            instance_config_fingerprint: None,
+            model_provider_id: None,
+            model: None,
+            effort: None,
+            profile_revision: None,
+            account_scope: None,
+            account_usage_revision: None,
+            worktree_id: None,
+            run_id: "run-1".into(),
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+        };
+        let binding = RuntimeBinding {
+            kind: RuntimeKind::ClaudeCode,
+            model: Some("claude-sonnet-4-5".into()),
+            effort: Some("high".into()),
+            ..RuntimeBinding::default()
+        };
+        apply_claude_binding(&mut identity, &binding);
+        assert_eq!(identity.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(identity.effort.as_deref(), Some("high"));
+
+        let bridge =
+            WorkerBridge::with_access(RuntimeKind::Codex, LocalAccessLevel::FullLocal).unwrap();
+        let (caps, _) = bridge.projection();
+        assert!(caps.iter().any(|cap| cap == "local.shell.exec"));
+        assert!(caps.iter().any(|cap| cap == "local.file.edit"));
     }
 }
