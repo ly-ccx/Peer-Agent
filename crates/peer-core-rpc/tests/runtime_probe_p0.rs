@@ -83,6 +83,28 @@ async fn save_instance(client: &mut Client, binary: &Path) {
 
 const INSTANCE: &str = "codex-fixture";
 
+#[tokio::test]
+async fn authenticated_catalog_can_arrive_after_the_old_probe_deadline() {
+    let data = tempfile::tempdir().unwrap();
+    let (mut client, cancel, handle) = server(data.path()).await;
+    let bin = data.path().join("cold-catalog");
+    let script = include_str!("fixtures/codex-direct.py").replace(
+        "    elif method == \"model/list\":\n",
+        "    elif method == \"model/list\":\n        __import__('time').sleep(0.4)\n",
+    );
+    write_executable(&bin, &script);
+    save_instance(&mut client, &bin).await;
+    let reply = client
+        .call("runtime.instances.probe", json!({"instanceId": INSTANCE}))
+        .await;
+    let probe = &reply["probes"][0];
+    assert_eq!(probe["admitted"], true, "{probe}");
+    assert_eq!(probe["routingModels"][0]["id"], "gpt-5.5", "{probe}");
+    assert!(probe["routingModels"][0]["reasoningEffortLevels"].is_array());
+    cancel.cancel();
+    handle.await.unwrap().unwrap();
+}
+
 async fn burst(client: &mut Client, method: &str, params: Value) -> Vec<Value> {
     for id in 1..=12 {
         client.send(id, method, params.clone()).await;
@@ -160,7 +182,7 @@ async fn configured_probe_and_profile_denial_preserve_version_and_catalog_failur
     let bin = data.path().join("forge-private-path");
     let catalog = include_str!("fixtures/codex-direct.py").replace(
         "    elif method == \"model/list\":\n",
-        "    elif method == \"model/list\":\n        __import__('time').sleep(1)\n",
+        "    elif method == \"model/list\":\n        __import__('time').sleep(5)\n",
     );
     for (script, stage, code, top_code) in [
         (

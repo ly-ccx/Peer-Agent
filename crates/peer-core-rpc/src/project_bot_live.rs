@@ -751,9 +751,9 @@ pub async fn handle_rebind_folder(ctx: &ServerContext, params: Value) -> Result<
 
 fn submit_input_error_code(code: &'static str) -> &'static str {
     match code {
-        "RUNTIME_ATTACHMENT_UNSUPPORTED" | "runtime_attachment_unsupported" => {
-            "RUNTIME_ATTACHMENT_UNSUPPORTED"
-        }
+        "RUNTIME_ATTACHMENT_UNSUPPORTED"
+        | "runtime_attachment_unsupported"
+        | "CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED" => "RUNTIME_ATTACHMENT_UNSUPPORTED",
         "EMPTY_INPUT"
         | "INPUT_TOO_LARGE"
         | "INVALID_INPUT_ID"
@@ -1025,10 +1025,10 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                 // identity. Keep the caller's receipt uncertain and retryable.
                 return Ok(ok_fail("INPUT_QUEUE_UNAVAILABLE"));
             }
-            if err.code.starts_with("CONVERSATION_") || err.code.starts_with("HANDOFF_") {
+            let code = submit_input_error_code(err.code);
+            if code.starts_with("CONVERSATION_") || code.starts_with("HANDOFF_") {
                 return Ok(conversation_runtime_error(err));
             }
-            let code = submit_input_error_code(err.code);
             return Ok(json!({
                 "ok": false,
                 "code": code,
@@ -2478,6 +2478,10 @@ mod tests {
         }
         assert_eq!(
             submit_input_error_code("runtime_attachment_unsupported"),
+            "RUNTIME_ATTACHMENT_UNSUPPORTED"
+        );
+        assert_eq!(
+            submit_input_error_code("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED"),
             "RUNTIME_ATTACHMENT_UNSUPPORTED"
         );
         assert_eq!(

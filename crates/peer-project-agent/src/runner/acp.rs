@@ -32,8 +32,11 @@ impl ProjectAgentRunner {
             .read_metadata(opts.conversation_id)?
             .metadata
             .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if !crate::runtime_binding::direct_conversation_owned(&profile, opts.conversation_id, &meta)
-        {
+        if !crate::runtime_binding::external_conversation_owned(
+            &profile,
+            opts.conversation_id,
+            &meta,
+        ) {
             return Err(ProjectError::code("runtime_scope_mismatch"));
         }
         let workspace = opts

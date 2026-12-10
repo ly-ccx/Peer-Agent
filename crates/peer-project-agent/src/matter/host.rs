@@ -659,6 +659,8 @@ impl MatterService {
                 {
                     let wake_kind = if accepted {
                         "matter_run_accepted"
+                    } else if settled && plan["verificationReport"]["error"] == "verifier_timeout" {
+                        "verification_timeout"
                     } else if settled {
                         "session_ended"
                     } else if run_degraded {

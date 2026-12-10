@@ -1304,6 +1304,54 @@ mod tests {
     }
 
     #[test]
+    fn matter_wake_and_input_inherit_the_active_thread_runtime() {
+        let (data, _workspace, host, profile) = bind();
+        let scope = &profile.workspace_id;
+        let main = profile.agent_conversation_id.as_deref().unwrap();
+        let mut codex = install(data.path(), None);
+        codex.model = Some("gpt-5.5".into());
+        codex.effort = Some("high".into());
+        host.set_direct_thread_runtime(scope, Some(main), &codex)
+            .unwrap();
+        let item = MatterService::new(data.path())
+            .create_user(
+                scope,
+                "prepare-matter",
+                serde_json::from_value(json!({
+                    "title": "External wake",
+                    "goal": "Keep the selected model in the scoped Matter thread",
+                    "doneMeans": "Wake and follow-up share a runtime",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let matter = item.receipt["matterId"].as_str().unwrap();
+        host.ensure_matter_thread(scope, matter).unwrap();
+        let metadata = host
+            .conversations
+            .read_metadata(matter)
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert!(crate::runtime_binding::external_conversation_owned(
+            &profile, matter, &metadata
+        ));
+        let mut foreign = metadata;
+        foreign["parentConversationId"] = json!("another-bot");
+        assert!(!crate::runtime_binding::external_conversation_owned(
+            &profile, matter, &foreign
+        ));
+        let selected = host
+            .resolve_conversation_runtime_selection(scope, matter)
+            .unwrap();
+        assert_eq!(selected.binding, codex);
+        let queued = host
+            .submit_matter_input(&input(scope, "matter-follow", "Follow up"), matter)
+            .unwrap();
+        assert_eq!(queued.runtime_override, Some(codex));
+    }
+
+    #[test]
     fn two_hosts_can_switch_the_same_thread_in_place_without_locking_out_other_engines() {
         let (data, _directory, host, profile) = bind();
         let second = NativeProjectHost::new(data.path(), "test", Some(1)).unwrap();

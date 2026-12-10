@@ -304,6 +304,23 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
         fs::read_to_string(workspace.join("allow.txt")).unwrap(),
         "approved file body"
     );
+    let executed = peer_store::ConversationStore::new(&data)
+        .read_execution_history(conversation)
+        .unwrap();
+    let turn = executed
+        .history
+        .messages
+        .iter()
+        .find(|row| row["id"] == live["turnId"] && row["kind"] == "agent_turn")
+        .unwrap();
+    let write = &turn["rounds"][0]["toolCalls"][0];
+    assert_eq!(write["name"], "claude.Write");
+    assert_eq!(
+        write["input"]["file_path"],
+        json!(workspace.join("allow.txt"))
+    );
+    assert_eq!(write["result"]["status"], "success");
+    assert!(write["durationMs"].is_u64());
     let first = trace(&workspace, "allow");
     assert_eq!(first["config"], json!(a));
     assert_cleanup(&first);

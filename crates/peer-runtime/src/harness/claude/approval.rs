@@ -131,6 +131,11 @@ impl ClaudeApprovalBridge {
                         } else {
                             EffectOutcome::failed("claude_tool_failed")
                         });
+                        observe(ClaudeObservation::ToolResult {
+                            id: observed,
+                            name,
+                            succeeded,
+                        });
                         return Ok(true);
                     }
                     ClaudeObservation::Approval(other) => {
