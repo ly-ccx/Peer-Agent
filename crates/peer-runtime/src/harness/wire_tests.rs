@@ -966,3 +966,212 @@ for raw in sys.stdin:
     );
     assert!(passed_args.windows(2).any(|w| w == ["--effort", "high"]));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_hook_admits_workspace_discovery_tools_and_full_access_safe_bash() {
+    use super::RuntimePermissionTranslator;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("data-home");
+    let ws = root.join("workspace");
+    let src = ws.join("src");
+    let ssh = ws.join(".ssh");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&ssh).unwrap();
+    fs::write(src.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(ssh.join("id_rsa"), "private").unwrap();
+    let outside = root.join("outside-dir");
+    fs::create_dir_all(&outside).unwrap();
+
+    let script = install(
+        &home,
+        "claude-hook-parity",
+        r#"#!/usr/bin/env python3
+import http.client, json, os, sys
+
+args = sys.argv[1:]
+sid = args[args.index("--session-id") + 1]
+port = int(os.environ["PEER_CLAUDE_HOOK_PORT"])
+token = os.environ["PEER_CLAUDE_HOOK_TOKEN"]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def call_hook(tool_use_id, tool_name, tool_input):
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": sid,
+        "cwd": os.getcwd(),
+        "tool_use_id": tool_use_id,
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+    }
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("POST", "/pre-tool-use", json.dumps(event), {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    })
+    resp = conn.getresponse()
+    body = json.loads(resp.read().decode("utf-8"))
+    conn.close()
+    return body["hookSpecificOutput"]["permissionDecision"]
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        send({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}},
+        })
+        continue
+    if msg.get("type") == "user":
+        cases = json.loads(msg["message"]["content"])
+        send({"type": "system", "subtype": "init", "session_id": sid, "model": "claude-sonnet-4-6"})
+        blocks = [
+            {"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["input"]}
+            for c in cases
+        ]
+        send({"type": "assistant", "session_id": sid, "message": {"id": "m1", "content": blocks}})
+        decisions = {}
+        results = []
+        for c in cases:
+            dec = call_hook(c["id"], c["name"], c["input"])
+            decisions[c["id"]] = dec
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": c["id"],
+                "is_error": dec != "allow",
+                "content": dec,
+            })
+        send({"type": "user", "session_id": sid, "message": {"content": results}})
+        send({
+            "type": "result",
+            "session_id": sid,
+            "subtype": "success",
+            "is_error": False,
+            "result": json.dumps(decisions),
+        })
+        sys.exit(0)
+"#,
+    );
+
+    let manifest = crate::manifest::ManifestCatalog::get("claude_code").unwrap();
+    let mut config = crate::manifest::preset(manifest);
+    config.settings.binary_path = Some(script.to_string_lossy().into_owned());
+    let frozen_inst = crate::manifest::FrozenRuntimeInstance {
+        revision: 1,
+        instance: config,
+    };
+
+    let run_cases = |permission: RuntimePermissionTranslator,
+                     cases: serde_json::Value,
+                     suffix: &str| {
+        let script = script.clone();
+        let frozen_inst = frozen_inst.clone();
+        let ws = ws.clone();
+        let home = home.clone();
+        let suffix = suffix.to_owned();
+        async move {
+            let cid = conversation(&home);
+            let mut launch = super::cli_resolve::fixture_launch(&script);
+            let cfg_dir = home.join(format!("cfg-{suffix}"));
+            fs::create_dir_all(&cfg_dir).unwrap();
+            launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
+            let mut driver = super::ClaudeStreamJsonDriver::connect_configured(
+                super::AdmittedClaudeLaunch(launch),
+                &frozen_inst,
+                &ws,
+                &home,
+                permission,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let mut id = identity(RuntimeKind::ClaudeCode);
+            id.attempt_id = format!("attempt-{suffix}");
+            id.turn_id = format!("turn-{suffix}");
+            let tr =
+                super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
+            driver.start(id, tr, &cases.to_string(), &[]).await.unwrap();
+            let cancel = crate::CancellationToken::new();
+            let final_result;
+            loop {
+                if let super::ClaudeObservation::Completed { success, result } =
+                    driver.next(&cancel).await.unwrap()
+                {
+                    assert!(success, "expected completed turn for {suffix}");
+                    final_result = result;
+                    break;
+                }
+            }
+            driver.stop().await.unwrap();
+            serde_json::from_str::<serde_json::Value>(final_result.as_deref().unwrap()).unwrap()
+        }
+    };
+
+    // 1. ReadOnly: in-workspace Glob/Grep/LS allowed; outside/.ssh/traversal/Bash denied
+    let ro_decisions = run_cases(
+        RuntimePermissionTranslator::ReadOnly,
+        json!([
+            {"id": "g1", "name": "Glob", "input": {"pattern": "**/*.rs"}},
+            {"id": "r1", "name": "Grep", "input": {"pattern": "fn main", "path": "src"}},
+            {"id": "l1", "name": "LS", "input": {"path": "src"}},
+            {"id": "g_out", "name": "Glob", "input": {"path": outside.to_string_lossy(), "pattern": "*"}},
+            {"id": "r_ssh", "name": "Grep", "input": {"path": ".ssh", "pattern": "private"}},
+            {"id": "g_trav", "name": "Glob", "input": {"pattern": "../outside-dir/*"}},
+            {"id": "b_ro", "name": "Bash", "input": {"command": "git status --short"}},
+        ]),
+        "readonly",
+    )
+    .await;
+    assert_eq!(ro_decisions["g1"], "allow", "{ro_decisions}");
+    assert_eq!(ro_decisions["r1"], "allow", "{ro_decisions}");
+    assert_eq!(ro_decisions["l1"], "allow", "{ro_decisions}");
+    assert_eq!(ro_decisions["g_out"], "deny", "{ro_decisions}");
+    assert_eq!(ro_decisions["r_ssh"], "deny", "{ro_decisions}");
+    assert_eq!(ro_decisions["g_trav"], "deny", "{ro_decisions}");
+    assert_eq!(ro_decisions["b_ro"], "deny", "{ro_decisions}");
+
+    // 2. Ask & AutoWorkspace: Bash remains denied
+    for (tier, tag) in [
+        (RuntimePermissionTranslator::Ask, "ask"),
+        (RuntimePermissionTranslator::AutoWorkspace, "auto"),
+    ] {
+        let decisions = run_cases(
+            tier,
+            json!([{"id": "b1", "name": "Bash", "input": {"command": "git status --short"}}]),
+            tag,
+        )
+        .await;
+        assert_eq!(decisions["b1"], "deny", "{tag}: {decisions}");
+    }
+
+    // 3. FullAccess: in-workspace Glob/Grep/LS & safe Bash allowed; .env/.ssh Bash & PowerShell denied
+    let full_decisions = run_cases(
+        RuntimePermissionTranslator::FullAccess,
+        json!([
+            {"id": "g2", "name": "Glob", "input": {"pattern": "**/*.rs"}},
+            {"id": "r2", "name": "Grep", "input": {"pattern": "fn main", "path": "src"}},
+            {"id": "l2", "name": "LS", "input": {"path": "src"}},
+            {"id": "b_ok", "name": "Bash", "input": {"command": "git status --short"}},
+            {"id": "b_env", "name": "Bash", "input": {"command": "cat .env"}},
+            {"id": "b_ssh", "name": "Bash", "input": {"command": "cat ~/.ssh/id_rsa"}},
+            {"id": "ps1", "name": "PowerShell", "input": {"command": "Get-Location"}},
+        ]),
+        "full",
+    )
+    .await;
+    assert_eq!(full_decisions["g2"], "allow", "{full_decisions}");
+    assert_eq!(full_decisions["r2"], "allow", "{full_decisions}");
+    assert_eq!(full_decisions["l2"], "allow", "{full_decisions}");
+    assert_eq!(full_decisions["b_ok"], "allow", "{full_decisions}");
+    assert_eq!(full_decisions["b_env"], "deny", "{full_decisions}");
+    assert_eq!(full_decisions["b_ssh"], "deny", "{full_decisions}");
+    assert_eq!(full_decisions["ps1"], "deny", "{full_decisions}");
+}

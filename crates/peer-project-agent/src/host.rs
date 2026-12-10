@@ -2376,20 +2376,22 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let timed_trial = self.begin_timed_failure_trial(&hold_key);
-        let wake_selection =
-            match self.resolve_conversation_runtime_selection(workspace_id, conv_id) {
-                Ok(selection) => selection,
-                Err(err) => {
-                    self.supervisor.settle_coordination_wakes(
-                        workspace_id,
-                        conv_id,
-                        &events,
-                        false,
-                        false,
-                    )?;
-                    return Err(err);
-                }
-            };
+        let wake_selection = match self
+            .resolve_conversation_runtime_selection(workspace_id, conv_id)
+        {
+            Ok(selection) => selection,
+            Err(err) => {
+                self.supervisor.settle_coordination_wakes(
+                    workspace_id,
+                    conv_id,
+                    &events,
+                    false,
+                    false,
+                )?;
+                let _ = matter_service.record_wake_failure(workspace_id, &events, now_ms, err.code);
+                return Err(err);
+            }
+        };
         let outcome = Box::pin(self.runner.run_foreground_wake_turn(
             &RunTurnOptions {
                 workspace_id,
@@ -2423,6 +2425,12 @@ impl NativeProjectHost {
                     false,
                     false,
                 )?;
+                let _ = matter_service.record_wake_failure(
+                    workspace_id,
+                    &events,
+                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                    error.code,
+                );
                 return Err(error);
             }
         };
@@ -2470,6 +2478,20 @@ impl NativeProjectHost {
                 matter_service
                     .settle_wakes(workspace_id, &rendered)
                     .map_err(|error| error.project_error())?;
+            } else if !wake_cancel.is_cancelled()
+                && !matches!(outcome.end, TurnEndKind::UserStopped)
+            {
+                let reason = match &outcome.end {
+                    TurnEndKind::Failed { code } => code.as_str(),
+                    TurnEndKind::CircuitOpen => "circuit_open",
+                    _ => "wake_not_observed",
+                };
+                let _ = matter_service.record_wake_failure(
+                    workspace_id,
+                    &events,
+                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                    reason,
+                );
             }
             self.pump_matter(workspace_id, parent_id);
             return Ok(Some(outcome));
@@ -5699,6 +5721,169 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0]["sessionId"], "sess-2");
         assert_eq!(filtered[1]["kind"], "result_ready");
+    }
+
+    #[tokio::test]
+    async fn matter_thread_wake_failures_back_off_15s_60s_exhausted_via_maybe_run_wake_turn() {
+        use crate::matter::{Brief, MatterService};
+        use peer_store::matter::{MATTER_DATABASE, MatterStore, MatterStoreResult};
+
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("MatterWakeBackoff"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main_conv = profile.agent_conversation_id.unwrap();
+        host.ensure_lease(scope).unwrap();
+
+        let service = MatterService::new(home.path());
+        let brief: Brief = serde_json::from_value(json!({
+            "title": "Matter wake backoff",
+            "goal": "Ensure failed matter wakes back off via maybe_run_wake_turn",
+            "constraints": [],
+            "doneMeans": "15s -> 60s -> exhausted"
+        }))
+        .unwrap();
+        let opened = service
+            .create_user(scope, "create-matter-wake-backoff", brief)
+            .unwrap();
+        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+        let at = "2026-12-10T02:00:00.000Z";
+        MatterStore::new(home.path())
+            .write(scope, |tx| -> MatterStoreResult<()> {
+                tx.activity(
+                    &matter_id,
+                    &mut peer_store::matter::Activity {
+                        activity_id: "act-host-wake-backoff".into(),
+                        seq: 0,
+                        kind: "status_changed".into(),
+                        actor_kind: "host".into(),
+                        body: String::new(),
+                        payload: json!({}),
+                        operation_id: "op-host-wake-backoff".into(),
+                        created_at: at.into(),
+                    },
+                )?;
+                tx.enqueue(
+                    &matter_id,
+                    "act-host-wake-backoff",
+                    "wake_matter_thread",
+                    &json!({"sessionId": "sess-1", "wakeKind": "session_ended"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let db_path = home.path().join(MATTER_DATABASE);
+        let read_retry = || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM matter_outbox WHERE activity_id='act-host-wake-backoff'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()["wakeRetry"].clone()
+        };
+        let rewind_backoff_due = || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM matter_outbox WHERE activity_id='act-host-wake-backoff'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut payload: Value = serde_json::from_str(&raw).unwrap();
+            payload["wakeRetry"]["nextAttemptMs"] = json!(1);
+            conn.execute(
+                "UPDATE matter_outbox SET payload_json=?1 WHERE activity_id='act-host-wake-backoff'",
+                rusqlite::params![payload.to_string()],
+            )
+            .unwrap();
+        };
+
+        // Attempt 1: Peer Core without model -> Err(MODEL_UNAVAILABLE) -> 15s backoff
+        let err1 = host
+            .maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err1.code, "MODEL_UNAVAILABLE");
+        let r1 = read_retry();
+        assert_eq!(r1["attempts"], 1);
+        assert_eq!(r1["status"], "backoff");
+        assert_eq!(
+            r1["nextAttemptMs"].as_i64().unwrap() - r1["lastAttemptMs"].as_i64().unwrap(),
+            15_000
+        );
+        // Immediately re-calling must NOT spin-loop!
+        assert!(
+            host.maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "backed-off matter wake must not re-fire before 15s"
+        );
+
+        // Attempt 2 (after 15s backoff expires): Err(MODEL_UNAVAILABLE) -> 60s backoff
+        rewind_backoff_due();
+        let err2 = host
+            .maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, "MODEL_UNAVAILABLE");
+        let r2 = read_retry();
+        assert_eq!(r2["attempts"], 2);
+        assert_eq!(r2["status"], "backoff");
+        assert_eq!(
+            r2["nextAttemptMs"].as_i64().unwrap() - r2["lastAttemptMs"].as_i64().unwrap(),
+            60_000
+        );
+
+        // Attempt 3 (after 60s backoff expires): Err(MODEL_UNAVAILABLE) -> exhausted
+        rewind_backoff_due();
+        let err3 = host
+            .maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err3.code, "MODEL_UNAVAILABLE");
+        let r3 = read_retry();
+        assert_eq!(r3["attempts"], 3);
+        assert_eq!(r3["exhausted"], true);
+        assert_eq!(r3["status"], "exhausted");
+        assert!(!service.has_work(scope));
     }
 }
 

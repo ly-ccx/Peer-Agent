@@ -43,7 +43,8 @@ fn classify_claude_failure(detail: Option<&str>) -> ProjectError {
         || lower.contains("session not found")
         || lower.contains("invalid session")
         || lower.contains("could not resume")
-        || lower.contains("resume")
+        || lower.contains("failed to resume")
+        || lower.contains("unable to resume")
     {
         "claude_session_missing"
     } else {
@@ -618,6 +619,14 @@ mod tests {
         let missing = classify_claude_failure(Some("No conversation found with session ID abc"));
         assert_eq!(missing.code, "claude_session_missing");
         assert!(claude_resume_recoverable(&missing));
+
+        let failed_resume = classify_claude_failure(Some("Failed to resume session abc"));
+        assert_eq!(failed_resume.code, "claude_session_missing");
+        let unable_resume = classify_claude_failure(Some("Unable to resume conversation"));
+        assert_eq!(unable_resume.code, "claude_session_missing");
+        let incidental_resume =
+            classify_claude_failure(Some("Please resume normal operation after fixing network"));
+        assert_eq!(incidental_resume.code, "claude_turn_failed");
 
         let generic = classify_claude_failure(Some("unexpected tool failure"));
         assert_eq!(generic.code, "claude_turn_failed");

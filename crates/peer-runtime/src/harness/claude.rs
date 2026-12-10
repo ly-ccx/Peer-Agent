@@ -645,9 +645,12 @@ impl ClaudeStreamJsonDriver {
             && wire_id(&Value::String(request.tool_use_id.clone())).is_some();
         let fresh = valid && self.requests.insert(request.tool_use_id.clone());
         if matches!(request.tool_name.as_str(), "Bash" | "PowerShell") {
+            let tool: &'static str = if request.tool_name == "Bash" {
+                "Bash"
+            } else {
+                "PowerShell"
+            };
             if fresh {
-                let tool = request.tool_name.as_str();
-                self.denied.insert(request.tool_use_id.clone());
                 let param_hash = if let Some(hash) = approval::shell_param_hash(&request) {
                     self.wire_proposal_matches(&request.tool_use_id, tool, &hash, cancel)
                         .await?
@@ -655,6 +658,22 @@ impl ClaudeStreamJsonDriver {
                 } else {
                     None
                 };
+                let bash_allowed = tool == "Bash"
+                    && !cancel.is_cancelled()
+                    && request.tool_input["command"]
+                        .as_str()
+                        .is_some_and(|cmd| self.permissions.allows_bash_command(cmd))
+                    && param_hash.is_some();
+                if bash_allowed && let Some(digest) = param_hash {
+                    self.approved
+                        .insert(request.tool_use_id.clone(), (tool, digest));
+                    self.audit(&request.tool_use_id, tool, true)?;
+                    hook::reply(stream, true)
+                        .await
+                        .map_err(|_| "runtime_private_hook_unavailable")?;
+                    return Ok(None);
+                }
+                self.denied.insert(request.tool_use_id.clone());
                 let (identity, transcript) =
                     self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
                 transcript.claude_hook_decision(
@@ -665,8 +684,7 @@ impl ClaudeStreamJsonDriver {
                     Some((self.shell_denial_reason(), param_hash.as_deref())),
                 )?;
             }
-            // No native launch consumer exists in this candidate. Even a
-            // valid private callback cannot confer execution authority.
+            // PowerShell and non-FullAccess / red-line Bash remain closed.
             hook::reply_denied(stream, self.shell_denial_reason())
                 .await
                 .map_err(|_| "runtime_private_hook_unavailable")?;
@@ -679,6 +697,27 @@ impl ClaudeStreamJsonDriver {
         {
             // This releases only the native forwarding hook. The private
             // server still checks its scope and the Core tool admission.
+            hook::reply(stream, true)
+                .await
+                .map_err(|_| "runtime_private_hook_unavailable")?;
+            return Ok(None);
+        }
+        if fresh
+            && !cancel.is_cancelled()
+            && let Some((tool, target)) = self.discovery_target(&request)
+            && self.permissions.decide(
+                RuntimeToolAccess::Read,
+                target.starts_with(&self.scope),
+                false,
+            ) == RuntimePermissionDecision::CheckGrant
+            && let Some(digest) = super::approval::digest(&request.tool_input)
+            && self
+                .wire_proposal_matches(&request.tool_use_id, tool, &digest, cancel)
+                .await?
+        {
+            self.approved
+                .insert(request.tool_use_id.clone(), (tool, digest));
+            self.audit(&request.tool_use_id, tool, true)?;
             hook::reply(stream, true)
                 .await
                 .map_err(|_| "runtime_private_hook_unavailable")?;
@@ -739,6 +778,72 @@ impl ClaudeStreamJsonDriver {
             }
             self.observe(&event).await?;
         }
+    }
+
+    fn discovery_target(&self, request: &hook::Request) -> Option<(&'static str, PathBuf)> {
+        let tool: &'static str = match request.tool_name.as_str() {
+            "Glob" => "Glob",
+            "Grep" => "Grep",
+            "LS" => "LS",
+            _ => return None,
+        };
+        let args = request.tool_input.as_object()?;
+        for key in ["path", "glob", "pattern"] {
+            if let Some(value) = args.get(key) {
+                match value {
+                    Value::Null => {}
+                    Value::String(text) => {
+                        if text.contains(['\r', '\n', '\0']) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if matches!(tool, "Glob" | "Grep") {
+            for key in ["glob", "pattern"] {
+                if let Some(text) = args.get(key).and_then(Value::as_str)
+                    && !safe_discovery_pattern(text, key == "glob" || tool == "Glob")
+                {
+                    return None;
+                }
+            }
+        }
+        let target = match args.get("path").and_then(Value::as_str).map(str::trim) {
+            None | Some("") => self.scope.clone(),
+            Some(raw) => {
+                if raw.starts_with('~') {
+                    return None;
+                }
+                let raw_path = Path::new(raw);
+                if raw_path
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+                {
+                    return None;
+                }
+                let candidate = if raw_path.is_absolute() {
+                    raw_path.to_path_buf()
+                } else {
+                    self.scope.join(raw_path)
+                };
+                if let Ok(rel) = candidate.strip_prefix(&self.scope)
+                    && protected_runtime_path(rel)
+                {
+                    return None;
+                }
+                if candidate.exists() {
+                    candidate.canonicalize().ok()?
+                } else {
+                    runtime_file_target(&self.scope, &candidate)?
+                }
+            }
+        };
+        if !self.safe_target(&target) {
+            return None;
+        }
+        Some((tool, target))
     }
 
     fn tool_target(
@@ -944,6 +1049,9 @@ impl ClaudeStreamJsonDriver {
                     let id = wire_id(&block["id"]).ok_or("runtime_invalid_frame")?;
                     let name = match block["name"].as_str() {
                         Some("Read") => "Read",
+                        Some("Glob") => "Glob",
+                        Some("Grep") => "Grep",
+                        Some("LS") => "LS",
                         Some("Write") => "Write",
                         Some("Edit") => "Edit",
                         Some("Bash") => "Bash",
@@ -1194,4 +1302,50 @@ fn extract_claude_error_detail(event: &Value) -> Option<String> {
         return Some("[redacted]".to_owned());
     }
     Some(clip_str(&raw, 1024).to_owned())
+}
+
+fn safe_discovery_pattern(text: &str, is_path_glob: bool) -> bool {
+    let trimmed = text.trim();
+    if trimmed.contains(['\r', '\n', '\0']) {
+        return false;
+    }
+    if trimmed.contains("..") {
+        return false;
+    }
+    if is_path_glob {
+        if trimmed.starts_with(['/', '\\', '~']) || Path::new(trimmed).is_absolute() {
+            return false;
+        }
+        if trimmed.as_bytes().get(1) == Some(&b':') {
+            return false;
+        }
+    }
+    if protected_runtime_path(Path::new(trimmed)) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in [
+        ".ssh",
+        ".aws",
+        ".git",
+        ".claude",
+        ".peer-agent",
+        ".netrc",
+        "id_rsa",
+        "credentials.json",
+        "credentials.vault.json",
+        ".git-credentials",
+    ] {
+        if lower.contains(forbidden) {
+            return false;
+        }
+    }
+    if lower.contains(".env")
+        && !lower.contains(".env.example")
+        && !lower.contains(".env.sample")
+        && !lower.contains(".env.template")
+    {
+        return false;
+    }
+    true
 }
