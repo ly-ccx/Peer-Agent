@@ -8,6 +8,11 @@ mod transport;
 pub use tools::{ControlCall, ControlTool, ExternalMemorySource};
 pub use transport::ControlHttpMount;
 
+/// Raw tool result JSON, before the compatibility text copy and RPC framing.
+/// The nested string adds at most one byte per encoded byte, so both copies
+/// cost at most 144 KiB combined. The transport's 64 KiB limit is inbound only.
+pub const MAX_CONTROL_RESULT_BYTES: usize = 48 * 1024;
+
 use crate::{
     CancellationToken,
     gateway_bridge::loopback::{Bearer, Bucket},
@@ -305,7 +310,7 @@ impl PeerControlMcpServer {
         if cancel.is_cancelled() {
             return Err(ControlError::ScopeRevoked);
         }
-        let result = match (tool, answer) {
+        let mut result = match (tool, answer) {
             (ControlTool::MemoryRead, ControlResult::Memory(records)) => {
                 if records
                     .iter()
@@ -325,7 +330,47 @@ impl PeerControlMcpServer {
             _ => return Err(ControlError::HostUnavailable),
         };
         let is_error = result["ok"] == false || result["output"]["ok"] == false;
-        let mut response = json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result});
+        let mut text = result.to_string();
+        if text.len() > MAX_CONTROL_RESULT_BYTES && tool == ControlTool::MemoryRead {
+            result["matchesTruncated"] = json!(true);
+            result["readHint"] = json!("Use a more specific query to narrow the memory matches.");
+            while text.len() > MAX_CONTROL_RESULT_BYTES
+                && result["matches"]
+                    .as_array_mut()
+                    .and_then(Vec::pop)
+                    .is_some()
+            {
+                text = result.to_string();
+            }
+        }
+        if text.len() > MAX_CONTROL_RESULT_BYTES {
+            let mut summary = json!({"outputTruncated":true});
+            let output = &result["output"];
+            if let Some(ok) = result["ok"].as_bool().or_else(|| output["ok"].as_bool()) {
+                summary["ok"] = json!(ok);
+            }
+            if let Some(reference) = result["evidenceRef"]
+                .as_str()
+                .filter(|value| value.len() <= 200)
+            {
+                summary["evidenceRef"] = json!(reference);
+            }
+            if is_error {
+                summary["ok"] = json!(false);
+                if let Some(code) = result["error"]
+                    .as_str()
+                    .or_else(|| output["error"].as_str())
+                    .or_else(|| output["code"].as_str())
+                    .filter(|value| value.len() <= 200)
+                {
+                    summary["error"] = json!(code);
+                }
+            }
+            result = summary;
+            text = result.to_string();
+        }
+        let mut response =
+            json!({"content":[{"type":"text","text":text}],"structuredContent":result});
         if is_error {
             response["isError"] = json!(true);
         }

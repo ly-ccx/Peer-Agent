@@ -56,6 +56,8 @@ pub(crate) fn control_model_call(
             limit,
             include_report,
             include_spec,
+            report_offset,
+            spec_offset,
         } => {
             let mut arguments = json!({
                 "matterId": matter_id,
@@ -63,6 +65,8 @@ pub(crate) fn control_model_call(
                 "limit": limit,
                 "includeReport": include_report,
                 "includeSpec": include_spec,
+                "reportOffset": report_offset,
+                "specOffset": spec_offset,
             });
             if let Some(run_id) = run_id {
                 arguments["runId"] = json!(run_id);
@@ -305,6 +309,7 @@ pub fn project_control_capabilities(scope: &McpScopeSpec) -> Vec<String> {
 pub struct ControlBroker {
     sender: mpsc::Sender<Request>,
     received: Mutex<mpsc::Receiver<Request>>,
+    project_output: fn(&ControlCall, Value) -> Value,
 }
 
 struct Request {
@@ -315,10 +320,17 @@ struct Request {
 
 impl Default for ControlBroker {
     fn default() -> Self {
+        Self::new(|_, output| output)
+    }
+}
+
+impl ControlBroker {
+    pub fn new(project_output: fn(&ControlCall, Value) -> Value) -> Self {
         let (sender, received) = mpsc::channel(8);
         Self {
             sender,
             received: Mutex::new(received),
+            project_output,
         }
     }
 }
@@ -366,7 +378,7 @@ impl ControlBroker {
                 biased;
                 result = &mut engine => return result,
                 Some(request) = queue.recv() => {
-                    let result = Box::pin(request.execute(tools)).await;
+                    let result = Box::pin(request.execute(tools, self.project_output)).await;
                     let _ = request.reply.send(result);
                 }
             }
@@ -378,13 +390,14 @@ impl Request {
     async fn execute(
         &self,
         tools: &mut DirectTurnToolExecutor<'_>,
+        project_output: fn(&ControlCall, Value) -> Value,
     ) -> Result<ControlResult, ControlError> {
         if self.cancel.is_cancelled() || self.reply.is_closed() {
             return Err(ControlError::ScopeRevoked);
         }
         let (name, arguments) = control_model_call(&self.call)?;
         let id = format!("mcp-{}", uuid::Uuid::new_v4());
-        let result = Box::pin(tools.execute_with_id(
+        let mut result = Box::pin(tools.execute_control_with_id(
             id,
             ModelToolCall {
                 name: name.into(),
@@ -443,9 +456,13 @@ impl Request {
                     proposal_id: id.into(),
                 })
                 .ok_or(ControlError::HostUnavailable),
-            _ => Ok(ControlResult::HostResult(
-                json!({"output": output,"evidenceRef":result.evidence_ref}),
-            )),
+            _ => {
+                let output =
+                    project_output(&self.call, std::mem::take(&mut result.result["output"]));
+                Ok(ControlResult::HostResult(
+                    json!({"output": output,"evidenceRef":result.evidence_ref}),
+                ))
+            }
         }
     }
 }

@@ -47,6 +47,7 @@ impl UnpreparedRejection<'_> {
 }
 
 pub(super) struct ToolSettlement {
+    retain_live_output: bool,
     name: String,
     capability: String,
     call_id: String,
@@ -93,7 +94,11 @@ impl Host<'_> {
         Ok(commit.snapshot)
     }
 
-    pub(super) async fn tool(&mut self, call: ModelToolCall) -> Result<ToolStep, HostError> {
+    pub(super) async fn tool(
+        &mut self,
+        call: ModelToolCall,
+        retain_live_output: bool,
+    ) -> Result<ToolStep, HostError> {
         self.check_delegated_action_gate()?;
         self.admit_worker_checkout()?;
         self.source_current()?;
@@ -513,6 +518,7 @@ impl Host<'_> {
             )
         };
         let settlement = ToolSettlement {
+            retain_live_output,
             name: call.name,
             capability,
             call_id: call_id.clone(),
@@ -555,6 +561,7 @@ impl Host<'_> {
         background: bool,
     ) -> Result<ToolStep, HostError> {
         let ToolSettlement {
+            retain_live_output,
             name,
             capability,
             call_id,
@@ -750,6 +757,11 @@ impl Host<'_> {
         let conversation = self.identity.conversation_id.clone();
         let tool_name = name.clone();
         let tool_capability = capability.clone();
+        // A scoped control caller has its own response budget and cannot use
+        // the native model's archive reader. The journal still receives the
+        // same archived result, including its immutable content reference.
+        let live_output =
+            (retain_live_output && hook_interrupted.is_none()).then(|| result["output"].clone());
         // Effect completion has already been observed. Content publication is a
         // separately owned task; caller cancellation cannot discard its result.
         let task = tokio::task::spawn_blocking(move || {
@@ -843,6 +855,7 @@ impl Host<'_> {
         self.settle_tool_claim_after_effect(&call_id)?;
         let live_result = current_observation
             .filter(|_| hook_interrupted.is_none())
+            .or(live_output)
             .map(|output| {
                 let mut live = result.clone();
                 live["output"] = output;

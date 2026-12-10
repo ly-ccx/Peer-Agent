@@ -191,8 +191,8 @@ impl ExternalLaunchResources {
         &mut self,
         instance: &FrozenRuntimeInstance,
         scope: McpScopeSpec,
+        broker: Arc<ControlBroker>,
     ) -> Result<(), &'static str> {
-        let broker = Arc::new(ControlBroker::default());
         let server = PeerControlMcpServer::mount_scoped(
             instance.manifest(),
             scope,

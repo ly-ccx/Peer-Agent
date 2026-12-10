@@ -494,14 +494,39 @@ impl DirectTurnToolExecutor<'_> {
         call_id: String,
         call: ModelToolCall,
     ) -> Result<DirectToolResult, HostError> {
+        self.execute_with_id_for(call_id, call, false).await
+    }
+
+    pub(crate) async fn execute_control_with_id(
+        &mut self,
+        call_id: String,
+        call: ModelToolCall,
+    ) -> Result<DirectToolResult, HostError> {
+        self.execute_with_id_for(call_id, call, true).await
+    }
+
+    async fn execute_with_id_for(
+        &mut self,
+        call_id: String,
+        call: ModelToolCall,
+        retain_live_output: bool,
+    ) -> Result<DirectToolResult, HostError> {
         self.host.direct_call_id = Some(call_id);
-        let result = self.execute(call).await;
+        let result = self.execute_for(call, retain_live_output).await;
         self.host.direct_call_id = None;
         self.host.direct_reissue = None;
         result
     }
 
     pub async fn execute(&mut self, call: ModelToolCall) -> Result<DirectToolResult, HostError> {
+        self.execute_for(call, false).await
+    }
+
+    async fn execute_for(
+        &mut self,
+        call: ModelToolCall,
+        retain_live_output: bool,
+    ) -> Result<DirectToolResult, HostError> {
         self.host.authority()?;
         let resolving_dialog = self.host.browser_dialog.is_some();
         if let Some(pending) = &self.host.browser_dialog {
@@ -553,7 +578,7 @@ impl DirectTurnToolExecutor<'_> {
         };
         self.host.direct_result = None;
         self.host.browser_dispatch = browser;
-        let outcome = self.host.tool(call).await;
+        let outcome = self.host.tool(call, retain_live_output).await;
         self.host.browser_dispatch = false;
         let call = match outcome {
             Ok(

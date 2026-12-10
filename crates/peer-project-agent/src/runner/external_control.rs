@@ -8,6 +8,7 @@ use peer_protocol::{ExecutionResourceScope, memory::MemoryScopeKey};
 use peer_runtime::{
     CancellationToken,
     capability::{CapabilityError, ProviderPermission},
+    control_mcp::{ControlCall, MAX_CONTROL_RESULT_BYTES},
     harness::HarnessRole,
     providers::{
         CapabilityProvider, EffectAdmission, EffectFuture, EffectOutcome, PreparedEffect,
@@ -137,7 +138,7 @@ impl CapabilityProvider for ExternalControlProvider {
             return providers.prepare(
                 &projection,
                 "read_file",
-                json!({"path":relative,"start_line":1,"end_line":200}),
+                json!({"path":relative}),
                 workspace,
                 home,
             );
@@ -771,6 +772,196 @@ impl ControlEffect {
     }
 }
 
+// Reserve space for the broker envelope and its Evidence reference.
+const CONTROL_OUTPUT_BYTES: usize = MAX_CONTROL_RESULT_BYTES - 1024;
+
+pub(super) fn project_control_output(call: &ControlCall, mut output: Value) -> Value {
+    if output.to_string().len() <= CONTROL_OUTPUT_BYTES {
+        return output;
+    }
+    match call {
+        ControlCall::MatterRead { after_seq, .. } => trim_matter_read(output, *after_seq),
+        ControlCall::WorkspaceRead { .. } => {
+            let content = std::mem::take(&mut output["content"]);
+            output["contentTruncated"] = json!(true);
+            let budget = CONTROL_OUTPUT_BYTES.saturating_sub(output.to_string().len());
+            output["content"] = json!(bounded_json_text(
+                content.as_str().unwrap_or_default(),
+                budget
+            ));
+            output
+        }
+        ControlCall::MatterList { .. } => {
+            let groups = ["needsYou", "active", "closed"].map(|key| {
+                let rows = output.get_mut(key).and_then(|rows| rows.as_array_mut());
+                (key, rows.map(std::mem::take))
+            });
+            output["outputTruncated"] = json!(true);
+            output["readHint"] =
+                json!("Use a smaller limit or omit include_closed to narrow the list.");
+            let mut remaining = CONTROL_OUTPUT_BYTES.saturating_sub(output.to_string().len());
+            for (key, rows) in groups {
+                if let Some(mut rows) = rows {
+                    retain_prefix(&mut rows, &mut remaining);
+                    output[key] = json!(rows);
+                }
+            }
+            output
+        }
+        _ => {
+            keep_output_fields(
+                &mut output,
+                &[
+                    "ok",
+                    "status",
+                    "matterId",
+                    "runId",
+                    "number",
+                    "revision",
+                    "lifecycleState",
+                    "scope",
+                    "deduped",
+                    "deliveryId",
+                    "workspaceId",
+                ],
+            );
+            output["outputTruncated"] = json!(true);
+            output
+        }
+    }
+}
+
+fn trim_matter_read(mut output: Value, after_seq: i64) -> Value {
+    let mut events = output["events"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    let original_count = events.len();
+    // Prioritize complete artifact pages over events and large optional metadata.
+    if output.to_string().len() > CONTROL_OUTPUT_BYTES - 1024 {
+        keep_output_fields(
+            &mut output,
+            &[
+                "ok",
+                "matterId",
+                "number",
+                "revision",
+                "briefRevision",
+                "lifecycleState",
+                "status",
+                "activeRunId",
+                "runId",
+                "latestSeq",
+                "reportContent",
+                "reportBytes",
+                "reportTruncated",
+                "reportOffset",
+                "reportNextOffset",
+                "specContent",
+                "specBytes",
+                "specTruncated",
+                "specOffset",
+                "specNextOffset",
+                "specArtifact",
+                "latestReportArtifact",
+                "readHint",
+            ],
+        );
+        output["metadataTruncated"] = json!(true);
+    }
+    if output.to_string().len() > CONTROL_OUTPUT_BYTES - 1024 {
+        for (content, offset, next, truncated) in [
+            (
+                "reportContent",
+                "reportOffset",
+                "reportNextOffset",
+                "reportTruncated",
+            ),
+            (
+                "specContent",
+                "specOffset",
+                "specNextOffset",
+                "specTruncated",
+            ),
+        ] {
+            if let Some(text) = output[content].as_str() {
+                let prefix = bounded_json_text(text, (CONTROL_OUTPUT_BYTES - 4096) / 2);
+                if prefix.len() < text.len() {
+                    let end = output[offset].as_u64().unwrap_or(0) + prefix.len() as u64;
+                    output[content] = json!(prefix);
+                    output[next] = json!(end);
+                    output[truncated] = json!(true);
+                }
+            }
+        }
+    }
+    let mut remaining = (CONTROL_OUTPUT_BYTES - 512).saturating_sub(output.to_string().len());
+    let summarize_first = output.get("reportContent").is_none()
+        && output.get("specContent").is_none()
+        && events
+            .first()
+            .is_some_and(|event| event.to_string().len() >= remaining);
+    if summarize_first {
+        // Even a single exceptionally large event must allow the cursor to advance.
+        keep_output_fields(
+            &mut events[0],
+            &["seq", "eventId", "kind", "artifactPath", "artifactSha256"],
+        );
+        events[0]["truncated"] = json!(true);
+    }
+    retain_prefix(&mut events, &mut remaining);
+    if events.len() < original_count || summarize_first {
+        let next = events
+            .last()
+            .and_then(|event| event["seq"].as_i64())
+            .unwrap_or(after_seq);
+        output["eventsTruncated"] = json!(true);
+        output["nextAfterSeq"] = json!(next);
+        output["eventsReadHint"] = json!(
+            "Pass nextAfterSeq as after_seq. If no event fits, omit include_report and include_spec and use limit: 1."
+        );
+    }
+    output["events"] = json!(events);
+    output
+}
+
+fn keep_output_fields(output: &mut Value, fields: &[&str]) {
+    if let Some(object) = output.as_object_mut() {
+        object.retain(|key, _| fields.contains(&key.as_str()));
+    }
+}
+
+fn retain_prefix(rows: &mut Vec<Value>, remaining: &mut usize) {
+    let count = rows
+        .iter()
+        .take_while(|row| {
+            let bytes = row.to_string().len() + 1; // include the separating comma
+            if bytes > *remaining {
+                return false;
+            }
+            *remaining -= bytes;
+            true
+        })
+        .count();
+    rows.truncate(count);
+}
+
+fn bounded_json_text(text: &str, budget: usize) -> &str {
+    // A string's JSON size is monotonic over complete UTF-8 prefixes.
+    let mut low = 0;
+    let mut high = text.len().min(budget);
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        let prefix = super::clip_utf8_bytes(text, middle);
+        if serde_json::to_vec(prefix).is_ok_and(|encoded| encoded.len() <= budget) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    super::clip_utf8_bytes(text, low)
+}
+
 fn summarize_run(run: &Value) -> Value {
     let runtime = &run["runtimeIdentity"];
     json!({
@@ -1394,9 +1585,17 @@ mod tests {
             )
             .unwrap();
         let foreign_id = foreign["matterId"].as_str().unwrap().to_owned();
+        service
+            .matter_submit(
+                &ws_b.workspace_id,
+                &json!({"matterId":foreign_id,"operationId":"op-foreign-submit",
+                    "shortSummary":"Foreign delivery.","reportBody":"Foreign report canary."}),
+                false,
+            )
+            .unwrap();
 
-        // Also seed a second Matter in workspace A with a submitted report to test
-        // matter_resolve(outcome = "done") success path.
+        // This first report exceeds the native history's inline limit and fits in one MCP page.
+        let ready_report = format!("Verified report body.\n{}", "Report detail.\n".repeat(820));
         let ready = service
             .matter_dispatch(
                 &ws_a.workspace_id,
@@ -1417,11 +1616,46 @@ mod tests {
                     "matterId": ready_id,
                     "operationId": "op-ready-submit",
                     "shortSummary": "All checks passed.",
-                    "reportBody": "Verified report body.\n",
+                    "reportBody": ready_report,
                 }),
                 false,
             )
             .unwrap();
+        let long_report = format!(
+            "{}🦀中文{}\n",
+            "r".repeat(16 * 1024 - 2),
+            "后续".repeat(960)
+        );
+        let long_spec = "Specification line.\n".repeat(900);
+        let long = service
+            .matter_dispatch(
+                &ws_a.workspace_id,
+                &json!({"operationId":"op-paged-a","title":"Paged delivery","goal":"Read both artifacts.",
+                    "doneMeans":["Read all pages."],"specBody":long_spec}),
+            )
+            .unwrap();
+        let long_id = long["matterId"].as_str().unwrap();
+        service
+            .matter_submit(
+                &ws_a.workspace_id,
+                &json!({"matterId":long_id,"operationId":"op-paged-submit","shortSummary":"Ready.",
+                    "reportBody":long_report}),
+                false,
+            )
+            .unwrap();
+        let event_body = "Long event detail.\n".repeat(400);
+        for index in 0..14 {
+            service
+                .matter_post(
+                    &ws_a.workspace_id,
+                    &json!({"matterId":long_id,"operationId":format!("op-large-event-{index}"),
+                        "kind":"progress","body":event_body}),
+                    "parent_bot",
+                )
+                .unwrap();
+        }
+        let workspace_file = "Workspace text line.\n".repeat(500);
+        std::fs::write(repo_a.path().join("large-read.txt"), &workspace_file).unwrap();
 
         let allowed_tools: BTreeSet<ControlTool> = [
             ControlTool::WorkspaceRead,
@@ -1468,7 +1702,7 @@ mod tests {
             )
             .unwrap();
         let allowlist = project_control_capabilities(&scope_spec);
-        let broker = std::sync::Arc::new(ControlBroker::default());
+        let broker = std::sync::Arc::new(ControlBroker::new(project_control_output));
         let server =
             PeerControlMcpServer::mount(instance.manifest(), scope_spec, broker.clone()).unwrap();
         let mount = server.bind_http().await.unwrap();
@@ -1574,7 +1808,42 @@ mod tests {
             let text = response["result"]["content"][0]["text"]
                 .as_str()
                 .expect("MCP tool response must contain text content");
-            serde_json::from_str(text).expect("MCP tool text must be valid JSON")
+            assert!(text.len() <= MAX_CONTROL_RESULT_BYTES);
+            assert!(!text.contains("local_tool_result_ref"));
+            assert!(!text.contains("read_tool_result"));
+            let value: Value =
+                serde_json::from_str(text).expect("MCP tool text must be valid JSON");
+            assert_eq!(value, response["result"]["structuredContent"]);
+            value
+        };
+        let archived_output = |receipt: &Value| {
+            let reference = receipt["evidenceRef"].as_str().unwrap();
+            let call_id = reference.strip_prefix("tool-result://mcp-").unwrap();
+            uuid::Uuid::parse_str(call_id).unwrap();
+            let store = peer_store::ConversationStore::new(home.path());
+            assert!(store.owns_tool_references(&conv_a, &[reference]).unwrap());
+            let snapshot = store
+                .read_committed(&conv_a, None, 8 * 1024 * 1024)
+                .unwrap();
+            let result = snapshot
+                .history
+                .messages
+                .iter()
+                .filter_map(|row| row["segments"].as_array())
+                .flatten()
+                .map(|segment| &segment["result"])
+                .find(|result| {
+                    result["toolCallId"].as_str() == reference.strip_prefix("tool-result://")
+                })
+                .unwrap();
+            assert_eq!(result["output"]["kind"], "local_tool_result_ref");
+            let artifact: peer_store::ToolArtifactRef =
+                serde_json::from_value(result["output"]["nativeContentRef"].clone()).unwrap();
+            let window = peer_store::ToolArtifactStore::new(home.path())
+                .read_window(&conv_a, &artifact, 0, artifact.bytes as usize, &|| false)
+                .unwrap();
+            assert!(window.complete);
+            serde_json::from_slice::<Value>(&window.bytes).unwrap()
         };
 
         // Drive AskBeforeLocal phase through the real HTTP MCP loopback + ControlBroker.
@@ -1663,15 +1932,60 @@ mod tests {
                     let read_out = &read_env["output"];
                     assert_eq!(read_out["ok"], true, "{read_env:?}");
                     assert_eq!(read_out["matterId"], ready_id);
-                    assert_eq!(read_out["reportContent"], "Verified report body.\n");
+                    assert_eq!(read_out["reportContent"], ready_report);
                     assert!(read_out["specContent"].as_str().unwrap().ends_with("Ready spec.\n"));
                     assert_eq!(read_out["reportTruncated"], false);
+                    if address == "#1" {
+                        assert_eq!(archived_output(&read_env)["reportContent"], ready_report);
+                    }
+                }
+                let file = mcp_rpc("tools/call", json!({"name":"workspace_read","arguments":{"path":"large-read.txt"}})).await;
+                assert_eq!(parse_tool_payload(&file)["output"]["content"], workspace_file);
+
+                let page = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
+                    "matter_id":long_id,"include_report":true,"report_offset":0,"include_spec":true,"limit":200}})).await;
+                let receipt = parse_tool_payload(&page);
+                let first = &receipt["output"];
+                assert_eq!(first["ok"], true);
+                assert_eq!(first["matterId"], long_id);
+                assert_eq!(first["number"], 2);
+                assert!(first["lifecycleState"].is_string());
+                assert!(first["revision"].is_u64());
+                assert_eq!(first["reportTruncated"], true);
+                assert_eq!(first["specTruncated"], true);
+                assert_eq!(first["eventsTruncated"], true);
+                let archived = archived_output(&receipt);
+                let all_events = archived["events"].as_array().unwrap();
+                let events = first["events"].as_array().unwrap();
+                assert!(!events.is_empty() && events.len() < all_events.len());
+                assert_eq!(events, &all_events[..events.len()]);
+                assert_eq!(first["nextAfterSeq"], events.last().unwrap()["seq"]);
+                assert_eq!(first["reportContent"], archived["reportContent"]);
+                assert_eq!(first["specContent"], archived["specContent"]);
+                assert_eq!(first["reportNextOffset"], 16 * 1024 - 2);
+                assert_eq!(first["specNextOffset"], 16 * 1024);
+                let page = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
+                    "matter_id":long_id,"include_report":true,"report_offset":first["reportNextOffset"],
+                    "include_spec":true,"spec_offset":first["specNextOffset"],"after_seq":first["nextAfterSeq"],"limit":1}})).await;
+                let second = parse_tool_payload(&page)["output"].clone();
+                assert_eq!(second["reportTruncated"], false);
+                assert_eq!(second["specTruncated"], false);
+                assert_eq!(second["events"][0], all_events[events.len()]);
+                let join = |key: &str| [first[key].as_str().unwrap(), second[key].as_str().unwrap()].concat();
+                assert_eq!(join("reportContent").as_bytes(), long_report.as_bytes());
+                assert_eq!(join("specContent"), format!("# Paged delivery\n\nRead both artifacts.\n\n{long_spec}"));
+
+                for offset in [json!(-1), json!(1.5), json!("0"), Value::Null] {
+                    let invalid = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
+                        "matter_id":"#1","include_report":true,"report_offset":offset}})).await;
+                    assert_eq!(invalid["error"]["message"], "INVALID_ARGUMENTS");
                 }
                 assert_eq!(prompts.lock().unwrap().len(), 0);
 
                 let read_foreign = mcp_rpc(
                     "tools/call",
-                    json!({"name": "matter_read", "arguments": {"matter_id": foreign_id,"include_spec":true}}),
+                    json!({"name":"matter_read","arguments":{"matter_id":foreign_id,
+                        "include_spec":true,"include_report":true,"report_offset":0}}),
                 )
                 .await;
                 let foreign_env = parse_tool_payload(&read_foreign);
@@ -1679,6 +1993,8 @@ mod tests {
                 assert_eq!(foreign_env["error"], "NOT_FOUND", "{foreign_env:?}");
                 assert_eq!(read_foreign["result"]["isError"], true);
                 assert!(!foreign_env.to_string().contains("Foreign spec."));
+                assert!(!foreign_env.to_string().contains("Foreign report canary."));
+                assert!(foreign_env.get("output").is_none());
                 assert_eq!(prompts.lock().unwrap().len(), 0);
 
                 // 5. matter_dispatch with explicit runtime_spec (1 approval prompt under AskBeforeLocal).

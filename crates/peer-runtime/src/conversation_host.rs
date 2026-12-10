@@ -3541,7 +3541,7 @@ impl crate::turn_loop::TurnHost for Host<'_> {
         &mut self,
         call: ModelToolCall,
     ) -> Result<crate::turn_loop::ToolStep, HostError> {
-        self.tool(call).await
+        self.tool(call, false).await
     }
     async fn completed(
         &mut self,

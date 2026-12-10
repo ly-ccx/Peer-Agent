@@ -252,8 +252,10 @@ impl ControlTool {
                         "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
                         "after_seq":{"type":"integer","minimum":0},
                         "limit":{"type":"integer","minimum":1,"maximum":200},
-                        "include_report":{"type":"boolean","description":"Include a bounded preview of the latest Matter report."},
-                        "include_spec":{"type":"boolean","description":"Include a bounded preview of the current Matter specification."}
+                        "include_report":{"type":"boolean","description":"Include a UTF-8 page of the latest Matter report."},
+                        "include_spec":{"type":"boolean","description":"Include a UTF-8 page of the current Matter specification."},
+                        "report_offset":{"type":"integer","minimum":0,"description":"Report byte offset. Use reportNextOffset to continue."},
+                        "spec_offset":{"type":"integer","minimum":0,"description":"Specification byte offset. Use specNextOffset to continue."}
                     }),
                     required,
                 )
@@ -422,6 +424,8 @@ pub enum ControlCall {
         limit: u32,
         include_report: bool,
         include_spec: bool,
+        report_offset: u64,
+        spec_offset: u64,
     },
     MatterDispatch {
         operation_id: String,
@@ -879,12 +883,18 @@ pub(super) fn call(
                     "limit",
                     "include_report",
                     "include_spec",
+                    "report_offset",
+                    "spec_offset",
                 ],
             )?;
             let include = |key| match input.get(key) {
                 None => Ok(false),
                 Some(Value::Bool(flag)) => Ok(*flag),
                 Some(_) => Err(ControlError::InvalidArguments),
+            };
+            let offset = |key| match input.get(key) {
+                None => Ok(0),
+                Some(value) => value.as_u64().ok_or(ControlError::InvalidArguments),
             };
             let (matter_id, run_id) = if matches!(scope.role, HarnessRole::Direct) {
                 (direct_matter_id(scope, &input)?, None)
@@ -913,6 +923,8 @@ pub(super) fn call(
                 limit,
                 include_report: include("include_report")?,
                 include_spec: include("include_spec")?,
+                report_offset: offset("report_offset")?,
+                spec_offset: offset("spec_offset")?,
             }
         }
         ControlTool::MatterDispatch => {
