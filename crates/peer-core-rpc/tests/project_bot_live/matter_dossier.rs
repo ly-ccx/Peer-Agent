@@ -686,7 +686,17 @@ fn tool_output(body: &Value, id: &str) -> Option<Value> {
                 "worker-write" => name == "write_file",
                 "dispatch-run-matter" | "item-381-start" => name == "dispatch_matter_run",
                 "item-381-handoff" => name == "matter_handoff_run",
-                "item-381-accept" => name == "matter_resolve",
+                "item-381-accept" => {
+                    name == "matter_resolve"
+                        && args["operationId"].as_str().is_some_and(|operation| {
+                            operation.starts_with("item-381-accept-")
+                                || operation == "item-387-accept-in-wake"
+                        })
+                }
+                "item-387-stale-candidate" => {
+                    name == "matter_resolve"
+                        && args["operationId"] == "item-387-reject-old-candidate"
+                }
                 "item-386-stale-reply" => name == "matter_post" && args["operationId"] == id,
                 "run-escalate" => name == "escalate_worker_question",
                 "run-answer" => name == "message_session",
