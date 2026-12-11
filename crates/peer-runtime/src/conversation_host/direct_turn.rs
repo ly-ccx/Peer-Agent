@@ -586,7 +586,19 @@ impl DirectTurnToolExecutor<'_> {
         call_id: String,
         call: ModelToolCall,
     ) -> Result<DirectToolResult, HostError> {
-        self.execute_with_id_for(call_id, call, true).await
+        let outcome = self.execute_with_id_for(call_id.clone(), call, true).await;
+        if matches!(
+            outcome,
+            Err(HostError(crate::sandbox_runtime::POST_HOOK_BLOCKED))
+        ) && let Some(result) = self.host.direct_result.take()
+            && result.tool_call_id == call_id
+            && result.result["evidence"]["postHook"]["decision"] == "deny"
+        {
+            // The effect is settled. Return its withheld-result receipt so the
+            // broker can explain the policy decision without the original output.
+            return Ok(result);
+        }
+        outcome
     }
 
     async fn execute_with_id_for(

@@ -75,6 +75,10 @@ pub struct MatterRunFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason_code: Option<WorkerCheckoutFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_report_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_denial: Option<MatterWorkerDenial>,
@@ -85,6 +89,8 @@ impl From<WorkerCheckoutFailure> for MatterRunFailure {
         Self {
             failure_stage: Some(MatterFailureStage::Preflight),
             failure_reason_code: Some(reason),
+            delivery_reason_code: None,
+            delivery_report_bytes: None,
             failure_summary: Some(reason.summary().into()),
             worker_denial: None,
         }

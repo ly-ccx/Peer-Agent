@@ -684,7 +684,9 @@ fn tool_output(body: &Value, id: &str) -> Option<Value> {
                 "open-direct-matter" => name == "create_matter",
                 "direct-proof" => name == "read_file",
                 "worker-write" => name == "write_file",
-                "dispatch-run-matter" => name == "dispatch_matter_run",
+                "dispatch-run-matter" | "item-381-start" => name == "dispatch_matter_run",
+                "item-381-handoff" => name == "matter_handoff_run",
+                "item-381-accept" => name == "matter_resolve",
                 "run-escalate" => name == "escalate_worker_question",
                 "run-answer" => name == "message_session",
                 "rejected-epoch"
@@ -1816,5 +1818,349 @@ async fn adr147_migrates_a_real_accepted_run_without_replacing_acceptance() {
         assert_eq!(git(&workspace, &["status", "--porcelain"]), "");
     }
     client.shutdown(handle).await;
+    stop.cancel();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let binaries = TempDir::new().unwrap();
+    init_committed_task_repo(workspace.path());
+    fs::write(
+        workspace.path().join("fixture-credential.txt"),
+        "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY_MATERIAL\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.path().join("handoff-canary.txt"),
+        "Pending verification\n",
+    )
+    .unwrap();
+    git(
+        workspace.path(),
+        &["add", "fixture-credential.txt", "handoff-canary.txt"],
+    );
+    git(
+        workspace.path(),
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Credential scanner fixture",
+        ],
+    );
+    let (endpoint, observed, stop) = dossier_model(|body| {
+        if let Some(matter) = live_matter_context(body) {
+            let goal = matter["brief"]["goal"].as_str().or(matter["goal"].as_str()).unwrap_or_default();
+            let Some(scenario) = ["explicit", "automatic", "blocked"].into_iter().find(|tag| goal.contains(tag)) else {
+                return sse_text_response("NO_REPLY");
+            };
+            let id = &matter["target"]["matterId"];
+            let history = body["messages"].to_string();
+            if matter["runs"].as_array().is_none_or(Vec::is_empty)
+                && history.contains(&format!("Start the {scenario} source Run."))
+                && tool_output(body, "item-381-start").is_none()
+            {
+                return call("item-381-start", "dispatch_matter_run", json!({
+                    "matterId":id,"revision":matter["revision"],"run":{
+                        "executionMode":"write","instruction":"Fail the source Run without reporting.",
+                        "isolation":"worktree","requireIndependentVerifier":true,
+                        "runtimeSpec":{"instanceId":"fixture-matter-acp"},
+                    },
+                }));
+            }
+            if history.contains(&format!("Handoff {scenario} now."))
+                && matter["runs"].as_array().is_some_and(|runs| runs.len() == 1)
+                && tool_output(body, "item-381-handoff").is_none() {
+                return call("item-381-handoff", "matter_handoff_run", json!({
+                    "matterId":id,"operationId":format!("item-381-handoff-{scenario}"),
+                    "brief":format!("Resume Item 381 {scenario} scenario. Apply and check the canary."),
+                    "targetRuntime":{"instanceId":"fixture-matter-acp"},
+                }));
+            }
+            if history.contains(&format!("Accept {scenario} fixture result now."))
+                && matter["status"] != "delivered" && matter["lifecycleState"] != "done"
+                && tool_output(body, "item-381-accept").is_none()
+            {
+                return call("item-381-accept", "matter_resolve", json!({
+                    "matterId":id,"operationId":format!("item-381-accept-{scenario}"),
+                    "expectedRevision":matter["revision"],"outcome":"done",
+                    "summary":"Accepted the verified handoff fixture.",
+                }));
+            }
+            return sse_text_response("NO_REPLY");
+        }
+        if let Some(proof) = tool_output(body, "direct-proof") {
+            let evidence = proof["evidenceRef"].as_str().map(str::to_owned)
+                .or_else(|| proof["evidenceRefs"][0].as_str().map(str::to_owned))
+                .or_else(|| proof["toolCallId"].as_str().map(|id| format!("tool-result://{id}")));
+            if let Some(reference) = evidence
+                && proof.to_string().contains("Item 381 verified authoritative specification")
+            {
+                return sse_text_response(&json!({
+                    "passed": true, "summary":"The managed checkout and report agree.",
+                    "failedCriteria":[],"missingEvidence":[],"risks":[],"evidenceRefs":[reference]
+                }).to_string());
+            }
+            return sse_text_response(r#"{"passed":false,"summary":"Canary proof is absent.","failedCriteria":[],"missingEvidence":[],"risks":[],"evidenceRefs":[]}"#);
+        }
+        call("item-381-verifier-read", "read_file", json!({"path":"handoff-canary.txt"}))
+    }).await;
+    let native = std::env::var_os("PEER_ITEM_381_NATIVE_TEST_BINARY");
+    let (mut client, handle) = if let Some(binary) = &native {
+        use std::process::Stdio;
+
+        let mut child = tokio::process::Command::new(binary)
+            .args(["core", "--stdio"])
+            .env("HOME", home.path())
+            .env("PEER_AGENT_HOME", home.path())
+            .env(
+                "PEER_MODEL_BASE_URL",
+                endpoint.trim_end_matches("/chat/completions"),
+            )
+            .env("PEER_MODEL_ID", "mock-gpt")
+            .env("PEER_MODEL_API_KEY", "loopback-fixture")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (client, server) = tokio::io::duplex(512 * 1024);
+        let (mut read, mut write) = tokio::io::split(server);
+        let handle = tokio::spawn(async move {
+            let forward = async move {
+                tokio::io::copy(&mut read, &mut stdin).await?;
+                stdin.shutdown().await
+            };
+            let receive = async {
+                tokio::io::copy(&mut stdout, &mut write).await?;
+                write.shutdown().await
+            };
+            tokio::try_join!(forward, receive)?;
+            child.wait().await?.success().then_some(()).ok_or_else(|| {
+                std::io::Error::other("isolated peer-native host exited unsuccessfully")
+            })
+        });
+        (LiveTestClient::initialize(client).await, handle)
+    } else {
+        fs::write(home.path().join("llm-providers.json"), json!({
+            "version":2,
+            "channels":[{"id":"openai","name":"Fixture","provider":"openai","providerType":"openai",
+                "authMethod":"api_key","apiKeyConfigured":true,"enabled":true}],
+            "models":[{"id":"fixture-native","groupId":"openai","model":"mock-gpt","isDefault":true,"enabled":true}],
+        }).to_string()).unwrap();
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await
+    };
+    let binary = binaries.path().join("fixture-matter-acp");
+    fs::write(&binary, include_bytes!("../fixtures/matter-handoff-acp.py")).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let runtime = client.call("runtime.instances.upsert", json!({"instance":{
+        "instanceId":"fixture-matter-acp","manifestId":"opencode","displayName":"Matter ACP fixture",
+        "enabled":true,"authMode":"byos","binaryPath":binary
+    }})).await;
+    assert_eq!(
+        runtime["instance"]["instanceId"], "fixture-matter-acp",
+        "{runtime}"
+    );
+    let bot = client
+        .call(
+            "project.bot.create",
+            json!({
+                "path":workspace.path(),"name":"Item 381","startFamiliarize":false
+            }),
+        )
+        .await;
+    let scope = bot["profile"]["workspaceId"].as_str().unwrap();
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled":true,"heartbeatIntervalMs":60}),
+        )
+        .await;
+    let service = peer_project_agent::matter::MatterService::new(home.path());
+    for scenario in ["blocked", "explicit", "automatic"] {
+        let created = client
+            .call(
+                "project.matter.create",
+                json!({
+                    "workspaceId":scope,"operationId":format!("item-381-create-{scenario}"),
+                    "brief":{"title":"任务书交接","goal":format!("Run Item 381 {scenario}"),
+                        "doneMeans":"The fixture writes and verifies its canary."}
+                }),
+            )
+            .await;
+        let id = created["matterId"].as_str().unwrap();
+        let start = client.call("project.bot.submitInput", json!({
+            "workspaceId":scope,"matterId":id,"inputId":format!("item-381-start-{scenario}"),
+            "surface":"desktop","text":format!("Start the {scenario} source Run.")
+        })).await;
+        assert_eq!(start["ok"], true, "{start}");
+        let failed = wait_for_matter(&mut client, scope, id, |d| {
+            d["runs"][0]["hostStatus"] == "failed"
+        })
+        .await;
+        let old = failed["runs"][0]["sessionId"].as_str().unwrap();
+        let handoff = client.call("project.bot.submitInput", json!({
+            "workspaceId":scope,"matterId":id,"inputId":format!("item-381-resume-{scenario}"),
+            "surface":"desktop","text":format!("Handoff {scenario} now.")
+        })).await;
+        assert_eq!(handoff["ok"], true, "{handoff}");
+        let result = wait_for_matter(&mut client, scope, id, |d| {
+            d["runs"][0]["sessionId"]
+                .as_str()
+                .is_some_and(|run| run != old)
+                && (matches!(d["runs"][0]["state"].as_str(), Some("settled" | "unknown"))
+                    || d["runs"][0]["hostStatus"] == "waiting_agent")
+        })
+        .await;
+        let run = &result["runs"][0];
+        assert_ne!(
+            run["state"],
+            "unknown",
+            "{}",
+            fs::read_to_string(binary.with_extension("error")).unwrap_or_default()
+        );
+        let session = run["sessionId"].as_str().unwrap();
+        assert_eq!(run["supersedesSessionId"], old, "{run}");
+        let checkout = Path::new(run["deliveryBinding"]["worktreePath"].as_str().unwrap());
+        let conversation = peer_store::ConversationStore::new(home.path())
+            .read_committed(session, None, 128 * 1024)
+            .unwrap();
+        let assignment = conversation.history.messages[0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(assignment.starts_with("Resume Item 381"), "{assignment}");
+        assert!(!assignment.contains("absolutePath") && !assignment.contains(".peer-agent"));
+        let events = service.collaboration_events(scope, id, 0, 100).unwrap();
+        let submissions: Vec<_> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "submission" && e["runId"] == session)
+            .collect();
+        if scenario == "blocked" {
+            assert_eq!(run["hostStatus"], "waiting_agent", "{run}");
+            assert_eq!(result["matter"]["lifecycleState"], "waiting_input");
+            assert_eq!(result["matter"]["waitingOn"], "parent_bot");
+            assert!(submissions.is_empty());
+            assert!(run["failureCode"].is_null(), "{run}");
+            assert!(
+                !home
+                    .path()
+                    .join("project-runtime/matters")
+                    .join(id)
+                    .join("runs")
+                    .join(session)
+                    .join("report.md")
+                    .exists()
+            );
+            assert_eq!(
+                fs::read_to_string(checkout.join("handoff-canary.txt")).unwrap(),
+                "Pending verification\n"
+            );
+        } else {
+            assert_eq!(run["hostStatus"], "result_ready", "{run}");
+            assert_eq!(submissions.len(), 1, "{events}");
+            assert_eq!(
+                submissions[0]["payload"]["autoSynthesized"],
+                scenario == "automatic"
+            );
+            assert!(checkout.join("handoff-canary.txt").is_file());
+            let branch = run["git"]["taskBranch"].as_str().unwrap();
+            let report = service
+                .matter_read(scope, &json!({"matterId":id,"includeReport":true}))
+                .unwrap();
+            assert!(report["reportContent"].as_str().unwrap().contains(branch));
+            assert_eq!(report["diffSummary"]["filesChanged"], 1);
+        }
+        let activities = peer_store::matter::MatterStore::new(home.path())
+            .read(scope, |read| read.unwrap().activities(id, 0, 100))
+            .unwrap();
+        let wake_sources: Vec<_> = activities
+            .iter()
+            .filter(|item| {
+                if scenario == "blocked" {
+                    item.payload["runId"] == session
+                        && item.payload["wakeKind"] == "matter_question"
+                } else {
+                    item.kind == "run_settled"
+                        && item.payload["sessionId"] == session
+                        && item.payload["hostStatus"] == "result_ready"
+                }
+            })
+            .collect();
+        assert_eq!(wake_sources.len(), 1, "{activities:?}");
+        let wake_id = format!("matter-wake-{}", wake_sources[0].activity_id);
+        let conversations = peer_store::ConversationStore::new(home.path());
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let history = conversations.read_execution_history(id).unwrap();
+                let acknowledgements = history
+                    .history
+                    .messages
+                    .iter()
+                    .filter(|row| {
+                        row["meta"]["matterWakeEventIds"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(|id| id == &wake_id))
+                    })
+                    .count();
+                if acknowledgements > 0 {
+                    assert_eq!(acknowledgements, 1, "duplicate parent wake for {scenario}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("parent did not acknowledge the {scenario} wake"));
+        if scenario != "blocked" {
+            let plan = peer_store::GoalStore::new(home.path())
+                .read_plan_snapshot(run["planId"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan["delegationOrigin"]["independentVerifier"], "passed");
+            let accept = client.call("project.bot.submitInput", json!({
+                "workspaceId":scope, "matterId":id, "inputId":format!("item-381-accept-{scenario}"),
+                "surface":"desktop", "text":format!("Accept {scenario} fixture result now.")
+            })).await;
+            assert_eq!(accept["ok"], true, "{accept}");
+            let delivered = wait_for_matter(&mut client, scope, id, |d| {
+                d["matter"]["status"] == "delivered"
+            })
+            .await;
+            assert_eq!(delivered["matter"]["lifecycleState"], "done");
+        }
+        assert!(
+            peer_store::ExecutionResourceStore::open_or_initialize(home.path())
+                .unwrap()
+                .inspect_owned_resources(&[peer_store::checkout_write_scope(checkout).unwrap()])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            observed
+                .lock()
+                .await
+                .iter()
+                .any(|body| tool_output(body, "item-381-handoff").is_some())
+        );
+    }
+    if native.is_some() {
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    } else {
+        handle.abort();
+    }
     stop.cancel();
 }

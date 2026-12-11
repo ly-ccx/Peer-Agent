@@ -83,7 +83,10 @@ pub enum ControlError {
     MailRateLimited,
     ApprovalRequired,
     HostDenied,
+    HostExecutionFailed,
     HostUnavailable,
+    PolicyBlocked,
+    PostHookBlocked,
     OutcomeUnknown,
 }
 
@@ -98,7 +101,10 @@ impl ControlError {
             Self::MailRateLimited => "BUS_RATE_LIMITED",
             Self::ApprovalRequired => "APPROVAL_REQUIRED",
             Self::HostDenied => "HOST_DENIED",
+            Self::HostExecutionFailed => "HOST_EXECUTION_FAILED",
             Self::HostUnavailable => "HOST_UNAVAILABLE",
+            Self::PolicyBlocked => "POLICY_BLOCKED",
+            Self::PostHookBlocked => "POST_HOOK_BLOCKED",
             Self::OutcomeUnknown => "OUTCOME_UNKNOWN",
         }
     }
@@ -323,11 +329,13 @@ impl PeerControlMcpServer {
             (ControlTool::MemoryPropose, ControlResult::PendingMemoryReview { proposal_id }) => {
                 json!({"status":"pending_review","proposal_id":proposal_id})
             }
-            (ControlTool::MemoryRead | ControlTool::MemoryPropose, _) => {
-                return Err(ControlError::HostUnavailable);
+            (_, ControlResult::HostResult(result))
+                if !matches!(tool, ControlTool::MemoryRead | ControlTool::MemoryPropose)
+                    || result["ok"] == false =>
+            {
+                result
             }
-            (_, ControlResult::HostResult(result)) => result,
-            _ => return Err(ControlError::HostUnavailable),
+            _ => return Err(ControlError::HostExecutionFailed),
         };
         let is_error = result["ok"] == false || result["output"]["ok"] == false;
         let mut text = result.to_string();

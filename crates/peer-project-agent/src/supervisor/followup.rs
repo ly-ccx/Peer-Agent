@@ -333,6 +333,9 @@ impl SessionSupervisor {
             message["directHandoff"] = json!(handoff);
         }
         self.append_session_input(&conv_id, message)?;
+        if matter.is_some() && super::external_worker::external(&plan) {
+            plan["delegationOrigin"]["followUpPrompt"] = json!(text);
+        }
         if is_waiting || status == "paused" {
             if self.load_worker_checkpoint(&plan)?.is_some() {
                 plan["delegationOrigin"]["continueWorkerConversation"] = json!(true);

@@ -13,7 +13,7 @@ pub(crate) fn validate_artifact_text(text: &str, field: &'static str) -> Result<
             .chars()
             .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
         || crate::memory::memory_secret_reason(text).is_some()
-        || redact_check_finds_secret(text)
+        || peer_store::memory_markdown::redact_credential_text(text) != text
     {
         return Err(invalid());
     }
@@ -26,45 +26,6 @@ pub(crate) fn validate_artifact_text(text: &str, field: &'static str) -> Result<
         });
     }
     Ok(())
-}
-
-/// `redact_shell_output` also appends a preview suffix past 4000 UTF-16 units.
-/// Walk shorter windows so a long Matter spec is rejected only when a secret
-/// pattern would actually be rewritten.
-fn redact_check_finds_secret(text: &str) -> bool {
-    const WINDOW: usize = 2_000;
-    const OVERLAP: usize = 256;
-    let mut rest = text;
-    while !rest.is_empty() {
-        let window = crate::utf16_slice(rest, WINDOW);
-        if window.is_empty() {
-            return false;
-        }
-        if crate::redact_shell_output(window) != window {
-            return true;
-        }
-        if window.len() == rest.len() {
-            return false;
-        }
-        let overlap = utf16_tail_len(window, OVERLAP);
-        let step = window.len().saturating_sub(overlap).max(1);
-        rest = &rest[step..];
-    }
-    false
-}
-
-fn utf16_tail_len(text: &str, max_units: usize) -> usize {
-    let mut units = 0;
-    let mut start = text.len();
-    for (pos, ch) in text.char_indices().rev() {
-        let next = units + ch.len_utf16();
-        if next > max_units {
-            break;
-        }
-        units = next;
-        start = pos;
-    }
-    text.len() - start
 }
 
 pub(super) fn render_matter_spec(doc: &Value, instruction: &str) -> String {
@@ -132,7 +93,24 @@ pub(super) fn bounded_handoff_text(full: &str, spec_path: &str, absolute: Option
 }
 
 /// Stored summaries for external workers exclude native file instructions.
-pub(crate) fn specification_assignment(brief: &str) -> &str {
+pub(crate) fn specification_assignment(brief: &str) -> std::borrow::Cow<'_, str> {
+    const LEGACY_HANDOFF: &str = "Continue from the stored Matter files.";
+    if let Some(pack) = brief.strip_prefix(LEGACY_HANDOFF) {
+        let assignment = serde_json::from_str::<Value>(pack.trim_start())
+            .ok()
+            .and_then(|pack| pack["brief"].as_str().map(str::to_owned))
+            .filter(|brief| !brief.trim().is_empty() && !brief.contains(".peer-agent"));
+        return assignment.map_or_else(|| LEGACY_HANDOFF.into(), Into::into);
+    }
+    // Older follow-ups appended a native file hint after the user reply.
+    let brief = if let Some((assignment, hint)) = brief.rsplit_once("\n\nMatter ")
+        && hint.contains("Continue in this same run and worktree. Read spec.md")
+        && hint.contains("absolutePath")
+    {
+        assignment
+    } else {
+        brief
+    };
     [
         "\n\nAuthoritative specification:",
         "\n\nspecPath:",
@@ -142,6 +120,7 @@ pub(crate) fn specification_assignment(brief: &str) -> &str {
     .filter_map(|marker| brief.find(marker))
     .min()
     .map_or(brief, |end| &brief[..end])
+    .into()
 }
 
 const INLINE_WORKER_SPEC_BYTES: u64 = 16 * 1024;
@@ -573,5 +552,65 @@ fn map_file(field: &'static str, error: MatterFileError) -> MatterError {
         },
         MatterFileError::Secret(_) => invalid(),
         _ => MatterError::Rejected("MATTER_FILE_REJECTED"),
+    }
+}
+
+#[cfg(test)]
+mod artifact_admission_tests {
+    use super::*;
+
+    #[test]
+    fn artifact_and_preview_distinguish_identifiers_from_credentials() {
+        for text in [
+            "PeerAgent/task/task-b0b7afae640a1d10",
+            "PeerAgent/task/task-ead11f777c170a12",
+            "disk-1234567890abcdef",
+            "desk-1234567890abcdef",
+            "mask-0123456789abcdef",
+            "_sk-0123456789abcdef",
+        ] {
+            assert!(validate_artifact_text(text, "reportBody").is_ok(), "{text}");
+            assert_eq!(crate::memory_secret_reason(text), None);
+            assert_eq!(crate::redact_shell_output(text), text);
+        }
+        for text in [
+            "sk-0123456789abcdef0123456789",
+            "\"sk-0123456789abcdef0123456789\"",
+            "OPENAI_API_KEY=sk-proj-0123456789abcdef",
+            "Authorization: Bearer sk-0123456789abcdef",
+            "中文sk-ant-0123456789abcdef",
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+            "github_pat_0123456789abcdefghijklmnopqrstuvwxyz",
+            "AKIA0123456789ABCDEF",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            assert!(validate_artifact_text(text, "reportBody").is_err());
+            assert!(crate::memory_secret_reason(text).is_some());
+            assert_ne!(crate::redact_shell_output(text), text);
+        }
+        let long = format!("{}task-1234567890abcdef", " ".repeat(1742));
+        assert!(validate_artifact_text(&long, "reportBody").is_ok());
+    }
+
+    #[test]
+    fn stored_handoff_and_followup_never_return_host_paths() {
+        assert_eq!(
+            specification_assignment(
+                "Continue from the stored Matter files.\n{\"spec\":{\"absolutePath\":\"/Users/example/.peer-agent/spec.md\"},\"brief\":\"Run the task\"}"
+            ),
+            "Run the task"
+        );
+        assert_eq!(
+            specification_assignment(
+                "Continue from the stored Matter files.\n{\"spec\":{\"absolutePath\":"
+            ),
+            "Continue from the stored Matter files."
+        );
+        assert_eq!(
+            specification_assignment(
+                "Reply\n\nMatter id run id. Continue in this same run and worktree. Read spec.md and the latest report.md with read_file. spec absolutePath /Users/example/.peer-agent/spec.md"
+            ),
+            "Reply"
+        );
     }
 }

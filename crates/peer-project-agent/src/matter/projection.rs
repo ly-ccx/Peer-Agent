@@ -86,6 +86,18 @@ fn run_plan_snapshot(home: &Path, scope: &str, run: &Value) -> Option<Value> {
 }
 
 fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
+    if run["failureCode"] == "matter_delivery_persist_failed"
+        && run["deliveryReasonCode"].is_null()
+        && let Some(plan) = run_plan_snapshot(home, scope, run)
+        && plan["delegationOrigin"]["followUpEpoch"]
+            .as_u64()
+            .unwrap_or(0)
+            == run["followUpEpoch"].as_u64().unwrap_or(0)
+    {
+        for key in ["deliveryReasonCode", "deliveryReportBytes"] {
+            run[key] = plan["failure"]["diagnostic"][key].clone();
+        }
+    }
     if (run["state"] == "blocked" || run["hostStatus"] == "blocked")
         && run["blockReason"]
             .as_str()
@@ -172,11 +184,15 @@ pub(crate) fn summarize_run(run: &Value) -> Value {
         "effort": runtime["effort"].as_str().or_else(|| run["effort"].as_str()),
         "worktreePath": binding["worktreePath"].as_str().or_else(|| run["worktreePath"].as_str()),
         "branch": binding["branch"].as_str().or_else(|| run["git"]["taskBranch"].as_str()),
+        "baseSha": binding["baseSha"].as_str().or_else(|| run["git"]["baseSha"].as_str()),
+        "isolation": binding["effectiveIsolation"].as_str().or_else(|| run["git"]["isolation"].as_str()),
         "startedAt": run["startedAt"].as_str(),
         "endedAt": run["endedAt"].as_str(),
         "updatedAt": run["updatedAt"].as_str(),
         "failureStage": run["failureStage"],
         "failureReasonCode": run["failureReasonCode"],
+        "deliveryReasonCode": run["deliveryReasonCode"],
+        "deliveryReportBytes": run["deliveryReportBytes"],
         "failureSummary": run["failureSummary"],
         "failureCode": run["failureCode"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
         "blockReason": run["blockReason"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),

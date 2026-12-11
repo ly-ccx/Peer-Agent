@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deriveMatterDisplayState, matterPresentation, type MatterDisplayInput } from './matterDisplayState.ts';
+import type { MatterRun } from '@peer-agent/protocol';
+import { deriveMatterDisplayState, latestMatterRunFailure, matterPresentation, type MatterDisplayInput } from './matterDisplayState.ts';
 
 const matter = (extra: Partial<MatterDisplayInput> = {}): MatterDisplayInput => ({
   status: 'pending', needsYou: false, ...extra,
@@ -126,4 +127,19 @@ test('a draft with no run is not started instead of queued', () => {
   }));
   assert.equal(ready.display, 'review');
   assert.equal(ready.labelKey, 'projectAgent.workPanel.matter.review');
+});
+
+test('only the authoritative latest failure appears alongside a real wait', () => {
+  const question = matter({ lifecycleState: 'waiting_input', waitingOn: 'parent_bot' });
+  const failed: MatterRun = {
+    sessionId: 'failed', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'failed',
+  };
+  assert.equal(matterPresentation(question).display, 'waiting');
+  assert.equal(latestMatterRunFailure(question, [failed]), failed);
+  for (const state of ['running', 'queued'] as const) {
+    assert.equal(latestMatterRunFailure(question, [{ ...failed, state, hostStatus: state }, failed]), undefined);
+  }
+  for (const status of ['delivered', 'cancelled'] as const) {
+    assert.equal(latestMatterRunFailure({ ...question, status }, [failed]), undefined);
+  }
 });

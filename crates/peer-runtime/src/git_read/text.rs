@@ -10,41 +10,18 @@ fn regex(s: &str) -> Regex {
         .expect("fixed redaction pattern")
 }
 pub(super) fn redact(raw: &str) -> String {
+    let mut text = peer_store::memory_markdown::redact_credential_text(raw);
     let mut units = 0;
-    let mut end = 0;
-    for (pos, c) in raw.char_indices() {
-        if units + c.len_utf16() > super::limits().preview_units {
-            break;
-        }
-        units += c.len_utf16();
-        end = pos + c.len_utf8();
-    }
-    let mut text = raw[..end].to_owned();
-    if end < raw.len() {
-        text.push_str("\n...[preview truncated]");
-    }
-    redact_patterns(text)
-}
-
-fn redact_patterns(mut text: String) -> String {
-    static RE: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    for (re, to) in RE.get_or_init(|| {
-        vec![
-            (regex("AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
-            (regex("sk-[A-Za-z0-9_-]{20,}"), "[REDACTED_API_KEY]"),
-            (
-                regex(&format!(r"((?i-u:Bearer)[{WS}]+)[A-Za-z0-9._-]+")),
-                "${1}[REDACTED_TOKEN]",
-            ),
-            (
-                regex(&format!(
-                    r"((?i-u:[A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY))=)[^{WS}]+"
-                )),
-                "${1}[REDACTED]",
-            ),
-        ]
-    }) {
-        text = re.replace_all(&text, *to).into_owned();
+    let end = text.char_indices().find_map(|(index, ch)| {
+        units += ch.len_utf16();
+        (units > super::limits().preview_units).then_some(index)
+    });
+    if let Some(end) = end {
+        text.truncate(end);
+        text.push_str(
+            "
+...[preview truncated]",
+        );
     }
     text
 }
@@ -75,7 +52,9 @@ pub(crate) fn redact_approval(raw: &str) -> String {
             r#"(?i:((?:\b(?:[a-z0-9_-]*[_-])?(?:api[_-]?key|token|secret|password)\s*[=:]\s*|--(?:[a-z0-9_-]*-)?(?:api[_-]?key|token|secret|password)\s+))(?:'[^']*'|"[^"]*"|[^\s,;]+))"#,
         ))
         .replace_all(raw, "${1}[REDACTED]");
-    redact_origin(redact_patterns(protected.into_owned()))
+    redact_origin(peer_store::memory_markdown::redact_credential_text(
+        &protected,
+    ))
 }
 
 pub(super) struct JsonLimit(pub usize);

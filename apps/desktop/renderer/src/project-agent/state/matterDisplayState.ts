@@ -1,5 +1,5 @@
 import type { TranslationKey } from '@peer-agent/i18n';
-import type { MatterLifecycleState, MatterStatus, MatterWaitingOn } from '@peer-agent/protocol';
+import type { MatterLifecycleState, MatterRun, MatterStatus, MatterWaitingOn } from '@peer-agent/protocol';
 
 /** One display vocabulary for every Matter surface. Domain status stays on the document. */
 export type MatterDisplayState =
@@ -124,6 +124,18 @@ export function matterPresentation(matter: MatterDisplayInput): MatterPresentati
 function failedHost(value: string | null | undefined): boolean {
   return value === 'failed' || value === 'verification_failed' || value === 'blocked'
     || value === 'unknown' || value === 'interrupted' || value === 'awaiting_outcome';
+}
+
+export function latestMatterRunFailure(
+  matter: Pick<MatterDisplayInput, 'status' | 'lifecycleState'>,
+  runs: readonly MatterRun[],
+): MatterRun | undefined {
+  if (matter.status === 'delivered' || matter.status === 'cancelled'
+    || matter.lifecycleState === 'done' || matter.lifecycleState === 'cancelled') return undefined;
+  const latest = runs[0];
+  if (!latest || ['running', 'queued', 'starting', 'verifying', 'result_ready', 'accepted', 'cancelled', 'superseded']
+    .includes(latest.hostStatus ?? latest.state)) return undefined;
+  return failedHost(latest.hostStatus) || failedHost(latest.state) ? latest : undefined;
 }
 
 function verificationFailedValue(value: string | null | undefined): boolean {

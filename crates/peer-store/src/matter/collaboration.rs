@@ -766,6 +766,35 @@ impl MatterRead<'_> {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn open_worker_question(
+        &self,
+        matter: &str,
+        run: &str,
+        epoch: u64,
+    ) -> MatterStoreResult<Option<String>> {
+        if self.version < 3 {
+            return Ok(None);
+        }
+        require_matter(self, matter)?;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT e.event_id FROM matter_events e
+             WHERE e.matter_id=?1 AND e.run_id=?2 AND e.kind='question'
+               AND e.author_role='worker' AND e.blocking=1
+               AND COALESCE(json_extract(e.payload_json,'$.followUpEpoch'),0)=?3
+               AND NOT EXISTS (
+                   SELECT 1 FROM matter_events r
+                   WHERE r.matter_id=e.matter_id AND r.reply_to_event_id=e.event_id
+                     AND r.kind IN ('reply','owner_reply','resolution')
+               )
+             ORDER BY e.seq DESC LIMIT 1",
+                params![matter, run, epoch],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn latest_matter_artifacts(
         &self,
         matter_id: &str,

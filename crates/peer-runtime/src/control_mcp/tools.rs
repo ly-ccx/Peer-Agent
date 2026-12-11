@@ -311,7 +311,8 @@ impl ControlTool {
                             "matter_id":{"type":"string","maxLength":128},
                             "kind":{"type":"string","enum":["progress","question"]},
                             "body":{"type":"string","maxLength":8192},
-                            "operation_id":{"type":"string","maxLength":160}
+                            "operation_id":{"type":"string","maxLength":160},
+                            "blocking":{"type":"boolean","description":"For questions, defaults to true."}
                         }),
                         json!(["kind", "body", "operation_id"]),
                     )
@@ -1094,11 +1095,19 @@ pub(super) fn call(
                     must_fix,
                 }
             } else {
-                check_allowed_keys(&input, &["matter_id", "kind", "body", "operation_id"])?;
+                check_allowed_keys(
+                    &input,
+                    &["matter_id", "kind", "body", "operation_id", "blocking"],
+                )?;
                 let matter_id = bound_matter(scope)?;
                 if !matches!(kind.as_str(), "progress" | "question") {
                     return Err(ControlError::InvalidArguments);
                 }
+                let blocking = match input.get("blocking") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(flag)) if kind == "question" => Some(*flag),
+                    Some(_) => return Err(ControlError::InvalidArguments),
+                };
                 ControlCall::MatterPost {
                     matter_id,
                     run_id: Some(scope.run_id.clone()),
@@ -1107,7 +1116,7 @@ pub(super) fn call(
                     operation_id,
                     expected_revision: None,
                     detail_markdown: None,
-                    blocking: None,
+                    blocking,
                     reply_to: None,
                     must_fix: Vec::new(),
                 }
@@ -1456,7 +1465,7 @@ mod host_binding {
         let posted = call(
             ControlTool::MatterPost,
             &scope,
-            json!({"kind":"question","body":"Which file?","operation_id":"op-1"}),
+            json!({"kind":"question","body":"Which file?","operation_id":"op-1","blocking":true}),
         )
         .unwrap();
         match posted {
@@ -1464,11 +1473,13 @@ mod host_binding {
                 matter_id,
                 run_id,
                 kind,
+                blocking,
                 ..
             } => {
                 assert_eq!(matter_id, "matter-host");
                 assert_eq!(run_id.as_deref(), Some("run-host"));
                 assert_eq!(kind, "question");
+                assert_eq!(blocking, Some(true));
             }
             _ => panic!("unexpected matter call"),
         }

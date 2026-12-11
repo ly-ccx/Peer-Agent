@@ -79,6 +79,27 @@ struct LiveTestClient {
 }
 
 impl LiveTestClient {
+    async fn initialize(stream: DuplexStream) -> Self {
+        let (read, writer) = tokio::io::split(stream);
+        let mut client = Self {
+            reader: BufReader::new(read).lines(),
+            writer,
+            next_id: 1,
+            notifications: VecDeque::new(),
+        };
+        let init = client
+            .call(
+                "core.initialize",
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "client": { "name": "project-bot-live-test", "version": "0.1.0" },
+                }),
+            )
+            .await;
+        assert_eq!(init["protocolVersion"], PROTOCOL_VERSION);
+        client
+    }
+
     async fn send(&mut self, value: &Value) {
         let mut line = serde_json::to_vec(value).expect("serialize request");
         line.push(b'\n');
@@ -359,28 +380,12 @@ async fn spawn_live_server(
 ) -> (LiveTestClient, tokio::task::JoinHandle<std::io::Result<()>>) {
     let (client_stream, server_stream) = tokio::io::duplex(512 * 1024);
     let (server_read, server_write) = tokio::io::split(server_stream);
-    let (client_read, client_write) = tokio::io::split(client_stream);
     let shutdown = CancellationToken::new();
     let mut config = CoreServerConfig::new("0.1.0-test", data_home.to_path_buf());
     config.reverse_request_timeout = Duration::from_secs(5);
     config.model_loader = model_loader;
     let handle = tokio::spawn(serve_io(server_read, server_write, config, shutdown));
-    let mut client = LiveTestClient {
-        reader: BufReader::new(client_read).lines(),
-        writer: client_write,
-        next_id: 1,
-        notifications: VecDeque::new(),
-    };
-    let init = client
-        .call(
-            "core.initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "client": { "name": "project-bot-live-test", "version": "0.1.0" },
-            }),
-        )
-        .await;
-    assert_eq!(init["protocolVersion"], PROTOCOL_VERSION);
+    let client = LiveTestClient::initialize(client_stream).await;
     (client, handle)
 }
 

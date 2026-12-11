@@ -669,7 +669,9 @@ impl MatterService {
                 run["git"] = old["git"].clone();
                 run["liveIsolationLost"] = true.into();
             }
-            if run["state"] == "settled" {
+            if run["state"] == "settled"
+                || (run["hostStatus"] == "waiting_agent" && origin["matterWaitEventId"].is_string())
+            {
                 let _ = self.close_external_session_meta(id, &summary.session_id, epoch);
             }
             execution::retain_human_timeline_evidence(&mut run);
@@ -808,6 +810,8 @@ impl MatterService {
                             "acceptance":run["acceptance"],
                             "failureCode":run["failureCode"], "failureStage":run["failureStage"],
                             "failureReasonCode":run["failureReasonCode"],
+                            "deliveryReasonCode":run["deliveryReasonCode"],
+                            "deliveryReportBytes":run["deliveryReportBytes"],
                             "failureSummary":run["failureSummary"],
                         }),
                     )?;

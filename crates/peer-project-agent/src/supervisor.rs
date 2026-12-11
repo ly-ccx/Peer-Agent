@@ -2511,6 +2511,14 @@ impl SessionSupervisor {
             let same = crate::watchdog::assess_same_cause(&facts, Some(&failure));
             payload["failureCode"] = json!(code);
             payload["failureSummary"] = json!(failure.summary);
+            for key in ["deliveryReasonCode", "deliveryReportBytes"] {
+                if let Some(value) = plan["failure"]["diagnostic"]
+                    .get(key)
+                    .filter(|v| !v.is_null())
+                {
+                    payload[key] = value.clone();
+                }
+            }
             payload["sameCauseCount"] = json!(same.count);
             payload["stopAutoRetry"] = json!(same.stop_auto_retry);
             let mut log = facts.failure_log;
@@ -2690,8 +2698,9 @@ impl SessionSupervisor {
         let brief = if external && matter.is_some() {
             crate::matter::spec_files::specification_assignment(&req.brief)
         } else {
-            &req.brief
+            std::borrow::Cow::Borrowed(req.brief.as_str())
         };
+        let brief = brief.as_ref();
         if external && req.isolation == "none" {
             return Err(ProjectError::code("runtime_worker_worktree_required"));
         }
@@ -3641,7 +3650,10 @@ impl SessionSupervisor {
                 &owns_lease,
             ))
             .await?;
-            if matches!(outcome.status, "awaiting_outcome" | "queued") {
+            if matches!(
+                outcome.status,
+                "awaiting_outcome" | "queued" | "waiting_agent"
+            ) {
                 return Ok(outcome);
             }
             (outcome, Some(session_id.to_owned()))
@@ -4529,6 +4541,7 @@ impl SessionSupervisor {
                         }
                     }
                     Err(reason) => {
+                        outcome.stop["failureReasonCode"] = json!(reason);
                         delivery_failure =
                             Some(("matter_delivery_persist_failed", reason.to_owned()))
                     }
@@ -4708,6 +4721,7 @@ impl SessionSupervisor {
                         "diagnostic": {
                             "failureStage": outcome.stop["failureStage"].as_str().unwrap_or("execution"),
                             "deliveryReasonCode":outcome.stop["failureReasonCode"],
+                            "deliveryReportBytes":outcome.stop["deliveryReportBytes"],
                             "workerDenial": if permission_failure { denial.clone() } else { Value::Null },
                         },
                     });
