@@ -1901,6 +1901,13 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
                     "summary":"Accepted the verified handoff fixture.",
                 }));
             }
+            if let Some(accepted) = tool_output(body, "item-381-accept") {
+                assert_eq!(accepted["status"], "delivered", "{accepted}");
+                return sse_text_response("The candidate is accepted.");
+            }
+            if matter["runs"][0]["hostStatus"] == "result_ready" {
+                return sse_text_response("The checked candidate is ready. Please confirm closure or request a revision.");
+            }
             return sse_text_response("NO_REPLY");
         }
         if let Some(proof) = tool_output(body, "direct-proof") {
@@ -2218,6 +2225,38 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
                 .unwrap()
                 .unwrap();
             assert_eq!(plan["delegationOrigin"]["independentVerifier"], "passed");
+            let awaiting = wait_for_matter(&mut client, scope, id, |detail| {
+                detail["matter"]["candidateReview"]["phase"] == "awaiting_confirmation"
+            })
+            .await;
+            assert!(awaiting["matter"]["candidateReview"]["replyMessageId"].is_string());
+            assert!(awaiting["matter"]["review"].is_null());
+            let main = bot["profile"]["agentConversationId"].as_str().unwrap();
+            let count_cards = |kind: &str| {
+                conversations
+                    .fold_committed(
+                        main,
+                        || 0,
+                        |count, row, _| {
+                            if row["card"] == kind
+                                && (row["matterId"] == id || row["cards"][0]["matterId"] == id)
+                            {
+                                *count += 1;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap()
+                    .0
+            };
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while count_cards("matter_candidate_review") == 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the Lead's text disposition must reach the main chat");
+            assert_eq!(count_cards("matter_candidate_review"), 1);
             let accept = client.call("project.bot.submitInput", json!({
                 "workspaceId":scope, "matterId":id, "inputId":format!("item-381-accept-{scenario}"),
                 "surface":"desktop", "text":format!("Accept {scenario} fixture result now.")
@@ -2228,6 +2267,17 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             })
             .await;
             assert_eq!(delivered["matter"]["lifecycleState"], "done");
+            assert_eq!(delivered["matter"]["doneMeans"][0]["status"], "met");
+            assert_eq!(delivered["runs"][0]["acceptance"]["acceptedBy"], "main_bot");
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while count_cards("matter_delivery") == 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the verified closure must reach the main chat");
+            assert_eq!(count_cards("matter_delivery"), 1);
+            assert_eq!(count_cards("matter_candidate_review"), 1);
         }
         assert!(
             peer_store::ExecutionResourceStore::open_or_initialize(home.path())

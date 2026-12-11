@@ -168,7 +168,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_post",
             "Append progress, question, reply, needs_you, or revision_request. Questions wake the parent. A reply or revision continues the same Run.",
-            json!({"matterId":text,"operationId":text,"kind":{"enum":["progress","question","reply","needs_you","revision_request"]},"body":text,"expectedRevision":revision,"detailMarkdown":text,"blocking":{"type":"boolean"},"replyTo":text,"mustFix":{"type":"array","items":text}}),
+            json!({"matterId":text,"operationId":text,"kind":{"enum":["progress","question","reply","needs_you","revision_request"]},"body":text,"expectedRevision":revision,"detailMarkdown":text,"blocking":{"type":"boolean"},"replyTo":text,"mustFix":{"type":"array","items":text},"options":{"type":"array","items":text,"maxItems":8},"recommended":text}),
             &["matterId", "operationId", "kind", "body"],
         ),
         (
@@ -179,8 +179,8 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         ),
         (
             "matter_resolve",
-            "Accept a Matter only with report evidence, or cancel it. A dirty worktree is kept when cleanup is requested.",
-            json!({"matterId":text,"operationId":text,"expectedRevision":revision,"outcome":{"enum":["done","cancelled"]},"summary":text,"cleanupWorktree":{"type":"boolean"}}),
+            "Accept the current Matter candidate through its verified completion criteria, or cancel the Matter. Acceptance does not merge branches.",
+            json!({"matterId":text,"operationId":text,"expectedRevision":revision,"outcome":{"enum":["done","cancelled"]},"summary":text,"cleanupWorktree":{"type":"boolean"},"runId":text,"followUpEpoch":{"type":"integer","minimum":0},"briefRevision":revision,"resultRevision":text,"evidenceRefs":{"type":"array","items":text},"verifiedCriteria":{"type":"array","items":{"type":"object","properties":{"criterionId":text,"status":{"enum":["met","waived"]},"summary":text,"evidenceRefs":{"type":"array","items":text},"waiverReceiptRef":text},"required":["criterionId","status","summary"]}}}),
             &[
                 "matterId",
                 "operationId",

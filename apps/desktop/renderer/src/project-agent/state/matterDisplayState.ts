@@ -1,5 +1,5 @@
 import type { TranslationKey } from '@peer-agent/i18n';
-import type { MatterLifecycleState, MatterRun, MatterStatus, MatterWaitingOn } from '@peer-agent/protocol';
+import type { MatterCandidateReview, MatterLifecycleState, MatterReviewPhase, MatterRun, MatterStatus, MatterWaitingOn } from '@peer-agent/protocol';
 
 /** One display vocabulary for every Matter surface. Domain status stays on the document. */
 export type MatterDisplayState =
@@ -35,6 +35,7 @@ export type MatterDisplayInput = {
   }[];
   readonly lifecycleState?: MatterLifecycleState;
   readonly waitingOn?: unknown;
+  readonly candidateReview?: MatterCandidateReview | null;
 };
 
 const KEYS: Record<MatterDisplayState, TranslationKey> = {
@@ -102,8 +103,23 @@ export type MatterPresentation = {
   readonly lifecycle?: MatterLifecycleState;
 };
 
+const REVIEW_KEYS: Partial<Record<MatterReviewPhase, TranslationKey>> = {
+  submitting: 'projectAgent.matterReview.submitting',
+  verifying: 'projectAgent.matterReview.verifying',
+  awaiting_review: 'projectAgent.matterReview.awaitingReview',
+  reviewing: 'projectAgent.matterReview.reviewing',
+  awaiting_confirmation: 'projectAgent.matterReview.awaitingConfirmation',
+  needs_owner_decision: 'projectAgent.matterReview.needsDecision',
+  review_failed: 'projectAgent.matterReview.failed',
+};
+
 export function matterPresentation(matter: MatterDisplayInput): MatterPresentation {
   const display = deriveMatterDisplayState(matter);
+  const phase = matter.candidateReview?.phase;
+  const reviewLabel = phase && REVIEW_KEYS[phase];
+  if (reviewLabel && display !== 'delivered' && display !== 'cancelled' && display !== 'verification_failed') {
+    return { display, labelKey: reviewLabel, lifecycle: matter.lifecycleState };
+  }
   if (!isMatterLifecycleState(matter.lifecycleState)) return { display, labelKey: matterDisplayKey(display) };
   const waiting = collaborationWaitingOn(matter.waitingOn);
   const unstarted = matter.lifecycleState === 'queued' && isUnstartedMatterDraft(matter);

@@ -143,6 +143,8 @@ pub(crate) fn control_model_call(
             blocking,
             reply_to,
             must_fix,
+            options,
+            recommended,
         } => {
             let mut arguments = json!({
                 "matterId": matter_id,
@@ -167,6 +169,12 @@ pub(crate) fn control_model_call(
             }
             if !must_fix.is_empty() {
                 arguments["mustFix"] = json!(must_fix);
+            }
+            if !options.is_empty() {
+                arguments["options"] = json!(options);
+            }
+            if let Some(recommended) = recommended {
+                arguments["recommended"] = json!(recommended);
             }
             ("peer_control_matter_post", arguments)
         }
@@ -209,17 +217,19 @@ pub(crate) fn control_model_call(
             outcome,
             summary,
             cleanup_worktree,
-        } => (
-            "peer_control_matter_resolve",
-            json!({
-                "matterId": matter_id,
-                "operationId": operation_id,
-                "expectedRevision": expected_revision,
-                "outcome": outcome,
-                "summary": summary,
-                "cleanupWorktree": cleanup_worktree,
-            }),
-        ),
+            candidate,
+        } => {
+            let mut candidate = candidate.clone();
+            candidate.extend([
+                ("matterId".into(), json!(matter_id)),
+                ("operationId".into(), json!(operation_id)),
+                ("expectedRevision".into(), json!(expected_revision)),
+                ("outcome".into(), json!(outcome)),
+                ("summary".into(), json!(summary)),
+                ("cleanupWorktree".into(), json!(cleanup_worktree)),
+            ]);
+            ("peer_control_matter_resolve", Value::Object(candidate))
+        }
         ControlCall::MatterHandoffRun {
             matter_id,
             operation_id,

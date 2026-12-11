@@ -576,6 +576,22 @@ pub(crate) fn verify_binding(binding: &Value) -> bool {
     }
 }
 
+pub(crate) fn candidate_target_checkout(binding: &Value) -> (Option<bool>, Option<bool>) {
+    let Some(target) = binding["targetWorkspacePath"].as_str().map(Path::new) else {
+        return (None, None);
+    };
+    let dirty = local_checkout_git(target, &["status", "--porcelain=v1"])
+        .ok()
+        .map(|status| !status.is_empty());
+    let tip_changed = binding["targetBranch"]
+        .as_str()
+        .zip(binding["expectedTargetTip"].as_str())
+        .and_then(|(branch, tip)| {
+            resolve_commit(target, &format!("refs/heads/{branch}")).map(|head| head != tip)
+        });
+    (dirty, tip_changed)
+}
+
 /// Read-only identity of the authorized checkout, including staged and unstaged changes.
 pub(crate) fn candidate_worktree_revision(binding: &Value) -> Option<Value> {
     if !verify_binding(binding) {

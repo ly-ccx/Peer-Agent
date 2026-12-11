@@ -139,6 +139,7 @@ impl CandidateFacts {
 
 #[path = "browser_evidence.rs"]
 mod browser_evidence;
+mod closure;
 
 impl MatterService {
     pub(super) fn save_review(
@@ -671,6 +672,17 @@ impl MatterService {
         doc: &mut Value,
         request: &DeliveryRequest,
     ) -> Result<Value> {
+        self.review_delivery_with_plan(supervisor, tx, doc, request, None)
+    }
+
+    fn review_delivery_with_plan(
+        &self,
+        supervisor: &SessionSupervisor,
+        tx: &MatterRead<'_>,
+        doc: &mut Value,
+        request: &DeliveryRequest,
+        plan_override: Option<&Value>,
+    ) -> Result<Value> {
         validate_text(&request.summary, MAX_TEXT)?;
         if request.session_id.is_some() || request.follow_up_epoch.is_some() {
             return Err(invalid());
@@ -679,7 +691,7 @@ impl MatterService {
         if request.review_id.as_deref() != review["reviewId"].as_str() {
             return Err(stale());
         }
-        let (facts, checks) = self.complete_review(supervisor, tx, doc, None)?;
+        let (facts, checks) = self.complete_review(supervisor, tx, doc, plan_override)?;
         let plan = facts.plan.as_ref().unwrap_or(&Value::Null);
         if facts.plan.is_some() && !plan["resultAcceptance"]["acceptedAt"].is_string() {
             return Err(MatterError::Rejected("SESSION_ACCEPTANCE_REQUIRED"));

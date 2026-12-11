@@ -11,10 +11,13 @@ interface Props {
 }
 
 function DurationLabel({ surface, timing, i18n, now, title, fallback }: Props & { now: number; title?: string }) {
-  const text = taskExecutionLabel(timing, surface, now, i18n) ?? fallback;
+  const elapsed = taskExecutionLabel(timing, surface, now, i18n);
+  const text = elapsed ?? fallback;
   if (!text) return null;
+  const finished = surface === 'sidebar' && timing.endedAt && elapsed
+    ? i18n.t('projectAgent.matterReview.executionFinished', { duration: elapsed }) : undefined;
   return (
-    <span className={surface === 'header' ? 'bot-task-duration' : 'bot-sidebar-task-duration'} title={title}>
+    <span className={surface === 'header' ? 'bot-task-duration' : 'bot-sidebar-task-duration'} title={finished ?? title} aria-label={finished}>
       {text}
     </span>
   );

@@ -465,56 +465,11 @@ pub fn assess_stall(session: &WatchSessionFacts, now_ms: i64, window_ms: i64) ->
         };
     }
     if session.status == "result_ready" {
-        if waiting_on_user(session) {
-            return StallAssessment {
-                stalled: false,
-                stall_id: None,
-                anchor: None,
-                waiting: true,
-            };
-        }
-        if session.verdict_outcome.as_deref() == Some("failed") {
-            return StallAssessment {
-                stalled: false,
-                stall_id: None,
-                anchor: None,
-                waiting: false,
-            };
-        }
-        let Some(anchor_str) = session.completed_at.as_deref() else {
-            return StallAssessment {
-                stalled: false,
-                stall_id: None,
-                anchor: None,
-                waiting: false,
-            };
-        };
-        let Some(anchor_ms) = parse_iso_ms(anchor_str) else {
-            return StallAssessment {
-                stalled: false,
-                stall_id: None,
-                anchor: None,
-                waiting: false,
-            };
-        };
-        if now_ms - anchor_ms < window {
-            return StallAssessment {
-                stalled: false,
-                stall_id: None,
-                anchor: None,
-                waiting: false,
-            };
-        }
-        let rev = session
-            .result_revision
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(anchor_str);
         return StallAssessment {
-            stalled: true,
-            stall_id: Some(format!("stall:verify:{}:{rev}", session.session_id)),
-            anchor: Some("verification_pending".to_owned()),
-            waiting: false,
+            stalled: false,
+            stall_id: None,
+            anchor: None,
+            waiting: waiting_on_user(session),
         };
     }
 
@@ -547,6 +502,14 @@ pub fn assess_stall(session: &WatchSessionFacts, now_ms: i64, window_ms: i64) ->
             stalled: false,
             stall_id: None,
             anchor: Some(token),
+            waiting: false,
+        };
+    }
+    if session.status == "verifying" && session.verdict_outcome.as_deref() != Some("passed") {
+        return StallAssessment {
+            stalled: true,
+            stall_id: Some(format!("stall:verify:{}:{token}", session.session_id)),
+            anchor: Some("verification_pending".into()),
             waiting: false,
         };
     }
@@ -723,17 +686,6 @@ impl WatchPublisher {
             return delay;
         };
         for s in sessions.values() {
-            if s.status == "result_ready" {
-                if let Some(ref completed) = s.completed_at
-                    && let Some(ms) = parse_iso_ms(completed)
-                {
-                    let rem = ms + window_ms - now_ms;
-                    if rem > 0 {
-                        delay = delay.min(rem);
-                    }
-                }
-                continue;
-            }
             if !matches!(s.status.as_str(), "running" | "verifying") || waiting_on_user(s) {
                 continue;
             }
@@ -914,16 +866,22 @@ mod tests {
         assert!(!waiting.stalled);
         assert!(waiting.waiting);
 
-        // result_ready past window triggers verify stall
         s.needs_user.clear();
         s.status = "result_ready".into();
         s.completed_at = Some("2026-11-20T10:00:00.000Z".into());
         s.result_revision = Some("rev-7".into());
+        s.verdict_outcome = Some("passed".into());
+        assert!(!assess_stall(&s, now_stalled, STALL_WINDOW_MS).stalled);
+
+        s.status = "verifying".into();
+        s.verdict_outcome = None;
         let verify_stall = assess_stall(&s, now_stalled, STALL_WINDOW_MS);
         assert!(verify_stall.stalled);
-        assert_eq!(
-            verify_stall.stall_id.as_deref(),
-            Some("stall:verify:sess-1:rev-7")
+        assert!(
+            verify_stall
+                .stall_id
+                .unwrap()
+                .starts_with("stall:verify:sess-1:")
         );
         assert_eq!(verify_stall.anchor.as_deref(), Some("verification_pending"));
     }

@@ -1431,6 +1431,9 @@ impl ProjectHostRuntime {
             self.emit_changed(vec![workspace_id.to_owned()]);
             return;
         }
+        // Reconcile durable Matter receipts before provider admission. A
+        // recovered reply can produce its card even with no model available.
+        self.host.settle_worker_matter(workspace_id);
         if !self.host.has_pending_work(workspace_id)
             && !self
                 .host

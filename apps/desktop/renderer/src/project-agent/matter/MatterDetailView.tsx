@@ -179,6 +179,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const actions = matter?.actions;
   const presented = matter ? matterPresentation({ ...matter, runs: detail?.runs ?? [] }) : null;
   const botReview = presented?.display === 'review';
+  const reviewPhase = matter?.candidateReview?.phase;
+  const awaitingConfirmation = reviewPhase === 'awaiting_confirmation';
   const ownerWait = presented?.display === 'attention';
   const delivered = presented?.display === 'delivered';
   const failedRun = matter ? latestMatterRunFailure(matter, detail?.runs ?? []) : undefined;
@@ -250,8 +252,15 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
             onOrigin={onOrigin}
             onEvidence={onEvidence}
             criteriaDefaultOpen
-            action={botReview ? <button type="button" className="matter-ledger-cancel" aria-expanded={revisionOpen} disabled={busy}
-              onClick={() => setRevisionOpen(open => !open)}>{i18n.t('projectAgent.matterDetail.addRevision')}</button>
+            action={botReview ? <>
+              {awaitingConfirmation ? <button type="button" className="matter-ledger-cancel" disabled={busy}
+                onClick={() => void clientApi.projectAgentSubmitInput({
+                  workspaceId, matterId, inputId: crypto.randomUUID(), surface: 'desktop',
+                  text: i18n.t('projectAgent.matterReview.confirmPrompt'),
+                }).then(refresh, () => setError('MATTER_UNAVAILABLE'))}>{i18n.t('projectAgent.matterReview.confirm')}</button> : null}
+              <button type="button" className="matter-ledger-cancel" aria-expanded={revisionOpen} disabled={busy}
+                onClick={() => setRevisionOpen(open => !open)}>{i18n.t('projectAgent.matterDetail.addRevision')}</button>
+            </>
               : statusAction === 'cancel' ? <button type="button" className="matter-ledger-cancel" aria-label={i18n.t('projectAgent.matterDetail.cancelMatter')} aria-expanded={change === 'cancel'} disabled={busy}
                 onClick={() => setChange(current => current === 'cancel' ? null : 'cancel')}>
                 {i18n.t('projectAgent.matterDetail.cancel')}
@@ -263,8 +272,15 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
               {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
               {botReview ? <div className="matter-callout-card is-review">
                 <div className="matter-callout-copy">
-                  <strong className="matter-callout-title"><PeerIcon name="clock" size={14} /><span>{i18n.t('projectAgent.matterDetail.hostReviewTitle', { host })}</span></strong>
-                  <span className="matter-callout-desc">{i18n.t('projectAgent.matterDetail.hostReviewDescription')}</span>
+                  <strong className="matter-callout-title"><PeerIcon name="clock" size={14} /><span>{
+                    reviewPhase === 'reviewing' ? i18n.t('projectAgent.matterDetail.hostReviewTitle', { host }) : i18n.t(presented.labelKey)
+                  }</span></strong>
+                  {awaitingConfirmation ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.confirmHint', { host })}</span>
+                    : !reviewPhase || reviewPhase === 'awaiting_review' ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.waitHint', { host })}</span>
+                    : null}
+                  {matter.candidateReview?.leadSummary ? <span className="matter-callout-desc">{matter.candidateReview.leadSummary}</span> : null}
+                  {reviewPhase === 'review_failed' && matter.candidateReview?.reasonCode
+                    ? <span className="matter-callout-desc">{matter.candidateReview.reasonCode}</span> : null}
                 </div>
               </div> : null}
               {ownerWait ? <div className="matter-callout-card is-owner">
@@ -465,6 +481,8 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, 
           <span className="matter-fold-label"><PeerIcon name="chevronRight" size={13} /><span>{isZh ? '完成标准' : 'Done means'}</span></span>
           <span className="matter-fold-summary">{met} / {criteria.length} {isZh ? '已验' : 'verified'}</span>
         </summary>
+        {met < criteria.length && matter.candidateReview?.verification === 'passed'
+          ? <p className="matter-callout-desc matter-criteria-verification-hint">{i18n.t('projectAgent.matterReview.verificationHint')}</p> : null}
         <ul className="matter-ledger-criteria">{criteria.map(item => {
           const verification = reviewed.get(item.id);
           const refs = verification?.status === item.status ? verification?.evidenceRefs ?? [] : [];

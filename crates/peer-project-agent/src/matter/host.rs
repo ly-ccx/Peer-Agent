@@ -244,7 +244,8 @@ impl MatterService {
         let at = now_ms.to_string();
         if self
             .read(scope, |read| match read {
-                Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()),
+                Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()
+                    || read.has_unclassified_candidate_review()?),
                 None => Ok(false),
             })
             .unwrap_or(false)
@@ -338,6 +339,8 @@ impl MatterService {
     ) -> Result<Vec<Value>> {
         let mut changed = self.reconcile_runs(supervisor, scope)?;
         let _ = self.reclaim_expired_runs(supervisor, scope)?;
+        self.reconcile_active_activity(scope)?;
+        changed.extend(self.reconcile_candidate_reviews(supervisor, scope)?);
         let intents = self.outbox(scope)?;
         for intent in &intents {
             match intent.kind.as_str() {
@@ -353,12 +356,36 @@ impl MatterService {
                     // Only the immutable activity link is copied to the chat.
                     // Reading the actual delivery always passes the Matter fence.
                     let at = intent.payload["deliveredAt"].as_str().ok_or_else(invalid)?;
-                    ConversationStore::new(&self.home)
+                    let target = intent.payload["targetConversationId"]
+                        .as_str()
+                        .filter(|target| *target != intent.matter_id)
+                        .unwrap_or(main);
+                    let conversations = ConversationStore::new(&self.home);
+                    if target != main {
+                        let meta = conversations
+                            .read_metadata(target)
+                            .map_err(|_| MatterStoreError::Unavailable)?
+                            .metadata;
+                        if !crate::BotProfileStore::new(&self.home)
+                            .read(scope)
+                            .as_ref()
+                            .zip(meta.as_ref())
+                            .is_some_and(|(profile, meta)| {
+                                crate::runtime_binding::direct_conversation_owned(
+                                    profile, target, meta,
+                                )
+                            })
+                        {
+                            self.settle(scope, intent)?;
+                            continue;
+                        }
+                    }
+                    conversations
                         .append_message_idempotent(
-                            main,
+                            target,
                             &json!({"id":format!("matter-delivery-{}",intent.activity_id),
                             "role":"assistant", "kind":"system_card", "card":"matter_delivery",
-                            "content":"", "createdAt":at,
+                            "content":"", "createdAt":at, "replyTo":intent.payload["replyTo"],
                             "matterId":intent.matter_id,"activityId":intent.activity_id,
                             "cards":[{"cardId":format!("matter-delivery-{}",intent.activity_id),
                                 "kind":"matter_delivery","matterId":intent.matter_id,
@@ -373,6 +400,11 @@ impl MatterService {
                     if let Some(receipt) = self.deliver_run_failure_receipt(scope, intent)? {
                         changed.push(receipt);
                     }
+                }
+                kind if kind.starts_with("emit_candidate_review_receipt:")
+                    && intent.state == "pending" =>
+                {
+                    self.deliver_candidate_review_receipt(supervisor, scope, intent, main)?;
                 }
                 "memory_delivery_candidate"
                     if intent.state == "pending"
@@ -810,6 +842,7 @@ impl MatterService {
                             "status":summary.status,
                             "wakeKind": wake_kind,
                             "resultRevision":run["resultRevision"],
+                            "briefRevision":run["briefRevision"],
                             "acceptance":run["acceptance"],
                             "failureCode":run["failureCode"], "failureStage":run["failureStage"],
                             "failureReasonCode":run["failureReasonCode"],

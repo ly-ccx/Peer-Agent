@@ -143,3 +143,16 @@ test('only the authoritative latest failure appears alongside a real wait', () =
     assert.equal(latestMatterRunFailure({ ...question, status }, [failed]), undefined);
   }
 });
+
+test('a candidate waiting for owner confirmation never has a live review label', () => {
+  const awaited = matterPresentation({
+    status: 'pending', lifecycleState: 'in_review',
+    candidateReview: { phase: 'awaiting_confirmation', verification: 'passed' },
+  });
+  assert.equal(awaited.labelKey, 'projectAgent.matterReview.awaitingConfirmation');
+  const live = matterPresentation({
+    status: 'pending', lifecycleState: 'in_review',
+    candidateReview: { phase: 'reviewing', verification: 'passed' },
+  });
+  assert.equal(live.labelKey, 'projectAgent.matterReview.reviewing');
+});

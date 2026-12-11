@@ -17,6 +17,7 @@ use std::{collections::HashSet, path::Path};
 mod activity;
 #[cfg(test)]
 pub(crate) mod cancel_cleanup_tests;
+mod candidate_review;
 mod ledger;
 pub use ledger::CloseInput;
 mod deliverables;
@@ -1090,6 +1091,26 @@ impl MatterService {
             doc["needsYou"] = Value::Bool(doc["otherHumanGate"] == true);
             if doc["status"] == "waiting" && doc["waiting"]["source"]["ref"] == answer.request_id {
                 set_state(&mut doc, Status::Pending, None)?;
+            }
+            if let Some(source) = payload["sourceEventId"].as_str() {
+                let event = tx.append_matter_event(
+                    id,
+                    peer_store::matter::MatterEventDraft {
+                        event_id: answer_id.clone(),
+                        kind: "owner_reply".into(),
+                        author_role: "owner".into(),
+                        author_id: "owner".into(),
+                        run_id: doc["activeRunId"].as_str().map(str::to_owned),
+                        reply_to_event_id: Some(source.to_owned()),
+                        blocking: false,
+                        body: body.clone(),
+                        payload_json: json!({"requestId":answer.request_id}).to_string(),
+                        artifact_path: None,
+                        artifact_sha256: None,
+                        created_at: now(),
+                    },
+                )?;
+                doc["latestSeq"] = json!(event.seq);
             }
             let activity = op.record(tx, &doc, "decision_answered", &body, payload)?;
             tx.enqueue(

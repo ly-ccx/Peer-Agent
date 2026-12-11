@@ -33,18 +33,18 @@ pub(crate) fn normalize_matter_read_offsets(args: &mut Value) {
     }
 }
 
-struct CollaborationEvent<'a> {
-    kind: &'a str,
-    role: &'a str,
-    author: &'a str,
-    run_id: Option<String>,
-    reply_to: Option<String>,
-    blocking: bool,
-    body: &'a str,
-    payload: Value,
-    artifact_path: Option<String>,
-    artifact_sha: Option<String>,
-    event_id: &'a str,
+pub(super) struct CollaborationEvent<'a> {
+    pub(super) kind: &'a str,
+    pub(super) role: &'a str,
+    pub(super) author: &'a str,
+    pub(super) run_id: Option<String>,
+    pub(super) reply_to: Option<String>,
+    pub(super) blocking: bool,
+    pub(super) body: &'a str,
+    pub(super) payload: Value,
+    pub(super) artifact_path: Option<String>,
+    pub(super) artifact_sha: Option<String>,
+    pub(super) event_id: &'a str,
 }
 
 impl From<CollaborationEvent<'_>> for MatterEventDraft {
@@ -294,6 +294,7 @@ impl MatterService {
             "number": matter["number"],
             "title": matter["title"],
             "activeRunId": matter["activeRunId"],
+            "candidateReview": matter["candidateReview"],
             "activeRun": detail["activeRun"],
             "latestRun": detail["runs"].get(0).map(summarize_run),
             "events": events["events"],
@@ -557,10 +558,61 @@ impl MatterService {
                 .into(),
             )?;
             doc["latestSeq"] = json!(event.seq);
-            if kind == "needs_you" && !doc["needsYouDecision"].is_object() {
+            if kind == "needs_you" && !unresolved_decision(&doc) {
+                if role == "parent_bot" {
+                    let draft = DecisionDraft {
+                        context: "Matter candidate review".into(),
+                        question: body
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(300)
+                            .collect(),
+                        options: args["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .enumerate()
+                            .map(|(index, item)| {
+                                let label = item
+                                    .as_str()
+                                    .or_else(|| item["label"].as_str())
+                                    .ok_or_else(invalid)?;
+                                let id = item["id"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| format!("option-{}", index + 1));
+                                Ok(DecisionOption {
+                                    recommended: args["recommended"].as_str().is_some_and(
+                                        |recommended| recommended == id || recommended == label,
+                                    ),
+                                    id,
+                                    label: label.to_owned(),
+                                    summary: None,
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                        approve_done_means: None,
+                    };
+                    let mut decision = prepare_decision(&draft, &doc)?;
+                    decision["sourceEventId"] = json!(event.event_id);
+                    let record = Operation {
+                        scope,
+                        id: operation,
+                        actor: Actor::MainBot(id),
+                        memory_refs: &[],
+                    };
+                    record.record(tx, &doc, "decision_asked", "", decision.clone())?;
+                    doc["needsYouDecision"] = decision;
+                }
                 doc["needsYou"] = json!(true);
             }
             if kind == "revision_request" && !stale {
+                if doc["candidateReview"]["candidate"].is_object() {
+                    doc["candidateReview"]["phase"] =
+                        json!(peer_protocol::project_matter::MatterReviewPhase::RevisionRequested);
+                }
                 doc["status"] = json!("in_progress");
                 doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
                 if let Some(run) = &run_id {
@@ -2382,6 +2434,9 @@ impl MatterService {
         let id = self.resolve_matter_id(scope, raw_id)?;
         let mut resolved = args.clone();
         resolved["matterId"] = json!(id);
+        if resolved["outcome"] == "done" {
+            return self.resolve_reviewed_candidate(supervisor, scope, holds_lease, &id, &resolved);
+        }
         if resolved["outcome"].as_str() == Some("cancelled") {
             let operation = required_text(&resolved, "operationId")?;
             validate_key(operation)?;
@@ -2677,6 +2732,10 @@ impl MatterService {
                 doc["briefRevision"].as_u64().unwrap_or(1),
             );
             let epoch = meta["epoch"].as_u64().unwrap_or(0);
+            if previous.is_some() && doc["candidateReview"]["candidate"].is_object() {
+                doc["candidateReview"]["phase"] =
+                    json!(peer_protocol::project_matter::MatterReviewPhase::RevisionRequested);
+            }
             activate_run(doc, session_id)?;
             let started_exists = tx.matter_event(matter_id, &started_id)?.is_some();
             if !started_exists {

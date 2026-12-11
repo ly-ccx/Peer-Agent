@@ -62,6 +62,7 @@ export interface BotChatCard {
   readonly ruleScope?: string;
   readonly ruleBlockedReason?: string;
   readonly matterRunFailure?: import('@peer-agent/protocol').MatterRunFailureReceipt;
+  readonly matterCandidateReview?: import('@peer-agent/protocol').MatterCandidateReviewReceipt;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
@@ -849,6 +850,21 @@ export function readBotCards(value: unknown): BotChatCard[] {
       : undefined;
     const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity);
     const matterRunFailure = readMatterRunFailureReceipt(record);
+    const disposition = record.disposition;
+    const matterId = readString(record.matterId);
+    const matterCandidateReview = record.kind === 'matter_candidate_review'
+      && /^[a-z0-9_-]{1,128}$/i.test(matterId)
+      && typeof record.number === 'number' && Number.isSafeInteger(record.number) && record.number > 0
+      && (disposition === 'awaiting_confirmation' || disposition === 'needs_owner_decision' || disposition === 'review_failed')
+      ? { matterId, number: record.number, title: readString(record.title).slice(0, 240), disposition,
+          verification: readString(record.verification),
+          changedFileCount: typeof record.changedFileCount === 'number' ? record.changedFileCount : undefined,
+          reportBytes: typeof record.reportBytes === 'number' ? record.reportBytes : undefined,
+          leadSummary: readString(record.leadSummary).slice(0, 240), reasonCode: readString(record.reasonCode),
+          decisionOptions: Array.isArray(record.decisionOptions)
+            ? record.decisionOptions.filter((option): option is string => typeof option === 'string').slice(0, 8) : undefined,
+          mainTreeDirty: record.mainTreeDirty === true } as const
+      : undefined;
     cards.push({
       ...(runtimeIdentity ? { runtimeIdentity } : {}),
       cardId,
@@ -860,6 +876,7 @@ export function readBotCards(value: unknown): BotChatCard[] {
       ...(typeof record.approvalReview === 'string' && record.approvalReview.length <= 32_768 ? { approvalReview: record.approvalReview } : {}),
       content: readString(record.content),
       ...(matterRunFailure ? { matterRunFailure } : {}),
+      ...(matterCandidateReview ? { matterCandidateReview } : {}),
       ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)
         ? { matterDelivery: { matterId: readString(record.matterId), activityId: readString(record.activityId) } } : {}),
       ...(readCompletionReview(record.completionReview) ? { completionReview: readCompletionReview(record.completionReview)! } : {}),

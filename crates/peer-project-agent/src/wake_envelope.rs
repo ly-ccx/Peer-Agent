@@ -376,6 +376,9 @@ fn build_with_reports(
     let count = events.len().min(MAX_ITEMS);
     let chars = MAX_INLINE_WORKER_OUTPUT_CHARS.min((MAX_WAKE_ENVELOPE_BYTES / 2) / count.max(1));
     let mut message = String::from(HEADER);
+    if let Some(guidance) = candidate_review_guidance(events.iter().copied()) {
+        message.push_str(&guidance);
+    }
     let mut omitted = events.len() > count;
     let mut reports = HashMap::new();
     let mut coordination_event_ids = Vec::new();
@@ -424,6 +427,23 @@ fn build_with_reports(
         reports,
         coordination_event_ids,
     }
+}
+
+pub(crate) fn candidate_review_guidance<'a>(
+    events: impl IntoIterator<Item = &'a Value>,
+) -> Option<String> {
+    let candidates: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| event["payload"]["candidateReview"].as_object())
+        .take(4)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\nHost candidate review facts: {}\nRead the recorded report and candidate evidence. In this wake, record a structured disposition: call matter_resolve(outcome=done) if the criteria are supported and no user decision is required; request a revision with matter_post(kind=revision_request) or matter_handoff_run for missing or failed evidence; call matter_post(kind=needs_you) with a question, options and recommendation if you need a user decision. An ordinary text question alone does not record a decision. Review approval does not authorize merging a branch.\n",
+        json!(candidates),
+    ))
 }
 
 pub fn build_inline_wake_message(
