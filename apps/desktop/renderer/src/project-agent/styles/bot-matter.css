@@ -461,6 +461,7 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-ledger-cover h2 { margin: 0; font-size: 15px; font-weight: 650; line-height: 1.38; letter-spacing: -0.012em; color: var(--graphite-base); overflow-wrap: anywhere; }
 .matter-ledger-cover code { margin-inline-end: 4px; color: var(--graphite-soft); font: 500 12px var(--font-mono); }
 .matter-ledger-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; color: var(--graphite-soft); font-size: 12px; }
+.matter-ledger-review-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; flex-shrink: 0; }
 .matter-meta-sep { color: color-mix(in srgb, var(--graphite-soft) 55%, transparent); }
 .matter-origin-link {
   display: inline-flex;
@@ -909,3 +910,67 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-fold[open] > summary > svg,
 .matter-fold[open] > summary .matter-fold-label > svg { transform: rotate(90deg); }
 .bot-work-panel .matter-fold:not([open]) > summary > svg { transform: none; }
+
+.matter-candidate-receipt {
+  box-sizing: border-box;
+  width: min(100%, 640px);
+  min-width: 0;
+  max-width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--ui-radius-inset);
+  background: var(--paper-raised);
+  color: var(--graphite-base);
+}
+.matter-candidate-receipt > header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.matter-candidate-receipt strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.matter-candidate-receipt-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 6px;
+  border-radius: var(--ui-radius-pill);
+  background: var(--state-warning);
+  vertical-align: 2px;
+}
+.matter-candidate-receipt[data-disposition="review_failed"] .matter-candidate-receipt-dot { background: var(--state-danger); }
+.matter-candidate-receipt .matter-text-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 3px;
+  font-size: 12px;
+  color: var(--graphite-secondary);
+  white-space: nowrap;
+}
+.matter-candidate-receipt .matter-text-button:hover { background: var(--paper-sunken); color: var(--graphite-base); }
+.matter-candidate-receipt .matter-text-button:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: 2px;
+}
+.matter-candidate-receipt-facts, .matter-candidate-receipt-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--graphite-secondary);
+}
+.matter-candidate-receipt-excerpt {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 6px 0 0;
+  color: var(--graphite-base);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+.matter-candidate-receipt-hint { margin-top: 8px; }
+.matter-criteria-verification-hint { margin: 2px 14px 6px; }

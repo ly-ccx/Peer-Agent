@@ -287,6 +287,11 @@ impl ProjectAgentRunner {
                 }
                 lines.push(format!("- {}", parts.join(" | ")));
             }
+            if let Some(guidance) =
+                crate::wake_envelope::candidate_review_guidance(opts.wake_events)
+            {
+                lines.push(guidance);
+            }
             let prompt = lines.join("\n");
             let virtual_input = ProjectInput {
                 input_id: format!("wake-{}", &wake_hash[..wake_hash.len().min(32)]),

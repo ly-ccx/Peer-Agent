@@ -1099,6 +1099,8 @@ pub(super) fn run_fact(
     }
     if matches!(summary.status.as_str(), "result_ready" | "accepted") {
         run["resultRevision"] = review::result_revision(plan).clone();
+        run["candidateVerifierOutcome"] = plan["delegationOrigin"]["independentVerifier"].clone();
+        run["candidateMainTreeDirty"] = plan["deliveryBinding"]["mainTreeDirty"].clone();
         run["resultClean"] = plan["matterResultGit"]["clean"].clone();
         run["resultCommit"] = plan["matterResultGit"]["commit"].as_str().map_or_else(
             || plan["deliveryReview"]["snapshot"]["taskHead"].clone(),

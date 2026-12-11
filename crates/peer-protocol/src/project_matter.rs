@@ -282,6 +282,20 @@ pub enum MatterLifecycleState {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum MatterReviewPhase {
+    Submitting,
+    Verifying,
+    AwaitingReview,
+    Reviewing,
+    AwaitingConfirmation,
+    NeedsOwnerDecision,
+    RevisionRequested,
+    Delivered,
+    ReviewFailed,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MatterWaitingOn {
     ParentBot,
     Owner,

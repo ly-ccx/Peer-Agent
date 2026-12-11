@@ -244,7 +244,8 @@ impl MatterService {
         let at = now_ms.to_string();
         if self
             .read(scope, |read| match read {
-                Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()),
+                Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()
+                    || read.has_unclassified_candidate_review()?),
                 None => Ok(false),
             })
             .unwrap_or(false)
@@ -338,6 +339,8 @@ impl MatterService {
     ) -> Result<Vec<Value>> {
         let mut changed = self.reconcile_runs(supervisor, scope)?;
         let _ = self.reclaim_expired_runs(supervisor, scope)?;
+        self.reconcile_active_activity(scope)?;
+        changed.extend(self.reconcile_candidate_reviews(supervisor, scope)?);
         let intents = self.outbox(scope)?;
         for intent in &intents {
             match intent.kind.as_str() {
@@ -353,12 +356,21 @@ impl MatterService {
                     // Only the immutable activity link is copied to the chat.
                     // Reading the actual delivery always passes the Matter fence.
                     let at = intent.payload["deliveredAt"].as_str().ok_or_else(invalid)?;
-                    ConversationStore::new(&self.home)
+                    let target = intent.payload["targetConversationId"]
+                        .as_str()
+                        .filter(|target| *target != intent.matter_id)
+                        .unwrap_or(main);
+                    let conversations = ConversationStore::new(&self.home);
+                    if !self.delivery_target_owned(scope, main, target, &conversations)? {
+                        self.settle(scope, intent)?;
+                        continue;
+                    }
+                    conversations
                         .append_message_idempotent(
-                            main,
+                            target,
                             &json!({"id":format!("matter-delivery-{}",intent.activity_id),
                             "role":"assistant", "kind":"system_card", "card":"matter_delivery",
-                            "content":"", "createdAt":at,
+                            "content":"", "createdAt":at, "replyTo":intent.payload["replyTo"],
                             "matterId":intent.matter_id,"activityId":intent.activity_id,
                             "cards":[{"cardId":format!("matter-delivery-{}",intent.activity_id),
                                 "kind":"matter_delivery","matterId":intent.matter_id,
@@ -373,6 +385,11 @@ impl MatterService {
                     if let Some(receipt) = self.deliver_run_failure_receipt(scope, intent)? {
                         changed.push(receipt);
                     }
+                }
+                kind if kind.starts_with("emit_candidate_review_receipt:")
+                    && intent.state == "pending" =>
+                {
+                    self.deliver_candidate_review_receipt(supervisor, scope, intent, main)?;
                 }
                 "memory_delivery_candidate"
                     if intent.state == "pending"
@@ -810,6 +827,7 @@ impl MatterService {
                             "status":summary.status,
                             "wakeKind": wake_kind,
                             "resultRevision":run["resultRevision"],
+                            "briefRevision":run["briefRevision"],
                             "acceptance":run["acceptance"],
                             "failureCode":run["failureCode"], "failureStage":run["failureStage"],
                             "failureReasonCode":run["failureReasonCode"],
@@ -973,6 +991,29 @@ impl MatterService {
         })
     }
 
+    pub(super) fn delivery_target_owned(
+        &self,
+        scope: &str,
+        main: &str,
+        target: &str,
+        conversations: &ConversationStore,
+    ) -> Result<bool> {
+        if target == main {
+            return Ok(true);
+        }
+        let target_meta = conversations
+            .read_metadata(target)
+            .map_err(|_| MatterStoreError::Unavailable)?
+            .metadata;
+        Ok(crate::BotProfileStore::new(&self.home)
+            .read(scope)
+            .as_ref()
+            .zip(target_meta.as_ref())
+            .is_some_and(|(profile, meta)| {
+                crate::runtime_binding::direct_conversation_owned(profile, target, meta)
+            }))
+    }
+
     pub(super) fn settle(&self, scope: &str, intent: &OutboxIntent) -> Result<()> {
         self.store.write(scope, |tx| -> Result<()> {
             tx.set_intent_state(intent.id, &intent.state, "settled")?;
@@ -1033,7 +1074,7 @@ impl MatterService {
             .iter()
             .filter_map(|event| event["eventId"].as_str())
             .collect();
-        let (observed, _) = conversations
+        let (mut observed, _) = conversations
             .fold_committed(target, HashSet::new, |observed, row, _| {
                 observed.extend(
                     row["meta"]["matterWakeEventIds"]
@@ -1047,6 +1088,36 @@ impl MatterService {
                 Ok(())
             })
             .map_err(|_| MatterStoreError::Unavailable)?;
+        if events.iter().any(is_candidate_review_wake) {
+            self.read(scope, |read| {
+                let read = read.ok_or(MatterStoreError::NotFound)?;
+                let doc = read.get(target)?;
+                if let Some(run) = read.runs(target, 0, 1, false)?.into_iter().next() {
+                    let review =
+                        super::candidate_review::review_projection(&self.home, read, &doc, &run)?;
+                    for event in events
+                        .iter()
+                        .filter(|event| is_candidate_review_wake(event))
+                    {
+                        let Some(id) = event["eventId"].as_str() else {
+                            continue;
+                        };
+                        let payload = &event["payload"];
+                        let current = payload["sessionId"] == run["sessionId"]
+                            && payload["followUpEpoch"] == run["followUpEpoch"]
+                            && payload["resultRevision"] == run["resultRevision"];
+                        if current && review["phase"] == "awaiting_review" {
+                            // An audit row by itself cannot ACK an unresolved
+                            // review after a quiet or failed model turn.
+                            observed.remove(id);
+                        } else if !current || !review.is_null() && review["phase"] != "reviewing" {
+                            observed.insert(id.to_owned());
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
         let completed: Vec<_> = events
             .iter()
             .filter(|event| {
@@ -1082,6 +1153,12 @@ impl MatterService {
             Ok(())
         })
     }
+}
+
+fn is_candidate_review_wake(event: &Value) -> bool {
+    event["matterOutboxId"].is_number()
+        && event["payload"]["status"] == "result_ready"
+        && event["payload"]["resultRevision"].is_string()
 }
 
 impl MatterService {

@@ -4184,6 +4184,14 @@ impl ProjectAgentRunner {
                 .map(str::to_owned)
                 .collect(),
             wake_reports: Arc::new(wake_reports),
+            matter_review_wake_ids: opts
+                .wake_events
+                .iter()
+                .filter(|event| event["payload"]["candidateReview"].is_object())
+                .filter_map(|event| event["eventId"].as_str())
+                .filter(|id| coordination_event_ids.iter().any(|seen| seen == *id))
+                .map(str::to_owned)
+                .collect(),
             published_interactive_refs: vec![],
             activated_packs: initial_packs.clone(),
             memory_inputs: opts
@@ -6197,8 +6205,16 @@ impl ProjectAgentRunner {
             {
                 coordination_event_ids.clear();
             }
-            if !coordination_event_ids.is_empty() {
-                meta["matterWakeEventIds"] = json!(coordination_event_ids);
+            let committed_candidate_reply = matches!(&final_end, TurnEndKind::ReplyCommitted { message_id }
+                if message_id.starts_with("reply-"));
+            let wake_markers: Vec<_> = coordination_event_ids
+                .iter()
+                .filter(|id| {
+                    !committed_candidate_reply || !snapshot.matter_review_wake_ids.contains(id)
+                })
+                .collect();
+            if !wake_markers.is_empty() {
+                meta["matterWakeEventIds"] = json!(wake_markers);
             }
         }
         let mut agent_turn_msg = json!({

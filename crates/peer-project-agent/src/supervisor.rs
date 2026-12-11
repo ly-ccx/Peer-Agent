@@ -5010,6 +5010,28 @@ impl SessionSupervisor {
         )
     }
 
+    /// Replay the exact acceptance already committed by the Matter ledger.
+    pub(crate) fn apply_matter_acceptance(
+        &self,
+        candidate: &Value,
+        acceptance: &Value,
+    ) -> Result<(), ProjectError> {
+        let _transition = self.transition_lock()?;
+        let plan_id = candidate["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let mut plan = self.read_plan(plan_id)?;
+        if plan == *candidate
+            && !plan["resultAcceptance"]["acceptedAt"].is_string()
+            && acceptance["resultRevision"] == plan["updatedAt"]
+        {
+            plan["resultAcceptance"] = acceptance.clone();
+            plan["delegationOrigin"]["phase"] = json!("accepted");
+            self.write_plan(&plan)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn settle_reported_revision(
         &self,
         workspace_id: &str,

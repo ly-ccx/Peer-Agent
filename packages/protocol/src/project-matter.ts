@@ -83,6 +83,30 @@ export type MatterDeliverable = {
   reasonCode?: string | null;
 };
 export type MatterActions = Readonly<Record<'send' | 'comment' | 'answer' | 'export' | 'cancel' | 'reopen', boolean>>;
+export type MatterReviewPhase = 'submitting' | 'verifying' | 'awaiting_review' | 'reviewing'
+  | 'awaiting_confirmation' | 'needs_owner_decision' | 'revision_requested' | 'delivered' | 'review_failed';
+export type MatterCandidateReview = {
+  phase: MatterReviewPhase;
+  verification?: string | null;
+  leadSummary?: string;
+  reasonCode?: string | null;
+  replyMessageId?: string;
+  activitySeq?: number | null;
+};
+export type MatterCandidateReviewReceipt = {
+  matterId: string;
+  number: number;
+  title: string;
+  disposition: 'awaiting_confirmation' | 'needs_owner_decision' | 'review_failed';
+  verification?: string;
+  changedFileCount?: number;
+  reportBytes?: number;
+  leadSummary?: string;
+  reasonCode?: string;
+  decisionOptions?: readonly string[];
+  mainTreeDirty?: boolean;
+};
+
 export type MatterSummary = {
   matterId: string;
   number: number;
@@ -101,6 +125,7 @@ export type MatterSummary = {
   runCount?: number;
   /** Newest run host status. Runs are listed newest first when the full run list is present. */
   latestRunHostStatus?: string | null;
+  candidateReview?: MatterCandidateReview | null;
   /** Derived by the host from the dossier, runs, and open collaboration events. */
   lifecycleState?: MatterLifecycleState;
   waitingOn?: MatterWaitingOn;

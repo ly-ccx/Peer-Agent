@@ -2374,6 +2374,18 @@ impl NativeProjectHost {
                 return Err(err);
             }
         };
+        let candidate_review = matter_service
+            .begin_candidate_review(&self.supervisor, workspace_id, &mut events)
+            .map_err(|err| err.project_error())?;
+        let review_changes: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                let facts = &event["payload"]["candidateReview"];
+                Some(json!({"matterId":facts["candidate"]["matterId"].as_str()?,
+                        "revision":facts["matterRevision"].as_u64()?}))
+            })
+            .collect();
+        self.publish_matter_changes(workspace_id, &review_changes);
         let outcome = Box::pin(self.runner.run_foreground_wake_turn(
             &RunTurnOptions {
                 workspace_id,
@@ -2397,6 +2409,7 @@ impl NativeProjectHost {
             &wake_cancel,
         ))
         .await;
+        drop(candidate_review);
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -2457,8 +2470,28 @@ impl NativeProjectHost {
         self.publish_matter_changes(workspace_id, &outcome.matter_changes);
         if matter_thread {
             if observed && !wake_cancel.is_cancelled() && !rendered.is_empty() {
+                let mut delivered = rendered;
+                if quiet {
+                    let unresolved = matter_service
+                        .unresolved_review_wakes(workspace_id, conv_id, &delivered)
+                        .map_err(|error| error.project_error())?;
+                    delivered.retain(|event| !unresolved.contains(&event["eventId"]));
+                    let missing: Vec<_> = events
+                        .iter()
+                        .filter(|event| unresolved.contains(&event["eventId"]))
+                        .cloned()
+                        .collect();
+                    matter_service
+                        .record_wake_failure(
+                            workspace_id,
+                            &missing,
+                            parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                            "review_disposition_missing",
+                        )
+                        .map_err(|error| error.project_error())?;
+                }
                 matter_service
-                    .settle_wakes(workspace_id, &rendered)
+                    .settle_wakes(workspace_id, &delivered)
                     .map_err(|error| error.project_error())?;
             } else if !wake_cancel.is_cancelled()
                 && !matches!(outcome.end, TurnEndKind::UserStopped)

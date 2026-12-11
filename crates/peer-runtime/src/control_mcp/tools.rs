@@ -301,7 +301,9 @@ impl ControlTool {
                             "detail_markdown":{"type":"string","maxLength":16384},
                             "blocking":{"type":"boolean"},
                             "reply_to":{"type":"string","maxLength":160,"description":"Event ID being answered (required when kind is 'reply')."},
-                            "must_fix":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":16}
+                            "must_fix":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":16},
+                            "options":{"type":"array","items":{"type":"string","maxLength":160},"maxItems":8},
+                            "recommended":{"type":"string","maxLength":160}
                         }),
                         required,
                     )
@@ -341,7 +343,16 @@ impl ControlTool {
                     "expected_revision":{"type":"integer","minimum":1},
                     "outcome":{"type":"string","enum":["done","cancelled"]},
                     "summary":{"type":"string","maxLength":4000},
-                    "cleanup_worktree":{"type":"boolean"}
+                    "cleanup_worktree":{"type":"boolean"},
+                    "run_id":{"type":"string","maxLength":128},
+                    "follow_up_epoch":{"type":"integer","minimum":0},
+                    "brief_revision":{"type":"integer","minimum":1},
+                    "result_revision":{"type":"string","maxLength":160},
+                    "evidence_refs":{"type":"array","items":{"type":"string","maxLength":240},"maxItems":100},
+                    "verified_criteria":{"type":"array","maxItems":16,"items":{"type":"object",
+                        "properties":{"criterionId":{"type":"string"},"status":{"type":"string","enum":["met","waived"]},
+                        "summary":{"type":"string"},"evidenceRefs":{"type":"array","items":{"type":"string"}},
+                        "waiverReceiptRef":{"type":"string"}},"required":["criterionId","status","summary"]}}
                 }),
                 json!([
                     "matter_id",
@@ -465,6 +476,8 @@ pub enum ControlCall {
         blocking: Option<bool>,
         reply_to: Option<String>,
         must_fix: Vec<String>,
+        options: Vec<String>,
+        recommended: Option<String>,
     },
     MatterSubmit {
         matter_id: String,
@@ -489,6 +502,7 @@ pub enum ControlCall {
         outcome: String,
         summary: String,
         cleanup_worktree: bool,
+        candidate: serde_json::Map<String, Value>,
     },
     MatterHandoffRun {
         matter_id: String,
@@ -1056,6 +1070,8 @@ pub(super) fn call(
                         "blocking",
                         "reply_to",
                         "must_fix",
+                        "options",
+                        "recommended",
                     ],
                 )?;
                 if !matches!(
@@ -1082,6 +1098,11 @@ pub(super) fn call(
                 };
                 let reply_to = optional_text(&input, "reply_to", 160)?;
                 let must_fix = decode_string_list(&input, "must_fix", 16, 500)?;
+                let options = decode_string_list(&input, "options", 8, 160)?;
+                let recommended = optional_text(&input, "recommended", 160)?;
+                if kind != "needs_you" && (!options.is_empty() || recommended.is_some()) {
+                    return Err(ControlError::InvalidArguments);
+                }
                 ControlCall::MatterPost {
                     matter_id,
                     run_id: None,
@@ -1093,6 +1114,8 @@ pub(super) fn call(
                     blocking,
                     reply_to,
                     must_fix,
+                    options,
+                    recommended,
                 }
             } else {
                 check_allowed_keys(
@@ -1119,6 +1142,8 @@ pub(super) fn call(
                     blocking,
                     reply_to: None,
                     must_fix: Vec::new(),
+                    options: Vec::new(),
+                    recommended: None,
                 }
             }
         }
@@ -1208,6 +1233,12 @@ pub(super) fn call(
                     "outcome",
                     "summary",
                     "cleanup_worktree",
+                    "run_id",
+                    "follow_up_epoch",
+                    "brief_revision",
+                    "result_revision",
+                    "evidence_refs",
+                    "verified_criteria",
                 ],
             )?;
             let matter_id = direct_matter_id(scope, &input)?;
@@ -1230,6 +1261,42 @@ pub(super) fn call(
                 Some(Value::Bool(flag)) => *flag,
                 Some(_) => return Err(ControlError::InvalidArguments),
             };
+            let mut candidate = serde_json::Map::new();
+            for (wire, core, max) in [
+                ("run_id", "runId", 128),
+                ("result_revision", "resultRevision", 160),
+            ] {
+                if let Some(text) = optional_text(&input, wire, max)? {
+                    candidate.insert(core.to_owned(), json!(text));
+                }
+            }
+            for (wire, core, min) in [
+                ("follow_up_epoch", "followUpEpoch", 0),
+                ("brief_revision", "briefRevision", 1),
+            ] {
+                if let Some(value) = input.get(wire) {
+                    let number = value
+                        .as_u64()
+                        .filter(|number| *number >= min)
+                        .ok_or(ControlError::InvalidArguments)?;
+                    candidate.insert(core.to_owned(), json!(number));
+                }
+            }
+            if input.get("evidence_refs").is_some() {
+                candidate.insert(
+                    "evidenceRefs".into(),
+                    json!(decode_string_list(&input, "evidence_refs", 100, 240)?),
+                );
+            }
+            if let Some(criteria) = input.get("verified_criteria") {
+                let criteria: Vec<peer_protocol::project_matter::MatterCriterionReview> =
+                    serde_json::from_value(criteria.clone())
+                        .map_err(|_| ControlError::InvalidArguments)?;
+                if criteria.len() > 16 {
+                    return Err(ControlError::InvalidArguments);
+                }
+                candidate.insert("verifiedCriteria".into(), json!(criteria));
+            }
             ControlCall::MatterResolve {
                 matter_id,
                 operation_id,
@@ -1237,6 +1304,7 @@ pub(super) fn call(
                 outcome,
                 summary,
                 cleanup_worktree,
+                candidate,
             }
         }
         ControlTool::MatterHandoffRun => {

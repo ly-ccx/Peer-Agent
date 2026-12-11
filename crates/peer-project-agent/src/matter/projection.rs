@@ -217,8 +217,13 @@ fn row_summary(
         _ => (0, None),
     };
     let mut projected_doc = None;
+    let mut candidate_review = Value::Null;
     if let Some(read) = read
-        && (latest_host_status.as_deref() == Some("result_ready") || worker_wait_run(doc).is_some())
+        && (matches!(
+            latest_host_status.as_deref(),
+            Some("result_ready" | "accepted" | "verifying")
+        ) || worker_wait_run(doc).is_some()
+            || doc["status"] == "delivered")
         && let Some(mut latest_run) = read.runs(id, 0, 1, false)?.into_iter().next()
     {
         if latest_host_status.as_deref() == Some("result_ready") {
@@ -227,6 +232,8 @@ fn row_summary(
                 latest_host_status = Some(status.to_owned());
             }
         }
+        candidate_review =
+            super::candidate_review::review_projection(home, read, doc, &latest_run)?;
         if superseded_worker_wait(doc, Some(&latest_run)) {
             let projected = projected_doc.insert(doc.clone());
             set_state(projected, Status::InProgress, None)?;
@@ -260,6 +267,9 @@ fn row_summary(
     });
     if let Some(waiting) = waiting_on {
         summary["waitingOn"] = json!(waiting);
+    }
+    if candidate_review.is_object() {
+        summary["candidateReview"] = candidate_review;
     }
     attach_collaboration(read, id, doc, &mut summary)?;
     Ok(summary)
@@ -485,6 +495,17 @@ impl MatterService {
             if superseded_worker_wait(&doc, runs.first()) && offset == 0 {
                 set_state(&mut doc, Status::InProgress, None)?;
             }
+            let latest = if offset == 0 {
+                runs.first().cloned()
+            } else {
+                read.runs(&id, 0, 1, false)?.into_iter().next()
+            };
+            doc["candidateReview"] = super::candidate_review::review_projection(
+                &self.home,
+                read,
+                &doc,
+                latest.as_ref().unwrap_or(&Value::Null),
+            )?;
             self.project_document(&mut doc, &runs, &open_events)?;
             attach_collaboration(Some(read), &id, &doc.clone(), &mut doc)?;
             let active_run = if let Some(active_id) = doc["activeRunId"].as_str() {

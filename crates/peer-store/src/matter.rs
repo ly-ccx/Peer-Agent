@@ -825,6 +825,89 @@ impl MatterRead<'_> {
         .collect()
     }
 
+    pub fn source_activity_seq(
+        &self,
+        id: &str,
+        stream: &str,
+        source: &str,
+    ) -> MatterStoreResult<Option<u64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT a.seq FROM matter_activity_admissions s
+             JOIN matter_activities a USING (activity_id)
+             JOIN matters m ON m.matter_id=s.matter_id
+             WHERE m.scope=?1 AND s.matter_id=?2 AND s.stream=?3 AND s.source_id=?4",
+                params![self.scope, id, stream, source],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn has_unclassified_candidate_review(&self) -> MatterStoreResult<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(
+              SELECT 1 FROM matters m JOIN matter_runs r ON r.matter_id=m.matter_id
+              WHERE m.scope=?1 AND m.status NOT IN ('delivered','cancelled')
+                AND r.session_id=json_extract(m.document,'$.activeRunId')
+                AND r.state='settled' AND json_extract(r.document,'$.hostStatus')='result_ready'
+                AND json_extract(r.document,'$.briefRevision')=m.brief_revision
+                AND EXISTS (
+                    SELECT 1 FROM matter_outbox o
+                    WHERE o.matter_id=m.matter_id AND o.kind='wake_matter_thread'
+                      AND o.state IN ('settled','unknown')
+                      AND json_extract(o.payload_json,'$.sessionId')=r.session_id
+                      AND json_extract(o.payload_json,'$.followUpEpoch')=r.follow_up_epoch
+                      AND json_extract(o.payload_json,'$.resultRevision')=json_extract(r.document,'$.resultRevision')
+                      AND (json_extract(m.document,'$.candidateReview.candidate.resultRevision')
+                           IS NOT json_extract(r.document,'$.resultRevision')
+                        OR json_extract(m.document,'$.candidateReview.phase')='reviewing'
+                        OR (json_extract(m.document,'$.needsYou')=1 AND
+                            json_extract(m.document,'$.candidateReview.phase') IS NOT 'needs_owner_decision')
+                        OR (o.state='unknown' AND json_extract(m.document,'$.candidateReview.phase')='awaiting_review'))
+                )
+            )",
+            params![self.scope],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn candidate_wake(
+        &self,
+        matter: &str,
+        session: &str,
+        epoch: u64,
+        revision: &str,
+    ) -> MatterStoreResult<Option<(String, String, Value)>> {
+        let row: Option<(String, String, String)> = self
+            .db
+            .query_row(
+                "SELECT o.activity_id, o.state, o.payload_json FROM matter_outbox o
+             JOIN matters m USING (matter_id)
+             WHERE m.scope=?1 AND o.matter_id=?2 AND o.kind='wake_matter_thread'
+               AND json_extract(o.payload_json, '$.sessionId')=?3
+               AND json_extract(o.payload_json, '$.followUpEpoch')=?4
+               AND json_extract(o.payload_json, '$.resultRevision')=?5
+               AND json_extract(o.payload_json, '$.status')='result_ready'
+             ORDER BY o.id DESC LIMIT 1",
+                params![self.scope, matter, session, epoch, revision],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(id, state, payload)| Ok((id, state, decode(&payload)?)))
+            .transpose()
+    }
+
+    pub fn has_candidate_review_receipt(&self, id: &str, receipt: &str) -> MatterStoreResult<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matter_outbox o JOIN matters m USING (matter_id)
+             WHERE m.scope=?1 AND o.matter_id=?2 AND o.kind GLOB 'emit_candidate_review_receipt:*'
+               AND json_extract(o.payload_json, '$.receiptId')=?3)",
+            params![self.scope, id, receipt],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn dispatch_intent(
         &self,
         matter: &str,

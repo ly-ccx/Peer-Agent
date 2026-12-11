@@ -742,7 +742,13 @@ impl ControlEffect {
             Effect::MatterResolve => {
                 let host = self.live_matter_host()?;
                 MatterService::new(&self.home)
-                    .resolve_supervised(&host.supervisor, workspace, host.holds_lease, &self.args)
+                    .resolve_supervised(
+                        &host.supervisor,
+                        workspace,
+                        host.holds_lease,
+                        &self.host.conversation_id,
+                        &self.args,
+                    )
                     .map_err(|error| ProjectError::code(error_code(&error)))
             }
             Effect::MatterHandoffRun => {
@@ -3317,7 +3323,7 @@ mod tests {
                 assert_eq!(post_env["output"]["ok"], true, "{post_env:?}");
                 assert_eq!(prompts.lock().unwrap().len(), 2);
 
-                // 7. matter_resolve(outcome = "done") without report must fail with MATTER_EVIDENCE_REQUIRED (prompt #3).
+                // 7. A live candidate cannot close before settlement (prompt #3).
                 let read_new = mcp_rpc(
                     "tools/call",
                     json!({"name": "matter_read", "arguments": {"matter_id": new_matter_id}}),
@@ -3342,7 +3348,7 @@ mod tests {
                 .await;
                 let err_env = parse_tool_payload(&premature_resolve);
                 assert_eq!(err_env["ok"], false, "{err_env:?}");
-                assert_eq!(err_env["error"], "MATTER_EVIDENCE_REQUIRED", "{err_env:?}");
+                assert_eq!(err_env["error"], "SETTLEMENT_PENDING", "{err_env:?}");
                 assert_eq!(prompts.lock().unwrap().len(), 3);
 
                 // 8. matter_cancel(scope = "run_only") stops active run while keeping Matter open (prompt #4).
@@ -3406,7 +3412,7 @@ mod tests {
         executor.finish().await.unwrap();
         assert!(!dispatched_id.is_empty());
 
-        // Phase 2: switch workspace A to FullLocal -> matter_resolve(done) succeeds with 0 prompts!
+        // Phase 2: FullLocal removes the permission prompt but keeps the Core closure gate.
         peer_store::PolicyStore::new(home.path())
             .update_existing(
                 &ws_a.workspace_id,
@@ -3463,12 +3469,8 @@ mod tests {
                 )
                 .await;
                 let resolved_env = parse_tool_payload(&resolved);
-                assert_eq!(resolved_env["output"]["ok"], true, "{resolved_env:?}");
-                assert_eq!(resolved_env["output"]["status"], "delivered");
-                assert!(
-                    resolved_env["evidenceRef"].is_string(),
-                    "FullLocal execution must return Evidence ref: {resolved_env:?}"
-                );
+                assert_eq!(resolved_env["ok"], false, "{resolved_env:?}");
+                assert_eq!(resolved_env["error"], "SETTLEMENT_PENDING", "{resolved_env:?}");
 
                 // Direct matter_cancel(scope = "matter") on a Matter with a live active Run
                 // must clear activeRunId, mark latestRun cancelled, and retry idempotently
