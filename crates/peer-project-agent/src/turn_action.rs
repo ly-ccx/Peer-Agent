@@ -277,17 +277,18 @@ fn sanitize_relative(workspace: &Path, raw: &str) -> Option<String> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    for needle in [
-        "api_key=",
-        "apikey=",
-        "secret=",
-        "password=",
-        "token=",
-        "sk-",
-    ] {
+    for needle in ["api_key=", "apikey=", "secret=", "password=", "token="] {
         if lower.contains(needle) {
             return None;
         }
+    }
+    if lower.match_indices("sk-").any(|(start, _)| {
+        start == 0 || {
+            let previous = lower.as_bytes()[start - 1];
+            !previous.is_ascii_alphanumeric() && previous != b'_'
+        }
+    }) {
+        return None;
     }
     let candidate = Path::new(trimmed);
     let relative = if candidate.is_absolute() {
@@ -323,6 +324,22 @@ fn sanitize_relative(workspace: &Path, raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_paths_keep_identifier_suffixes_and_hide_credential_prefixes() {
+        let workspace = Path::new("/workspace");
+        for path in [
+            "PeerAgent/task/task-b0b7afae640a1d10",
+            "PeerAgent/task/task-ead11f777c170a12",
+            "disk-1234567890abcdef",
+            "mask-0123456789abcdef",
+        ] {
+            assert_eq!(sanitize_relative(workspace, path).as_deref(), Some(path));
+        }
+        for path in ["sk-0123456789abcdef", "data/sk-proj-0123456789abcdef"] {
+            assert_eq!(sanitize_relative(workspace, path), None);
+        }
+    }
 
     #[test]
     fn page_artifacts_keep_the_latest_revision_and_drop_secrets() {

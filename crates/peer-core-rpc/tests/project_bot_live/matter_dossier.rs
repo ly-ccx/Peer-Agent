@@ -2049,6 +2049,17 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             assert_eq!(result["matter"]["lifecycleState"], "waiting_input");
             assert_eq!(result["matter"]["waitingOn"], "parent_bot");
             assert!(submissions.is_empty());
+            assert!(run["failureCode"].is_null(), "{run}");
+            assert!(
+                !home
+                    .path()
+                    .join("project-runtime/matters")
+                    .join(id)
+                    .join("runs")
+                    .join(session)
+                    .join("report.md")
+                    .exists()
+            );
             assert_eq!(
                 fs::read_to_string(checkout.join("handoff-canary.txt")).unwrap(),
                 "Pending verification\n"
@@ -2068,6 +2079,47 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             assert!(report["reportContent"].as_str().unwrap().contains(branch));
             assert_eq!(report["diffSummary"]["filesChanged"], 1);
         }
+        let activities = peer_store::matter::MatterStore::new(home.path())
+            .read(scope, |read| read.unwrap().activities(id, 0, 100))
+            .unwrap();
+        let wake_sources: Vec<_> = activities
+            .iter()
+            .filter(|item| {
+                if scenario == "blocked" {
+                    item.payload["runId"] == session
+                        && item.payload["wakeKind"] == "matter_question"
+                } else {
+                    item.kind == "run_settled"
+                        && item.payload["sessionId"] == session
+                        && item.payload["hostStatus"] == "result_ready"
+                }
+            })
+            .collect();
+        assert_eq!(wake_sources.len(), 1, "{activities:?}");
+        let wake_id = format!("matter-wake-{}", wake_sources[0].activity_id);
+        let conversations = peer_store::ConversationStore::new(home.path());
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let history = conversations.read_execution_history(id).unwrap();
+                let acknowledgements = history
+                    .history
+                    .messages
+                    .iter()
+                    .filter(|row| {
+                        row["meta"]["matterWakeEventIds"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(|id| id == &wake_id))
+                    })
+                    .count();
+                if acknowledgements > 0 {
+                    assert_eq!(acknowledgements, 1, "duplicate parent wake for {scenario}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("parent did not acknowledge the {scenario} wake"));
         if scenario != "blocked" {
             let plan = peer_store::GoalStore::new(home.path())
                 .read_plan_snapshot(run["planId"].as_str().unwrap())
