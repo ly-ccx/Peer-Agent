@@ -4382,8 +4382,7 @@ async fn coordination_v2_state_survives_host_restart_and_lease_handoff() {
 }
 
 #[tokio::test]
-async fn watchdog_detects_running_and_result_ready_stalls_and_stops_auto_retry_on_same_cause_limit()
-{
+async fn watchdog_stalls_during_verification_only_and_preserves_retry_limits() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
@@ -4449,8 +4448,8 @@ async fn watchdog_detects_running_and_result_ready_stalls_and_stops_auto_retry_o
     assert!(!running_wait_assess.stalled);
     assert!(running_wait_assess.waiting);
 
-    // 3. Watchdog still observes a stalled delivery without emitting a terminal report.
-    let plan_verify = json!({
+    // 3. A verified delivery is waiting for review, not stuck verifying.
+    let mut plan_verify = json!({
         "planId": "plan-wd-1",
         "status": "completed",
         "createdAt": "2026-11-20T10:00:00.000Z",
@@ -4460,18 +4459,33 @@ async fn watchdog_detects_running_and_result_ready_stalls_and_stops_auto_retry_o
         "delegationOrigin": {
             "workspaceId": entry.workspace_id,
             "sessionId": "sess-wd-1",
-            "phase": "result_ready",
+            "phase": "completed",
             "resultRevision": "rev-1",
-            "verdict": { "outcome": "pass", "evidenceRefs": ["ev-1"] }
-        }
+            "independentVerifier": "passed"
+        },
+        "verificationReport": { "passed": true, "evidenceRefs": ["ev-1"] }
     });
-    let ev_verify = publisher.publish(
+    let ev_ready = publisher.publish(
         &entry.workspace_id,
-        &[plan_verify],
+        std::slice::from_ref(&plan_verify),
         "2026-11-20T10:16:00.000Z",
         None,
     );
-    assert!(!ev_verify.iter().any(|e| e["kind"] == "result_ready"));
+    assert!(
+        !ev_ready
+            .iter()
+            .any(|e| e["kind"] == "result_ready" || e["kind"] == "stalled")
+    );
+    plan_verify["status"] = json!("executing");
+    plan_verify["delegationOrigin"]["phase"] = json!("verifying");
+    plan_verify["delegationOrigin"]["independentVerifier"] = Value::Null;
+    plan_verify["verificationReport"] = Value::Null;
+    let ev_verify = publisher.publish(
+        &entry.workspace_id,
+        &[plan_verify],
+        "2026-11-20T10:17:00.000Z",
+        None,
+    );
     assert!(ev_verify.iter().any(|e| {
         e["kind"] == "stalled"
             && e["payload"]["stallId"] == "stall:verify:sess-wd-1:2026-11-20T10:00:00.000Z"
