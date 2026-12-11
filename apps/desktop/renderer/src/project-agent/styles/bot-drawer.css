@@ -395,6 +395,14 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   min-width: 0;
 }
 
+.bot-drawer-pane:focus,
+.bot-drawer-pane:focus-visible,
+.bot-memory-tab:focus,
+.bot-memory-tab:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 .bot-overview-folder {
   display: flex;
   flex-direction: column;

@@ -26,6 +26,12 @@
   flex-direction: column;
 }
 
+.chat-thread:focus,
+.chat-thread:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 .chat-thread-loading {
   flex: 1;
   min-height: 240px;

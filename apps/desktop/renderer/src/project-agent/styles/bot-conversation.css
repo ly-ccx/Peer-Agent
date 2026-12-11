@@ -42,6 +42,12 @@
   padding: 20px 0 8px;
 }
 
+.bot-thread:focus,
+.bot-thread:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 .bot-thread-shell {
   position: relative;
   display: flex;
@@ -109,6 +115,14 @@
   display: flex;
   flex-direction: column;
   padding-bottom: var(--motion-layout-space);
+}
+
+.bot-thread-row:focus,
+.bot-thread-row:focus-visible,
+.bot-thread :is(.bot-reply, .bot-user, .bot-system, .bot-context-boundary, .bot-reply-alias)[tabindex="-1"]:focus,
+.bot-thread :is(.bot-reply, .bot-user, .bot-system, .bot-context-boundary, .bot-reply-alias)[tabindex="-1"]:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 /* Settled history rows skip offscreen style and layout. Focus and open menus

@@ -34,6 +34,10 @@
   background: var(--paper-raised);
   box-shadow: var(--shadow-popover);
 }
+.pa-overflow-menu:focus,
+.pa-overflow-menu:focus-visible {
+  outline: none;
+}
 .pa-overflow-menu button {
   display: block;
   width: 100%;

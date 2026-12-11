@@ -377,7 +377,8 @@
 .bot-work-material-preview p { margin: 0; color: var(--graphite-soft); font-size: var(--ui-font-meta); overflow-wrap: anywhere; }
 .bot-work-material-preview img { display: block; width: 100%; max-height: 60dvh; object-fit: contain; }
 .bot-work-material-code { flex: none; min-width: 0; max-height: 60dvh; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-control); background: var(--paper-base); }
-.bot-work-material-code:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: var(--ui-focus-offset); }
+.bot-work-material-code:focus:not(:focus-visible) { outline: none; }
+.bot-work-material-code:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: calc(-1 * var(--ui-focus-width)); }
 .bot-work-material-preview > footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
 @supports (corner-shape: superellipse(1.4)) {
   .bot-work-panel { corner-shape: var(--surface-corner); }

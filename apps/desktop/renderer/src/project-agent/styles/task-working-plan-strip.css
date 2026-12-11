@@ -44,6 +44,10 @@
     visibility 0s linear var(--za-motion-fast);
 }
 
+.bot-working-plan-scroll:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .bot-working-plan-strip:focus-visible,
 .bot-working-plan-close:focus-visible,
 .bot-working-plan-scroll:focus-visible {

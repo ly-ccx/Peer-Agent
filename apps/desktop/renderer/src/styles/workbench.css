@@ -180,6 +180,18 @@
     pointer-events: auto;
   }
 
+  .workbench-view:focus,
+  .workbench-view:focus-visible,
+  .document-page:focus,
+  .document-page:focus-visible,
+  .browser-webview:focus,
+  .browser-webview:focus-visible,
+  .resource-tab-strip:focus,
+  .resource-tab-strip:focus-visible {
+    outline: none;
+    box-shadow: none;
+  }
+
   /* GoalView slot 的 overflow / flex 滚动契约在 @layer 外（见文件顶部）。 */
 
   /* 子视图占位骨架样式 */
