@@ -1080,7 +1080,7 @@ impl MatterService {
                 Ok(())
             })
             .map_err(|_| MatterStoreError::Unavailable)?;
-        if events.iter().any(|event| is_candidate_review_wake(event)) {
+        if events.iter().any(is_candidate_review_wake) {
             self.read(scope, |read| {
                 let read = read.ok_or(MatterStoreError::NotFound)?;
                 let doc = read.get(target)?;
