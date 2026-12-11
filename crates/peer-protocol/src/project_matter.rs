@@ -5,6 +5,102 @@ use serde::{Deserialize, Serialize};
 pub const MAX_MATTER_CRITERIA: usize = 8;
 pub const MAX_DECISION_OPTIONS: usize = 5;
 
+/// The phase known to the host when a Matter execution failed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterFailureStage {
+    Preflight,
+    Launch,
+    Execution,
+    Verification,
+    Cancelled,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerCheckoutFailure {
+    ParentConversationMissing,
+    ParentConversationOwnerMismatch,
+    ParentConversationUntrusted,
+    MatterBindingMismatch,
+    WorktreeRootUnmanaged,
+    WorktreeGitMissing,
+    WorktreeIdentityMismatch,
+    ScopeMismatch,
+    LeaseChanged,
+}
+
+impl WorkerCheckoutFailure {
+    pub const CODE: &'static str = "runtime_checkout_unverified";
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::ParentConversationMissing => "The dispatch conversation is unavailable.",
+            Self::ParentConversationOwnerMismatch => {
+                "The dispatch conversation belongs to another Bot or workspace."
+            }
+            Self::ParentConversationUntrusted => "The dispatch conversation was not verified.",
+            Self::MatterBindingMismatch => {
+                "The dispatch conversation is not bound to this Matter run."
+            }
+            Self::WorktreeRootUnmanaged => {
+                "The execution directory is outside the managed worktree root."
+            }
+            Self::WorktreeGitMissing => {
+                "The execution directory has no linked Git worktree marker."
+            }
+            Self::WorktreeIdentityMismatch => {
+                "The managed worktree identity could not be verified."
+            }
+            Self::ScopeMismatch => "The Worker execution scope could not be verified.",
+            Self::LeaseChanged => "The host execution lease expired or changed.",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatterRunFailure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<MatterFailureStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason_code: Option<WorkerCheckoutFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_summary: Option<String>,
+}
+
+impl From<WorkerCheckoutFailure> for MatterRunFailure {
+    fn from(reason: WorkerCheckoutFailure) -> Self {
+        Self {
+            failure_stage: Some(MatterFailureStage::Preflight),
+            failure_reason_code: Some(reason),
+            failure_summary: Some(reason.summary().into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatterFailureTransition {
+    Failed,
+    Blocked,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatterRunFailureReceipt {
+    pub matter_id: String,
+    pub number: u64,
+    pub title: String,
+    pub transition: MatterFailureTransition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    #[serde(flatten)]
+    pub diagnostic: MatterRunFailure,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MatterStatus {

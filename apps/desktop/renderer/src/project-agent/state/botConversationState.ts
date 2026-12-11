@@ -1,3 +1,4 @@
+import { readMatterRunFailureReceipt } from './matterFailurePresentation.ts';
 import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { isMemoryRevision, isMemoryScopeKey, type MemoryRef } from '@peer-agent/protocol';
 import { readTraceModelSpans, readTraceSummary, readTraceTool, readWorkReplyTrace, traceNumber } from './replyTraceFacts.ts';
@@ -60,6 +61,7 @@ export interface BotChatCard {
   readonly allowedDecisions?: readonly (import('@peer-agent/protocol').BotApprovalDecision | import('@peer-agent/protocol').WorkerApprovalDecision)[];
   readonly ruleScope?: string;
   readonly ruleBlockedReason?: string;
+  readonly matterRunFailure?: import('@peer-agent/protocol').MatterRunFailureReceipt;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
@@ -846,6 +848,7 @@ export function readBotCards(value: unknown): BotChatCard[] {
       ? record.resolvedState
       : undefined;
     const runtimeIdentity = readRuntimeIdentity(record.runtimeIdentity);
+    const matterRunFailure = readMatterRunFailureReceipt(record);
     cards.push({
       ...(runtimeIdentity ? { runtimeIdentity } : {}),
       cardId,
@@ -856,6 +859,7 @@ export function readBotCards(value: unknown): BotChatCard[] {
       ...(typeof record.persistentRuleBlockedReason === 'string' ? { ruleBlockedReason: record.persistentRuleBlockedReason } : {}),
       ...(typeof record.approvalReview === 'string' && record.approvalReview.length <= 32_768 ? { approvalReview: record.approvalReview } : {}),
       content: readString(record.content),
+      ...(matterRunFailure ? { matterRunFailure } : {}),
       ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)
         ? { matterDelivery: { matterId: readString(record.matterId), activityId: readString(record.activityId) } } : {}),
       ...(readCompletionReview(record.completionReview) ? { completionReview: readCompletionReview(record.completionReview)! } : {}),

@@ -833,6 +833,37 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-callout-title > svg { flex: none; color: var(--state-warning); }
 .matter-callout-card.is-review .matter-callout-title > svg { color: var(--graphite-soft); }
 .matter-callout-card.is-delivered .matter-callout-title > svg { color: var(--state-success); }
+.matter-failure-receipt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 10px 12px;
+  border-radius: var(--ui-radius-inset);
+  background: var(--paper-sunken);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.matter-failure-receipt .matter-text-button {
+  margin-top: 2px;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.4;
+  color: var(--graphite-base);
+  text-align: start;
+  white-space: normal;
+  text-decoration: none;
+}
+.matter-failure-receipt .matter-text-button:hover { text-decoration: underline; }
+.matter-failure-receipt .matter-text-button > svg { flex: none; }
+.matter-failure-receipt button:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: 2px;
+  border-radius: calc(var(--ui-radius-detail) - 1px);
+}
 .matter-callout-desc { color: var(--graphite-soft); font-size: 12px; line-height: 1.45; }
 .matter-callout-sublink {
   display: flex;

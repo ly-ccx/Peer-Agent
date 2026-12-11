@@ -224,3 +224,25 @@ test('MatterDetailView embeds run link in stalled callout and omits duplicate Mi
   assert.doesNotMatch(html, /<h3>关键进展<\/h3>/);
   assert.doesNotMatch(html, /matter-source-switch/);
 });
+
+test('Matter failure receipts keep the task label in read-only views and show a chevron when actionable', () => {
+  const { MatterFailureReceipt } = load(join(rendererSrc, 'project-agent/matter/MatterFailureReceipt.tsx')) as {
+    MatterFailureReceipt: React.ComponentType<Record<string, unknown>>;
+  };
+  const { createI18n } = require('@peer-agent/i18n');
+  const props = {
+    receipt: {
+      matterId: 'm-1', number: 10, title: 'Fix reply filters', transition: 'failed',
+      failureStage: 'preflight', failureReasonCode: 'parent_conversation_owner_mismatch',
+    },
+    i18n: createI18n('en-US'),
+  };
+  const readonly = renderToStaticMarkup(React.createElement(MatterFailureReceipt, props));
+  assert.match(readonly, /Execution failed to start/);
+  assert.match(readonly, /belongs to another Bot or workspace/);
+  assert.match(readonly, /<span class="matter-callout-desc">#10 · Fix reply filters<\/span>/);
+  assert.doesNotMatch(readonly, /<button|chevronRight/);
+
+  const actionable = renderToStaticMarkup(React.createElement(MatterFailureReceipt, { ...props, onOpen: () => {} }));
+  assert.match(actionable, /<button[^>]*>.*View Matter.*#10.*Fix reply filters.*data-peer-icon="chevronRight"/);
+});

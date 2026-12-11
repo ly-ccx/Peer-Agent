@@ -418,6 +418,45 @@ mod tests {
     use peer_project_agent::ProjectAgentActivity;
 
     #[tokio::test]
+    async fn matter_failure_receipt_preserves_navigation_and_diagnostic_in_public_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let engine =
+            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
+        let ctx = engine.context_for_client(1);
+        let host = ctx.project_host.host();
+        let (workspace, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
+        let conv = profile.agent_conversation_id.unwrap();
+        let at = "2026-12-11T00:00:00.000Z";
+        let card = json!({
+            "cardId":"receipt", "kind":"matter_run_failure", "matterId":"matter-10", "number":10,
+            "title":"Fix the filter", "transition":"failed", "failureStage":"preflight",
+            "failureReasonCode":"parent_conversation_owner_mismatch",
+            "failureCode":"runtime_checkout_unverified",
+        });
+        host.conversations().append_message_idempotent(
+            &conv,
+            &json!({
+                "id":"receipt", "role":"assistant", "kind":"system_card", "card":"matter_run_failure",
+                "content":"", "cards":[card], "createdAt":at,
+            }),
+            at,
+            None,
+        ).unwrap();
+        let result = handle_bot_read_conversation(
+            &ctx,
+            json!({
+                "workspaceId":workspace.workspace_id,"conversationId":conv,"view":"interactions",
+                "presentationOnly":true,"acceptFragments":true,"limit":50,
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["messages"][0]["cards"][0], card);
+    }
+
+    #[tokio::test]
     async fn interaction_rpc_preserves_distinct_failures_and_pages_before_legacy_members() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();

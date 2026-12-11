@@ -1805,6 +1805,9 @@ impl ProjectHostRuntime {
                         .await;
                 })
                 .await;
+                if joined.is_ok() && !cancel.is_cancelled() {
+                    rt.host.settle_worker_matter(&ws);
+                }
                 if let Err(error) = joined {
                     stderr_line(format_args!("project worker task {sid} exited: {error}"));
                 }
@@ -1910,6 +1913,7 @@ impl ProjectHostRuntime {
         session_id: &str,
         cancel: &CancellationToken,
     ) {
+        let worker_lease = self.host.lease_epoch(workspace_id);
         let Some(plan) = self
             .host
             .supervisor()
@@ -2014,19 +2018,22 @@ impl ProjectHostRuntime {
                             | "coordination_projection_pending"
                     )
                 {
-                    let _ = self.host.supervisor().fail_session(
+                    let _ = self.host.supervisor().fail_worker_session(
                         workspace_id,
                         session_id,
-                        err.code,
-                        &err.detail,
-                        self.host.holds_lease(workspace_id),
+                        &err,
+                        worker_lease.as_deref().is_some_and(|lease| {
+                            self.host.holds_lease_generation(workspace_id, lease)
+                        }),
                     );
                 }
             }
             Err(failure) => {
                 if !cancel.is_cancelled() {
                     let supervisor = self.host.supervisor();
-                    let lease = self.host.holds_lease(workspace_id);
+                    let lease = worker_lease
+                        .as_deref()
+                        .is_some_and(|lease| self.host.holds_lease_generation(workspace_id, lease));
                     let _ = match failure {
                         RoleLoadFailure::Runtime(denied) => supervisor.fail_runtime_admission(
                             workspace_id,

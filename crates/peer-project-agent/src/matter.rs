@@ -33,6 +33,7 @@ pub use execution::ClaimSession;
 pub(crate) use execution::RunBinding;
 pub(crate) mod memory;
 mod projection;
+pub(crate) use projection::matter_run_engine;
 mod pull_requests;
 mod review;
 pub(crate) use review::result_evidence;

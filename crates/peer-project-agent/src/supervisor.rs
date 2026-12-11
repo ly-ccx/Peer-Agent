@@ -1170,6 +1170,12 @@ fn authorizes_objective_auto_accept(raw: &str) -> bool {
     allow_re.is_match(&clean)
 }
 
+struct WorkerFailure<'a> {
+    code: &'a str,
+    detail: &'a str,
+    diagnostic: Option<&'a peer_protocol::project_matter::MatterRunFailure>,
+}
+
 impl SessionSupervisor {
     fn objective_acceptance_policy(&self, workspace_id: &str, objective_id: &str) -> &'static str {
         let Ok(Some(item)) = ObjectiveStore::new(&self.data_home).get(workspace_id, objective_id)
@@ -3141,7 +3147,17 @@ impl SessionSupervisor {
         detail: &str,
         holds_lease: bool,
     ) -> Result<bool, ProjectError> {
-        self.fail_session_with_receipt(workspace_id, session_id, code, detail, holds_lease, None)
+        self.fail_session_with_receipt(
+            workspace_id,
+            session_id,
+            WorkerFailure {
+                code,
+                detail,
+                diagnostic: None,
+            },
+            holds_lease,
+            None,
+        )
     }
 
     pub fn fail_runtime_admission(
@@ -3160,14 +3176,37 @@ impl SessionSupervisor {
         self.fail_session_with_receipt(
             workspace_id,
             session_id,
-            denied.code,
-            if message.is_empty() {
-                denied.code
-            } else {
-                &message
+            WorkerFailure {
+                code: denied.code,
+                detail: if message.is_empty() {
+                    denied.code
+                } else {
+                    &message
+                },
+                diagnostic: None,
             },
             holds_lease,
             Some(denied),
+        )
+    }
+
+    pub fn fail_worker_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        failure: &ProjectError,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        self.fail_session_with_receipt(
+            workspace_id,
+            session_id,
+            WorkerFailure {
+                code: failure.code,
+                detail: &failure.detail,
+                diagnostic: failure.matter_failure.as_deref(),
+            },
+            holds_lease,
+            None,
         )
     }
 
@@ -3175,8 +3214,7 @@ impl SessionSupervisor {
         &self,
         workspace_id: &str,
         session_id: &str,
-        code: &str,
-        detail: &str,
+        failure: WorkerFailure<'_>,
         holds_lease: bool,
         denied: Option<&peer_runtime::harness::RuntimeDenied>,
     ) -> Result<bool, ProjectError> {
@@ -3187,14 +3225,13 @@ impl SessionSupervisor {
         let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
             return Ok(false);
         };
-        self.fail_plan(&mut plan, code, detail, denied)
+        self.fail_plan(&mut plan, failure, denied)
     }
 
     fn fail_plan(
         &self,
         plan: &mut Value,
-        code: &str,
-        detail: &str,
+        failure: WorkerFailure<'_>,
         denied: Option<&peer_runtime::harness::RuntimeDenied>,
     ) -> Result<bool, ProjectError> {
         if matches!(
@@ -3208,13 +3245,23 @@ impl SessionSupervisor {
         plan["status"] = json!("failed");
         plan["updatedAt"] = json!(at);
         plan["delegationOrigin"]["phase"] = json!("failed");
-        plan["delegationOrigin"]["error"] = json!(code);
-        plan["delegationOrigin"]["errorDetail"] = json!(detail);
+        plan["delegationOrigin"]["error"] = json!(failure.code);
+        plan["delegationOrigin"]["errorDetail"] = json!(failure.detail);
         plan["failure"] = json!({
-            "code": code,
-            "message": detail,
+            "code": failure.code,
+            "message": failure.detail,
             "at": at,
         });
+        if let Some(diagnostic) = failure.diagnostic {
+            plan["failure"]["diagnostic"] = json!(diagnostic);
+        } else if denied.is_some()
+            || external_worker::external(plan)
+                && crate::session_projection::frozen_runtime_identity(plan).is_none()
+        {
+            plan["failure"]["diagnostic"] = json!({
+                "failureStage": "preflight",
+            });
+        }
         if let Some(receipt) = denied {
             plan["failure"]["runtimeAdmission"] = json!(receipt);
         }
@@ -3263,10 +3310,13 @@ impl SessionSupervisor {
         if !cancelled && error.0 != "CANCELLED" {
             self.fail_plan(
                 &mut plan,
-                error.0,
-                error
-                    .failure_message()
-                    .unwrap_or("The host could not run the delegated task."),
+                WorkerFailure {
+                    code: error.0,
+                    detail: error
+                        .failure_message()
+                        .unwrap_or("The host could not run the delegated task."),
+                    diagnostic: None,
+                },
                 None,
             )?;
             return Ok(());
@@ -4542,6 +4592,9 @@ impl SessionSupervisor {
                         "code": err_code,
                         "message": detail,
                         "at": at,
+                        "diagnostic": {
+                            "failureStage": outcome.stop["failureStage"].as_str().unwrap_or("execution"),
+                        },
                     });
                 }
                 if final_status != "interrupted"

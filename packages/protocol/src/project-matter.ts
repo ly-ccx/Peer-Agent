@@ -220,7 +220,25 @@ export type WorkerEvent =
   | { readonly kind: 'text'; readonly preview: string }
   | { readonly kind: 'tool'; readonly stepId: string; readonly name: string; readonly state: 'running' | 'completed' | 'failed' }
   | { readonly kind: 'approval'; readonly approvalId: string };
-export type MatterRun = {
+export type MatterFailureStage = 'preflight' | 'launch' | 'execution' | 'verification' | 'cancelled' | 'outcome_unknown';
+export type MatterRunFailure = {
+  readonly failureStage?: MatterFailureStage;
+  readonly failureCode?: string | null;
+  readonly failureReasonCode?: string;
+  readonly failureSummary?: string;
+  readonly failureDetail?: string;
+};
+export type MatterRunFailureReceipt = MatterRunFailure & {
+  readonly matterId: string;
+  readonly number: number;
+  readonly title: string;
+  readonly transition: 'failed' | 'blocked' | 'outcome_unknown';
+};
+
+export type MatterRun = MatterRunFailure & {
+  readonly engine?: string;
+  readonly model?: string;
+  readonly effort?: string;
   readonly runtimeIdentity?: import('./project.ts').RuntimeFrozenIdentity;
   readonly attemptId?: string;
   readonly workerEvents?: readonly WorkerEvent[];

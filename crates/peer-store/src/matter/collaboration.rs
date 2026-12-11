@@ -235,12 +235,46 @@ impl MatterStore {
         run_id: &str,
         now_ms: i64,
     ) -> MatterStoreResult<MatterRunLease> {
+        self.acquire_run_lease_inner(scope, matter_id, run_id, now_ms, None)
+    }
+
+    /// The dossier's Run dispatch can leave lease creation to the Worker. It
+    /// must link the current episode first, and cannot revive an expired lease.
+    pub fn acquire_worker_run_lease(
+        &self,
+        scope: &str,
+        matter_id: &str,
+        run_id: &str,
+        epoch: u64,
+        now_ms: i64,
+    ) -> MatterStoreResult<MatterRunLease> {
+        self.acquire_run_lease_inner(scope, matter_id, run_id, now_ms, Some(epoch))
+    }
+
+    fn acquire_run_lease_inner(
+        &self,
+        scope: &str,
+        matter_id: &str,
+        run_id: &str,
+        now_ms: i64,
+        worker_epoch: Option<u64>,
+    ) -> MatterStoreResult<MatterRunLease> {
         if !valid_token(matter_id) || !valid_token(run_id) {
             return Err(MatterStoreError::Invalid);
         }
         self.write(scope, |tx| {
             require_matter(&tx.read, matter_id)?;
             let existing = load_lease(tx.read.db, run_id)?;
+            if let Some(epoch) = worker_epoch {
+                let run = tx.run(matter_id, run_id, epoch)?;
+                if !matches!(run["state"].as_str(), Some("queued" | "running"))
+                    || existing.as_ref().is_some_and(|lease| {
+                        lease.matter_id != matter_id || lease.state != "released"
+                    })
+                {
+                    return Err(MatterStoreError::Invalid);
+                }
+            }
             let (token, heartbeat) = match existing {
                 Some(lease)
                     if lease.state == "active" && lease.heartbeat_at_ms + lease.ttl_ms > now_ms =>
@@ -284,7 +318,10 @@ impl MatterStore {
         self.write(scope, |tx| {
             let lease = load_lease(tx.read.db, run_id)?.ok_or(MatterStoreError::NotFound)?;
             require_matter(&tx.read, &lease.matter_id)?;
-            if lease.fencing_token != token || lease.state != "active" {
+            if lease.fencing_token != token
+                || lease.state != "active"
+                || lease.heartbeat_at_ms.saturating_add(lease.ttl_ms) <= now_ms
+            {
                 return Err(MatterStoreError::Invalid);
             }
             tx.read.db.execute(

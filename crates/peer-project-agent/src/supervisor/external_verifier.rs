@@ -153,7 +153,7 @@ impl SessionSupervisor {
             .with_verified_delivery_scope(cwd, plan_id)?;
         let mut deny = DenyEscalationPermission;
         let mut tools = runtime
-            .begin_direct_turn_with_providers(
+            .begin_external_worker_turn(
                 DirectTurnOptions {
                     workspace_id: workspace,
                     workspace: cwd,
@@ -164,7 +164,6 @@ impl SessionSupervisor {
                     allowlist: &allowed,
                 },
                 &mut deny,
-                None,
                 &local_cancel,
                 vec![provider],
             )
@@ -181,7 +180,6 @@ impl SessionSupervisor {
             permissions: permission,
             resume: None,
             unknown_outcome: false,
-            external_session: std::sync::Mutex::new(None),
         };
         let prompt = crate::runner::external_launch::with_context_note(
             context_note.as_deref(),
@@ -205,7 +203,7 @@ impl SessionSupervisor {
                     prompt: &prompt,
                     cancel: &local_cancel,
                     authority: &authority,
-                    freeze: &mut |identity| {
+                    freeze: &mut |identity, _| {
                         if !authority() || !crate::worktree::verify_binding(delivery) {
                             return Err("runtime_authority_changed");
                         }

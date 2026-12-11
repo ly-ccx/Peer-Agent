@@ -187,7 +187,7 @@ impl MatterService {
             "executionMode": execution_mode,
             "closed": false,
             "unknownOutcome": false,
-            "externalSessionAlive": true,
+            "externalSessionAlive": false,
             "baseSha": request.base_sha.unwrap_or(""),
             "baseRef": request.base_ref.unwrap_or(""),
             "workspaceMode": request.workspace_mode,
@@ -878,7 +878,7 @@ impl MatterService {
             "executionMode": "write",
             "closed": false,
             "unknownOutcome": false,
-            "externalSessionAlive": true,
+            "externalSessionAlive": false,
             "previousRunId": previous,
         });
         files
@@ -2325,7 +2325,7 @@ impl MatterService {
             "executionMode": execution_mode,
             "closed": false,
             "unknownOutcome": false,
-            "externalSessionAlive": true,
+            "externalSessionAlive": false,
             "baseSha": base_sha,
             "baseRef": base_ref,
             "worktree": worktree,
@@ -2387,7 +2387,18 @@ impl MatterService {
                 started_row = Some(tx.append_matter_event(matter_id, started.into())?);
             }
             tx.link_run(matter_id, session_id, epoch, &run)?;
-            super::execution::record_run_blocker(tx, matter_id, &run, None)
+            super::execution::record_run_blocker(tx, matter_id, &run, None)?;
+            if !started_exists && run["state"] == "blocked" {
+                let op = Operation {
+                    scope,
+                    id: operation,
+                    actor: Actor::Host,
+                    memory_refs: &[],
+                };
+                let activity = op.record(tx, doc, "status_changed", "", run.clone())?;
+                self.enqueue_run_failure_receipt(tx, scope, doc, &activity, plan, &run)?;
+            }
+            Ok(())
         })?;
         if let Some(row) = started_row {
             self.mirror_event(matter_id, &row);
@@ -2471,7 +2482,11 @@ pub(crate) fn external_resume(
         return Ok(ResumeChoice::RefuseUnknown);
     }
     match meta["externalSessionRef"].as_str() {
-        Some(session) if !session.is_empty() && meta["externalSessionAlive"] != false => {
+        Some(session)
+            if !session.is_empty()
+                && (meta["externalSessionResumable"] == true
+                    || meta["externalSessionAlive"] != false) =>
+        {
             Ok(ResumeChoice::Continue(session.to_owned()))
         }
         Some(session) if !session.is_empty() => {
@@ -2543,6 +2558,7 @@ pub(crate) fn admit_external_run(
     run_id: &str,
     worktree: &Path,
     base_sha: Option<&str>,
+    required_epoch: Option<u64>,
 ) -> Result<Option<i64>> {
     if !valid_run_token(run_id) {
         return Ok(None);
@@ -2558,6 +2574,27 @@ pub(crate) fn admit_external_run(
         }
         let _ = MatterFiles::new(home).write_run_meta(matter_id, run_id, &meta.to_string());
     };
+    if let Some(epoch) = required_epoch {
+        let mut meta = service.meta(matter_id, run_id);
+        let existing = meta["leaseToken"]
+            .as_i64()
+            .filter(|_| meta["epoch"] == epoch);
+        let lease = if let Some(token) = existing {
+            service
+                .store
+                .heartbeat_run_lease(scope, run_id, token, now_ms())?
+        } else {
+            service
+                .store
+                .acquire_worker_run_lease(scope, matter_id, run_id, epoch, now_ms())?
+        };
+        if lease.matter_id != matter_id {
+            return Err(invalid());
+        }
+        meta["epoch"] = json!(epoch);
+        write_binding(&mut meta, Some(lease.fencing_token));
+        return Ok(Some(lease.fencing_token));
+    }
     match service
         .store
         .acquire_run_lease(scope, matter_id, run_id, now_ms())
@@ -2604,6 +2641,31 @@ pub(crate) fn release_external_lease(
             .release_run_lease(scope, run_id, token, now_ms())?;
     }
     Ok(())
+}
+
+impl MatterService {
+    pub(super) fn close_external_session_meta(
+        &self,
+        matter: &str,
+        session: &str,
+        epoch: u64,
+    ) -> Result<()> {
+        let mut meta = self.meta(matter, session);
+        if meta["epoch"].as_u64() != Some(epoch) || meta["externalSessionAlive"] != true {
+            return Ok(());
+        }
+        // A stopped driver may still hold a durable resumption reference.
+        meta["externalSessionAlive"] = json!(false);
+        meta["externalSessionResumable"] = json!(
+            meta["externalSessionRef"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        MatterFiles::new(&self.home)
+            .write_run_meta(matter, session, &meta.to_string())
+            .map_err(file_error)?;
+        Ok(())
+    }
 }
 
 pub(crate) fn remember_external_session(
