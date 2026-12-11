@@ -10,7 +10,7 @@ import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage'
 import { PeerIcon } from '../../ui/icons';
 import type { BotChatCard, BotChatCardAction } from '../state/botConversationState';
 import { readBotCards } from '../state/botConversationState';
-import { agentFailureDetail, agentFailurePresentation, stoppedReplyMessage } from '../state/recoveryPresentation';
+import { acpDenialCardDetail, agentFailureDetail, agentFailurePresentation, stoppedReplyMessage } from '../state/recoveryPresentation';
 import { budgetFailureDetail } from '../state/replyRecoveryState';
 import { cardActionErrorKey } from '../state/cardActionError';
 import { CompletionReview } from './CompletionReview';
@@ -66,7 +66,8 @@ export function CardView({
 
 /** Provider diagnostics are preserved for inspection, separate from actionable cards. */
 export function CardDiagnostics({ cards, i18n }: { readonly cards: readonly BotChatCard[]; readonly i18n: I18nRuntime }) {
-  return <>{cards.filter(card => card.kind === 'agent_unavailable' && card.content).map(card => (
+  return <>{cards.filter(card => card.kind === 'agent_unavailable' && card.content
+    && card.meta?.errorCode !== 'acp_permission_interrupted').map(card => (
     <section className="bot-trace-card bot-context-error" key={card.cardId}>
       <h3>{i18n.t('projectAgent.chat.context.error')}</h3>
       <pre>{card.content}</pre>
@@ -119,7 +120,9 @@ function CardItem({
   const resolved = card.resolvedState === 'resolved';
   const failure = card.kind === 'agent_unavailable' ? agentFailurePresentation(card) : undefined;
   const failureTitle = failure ? i18n.t(failure.messageKey) : '';
-  const failureDetail = failure?.detailKey ? i18n.t(failure.detailKey)
+  const acpDiagnostic = card.meta?.errorCode === 'acp_permission_interrupted' ? card.meta.diagnostic : undefined;
+  const failureDetail = failure?.detailKey
+    ? acpDiagnostic ? acpDenialCardDetail(acpDiagnostic, i18n) : i18n.t(failure.detailKey)
     : failure && !failure.recovering ? agentFailureDetail(card, failureTitle) : null;
   const budgetDetail = failure && !failure.recovering ? budgetFailureDetail(card.recoveryAction) : null;
   const planApproval = card.kind === 'plan_approval';

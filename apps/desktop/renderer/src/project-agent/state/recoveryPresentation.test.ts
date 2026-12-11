@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createI18n } from '@peer-agent/i18n';
-import { accountAdmissionMessage, agentFailureDetail, agentFailurePresentation, isRetiredRecovery, stoppedReplyMessage } from './recoveryPresentation.ts';
+import { acpDenialCardDetail, accountAdmissionMessage, agentFailureDetail, agentFailurePresentation, isRetiredRecovery, stoppedReplyMessage } from './recoveryPresentation.ts';
 
 test('an empty ACP reply or a refused tool is not an unavailable engine', () => {
   const zh = createI18n('zh-CN');
@@ -186,4 +186,27 @@ test('managed worktree denials are localized from host facts with an actionable 
     assert.match(i18n.t(result.detailKey), guidance);
   }
   assert.equal(agentFailureDetail({ content: '代理暂时无法处理这条消息，请重试。' }, '主机器人本次回复未完成。'), null);
+});
+
+test('all ACP denial codes have distinct localized reasons and display the safe tool', () => {
+  const denials = [
+    ['protected_payload_denied', /高置信凭据/, /appears to contain a credential/],
+    ['protected_tool_target_denied', /受保护的位置/, /target is protected/],
+    ['protected_command_denied', /命令触发/, /command was blocked/],
+    ['managed_worktree_write_denied', /任务书/, /task brief/],
+    ['read_only_tool_denied', /只读/, /read.only/i],
+    ['runtime_policy_denied', /运行时策略/, /runtime policy/],
+    ['approval_denied', /未获批准/, /Approval was denied/],
+  ] as const;
+  for (const [denialReasonCode, zh, en] of denials) {
+    const diagnostic = { denialReasonCode, deniedToolName: 'write_file', deniedTargetCategory: 'workspace_file',
+      deniedTargetSummary: 'docs/guide.md' } as const;
+    for (const [locale, reason] of [['zh-CN', zh], ['en-US', en]] as const) {
+      const detail = acpDenialCardDetail(diagnostic, createI18n(locale));
+      assert.match(detail, reason);
+      assert.match(detail, /write_file/);
+      assert.match(detail, /docs\/guide\.md/);
+      assert.ok(!detail.includes(denialReasonCode));
+    }
+  }
 });

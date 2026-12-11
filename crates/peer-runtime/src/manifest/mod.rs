@@ -9,7 +9,9 @@ pub use instances::{
     preset,
 };
 
-pub(crate) use instances::{contains_secret, safe_absolute_path, validate_settings};
+pub(crate) use instances::{
+    contains_high_confidence_secret, contains_secret, safe_absolute_path, validate_settings,
+};
 
 use peer_protocol::runtime_manifest::RuntimeManifest;
 use std::{

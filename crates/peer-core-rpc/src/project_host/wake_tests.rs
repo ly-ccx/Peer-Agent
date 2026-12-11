@@ -911,7 +911,8 @@ for raw in sys.stdin:
             continue
         prompt = id_
         call = {"toolCallId": "blocked-edit", "kind": "edit", "title": "File " + protected,
-                "locations": [{"path": protected}], "rawInput": {"path": protected}, "status": "pending"}
+                "locations": [{"path": protected}], "rawInput": {"toolName": "edit_file", "path": protected},
+                "status": "pending"}
         update("tool_call", **call)
         emit(id="review-write", method="session/request_permission", params={
             "sessionId": session, "toolCall": call, "options": [
@@ -986,9 +987,21 @@ for raw in sys.stdin:
     assert_eq!(failure["meta"]["errorCode"], "acp_permission_interrupted");
     assert_eq!(
         failure["meta"]["diagnostic"],
-        json!({"denialReasonCode":"managed_worktree_write_denied","deniedTool":"file_edit"})
+        json!({
+            "denialReasonCode": "managed_worktree_write_denied", "deniedTool": "file_edit",
+            "deniedToolName": "edit_file", "deniedTargetCategory": "managed_worktree"
+        })
     );
     let original = failure["turnId"].as_str().unwrap();
+    let turn = before
+        .iter()
+        .find(|row| row["kind"] == "agent_turn" && row["turnId"] == original)
+        .unwrap();
+    let step = &turn["rounds"][0]["toolCalls"][0];
+    assert_eq!(step["name"], "edit_file");
+    assert_eq!(step["input"], json!({}));
+    assert_eq!(step["result"]["denial"], failure["meta"]["diagnostic"]);
+    assert!(step["trace"]["targetSummary"].is_null());
     assert!(!before.iter().any(|row| row["kind"] == "agent_reply"));
     assert!(before.iter().any(|row| row["turnId"] == original && row["runtimeProtocol"]["status"] == "completed"));
     assert!(

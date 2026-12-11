@@ -501,3 +501,136 @@ pub(crate) fn contains_secret(value: &str) -> bool {
     });
     CREDENTIAL.is_match(value)
 }
+
+/// Admission requires a credential value. Keep the broader redaction matcher
+/// for metadata and any preview that could disclose user data.
+pub(crate) fn contains_high_confidence_secret(value: &str) -> bool {
+    use std::sync::LazyLock;
+
+    static FORMATS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)(?:^|[^a-z0-9])(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}",
+            r"|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}",
+            r"|akia[a-z0-9]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,})",
+            r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+        ))
+        .expect("credential value formats")
+    });
+    static BEARER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\bbearer[ \t]+([^\s"'\x60<>]+)"#).expect("bearer value")
+    });
+    static ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"(?i)\b(?:api[_-]?key|token|password|secret|cookie)["']?[ \t]*[:=][ \t]*"#,
+            r#"(?:"([a-z0-9._~+/=-]+)"|'([a-z0-9._~+/=-]+)')"#,
+            r#"|[?&](?:api[_-]?key|token|password|secret|cookie)=([a-z0-9._~+/=-]+)"#,
+            r#"(?:$|[\s"'&#])"#
+        ))
+        .expect("credential assignments")
+    });
+
+    FORMATS.is_match(value)
+        || BEARER
+            .captures_iter(value)
+            .any(|candidate| opaque_credential(&candidate[1]))
+        || ASSIGNMENT.captures_iter(value).any(|candidate| {
+            candidate
+                .iter()
+                .skip(1)
+                .flatten()
+                .any(|value| opaque_credential(value.as_str()))
+        })
+}
+
+fn opaque_credential(value: &str) -> bool {
+    if value.len() < 20
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._~+/=-".contains(&byte))
+    {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    if [
+        "placeholder",
+        "example",
+        "dummy",
+        "redacted",
+        "your_",
+        "changeme",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    let mut distinct = [false; 128];
+    for byte in value.bytes() {
+        distinct[usize::from(byte)] = true;
+    }
+    let digit_runs = value
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|run| !run.is_empty())
+        .count();
+    let symbols = value.bytes().filter(|byte| b"~-+/=".contains(byte)).count();
+    let mixed_case = value.bytes().any(|byte| byte.is_ascii_uppercase())
+        && value.bytes().any(|byte| byte.is_ascii_lowercase());
+    // A single numeric suffix also occurs in versioned identifiers.
+    distinct.into_iter().filter(|present| *present).count() >= 8
+        && (digit_runs >= 2
+            || value.bytes().all(|byte| byte.is_ascii_digit())
+            || symbols >= 2 && (mixed_case || digit_runs > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hard_rejection_requires_credential_values() {
+        for text in [
+            "Bearer Scope",
+            "Bearer AuthorizationTokenForRequest",
+            "Bearer AuthorizationTokenForRequest2026",
+            "Bearer token",
+            "Bearer <example-token>",
+            "Bearer ${ACCESS_TOKEN}",
+            "Bearer your_api_token_123456789",
+            "token: string",
+            "api_key: Option<String>",
+            "password = req.body",
+            "password = req.body.someLongPasswordField",
+            "secret: true",
+            "cookie: header",
+            "token: 'dummy_token_123456789012345'",
+            "grep 'Bearer ' docs",
+            "grep 'api_key:' src/",
+        ] {
+            assert!(!contains_high_confidence_secret(text), "{text}");
+        }
+        for text in [
+            "sk-proj-a1b2c3d4e5f6g7h8",
+            "ghp_a1b2c3d4e5f6g7h8",
+            "github_pat_a1b2c3d4e5f6g7h8",
+            "xoxb-a1b2c3d4e5f6g7h8",
+            "AKIA1234567890ABCDEF",
+            "eyJhbGciOiJI.alGciOiJI0F.zfgH0jK7lXy",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----",
+            "Authorization: Bearer 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c",
+            "Authorization: Bearer tok_live_8a9b0c1d2e3f4g5h",
+            "password = 'r7X3sP5lN9fJ2hY6vK4d'",
+            "https://service.invalid/?token=r7X3sP5lN9fJ2hY6vK4d&format=text",
+            r#"{"api_key":"r7X3sP5lN9fJ2hY6vK4d"}"#,
+        ] {
+            assert!(contains_high_confidence_secret(text));
+        }
+    }
+
+    #[test]
+    fn redaction_still_masks_credential_like_metadata() {
+        for text in ["Bearer Scope", "token: string", "api_key: Option<String>"] {
+            assert!(contains_secret(text));
+        }
+    }
+}

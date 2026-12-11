@@ -1,4 +1,4 @@
-import { toolActivityPreview, type ProjectAgentActivity, type ProjectAgentToolPreview, type ReplyTraceSummary, type ReplyTraceTool } from '@peer-agent/protocol';
+import { readAcpDenialDiagnostic, toolActivityPreview, type AcpDenialDiagnostic, type ProjectAgentActivity, type ProjectAgentToolPreview, type ReplyTraceSummary, type ReplyTraceTool } from '@peer-agent/protocol';
 import { toolResultRecords, toolResultStatus, toolStepStatus } from '../drawer/agentProcess.ts';
 import type { BotReplyRow } from './botReplyContinuity';
 import type { BotToolRound, ConversationDisplayRow, RuntimeContextUsage } from './botConversationState';
@@ -19,6 +19,7 @@ export interface TraceStep {
   readonly timingSource?: 'measured' | 'engine_events';
   readonly status?: ReturnType<typeof toolStepStatus>;
   readonly details?: ReplyTraceTool;
+  readonly denial?: AcpDenialDiagnostic;
   readonly input?: ProjectAgentToolPreview;
   readonly output?: ProjectAgentToolPreview;
   /** Present when several execution slices share one timeline. */
@@ -160,6 +161,18 @@ function isFailure(status: TraceStep['status']): boolean {
   return status === 'failed' || status === 'cancelled' || status === 'unknown' || status === 'stopped';
 }
 
+function traceDenial(result: unknown, trace?: ReplyTraceTool): AcpDenialDiagnostic | undefined {
+  const denied = toolResultRecords(result).find(row => row.status === 'denied');
+  const diagnostic = readAcpDenialDiagnostic(denied?.denial)
+    ?? readAcpDenialDiagnostic({ denialReasonCode: trace?.errorCode });
+  return diagnostic?.denialReasonCode ? diagnostic : undefined;
+}
+
+function deniedTraceDetails(denial: AcpDenialDiagnostic): ReplyTraceTool {
+  return { verb: denial.deniedToolName ?? denial.deniedTool ?? 'external_tool',
+    targetSummary: denial.deniedTargetSummary };
+}
+
 function storedSteps(rounds: readonly BotToolRound[], workspacePath?: string, outcome?: 'stopped' | 'error'): TraceStep[] {
   let remaining = 32_000;
   const preview = (value: unknown, limit: number) => {
@@ -172,19 +185,22 @@ function storedSteps(rounds: readonly BotToolRound[], workspacePath?: string, ou
     for (const call of round.toolCalls) {
       if (steps.length >= 100) return steps;
       if (call.name === 'post_reply') continue;
-      const output = preview(call.result, 4_000);
+      const denial = traceDenial(call.result, call.trace);
+      const output = denial ? undefined : preview(call.result, 4_000);
       const factual = call.dispatchOutcome === 'unknown' || call.effectStatus === 'unknown' ? 'unknown'
         : call.trace?.status ?? (call.effectStatus === 'success' ? 'done'
           : call.effectStatus === 'cancelled' ? 'cancelled'
             : call.effectStatus === 'failed' || call.effectStatus === 'denied' ? 'failed' : toolResultStatus(call.result));
-      const status = toolStepStatus(factual, output, outcome);
+      const status = denial ? 'failed' : toolStepStatus(factual, output, outcome);
       const failed = isFailure(status);
-      const input = preview(call.input, 2_000);
+      const input = denial ? undefined : preview(call.input, 2_000);
+      const details = denial ? deniedTraceDetails(denial)
+        : traceToolDetails(call.name, call.input, call.result, failed, workspacePath, call.trace);
       steps.push({
-        id: `tool:${call.toolCallId ?? steps.length}`, kind: 'tool', name: call.name, text: '', status, failed,
+        id: `tool:${call.toolCallId ?? steps.length}`, kind: 'tool', name: denial ? details.verb : call.name, text: '', status, failed,
         started: call.startedAtMs, ended: call.endedAtMs,
         duration: call.durationMs ?? durationBetween(call.startedAtMs, call.endedAtMs),
-        input, output, details: traceToolDetails(call.name, call.input, call.result, failed, workspacePath, call.trace),
+        input, output, details, ...(denial ? { denial } : {}),
       });
     }
   }
@@ -212,15 +228,18 @@ export function replyTrace(row: Exclude<ConversationDisplayRow, { type: 'separat
     const id = `tool:${segment.id}`;
     if (toolIds.has(id)) continue;
     const recorded = readTraceTool(segment.trace);
-    const status = toolStepStatus(recorded?.status ?? segment.status, segment.result, outcome);
+    const result = previewValue(segment.result);
+    const denial = traceDenial(result, recorded);
+    const status = denial ? 'failed' : toolStepStatus(recorded?.status ?? segment.status, segment.result, outcome);
     const failed = isFailure(status);
     const started = traceNumber(segment.startedAtMs) ?? traceClock(segment.startedAt);
     const ended = traceNumber(segment.endedAtMs) ?? traceClock(segment.finishedAt);
-    const details = traceToolDetails(segment.name, previewValue(segment.input), previewValue(segment.result), failed,
-      workspacePath, recorded);
-    tools.push({ id, kind: 'tool', name: segment.name, text: details.commandPreview || details.targetSummary || clean(segment.summary ?? ''),
+    const details = denial ? deniedTraceDetails(denial)
+      : traceToolDetails(segment.name, previewValue(segment.input), result, failed, workspacePath, recorded);
+    tools.push({ id, kind: 'tool', name: denial ? details.verb : segment.name,
+      text: denial ? '' : details.commandPreview || details.targetSummary || clean(segment.summary ?? ''),
       started, ended, duration: traceNumber(segment.durationMs) ?? durationBetween(started, ended),
-      status, failed, details, input: segment.input, output: segment.result });
+      status, failed, details, ...(denial ? { denial } : { input: segment.input, output: segment.result }) });
   }
   const spans = readTraceModelSpans(
     activity?.modelSpans ?? turn?.traceModelSpans ?? message?.traceModelSpans,

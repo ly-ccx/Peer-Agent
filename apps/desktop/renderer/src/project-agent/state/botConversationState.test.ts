@@ -549,3 +549,22 @@ test('historical model timings preserve engine provenance and exclude unfinished
     meta: { diagnosticTiming: { modelSpans: [old, engine, provisional] } } })!;
   assert.deepEqual(turn.traceModelSpans, [{ ...old, failed: false }, { ...engine, failed: false }]);
 });
+
+test('ACP card diagnostics admit safe optional fields and discard sensitive tool and target text', () => {
+  const card = (diagnostic: unknown) => normalizeBotMessage({
+    id: 'error', kind: 'system_card', cards: [{ cardId: 'failure', kind: 'agent_unavailable', content: 'Tool refused' }],
+    meta: { errorCode: 'acp_permission_interrupted', diagnostic },
+  })?.cards[0]?.meta?.diagnostic;
+  const safe = {
+    denialReasonCode: 'protected_payload_denied', deniedTool: 'file_edit', deniedToolName: 'write_file',
+    deniedTargetCategory: 'credential_payload', deniedTargetSummary: 'Peer-Knowledge/knowledge/architecture/guide.md',
+  };
+  assert.deepEqual(card(safe), safe);
+  const legacy = { denialReasonCode: 'protected_command_denied', deniedTool: 'command' };
+  assert.deepEqual(card(legacy), legacy);
+  for (const deniedTargetSummary of ['/tmp/private.md', '../docs/guide.md', 'auth/.env', 'auth/.git/config', 'docs/ghp_a1b2c3d4e5f6g7h8.md']) {
+    assert.deepEqual(card({ ...safe, deniedToolName: 'write_file argument', deniedTargetSummary }), {
+      denialReasonCode: safe.denialReasonCode, deniedTool: safe.deniedTool, deniedTargetCategory: safe.deniedTargetCategory,
+    });
+  }
+});

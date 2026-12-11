@@ -9,6 +9,7 @@ import { PeerIcon } from '../../ui/icons';
 import { toolPreviewText } from '../drawer/agentProcess';
 import type { ConversationDisplayRow } from '../state/botConversationState';
 import { isActivityRunning } from '../state/botActivityState';
+import { acpDenialPresentation } from '../state/recoveryPresentation';
 import { replyActivityLabel } from '../state/replyActivityLabel';
 import { stitchReplyTraces, type ReplyTraceMark } from '../state/continuousReplyTrace';
 import { formatContextUsage, traceDuration, traceHasOffsets, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceRow, type TraceStep } from '../state/replyTraceState';
@@ -269,17 +270,18 @@ function TraceRow({ step, trace, disclosure, i18n, picked, hasOffsets }: { reado
   readonly disclosure: ProcessDisclosure; readonly i18n: I18nRuntime; readonly picked?: boolean; readonly hasOffsets: boolean }) {
   const tool = step.kind === 'tool';
   const display = step.details;
-  const text = display?.commandPreview || display?.targetSummary || step.text;
+  const denial = step.denial ? acpDenialPresentation(step.denial, i18n) : undefined;
+  const text = denial ? denial.target : display?.commandPreview || display?.targetSummary || step.text;
   const action = display?.verb === 'mcp' ? step.name.replace(/^mcp__/, '').replace('__', '/')
     : display?.verb === 'browser' ? step.name.replace(/^browser_/, '') : display?.verb === 'matter' ? step.name : '';
   const target = [action, text].filter(Boolean).join(' ');
-  const failure = step.failed ? display?.errorCode || display?.errorSummary || i18n.t(
+  const failure = step.failed ? denial?.reason || display?.errorCode || display?.errorSummary || i18n.t(
     step.status ? `projectAgent.process.${step.status}` : 'projectAgent.process.failed') : undefined;
   const icon = step.failed ? 'warning' : !tool ? 'brain' : display?.verb === 'browser' ? 'globe'
     : ['read', 'write', 'edit', 'grep', 'glob'].includes(display?.verb ?? '') ? 'fileText' : 'terminal';
   const title = tool ? [step.name, text, failure].filter(Boolean).join(' · ') : text || i18n.t('projectAgent.trace.modelRequest');
   return <details className="bot-trace-step bot-tool-step" data-trace-key={step.id} data-kind={step.kind}
-    data-highlighted={Boolean(picked)} data-failed={Boolean(step.failed)} open={disclosure.open[step.id] ?? false}
+    data-highlighted={Boolean(picked)} data-failed={Boolean(step.failed)} data-denied={Boolean(denial)} open={disclosure.open[step.id] ?? false}
     onToggle={event => { if (event.target === event.currentTarget) disclosure.toggle(step.id, event.currentTarget.open); }}>
     <summary className="bot-trace-row" title={title}>
       {hasOffsets ? <span className="bot-trace-offset">{traceOffset(trace.started, step.started)}</span> : null}

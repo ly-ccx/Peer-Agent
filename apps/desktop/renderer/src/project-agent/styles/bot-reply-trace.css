@@ -132,6 +132,7 @@
 }
 .bot-trace-verb, .bot-trace-target { font: 11px var(--font-mono); }
 .bot-trace-verb { flex: 0 1 auto; max-width: 52%; font-weight: 600; }
+.bot-trace-step[data-denied="true"] .bot-trace-verb { flex-shrink: 0; }
 .bot-trace-target { flex: 0 1 auto; color: var(--graphite-soft); }
 .bot-trace-match { flex: none; color: var(--graphite-soft); font-size: 10px; }
 .bot-trace-error {

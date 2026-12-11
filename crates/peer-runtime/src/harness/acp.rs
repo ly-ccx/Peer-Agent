@@ -124,11 +124,30 @@ pub enum AcpEvent {
     },
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpPermissionDenial {
     pub denial_reason_code: &'static str,
     pub denied_tool: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denied_tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denied_target_category: Option<AcpDeniedTargetCategory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denied_target_summary: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpDeniedTargetCategory {
+    WorkspaceFile,
+    OutsideWorkspace,
+    ProtectedPath,
+    ManagedWorktree,
+    GitMetadata,
+    CredentialPayload,
+    CommandPolicy,
+    RuntimePolicy,
 }
 
 #[derive(Clone, Debug)]

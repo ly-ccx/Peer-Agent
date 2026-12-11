@@ -495,6 +495,7 @@ impl ProjectAgentRunner {
             None,
             Some((started_ms, ended_ms, duration_ms)),
             Some(content.model_trace.live_spans()),
+            None,
         );
         if content.steps.len() < 100 {
             content.steps.push(json!({
@@ -1012,6 +1013,7 @@ impl ProjectAgentRunner {
             .then(|| {
                 let mut facts = content
                     .acp_denial
+                    .as_ref()
                     .map_or_else(|| json!({}), |denial| json!(denial));
                 if let Some(code) = content.acp_rpc_error_code {
                     facts["upstreamRpcCode"] = json!(code);
