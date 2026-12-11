@@ -247,7 +247,20 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
                     .to_owned()
             )
         );
-        assert_eq!(run["hostStatus"], "verification_failed", "{run}");
+        let plan: Value = serde_json::from_str(
+            &fs::read_to_string(
+                home.path()
+                    .join("goal-plans")
+                    .join(format!("{}.json", run["planId"].as_str().unwrap())),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            run["hostStatus"], "verification_failed",
+            "{run}; delivery diagnostic: {}",
+            plan["failure"]["diagnostic"]
+        );
         assert!(run["acceptance"].is_null(), "{run}");
         if instance != "peer-builtin" {
             assert!(
@@ -274,15 +287,6 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             );
             assert!(!workspace.path().join("fixture-effect.txt").exists());
         }
-        let plan: Value = serde_json::from_str(
-            &fs::read_to_string(
-                home.path()
-                    .join("goal-plans")
-                    .join(format!("{}.json", run["planId"].as_str().unwrap())),
-            )
-            .unwrap(),
-        )
-        .unwrap();
         assert_eq!(plan["verificationReport"]["passed"], false, "{plan}");
         assert!(
             plan["delegationOrigin"]["verifierConversationId"].is_string(),

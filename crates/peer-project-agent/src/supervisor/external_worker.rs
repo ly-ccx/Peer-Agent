@@ -358,7 +358,7 @@ impl SessionSupervisor {
             prompt.push_str(assignment);
         } else if origin["followUpPrompt"].is_string() {
             prompt.push_str(crate::direct_handoff::task_text(assignment));
-        } else if origin["contextHandoffPack"].is_object() {
+        } else {
             prompt.push_str(crate::matter::spec_files::specification_assignment(
                 assignment,
             ));

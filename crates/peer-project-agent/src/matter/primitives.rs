@@ -704,7 +704,9 @@ impl MatterService {
                 if !tx.worker_run_lease_is_current(id, run, epoch, token, now_ms())?
                     || meta["epoch"].as_u64() != Some(epoch)
                     || meta["leaseToken"].as_i64() != Some(token)
-                    || doc["activeRunId"].as_str() != Some(run)
+                    // The dossier path binds runs in the registry, and does not
+                    // assign the collaboration bus's single active-run pointer.
+                    || doc["activeRunId"].as_str().is_some_and(|active| active != run)
                     || doc["cancelSettling"] == true
                     || matches!(doc["status"].as_str(), Some("cancelled" | "delivered"))
                     || meta["closed"] == true
