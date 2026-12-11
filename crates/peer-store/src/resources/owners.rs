@@ -5,7 +5,7 @@ use peer_protocol::{ExecutionResourceOwner, ExecutionResourceScope};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 mod worktree;
 pub use worktree::{StoppedWorktreeClaim, WorktreeOperationIntent, WorktreeReconciliation};
@@ -538,6 +538,21 @@ impl ExecutionResourceStore {
         requested: &[ExecutionResourceScope],
     ) -> Result<Option<ResourceBlocker>, ResourceError> {
         let resources = scoped_resources(None, requested)?;
+        self.read(|c| find_conflict(c, &resources, &[]))
+    }
+
+    /// A removed checkout can still have a retained claim on its path or contents.
+    pub fn inspect_worktree_cleanup(
+        &self,
+        checkout: &Path,
+        target: &Path,
+        common: &Path,
+    ) -> Result<Option<ResourceBlocker>, ResourceError> {
+        let resources = [
+            scopes::directory_resource(checkout, true)?,
+            scopes::directory_resource(target, false)?,
+            scopes::git_common_resource(common.to_str().ok_or(ResourceError::Scope)?)?,
+        ];
         self.read(|c| find_conflict(c, &resources, &[]))
     }
 

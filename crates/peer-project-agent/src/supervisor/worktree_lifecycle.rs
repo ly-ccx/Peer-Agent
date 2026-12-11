@@ -150,6 +150,10 @@ impl SessionSupervisor {
         ) {
             return Ok(true);
         }
+        self.has_unsettled_conversation_write(plan)
+    }
+
+    fn has_unsettled_conversation_write(&self, plan: &Value) -> Result<bool, ProjectError> {
         for id in ["workerConversationId", "verifierConversationId"]
             .into_iter()
             .filter_map(|key| plan["delegationOrigin"][key].as_str())
@@ -163,6 +167,81 @@ impl SessionSupervisor {
             }
         }
         Ok(false)
+    }
+
+    fn native_worker_stop_confirmed(&self, plan: &Value) -> Result<bool, ProjectError> {
+        let origin = &plan["delegationOrigin"];
+        let admission = &origin["runtimeAdmission"]["identity"];
+        let Some(worker) = origin["workerConversationId"].as_str() else {
+            return Ok(false);
+        };
+        if external_worker::external(plan)
+            || origin["runtimeAdmission"]["generation"] != origin["executionGeneration"]
+            || !origin["executionGeneration"].is_string()
+            || origin["runtimeAdmission"]["epoch"].as_u64()
+                != Some(origin["followUpEpoch"].as_u64().unwrap_or(0))
+            || admission["runRuntimeKind"] != "peer"
+            || admission["runId"] != plan["planId"]
+            || !admission["attemptId"].is_string()
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .conversations
+            .read_conversation_execution(worker)?
+            .is_some_and(|run| {
+                run.engine == "peer-native"
+                    && run.permits_new_run()
+                    && !run.unknown_usage
+                    && run.attribution["runtimeKind"] == "peer"
+                    && run.attribution["runId"] == plan["planId"]
+                    && run.attribution["attemptId"] == admission["attemptId"]
+            }))
+    }
+
+    fn matter_write_discard_required(&self, plan: &Value) -> Result<bool, ProjectError> {
+        let pending = worktree_write_reconciliation_pending(plan);
+        let origin = &plan["delegationOrigin"];
+        // A scope check can fail a native episode while its conversation has a
+        // durable stop observation for the same admitted attempt.
+        let stale_scope_failure = plan["runner"]["blockedReason"] == "execution_outcome_unknown"
+            && plan["failure"]["code"] == "write_scope_changed"
+            && origin["runtimeOutcome"] == "unknown"
+            && matches!(plan["status"].as_str(), Some("failed" | "cancelled"))
+            && session_execution_ended(plan)
+            && self.native_worker_stop_confirmed(plan)?;
+        let interrupted = plan["status"] == "interrupted";
+        let stopped_interruption = interrupted
+            && origin["phase"] == "interrupted"
+            && (pending || plan["runner"]["blockedReason"].is_null())
+            && origin["runtimeOutcome"] != "unknown"
+            && self.native_worker_stop_confirmed(plan)?;
+        let unsettled = if stale_scope_failure || stopped_interruption {
+            self.has_unsettled_conversation_write(plan)?
+        } else {
+            let recovery = &plan["worktreeWriteRecovery"];
+            let recovered_unknown = recovery["priorBlockedReason"] == "execution_outcome_unknown"
+                && recovery["disposition"] == "discard"
+                && recovery["priorExecutionGeneration"] == origin["executionGeneration"]
+                && plan["worktreeCleanup"]["status"] == "cleaned";
+            interrupted
+                || (origin["runtimeOutcome"] == "unknown" && !recovered_unknown)
+                || self.has_unsettled_write(plan)?
+        };
+        if unsettled
+            || (origin["cancellation"].is_object()
+                && origin["cancellation"]["phase"] != "completed")
+            || matches!(
+                origin["takeover"]["phase"].as_str(),
+                Some("stopping" | "awaiting_outcome")
+            )
+            || plan["deliveryHandoff"]["status"] == "reconciling"
+        {
+            return Err(ProjectError::code(
+                "worktree_cleanup_reconciliation_required",
+            ));
+        }
+        Ok(pending || stale_scope_failure || stopped_interruption)
     }
 
     /// The resume and discard controls call this under the plan transition lock.
@@ -516,9 +595,28 @@ impl SessionSupervisor {
         if matter.is_none() && discard && worktree_write_reconciliation_pending(&plan) {
             self.reconcile_interrupted_write(&mut plan, true)?;
         }
-        if !plan["worktreeOperation"].is_null() || self.paused_or_unknown_write(&plan)? {
+        if !plan["worktreeOperation"].is_null() {
             return Err(ProjectError::code(
                 "worktree_cleanup_reconciliation_required",
+            ));
+        }
+        let reconcile_write = if retiring_branch {
+            self.matter_write_discard_required(&plan)?
+        } else {
+            if self.paused_or_unknown_write(&plan)? {
+                return Err(ProjectError::code(
+                    "worktree_cleanup_reconciliation_required",
+                ));
+            }
+            false
+        };
+        let force = matter
+            .as_ref()
+            .is_some_and(|target| target.retire_branch == Some(true));
+        if reconcile_write && !force {
+            return Err(ProjectError::new(
+                "worktree_cleanup_reconciliation_required",
+                "The worktree has an unresolved isolated write and was kept. After explicit user confirmation to discard it, retry matter_cancel with a new operation_id, cleanup_worktree: true (cleanupWorktree: true in the native tool), and force: true.",
             ));
         }
         let already_cleaned = plan["worktreeCleanup"]["status"] == "cleaned";
@@ -543,7 +641,10 @@ impl SessionSupervisor {
             receipt["alreadyCleaned"] = json!(true);
             return Ok(Some(receipt));
         }
-        if !session_execution_ended(&plan)
+        let cancelling_for_write_recovery = reconcile_write
+            && (plan["status"] == "interrupted"
+                || (plan["status"] == "paused" && plan["delegationOrigin"]["phase"] == "blocked"));
+        if !(session_execution_ended(&plan) || cancelling_for_write_recovery)
             || !discard
                 && !plan["deliveryReview"].is_object()
                 && plan["deliveryHandoff"]["status"] != "delivered"
@@ -555,9 +656,7 @@ impl SessionSupervisor {
         let Some(handle) = self.worktree_handle_at(&plan, tree, matter.is_none())? else {
             return Ok(None);
         };
-        if matter
-            .as_ref()
-            .is_some_and(|target| target.retire_branch == Some(true))
+        if force
             && ((binding["worktreePath"].is_string()
                 && binding["executionRoot"] != binding["worktreePath"])
                 || binding["repoRoot"] != binding["targetWorkspacePath"]
@@ -571,14 +670,41 @@ impl SessionSupervisor {
         if self.other_pending_operation(&plan, &common) {
             return Err(ProjectError::code("worktree_resource_busy"));
         }
+        if reconcile_write {
+            let origin = &plan["delegationOrigin"];
+            if binding["executionRoot"] != *tree
+                || plan["targetWorkspacePath"] != *tree
+                || binding["effectiveIsolation"] != "worktree"
+                || binding["executionIsolation"] != "worktree"
+                || !binding["repoKey"].is_string()
+                || binding["repoCommonDir"] != json!(common)
+                || binding["isolationDiagnostic"].is_object()
+                || origin["takeover"].is_object()
+                || self
+                    .verifying_sessions
+                    .lock()
+                    .map_or(true, |active| active.contains_key(session_id))
+            {
+                return Err(ProjectError::code(
+                    "worktree_cleanup_reconciliation_required",
+                ));
+            }
+        }
         let cleanup = if let Some(target) = matter {
             let plan_id = plan["planId"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+            // Old receipts omitted the removed checkout's HEAD. The frozen base
+            // can authorize retirement of a zero-commit branch only.
             let previous_tip = if already_cleaned {
-                Some(previous["taskHead"].as_str().ok_or_else(|| {
-                    ProjectError::code("worktree_cleanup_reconciliation_required")
-                })?)
+                let tip = &previous["taskHead"];
+                Some(if tip.is_null() {
+                    handle.baseline_commit.as_str()
+                } else {
+                    tip.as_str().ok_or_else(|| {
+                        ProjectError::code("worktree_cleanup_reconciliation_required")
+                    })?
+                })
             } else {
                 None
             };
@@ -594,6 +720,23 @@ impl SessionSupervisor {
                 .plan_cleanup(&handle, discard)?
                 .ok_or_else(|| ProjectError::code("worktree_cleanup_dirty"))?
         };
+        if force {
+            self.check_force_cleanup_target(&handle)?;
+        }
+        if reconcile_write {
+            let blocker = peer_store::ExecutionResourceStore::open_or_initialize(&self.data_home)
+                .and_then(|store| {
+                    store.inspect_worktree_cleanup(
+                        &handle.worktree_path,
+                        &handle.repository_root,
+                        &common,
+                    )
+                })
+                .map_err(|error| ProjectError::code(error.code()))?;
+            if blocker.is_some() {
+                return Err(ProjectError::code("worktree_resource_busy"));
+            }
+        }
         let changed_files = if already_cleaned {
             serde_json::from_value(previous["changedFiles"].clone()).unwrap_or_default()
         } else {
@@ -614,7 +757,7 @@ impl SessionSupervisor {
                 changed_files,
             },
         )?;
-        if !self.admit_worktree_operation(&mut plan, &[claim_path])? {
+        if !self.reserve_worktree_operation(&plan, &[claim_path])? {
             self.finish_worktree_operation(
                 &mut plan,
                 &json!({
@@ -623,8 +766,34 @@ impl SessionSupervisor {
             )?;
             return Err(ProjectError::code("worktree_resource_busy"));
         }
+        if reconcile_write {
+            plan["worktreeWriteRecovery"] = json!({
+                "resolvedAt": now_iso(),
+                "disposition": "discard",
+                "priorBlockedReason": plan["runner"]["blockedReason"],
+                "priorWorkerConversationId": plan["delegationOrigin"]["workerConversationId"],
+                "priorExecutionGeneration": plan["delegationOrigin"]["executionGeneration"],
+            });
+            plan["runner"]["blockedReason"] = Value::Null;
+            if cancelling_for_write_recovery {
+                plan["status"] = json!("cancelled");
+                plan["delegationOrigin"]["phase"] = json!("cancelled");
+                plan["runner"]["status"] = json!("cancelled");
+            }
+        }
+        self.allow_worktree_dispatch(&mut plan)?;
         self.reconcile_cleanup(&mut plan, &handle)?;
         Ok(Some(plan["worktreeCleanup"].clone()))
+    }
+
+    fn check_force_cleanup_target(&self, handle: &WorktreeHandle) -> Result<(), ProjectError> {
+        if self.worktrees.target_has_unfinished_git_operation(handle)? {
+            return Err(ProjectError::new(
+                "worktree_cleanup_reconciliation_required",
+                "Reconcile the unfinished Git operation in the target checkout before retrying cleanup.",
+            ));
+        }
+        Ok(())
     }
 
     fn reconcile_cleanup(
@@ -644,6 +813,9 @@ impl SessionSupervisor {
                 "worktree_cleanup_reconciliation_required",
             ));
         };
+        if cleanup.force_target.is_some() {
+            self.check_force_cleanup_target(handle)?;
+        }
         let result = self.worktrees.cleanup(handle, &cleanup);
         if result != Ok(true) {
             plan["worktreeCleanup"] = json!({"status":"reconciling", "reason":"worktree_cleanup_reconciliation_required", "updatedAt":now_iso()});
@@ -696,7 +868,7 @@ impl SessionSupervisor {
                 };
             if operation.binding_identity != sha256_json(&plan["deliveryBinding"])
                 || operation.generation != operation_generation(plan)
-                || self.paused_or_unknown_write(plan)?
+                || (operation.dispatch_allowed && self.paused_or_unknown_write(plan)?)
             {
                 return Ok(true);
             }

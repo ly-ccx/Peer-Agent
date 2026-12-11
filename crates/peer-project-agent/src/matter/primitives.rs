@@ -1230,7 +1230,32 @@ impl MatterService {
                     "reason": "dirty_worktree",
                     "message": "The worktree has uncommitted changes and was kept. After explicit user confirmation to discard them, retry matter_cancel with a new operation_id, cleanup_worktree: true (cleanupWorktree: true in the native tool), and force: true.",
                 }),
-                Err(error) => json!({"cleaned":false, "reason":error.code}),
+                Err(error) => {
+                    let message = match error.code {
+                        _ if error.detail != error.code => error.detail.as_str(),
+                        "worktree_cleanup_reconciliation_required" => {
+                            "The host could not verify that the Run and its Git effects have settled. Reconcile the outstanding execution or Git operation before retrying cleanup."
+                        }
+                        "worktree_cleanup_not_admitted" => {
+                            "Wait for the Run to settle before retrying cleanup."
+                        }
+                        "worktree_resource_busy" => {
+                            "A host resource claim or another Git operation blocks cleanup. Retry after it settles."
+                        }
+                        "UNSAFE_WORKTREE_PATH"
+                        | "worktree_identity_mismatch"
+                        | "ISOLATION_BLOCKED" => {
+                            "The host could not verify the managed worktree path or its Git binding. Review the worktree identity before retrying."
+                        }
+                        "LEASE_REQUIRED" => {
+                            "Cleanup requires the current project lease. Retry on the host that holds it."
+                        }
+                        _ => {
+                            "The host could not complete managed worktree cleanup. Check the reported reason before retrying."
+                        }
+                    };
+                    json!({"cleaned":false, "reason":error.code, "message":message})
+                }
             };
             let dirty = receipt["reason"] == "dirty_worktree";
             targets.push((run_id.to_owned(), session.to_owned(), receipt));

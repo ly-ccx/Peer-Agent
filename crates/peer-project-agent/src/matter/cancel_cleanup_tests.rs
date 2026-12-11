@@ -71,18 +71,16 @@ impl Fixture {
     }
 
     fn fail(&self, opened: &Value) {
+        self.fail_with_code(opened, "TEST_WORKER_FAILURE");
+    }
+
+    fn fail_with_code(&self, opened: &Value, code: &str) {
         let run = self.run(opened);
         let matter = matter_id(opened).unwrap();
         assert!(
             self.host
                 .supervisor()
-                .fail_session(
-                    &self.scope,
-                    &run,
-                    "TEST_WORKER_FAILURE",
-                    "Worker ended.",
-                    true
-                )
+                .fail_session(&self.scope, &run, code, "Worker ended.", true)
                 .unwrap()
         );
         self.service
@@ -114,15 +112,20 @@ impl Fixture {
     }
 
     fn cleanup(&self, opened: &Value, operation: &str, force: bool) -> Value {
+        let receipt = self.cancel(opened, operation, true, force);
+        assert_eq!(receipt["worktreeCleanup"], receipt["worktree"], "{receipt}");
+        receipt["worktreeCleanup"].clone()
+    }
+
+    fn cancel(&self, opened: &Value, operation: &str, cleanup: bool, force: bool) -> Value {
         let receipt = self.service
             .cancel_supervised(self.host.supervisor(), &self.scope, true, &json!({
                 "matterId":opened["matterId"], "operationId":operation, "reason":"Discard this Matter.",
-                "cleanupWorktree":true, "force":force,
+                "cleanupWorktree":cleanup, "force":force,
             }))
             .unwrap();
         assert_eq!(receipt["status"], "cancelled", "{receipt}");
-        assert_eq!(receipt["worktreeCleanup"], receipt["worktree"], "{receipt}");
-        receipt["worktreeCleanup"].clone()
+        receipt
     }
 
     fn plan(&self, opened: &Value) -> Value {
@@ -148,6 +151,158 @@ impl Fixture {
                 .contains(tree.to_str().unwrap())
         );
         assert!(git(self.repo.path(), &["branch", "--list", branch]).is_empty());
+    }
+}
+
+pub(crate) fn seed_native_scope_failure(host: &NativeProjectHost, plan: &mut Value, stopped: bool) {
+    use peer_protocol::{ConversationStopObservation, NativeProcessRecorder};
+    use peer_store::{NewConversation, NewConversationExecution};
+
+    let at = "2026-12-11T00:00:00.000Z";
+    let store = host.conversations();
+    let worker = store
+        .create(
+            &NewConversation {
+                title: "Isolated native worker",
+                workspace_path: plan["deliveryBinding"]["executionRoot"].as_str(),
+                mode: "chat",
+                created_at: at,
+            },
+            None,
+        )
+        .unwrap();
+    let worker_id = worker["id"].as_str().unwrap();
+    let history = store.read_committed(worker_id, None, 1024 * 1024).unwrap();
+    let stream = "native-worker-stream";
+    let attempt = "native-worker-attempt";
+    let owner = NativeProcessRecorder {
+        boot_id: "test-boot".into(),
+        pid: std::process::id(),
+        pid_start: "test-start".into(),
+        host_id: "test-host".into(),
+        acquired_at: at.into(),
+    };
+    let (mut token, _) = store
+        .claim_conversation_execution(
+            &history,
+            &NewConversationExecution {
+                stream_id: stream,
+                engine: "peer-native",
+                owner: &owner,
+                attribution: &json!({
+                    "id":stream, "streamId":stream, "at":at, "modelProviderId":"test::test",
+                    "model":"test", "role":"chat", "runId":plan["planId"], "attemptId":attempt,
+                    "runtimeKind":"peer", "runtimeInstanceId":"peer-builtin", "source":"peer_provider",
+                }),
+                selected_model: None,
+                at,
+            },
+            None,
+        )
+        .unwrap();
+    if stopped {
+        store.stop_conversation_admission(&mut token, at).unwrap();
+        store
+            .finish_conversation_execution(
+                &mut token,
+                &ConversationStopObservation {
+                    owner,
+                    observed_at: at.into(),
+                    runner_idle: true,
+                    admission_closed: true,
+                    handles_ended: true,
+                },
+                at,
+            )
+            .unwrap();
+        let usage = store.commit_conversation_usage(&token).unwrap();
+        store
+            .acknowledge_conversation_usage(&mut token, usage, at)
+            .unwrap();
+    }
+    let plan_id = plan["planId"].clone();
+    let origin = &mut plan["delegationOrigin"];
+    origin["workerConversationId"] = worker["id"].clone();
+    origin["runtimeOutcome"] = json!("unknown");
+    origin["runtimeAdmission"] = json!({
+        "generation":origin["executionGeneration"], "epoch":0,
+        "identity":{"runRuntimeKind":"peer", "runId":plan_id, "attemptId":attempt},
+    });
+    plan["runner"] = json!({"status":"blocked", "blockedReason":"execution_outcome_unknown"});
+    assert_eq!(plan["failure"]["code"], "write_scope_changed");
+    host.supervisor().save_plan_json(plan).unwrap();
+}
+
+#[test]
+fn matter_cancel_reconciles_legacy_settled_scope_failure_without_active_run() {
+    for checkout_present in [true, false] {
+        let fixture = Fixture::new(true);
+        let opened = fixture.dispatch("worktree", "worktree", None);
+        let (tree, branch) = fixture.tree(&opened);
+        fixture.fail_with_code(&opened, "write_scope_changed");
+        fixture.cancel(&opened, "cancel-without-cleanup", false, false);
+        let matter = matter_id(&opened).unwrap();
+        let read = fixture.read(matter);
+        assert_eq!(read["activeRun"], Value::Null, "{read}");
+        assert_eq!(read["matter"]["cancelledRunId"], Value::Null, "{read}");
+        assert_eq!(read["latestRun"]["hostStatus"], "failed", "{read}");
+        let mut plan = fixture.plan(&opened);
+        seed_native_scope_failure(&fixture.host, &mut plan, true);
+        let repo = fixture.repo.path();
+        let main = git(repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join("main-draft"), "preserve main").unwrap();
+        let main_status = git(repo, &["status", "--porcelain"]);
+        if !checkout_present {
+            git(repo, &["worktree", "remove", tree.to_str().unwrap()]);
+            git(repo, &["branch", "-D", &branch]);
+        }
+        fixture
+            .service
+            .store
+            .write(&fixture.scope, |tx| {
+                let doc = tx.get(matter)?;
+                assert_eq!(doc["status"], "cancelled");
+                assert_eq!(doc["cancelSettling"], false);
+                for key in ["activeRunId", "cancelledRunId", "cancelCleanupRunId"] {
+                    assert!(doc[key].is_null(), "{key}");
+                }
+                let run = fixture.run(&opened);
+                let mut row = tx.run(matter, &run, 0)?;
+                row.as_object_mut().unwrap().remove("worktreePath");
+                tx.link_run(matter, &run, 0, &row)
+            })
+            .unwrap();
+        let kept = fixture.cleanup(&opened, "keep-unresolved", false);
+        assert_eq!(
+            kept["reason"], "worktree_cleanup_reconciliation_required",
+            "{kept}"
+        );
+        assert!(kept["message"].as_str().unwrap().contains("force: true"));
+        assert_eq!(tree.exists(), checkout_present);
+        let forced = fixture.cleanup(&opened, "force-legacy", true);
+        assert_eq!(forced["cleaned"], true, "{forced}");
+        assert_eq!(forced["forced"], true, "{forced}");
+        assert_eq!(forced["branchDeleted"], checkout_present, "{forced}");
+        if !checkout_present {
+            assert_eq!(forced["branchReason"], "branch_already_absent", "{forced}");
+        }
+        fixture.assert_removed(&tree, &branch);
+        let after = fixture.plan(&opened);
+        assert_eq!(after["status"], "failed");
+        assert_eq!(after["failure"]["code"], "write_scope_changed");
+        assert_eq!(after["worktreeWriteRecovery"]["disposition"], "discard");
+        assert_eq!(
+            after["worktreeWriteRecovery"]["priorBlockedReason"],
+            "execution_outcome_unknown"
+        );
+        assert_eq!(git(repo, &["rev-parse", "HEAD"]), main);
+        assert_eq!(git(repo, &["status", "--porcelain"]), main_status);
+        assert_eq!(
+            fs::read_to_string(repo.join("main-draft")).unwrap(),
+            "preserve main"
+        );
+        let repeated = fixture.cleanup(&opened, "repeat-legacy", true);
+        assert_eq!(repeated["reason"], "already_cleaned", "{repeated}");
     }
 }
 
@@ -203,7 +358,11 @@ fn matter_cancel_active_run_deletes_zero_commit_branch_from_unmerged_baseline() 
     git(repo, &["add", "new-main"]);
     let main = commit(repo, "advance main");
 
-    let cleanup = fixture.cleanup(&opened, "cancel-live", true);
+    fs::write(tree.join("draft"), "pending user confirmation").unwrap();
+    let kept = fixture.cleanup(&opened, "cancel-live", false);
+    assert_eq!(kept["reason"], "dirty_worktree", "{kept}");
+    assert!(tree.join("draft").exists());
+    let cleanup = fixture.cleanup(&opened, "force-live", true);
     assert_eq!(cleanup["cleaned"], true, "{cleanup}");
     assert_eq!(cleanup["branchDeleted"], true, "{cleanup}");
     fixture.assert_removed(&tree, &branch);
@@ -212,6 +371,228 @@ fn matter_cancel_active_run_deletes_zero_commit_branch_from_unmerged_baseline() 
         git(repo, &["rev-parse", "refs/heads/dev-baseline"]),
         baseline
     );
+}
+
+#[test]
+fn matter_cancel_retries_interrupted_worktree_write_after_user_confirms_discard() {
+    let fixture = Fixture::new(true);
+    let opened = fixture.dispatch("worktree", "worktree", None);
+    let (tree, branch) = fixture.tree(&opened);
+    let mut plan = fixture.plan(&opened);
+    plan["status"] = json!("paused");
+    plan["delegationOrigin"]["phase"] = json!("blocked");
+    plan["runner"] = json!({
+        "status":"blocked", "blockedReason":"worktree_write_reconciliation_required",
+    });
+    fixture.host.supervisor().save_plan_json(&plan).unwrap();
+    fs::write(tree.join("draft"), "interrupted change").unwrap();
+    let repo = fixture.repo.path();
+    let main = git(repo, &["rev-parse", "HEAD"]);
+
+    let kept = fixture.cleanup(&opened, "keep-interrupted", false);
+    assert_eq!(
+        kept["reason"], "worktree_cleanup_reconciliation_required",
+        "{kept}"
+    );
+    assert!(kept["message"].as_str().unwrap().contains("force: true"));
+    assert_eq!(
+        fs::read_to_string(tree.join("draft")).unwrap(),
+        "interrupted change"
+    );
+    let forced = fixture.cleanup(&opened, "force-interrupted", true);
+    assert_eq!(
+        forced,
+        json!({"cleaned":true, "forced":true, "branch":branch, "branchDeleted":true})
+    );
+    fixture.assert_removed(&tree, &branch);
+    let closed = fixture.plan(&opened);
+    assert_eq!(
+        closed["worktreeWriteRecovery"]["priorBlockedReason"],
+        "worktree_write_reconciliation_required"
+    );
+    assert!(closed["runner"]["blockedReason"].is_null());
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), main);
+    assert!(git(repo, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn matter_cancel_force_preserves_unsettled_execution_and_invalid_binding() {
+    for stopped in [false, true] {
+        let fixture = Fixture::new(true);
+        let opened = fixture.dispatch("worktree", "worktree", None);
+        let (tree, branch) = fixture.tree(&opened);
+        fixture.fail_with_code(&opened, "write_scope_changed");
+        fixture.cancel(&opened, "cancel-without-cleanup", false, false);
+        let mut plan = fixture.plan(&opened);
+        seed_native_scope_failure(&fixture.host, &mut plan, stopped);
+        let expected = if stopped {
+            plan["deliveryBinding"]["executionRoot"] = json!(fixture.repo.path());
+            fixture.host.supervisor().save_plan_json(&plan).unwrap();
+            "UNSAFE_WORKTREE_PATH"
+        } else {
+            "worktree_cleanup_reconciliation_required"
+        };
+        let kept = fixture.cleanup(&opened, "force", true);
+        assert_eq!(kept["cleaned"], false, "{kept}");
+        assert_eq!(kept["reason"], expected, "{kept}");
+        assert!(kept["message"].is_string());
+        assert!(tree.is_dir());
+        assert!(!git(fixture.repo.path(), &["branch", "--list", &branch]).is_empty());
+        assert!(fixture.plan(&opened)["worktreeWriteRecovery"].is_null());
+    }
+}
+
+#[test]
+fn matter_cancel_force_preserves_an_unfinished_merge_in_target_checkout() {
+    let fixture = Fixture::new(true);
+    let opened = fixture.dispatch("worktree", "worktree", None);
+    let (tree, branch) = fixture.tree(&opened);
+    fixture.fail_with_code(&opened, "write_scope_changed");
+    fixture.cancel(&opened, "cancel-without-cleanup", false, false);
+    let mut plan = fixture.plan(&opened);
+    seed_native_scope_failure(&fixture.host, &mut plan, true);
+    let repo = fixture.repo.path();
+    fs::write(tree.join("file"), "task change").unwrap();
+    git(&tree, &["add", "file"]);
+    let task = commit(&tree, "task change");
+    fs::write(repo.join("file"), "main change").unwrap();
+    git(repo, &["add", "file"]);
+    let main = commit(repo, "main change");
+    let merge = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["merge", "--no-edit", &task])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    let unmerged = git(repo, &["ls-files", "--unmerged"]);
+    assert!(!unmerged.is_empty());
+
+    let kept = fixture.cleanup(&opened, "force-during-merge", true);
+    assert_eq!(kept["cleaned"], false, "{kept}");
+    assert_eq!(
+        kept["reason"], "worktree_cleanup_reconciliation_required",
+        "{kept}"
+    );
+    assert!(
+        kept["message"]
+            .as_str()
+            .unwrap()
+            .contains("unfinished Git operation")
+    );
+    assert!(tree.is_dir());
+    assert_eq!(git(&tree, &["rev-parse", &branch]), task);
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), main);
+    assert_eq!(git(repo, &["ls-files", "--unmerged"]), unmerged);
+    assert!(repo.join(".git/MERGE_HEAD").is_file());
+    assert!(fixture.plan(&opened)["worktreeWriteRecovery"].is_null());
+}
+
+#[test]
+fn matter_cancel_force_preserves_claims_inside_a_removed_worktree() {
+    use peer_protocol::{ExecutionResourceOwner, ExecutionResourceScope};
+    use peer_store::{ExecutionResourceStore, ResourceAcquire};
+
+    let fixture = Fixture::new(true);
+    let opened = fixture.dispatch("worktree", "worktree", None);
+    let (tree, branch) = fixture.tree(&opened);
+    fixture.fail_with_code(&opened, "write_scope_changed");
+    fixture.cancel(&opened, "cancel-without-cleanup", false, false);
+    let mut plan = fixture.plan(&opened);
+    seed_native_scope_failure(&fixture.host, &mut plan, true);
+    let file = tree.join("file");
+    let mut resources = ExecutionResourceStore::open_or_initialize(fixture._home.path()).unwrap();
+    let at = "2026-12-11T00:00:00.000Z";
+    let ResourceAcquire::Acquired(claim) = resources
+        .acquire_owned(
+            ExecutionResourceOwner::DirectTurn {
+                workspace_id: fixture.scope.clone(),
+                conversation_id: fixture.parent.clone(),
+                turn_id: "other-turn".into(),
+                tool_call_id: "other-call".into(),
+                host_epoch: "test-live-host".into(),
+            },
+            &[ExecutionResourceScope::File {
+                path: file.to_str().unwrap().to_owned(),
+            }],
+            None,
+            at,
+        )
+        .unwrap()
+    else {
+        panic!("expected file claim");
+    };
+    let repo = fixture.repo.path();
+    git(repo, &["worktree", "remove", tree.to_str().unwrap()]);
+    let kept = fixture.cleanup(&opened, "force-with-resource-claim", true);
+    assert_eq!(kept["reason"], "worktree_resource_busy", "{kept}");
+    assert!(kept["message"].is_string());
+    assert!(!git(repo, &["branch", "--list", &branch]).is_empty());
+    assert!(fixture.plan(&opened)["worktreeWriteRecovery"].is_null());
+    resources.finish_owned(&claim, at).unwrap();
+    let forced = fixture.cleanup(&opened, "force-after-resource-release", true);
+    assert_eq!(forced["branchDeleted"], true, "{forced}");
+    fixture.assert_removed(&tree, &branch);
+}
+
+#[test]
+fn matter_cancel_force_reconciles_an_interrupted_plan_with_durable_stop_proof() {
+    let fixture = Fixture::new(true);
+    let opened = fixture.dispatch("worktree", "worktree", None);
+    let (tree, branch) = fixture.tree(&opened);
+    fixture.fail_with_code(&opened, "write_scope_changed");
+    fixture.cancel(&opened, "cancel-without-cleanup", false, false);
+    let mut plan = fixture.plan(&opened);
+    seed_native_scope_failure(&fixture.host, &mut plan, true);
+    plan["status"] = json!("interrupted");
+    plan["delegationOrigin"]["phase"] = json!("interrupted");
+    plan["delegationOrigin"]["runtimeOutcome"] = Value::Null;
+    plan["runner"] = json!({"status":"paused"});
+    fixture.host.supervisor().save_plan_json(&plan).unwrap();
+    fs::write(tree.join("draft"), "interrupted write").unwrap();
+
+    let kept = fixture.cleanup(&opened, "keep-interrupted", false);
+    assert_eq!(
+        kept["reason"], "worktree_cleanup_reconciliation_required",
+        "{kept}"
+    );
+    assert!(tree.join("draft").exists());
+    let forced = fixture.cleanup(&opened, "force-interrupted", true);
+    assert_eq!(forced["branchDeleted"], true, "{forced}");
+    assert_eq!(fixture.plan(&opened)["status"], "cancelled");
+    fixture.assert_removed(&tree, &branch);
+}
+
+#[test]
+fn matter_cancel_legacy_cleanup_receipt_only_retires_branch_at_frozen_base() {
+    for committed in [false, true] {
+        let fixture = Fixture::new(true);
+        let opened = fixture.dispatch("worktree", "worktree", None);
+        let (tree, branch) = fixture.tree(&opened);
+        let repo = fixture.repo.path();
+        if committed {
+            fs::write(tree.join("worker"), "commit without a recorded receipt").unwrap();
+            git(&tree, &["add", "worker"]);
+            commit(&tree, "task commit");
+        }
+        fixture.fail(&opened);
+        fixture.cancel(&opened, "cancel-without-cleanup", false, false);
+        git(repo, &["worktree", "remove", tree.to_str().unwrap()]);
+        let mut plan = fixture.plan(&opened);
+        plan["worktreeCleanup"] = json!({"status":"cleaned", "discarded":true});
+        fixture.host.supervisor().save_plan_json(&plan).unwrap();
+        let cleanup = fixture.cleanup(&opened, "force-old-receipt", true);
+        assert_eq!(cleanup["cleaned"], true, "{cleanup}");
+        assert_eq!(cleanup["branchDeleted"], !committed, "{cleanup}");
+        if committed {
+            assert_eq!(
+                cleanup["branchReason"], "branch_identity_mismatch",
+                "{cleanup}"
+            );
+            assert!(!git(repo, &["branch", "--list", &branch]).is_empty());
+        } else {
+            fixture.assert_removed(&tree, &branch);
+        }
+    }
 }
 
 #[test]
