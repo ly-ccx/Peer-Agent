@@ -422,11 +422,9 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             let claim = peer_store::ExecutionResourceStore::open_or_initialize(home.path())
                 .unwrap()
                 .inspect_owned_resources(&[peer_store::checkout_write_scope(checkout).unwrap()])
-                .unwrap();
-            assert!(
-                claim.is_none(),
-                "An exited worker must release its worktree claim"
-            );
+                .unwrap()
+                .expect("A disconnected Worker without a terminal receipt keeps its claim");
+            assert_eq!(claim.workspace_id, scope);
         }
         if expected_state == "running" {
             let cancelled = client.call("project.bot.cancelSession", json!({
