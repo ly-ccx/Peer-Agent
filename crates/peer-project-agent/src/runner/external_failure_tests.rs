@@ -1,7 +1,7 @@
 use super::{ProjectAgentRunner, RunTurnOptions, TurnEndKind, codex::TurnContent};
 use crate::NativeProjectHost;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
-use peer_runtime::harness::AcpPermissionDenial;
+use peer_runtime::harness::{AcpDeniedTargetCategory, AcpPermissionDenial};
 use serde_json::{Value, json};
 
 #[test]
@@ -61,6 +61,9 @@ fn persisted_acp_failure_without_a_reply_is_replayed_idempotently() {
         acp_denial: Some(AcpPermissionDenial {
             denial_reason_code: "managed_worktree_write_denied",
             denied_tool: "file_edit",
+            denied_tool_name: Some("write_file".into()),
+            denied_target_summary: None,
+            denied_target_category: Some(AcpDeniedTargetCategory::ManagedWorktree),
         }),
         ..TurnContent::default()
     };
@@ -84,6 +87,7 @@ fn persisted_acp_failure_without_a_reply_is_replayed_idempotently() {
         card["meta"]["diagnostic"],
         json!({
             "denialReasonCode": "managed_worktree_write_denied", "deniedTool": "file_edit", "upstreamRpcCode": -32042,
+            "deniedToolName": "write_file", "deniedTargetCategory": "managed_worktree",
         })
     );
     assert!(!before.iter().any(|row| row["id"] == reply_id));

@@ -681,6 +681,7 @@ impl ProjectAgentRunner {
         trace: Option<&ReplyTraceTool>,
         timing: Option<(i64, i64, u64)>,
         model_spans: Option<Vec<ReplyTraceModelSpan>>,
+        tool_projection: Option<(&str, Value)>,
     ) {
         let status = if ok { "done" } else { "error" };
         self.update_activity(workspace_id, |act| {
@@ -696,6 +697,10 @@ impl ProjectAgentRunner {
                 seg["status"] = json!(status);
                 seg["finishedAt"] = json!(finished_at);
                 seg["result"] = result;
+                if let Some((name, input)) = tool_projection {
+                    seg["name"] = json!(name);
+                    seg["input"] = input;
+                }
                 if let Some(trace) = trace {
                     seg["trace"] = json!(trace);
                 }
@@ -5172,6 +5177,7 @@ impl ProjectAgentRunner {
                             Some(&trace),
                             Some((ended_ms, ended_ms, 0)),
                             None,
+                            None,
                         );
                         remember_turn_action(
                             turn_state.as_ref(),
@@ -5373,6 +5379,7 @@ impl ProjectAgentRunner {
                     activity_preview_budget.project(&result_preview, RESULT_LIMIT),
                     Some(&trace),
                     Some((dispatch_start, ended_ms, dispatch_duration)),
+                    None,
                     None,
                 );
                 // The trace is a display record; model history below still gets the
@@ -6569,6 +6576,7 @@ mod tests {
             "2026-11-22T00:00:02.000Z",
             PreviewBudget::default()
                 .project(&ToolPreview::new(&json!("fixture content")), RESULT_LIMIT),
+            None,
             None,
             None,
             None,

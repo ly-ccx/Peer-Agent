@@ -1,5 +1,5 @@
-import type { TranslationKey } from '@peer-agent/i18n';
-import { classifyProjectAgentFailure, type ProjectAgentFailureFacts, type ProjectRecoveryFailureKind } from '@peer-agent/protocol';
+import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
+import { classifyProjectAgentFailure, type AcpDenialDiagnostic, type ProjectAgentFailureFacts, type ProjectRecoveryFailureKind } from '@peer-agent/protocol';
 import type { BotChatCard } from './botConversationState';
 
 /** Only explicit host retirement removes action feedback; pending work stays actionable. */
@@ -81,6 +81,41 @@ export function agentFailureDetail(card: Pick<BotChatCard, 'content' | 'meta'>, 
   return line.length > 160 ? `${line.slice(0, 159).trimEnd()}…` : line;
 }
 
+const ACP_DENIAL_DETAIL_KEYS = {
+  protected_payload_denied: 'projectAgent.chat.acpProtectedPayloadDetail',
+  protected_tool_target_denied: 'projectAgent.chat.acpProtectedTargetDetail',
+  protected_command_denied: 'projectAgent.chat.acpProtectedCommandDetail',
+  managed_worktree_write_denied: 'projectAgent.chat.acpManagedWorktreeDetail',
+  read_only_tool_denied: 'projectAgent.chat.acpReadOnlyDetail',
+  runtime_policy_denied: 'projectAgent.chat.acpRuntimePolicyDetail',
+  approval_denied: 'projectAgent.chat.acpApprovalDeniedDetail',
+} satisfies Record<NonNullable<AcpDenialDiagnostic['denialReasonCode']>, TranslationKey>;
+
+const ACP_TARGET_KEYS = {
+  workspace_file: 'projectAgent.chat.acpTargetWorkspaceFile',
+  outside_workspace: 'projectAgent.chat.acpTargetOutsideWorkspace',
+  protected_path: 'projectAgent.chat.acpTargetProtectedPath',
+  managed_worktree: 'projectAgent.chat.acpTargetManagedWorktree',
+  git_metadata: 'projectAgent.chat.acpTargetGitMetadata',
+  credential_payload: 'projectAgent.chat.acpTargetCredentialPayload',
+  command_policy: 'projectAgent.chat.acpTargetCommand',
+  runtime_policy: 'projectAgent.chat.acpTargetRuntimePolicy',
+} satisfies Record<NonNullable<AcpDenialDiagnostic['deniedTargetCategory']>, TranslationKey>;
+
+export function acpDenialPresentation(denial: AcpDenialDiagnostic, i18n: I18nRuntime) {
+  const reason = denial.denialReasonCode ? i18n.t(ACP_DENIAL_DETAIL_KEYS[denial.denialReasonCode]) : '';
+  const target = denial.deniedTargetSummary
+    ?? (denial.deniedTargetCategory ? i18n.t(ACP_TARGET_KEYS[denial.deniedTargetCategory]) : '');
+  const tool = denial.deniedToolName ?? denial.deniedTool;
+  return { reason, target, tool };
+}
+
+export function acpDenialCardDetail(denial: AcpDenialDiagnostic, i18n: I18nRuntime): string {
+  const { reason, tool, target } = acpDenialPresentation(denial, i18n);
+  return [reason, tool ? i18n.t('projectAgent.chat.acpDeniedTool', { tool }) : '',
+    target ? i18n.t('projectAgent.chat.acpDeniedTarget', { target }) : ''].filter(Boolean).join(' ');
+}
+
 /** Current host projection, never a local retry scheduler or a promise inferred from prose. */
 export function agentFailurePresentation(card: BotChatCard): {
   messageKey: TranslationKey; detailKey?: TranslationKey; recovering: boolean; retryAllowed: boolean;
@@ -116,10 +151,7 @@ export function agentFailurePresentation(card: BotChatCard): {
   if (externalKey) {
     const denial = errorCode === 'acp_permission_interrupted' ? card.meta?.diagnostic?.denialReasonCode : undefined;
     const managedWorktree = denial === 'managed_worktree_write_denied';
-    const detailKey = managedWorktree ? 'projectAgent.chat.acpManagedWorktreeDetail'
-      : denial === 'read_only_tool_denied' ? 'projectAgent.chat.acpReadOnlyDetail'
-        : denial === 'protected_tool_target_denied' || denial === 'protected_payload_denied' || denial === 'protected_command_denied'
-          ? 'projectAgent.chat.acpProtectedTargetDetail' : undefined;
+    const detailKey = denial ? ACP_DENIAL_DETAIL_KEYS[denial] : undefined;
     return {
       messageKey: managedWorktree ? 'projectAgent.chat.acpManagedWorktreeDenied' : externalKey,
       detailKey,

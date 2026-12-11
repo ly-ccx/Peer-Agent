@@ -186,3 +186,18 @@ test('the managed-worktree card renders one reason and one next action without s
   assert.match(visible, /继续尝试/);
   assert.doesNotMatch(visible, /\/private\/fixture|主机器人本次回复未完成|代理暂时无法处理这条消息/);
 });
+
+test('ACP payload card shows the tool and verified relative target with no raw engine content', () => {
+  const tree = render({
+    cardId: 'payload', kind: 'agent_unavailable', content: 'engine details: /tmp/private.md',
+    meta: { errorCode: 'acp_permission_interrupted', diagnostic: {
+      denialReasonCode: 'protected_payload_denied', deniedTool: 'file_edit', deniedToolName: 'write_file',
+      deniedTargetCategory: 'credential_payload', deniedTargetSummary: 'docs/guide.md',
+    } },
+  });
+  const visible = JSON.stringify(tree);
+  assert.match(visible, /高置信凭据/);
+  assert.match(visible, /write_file/);
+  assert.match(visible, /docs\/guide\.md/);
+  assert.doesNotMatch(visible, /protected_payload_denied|\/tmp\/private\.md|engine details/);
+});

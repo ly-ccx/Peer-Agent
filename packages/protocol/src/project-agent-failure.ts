@@ -11,13 +11,61 @@ export interface ProjectAgentFailureFacts {
   readonly providerCode?: string;
   readonly httpDetail?: string;
   readonly providerParam?: string;
-  readonly diagnostic?: {
-    readonly denialReasonCode?: 'managed_worktree_write_denied' | 'protected_tool_target_denied'
-      | 'protected_payload_denied' | 'protected_command_denied' | 'read_only_tool_denied' | 'runtime_policy_denied';
-    readonly deniedTool?: 'file_edit' | 'file_delete' | 'file_move' | 'file_read' | 'search'
-      | 'command' | 'mcp' | 'fetch' | 'external_tool';
-    readonly upstreamRpcCode?: number;
-  };
+  readonly diagnostic?: AcpDenialDiagnostic;
+}
+
+const ACP_DENIAL_REASONS = [
+  'managed_worktree_write_denied', 'protected_tool_target_denied', 'protected_payload_denied',
+  'protected_command_denied', 'read_only_tool_denied', 'runtime_policy_denied', 'approval_denied',
+] as const;
+const ACP_DENIED_TOOLS = [
+  'file_edit', 'file_delete', 'file_move', 'file_read', 'search', 'command', 'mcp', 'fetch', 'tool', 'external_tool',
+] as const;
+const ACP_DENIED_TARGETS = [
+  'workspace_file', 'outside_workspace', 'protected_path', 'managed_worktree', 'git_metadata',
+  'credential_payload', 'command_policy', 'runtime_policy',
+] as const;
+
+export interface AcpDenialDiagnostic {
+  readonly denialReasonCode?: typeof ACP_DENIAL_REASONS[number];
+  readonly deniedTool?: typeof ACP_DENIED_TOOLS[number];
+  readonly deniedToolName?: string;
+  readonly deniedTargetCategory?: typeof ACP_DENIED_TARGETS[number];
+  readonly deniedTargetSummary?: string;
+  readonly upstreamRpcCode?: number;
+}
+
+const CREDENTIAL_PREVIEW = /(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}|akia[a-z0-9]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}|-----BEGIN .*PRIVATE KEY-----|bearer\s+|(?:api[_-]?key|token|password|secret|cookie)\s*[:=])/i;
+const PROTECTED_COMPONENT = /^(?:\.git|\.claude|\.peer-agent|\.ssh|credentials(?:\.json|\.vault\.json)?|\.git-credentials|\.netrc|\.aws|id_rsa(?:\..*)?|\.env.*)$/i;
+const ENV_TEMPLATES = new Set(['.env.example', '.env.sample', '.env.template']);
+
+export function readAcpDenialDiagnostic(value: unknown): AcpDenialDiagnostic | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const denialReasonCode = ACP_DENIAL_REASONS.find(code => code === raw.denialReasonCode);
+  const deniedTool = ACP_DENIED_TOOLS.find(tool => tool === raw.deniedTool);
+  const deniedToolName = typeof raw.deniedToolName === 'string'
+    && /^[A-Za-z0-9_.:-]{1,48}$/.test(raw.deniedToolName) && /[A-Za-z]/.test(raw.deniedToolName)
+    && !CREDENTIAL_PREVIEW.test(raw.deniedToolName) ? raw.deniedToolName : undefined;
+  const deniedTargetCategory = ACP_DENIED_TARGETS.find(category => category === raw.deniedTargetCategory);
+  const path = raw.deniedTargetSummary;
+  const deniedTargetSummary = typeof path === 'string' && path.length <= 160
+    && (deniedTargetCategory === 'workspace_file' || deniedTargetCategory === 'credential_payload')
+    && /^[\p{L}\p{N} /._-]+$/u.test(path) && !CREDENTIAL_PREVIEW.test(path)
+    && path.split('/').every(part => part && part !== '.' && part !== '..'
+      && (!PROTECTED_COMPONENT.test(part) || ENV_TEMPLATES.has(part.toLowerCase()))) ? path : undefined;
+  const upstreamRpcCode = typeof raw.upstreamRpcCode === 'number' && Number.isSafeInteger(raw.upstreamRpcCode)
+    ? raw.upstreamRpcCode : undefined;
+  return denialReasonCode || deniedTool || deniedToolName || deniedTargetCategory || deniedTargetSummary || upstreamRpcCode !== undefined
+    ? {
+      ...(denialReasonCode ? { denialReasonCode } : {}),
+      ...(deniedTool ? { deniedTool } : {}),
+      ...(deniedToolName ? { deniedToolName } : {}),
+      ...(deniedTargetCategory ? { deniedTargetCategory } : {}),
+      ...(deniedTargetSummary ? { deniedTargetSummary } : {}),
+      ...(upstreamRpcCode !== undefined ? { upstreamRpcCode } : {}),
+    }
+    : undefined;
 }
 
 /** Produced by the host request boundary; never inferred from assistant prose. */

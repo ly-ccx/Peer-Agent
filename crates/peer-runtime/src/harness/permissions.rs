@@ -305,7 +305,7 @@ pub(super) fn protected_runtime_path(path: &Path) -> bool {
 }
 
 pub(super) fn command_accesses_protected_resource(command: &str) -> bool {
-    if crate::manifest::contains_secret(command) {
+    if crate::manifest::contains_high_confidence_secret(command) {
         return true;
     }
     let lower = command.to_ascii_lowercase();
@@ -345,7 +345,10 @@ pub(super) fn command_accesses_protected_resource(command: &str) -> bool {
                         | '\\'
                 )
         })
-        .any(|segment| segment.starts_with(".env") && !is_env_template_name(segment))
+        .any(|segment| {
+            matches!(segment, ".git" | ".claude")
+                || segment.starts_with(".env") && !is_env_template_name(segment)
+        })
 }
 
 #[cfg(test)]

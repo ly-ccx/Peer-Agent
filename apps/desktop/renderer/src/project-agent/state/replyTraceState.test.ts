@@ -235,3 +235,37 @@ test('a terminal failure with zero recorded steps has no inline trace', () => {
   })!;
   assert.equal(traceFooter(reply(failed)), undefined);
 });
+
+test('ACP denied steps use shared safe diagnostics and hide arbitrary input and output previews', () => {
+  const denial = {
+    denialReasonCode: 'protected_payload_denied', deniedTool: 'file_edit', deniedToolName: 'write_file',
+    deniedTargetCategory: 'credential_payload', deniedTargetSummary: 'docs/guide.md',
+  } as const;
+  const raw = {
+    ok: false, status: 'denied', denial, error: '/tmp/from-error.md',
+  };
+  const [saved] = replyTrace({
+    type: 'message', message: plain, processRounds: [{ text: '', toolCalls: [{
+      name: '/tmp/private.md', toolCallId: 'edit', input: { path: '/tmp/private.md', diff: 'not displayable' },
+      result: raw, durationMs: 22, trace: { verb: 'ignored', status: 'failed', errorCode: denial.denialReasonCode },
+    }] }],
+  }, start).steps;
+  const [live] = replyTrace({
+    type: 'activity', activity: { ...active, segments: [{
+      kind: 'tool', id: 'edit', name: '/tmp/private.md', status: 'error', durationMs: 22,
+      input: { text: '/tmp/private.md', truncated: false, redacted: false },
+      result: { text: JSON.stringify(raw), truncated: false, redacted: false },
+    }] },
+  }, start).steps;
+  for (const step of [saved, live]) {
+    assert.equal(step?.name, 'write_file');
+    assert.equal(step?.status, 'failed');
+    assert.equal(step?.duration, 22);
+    assert.deepEqual(step?.denial, denial);
+    assert.equal(step?.details?.targetSummary, 'docs/guide.md');
+    assert.equal(step?.details?.errorCode, undefined);
+    assert.equal(step?.input, undefined);
+    assert.equal(step?.output, undefined);
+    assert.doesNotMatch(JSON.stringify(step), /\/tmp\/|not displayable/);
+  }
+});
