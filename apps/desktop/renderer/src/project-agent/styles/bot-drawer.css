@@ -623,7 +623,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 
 .bot-memory-setting-row > div { min-width: 0; }
 .bot-memory-setting-row .bot-drawer-note { margin: 0; font-size: var(--ui-font-meta); }
-.bot-drawer-body .bot-memory-setting-row .peer-switch { flex: 0 0 auto; min-width: 32px; min-height: 32px; }
+.bot-drawer-body .bot-memory-setting-row .peer-switch { flex: 0 0 auto; }
 @media (forced-colors: active) {
   .bot-drawer-body .bot-memory-setting-row .peer-switch[data-state] .peer-switch-thumb {
     forced-color-adjust: none;
@@ -1093,20 +1093,15 @@ html[data-vibrancy='true'] .bot-drawer-dock.is-open {
   border-inline-width: 0;
 }
 
-.global-bot-preferences .bot-settings-row,
-.global-bot-preferences .general-setting-row {
+.bot-drawer-body .global-bot-preferences .bot-settings-row {
+  grid-template-columns: minmax(0, 1fr) auto;
   min-height: 38px;
   gap: 12px;
-}
-
-.global-bot-preferences .bot-settings-row {
-  grid-template-columns: minmax(0, 1fr) auto;
   padding: 4px 15px;
 }
 
-.global-bot-preferences .bot-settings-row + .bot-settings-row { border-top: 0; }
-.global-bot-preferences .bot-settings-row:hover,
-.global-bot-preferences .general-setting-row:hover { background: var(--control-fill); }
+.bot-drawer-body .global-bot-preferences .bot-settings-row + .bot-settings-row { border-top: 0; }
+.bot-drawer-body .global-bot-preferences .bot-settings-row:hover { background: var(--control-fill); }
 
 .bot-settings-preference-copy {
   min-width: 0;

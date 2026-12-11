@@ -64,6 +64,37 @@
   background: transparent;
   box-shadow: none;
 }
+.bot-drawer-body .bot-settings-row {
+  color: var(--graphite-base);
+  font-size: var(--ui-font-control);
+  font-weight: 600;
+  line-height: 1.4;
+}
+.bot-drawer-body .bot-settings-row label {
+  display: block;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.bot-drawer-body .bot-settings-row :is(p, .bot-drawer-note) {
+  margin: 3px 0 0;
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+  font-weight: 400;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.bot-drawer-body .bot-settings-toggle-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.bot-drawer-body .bot-model-settings-head > span:first-child,
+.bot-drawer-body .bot-runtime-binding-row > strong {
+  color: var(--graphite-base);
+  font-size: var(--ui-font-control);
+  font-weight: 600;
+  line-height: 1.4;
+}
 .bot-drawer-body .frost-settings-group .frost-group-content > .bot-settings-row {
   margin-inline: 0;
   padding: 13px 0;
@@ -81,7 +112,8 @@
   background: transparent;
 }
 .bot-drawer-body .global-bot-preferences :is(.bot-settings-row, .general-setting-row):hover { background: transparent; }
-.bot-drawer-body .global-bot-preferences :is(.bot-settings-row, .general-setting-row) + :is(.bot-settings-row, .general-setting-row) {
+.bot-drawer-body .global-bot-preferences :is(.bot-settings-row, .general-setting-row) + :is(.bot-settings-row, .general-setting-row),
+.bot-drawer-body .global-bot-preferences + .bot-settings-row {
   border-top: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent);
 }
 
@@ -183,7 +215,8 @@
   margin: 3px 0 0;
   color: var(--graphite-soft);
   font-size: var(--ui-font-meta);
-  line-height: 1.4;
+  font-weight: 400;
+  line-height: 1.5;
   text-wrap: pretty;
 }
 .bot-drawer-body .bot-runtime-settings { padding: 0; }
@@ -282,6 +315,20 @@
   background: var(--paper-sunken);
 }
 .bot-drawer-body .bot-memory-setting-row { margin-inline: 0; padding: 13px 0; border-radius: 0; background: transparent; }
+.bot-drawer-body .bot-memory-setting-row > div > span {
+  display: block;
+  color: var(--graphite-base);
+  font-size: var(--ui-font-control);
+  font-weight: 600;
+  line-height: 1.4;
+}
+.bot-drawer-body .bot-memory-setting-row .bot-drawer-note {
+  margin: 3px 0 0;
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta);
+  font-weight: 400;
+  line-height: 1.5;
+}
 .bot-drawer-body .bot-memory-setting-row:hover { background: transparent; }
 .bot-drawer-body .bot-memory-setting-row + .bot-memory-setting-row { border-top: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent); }
 .bot-permissions-tab .ws-approval-rules > .ws-line { margin-inline: 0; padding: 13px 0; border-radius: 0; background: transparent; }
