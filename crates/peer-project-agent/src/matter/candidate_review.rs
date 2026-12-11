@@ -571,7 +571,8 @@ mod tests {
         conversations
             .append_message_idempotent(
                 id,
-                &json!({"id":"quiet-turn", "kind":"agent_turn",
+                &json!({"id":"quiet-turn", "kind":"agent_turn","role":"assistant",
+                    "turnId":"quiet-review-turn","content":"",
                     "createdAt":at,"meta":{"matterWakeEventIds":[wake]}}),
                 at,
                 None,
