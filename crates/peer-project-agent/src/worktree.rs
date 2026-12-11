@@ -74,6 +74,11 @@ fn safe_segment(value: &str, fallback: &str) -> String {
     }
 }
 
+fn task_branch_suffix(plan_id: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(plan_id.as_bytes()));
+    digest[..16].to_owned()
+}
+
 #[derive(Clone, Copy, Default)]
 struct GitEnvironment<'a> {
     index: Option<&'a Path>,
@@ -999,8 +1004,11 @@ impl GoalWorktreeAdapter {
         }
         if isolate {
             let slug = safe_segment(slug, "task").replace('.', "-");
-            let digest = format!("{:x}", Sha256::digest(plan_id.as_bytes()));
-            let branch = format!("{}/task/{slug}-{}", self.branch_prefix, &digest[..16]);
+            let branch = format!(
+                "{}/task/{slug}-{}",
+                self.branch_prefix,
+                task_branch_suffix(plan_id)
+            );
             binding["taskBranch"] = json!(branch);
             binding["branch"] = json!(branch);
             block_binding(&mut binding, "prepare", "preparation_pending");

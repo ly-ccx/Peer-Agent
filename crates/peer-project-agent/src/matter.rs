@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
 
 mod activity;
+#[cfg(test)]
+mod cancel_cleanup_tests;
 mod ledger;
 pub use ledger::CloseInput;
 mod deliverables;

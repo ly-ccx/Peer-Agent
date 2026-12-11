@@ -9,6 +9,7 @@ use peer_store::{
     matter::{MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterStoreError},
 };
 use std::{
+    collections::HashSet,
     path::Path,
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
@@ -69,7 +70,7 @@ impl From<CollaborationEvent<'_>> for MatterEventDraft {
 struct CleanupAuthority<'a> {
     supervisor: &'a crate::SessionSupervisor,
     holds_lease: bool,
-    force: bool,
+    retire_branch: Option<bool>,
 }
 
 pub(crate) fn cancel_cleanup_flags(args: &Value) -> Result<(bool, bool)> {
@@ -751,38 +752,24 @@ impl MatterService {
             )?;
         }
         let cleanup_receipt = if cleanup {
-            let target = if already_cancelled {
-                if let Some(run) = doc.get("cancelledRunId") {
-                    run.as_str().map(str::to_owned)
-                } else {
-                    self.store.read(scope, |read| {
-                        let read = read.ok_or(MatterStoreError::NotFound)?;
-                        if let Some(run) = read.last_cancelled_run(id)? {
-                            return Ok::<_, MatterStoreError>(Some(run));
-                        }
-                        // Older UI cancellations can lack a collaboration event.
-                        // A single linked Run is the only unambiguous fallback.
-                        let runs = read.runs(id, 0, 2, false)?;
-                        Ok(match runs.as_slice() {
-                            [run] => run["sessionId"].as_str().map(str::to_owned),
-                            _ => None,
-                        })
-                    })?
-                }
-            } else {
-                run_id
-            };
             let unsettled = self.store.read(scope, |read| {
                 let read = read.ok_or(MatterStoreError::NotFound)?;
                 Ok::<_, MatterStoreError>(
                     read.get(id)?["cancelSettling"] == true || read.has_unsettled_execution(id)?,
                 )
             })?;
-            let received = if unsettled {
-                json!({"cleaned": false, "reason": "worktree_cleanup_not_admitted",
-                    "message": "Wait for the Run to settle before retrying cleanup."})
+            let (target, received) = if unsettled {
+                (
+                    run_id,
+                    json!({"cleaned": false, "reason": "worktree_cleanup_not_admitted",
+                    "message": "Wait for the Run to settle before retrying cleanup."}),
+                )
+            } else if matter_cancel {
+                let runs = self.cleanup_runs(scope, id, run_id.as_deref(), &doc)?;
+                self.cleanup_worktrees(id, scope, runs, authority)
             } else {
-                self.cleanup_worktree(id, scope, target.as_deref(), authority)
+                let runs = run_id.iter().map(|id| json!({"runId":id})).collect();
+                self.cleanup_worktrees(id, scope, runs, authority)
             };
             if matter_cancel {
                 let cleanup_event = self.append_event(
@@ -1141,56 +1128,148 @@ impl MatterService {
         GoalWorktreeAdapter::new(&self.home, None).collect_structured_diff(Path::new(path), base)
     }
 
-    fn cleanup_worktree(
+    fn cleanup_runs(
+        &self,
+        scope: &str,
+        matter_id: &str,
+        active_run: Option<&str>,
+        doc: &Value,
+    ) -> Result<Vec<Value>> {
+        Ok(self.store.read(scope, |read| {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            let legacy = if doc["cancelledRunId"].is_null() {
+                read.last_cancelled_run(matter_id)?
+            } else {
+                None
+            };
+            let preferred = [
+                active_run,
+                doc["cancelCleanupRunId"].as_str(),
+                doc["cancelledRunId"].as_str().or(legacy.as_deref()),
+            ];
+            let mut runs = Vec::new();
+            for id in preferred.into_iter().flatten() {
+                let meta = self.meta(matter_id, id);
+                let legacy_session = (meta["runId"].as_str() == Some(id))
+                    .then(|| meta["sessionId"].as_str())
+                    .flatten();
+                let row = read.run_by_identity(matter_id, id, legacy_session)?;
+                runs.push(row.unwrap_or_else(|| json!({"runId":id})));
+            }
+            const PAGE_SIZE: u32 = 100;
+            for offset in (0..).step_by(PAGE_SIZE as usize) {
+                let page = read.runs(matter_id, offset, PAGE_SIZE, false)?;
+                let last_page = page.len() < PAGE_SIZE as usize;
+                runs.extend(page);
+                if last_page {
+                    break;
+                }
+            }
+            Ok::<_, MatterStoreError>(runs)
+        })?)
+    }
+
+    fn cleanup_worktrees(
         &self,
         matter_id: &str,
         scope: &str,
-        run_id: Option<&str>,
+        runs: Vec<Value>,
         authority: Option<CleanupAuthority<'_>>,
-    ) -> Value {
-        let Some(run_id) = run_id else {
-            return json!({"cleaned": false, "reason": "no_run"});
-        };
-        let Some(authority) = authority else {
-            return json!({"cleaned": false, "reason": "UNSAFE_WORKTREE_PATH",
-                "message": "A verified supervisor worktree binding is required for cleanup."});
-        };
-        let meta = self.meta(matter_id, run_id);
-        let session = meta["sessionId"].as_str().unwrap_or(run_id);
-        let epoch = meta["epoch"].as_u64().unwrap_or(0);
-        let identity = meta["worktreeIdentity"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| {
-                self.store
-                    .read(scope, |read| {
-                        let run = read
-                            .ok_or(MatterStoreError::NotFound)?
-                            .run(matter_id, session, epoch)?;
-                        Ok::<_, MatterStoreError>(
-                            run["worktreeIdentity"].as_str().map(str::to_owned),
-                        )
-                    })
-                    .ok()
-                    .flatten()
-            });
-        match authority.supervisor.cleanup_matter_worktree(
-            scope,
-            session,
-            matter_id,
-            authority.holds_lease,
-            authority.force,
-            identity.as_deref(),
-        ) {
-            Ok(true) => json!({"cleaned": true, "forced": authority.force}),
-            Ok(false) => json!({"cleaned": false, "reason": "no_worktree"}),
-            Err(error) if error.code == "worktree_cleanup_dirty" => json!({
-                "cleaned": false,
-                "reason": "dirty_worktree",
-                "message": "The worktree has uncommitted changes and was kept. After explicit user confirmation to discard them, retry matter_cancel with a new operation_id, cleanup_worktree: true (cleanupWorktree: true in the native tool), and force: true.",
-            }),
-            Err(error) => json!({"cleaned": false, "reason": error.code}),
+    ) -> (Option<String>, Value) {
+        if runs.is_empty() {
+            return (None, json!({"cleaned":false, "reason":"no_run"}));
         }
+        let Some(authority) = authority else {
+            return (
+                None,
+                json!({"cleaned":false, "reason":"UNSAFE_WORKTREE_PATH",
+                "message":"A verified supervisor worktree binding is required for cleanup."}),
+            );
+        };
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for run in runs {
+            let Some(run_id) = run["runId"].as_str().or(run["sessionId"].as_str()) else {
+                continue;
+            };
+            let meta = self.meta(matter_id, run_id);
+            let session = run["sessionId"]
+                .as_str()
+                .or(meta["sessionId"].as_str())
+                .unwrap_or(run_id);
+            if !seen.insert(session.to_owned()) {
+                continue;
+            }
+            let identity = run["worktreeIdentity"]
+                .as_str()
+                .or(meta["worktreeIdentity"].as_str());
+            let receipt = match authority.supervisor.cleanup_matter_worktree(
+                scope,
+                session,
+                matter_id,
+                authority.holds_lease,
+                authority.retire_branch,
+                identity,
+            ) {
+                Ok(Some(cleanup)) => {
+                    let mut receipt =
+                        json!({"cleaned":true, "forced":authority.retire_branch == Some(true)});
+                    if cleanup["alreadyCleaned"] == true {
+                        receipt["reason"] = json!("already_cleaned");
+                    }
+                    for key in ["branch", "branchDeleted", "branchReason"] {
+                        if let Some(value) = cleanup.get(key) {
+                            receipt[key] = value.clone();
+                        }
+                    }
+                    receipt
+                }
+                Ok(None) => continue,
+                Err(error) if error.code == "worktree_cleanup_dirty" => json!({
+                    "cleaned": false,
+                    "reason": "dirty_worktree",
+                    "message": "The worktree has uncommitted changes and was kept. After explicit user confirmation to discard them, retry matter_cancel with a new operation_id, cleanup_worktree: true (cleanupWorktree: true in the native tool), and force: true.",
+                }),
+                Err(error) => json!({"cleaned":false, "reason":error.code}),
+            };
+            let dirty = receipt["reason"] == "dirty_worktree";
+            targets.push((run_id.to_owned(), session.to_owned(), receipt));
+            if dirty {
+                break;
+            }
+        }
+        let primary = targets
+            .iter()
+            .find(|(_, _, receipt)| receipt["reason"] == "dirty_worktree")
+            .or_else(|| {
+                targets
+                    .iter()
+                    .find(|(_, _, receipt)| receipt["cleaned"] == false)
+            })
+            .or_else(|| {
+                targets
+                    .iter()
+                    .find(|(_, _, receipt)| receipt["reason"] != "already_cleaned")
+            })
+            .or_else(|| targets.first());
+        let Some((run, _, receipt)) = primary else {
+            return (None, json!({"cleaned":false, "reason":"no_worktree"}));
+        };
+        let mut receipt = receipt.clone();
+        if targets.len() > 1 {
+            receipt["targets"] = json!(
+                targets
+                    .iter()
+                    .map(|(run, session, receipt)| {
+                        let mut receipt = receipt.clone();
+                        receipt["runId"] = json!(run);
+                        receipt["sessionId"] = json!(session);
+                        receipt
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        (Some(run.clone()), receipt)
     }
 
     fn has_report(&self, scope: &str, id: &str) -> Result<bool> {
@@ -2001,6 +2080,7 @@ impl MatterService {
                 self.stop_active_run_if_live(supervisor, scope, &id, &run_id, summary, holds_lease);
             }
         }
+        let retire_branch = fingerprint_override.as_ref().map(|_| force);
         self.matter_resolve_with_fingerprint(
             scope,
             &resolved,
@@ -2008,7 +2088,7 @@ impl MatterService {
             Some(CleanupAuthority {
                 supervisor,
                 holds_lease,
-                force,
+                retire_branch,
             }),
         )
     }
@@ -3256,7 +3336,8 @@ mod tests {
             } else {
                 assert_eq!(
                     result["worktreeCleanup"],
-                    json!({"cleaned":true,"forced":true}),
+                    json!({"cleaned":true,"forced":true,
+                        "branch":plan["deliveryBinding"]["branch"], "branchDeleted":true}),
                     "{result}"
                 );
                 assert!(!tree.exists());
