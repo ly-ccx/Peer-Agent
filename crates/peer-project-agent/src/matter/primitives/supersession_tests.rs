@@ -200,7 +200,7 @@ fn fresh_dispatch_clears_the_failed_run_question() {
     ).unwrap();
     let run = &result.receipt["run"]["sessionId"];
     assert_ne!(run, &json!(fixture.run));
-    assert_eq!(fixture.document()["activeRunId"], *run);
+    assert_eq!(fixture.detail()["runs"][0]["sessionId"], *run);
     assert!(fixture.open().is_empty());
     fixture.assert_lifecycle("working", Value::Null);
     let events = fixture

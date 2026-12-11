@@ -743,12 +743,13 @@ impl MatterService {
             } else {
                 None
             };
-            if doc["cancelSettling"] != true {
-                if new_run && super::projection::matter_run_live(run) {
-                    activate_run(&mut doc, session)?;
-                } else if run["state"] == "running" && doc["status"] != "waiting" {
-                    set_state(&mut doc, Status::InProgress, None)?;
-                }
+            let replaced_worker_wait =
+                new_run && worker_wait_run(&doc).is_some_and(|waiting| waiting != session);
+            let running_without_gate = run["state"] == "running"
+                && doc["waiting"]["source"]["kind"] != "user_decision"
+                && (!new_run || doc["status"] != "waiting");
+            if doc["cancelSettling"] != true && (replaced_worker_wait || running_without_gate) {
+                set_state(&mut doc, Status::InProgress, None)?;
             }
             let mut confirmed = op.record(tx, &doc, "run_dispatched", "", json!({
                 "reservationActivityId":activity,"run":run,"targetRevision":run["briefRevision"],
