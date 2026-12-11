@@ -73,3 +73,59 @@ test('usage quota modal sidebar isolates channel scroll and pins multi-line tota
   assert.match(tsx, /<div className="usage-quota-nav-head">[\s\S]*?<h2[\s\S]*?className="usage-quota-period"[\s\S]*?selection === 'overview'[\s\S]*?<\/div>\s*<nav className="usage-quota-nav-list"/);
   assert.match(tsx, /<div className="usage-quota-total">[\s\S]*?className="usage-quota-total-sub"/);
 });
+
+test('offline quota panel, offline rows, and empty channel ledger follow Frost v2 styling across modal and settings', () => {
+  const cardCss = read('quota-channel-card.css');
+  const baseCardCss = topLevelRules(cardCss);
+
+  const offlinePanel = ruleText(baseCardCss, '.quota-offline-panel');
+  assert.match(offlinePanel, /background:\s*var\(--usage-card,\s*var\(--paper-sunken\)\)/);
+  assert.match(offlinePanel, /padding:\s*14px 16px/);
+  assert.match(offlinePanel, /border:\s*0/);
+  assert.match(offlinePanel, /border-radius:\s*var\(--ui-radius-inset\)/);
+
+  const retryBtn = ruleText(baseCardCss, '.quota-offline-panel .quota-offline-retry');
+  assert.match(retryBtn, /min-height:\s*30px/);
+  assert.match(retryBtn, /padding:\s*0 12px/);
+  assert.match(retryBtn, /border:\s*0/);
+  assert.match(retryBtn, /font-size:\s*12px/);
+  assert.match(retryBtn, /background:\s*var\(--paper-raised\)/);
+
+  const retryFocus = ruleText(baseCardCss, '.quota-offline-panel button.quota-offline-retry:focus-visible');
+  assert.match(retryFocus, /oklch\(from var\(--ui-focus-color\) l 0 h\)/);
+  assert.match(retryFocus, /box-shadow:\s*none/);
+
+  const offlineRow = ruleText(baseCardCss, '.quota-offline-list .quota-offline-row');
+  assert.match(offlineRow, /min-height:\s*34px/);
+  assert.match(offlineRow, /padding:\s*6px 10px/);
+  assert.match(offlineRow, /font-size:\s*12\.5px/);
+  assert.match(offlineRow, /border:\s*0/);
+
+  const rowFocus = ruleText(baseCardCss, '.quota-offline-list button.quota-offline-row:focus-visible');
+  assert.match(rowFocus, /oklch\(from var\(--ui-focus-color\) l 0 h\)/);
+  assert.match(rowFocus, /box-shadow:\s*none/);
+
+  const modalCss = topLevelRules(read('usage-quota-modal.css'));
+  const ledgerEmpty = ruleText(modalCss, '.usage-quota-ledger-empty');
+  assert.match(ledgerEmpty, /min-height:\s*128px/);
+  assert.match(ledgerEmpty, /border:\s*0/);
+  assert.match(ledgerEmpty, /border-radius:\s*var\(--ui-radius-inset\)/);
+  assert.match(ledgerEmpty, /background:\s*var\(--usage-card\)/);
+
+  const cardTsx = read('QuotaChannelCard.tsx');
+  assert.match(cardTsx, /export function QuotaOfflinePanel/);
+  assert.match(cardTsx, /projectAgent\.usageQuota\.offlineHint/);
+  assert.match(cardTsx, /projectAgent\.usageQuota\.checkAgain/);
+  assert.match(cardTsx, /projectAgent\.usageQuota\.checkingAgain/);
+  assert.match(cardTsx, /<PeerIcon name="refresh"/);
+
+  const modalTsx = read('UsageQuotaModal.tsx');
+  assert.match(modalTsx, /<QuotaOfflinePanel/);
+  assert.match(modalTsx, /className="usage-quota-ledger-empty"/);
+  assert.match(modalTsx, /projectAgent\.usageQuota\.noChannelLedgerHint/);
+  assert.doesNotMatch(modalTsx, /重新检测|Check again/);
+
+  const settingsTsx = readFileSync(new URL('../../settings/UsageStatsPanel.tsx', usageDir), 'utf8');
+  assert.match(settingsTsx, /<QuotaOfflinePanel/);
+  assert.doesNotMatch(settingsTsx, /重新检测|Check again/);
+});

@@ -353,6 +353,11 @@ export type TranslationKey =
   | 'projectAgent.usageQuota.summaryBudgetHealthy'
   | 'projectAgent.usageQuota.moreWindows'
   | 'projectAgent.usageQuota.noChannelLedger'
+  | 'projectAgent.usageQuota.noChannelLedgerHint'
+  | 'projectAgent.usageQuota.offlineHint'
+  | 'projectAgent.usageQuota.checkAgain'
+  | 'projectAgent.usageQuota.checkingAgain'
+  | 'projectAgent.usageQuota.localEngines'
   | 'projectAgent.usageQuota.drillHint'
   | 'projectAgent.usageQuota.loadingQuotas'
   | 'projectAgent.usageQuota.emptyQuotas'
@@ -2674,6 +2679,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.summaryBudgetHealthy': '额度充足 · 月度预算健康',
     'projectAgent.usageQuota.moreWindows': '+{count} 更多窗口',
     'projectAgent.usageQuota.noChannelLedger': '该渠道暂无独立费用流水',
+    'projectAgent.usageQuota.noChannelLedgerHint': '费用与 Token 趋势仍可在左侧「总览」按执行引擎查看。',
+    'projectAgent.usageQuota.offlineHint': '当前未能读取该渠道实时配额，请确认网络或本机登录状态后重试。',
+    'projectAgent.usageQuota.checkAgain': '重新检测',
+    'projectAgent.usageQuota.checkingAgain': '正在检测…',
+    'projectAgent.usageQuota.localEngines': '本机引擎',
     'projectAgent.usageQuota.drillHint': '单渠道明细 · 全部时间窗与子池统一计量',
     'projectAgent.usageQuota.loadingQuotas': '正在读取配额…',
     'projectAgent.usageQuota.emptyQuotas': '暂无渠道配额',
@@ -4706,6 +4716,11 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.usageQuota.summaryBudgetHealthy': 'Monthly budget is healthy',
     'projectAgent.usageQuota.moreWindows': '+{count} more windows',
     'projectAgent.usageQuota.noChannelLedger': 'This channel has no separate spend ledger',
+    'projectAgent.usageQuota.noChannelLedgerHint': 'Spend and token trends remain available by engine in Overview.',
+    'projectAgent.usageQuota.offlineHint': 'Unable to read live quota for this channel. Check your network or local sign-in and try again.',
+    'projectAgent.usageQuota.checkAgain': 'Check again',
+    'projectAgent.usageQuota.checkingAgain': 'Checking…',
+    'projectAgent.usageQuota.localEngines': 'Local engines',
     'projectAgent.usageQuota.drillHint': 'Channel detail · every window and pool',
     'projectAgent.usageQuota.loadingQuotas': 'Reading quotas…',
     'projectAgent.usageQuota.emptyQuotas': 'No channel quotas yet',

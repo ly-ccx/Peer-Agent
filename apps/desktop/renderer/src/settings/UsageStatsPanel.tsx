@@ -5,7 +5,7 @@ import type { LlmProviderConfigView, RuntimeKind, UnifiedUsageQuery, UnifiedUsag
 import { Overlay } from '../app/components/Overlay';
 import { Dropdown } from '../app/components/Dropdown';
 import { useInteractionLayer } from '../app/hooks/useInteractionLayer';
-import { QuotaChannelGrid } from '../project-agent/usage/QuotaChannelCard';
+import { QuotaChannelGrid, QuotaOfflinePanel } from '../project-agent/usage/QuotaChannelCard';
 import { QuotaChannelBrandIcon } from '../project-agent/usage/QuotaChannelBrandIcon';
 import { groupQuotaEntriesByChannel, presentQuotaChannel } from '../project-agent/usage/groupQuotaEntriesByChannel';
 import { formatCurrencyTotals, formatTokens } from '../project-agent/usage/usageQuotaModel';
@@ -141,6 +141,9 @@ export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
   const activeQuotaCards = quotaProjection.cards.filter(card => card.freshness !== 'unavailable');
   const offlineQuotaCards = quotaProjection.cards.filter(card => card.freshness === 'unavailable');
   const focusedOffline = offlineQuotaCards.find(card => card.id === quotaFocus);
+  const remainingOfflineCards = focusedOffline
+    ? offlineQuotaCards.filter(card => card.id !== focusedOffline.id)
+    : offlineQuotaCards;
   useEffect(() => {
     if (quotaFocus && !quotaProjection.cards.some(card => card.id === quotaFocus)) setQuotaFocus(undefined);
   }, [quotaFocus, quotaProjection.cards]);
@@ -217,11 +220,13 @@ export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
         </button>}
       </div>
       {focusedOffline
-        ? <div className="quota-offline-panel" role="status">
-          <QuotaChannelBrandIcon channelId={focusedOffline.channelId} providerName={focusedOffline.name} />
-          <p>{presentQuotaChannel(focusedOffline, i18n.t, i18n.locale, Date.now(), true).summary}</p>
-          <button type="button" onClick={data.refresh}>{zh ? '重新检测' : 'Check again'}</button>
-        </div>
+        ? <QuotaOfflinePanel
+          card={focusedOffline}
+          summary={presentQuotaChannel(focusedOffline, i18n.t, i18n.locale, Date.now(), true).summary}
+          loading={Boolean(read.loading || data.officialPending)}
+          onRetry={data.refresh}
+          t={i18n.t}
+        />
         : activeQuotaCards.length > 0
           ? <QuotaChannelGrid cards={activeQuotaCards} expandedId={quotaFocus} onSelect={setQuotaFocus} t={i18n.t} locale={i18n.locale} />
           : quotaProjection.state === 'loading'
@@ -232,9 +237,9 @@ export function UsageStatsPanel({ i18n }: { readonly i18n: I18nRuntime }) {
                 <button type="button" className="usage-text-action" onClick={() => setTab('engine')}>{zh ? '查看订阅配额' : 'View subscription quotas'}<PeerIcon name="chevronRight" size={11} /></button>
                 <button type="button" className="usage-text-action" onClick={() => setTab('channel')}>{zh ? '查看渠道预算' : 'View channel budgets'}<PeerIcon name="chevronRight" size={11} /></button>
               </div>}
-      {!focusedOffline && offlineQuotaCards.length > 0 && <div className="quota-offline-list">
-        <p>{zh ? '本机引擎' : 'Local engines'}</p>
-        {offlineQuotaCards.map(card => {
+      {remainingOfflineCards.length > 0 && <div className="quota-offline-list">
+        <p>{i18n.t('projectAgent.usageQuota.localEngines')}</p>
+        {remainingOfflineCards.map(card => {
           const view = presentQuotaChannel(card, i18n.t, i18n.locale, Date.now());
           return <button key={card.id} type="button" className="quota-offline-row"
             data-channel-id={card.channelId} data-freshness={card.freshness} onClick={() => setQuotaFocus(card.id)}>

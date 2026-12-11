@@ -329,6 +329,41 @@
   font-size: 11.5px;
 }
 
+.usage-quota-ledger-empty {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 128px;
+  margin-top: 12px;
+  padding: 20px 16px;
+  border: 0;
+  border-radius: var(--ui-radius-inset);
+  background: var(--usage-card);
+  text-align: center;
+}
+
+.usage-quota-ledger-empty > svg {
+  color: var(--graphite-fade);
+  margin-bottom: 2px;
+}
+
+.usage-quota-ledger-empty > strong {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--graphite-soft);
+}
+
+.usage-quota-ledger-empty > p {
+  margin: 0;
+  max-width: 340px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--graphite-fade);
+}
+
 .usage-quota-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
