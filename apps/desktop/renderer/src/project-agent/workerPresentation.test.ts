@@ -114,7 +114,6 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
   '../conversation/ComposerTouchBar': { ComposerTouchBar },
   '../drawer/ConversationScene': { ConversationSceneDrawer: () => null },
   '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
-  '../coordination/CoordinationLog': { CoordinationLog: () => null },
   '../matter/MatterPrimitives': { MatterLineage: () => null },
   '../matter/matterState': { createMatterOperationIds: () => ({}) },
   './TaskBranchLineage': { TaskBranchLineage: () => null },
@@ -362,6 +361,23 @@ test('task workspace Touch Bar animates only real execution or verification and 
   assert.match(failed, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">结果未通过检查/);
   assert.match(failed, /重新核验/);
   assert.doesNotMatch(failed, /motion-spin|待汇报/);
+
+  const silentRunningZh = renderWorkspace({
+    status: 'running',
+    statusLabel: '推进中断',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
+  }, 'zh-CN');
+  assert.match(silentRunningZh, /bot-tb-status-text">仍在执行，暂无新输出<\/span>/);
+  assert.match(silentRunningZh, /data-icon="stop"><\/svg><span>停止<\/span>/);
+  assert.doesNotMatch(silentRunningZh, /推进中断/);
+
+  const silentRunningEn = renderWorkspace({
+    status: 'running',
+    statusLabel: '推进中断',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
+  }, 'en-US');
+  assert.match(silentRunningEn, /bot-tb-status-text">Still running · awaiting output<\/span>/);
+  assert.doesNotMatch(silentRunningEn, /推进中断/);
 });
 
 test('the work panel and sidebar distinguish an awaiting report from a live verifier', () => {

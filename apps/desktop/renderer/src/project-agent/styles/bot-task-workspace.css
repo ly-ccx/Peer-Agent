@@ -96,7 +96,7 @@
 
 /* Main Worker Conversation Stage (fills remaining height cleanly) */
 .bot-task-conversation-stage {
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -105,32 +105,47 @@
 }
 
 .bot-inline-scene--seamless {
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
   min-height: 0;
+  width: 100%;
   height: 100%;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .bot-inline-scene--seamless > .conversation-chat-drawer-shell {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
   min-height: 0;
   height: 100%;
   width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .bot-inline-scene--seamless .conversation-chat-drawer__body {
+  flex: 1 1 0;
   min-width: 0;
   min-height: 0;
   width: 100%;
   height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 /* The read-only chat still has a bottom wrapper for inline prompts and approvals. */
 .bot-task-workspace .bot-inline-scene--seamless .chat-surface,
 .bot-task-workspace .bot-inline-scene--seamless .chat-surface > .chat-composer-wrap {
   background: var(--paper-base);
+}
+
+.bot-task-workspace .bot-inline-scene--seamless .chat-thread {
+  padding-top: var(--space-5);
+  padding-bottom: var(--space-5);
 }
 
 .bot-task-empty-stage {

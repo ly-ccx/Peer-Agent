@@ -750,6 +750,7 @@ export type TranslationKey =
   | 'projectAgent.drawer.acceptance.confirm'
   | 'projectAgent.drawer.memory.details'
   | 'projectAgent.chat.sessionState.running'
+  | 'projectAgent.chat.sessionState.runningAwaitingOutput'
   | 'projectAgent.chat.sessionState.waiting_user'
   | 'projectAgent.chat.sessionState.waiting_agent'
   | 'projectAgent.chat.sessionState.verifying'
@@ -3076,6 +3077,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.acceptance.confirm': '由你确认',
     'projectAgent.drawer.memory.details': '记忆详情',
     'projectAgent.chat.sessionState.running': '正在运行中',
+    'projectAgent.chat.sessionState.runningAwaitingOutput': '仍在执行，暂无新输出',
     'projectAgent.chat.sessionState.waiting_user': '需要你处理',
     'projectAgent.chat.sessionState.waiting_agent': '由主机器人跟进',
     'projectAgent.chat.sessionState.verifying': '正在核对结果',
@@ -5113,6 +5115,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.acceptance.confirm': 'Your confirmation',
     'projectAgent.drawer.memory.details': 'Memory details',
     'projectAgent.chat.sessionState.running': 'Running',
+    'projectAgent.chat.sessionState.runningAwaitingOutput': 'Still running · awaiting output',
     'projectAgent.chat.sessionState.waiting_user': 'Needs your input',
     'projectAgent.chat.sessionState.waiting_agent': 'With the main Bot',
     'projectAgent.chat.sessionState.verifying': 'Verifying',

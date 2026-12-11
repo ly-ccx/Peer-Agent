@@ -26,7 +26,7 @@ import { conversationStore } from '../../chat/state/conversationStore';
 import type { ChatAttachment } from '../../chat/state/types';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
-import { projectStoredMatterAssignment } from './storedMatterAssignment';
+import { projectStoredMatterUserMessage } from './storedMatterAssignment';
 
 const noopEdit = () => {};
 const noopRegenerate = () => {};
@@ -63,11 +63,15 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
   onClose,
 }: ReadOnlyConversationViewProps) {
   const { state: convState, actions: convActions } = useConversationState(conversationId);
-  const messages = useMemo(() => convState.messages.map(message => {
-    if (message.role !== 'user' || !message.id.startsWith('brief-')) return message;
-    const content = projectStoredMatterAssignment(message.content, i18n.t('projectAgent.matterDetail.handoffAssignment'));
-    return content === message.content ? message : { ...message, content };
-  }), [convState.messages, i18n]);
+  const messages = useMemo(() => {
+    const handoffDescription = i18n.t('projectAgent.matterDetail.handoffAssignment');
+    const mustFixHeading = isZh ? '需修复项' : 'Must fix';
+    return convState.messages.map(message => {
+      if (message.role !== 'user') return message;
+      const content = projectStoredMatterUserMessage(message.content, handoffDescription, mustFixHeading);
+      return content === message.content ? message : { ...message, content };
+    });
+  }, [convState.messages, i18n, isZh]);
   const loadStatus = convState.loadStatus;
   const isStreaming = convState.isStreaming;
   const pendingPermissionCalls = convState.pendingPermissionCalls as ClientToolCall[];
@@ -179,8 +183,15 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
 
   useLayoutEffect(() => {
     const el = threadRef.current;
-    if (!el || !shouldAutoScrollRef.current) return;
-    el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    if (shouldAutoScrollRef.current) {
+      el.scrollTop = el.scrollHeight;
+      setIsAtBottom(true);
+      return;
+    }
+    const hasOverflow = el.scrollHeight - el.clientHeight > 4;
+    const nearBottom = !hasOverflow || (el.scrollHeight - el.scrollTop - el.clientHeight) <= 48;
+    setIsAtBottom((prev) => (prev === nearBottom ? prev : nearBottom));
   }, [messages.length, isStreaming, externalStreaming]);
 
   const loadOlderPage = useCallback(() => {
@@ -217,8 +228,9 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
   const handleThreadScroll = useCallback(() => {
     const el = threadRef.current;
     if (!el) return;
+    const hasOverflow = el.scrollHeight - el.clientHeight > 4;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom <= 48;
+    const nearBottom = !hasOverflow || distanceFromBottom <= 48;
     shouldAutoScrollRef.current = nearBottom;
     setIsAtBottom((prev) => (prev === nearBottom ? prev : nearBottom));
     if (el.scrollTop <= 160) loadOlderPage();

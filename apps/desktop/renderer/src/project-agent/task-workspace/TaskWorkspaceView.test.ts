@@ -55,8 +55,7 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   '../conversation/ComposerTouchBar': { ComposerTouchBar: () => createElement('div', { className: 'bot-touchbar-strip' }) },
   '../drawer/ConversationScene': { ConversationSceneDrawer: nothing },
   './TaskEvidenceInspector': { TaskEvidenceInspector },
-  '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
-  '../coordination/CoordinationLog': { CoordinationLog: () => null },
+  '../coordination/CoordinationDecision': { CoordinationDecision: ({ card }: { card?: { question?: string } }) => card ? createElement('div', { className: 'bot-coordination-decision' }, card.question) : null },
   '../matter/MatterPrimitives': { MatterLineage: nothing },
   '../matter/matterState': { createMatterOperationIds: () => ({}) },
   './TaskBranchLineage': lineage,
@@ -81,12 +80,14 @@ function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', de
     status?: string;
     followUp?: { owner: string; inCurrentList: boolean; reason: string };
     taskBrief?: string;
+    coordinationDecision?: object;
     context?: { question: { content: string; cardId: string } | null; messageId?: string; content?: string } | null;
   }) {
   const session = readDrawerSession({
     sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch,
     status: extra?.status ?? (failure ? 'failed' : 'running'), workingPlan: plan, deliveryBinding,
     ...(extra?.followUp ? { followUp: extra.followUp } : {}),
+    ...(extra?.coordinationDecision ? { coordinationDecision: extra.coordinationDecision } : {}),
     origin: { modelSelection: { worker } }, report: { taskBrief: extra?.taskBrief ?? 'Verify the release', failure },
   });
   return renderToStaticMarkup(createElement(TaskWorkspaceView, {
@@ -282,7 +283,8 @@ test('the origin jump sits in the lineage row and still targets the originating 
   const zh = render(1, { modelId: 'glm-5.4', modelProviderId: 'glm-coding-plan-cn' }, 'zh-CN', binding, undefined, {
     context: { question: null, messageId: 'msg-origin', content: '' },
   });
-  assert.match(zh, /class="task-branch-lineage">.*class="task-origin-jump".*定位发起消息.*class="bot-task-coordination-facts"/s);
+  assert.match(zh, /class="task-branch-lineage">.*class="task-origin-jump".*定位发起消息.*class="bot-task-conversation-stage"/s);
+  assert.doesNotMatch(zh, /bot-task-coordination-facts|bot-coordination-log/);
   assert.doesNotMatch(zh, /回到发起消息|matter-text-button/);
   const en = render(1, undefined, 'en-US', binding, undefined, {
     context: { question: null, messageId: 'msg-origin', content: '' },
@@ -315,4 +317,27 @@ test('an interrupted episode preserves the unknown outcome presentation', () => 
   });
   assert.match(markup, /The last run stopped before completion.*The execution outcome is unconfirmed/);
   assert.match(markup, /execution_outcome_unknown/);
+});
+
+test('TaskWorkspaceView omits coordination chrome without a pending decision and never mounts CoordinationLog at top', () => {
+  const source = readFileSync(new URL('./TaskWorkspaceView.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /CoordinationLog/);
+  const plain = render(1, undefined, 'zh-CN');
+  assert.doesNotMatch(plain, /bot-task-coordination-facts|bot-coordination-log/);
+  const withDecision = render(1, undefined, 'zh-CN', undefined, undefined, {
+    status: 'waiting_user',
+    coordinationDecision: {
+      kind: 'needs-you',
+      requestId: 'req-1',
+      revision: 1,
+      question: '继续修改现有分支吗？',
+      parentRationale: '需要确认分支策略',
+      freeText: true,
+      options: [
+        { actionKind: 'answer', id: 'yes', label: '继续', summary: '在当前分支继续修改', recommended: true },
+        { actionKind: 'cancel', label: '取消任务' },
+      ],
+    },
+  });
+  assert.match(withDecision, /class="bot-task-coordination-facts".*class="bot-coordination-decision">继续修改现有分支吗？/);
 });

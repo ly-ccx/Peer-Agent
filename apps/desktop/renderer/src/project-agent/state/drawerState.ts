@@ -270,6 +270,20 @@ export function isTaskStatusSpinning(session: TaskStatusFacts): boolean {
   return isActivelyVerifying(session) || session.status === 'starting' || session.status === 'running' || session.status === 'queued';
 }
 
+const STALLED_RUNNING_HOST_LABELS = new Set(['推进中断']);
+
+/**
+ * Legacy goal projection emits `"推进中断"` when `plan.status === 'executing'` while
+ * `runner.status === 'idle'`, even when canonical session status is still actively
+ * `'running'` / `'starting'`. Surface calm, honest running copy instead of alarming
+ * interruption wording until execution has actually stopped or failed.
+ */
+export function isStalledRunningStatusLabel(status: string, statusLabel?: string | null): boolean {
+  return (status === 'running' || status === 'starting')
+    && typeof statusLabel === 'string'
+    && STALLED_RUNNING_HOST_LABELS.has(statusLabel.trim());
+}
+
 export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't' | 'locale'>,
   fallback?: string): string {
   const known = WORK_SESSION_STATUSES.find(status => status === session.status);
@@ -287,11 +301,16 @@ export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18
   if (session.queueReason === 'dependency_missing') return i18n.t('projectAgent.drawer.dependencyMissing');
   if (session.queueReason === 'disk_space') return i18n.t('projectAgent.drawer.diskSpace');
   if (session.queueReason === 'isolation_failed') return i18n.t('projectAgent.drawer.isolationFailed');
-  return session.queuedBehind?.length
-    ? i18n.t(session.queueReason === 'dependency_failed'
+  if (session.queuedBehind?.length) {
+    return i18n.t(session.queueReason === 'dependency_failed'
       ? 'projectAgent.drawer.dependencyFailed' : 'projectAgent.drawer.queuedBehind',
-      { tasks: session.queuedBehind.map(item => item.title).join(', ') })
-    : fallback || session.statusLabel || (known === 'waiting_user' ? i18n.t('projectAgent.chat.work.waiting') : known ? i18n.t(`projectAgent.chat.sessionState.${known}`) : i18n.t('projectAgent.chat.work.unavailable'));
+      { tasks: session.queuedBehind.map(item => item.title).join(', ') });
+  }
+  if (isStalledRunningStatusLabel(session.status, session.statusLabel)
+    || isStalledRunningStatusLabel(session.status, fallback)) {
+    return i18n.t('projectAgent.chat.sessionState.runningAwaitingOutput');
+  }
+  return fallback || session.statusLabel || (known === 'waiting_user' ? i18n.t('projectAgent.chat.work.waiting') : known ? i18n.t(`projectAgent.chat.sessionState.${known}`) : i18n.t('projectAgent.chat.work.unavailable'));
 }
 
 function planInteger(value: unknown, minimum: number): value is number {
