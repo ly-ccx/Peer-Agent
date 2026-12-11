@@ -3290,10 +3290,10 @@ mod tests {
                 assert_eq!(projected["engine"], run["runtimeIdentity"]["manifestId"]);
                 assert_eq!(projected["model"], run["runtimeIdentity"]["model"]);
                 assert_eq!(projected["effort"], run["runtimeIdentity"]["effort"]);
-                assert_eq!(projected["worktreePath"], run["deliveryBinding"]["worktreePath"]);
                 assert_eq!(projected["branch"], run["deliveryBinding"]["branch"]);
+                assert!(run["deliveryBinding"]["worktreePath"].is_string(), "{run}");
                 assert!(run["runtimeIdentity"].is_object(), "{run}");
-                for field in ["deliveryBinding", "runtimeIdentity", "launchSpec"] {
+                for field in ["worktreePath", "deliveryBinding", "runtimeIdentity", "launchSpec"] {
                     assert!(projected.get(field).is_none(), "{projected}");
                 }
                 assert!(compact.to_string().len() < 2560, "{compact}");
@@ -3632,7 +3632,9 @@ mod tests {
                 assert_eq!(read["output"]["activeRun"], Value::Null, "{read}");
                 assert_eq!(read["output"]["latestRun"]["state"], "settled", "{read}");
                 assert_eq!(read["output"]["latestRun"]["hostStatus"], "failed", "{read}");
-                assert_eq!(read["output"]["latestRun"]["worktreePath"], path, "{read}");
+                assert!(read["output"]["latestRun"].get("worktreePath").is_none(), "{read}");
+                let internal = service.matter_read(scope, &json!({"matterId":matter})).unwrap();
+                assert_eq!(internal["latestRun"]["worktreePath"], path, "{internal}");
                 let cancelled = mcp_rpc("tools/call", json!({"name":"matter_cancel","arguments":{
                     "matter_id":matter, "operation_id":"op-mcp-cancel-settled",
                     "reason":"Cancel without cleaning the checkout.", "cleanup_worktree":false,
