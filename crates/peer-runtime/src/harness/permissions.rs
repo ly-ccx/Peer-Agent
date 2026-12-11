@@ -346,7 +346,7 @@ pub(super) fn command_accesses_protected_resource(command: &str) -> bool {
                 )
         })
         .any(|segment| {
-            matches!(segment, ".git" | ".claude" | "credentials")
+            matches!(segment, ".git" | ".claude")
                 || segment.starts_with(".env") && !is_env_template_name(segment)
         })
 }

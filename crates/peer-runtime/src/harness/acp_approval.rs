@@ -1121,17 +1121,29 @@ mod tests {
                 &["allow_once", "reject_once"],
             )
         };
-        for command in ["grep 'Bearer ' docs", "grep 'api_key:' src/"] {
-            assert!(matches!(
-                admit_acp_tool(&workspace, &request(command), full),
-                AcpAdmission::Allow
-            ));
+        for command in [
+            "grep 'Bearer ' docs",
+            "grep 'api_key:' src/",
+            "cargo test credentials",
+            "grep credentials src/",
+            "ls crates/peer-cli/src/credentials",
+        ] {
+            assert!(
+                matches!(
+                    admit_acp_tool(&workspace, &request(command), full),
+                    AcpAdmission::Allow
+                ),
+                "expected development command to be allowed: {command}"
+            );
         }
         for (command, reason) in [
             ("cat .git/config", "protected_command_denied"),
             ("cat .env", "protected_command_denied"),
             ("cat ~/.ssh/config", "protected_command_denied"),
             ("cat ~/.aws/config", "protected_command_denied"),
+            ("cat ~/.aws/credentials", "protected_command_denied"),
+            ("cat credentials.json", "protected_command_denied"),
+            ("cat .claude/settings.json", "protected_command_denied"),
             (
                 "cat ~/.peer-agent/goal-plans/worktrees/plan/README.md",
                 "protected_command_denied",
