@@ -201,6 +201,7 @@ impl SessionSupervisor {
                         HarnessRole::Worker,
                     ),
                     prompt: &prompt,
+                    prompt_without_control: None,
                     cancel: &local_cancel,
                     authority: &authority,
                     freeze: &mut |identity, _| {

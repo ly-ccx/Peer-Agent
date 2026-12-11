@@ -94,11 +94,7 @@ pub(crate) fn cancel_cleanup_flags(args: &Value) -> Result<(bool, bool)> {
 pub(crate) enum ResumeChoice {
     Fresh,
     Continue(String),
-    Degrade {
-        spec_path: String,
-        spec_sha256: String,
-        events: String,
-    },
+    Degrade { events: String },
     RefuseUnknown,
 }
 
@@ -247,6 +243,15 @@ impl MatterService {
     }
 
     pub fn matter_read(&self, scope: &str, args: &Value) -> Result<Value> {
+        self.matter_read_bound(scope, args, None)
+    }
+
+    pub(crate) fn matter_read_bound(
+        &self,
+        scope: &str,
+        args: &Value,
+        bound_spec: Option<&(u64, String)>,
+    ) -> Result<Value> {
         let id = required_text(args, "matterId")?;
         let offset = |key| match args.get(key) {
             None => Ok(0),
@@ -268,6 +273,18 @@ impl MatterService {
         )?;
         let events = self.collaboration_events(scope, id, after, limit)?;
         let matter = &detail["matter"];
+        let versioned_spec = if args["includeSpec"] == true
+            && let Some((revision, sha)) = bound_spec
+        {
+            if matter["briefRevision"].as_u64() != Some(*revision)
+                || matter["specArtifact"]["sha256"].as_str() != Some(sha.as_str())
+            {
+                return Err(MatterError::Rejected("matter_worker_spec_changed"));
+            }
+            Some(format!("spec/v{revision}.md"))
+        } else {
+            None
+        };
         let mut result = json!({
             "ok": true,
             "matterId": id,
@@ -322,22 +339,43 @@ impl MatterService {
                 if !artifact_path_allowed(path) {
                     return Err(invalid());
                 }
-                let slice = files
-                    .read_artifact_slice(id, path, offset, MATTER_PREVIEW_BYTES)
-                    .map_err(file_error)?;
-                let skip = if slice.offset == 0 {
+                let (data, actual, total_bytes) = if flag == "includeSpec"
+                    && let (Some(path), Some((_, sha))) = (&versioned_spec, bound_spec)
+                {
+                    let slice = files
+                        .read_artifact_slice(id, path, 0, peer_store::MAX_MATTER_ARTIFACT_BYTES)
+                        .map_err(file_error)?;
+                    if slice.bytes.len() as u64 != slice.total_bytes
+                        || crate::sha256_hex(&slice.bytes) != *sha
+                    {
+                        return Err(MatterError::Rejected("matter_worker_spec_changed"));
+                    }
+                    let actual = offset.min(slice.total_bytes);
+                    let end = actual
+                        .saturating_add(MATTER_PREVIEW_BYTES)
+                        .min(slice.total_bytes);
+                    (
+                        slice.bytes[actual as usize..end as usize].to_vec(),
+                        actual,
+                        slice.total_bytes,
+                    )
+                } else {
+                    let slice = files
+                        .read_artifact_slice(id, path, offset, MATTER_PREVIEW_BYTES)
+                        .map_err(file_error)?;
+                    (slice.bytes, slice.offset, slice.total_bytes)
+                };
+                let skip = if actual == 0 {
                     0
                 } else {
-                    slice
-                        .bytes
-                        .iter()
+                    data.iter()
                         .take(3)
                         .take_while(|byte| (**byte & 0xc0) == 0x80)
                         .count()
                 };
-                let start = slice.offset + skip as u64;
-                let page = &slice.bytes[skip..];
-                let more_bytes = start + (page.len() as u64) < slice.total_bytes;
+                let start = actual + skip as u64;
+                let page = &data[skip..];
+                let more_bytes = start + (page.len() as u64) < total_bytes;
                 let preview = match std::str::from_utf8(page) {
                     Ok(text) => text,
                     Err(error) if more_bytes && error.error_len().is_none() => {
@@ -347,10 +385,10 @@ impl MatterService {
                     Err(_) => return Err(MatterError::Rejected("MATTER_ARTIFACT_INVALID_UTF8")),
                 };
                 let end = start + preview.len() as u64;
-                let next = (end < slice.total_bytes).then_some(end);
+                let next = (end < total_bytes).then_some(end);
                 let [content, bytes, truncated, actual_offset, next_offset] = fields;
                 result[content] = json!(preview);
-                result[bytes] = json!(slice.total_bytes);
+                result[bytes] = json!(total_bytes);
                 result[truncated] = json!(next.is_some());
                 result[actual_offset] = json!(start);
                 result[next_offset] = json!(next);
@@ -637,6 +675,122 @@ impl MatterService {
                 "diffSummary": diff_summary,
             }),
         )
+    }
+
+    /// The Worker submission, its artifact records and its durable receipt
+    /// are published together. A retried partial file write reuses the same
+    /// version because an uncommitted write has no artifact row.
+    pub(crate) fn submit_worker_delivery(
+        &self,
+        scope: &str,
+        args: &Value,
+        epoch: u64,
+        fencing_token: Option<i64>,
+        auto: bool,
+    ) -> Result<Value> {
+        let id = required_text(args, "matterId")?;
+        let run = required_text(args, "runId")?;
+        let operation = required_text(args, "operationId")?;
+        validate_key(operation)?;
+        let summary = required_text(args, "shortSummary")?;
+        validate_text(summary, 1000)?;
+        let report_body = required_text(args, "reportBody")?;
+        validate_artifact_text(report_body, "reportBody")?;
+        let meta = self.meta(id, run);
+        let files = MatterFiles::new(&self.home);
+        let (receipt, published_event) = self.store.write(scope, |tx| {
+            let mut doc = tx.get(id)?;
+            if let Some(token) = fencing_token {
+                if !tx.worker_run_lease_is_current(id, run, epoch, token, now_ms())?
+                    || meta["epoch"].as_u64() != Some(epoch)
+                    || meta["leaseToken"].as_i64() != Some(token)
+                    || doc["activeRunId"].as_str() != Some(run)
+                    || doc["cancelSettling"] == true
+                    || matches!(doc["status"].as_str(), Some("cancelled" | "delivered"))
+                    || meta["closed"] == true
+                {
+                    return Err(MatterError::Rejected("LEASE_REQUIRED"));
+                }
+            } else if meta["epoch"].as_u64().unwrap_or_default() != epoch {
+                return Err(MatterError::Rejected("RUN_CLOSED"));
+            }
+            if let Some(mut receipt) = tx.worker_submission(id, run, epoch)? {
+                receipt["deduped"] = json!(true);
+                return Ok((receipt, None));
+            }
+            // Compatibility for runs that were explicitly submitted by an older
+            // host before the per-epoch submission receipt was introduced.
+            if fencing_token.is_none() && epoch == 0 && tx.has_matter_submission(id, run)? {
+                return Ok((json!({"ok":true,"deduped":true,"matterId":id,"runId":run}), None));
+            }
+            let version = tx.max_artifact_version(id, "report", run)? + 1;
+            let written = files.write_run_report(id, run, version as u64, report_body)
+                .map_err(file_error)?;
+            let report = WrittenArtifact {
+                relative_path: format!("runs/{run}/report.v{version}.md"),
+                ..written
+            };
+            let diff = self.collect_diff(&meta);
+            let diff_text = serde_json::to_string(&diff).map_err(|_| invalid())?;
+            let diff_file = files.write_run_diff(id, run, &diff_text).map_err(file_error)?;
+            let diff_version = tx.max_artifact_version(id, "diff", run)? + 1;
+            for (kind, written, version) in [
+                ("report", &report, version),
+                ("diff", &diff_file, diff_version),
+            ] {
+                tx.register_matter_artifact(MatterArtifactRecord {
+                    matter_id: id.to_owned(), kind: kind.to_owned(), run_id: run.to_owned(),
+                    version, relative_path: written.relative_path.clone(),
+                    sha256: written.sha256.clone(), bytes: written.bytes as i64, created_at: now(),
+                })?;
+            }
+            let diff_summary = json!({
+                "diffStatus": diff.diff_status, "filesChanged": diff.files_changed,
+                "insertions": diff.insertions, "deletions": diff.deletions, "truncated":diff.truncated,
+                "diffPath":diff_file.relative_path,
+            });
+            let receipt = json!({
+                "ok":true, "deduped":false, "late":false, "matterId":id, "runId":run,
+                "lifecycleState":"in_review", "status":"in_progress",
+                "reportArtifact":pointer("report", &report), "reportVersion": version,
+                "reportSha256":report.sha256,
+                "diffArtifact":pointer("diff", &diff_file), "diffSummary":diff_summary,
+            });
+            let author = if auto { "host" } else { "worker" };
+            let event = tx.append_matter_event(id, CollaborationEvent {
+                kind:"submission", role:author, author, run_id:Some(run.to_owned()), reply_to:None,
+                blocking:false, body:summary,
+                payload:json!({
+                    "autoSynthesized":auto, "followUpEpoch":epoch,
+                    "reportPath":report.relative_path, "diffPath":diff_file.relative_path,
+                    "diffSummary":diff_summary, "deliveryReceipt":receipt,
+                }),
+                artifact_path:Some(report.relative_path.clone()),
+                artifact_sha:Some(report.sha256.clone()),
+                event_id:&event_id(&crate::sha256_json(&json!([scope,id,run,epoch])), "submit"),
+            }.into())?;
+            let versions = current_versions(&doc);
+            let mut run_doc = match tx.run(id, run, epoch) {
+                Ok(run_doc) => run_doc,
+                Err(MatterStoreError::NotFound) if fencing_token.is_none() => {
+                    let mode = meta["executionMode"].as_str().unwrap_or("write");
+                    run_document(mode, "running", "result_ready", run, run)
+                }
+                Err(error) => return Err(error.into()),
+            };
+            run_doc["hostStatus"] = json!("result_ready");
+            tx.link_run(id, run, epoch, &run_doc)?;
+            doc["latestSeq"] = json!(event.seq);
+            doc["diffSummary"] = diff_summary;
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            // The supervisor wakes the parent once after verifier settlement.
+            Ok((receipt, Some(event)))
+        })?;
+        if let Some(event) = published_event {
+            self.mirror_event(id, &event);
+        }
+        Ok(receipt)
     }
 
     pub fn matter_resolve(&self, scope: &str, args: &Value) -> Result<Value> {
@@ -2526,14 +2680,9 @@ pub(crate) fn external_resume(
         {
             Ok(ResumeChoice::Continue(session.to_owned()))
         }
-        Some(session) if !session.is_empty() => {
-            let spec = service.artifact_for_home(matter_id);
-            Ok(ResumeChoice::Degrade {
-                spec_path: spec.0,
-                spec_sha256: spec.1,
-                events: event_digest(&service, scope, matter_id),
-            })
-        }
+        Some(session) if !session.is_empty() => Ok(ResumeChoice::Degrade {
+            events: event_digest(&service, scope, matter_id),
+        }),
         _ => Ok(ResumeChoice::Fresh),
     }
 }
@@ -2556,26 +2705,7 @@ fn event_digest(service: &MatterService, scope: &str, matter_id: &str) -> String
     text
 }
 
-impl MatterService {
-    fn artifact_for_home(&self, matter_id: &str) -> (String, String) {
-        let files = MatterFiles::new(&self.home);
-        let path = files
-            .managed_path(matter_id, "spec.md")
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| "spec.md".to_owned());
-        let sha = files
-            .read_artifact_slice(
-                matter_id,
-                "spec.md",
-                0,
-                peer_store::MAX_MATTER_ARTIFACT_BYTES,
-            )
-            .ok()
-            .map(|slice| crate::sha256_hex(&slice.bytes))
-            .unwrap_or_default();
-        (path, sha)
-    }
-}
+impl MatterService {}
 
 pub(crate) fn admit_external_run(
     home: &Path,
@@ -2715,42 +2845,67 @@ pub(crate) fn remember_external_session(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn auto_submit_external(home: &Path, plan: &Value, output: &str) -> Result<()> {
+    auto_submit_external_bound(home, plan, output, None).map(|_| ())
+}
+
+pub(crate) fn auto_submit_external_bound(
+    home: &Path,
+    plan: &Value,
+    output: &str,
+    authority: Option<(&str, i64)>,
+) -> Result<bool> {
     let Some(matter_id) = plan["delegationOrigin"]["matterId"].as_str() else {
-        return Ok(());
+        return Ok(false);
     };
-    let Some(scope) = plan["workspaceId"].as_str() else {
-        return Ok(());
-    };
-    let Some(run_id) = super::spec_files::canonical_matter_run_id(plan) else {
-        return Ok(());
-    };
+    let scope = authority
+        .map(|(scope, _)| scope)
+        .or_else(|| plan["delegationOrigin"]["workspaceId"].as_str())
+        .or_else(|| plan["workspaceId"].as_str())
+        .filter(|scope| !scope.is_empty())
+        .ok_or(MatterError::Rejected("matter_delivery_scope_unavailable"))?;
+    let run_id = super::spec_files::canonical_matter_run_id(plan)
+        .ok_or(MatterError::Rejected("matter_delivery_scope_unavailable"))?;
+    let epoch = plan["delegationOrigin"]["followUpEpoch"]
+        .as_u64()
+        .unwrap_or_default();
     let service = MatterService::new(home);
-    if service
-        .store
-        .has_matter_submission(scope, matter_id, run_id)
-        .unwrap_or(false)
-    {
-        return Ok(());
+    let submitted = service.store.read(scope, |read| {
+        let read = read.ok_or(MatterStoreError::NotFound)?;
+        if let Some((_, token)) = authority
+            && !read.worker_run_lease_is_current(matter_id, run_id, epoch, token, now_ms())?
+        {
+            return Err(MatterError::Rejected("LEASE_REQUIRED"));
+        }
+        Ok::<_, MatterError>(
+            read.worker_submission(matter_id, run_id, epoch)?.is_some()
+                || (authority.is_none()
+                    && epoch == 0
+                    && read.has_matter_submission(matter_id, run_id)?),
+        )
+    })?;
+    if submitted {
+        return Ok(true);
     }
-    let body = if output.trim().is_empty() {
-        "External engine exited without matter_submit."
-    } else {
-        output
-    };
-    let operation = format!("auto-{}", &crate::sha256_hex(run_id.as_bytes())[..32]);
-    service.matter_submit(
+    if output.trim().is_empty() {
+        return Ok(false);
+    }
+    let operation = format!(
+        "auto-{}",
+        &crate::sha256_json(&json!([run_id, epoch]))[..32]
+    );
+    service.submit_worker_delivery(
         scope,
         &json!({
-            "matterId": matter_id,
-            "operationId": operation,
-            "runId": run_id,
-            "shortSummary": "External engine finished without matter_submit.",
-            "reportBody": body,
+            "matterId":matter_id, "operationId":operation, "runId":run_id,
+            "shortSummary":"External Worker delivery", "reportBody":output,
         }),
+        epoch,
+        authority.map(|(_, token)| token),
         true,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 fn render_spec(request: &DispatchRequest<'_>) -> String {
@@ -3944,16 +4099,155 @@ mod tests {
     }
 
     #[test]
-    fn auto_submit_uses_the_top_level_session_and_does_not_duplicate() {
+    fn guarded_submission_retries_partial_write_and_rejects_stale_authority() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MatterService::new(home.path());
+        let opened = dispatch(&service, "guarded-submit", "Fixture specification.");
+        let matter = opened["matterId"].as_str().unwrap();
+        let run = opened["runId"].as_str().unwrap();
+        let token = opened["leaseToken"].as_i64().unwrap();
+        service
+            .store
+            .write(SCOPE, |tx| {
+                tx.link_run(
+                    matter,
+                    run,
+                    0,
+                    &run_document("write", "running", "running", run, run),
+                )
+            })
+            .unwrap();
+        let files = MatterFiles::new(home.path());
+        let args = json!({"matterId":matter,"runId":run,"operationId":"explicit-work",
+            "shortSummary":"Fixture done","reportBody":"Complete fixture report.\n"});
+        assert!(
+            service
+                .submit_worker_delivery("other-scope", &args, 0, Some(token), false)
+                .is_err()
+        );
+        assert!(
+            service
+                .submit_worker_delivery(SCOPE, &args, 1, Some(token), false)
+                .is_err()
+        );
+        let diff = files
+            .managed_path(matter, &format!("runs/{run}/diff.json"))
+            .unwrap();
+        std::fs::create_dir(&diff).unwrap();
+        assert!(
+            service
+                .submit_worker_delivery(SCOPE, &args, 0, Some(token), false)
+                .is_err()
+        );
+        assert_eq!(
+            service
+                .store
+                .max_artifact_version(SCOPE, matter, "report", run)
+                .unwrap(),
+            0
+        );
+        std::fs::remove_dir(diff).unwrap();
+        let first = service
+            .submit_worker_delivery(SCOPE, &args, 0, Some(token), false)
+            .unwrap();
+        assert_eq!(first["reportVersion"], 1);
+        assert_eq!(
+            first["reportSha256"],
+            crate::sha256_hex(b"Complete fixture report.\n")
+        );
+        assert_eq!(
+            service
+                .submit_worker_delivery(SCOPE, &args, 0, Some(token), false)
+                .unwrap()["deduped"],
+            true
+        );
+        let plan = json!({"conversationId":run,"delegationOrigin":{"workspaceId":SCOPE,"matterId":matter,"sessionId":run}});
+        assert!(
+            auto_submit_external_bound(
+                home.path(),
+                &plan,
+                "Do not duplicate",
+                Some((SCOPE, token))
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            service
+                .store
+                .max_artifact_version(SCOPE, matter, "report", run)
+                .unwrap(),
+            1
+        );
+        service
+            .store
+            .release_run_lease(SCOPE, run, token, now_ms())
+            .unwrap();
+        assert!(
+            service
+                .submit_worker_delivery(SCOPE, &args, 0, Some(token), false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn bound_worker_spec_pages_reassemble_the_exact_registered_revision() {
+        let home = tempfile::tempdir().unwrap();
+        let service = MatterService::new(home.path());
+        let opened = dispatch(&service, "bound-pages", &"设计🙂 fixture\n".repeat(4300));
+        let matter = opened["matterId"].as_str().unwrap();
+        let spec =
+            crate::matter::spec_files::WorkerSpecification::load(home.path(), SCOPE, matter, 1)
+                .unwrap();
+        let digest = spec.artifact.sha256.clone();
+        assert!(spec.mcp_prompt(true).contains("include_spec"));
+        assert!(!spec.mcp_prompt(true).contains("read_file"));
+        assert!(matches!(
+            spec.inline_prompt(home.path()),
+            Err("matter_worker_spec_mcp_required")
+        ));
+        let mut offset = 0;
+        let mut text = String::new();
+        let mut pages = 0;
+        loop {
+            let page = service
+                .matter_read_bound(
+                    SCOPE,
+                    &json!({"matterId":matter,"includeSpec":true,"specOffset":offset}),
+                    Some(&(1, digest.clone())),
+                )
+                .unwrap();
+            assert_eq!(page["specOffset"], offset);
+            text.push_str(page["specContent"].as_str().unwrap());
+            pages += 1;
+            let Some(next) = page["specNextOffset"].as_u64() else {
+                break;
+            };
+            assert!(next > offset);
+            offset = next;
+        }
+        assert!(pages > 1);
+        assert_eq!(crate::sha256_hex(text.as_bytes()), digest);
+        assert!(
+            service
+                .matter_read_bound(
+                    SCOPE,
+                    &json!({"matterId":matter,"includeSpec":true}),
+                    Some(&(2, digest))
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn auto_submit_uses_supervisor_nested_scope_and_does_not_duplicate() {
         let home = tempfile::tempdir().unwrap();
         let service = MatterService::new(home.path());
         let opened = dispatch(&service, "op-canonical", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
         let plan = json!({
-            "workspaceId": SCOPE,
             "sessionId": run,
-            "delegationOrigin": {"matterId": matter}
+            "delegationOrigin": {"matterId": matter, "workspaceId": SCOPE}
         });
         auto_submit_external(home.path(), &plan, "Engine finished.\n").unwrap();
         auto_submit_external(home.path(), &plan, "Engine finished again.\n").unwrap();

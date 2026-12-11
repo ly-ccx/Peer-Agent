@@ -1009,11 +1009,19 @@ pub(super) fn run_fact(
     } else if host_status == "verification_failed" {
         run["failureStage"] = json!("verification");
     } else if let Some(diagnostic) = plan["failure"]["diagnostic"].as_object() {
-        for key in ["failureStage", "failureReasonCode", "failureSummary"] {
+        for key in [
+            "failureStage",
+            "failureReasonCode",
+            "failureSummary",
+            "workerDenial",
+        ] {
             if let Some(value) = diagnostic.get(key) {
                 run[key] = value.clone();
             }
         }
+    }
+    if plan["delegationOrigin"]["workerDiagnostic"].is_object() {
+        run["workerDiagnostic"] = plan["delegationOrigin"]["workerDiagnostic"].clone();
     }
     if state == "unknown" && run["failureCode"].is_null() {
         run["failureCode"] = plan["runner"]["blockedReason"].clone();

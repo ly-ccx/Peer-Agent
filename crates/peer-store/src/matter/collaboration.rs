@@ -77,6 +77,35 @@ pub struct MatterRunLease {
 }
 
 impl MatterWrite<'_> {
+    pub fn register_matter_artifact(
+        &self,
+        record: MatterArtifactRecord,
+    ) -> MatterStoreResult<MatterArtifactRecord> {
+        validate_artifact(&record)?;
+        require_matter(&self.read, &record.matter_id)?;
+        self.read.db.execute(
+            "INSERT INTO matter_artifacts (
+                    matter_id, kind, run_id, version, relative_path, sha256, bytes, created_at
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(matter_id, kind, run_id, version) DO UPDATE SET
+                    relative_path=excluded.relative_path,
+                    sha256=excluded.sha256,
+                    bytes=excluded.bytes,
+                    created_at=excluded.created_at",
+            params![
+                record.matter_id,
+                record.kind,
+                record.run_id,
+                record.version,
+                record.relative_path,
+                record.sha256,
+                record.bytes,
+                record.created_at,
+            ],
+        )?;
+        Ok(record)
+    }
+
     pub fn append_matter_event(
         &self,
         matter_id: &str,
@@ -167,31 +196,7 @@ impl MatterStore {
         scope: &str,
         record: MatterArtifactRecord,
     ) -> MatterStoreResult<MatterArtifactRecord> {
-        validate_artifact(&record)?;
-        self.write(scope, |tx| {
-            require_matter(&tx.read, &record.matter_id)?;
-            tx.read.db.execute(
-                "INSERT INTO matter_artifacts (
-                    matter_id, kind, run_id, version, relative_path, sha256, bytes, created_at
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-                 ON CONFLICT(matter_id, kind, run_id, version) DO UPDATE SET
-                    relative_path=excluded.relative_path,
-                    sha256=excluded.sha256,
-                    bytes=excluded.bytes,
-                    created_at=excluded.created_at",
-                params![
-                    record.matter_id,
-                    record.kind,
-                    record.run_id,
-                    record.version,
-                    record.relative_path,
-                    record.sha256,
-                    record.bytes,
-                    record.created_at,
-                ],
-            )?;
-            Ok(record)
-        })
+        self.write(scope, |tx| tx.register_matter_artifact(record))
     }
 
     pub fn latest_matter_artifacts(
@@ -805,6 +810,52 @@ impl MatterRead<'_> {
                 |row| row.get(0),
             )
             .map_err(Into::into)
+    }
+
+    pub fn worker_run_lease_is_current(
+        &self,
+        matter: &str,
+        run: &str,
+        epoch: u64,
+        token: i64,
+        now_ms: i64,
+    ) -> MatterStoreResult<bool> {
+        require_matter(self, matter)?;
+        Ok(load_lease(self.db, run)?.is_some_and(|lease| {
+            lease.matter_id == matter
+                && lease.follow_up_epoch == epoch
+                && lease.fencing_token == token
+                && lease.state == "active"
+                && lease.heartbeat_at_ms.saturating_add(lease.ttl_ms) > now_ms
+        }))
+    }
+
+    pub fn worker_submission(
+        &self,
+        matter: &str,
+        run: &str,
+        epoch: u64,
+    ) -> MatterStoreResult<Option<Value>> {
+        if self.version < 3 {
+            return Ok(None);
+        }
+        require_matter(self, matter)?;
+        let receipt: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json_extract(payload_json, '$.deliveryReceipt')
+               FROM matter_events
+              WHERE matter_id=?1 AND run_id=?2 AND kind='submission'
+                AND json_extract(payload_json, '$.followUpEpoch')=?3
+              ORDER BY seq DESC LIMIT 1",
+                params![matter, run, epoch],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        receipt
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
     }
 
     pub fn has_matter_submission(&self, matter_id: &str, run_id: &str) -> MatterStoreResult<bool> {

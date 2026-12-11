@@ -257,9 +257,30 @@ impl SessionSupervisor {
         };
         let crate::runner::external_launch::ExternalLaunch {
             resources: launch,
-            control,
+            mut control,
             context_note,
         } = launched;
+        let spec = match matter_id
+            .map(|matter| {
+                crate::matter::spec_files::WorkerSpecification::load(
+                    &self.data_home,
+                    workspace,
+                    matter,
+                    origin["matterBriefRevision"].as_u64().unwrap_or(1),
+                )
+            })
+            .transpose()
+        {
+            Ok(spec) => spec,
+            Err(error) => return Ok(outcome("failed", String::new(), 0, Some(error.code))),
+        };
+        if let (Some(spec), Some(control)) = (&spec, &mut control) {
+            control.bind_worker_spec(
+                spec.revision,
+                &spec.artifact.sha256,
+                lease_token.map(|token| (epoch, token)),
+            );
+        }
         if let Some(model) = launch.model() {
             selection.binding.model = Some(model.to_owned());
             frozen.model = Some(model.to_owned());
@@ -333,7 +354,15 @@ impl SessionSupervisor {
             .as_str()
             .or_else(|| plan["goal"].as_str())
             .unwrap_or_default();
-        prompt.push_str(assignment);
+        if spec.is_none() {
+            prompt.push_str(assignment);
+        } else if origin["followUpPrompt"].is_string() {
+            prompt.push_str(crate::direct_handoff::task_text(assignment));
+        } else if origin["contextHandoffPack"].is_object() {
+            prompt.push_str(crate::matter::spec_files::specification_assignment(
+                assignment,
+            ));
+        }
         let transcript = || {
             HarnessTranscript::new(
                 &self.data_home,
@@ -344,8 +373,12 @@ impl SessionSupervisor {
             )
         };
         let mut content = String::new();
+        let mut output_exceeded_limit = false;
         let mut tool_calls = 0_usize;
         let mut last_text = None::<std::time::Instant>;
+        let mut denials = Vec::<(Option<String>, Value)>::new();
+        let mut cancelled_steps = std::collections::BTreeSet::<String>::new();
+        let mut protocol_stop = None;
         let publish = |event: WorkerEvent<'_>| {
             if owns() && !local_cancel.is_cancelled() {
                 self.emit_event(workspace, "session_progress", session, json!({
@@ -355,11 +388,20 @@ impl SessionSupervisor {
         };
         let mut observe = |event| match event {
             WorkerObservation::Text(text) => {
-                let text = crate::redact_shell_output(&text);
-                content.push_str(crate::runner::clip_utf8_bytes(
-                    &text,
-                    64_000_usize.saturating_sub(content.len()),
-                ));
+                if spec.is_some() {
+                    let limit = peer_store::MAX_MATTER_ARTIFACT_BYTES as usize;
+                    if !output_exceeded_limit && content.len().saturating_add(text.len()) <= limit {
+                        content.push_str(&text);
+                    } else {
+                        output_exceeded_limit = true;
+                        content.clear();
+                    }
+                } else {
+                    content.push_str(crate::runner::clip_utf8_bytes(
+                        &crate::redact_shell_output(&text),
+                        64_000_usize.saturating_sub(content.len()),
+                    ));
+                }
                 let now = std::time::Instant::now();
                 if !text.is_empty()
                     && last_text
@@ -378,9 +420,15 @@ impl SessionSupervisor {
                 }
                 let step = crate::sha256_hex(id.as_bytes());
                 let state = match state.as_str() {
-                    "running" | "completed" | "failed" => state.as_str(),
+                    "running" | "completed" | "failed" | "cancelled" => state.as_str(),
                     _ => "running",
                 };
+                if state == "cancelled" && cancelled_steps.len() < 128 {
+                    cancelled_steps.insert(step.clone());
+                }
+                if state == "completed" {
+                    denials.retain(|(id, _)| id.as_deref() != Some(step.as_str()));
+                }
                 let name = crate::redact_shell_output(&name);
                 publish(WorkerEvent::Tool {
                     step_id: &step,
@@ -388,6 +436,13 @@ impl SessionSupervisor {
                     state,
                 });
             }
+            WorkerObservation::PermissionDenied { id, denial } => {
+                let step = id.map(|id| crate::sha256_hex(id.as_bytes()));
+                if denials.len() < 32 && !denials.iter().any(|(id, _)| *id == step) {
+                    denials.push((step.clone(), json!({"stepId":step,"denial":denial})));
+                }
+            }
+            WorkerObservation::ProtocolTerminal(reason) => protocol_stop = Some(reason),
             WorkerObservation::Thinking(_) => {}
         };
         selection.binding.instance_id = Some(frozen.runtime_instance_id.clone());
@@ -405,18 +460,12 @@ impl SessionSupervisor {
         }
         let resume = match resume_choice {
             Some(crate::matter::ResumeChoice::Continue(session_ref)) => Some(session_ref),
-            Some(crate::matter::ResumeChoice::Degrade {
-                spec_path,
-                spec_sha256,
-                events,
-            }) => {
-                prompt.push_str(&build_degraded_resume_section(
-                    &self.data_home,
-                    matter_id,
-                    &spec_path,
-                    &spec_sha256,
-                    &events,
-                ));
+            Some(crate::matter::ResumeChoice::Degrade { events, .. }) => {
+                prompt.push_str("\n\nThe previous external session is unavailable. Continue in this worktree using the current specification.");
+                if !events.is_empty() {
+                    prompt.push_str("\n\nLatest Matter events:\n");
+                    prompt.push_str(&crate::redact_shell_output(&events));
+                }
                 None
             }
             _ => None,
@@ -425,6 +474,24 @@ impl SessionSupervisor {
             Box::pin(tools.finish()).await?;
             return Err(cancelled_start(lease_lost()));
         }
+        let without_control = spec.as_ref().map(|spec| {
+            spec.inline_prompt(&self.data_home)
+                .map(|spec| format!("{spec}\n\n{prompt}"))
+        });
+        let prompt = match (&spec, &control) {
+            (Some(spec), Some(control)) => format!(
+                "{}\n\n{prompt}",
+                spec.mcp_prompt(control.has_matter_submit()),
+            ),
+            (Some(_), None) => match without_control.as_ref().expect("bound specification") {
+                Ok(inline) => inline.clone(),
+                Err(code) => {
+                    Box::pin(tools.finish()).await?;
+                    return Ok(outcome("failed", String::new(), 0, Some(code)));
+                }
+            },
+            (None, _) => prompt,
+        };
         let transport = WorkerTransport {
             home: &self.data_home,
             cwd,
@@ -446,6 +513,10 @@ impl SessionSupervisor {
                     identity: frozen.clone(),
                     transcript: transcript(),
                     prompt: &prompt,
+                    prompt_without_control:
+                        without_control.as_ref().map(|result| {
+                            result.as_ref().map(String::as_str).map_err(|error| *error)
+                        }),
                     cancel: &local_cancel,
                     authority: &authority,
                     freeze: &mut freeze,
@@ -480,7 +551,15 @@ impl SessionSupervisor {
         if lease_lost() {
             return Err(WorkerCheckoutFailure::LeaseChanged.into());
         }
-        Ok(match result {
+        let report_rejected = spec.is_some()
+            && (output_exceeded_limit
+                || (!content.trim().is_empty()
+                    && crate::matter::spec_files::validate_artifact_text(&content, "reportBody")
+                        .is_err()));
+        if report_rejected {
+            content.clear();
+        }
+        let mut result = match result {
             Ok(WorkerCompletion::Completed) => outcome("completed", content, tool_calls, None),
             Ok(WorkerCompletion::Cancelled) => {
                 outcome("cancelled", content, tool_calls, Some("CANCELLED"))
@@ -495,7 +574,47 @@ impl SessionSupervisor {
                 }
                 result
             }
-        })
+        };
+        if !denials.is_empty() || protocol_stop.is_some() {
+            result.stop["workerDiagnostic"] = json!({
+                "permissionDenials":denials.into_iter().map(|(_, denial)| denial).collect::<Vec<_>>(),
+                "cancelledToolSteps":cancelled_steps.len(),
+                "stopReason":protocol_stop,
+            });
+        }
+        if result.status == "completed" && matter_id.is_some() {
+            let _transition = self.transition_lock()?;
+            let latest = self.read_plan(plan_id)?;
+            Self::check_episode_generation(plan, &latest)?;
+            if !authority() || latest["delegationOrigin"]["phase"] != "running" {
+                return Err(ProjectError::code("runtime_authority_changed"));
+            }
+            let submission = crate::matter::auto_submit_external_bound(
+                &self.data_home,
+                &latest,
+                &result.content,
+                lease_token.map(|token| (workspace, token)),
+            );
+            let reason = match submission {
+                Ok(false) if report_rejected => Some(if output_exceeded_limit {
+                    "matter_delivery_report_too_large"
+                } else {
+                    "matter_delivery_report_rejected"
+                }),
+                Ok(_) => None,
+                Err(crate::matter::MatterError::Rejected(code)) => Some(code),
+                Err(_) => Some("matter_delivery_write_failed"),
+            };
+            if let Some(reason) = reason {
+                result.status = "failed";
+                result.stop["status"] = json!("failed");
+                result.stop["error"] = json!("matter_delivery_persist_failed");
+                result.stop["failureReasonCode"] = json!(reason);
+                result.failure_detail =
+                    Some("The worker's delivery could not be published by the host.".into());
+            }
+        }
+        Ok(result)
     }
 
     fn retain_external_unknown(
@@ -646,55 +765,6 @@ fn filter_worker_bridge_capabilities(
         .collect()
 }
 
-fn build_degraded_resume_section(
-    home: &Path,
-    matter_id: Option<&str>,
-    spec_path: &str,
-    spec_sha256: &str,
-    events: &str,
-) -> String {
-    const MAX_INLINE_SPEC_BYTES: usize = 3_500;
-    let logical_name = Path::new(spec_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("spec.md");
-    let inline_spec = matter_id.and_then(|id| {
-        let slice = peer_store::MatterFiles::new(home)
-            .read_artifact_slice(id, logical_name, 0, peer_store::MAX_MATTER_ARTIFACT_BYTES)
-            .ok()?;
-        let text = String::from_utf8(slice.bytes).ok()?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let redacted = crate::redact_shell_output(trimmed);
-        let clipped = crate::runner::clip_utf8_bytes(&redacted, MAX_INLINE_SPEC_BYTES);
-        let truncated = clipped.len() < redacted.len();
-        Some((clipped.to_owned(), truncated))
-    });
-    let mut section = String::from(
-        "\n\nThe previous external session is unavailable. Continue the Matter in this worktree without copying specification files into the repository.",
-    );
-    if !spec_sha256.trim().is_empty() {
-        section.push_str(&format!(" ({logical_name} sha256: {spec_sha256})"));
-    }
-    if let Some((spec_body, truncated)) = inline_spec {
-        section.push_str("\n\nMatter specification (inlined):\n");
-        section.push_str(&spec_body);
-        if truncated {
-            section.push_str("\n[Specification truncated to fit prompt budget.]");
-        }
-    }
-    let events = crate::redact_shell_output(events.trim());
-    if !events.is_empty() {
-        section.push_str("\n\nLatest Matter events:\n");
-        section.push_str(&events);
-    }
-    section.push('\n');
-    section
-}
-
 pub(super) fn mark_unknown(plan: &mut Value) {
     plan["status"] = json!("paused");
     plan["delegationOrigin"]["phase"] = json!("awaiting_outcome");
@@ -814,41 +884,5 @@ mod tests {
         let readonly_caps = filter_worker_bridge_capabilities(&projected, &write_allowlist, true);
         assert!(readonly_caps.iter().all(|cap| cap == "local.file.read"));
         assert!(readonly_caps.is_empty());
-    }
-
-    #[test]
-    fn degraded_resume_prompt_inlines_spec_without_read_file_or_home_path() {
-        let home = tempfile::tempdir().unwrap();
-        let matter_id = "matter-degrade-1";
-        let files = peer_store::MatterFiles::new(home.path());
-        let written = files
-            .write_spec(
-                matter_id,
-                1,
-                "# Fix auth flow\n\n## Goal\nDeliver the patch cleanly.\n",
-            )
-            .unwrap();
-        let abs_spec = format!(
-            "{}/.peer-agent/matters/{matter_id}/spec.md",
-            home.path().display()
-        );
-        let section = build_degraded_resume_section(
-            home.path(),
-            Some(matter_id),
-            &abs_spec,
-            &written.sha256,
-            "progress worker_started",
-        );
-        assert!(section.contains("Deliver the patch cleanly."));
-        assert!(section.contains(&written.sha256));
-        assert!(section.contains("Latest Matter events:"));
-        assert!(
-            !section.contains("read_file"),
-            "degraded prompt must not tell external engines to call read_file: {section}"
-        );
-        assert!(
-            !section.contains(".peer-agent"),
-            "degraded prompt must not point external engines at ~/.peer-agent path: {section}"
-        );
     }
 }

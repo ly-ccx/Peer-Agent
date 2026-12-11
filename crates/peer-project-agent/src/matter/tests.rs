@@ -1130,12 +1130,9 @@ fn blank_worker_output_is_not_a_report_and_real_delivery_settles() {
     let ready = super::spec_files::ensure_matter_delivery(home.path(), &plan, "Checks passed\n")
         .unwrap()
         .unwrap();
-    assert_eq!(ready, "Checks passed");
+    assert_eq!(ready, "Checks passed\n");
     plan["delegationOrigin"]["diffSummary"] = json!({"filesChanged": 2});
-    let synthesized = super::spec_files::ensure_matter_delivery(home.path(), &plan, "")
-        .unwrap()
-        .unwrap();
-    assert!(synthesized.contains("2 worktree file"));
+    assert!(super::spec_files::ensure_matter_delivery(home.path(), &plan, "").is_err());
     let files = peer_store::MatterFiles::new(home.path());
     files
         .write_run_report(id, "run-gap", 1, "Already delivered.\n")
@@ -1144,7 +1141,7 @@ fn blank_worker_output_is_not_a_report_and_real_delivery_settles() {
     let kept = super::spec_files::ensure_matter_delivery(home.path(), &plan, "")
         .unwrap()
         .unwrap();
-    assert_eq!(kept, "Already delivered.");
+    assert_eq!(kept, "Already delivered.\n");
     let written = files.write_spec(id, 1, "full specification\n").unwrap();
     let absolute = files.managed_path(id, "spec.md").unwrap();
     let brief = super::spec_files::specification_brief(

@@ -903,6 +903,9 @@ pub fn build_session_report(
             if let Some(reason) = diagnostic.failure_reason_code {
                 fail.insert("failureReasonCode".into(), json!(reason));
             }
+            if let Some(denial) = diagnostic.worker_denial {
+                fail.insert("workerDenial".into(), json!(denial));
+            }
             if let Some(summary) = diagnostic.failure_summary {
                 fail.insert(
                     "failureSummary".into(),

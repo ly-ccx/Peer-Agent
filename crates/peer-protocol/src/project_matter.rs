@@ -59,6 +59,14 @@ impl WorkerCheckoutFailure {
     }
 }
 
+/// Safe scope and category supplied by the host approval bridge.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatterWorkerDenial {
+    pub denial_reason_code: String,
+    pub denied_tool: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MatterRunFailure {
@@ -68,6 +76,8 @@ pub struct MatterRunFailure {
     pub failure_reason_code: Option<WorkerCheckoutFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_denial: Option<MatterWorkerDenial>,
 }
 
 impl From<WorkerCheckoutFailure> for MatterRunFailure {
@@ -76,6 +86,7 @@ impl From<WorkerCheckoutFailure> for MatterRunFailure {
             failure_stage: Some(MatterFailureStage::Preflight),
             failure_reason_code: Some(reason),
             failure_summary: Some(reason.summary().into()),
+            worker_denial: None,
         }
     }
 }

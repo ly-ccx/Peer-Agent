@@ -50,6 +50,7 @@ pub struct GenericAcpClientDriver {
     pending: Option<AcpPermission>,
     deferred: VecDeque<Value>,
     prompt_rpc_error_code: Option<i64>,
+    antigravity_schema_dir: Option<PathBuf>,
 }
 
 struct Turn {
@@ -429,6 +430,9 @@ impl GenericAcpClientDriver {
             pending: None,
             deferred: VecDeque::new(),
             prompt_rpc_error_code: None,
+            antigravity_schema_dir: (!probe && manifest.id == "antigravity_acp")
+                .then(|| approval::antigravity_schema_dir(args))
+                .flatten(),
         };
         let info = json!({"name":"peer", "version":env!("CARGO_PKG_VERSION")});
         // V1 servers recognize clientInfo/clientCapabilities and explicitly
@@ -603,6 +607,18 @@ impl GenericAcpClientDriver {
         } else {
             self.agent["capabilities"]["session"]["mcp"]["http"] == true
         }
+    }
+
+    pub(super) fn has_managed_control(&self) -> bool {
+        self.supports_http_mcp() && super::launch_resources::control_endpoint().is_some()
+    }
+
+    pub(super) fn control_schema_dir(&self) -> Option<&Path> {
+        self.antigravity_schema_dir.as_deref().filter(|_| {
+            self.session.is_some()
+                && self.has_managed_control()
+                && super::launch_resources::acp_control_name() == "peer_control"
+        })
     }
 
     fn managed_mcp_servers(&self) -> Value {

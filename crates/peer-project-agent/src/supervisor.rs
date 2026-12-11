@@ -2687,6 +2687,11 @@ impl SessionSupervisor {
             req.isolation != "none",
         )?;
         let external = selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer;
+        let brief = if external && matter.is_some() {
+            crate::matter::spec_files::specification_assignment(&req.brief)
+        } else {
+            &req.brief
+        };
         if external && req.isolation == "none" {
             return Err(ProjectError::code("runtime_worker_worktree_required"));
         }
@@ -2820,7 +2825,7 @@ impl SessionSupervisor {
             .ok_or_else(|| ProjectError::code("CONVERSATION_CREATE_FAILED"))?
             .to_owned();
 
-        let mut memory_query = format!("{} {}", req.title, req.brief);
+        let mut memory_query = format!("{} {brief}", req.title);
         for path in req
             .success_criteria
             .iter()
@@ -2849,7 +2854,7 @@ impl SessionSupervisor {
             &json!({
                 "id": format!("brief-{session_id}"),
                 "role": "user",
-                "content": req.brief,
+                "content": brief,
                 "attachments": fresh_followup_attachments.unwrap_or_default(),
                 "createdAt": at,
             }),
@@ -3031,7 +3036,7 @@ impl SessionSupervisor {
             "originWorkspacePath": req.workspace_path,
             "targetWorkspacePath": delivery_binding["executionRoot"],
             "title": req.title.trim(),
-            "goal": req.brief.trim(),
+            "goal": brief.trim(),
             "tasks": [{
                 "taskId": "task-1",
                 "title": req.title.trim(),
@@ -3616,7 +3621,7 @@ impl SessionSupervisor {
             return Err(error.into());
         }
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
-        let (outcome, worker_conv_id) = if external_worker::external(&plan)
+        let (mut outcome, worker_conv_id) = if external_worker::external(&plan)
             && !is_legacy_coordinated
         {
             if verifier_model.is_none()
@@ -4485,43 +4490,75 @@ impl SessionSupervisor {
             };
             updated["updatedAt"] = json!(at);
             updated["delegationOrigin"]["lastWorkerOutput"] = json!(outcome.content);
-            crate::matter::record_worker_delivery(&self.data_home, &mut updated, &outcome.content);
-            let mut delivery_failure: Option<String> = None;
-            if final_status == "completed" {
-                match crate::matter::ensure_matter_delivery(
-                    &self.data_home,
-                    &updated,
-                    &outcome.content,
-                ) {
-                    Ok(Some(body)) => {
-                        if outcome.content.trim().is_empty()
-                            && updated["delegationOrigin"]["reportBytes"]
-                                .as_u64()
-                                .unwrap_or(0)
-                                == 0
-                        {
-                            crate::matter::record_worker_delivery(
-                                &self.data_home,
-                                &mut updated,
-                                &body,
-                            );
-                        }
-                        let _ =
-                            crate::matter::auto_submit_external(&self.data_home, &updated, &body);
-                    }
-                    Ok(None) if external_worker::external(&updated) => {
-                        let _ = crate::matter::auto_submit_external(
-                            &self.data_home,
-                            &updated,
-                            &outcome.content,
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(detail) => {
-                        final_status = "failed";
-                        delivery_failure = Some(detail);
+            let origin = &mut updated["delegationOrigin"];
+            origin["workerDiagnostic"] = outcome.stop["workerDiagnostic"].clone();
+            let external = external_worker::external(&updated);
+            let is_matter = updated["delegationOrigin"]["matterId"].is_string();
+            let mut delivery_failure = None;
+            if external && is_matter {
+                if let Some(origin) = updated["delegationOrigin"].as_object_mut() {
+                    for field in [
+                        "reportPath",
+                        "reportBytes",
+                        "reportVersion",
+                        "diffPath",
+                        "diffSummary",
+                    ] {
+                        origin.remove(field);
                     }
                 }
+                match crate::matter::spec_files::project_external_delivery(
+                    &self.data_home,
+                    workspace_id,
+                    &mut updated,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Err(reason) = crate::matter::spec_files::record_external_worker_diff(
+                            &self.data_home,
+                            workspace_id,
+                            &mut updated,
+                        ) {
+                            updated["delegationOrigin"]["diffError"] = json!(reason);
+                        }
+                        if final_status == "completed" {
+                            delivery_failure = Some((
+                                "artifact_invalid",
+                                crate::matter::spec_files::MISSING_DELIVERY.to_owned(),
+                            ));
+                        }
+                    }
+                    Err(reason) => {
+                        delivery_failure =
+                            Some(("matter_delivery_persist_failed", reason.to_owned()))
+                    }
+                }
+            } else {
+                crate::matter::record_worker_delivery(
+                    &self.data_home,
+                    &mut updated,
+                    &outcome.content,
+                );
+                if final_status == "completed" {
+                    if let Err(detail) = crate::matter::ensure_matter_delivery(
+                        &self.data_home,
+                        &updated,
+                        &outcome.content,
+                    ) {
+                        delivery_failure = Some(("artifact_invalid", detail));
+                    } else if ["reportError", "reportRegisterError"]
+                        .iter()
+                        .any(|field| updated["delegationOrigin"][field].is_string())
+                    {
+                        delivery_failure = Some((
+                            "matter_delivery_persist_failed",
+                            "The host could not publish the delivery report.".to_owned(),
+                        ));
+                    }
+                }
+            }
+            if delivery_failure.is_some() {
+                final_status = "failed";
             }
             if let Some(ref wcid) = worker_conv_id {
                 updated["delegationOrigin"]["workerConversationId"] = json!(wcid);
@@ -4632,21 +4669,36 @@ impl SessionSupervisor {
                 updated["status"] = json!(final_status);
                 updated["delegationOrigin"]["phase"] = json!(final_status);
                 if final_status == "failed" {
-                    let err_code = delivery_failure
+                    let denial =
+                        outcome.stop["workerDiagnostic"]["permissionDenials"][0]["denial"].clone();
+                    let permission_failure = delivery_failure
                         .as_ref()
-                        .map(|_| "artifact_invalid".to_owned())
-                        .unwrap_or_else(|| {
-                            outcome.stop["error"]
-                                .as_str()
-                                .unwrap_or("WORKER_FAILED")
-                                .to_owned()
-                        });
-                    let detail = delivery_failure.clone().unwrap_or_else(|| {
+                        .is_some_and(|(code, _)| *code == "artifact_invalid")
+                        && denial["denialReasonCode"].is_string()
+                        && updated["delegationOrigin"]["diffSummary"]["filesChanged"].as_u64()
+                            == Some(0);
+                    let (mut err_code, mut detail) = delivery_failure.map(|(code, detail)| (code.to_owned(), detail)).unwrap_or_else(|| {
+                        (outcome.stop["error"].as_str().unwrap_or("WORKER_FAILED").to_owned(),
                         outcome.failure_detail.clone().unwrap_or_else(|| {
-                            "The delegated task ended before the host could confirm completion."
-                                .to_owned()
-                        })
+                            "The delegated task ended before the host could confirm completion.".to_owned()
+                        }))
                     });
+                    if permission_failure {
+                        err_code = "permission_denied".to_owned();
+                        detail = format!(
+                            "The worker could not deliver after the host denied {} ({}).",
+                            denial["deniedTool"].as_str().unwrap_or("external_tool"),
+                            denial["denialReasonCode"]
+                                .as_str()
+                                .unwrap_or("permission_denied"),
+                        );
+                    }
+                    if outcome.status == "completed" {
+                        outcome.status = "failed";
+                        outcome.stop["status"] = json!("failed");
+                        outcome.stop["error"] = json!(err_code);
+                        outcome.failure_detail = Some(detail.clone());
+                    }
                     updated["delegationOrigin"]["error"] = json!(err_code);
                     updated["delegationOrigin"]["errorDetail"] = json!(detail.clone());
                     updated["failure"] = json!({
@@ -4655,6 +4707,8 @@ impl SessionSupervisor {
                         "at": at,
                         "diagnostic": {
                             "failureStage": outcome.stop["failureStage"].as_str().unwrap_or("execution"),
+                            "deliveryReasonCode":outcome.stop["failureReasonCode"],
+                            "workerDenial": if permission_failure { denial.clone() } else { Value::Null },
                         },
                     });
                 }
