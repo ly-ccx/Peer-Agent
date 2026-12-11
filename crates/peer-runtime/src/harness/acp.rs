@@ -613,7 +613,7 @@ impl GenericAcpClientDriver {
         self.supports_http_mcp() && super::launch_resources::control_endpoint().is_some()
     }
 
-    pub(super) fn control_schema_dir(&self) -> Option<&approval::ControlSchemaDirectory> {
+    fn control_schema_dir(&self) -> Option<&approval::ControlSchemaDirectory> {
         self.antigravity_schema_dir.as_ref().filter(|_| {
             self.session.is_some()
                 && self.has_managed_control()
