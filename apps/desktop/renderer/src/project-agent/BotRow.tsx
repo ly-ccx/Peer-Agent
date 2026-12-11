@@ -55,9 +55,9 @@ export const BotRow = memo(function BotRow({
         matterTitle: card.title,
       }).trim()
     : card?.kind === 'matter_delivery' ? i18n.t('projectAgent.matterFailure.sidebarDelivery') : '';
-  const preview = cardPreview || (activeCount > 0
+  const preview = activeCount > 0
     ? (isZh ? `${activeCount} 个工作中` : `${activeCount} working`)
-    : stripPreviewMarkdown(item.preview).trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview'));
+    : cardPreview || stripPreviewMarkdown(item.preview).trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
 
   return (
     <div
