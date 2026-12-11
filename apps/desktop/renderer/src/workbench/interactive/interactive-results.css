@@ -235,11 +235,19 @@
   pointer-events: none;
 }
 
+.interactive-table-scroll:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .interactive-field input:focus-visible,
-.interactive-select select:focus-visible,
-.interactive-table-scroll:focus-visible {
+.interactive-select select:focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: var(--ui-focus-offset);
+}
+
+.interactive-table-scroll:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: calc(-1 * var(--ui-focus-width));
 }
 
 .interactive-field input:disabled,

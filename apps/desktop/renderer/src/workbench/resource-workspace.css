@@ -592,6 +592,8 @@ html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resour
 .resource-details-slot > .bot-drawer-body { width: 100%; min-width: 0; box-sizing: border-box; }
 .resource-detail-heading { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--space-2); }
 .resource-detail-heading > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.resource-detail-heading > span[tabindex="-1"]:focus,
+.resource-detail-heading > span[tabindex="-1"]:focus-visible { outline: none; }
 .resource-detail-heading > .ui-button { display: grid; place-items: center; width: var(--space-8); height: var(--space-8); padding: 0; background: transparent; }
 .resource-return-detail.ui-button {
   flex: none;

@@ -329,7 +329,8 @@
   background: var(--chrome-glass-hover);
 }
 
-.bot-list:focus-visible:has(.bot-row.is-highlighted) {
+.bot-list:focus,
+.bot-list:focus-visible {
   outline: none;
 }
 
@@ -843,6 +844,13 @@
   border-radius: var(--ui-radius-panel);
   box-shadow: var(--shadow-card);
   overflow: hidden;
+}
+
+.bot-main:focus,
+.bot-main:focus-visible,
+.bot-crumb-current[tabindex="-1"]:focus,
+.bot-crumb-current[tabindex="-1"]:focus-visible {
+  outline: none;
 }
 
 .bot-shell.is-sidebar-collapsed {

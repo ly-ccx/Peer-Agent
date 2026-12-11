@@ -88,6 +88,14 @@
     @apply grid gap-8 pt-6;
   }
 
+  .capability-sections:focus,
+  .capability-sections:focus-visible,
+  .skill-panel > section[role="tabpanel"]:focus,
+  .skill-panel > section[role="tabpanel"]:focus-visible {
+    outline: none;
+    box-shadow: none;
+  }
+
   .capability-section {
     @apply grid gap-4;
   }

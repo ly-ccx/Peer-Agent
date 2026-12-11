@@ -279,6 +279,8 @@
 .runtime-detail-menu-pop button.is-danger { color: var(--state-danger); }
 .runtime-detail-menu-pop button:disabled { opacity: 0.4; cursor: not-allowed; }
 .runtime-detail-body { display: grid; gap: 12px; box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; }
+.runtime-detail-body:focus,
+.runtime-detail-body:focus-visible { outline: none; box-shadow: none; }
 .runtime-boundary-note {
   margin: 0;
   color: var(--graphite-soft);

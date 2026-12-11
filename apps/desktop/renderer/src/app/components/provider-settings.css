@@ -198,6 +198,11 @@
   background: var(--segment-active-bg);
   box-shadow: var(--segment-active-shadow);
 }
+.provider-detail [role="tabpanel"]:focus,
+.provider-detail [role="tabpanel"]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
 .provider-model-toolbar h3 { margin: 0; color: var(--graphite-soft); font-size: 12px; font-weight: 600; }
 .provider-model-list { display: grid; gap: 2px; margin-block-start: var(--space-1); }
 .provider-model-list .provider-model-row {
