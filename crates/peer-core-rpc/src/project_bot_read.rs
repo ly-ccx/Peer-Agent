@@ -417,6 +417,69 @@ mod tests {
     use super::*;
     use peer_project_agent::ProjectAgentActivity;
 
+    #[tokio::test]
+    async fn interaction_rpc_preserves_distinct_failures_and_pages_before_legacy_members() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let engine =
+            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
+        let ctx = engine.context_for_client(1);
+        let host = ctx.project_host.host();
+        let (workspace, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
+        let conv = profile.agent_conversation_id.unwrap();
+        let at = "2026-12-11T00:00:00.000Z";
+        let append = |row| {
+            host.conversations()
+                .append_message_idempotent(&conv, &row, at, None)
+                .unwrap()
+        };
+        let fallback = |id, code| {
+            json!({
+                "id": id, "kind":"system_card", "role": "assistant", "card":"agent_unavailable",
+                "replyTo":["input-a"], "cards":[{"kind":"agent_unavailable","cardId":id}],
+                "meta":{"errorCode":code}, "createdAt":at, "content":"fixture",
+            })
+        };
+        append(
+            json!({"id":"input-a","kind":"user_input","role":"user","createdAt":at,"content":"fixture"}),
+        );
+        append(fallback("old-duplicate", "BACKGROUND_VERSION_CHANGED"));
+        append(fallback("new-duplicate", "BACKGROUND_VERSION_CHANGED"));
+        append(fallback("other-error", "MODEL_UNAVAILABLE"));
+        append(
+            json!({"id":"input-b","kind":"user_input","role":"user","createdAt":at,"content":"fixture"}),
+        );
+        append(fallback("new-run", "BACKGROUND_VERSION_CHANGED"));
+        let read = |limit, before: Option<&str>| {
+            let mut result = handle_bot_read_conversation(&ctx, json!({
+                "workspaceId":workspace.workspace_id,"conversationId":conv, "view":"interactions",
+                "presentationOnly":true,"acceptFragments":true,"limit":limit,"before":before,
+            })).unwrap();
+            assert_eq!(result["ok"], true, "{result}");
+            result["messages"].take()
+        };
+        let rows = read(50, None);
+        assert_eq!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "input-a",
+                "new-duplicate",
+                "other-error",
+                "input-b",
+                "new-run"
+            ]
+        );
+        assert_eq!(rows[1]["meta"]["collapsedDuplicates"]["count"], 2);
+        assert!(rows[4]["meta"]["collapsedDuplicates"].is_null());
+        assert_eq!(read(1, Some("old-duplicate"))[0]["id"], "input-a");
+        engine.shutdown_and_drain().await;
+    }
+
     fn sample_activity(conversation_id: &str) -> ProjectAgentActivity {
         ProjectAgentActivity {
             workspace_id: "ws-1".into(),
