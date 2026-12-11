@@ -862,6 +862,8 @@ impl MatterRead<'_> {
                       AND (json_extract(m.document,'$.candidateReview.candidate.resultRevision')
                            IS NOT json_extract(r.document,'$.resultRevision')
                         OR json_extract(m.document,'$.candidateReview.phase')='reviewing'
+                        OR (json_extract(m.document,'$.needsYou')=1 AND
+                            json_extract(m.document,'$.candidateReview.phase') IS NOT 'needs_owner_decision')
                         OR (o.state='unknown' AND json_extract(m.document,'$.candidateReview.phase')='awaiting_review'))
                 )
             )",

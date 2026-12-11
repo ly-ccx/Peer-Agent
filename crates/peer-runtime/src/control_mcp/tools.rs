@@ -350,7 +350,7 @@ impl ControlTool {
                     "result_revision":{"type":"string","maxLength":160},
                     "evidence_refs":{"type":"array","items":{"type":"string","maxLength":240},"maxItems":100},
                     "verified_criteria":{"type":"array","maxItems":16,"items":{"type":"object",
-                        "properties":{"criterionId":{"type":"string"},"status":{"enum":["met","waived"]},
+                        "properties":{"criterionId":{"type":"string"},"status":{"type":"string","enum":["met","waived"]},
                         "summary":{"type":"string"},"evidenceRefs":{"type":"array","items":{"type":"string"}},
                         "waiverReceiptRef":{"type":"string"}},"required":["criterionId","status","summary"]}}
                 }),

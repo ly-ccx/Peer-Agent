@@ -551,12 +551,35 @@ mod tests {
         }).unwrap();
         host.ensure_matter_thread(scope, id).unwrap();
         let conversations = ConversationStore::new(home.path());
+        conversations
+            .append_message_idempotent(
+                id,
+                &json!({"id":"quiet-turn", "kind":"agent_turn",
+                    "createdAt":at,"meta":{"matterWakeEventIds":[wake]}}),
+                at,
+                None,
+            )
+            .unwrap();
+        let mut events = service.wake_events(scope).unwrap();
+        service
+            .reconcile_wake_receipts(scope, id, &mut events)
+            .unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "quiet audit does not consume the candidate"
+        );
         conversations.append_message_idempotent(id, &json!({
             "id":"review-reply", "kind":"agent_reply","role":"assistant","content":"The change is ready for confirmation.",
             "createdAt":at, "meta":{"matterWakeEventIds":[wake]},
         }),at,None).unwrap();
-        let events = service.wake_events(scope).unwrap();
-        service.settle_wakes(scope, &events).unwrap();
+        service
+            .reconcile_wake_receipts(scope, id, &mut events)
+            .unwrap();
+        assert!(
+            events.is_empty(),
+            "a committed reply consumes its wake after restart"
+        );
         assert!(service.has_work(scope));
         let detail = service.get(scope, id, &DetailPage::default()).unwrap();
         assert_eq!(
@@ -619,6 +642,30 @@ mod tests {
             .unwrap();
         assert!(review.is_null());
         assert_eq!(criteria[0]["status"], "open");
+        service
+            .matter_post(
+                scope,
+                &json!({
+                    "matterId":id,"operationId":"owner-decision","kind":"needs_you",
+                    "body":"Choose whether to review the diff or request a revision.",
+                    "options":["查看改动","提出修改"],"recommended":"option-1",
+                }),
+                "parent_bot",
+            )
+            .unwrap();
+        assert!(
+            service.has_work(scope),
+            "a new decision schedules a separate receipt"
+        );
+        let detail = service.get(scope, id, &DetailPage::default()).unwrap();
+        assert_eq!(
+            detail["matter"]["candidateReview"]["phase"],
+            "needs_owner_decision"
+        );
+        assert_eq!(
+            detail["matter"]["needsYouDecision"]["options"][0]["recommended"],
+            true
+        );
     }
 
     #[test]

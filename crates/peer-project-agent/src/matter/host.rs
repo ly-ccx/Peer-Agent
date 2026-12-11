@@ -1066,7 +1066,7 @@ impl MatterService {
             .iter()
             .filter_map(|event| event["eventId"].as_str())
             .collect();
-        let (observed, _) = conversations
+        let (mut observed, _) = conversations
             .fold_committed(target, HashSet::new, |observed, row, _| {
                 observed.extend(
                     row["meta"]["matterWakeEventIds"]
@@ -1080,6 +1080,36 @@ impl MatterService {
                 Ok(())
             })
             .map_err(|_| MatterStoreError::Unavailable)?;
+        if events.iter().any(|event| is_candidate_review_wake(event)) {
+            self.read(scope, |read| {
+                let read = read.ok_or(MatterStoreError::NotFound)?;
+                let doc = read.get(target)?;
+                if let Some(run) = read.runs(target, 0, 1, false)?.into_iter().next() {
+                    let review =
+                        super::candidate_review::review_projection(&self.home, read, &doc, &run)?;
+                    for event in events
+                        .iter()
+                        .filter(|event| is_candidate_review_wake(event))
+                    {
+                        let Some(id) = event["eventId"].as_str() else {
+                            continue;
+                        };
+                        let payload = &event["payload"];
+                        let current = payload["sessionId"] == run["sessionId"]
+                            && payload["followUpEpoch"] == run["followUpEpoch"]
+                            && payload["resultRevision"] == run["resultRevision"];
+                        if current && review["phase"] == "awaiting_review" {
+                            // An audit row by itself cannot ACK an unresolved
+                            // review after a quiet or failed model turn.
+                            observed.remove(id);
+                        } else if !current || !review.is_null() && review["phase"] != "reviewing" {
+                            observed.insert(id.to_owned());
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
         let completed: Vec<_> = events
             .iter()
             .filter(|event| {
@@ -1115,6 +1145,12 @@ impl MatterService {
             Ok(())
         })
     }
+}
+
+fn is_candidate_review_wake(event: &Value) -> bool {
+    event["matterOutboxId"].is_number()
+        && event["payload"]["status"] == "result_ready"
+        && event["payload"]["resultRevision"].is_string()
 }
 
 impl MatterService {
