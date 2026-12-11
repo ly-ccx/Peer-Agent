@@ -393,15 +393,10 @@ impl MatterService {
                 let value = self.matter_post(&state.workspace_id, args, "parent_bot")?;
                 if let Some(session) = self.deliver_run_message(
                     supervisor,
-                    super::primitives::RunDelivery {
-                        scope: &state.workspace_id,
-                        matter_id: value["matterId"].as_str().unwrap_or_default(),
-                        kind: args["kind"].as_str().unwrap_or_default(),
-                        body: args["body"].as_str().unwrap_or_default(),
-                        must_fix: &args["mustFix"],
-                        event_id: value["eventId"].as_str(),
-                        holds_lease: state.holds_lease,
-                    },
+                    &state.workspace_id,
+                    value["matterId"].as_str().ok_or_else(invalid)?,
+                    value["eventId"].as_str().ok_or_else(invalid)?,
+                    state.holds_lease,
                 )? {
                     state.messaged_session_ids.push(session);
                 }

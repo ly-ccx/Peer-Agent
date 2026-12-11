@@ -195,9 +195,7 @@ impl MatterService {
             .write_run_meta(&matter_id, &run_id, &meta.to_string())
             .map_err(file_error)?;
         self.with_doc(scope, &matter_id, |tx, doc| {
-            doc["status"] = json!("in_progress");
-            doc["activeRunId"] = json!(run_id);
-            doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
+            activate_run(doc, &run_id)?;
             tx.link_run(
                 &matter_id,
                 &session_id,
@@ -454,101 +452,115 @@ impl MatterService {
             return Ok(receipt);
         }
         let expected = args["expectedRevision"].as_u64();
-        let doc = self.store.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?.get(id)
-        })?;
-        if let Some(revision) = expected
-            && doc["revision"].as_u64() != Some(revision)
-        {
-            return Err(MatterError::Store(MatterStoreError::RevisionConflict {
-                revision: doc["revision"].as_u64().unwrap_or_default(),
-                brief_revision: doc["briefRevision"].as_u64().unwrap_or_default(),
-            }));
-        }
-        let run_id = if let Some((run, epoch, token)) = worker_authority {
-            let current = self.store.read(scope, |read| {
-                read.ok_or(MatterStoreError::NotFound)?
-                    .worker_run_lease_is_current(id, run, epoch, token, now_ms())
-            })?;
-            if !current
-                || doc["activeRunId"]
-                    .as_str()
-                    .is_some_and(|active| active != run)
-            {
-                return Err(MatterError::Rejected("LEASE_REQUIRED"));
-            }
-            Some(run.to_owned())
-        } else {
-            self.active_run_id(scope, id)?
-        };
-        if role == "worker"
-            && run_id
-                .as_deref()
-                .is_some_and(|run| self.run_closed(id, run))
-        {
-            return Err(MatterError::Rejected("RUN_CLOSED"));
-        }
-        let reply_to = args["replyTo"].as_str().map(str::to_owned);
-        if kind == "reply" && reply_to.is_none() {
-            return Err(invalid());
-        }
+        let reply_to = args["replyTo"].as_str();
         let blocking = match kind {
             "progress" | "reply" | "revision_request" => false,
             "question" => args["blocking"].as_bool().unwrap_or(true),
             _ => true,
         };
-        let (artifact_path, artifact_sha) = self.spill_detail(scope, id, operation, args)?;
-        let mut payload = json!({
-            "options": args["options"],
-            "recommended": args["recommended"],
-            "refs": args["refs"],
-            "mustFix": args["mustFix"],
-            "blocking": blocking,
-        });
-        if let Some((_, epoch, _)) = worker_authority {
-            payload["followUpEpoch"] = json!(epoch);
-        }
-        if kind == "reply" || kind == "revision_request" {
-            payload["resume"] = json!(true);
-            if let Some(run) = &run_id {
-                payload["runId"] = json!(run);
-                if let Some(session) = self.meta(id, run)["externalSessionRef"].as_str() {
-                    payload["externalSessionRef"] = json!(session);
+        let is_run_message = matches!(kind, "reply" | "revision_request");
+        let event_id = event_id(operation, "post");
+        let (event, appended) = self.store.write(scope, |tx| -> Result<_> {
+            let mut doc = tx.get(id)?;
+            let versions = current_versions(&doc);
+            if let Some(revision) = expected
+                && versions.revision != revision
+            {
+                return Err(MatterStoreError::RevisionConflict {
+                    revision: versions.revision,
+                    brief_revision: doc["briefRevision"].as_u64().unwrap_or_default(),
+                }
+                .into());
+            }
+            let active = doc["activeRunId"].as_str();
+            let mut run_id = active.map(str::to_owned);
+            let mut payload = json!({
+                "options": args["options"],
+                "recommended": args["recommended"],
+                "refs": args["refs"],
+                "mustFix": args["mustFix"],
+                "blocking": blocking,
+            });
+            if let Some((run, epoch, token)) = worker_authority {
+                if !tx.worker_run_lease_is_current(id, run, epoch, token, now_ms())?
+                    || active.is_some_and(|active| active != run)
+                {
+                    return Err(MatterError::Rejected("LEASE_REQUIRED"));
+                }
+                run_id = Some(run.to_owned());
+                payload["followUpEpoch"] = json!(epoch);
+            }
+            if role == "worker"
+                && run_id
+                    .as_deref()
+                    .is_some_and(|run| self.run_closed(id, run))
+            {
+                return Err(MatterError::Rejected("RUN_CLOSED"));
+            }
+            if let Some(event) = tx.matter_event(id, &event_id)? {
+                return Ok((event, false));
+            }
+            let target = if is_run_message && let Some(reply_to) = reply_to {
+                tx.matter_event(id, reply_to)?
+            } else if kind == "reply" {
+                let run = active.ok_or_else(invalid)?;
+                let fact = tx.run_by_identity(id, run, None)?.ok_or_else(invalid)?;
+                if fact["hostStatus"] != "waiting_agent" {
+                    return Err(invalid());
+                }
+                let epoch = fact["followUpEpoch"].as_u64().unwrap_or(0);
+                let question = tx
+                    .open_worker_question(id, run, epoch)?
+                    .ok_or_else(invalid)?;
+                tx.matter_event(id, &question)?
+            } else {
+                None
+            };
+            let stale = if let Some(target) = &target {
+                self.target_run_is_stale(tx, &doc, target)?
+            } else {
+                false
+            };
+            if is_run_message {
+                payload["resume"] = json!(!stale);
+                if stale {
+                    run_id = target.as_ref().and_then(|target| target.run_id.clone());
+                    payload["staleRunReply"] = json!(true);
+                }
+                if let Some(run) = &run_id {
+                    payload["runId"] = json!(run);
+                    if !stale
+                        && let Some(session) = self.meta(id, run)["externalSessionRef"].as_str()
+                    {
+                        payload["externalSessionRef"] = json!(session);
+                    }
                 }
             }
-        }
-        let event = self.append_event(
-            scope,
-            id,
-            CollaborationEvent {
-                kind,
-                role,
-                author: role,
-                run_id: run_id.clone(),
-                reply_to,
-                blocking,
-                body,
-                payload,
-                artifact_path,
-                artifact_sha,
-                event_id: &event_id(operation, "post"),
-            },
-        )?;
-        if kind == "question" {
-            self.note_parent_attention(
-                scope,
+            let (artifact_path, artifact_sha) = self.spill_detail(tx, id, operation, args)?;
+            let event = tx.append_matter_event(
                 id,
-                "matter_question",
-                run_id.as_deref().unwrap_or(id),
-                &event.event_id,
+                CollaborationEvent {
+                    kind,
+                    role,
+                    author: role,
+                    run_id: run_id.clone(),
+                    reply_to: target
+                        .map(|event| event.event_id)
+                        .or_else(|| reply_to.map(str::to_owned)),
+                    blocking,
+                    body,
+                    payload,
+                    artifact_path,
+                    artifact_sha,
+                    event_id: &event_id,
+                }
+                .into(),
             )?;
-        }
-        self.with_doc(scope, id, |tx, doc| {
             doc["latestSeq"] = json!(event.seq);
             if kind == "needs_you" && !doc["needsYouDecision"].is_object() {
                 doc["needsYou"] = json!(true);
             }
-            if kind == "revision_request" {
+            if kind == "revision_request" && !stale {
                 doc["status"] = json!("in_progress");
                 doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
                 if let Some(run) = &run_id {
@@ -556,36 +568,56 @@ impl MatterService {
                     meta["closed"] = json!(false);
                     let session = meta["sessionId"].as_str().unwrap_or(run);
                     let mode = meta["executionMode"].as_str().unwrap_or("write");
-                    tx.link_run(
-                        id,
-                        session,
-                        meta["epoch"].as_u64().unwrap_or(0),
-                        &run_document(mode, "running", "running", session, run),
-                    )?;
-                    let files = MatterFiles::new(&self.home);
-                    files
+                    let fact = tx.run_by_identity(id, run, Some(session))?;
+                    let epoch = fact
+                        .as_ref()
+                        .and_then(|fact| fact["followUpEpoch"].as_u64())
+                        .or_else(|| meta["epoch"].as_u64())
+                        .unwrap_or(0);
+                    let mut fact = fact
+                        .unwrap_or_else(|| run_document(mode, "running", "running", session, run));
+                    fact["state"] = json!("running");
+                    fact["hostStatus"] = json!("running");
+                    tx.link_run(id, session, epoch, &fact)?;
+                    MatterFiles::new(&self.home)
                         .write_run_meta(id, run, &meta.to_string())
                         .map_err(file_error)?;
                 }
             }
-            Ok(())
+            bump(&mut doc, true);
+            tx.replace(id, versions, &doc)?;
+            Ok((event, true))
         })?;
+        if appended {
+            self.mirror_event(id, &event);
+        }
+        if kind == "question" {
+            self.note_parent_attention(
+                scope,
+                id,
+                "matter_question",
+                event.run_id.as_deref().unwrap_or(id),
+                &event.event_id,
+            )?;
+        }
         let detail = self.get(scope, id, &DetailPage::default())?;
-        self.remember(
-            scope,
-            operation,
-            &fingerprint,
-            json!({
-                "ok": true,
-                "deduped": false,
-                "matterId": id,
-                "eventId": event.event_id,
-                "seq": event.seq,
-                "lifecycleState": detail["matter"]["lifecycleState"],
-                "waitingOn": detail["matter"].get("waitingOn").cloned().unwrap_or(Value::Null),
-                "revision": detail["matter"]["revision"],
-            }),
-        )
+        let mut receipt = json!({
+            "ok": true,
+            "deduped": false,
+            "matterId": id,
+            "eventId": event.event_id,
+            "seq": event.seq,
+            "lifecycleState": detail["matter"]["lifecycleState"],
+            "waitingOn": detail["matter"]["waitingOn"],
+            "revision": detail["matter"]["revision"],
+        });
+        if serde_json::from_str::<Value>(&event.payload_json).map_err(|_| invalid())?["staleRunReply"]
+            == true
+        {
+            receipt["resumed"] = json!(false);
+            receipt["staleRunReply"] = json!(true);
+        }
+        self.remember(scope, operation, &fingerprint, receipt)
     }
 
     pub fn matter_submit(&self, scope: &str, args: &Value, auto: bool) -> Result<Value> {
@@ -1081,8 +1113,7 @@ impl MatterService {
             .write_run_meta(id, &run_id, &meta.to_string())
             .map_err(file_error)?;
         self.with_doc(scope, id, |tx, doc| {
-            doc["status"] = json!("in_progress");
-            doc["activeRunId"] = json!(run_id);
+            activate_run(doc, &run_id)?;
             tx.link_run(
                 id,
                 &session_id,
@@ -1113,6 +1144,7 @@ impl MatterService {
         files
             .write_run_meta(id, &run_id, &meta.to_string())
             .map_err(file_error)?;
+        let detail = self.get(scope, id, &DetailPage::default())?;
         self.remember(
             scope,
             operation,
@@ -1126,6 +1158,8 @@ impl MatterService {
                 "leaseToken": lease.fencing_token,
                 "handoff": pack,
                 "handoffBytes": encoded.len(),
+                "lifecycleState": detail["matter"]["lifecycleState"],
+                "waitingOn": detail["matter"]["waitingOn"],
             }),
         )
     }
@@ -1221,15 +1255,10 @@ impl MatterService {
         {
             self.deliver_run_message(
                 supervisor,
-                RunDelivery {
-                    scope,
-                    matter_id: args["matterId"].as_str().unwrap_or_default(),
-                    kind: "revision_request",
-                    body: args["body"].as_str().unwrap_or_default(),
-                    must_fix: &args["mustFix"],
-                    event_id: value["eventId"].as_str(),
-                    holds_lease,
-                },
+                scope,
+                required_text(&value, "matterId")?,
+                required_text(&value, "eventId")?,
+                holds_lease,
             )?;
         }
         Ok(value)
@@ -1299,7 +1328,7 @@ impl MatterService {
 
     fn spill_detail(
         &self,
-        scope: &str,
+        tx: &MatterWrite<'_>,
         matter_id: &str,
         operation: &str,
         args: &Value,
@@ -1316,7 +1345,16 @@ impl MatterService {
         let written = MatterFiles::new(&self.home)
             .write_context_file(matter_id, &attachment, detail)
             .map_err(file_error)?;
-        self.register(scope, matter_id, "context", "", 1, &written)?;
+        tx.register_matter_artifact(MatterArtifactRecord {
+            matter_id: matter_id.to_owned(),
+            kind: "context".to_owned(),
+            run_id: String::new(),
+            version: 1,
+            relative_path: written.relative_path.clone(),
+            sha256: written.sha256.clone(),
+            bytes: written.bytes as i64,
+            created_at: now(),
+        })?;
         Ok((Some(written.relative_path), Some(written.sha256)))
     }
 
@@ -1620,7 +1658,7 @@ impl MatterService {
         Ok(row)
     }
 
-    fn mirror_event(&self, matter_id: &str, row: &MatterEventRow) {
+    pub(super) fn mirror_event(&self, matter_id: &str, row: &MatterEventRow) {
         let line = serde_json::to_string(&event_json(row)).unwrap_or_default();
         if !line.is_empty() && !line.contains('\n') {
             let _ = MatterFiles::new(&self.home).append_thread_mirror(matter_id, &line);
@@ -1633,20 +1671,34 @@ impl MatterService {
         matter_id: &str,
         event_id: &str,
     ) -> Result<Option<MatterEventRow>> {
-        let mut after = 0_i64;
-        for _ in 0..20 {
-            let page = self
-                .store
-                .list_matter_events(scope, matter_id, after, 100)?;
-            if page.is_empty() {
-                return Ok(None);
-            }
-            if let Some(found) = page.iter().find(|row| row.event_id == event_id).cloned() {
-                return Ok(Some(found));
-            }
-            after = page.last().map(|row| row.seq).unwrap_or(after);
-        }
-        Ok(None)
+        self.read(scope, |read| {
+            Ok(read
+                .ok_or(MatterStoreError::NotFound)?
+                .matter_event(matter_id, event_id)?)
+        })
+    }
+
+    fn target_run_is_stale(
+        &self,
+        read: &MatterRead<'_>,
+        doc: &Value,
+        target: &MatterEventRow,
+    ) -> Result<bool> {
+        let Some(run) = target.run_id.as_deref() else {
+            return Ok(false);
+        };
+        Ok(doc["activeRunId"].as_str() != Some(run)
+            || matches!(doc["status"].as_str(), Some("cancelled" | "delivered"))
+            || self.run_closed(&target.matter_id, run)
+            || read.run_event_superseded(&target.matter_id, target.seq)?
+            || read
+                .run_by_identity(&target.matter_id, run, None)?
+                .is_some_and(|fact| {
+                    matches!(
+                        fact["hostStatus"].as_str(),
+                        Some("failed" | "cancelled" | "superseded")
+                    )
+                }))
     }
 
     fn with_doc(
@@ -1693,16 +1745,6 @@ impl MatterService {
         }
         Ok(receipt)
     }
-}
-
-pub(crate) struct RunDelivery<'a> {
-    pub(crate) scope: &'a str,
-    pub(crate) matter_id: &'a str,
-    pub(crate) kind: &'a str,
-    pub(crate) body: &'a str,
-    pub(crate) must_fix: &'a Value,
-    pub(crate) event_id: Option<&'a str>,
-    pub(crate) holds_lease: bool,
 }
 
 struct SupervisedRun<'a> {
@@ -1947,28 +1989,46 @@ impl MatterService {
     pub(crate) fn deliver_run_message(
         &self,
         supervisor: &crate::SessionSupervisor,
-        delivery: RunDelivery<'_>,
+        scope: &str,
+        matter_id: &str,
+        event_id: &str,
+        holds_lease: bool,
     ) -> Result<Option<String>> {
-        let RunDelivery {
-            scope,
-            matter_id,
-            kind,
-            body,
-            must_fix,
-            event_id,
-            holds_lease,
-        } = delivery;
-        if !matches!(kind, "reply" | "revision_request") || matter_id.is_empty() {
-            return Ok(None);
-        }
-        let Some(run_id) = self.active_run_id(scope, matter_id)? else {
+        let delivery = self.read(scope, |read| -> Result<_> {
+            let read = read.ok_or(MatterStoreError::NotFound)?;
+            let Some(event) = read.matter_event(matter_id, event_id)? else {
+                return Ok(None);
+            };
+            if !matches!(event.kind.as_str(), "reply" | "revision_request") {
+                return Ok(None);
+            }
+            let payload: Value =
+                serde_json::from_str(&event.payload_json).map_err(|_| invalid())?;
+            let doc = read.get(matter_id)?;
+            let Some(run) = event.run_id.as_deref() else {
+                return Ok(None);
+            };
+            // A replay or concurrent handoff must never redirect a persisted
+            // message. Recheck the original target for receipts from older hosts.
+            if payload["resume"] != true || doc["activeRunId"].as_str() != Some(run) {
+                return Ok(None);
+            }
+            if let Some(reply_to) = &event.reply_to_event_id
+                && let Some(target) = read.matter_event(matter_id, reply_to)?
+                && self.target_run_is_stale(read, &doc, &target)?
+            {
+                return Ok(None);
+            }
+            Ok(Some((event, payload)))
+        })?;
+        let Some((event, payload)) = delivery else {
             return Ok(None);
         };
+        let run_id = event.run_id.ok_or_else(invalid)?;
         let Some(plan) = supervisor.find_plan_by_session(scope, &run_id) else {
             return Ok(None);
         };
-        if event_id.is_some_and(|event| self.meta(matter_id, &run_id)["deliveredEventId"] == event)
-        {
+        if self.meta(matter_id, &run_id)["deliveredEventId"] == event_id {
             return Ok(None);
         }
         if !holds_lease {
@@ -1978,9 +2038,10 @@ impl MatterService {
             RunBinding::from_previous(&plan["delegationOrigin"], &plan["deliveryBinding"])
                 .ok_or_else(invalid)?;
         let mut text = format!(
-            "{body}\n\nMatter {matter_id} run {run_id}. Continue in this same run and worktree."
+            "{}\n\nMatter {matter_id} run {run_id}. Continue in this same run and worktree.",
+            event.body
         );
-        if let Some(items) = must_fix.as_array() {
+        if let Some(items) = payload["mustFix"].as_array() {
             text.push_str("\nmustFix:\n");
             for item in items.iter().filter_map(Value::as_str) {
                 text.push_str("- ");
@@ -1988,9 +2049,7 @@ impl MatterService {
                 text.push('\n');
             }
         }
-        if let Some(event) = event_id {
-            text.push_str(&format!("\neventId: {event}\n"));
-        }
+        text.push_str(&format!("\neventId: {event_id}\n"));
         let text: String = text.chars().take(7_600).collect();
         let text = format!(
             "{text}\n\nAuthoritative specification: spec.md\nUse the mounted Matter reader for spec.md and report.md if applicable."
@@ -2040,17 +2099,17 @@ impl MatterService {
                             .ok_or_else(invalid)?,
                     ),
                 )?;
-                doc["activeRunId"] = json!(next_session);
+                if doc["activeRunId"] == run_id {
+                    activate_run(doc, next_session)?;
+                }
                 Ok(())
             })?;
         }
-        if let Some(event) = event_id {
-            let mut meta = self.meta(matter_id, &run_id);
-            meta["deliveredEventId"] = json!(event);
-            MatterFiles::new(&self.home)
-                .write_run_meta(matter_id, &run_id, &meta.to_string())
-                .map_err(file_error)?;
-        }
+        let mut meta = self.meta(matter_id, &run_id);
+        meta["deliveredEventId"] = json!(event_id);
+        MatterFiles::new(&self.home)
+            .write_run_meta(matter_id, &run_id, &meta.to_string())
+            .map_err(file_error)?;
         Ok(Some(next_session.clone()))
     }
 
@@ -2520,17 +2579,12 @@ impl MatterService {
         let mut resolved = args.clone();
         resolved["matterId"] = json!(id);
         let value = self.matter_post(scope, &resolved, "parent_bot")?;
-        let _ = self.deliver_run_message(
+        self.deliver_run_message(
             supervisor,
-            RunDelivery {
-                scope,
-                matter_id: value["matterId"].as_str().unwrap_or(&id),
-                kind: resolved["kind"].as_str().unwrap_or_default(),
-                body: resolved["body"].as_str().unwrap_or_default(),
-                must_fix: &resolved["mustFix"],
-                event_id: value["eventId"].as_str(),
-                holds_lease,
-            },
+            scope,
+            &id,
+            required_text(&value, "eventId")?,
+            holds_lease,
         )?;
         Ok(value)
     }
@@ -2615,7 +2669,6 @@ impl MatterService {
             event_id: &started_id,
         };
         let mut started_row = None;
-        let started_exists = self.find_event(scope, matter_id, &started_id)?.is_some();
         self.with_doc(scope, matter_id, |tx, doc| {
             let run = super::execution::run_fact(
                 plan,
@@ -2624,9 +2677,8 @@ impl MatterService {
                 doc["briefRevision"].as_u64().unwrap_or(1),
             );
             let epoch = meta["epoch"].as_u64().unwrap_or(0);
-            doc["status"] = json!("in_progress");
-            doc["activeRunId"] = json!(session_id);
-            doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
+            activate_run(doc, session_id)?;
+            let started_exists = tx.matter_event(matter_id, &started_id)?.is_some();
             if !started_exists {
                 started_row = Some(tx.append_matter_event(matter_id, started.into())?);
             }
@@ -2655,6 +2707,8 @@ impl MatterService {
             "runId": session_id,
             "sessionId": session_id,
             "revision": detail["matter"]["revision"],
+            "lifecycleState": detail["matter"]["lifecycleState"],
+            "waitingOn": detail["matter"]["waitingOn"],
             "specArtifact": pointer("spec", spec),
             "worktree": worktree,
             "baseSha": base_sha,
@@ -3084,7 +3138,7 @@ fn run_id_for(operation: &str) -> String {
     format!("r{}", &crate::sha256_hex(operation.as_bytes())[..20])
 }
 
-fn event_id(operation: &str, kind: &str) -> String {
+pub(super) fn event_id(operation: &str, kind: &str) -> String {
     format!(
         "e{}",
         &crate::sha256_hex(format!("{kind}:{operation}").as_bytes())[..20]
@@ -3122,6 +3176,9 @@ fn file_error(error: peer_store::MatterFileError) -> MatterError {
         }
     }
 }
+
+#[cfg(test)]
+mod supersession_tests;
 
 #[cfg(test)]
 mod tests {

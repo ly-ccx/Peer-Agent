@@ -19,6 +19,30 @@ const EVENT_KINDS: &[&str] = &[
 const AUTHOR_ROLES: &[&str] = &["parent_bot", "worker", "owner", "host"];
 const WAKE_RETRY_DELAYS_MS: [i64; 2] = [15_000, 60_000];
 
+// Event sequence is authoritative for recorded starts. Initial Run facts
+// cover older dispatches without a collaboration start event.
+const RUN_EVENT_SUPERSEDED: &str = "
+    e.run_id IS NOT NULL AND (
+        EXISTS (
+            SELECT 1 FROM matter_events s
+            WHERE s.matter_id=e.matter_id AND s.seq>e.seq
+              AND s.kind IN ('handoff_run','run_started') AND s.run_id<>e.run_id
+        ) OR EXISTS (
+            SELECT 1 FROM matter_runs s
+            WHERE s.matter_id=e.matter_id AND s.session_id<>e.run_id
+              AND COALESCE(json_extract(s.document,'$.runId'),s.session_id)<>e.run_id
+              AND (s.supersedes_session_id=e.run_id OR (
+                    s.follow_up_epoch=0 AND julianday(s.started_at)>julianday(e.created_at)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM matter_events start
+                        WHERE start.matter_id=e.matter_id
+                          AND start.kind IN ('handoff_run','run_started')
+                          AND start.run_id IN (s.session_id,json_extract(s.document,'$.runId'))
+                    )
+              ))
+        )
+    )";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatterEventDraft {
     pub event_id: String,
@@ -698,24 +722,51 @@ impl MatterRead<'_> {
              LIMIT ?3",
         )?;
         let rows = statement.query_map(params![matter_id, after_seq, limit], |row| {
-            Ok(MatterEventRow {
-                matter_id: matter_id.to_owned(),
-                seq: row.get(0)?,
-                event_id: row.get(1)?,
-                kind: row.get(2)?,
-                author_role: row.get(3)?,
-                author_id: row.get(4)?,
-                run_id: row.get(5)?,
-                reply_to_event_id: row.get(6)?,
-                blocking: row.get::<_, i64>(7)? != 0,
-                body: row.get(8)?,
-                payload_json: row.get(9)?,
-                artifact_path: row.get(10)?,
-                artifact_sha256: row.get(11)?,
-                created_at: row.get(12)?,
-            })
+            matter_event_row(matter_id, row)
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn matter_event(
+        &self,
+        matter_id: &str,
+        event_ref: &str,
+    ) -> MatterStoreResult<Option<MatterEventRow>> {
+        if self.version < 3 {
+            return Ok(None);
+        }
+        require_matter(self, matter_id)?;
+        let seq = event_ref
+            .parse::<i64>()
+            .ok()
+            .filter(|seq| seq.to_string() == event_ref);
+        Ok(self
+            .db
+            .query_row(
+                "SELECT seq, event_id, kind, author_role, author_id, run_id, reply_to_event_id,
+                        blocking, body, payload_json, artifact_path, artifact_sha256, created_at
+                 FROM matter_events
+                 WHERE matter_id=?1 AND (event_id=?2 OR seq=?3)
+                 ORDER BY (event_id=?2) DESC LIMIT 1",
+                params![matter_id, event_ref, seq],
+                |row| matter_event_row(matter_id, row),
+            )
+            .optional()?)
+    }
+
+    pub fn run_event_superseded(&self, matter_id: &str, seq: i64) -> MatterStoreResult<bool> {
+        if self.version < 3 {
+            return Ok(false);
+        }
+        require_matter(self, matter_id)?;
+        Ok(self.db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM matter_events e
+                 WHERE e.matter_id=?1 AND e.seq=?2 AND ({RUN_EVENT_SUPERSEDED}))"
+            ),
+            params![matter_id, seq],
+            |row| row.get(0),
+        )?)
     }
 
     /// Legacy cancellations recorded the Run in the resolution event before
@@ -742,19 +793,22 @@ impl MatterRead<'_> {
         if self.version < 3 || require_matter(self, matter_id).is_err() {
             return Ok(Vec::new());
         }
-        let mut statement = self.db.prepare(
+        let mut statement = self.db.prepare(&format!(
             "SELECT e.kind, e.seq, e.blocking, e.event_id
              FROM matter_events e
              WHERE e.matter_id=?1 AND e.blocking=1
                AND e.kind IN ('question','needs_you','revision_request')
                AND NOT EXISTS (
                    SELECT 1 FROM matter_events r
-                   WHERE r.matter_id=e.matter_id AND r.reply_to_event_id=e.event_id
+                   WHERE r.matter_id=e.matter_id
+                     AND r.reply_to_event_id IN (e.event_id,CAST(e.seq AS TEXT))
                      AND r.kind IN ('reply','owner_reply','resolution')
+                     AND json_extract(r.payload_json,'$.staleRunReply') IS NOT 1
                )
+               AND NOT (e.kind IN ('question','revision_request') AND ({RUN_EVENT_SUPERSEDED}))
              ORDER BY e.seq DESC
-             LIMIT 20",
-        )?;
+             LIMIT 20"
+        ))?;
         let rows = statement.query_map(params![matter_id], |row| {
             Ok(json!({
                 "kind": row.get::<_, String>(0)?,
@@ -785,8 +839,10 @@ impl MatterRead<'_> {
                AND COALESCE(json_extract(e.payload_json,'$.followUpEpoch'),0)=?3
                AND NOT EXISTS (
                    SELECT 1 FROM matter_events r
-                   WHERE r.matter_id=e.matter_id AND r.reply_to_event_id=e.event_id
+                   WHERE r.matter_id=e.matter_id
+                     AND r.reply_to_event_id IN (e.event_id,CAST(e.seq AS TEXT))
                      AND r.kind IN ('reply','owner_reply','resolution')
+                     AND json_extract(r.payload_json,'$.staleRunReply') IS NOT 1
                )
              ORDER BY e.seq DESC LIMIT 1",
                 params![matter, run, epoch],
@@ -960,6 +1016,25 @@ fn load_lease(
             },
         )
         .optional()?)
+}
+
+fn matter_event_row(matter_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<MatterEventRow> {
+    Ok(MatterEventRow {
+        matter_id: matter_id.to_owned(),
+        seq: row.get(0)?,
+        event_id: row.get(1)?,
+        kind: row.get(2)?,
+        author_role: row.get(3)?,
+        author_id: row.get(4)?,
+        run_id: row.get(5)?,
+        reply_to_event_id: row.get(6)?,
+        blocking: row.get::<_, i64>(7)? != 0,
+        body: row.get(8)?,
+        payload_json: row.get(9)?,
+        artifact_path: row.get(10)?,
+        artifact_sha256: row.get(11)?,
+        created_at: row.get(12)?,
+    })
 }
 
 fn validate_event(matter_id: &str, draft: &MatterEventDraft) -> MatterStoreResult<()> {

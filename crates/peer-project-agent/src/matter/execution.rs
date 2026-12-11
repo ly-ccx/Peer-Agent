@@ -701,7 +701,7 @@ impl MatterService {
             actor: Actor::Host,
             memory_refs: &[],
         };
-        self.store.write(scope, |tx| {
+        let (commit, started) = self.store.write(scope, |tx| -> Result<_> {
             let mut doc = tx.get(id)?;
             let versions = current_versions(&doc);
             let reservation = tx
@@ -709,6 +709,7 @@ impl MatterService {
                 .ok_or(MatterStoreError::NotFound)?;
             let session = run["sessionId"].as_str().ok_or_else(invalid)?;
             let epoch = run["followUpEpoch"].as_u64().ok_or_else(invalid)?;
+            let new_run = reservation.payload["sessionId"].as_str() != Some(session);
             tx.link_run(id, session, epoch, run)?;
             record_run_blocker(tx, id, run, None)?;
             if !tx.set_intent_state(intent, "dispatched", "settled")?
@@ -716,8 +717,38 @@ impl MatterService {
             {
                 return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
             }
-            if run["state"] == "running" && doc["cancelSettling"] != true {
-                set_state(&mut doc, Status::InProgress, None)?;
+            let started = if new_run {
+                let started = tx.append_matter_event(
+                    id,
+                    peer_store::matter::MatterEventDraft {
+                        event_id: super::primitives::event_id(
+                            &format!("{id}:{operation}"),
+                            "dispatch-run",
+                        ),
+                        kind: "run_started".to_owned(),
+                        author_role: "host".to_owned(),
+                        author_id: "host".to_owned(),
+                        run_id: Some(session.to_owned()),
+                        reply_to_event_id: None,
+                        blocking: false,
+                        body: "Run recorded.".to_owned(),
+                        payload_json: json!({"runId": session, "sessionId": session}).to_string(),
+                        artifact_path: None,
+                        artifact_sha256: None,
+                        created_at: now(),
+                    },
+                )?;
+                doc["latestSeq"] = json!(started.seq);
+                Some(started)
+            } else {
+                None
+            };
+            if doc["cancelSettling"] != true {
+                if new_run && super::projection::matter_run_live(run) {
+                    activate_run(&mut doc, session)?;
+                } else if run["state"] == "running" && doc["status"] != "waiting" {
+                    set_state(&mut doc, Status::InProgress, None)?;
+                }
             }
             let mut confirmed = op.record(tx, &doc, "run_dispatched", "", json!({
                 "reservationActivityId":activity,"run":run,"targetRevision":run["briefRevision"],
@@ -741,11 +772,18 @@ impl MatterService {
                 }
             }
             tx.replace_operation_receipt(operation, id, &result)?;
-            Ok(MatterCommit {
-                receipt: result,
-                replay: false,
-            })
-        })
+            Ok((
+                MatterCommit {
+                    receipt: result,
+                    replay: false,
+                },
+                started,
+            ))
+        })?;
+        if let Some(started) = started {
+            self.mirror_event(id, &started);
+        }
+        Ok(commit)
     }
 }
 

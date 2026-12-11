@@ -216,15 +216,23 @@ fn row_summary(
         Some(read) if !id.is_empty() => read.run_summary_signal(id)?,
         _ => (0, None),
     };
-    if latest_host_status.as_deref() == Some("result_ready")
-        && let Some(read) = read
+    let mut projected_doc = None;
+    if let Some(read) = read
+        && (latest_host_status.as_deref() == Some("result_ready") || worker_wait_run(doc).is_some())
         && let Some(mut latest_run) = read.runs(id, 0, 1, false)?.into_iter().next()
     {
-        project_run_host_status(home, scope, &mut latest_run);
-        if let Some(status) = latest_run["hostStatus"].as_str() {
-            latest_host_status = Some(status.to_owned());
+        if latest_host_status.as_deref() == Some("result_ready") {
+            project_run_host_status(home, scope, &mut latest_run);
+            if let Some(status) = latest_run["hostStatus"].as_str() {
+                latest_host_status = Some(status.to_owned());
+            }
+        }
+        if superseded_worker_wait(doc, Some(&latest_run)) {
+            let projected = projected_doc.insert(doc.clone());
+            set_state(projected, Status::InProgress, None)?;
         }
     }
+    let doc = projected_doc.as_ref().unwrap_or(doc);
     let events = read
         .filter(|_| !id.is_empty())
         .map(|read| read.open_collaboration_events(id))
@@ -306,6 +314,12 @@ fn attach_collaboration(
         target["latestDiffArtifact"] = diff;
     }
     Ok(())
+}
+
+fn superseded_worker_wait(doc: &Value, latest: Option<&Value>) -> bool {
+    worker_wait_run(doc)
+        .zip(latest.and_then(|run| run["sessionId"].as_str()))
+        .is_some_and(|(waiting, latest)| waiting != latest)
 }
 
 /// The model catalog uses the plan's acceptance set. The stored run keeps the human timeline projection.
@@ -468,6 +482,9 @@ impl MatterService {
             let activity_page = self.read_activity_page(read, &doc, page, activity_limit, last)?;
             self.project_effective_review(read, &mut doc);
             let open_events = read.open_collaboration_events(&id)?;
+            if superseded_worker_wait(&doc, runs.first()) && offset == 0 {
+                set_state(&mut doc, Status::InProgress, None)?;
+            }
             self.project_document(&mut doc, &runs, &open_events)?;
             attach_collaboration(Some(read), &id, &doc.clone(), &mut doc)?;
             let active_run = if let Some(active_id) = doc["activeRunId"].as_str() {
