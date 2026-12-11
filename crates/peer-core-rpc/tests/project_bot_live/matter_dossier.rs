@@ -1905,7 +1905,26 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
                 assert_eq!(accepted["status"], "delivered", "{accepted}");
                 return sse_text_response("The candidate is accepted.");
             }
-            if matter["runs"][0]["hostStatus"] == "result_ready" {
+            let candidate = &matter["runs"][0];
+            if candidate["hostStatus"] == "result_ready" && scenario == "automatic" {
+                if let Some(rejected) = tool_output(body, "item-387-stale-candidate") {
+                    assert_eq!(rejected["error"], "STALE_CANDIDATE", "{rejected}");
+                    return call("item-381-accept", "matter_resolve", json!({
+                        "matterId":id,"operationId":"item-387-accept-in-wake",
+                        "expectedRevision":matter["revision"],"briefRevision":matter["briefRevision"],
+                        "runId":candidate["sessionId"],"followUpEpoch":candidate["followUpEpoch"],
+                        "resultRevision":candidate["resultRevision"],"outcome":"done",
+                        "summary":"Accepted during the result wake with verified evidence.",
+                    }));
+                }
+                return call("item-387-stale-candidate", "matter_resolve", json!({
+                    "matterId":id,"operationId":"item-387-reject-old-candidate",
+                    "expectedRevision":matter["revision"],"runId":candidate["sessionId"],
+                    "followUpEpoch":99,"resultRevision":candidate["resultRevision"],"outcome":"done",
+                    "summary":"An epoch mismatch must not close the Matter.",
+                }));
+            }
+            if candidate["hostStatus"] == "result_ready" {
                 return sse_text_response("The checked candidate is ready. Please confirm closure or request a revision.");
             }
             return sse_text_response("NO_REPLY");
@@ -2124,7 +2143,13 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             );
         } else {
             assert!(open.is_empty(), "{open:?}");
-            assert_eq!(run["hostStatus"], "result_ready", "{run}");
+            assert!(
+                matches!(
+                    run["hostStatus"].as_str(),
+                    Some("result_ready" | "accepted")
+                ),
+                "{run}"
+            );
             assert_eq!(submissions.len(), 1, "{events}");
             assert_eq!(
                 submissions[0]["payload"]["autoSynthesized"],
@@ -2219,6 +2244,41 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
                 .await;
             assert_eq!(still_waiting["runs"][0]["hostStatus"], "waiting_agent");
             assert_eq!(still_waiting["matter"]["waitingOn"], "parent_bot");
+        } else if scenario == "automatic" {
+            let delivered = wait_for_matter(&mut client, scope, id, |detail| {
+                detail["matter"]["status"] == "delivered"
+            })
+            .await;
+            assert_eq!(delivered["matter"]["doneMeans"][0]["status"], "met");
+            let main = bot["profile"]["agentConversationId"].as_str().unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let (counts, _) = conversations
+                        .fold_committed(
+                            main,
+                            || (0, 0),
+                            |counts, row, _| {
+                                if row["matterId"] == id && row["card"] == "matter_delivery" {
+                                    counts.0 += 1;
+                                }
+                                if row["cards"][0]["matterId"] == id
+                                    && row["card"] == "matter_candidate_review"
+                                {
+                                    counts.1 += 1;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    if counts.0 > 0 {
+                        assert_eq!(counts, (1, 0));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("a closure performed during review has only a delivery receipt");
         } else {
             let plan = peer_store::GoalStore::new(home.path())
                 .read_plan_snapshot(run["planId"].as_str().unwrap())

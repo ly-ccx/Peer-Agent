@@ -165,22 +165,36 @@ pub(super) fn review_projection(
     }
     // The committed row is authoritative across both historical settled wake
     // receipts and a crash after committing the reply but before settling the wake.
-    let (reply, _) = ConversationStore::new(home)
+    let ((reply, _), _) = ConversationStore::new(home)
         .fold_committed(
             id,
-            || None,
-            |reply, row, _| {
+            || (None, None::<(String, Value)>),
+            |(reply, prior), row, _| {
+                let received = row["meta"]["matterWakeEventIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(&wake_id)));
                 if row["kind"] == "agent_reply"
                     && row["role"] == "assistant"
-                    && row["meta"]["matterWakeEventIds"]
-                        .as_array()
-                        .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(&wake_id)))
+                    && row["fallback"] != true
+                    && row["id"].is_string()
                 {
-                    *reply = Some(json!({
+                    let confirmation = json!({
                         "phase":Phase::AwaitingConfirmation,"candidate":candidate,
                         "replyMessageId":row["id"],"verification":run["candidateVerifierOutcome"],
                         "leadSummary":safe_excerpt(row["content"].as_str().unwrap_or_default()),
-                    }));
+                    });
+                    if received {
+                        *reply = Some(confirmation);
+                    } else if let Some(turn) = row["turnId"].as_str() {
+                        *prior = Some((turn.to_owned(), confirmation));
+                    }
+                } else if received
+                    && row["kind"] == "agent_turn"
+                    && prior
+                        .as_ref()
+                        .is_some_and(|(turn, _)| row["turnId"] == *turn)
+                {
+                    *reply = prior.take().map(|(_, confirmation)| confirmation);
                 }
                 Ok(())
             },

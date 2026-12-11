@@ -351,6 +351,16 @@ pub fn watch_facts_from_plan(plan: &Value) -> Option<WatchSessionFacts> {
         }
     }
 
+    let last_progress_at = if status == "verifying" {
+        plan["runner"]["verifierRuns"]
+            .as_array()
+            .and_then(|runs| runs.last())
+            .and_then(|run| run["startedAt"].as_str())
+            .or_else(|| plan["updatedAt"].as_str())
+            .map(str::to_owned)
+    } else {
+        last_progress_at
+    };
     let verdict_outcome = origin
         .get("independentVerifier")
         .and_then(Value::as_str)
