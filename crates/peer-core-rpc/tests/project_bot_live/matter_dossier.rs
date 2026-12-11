@@ -687,6 +687,7 @@ fn tool_output(body: &Value, id: &str) -> Option<Value> {
                 "dispatch-run-matter" | "item-381-start" => name == "dispatch_matter_run",
                 "item-381-handoff" => name == "matter_handoff_run",
                 "item-381-accept" => name == "matter_resolve",
+                "item-386-stale-reply" => name == "matter_post" && args["operationId"] == id,
                 "run-escalate" => name == "escalate_worker_question",
                 "run-answer" => name == "message_session",
                 "rejected-epoch"
@@ -1861,6 +1862,14 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             };
             let id = &matter["target"]["matterId"];
             let history = body["messages"].to_string();
+            if history.contains("Reply to the superseded question now.")
+                && tool_output(body, "item-386-stale-reply").is_none() {
+                return call("item-386-stale-reply", "matter_post", json!({
+                    "matterId":id,"operationId":"item-386-stale-reply","kind":"reply",
+                    "replyTo":format!("item-386-source-question-{scenario}"),
+                    "body":"This answer addresses the failed source Run only.",
+                }));
+            }
             if matter["runs"].as_array().is_none_or(Vec::is_empty)
                 && history.contains(&format!("Start the {scenario} source Run."))
                 && tool_output(body, "item-381-start").is_none()
@@ -2006,6 +2015,37 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
         })
         .await;
         let old = failed["runs"][0]["sessionId"].as_str().unwrap();
+        let source_question = format!("item-386-source-question-{scenario}");
+        let store = peer_store::matter::MatterStore::new(home.path());
+        store
+            .append_matter_event(
+                scope,
+                id,
+                peer_store::matter::MatterEventDraft {
+                    event_id: source_question,
+                    kind: "question".to_owned(),
+                    author_role: "worker".to_owned(),
+                    author_id: "worker".to_owned(),
+                    run_id: Some(old.to_owned()),
+                    reply_to_event_id: None,
+                    blocking: true,
+                    body: "Which input was expected by the source Run?".to_owned(),
+                    payload_json: "{}".to_owned(),
+                    artifact_path: None,
+                    artifact_sha256: None,
+                    created_at: peer_project_agent::now_iso(),
+                },
+            )
+            .unwrap();
+        let waiting = client
+            .call(
+                "project.matter.get",
+                json!({"workspaceId":scope,"matterId":id}),
+            )
+            .await;
+        assert_eq!(waiting["runs"][0]["hostStatus"], "failed");
+        assert_eq!(waiting["matter"]["lifecycleState"], "waiting_input");
+        assert_eq!(waiting["matter"]["waitingOn"], "parent_bot");
         let handoff = client.call("project.bot.submitInput", json!({
             "workspaceId":scope,"matterId":id,"inputId":format!("item-381-resume-{scenario}"),
             "surface":"desktop","text":format!("Handoff {scenario} now.")
@@ -2038,6 +2078,9 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
         assert!(assignment.starts_with("Resume Item 381"), "{assignment}");
         assert!(!assignment.contains("absolutePath") && !assignment.contains(".peer-agent"));
         let events = service.collaboration_events(scope, id, 0, 100).unwrap();
+        let open = store
+            .read(scope, |read| read.unwrap().open_collaboration_events(id))
+            .unwrap();
         let submissions: Vec<_> = events["events"]
             .as_array()
             .unwrap()
@@ -2050,6 +2093,14 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             assert_eq!(result["matter"]["waitingOn"], "parent_bot");
             assert!(submissions.is_empty());
             assert!(run["failureCode"].is_null(), "{run}");
+            assert_eq!(open.len(), 1, "{open:?}");
+            let replacement_question = events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|event| event["kind"] == "question" && event["runId"] == session)
+                .unwrap();
+            assert_eq!(open[0]["eventId"], replacement_question["eventId"]);
             assert!(
                 !home
                     .path()
@@ -2065,6 +2116,7 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
                 "Pending verification\n"
             );
         } else {
+            assert!(open.is_empty(), "{open:?}");
             assert_eq!(run["hostStatus"], "result_ready", "{run}");
             assert_eq!(submissions.len(), 1, "{events}");
             assert_eq!(
@@ -2120,7 +2172,47 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
         })
         .await
         .unwrap_or_else(|_| panic!("parent did not acknowledge the {scenario} wake"));
-        if scenario != "blocked" {
+        if scenario == "blocked" {
+            let reply = client
+                .call(
+                    "project.bot.submitInput",
+                    json!({
+                        "workspaceId":scope,"matterId":id,"inputId":"item-386-reply-input",
+                        "surface":"desktop","text":"Reply to the superseded question now.",
+                    }),
+                )
+                .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            let receipt = tokio::time::timeout(Duration::from_secs(12), async {
+                loop {
+                    if let Some(receipt) = observed
+                        .lock()
+                        .await
+                        .iter()
+                        .find_map(|body| tool_output(body, "item-386-stale-reply"))
+                    {
+                        break receipt;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            })
+            .await
+            .expect("stale reply receipt");
+            assert_eq!(receipt["resumed"], false, "{receipt}");
+            assert_eq!(receipt["staleRunReply"], true, "{receipt}");
+            let after = conversations
+                .read_committed(session, None, 128 * 1024)
+                .unwrap();
+            assert_eq!(after.history.messages, conversation.history.messages);
+            let still_waiting = client
+                .call(
+                    "project.matter.get",
+                    json!({"workspaceId":scope,"matterId":id}),
+                )
+                .await;
+            assert_eq!(still_waiting["runs"][0]["hostStatus"], "waiting_agent");
+            assert_eq!(still_waiting["matter"]["waitingOn"], "parent_bot");
+        } else {
             let plan = peer_store::GoalStore::new(home.path())
                 .read_plan_snapshot(run["planId"].as_str().unwrap())
                 .unwrap()
@@ -2144,13 +2236,18 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            observed
-                .lock()
-                .await
-                .iter()
-                .any(|body| tool_output(body, "item-381-handoff").is_some())
+        let handoff_receipt = observed
+            .lock()
+            .await
+            .iter()
+            .filter_map(|body| tool_output(body, "item-381-handoff"))
+            .find(|receipt| receipt["matterId"] == id)
+            .expect("handoff receipt");
+        assert_eq!(
+            handoff_receipt["lifecycleState"], "working",
+            "{handoff_receipt}"
         );
+        assert!(handoff_receipt["waitingOn"].is_null(), "{handoff_receipt}");
     }
     if native.is_some() {
         drop(client);

@@ -772,7 +772,10 @@ impl MatterService {
                             "host_approval" | "worker_coordination" | "user_decision"
                         )
                     });
+                let owner_wait = doc["waiting"]["source"]["kind"] == "user_decision"
+                    && unresolved_decision(&doc);
                 if !doc["cancelSettling"].as_bool().unwrap_or_default()
+                    && !owner_wait
                     && (matches!(doc["status"].as_str(), Some("in_progress" | "pending"))
                         || owned_wait)
                 {

@@ -585,6 +585,21 @@ fn set_state(doc: &mut Value, state: Status, waiting: Option<&Waiting>) -> Resul
     Ok(())
 }
 
+fn worker_wait_run(doc: &Value) -> Option<&str> {
+    let source = &doc["waiting"]["source"];
+    (source["kind"] == "worker_coordination")
+        .then(|| source["ref"].as_str())
+        .flatten()
+}
+
+fn activate_run(doc: &mut Value, run: &str) -> Result<()> {
+    if doc["status"] != "waiting" || worker_wait_run(doc).is_some_and(|waiting| waiting != run) {
+        set_state(doc, Status::InProgress, None)?;
+    }
+    doc["activeRunId"] = json!(run);
+    Ok(())
+}
+
 fn current_versions(doc: &Value) -> MatterVersions {
     MatterVersions {
         revision: doc["revision"].as_u64().unwrap_or_default(),
