@@ -1853,12 +1853,6 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             "Credential scanner fixture",
         ],
     );
-    fs::write(home.path().join("llm-providers.json"), json!({
-        "version":2,
-        "channels":[{"id":"openai","name":"Fixture","provider":"openai","providerType":"openai",
-            "authMethod":"api_key","apiKeyConfigured":true,"enabled":true}],
-        "models":[{"id":"fixture-native","groupId":"openai","model":"mock-gpt","isDefault":true,"enabled":true}],
-    }).to_string()).unwrap();
     let (endpoint, observed, stop) = dossier_model(|body| {
         if let Some(matter) = live_matter_context(body) {
             let goal = matter["brief"]["goal"].as_str().or(matter["goal"].as_str()).unwrap_or_default();
@@ -1867,7 +1861,10 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             };
             let id = &matter["target"]["matterId"];
             let history = body["messages"].to_string();
-            if matter["runs"].as_array().is_none_or(Vec::is_empty) && !history.contains("Handoff now") && tool_output(body, "item-381-start").is_none() {
+            if matter["runs"].as_array().is_none_or(Vec::is_empty)
+                && history.contains(&format!("Start the {scenario} source Run."))
+                && tool_output(body, "item-381-start").is_none()
+            {
                 return call("item-381-start", "dispatch_matter_run", json!({
                     "matterId":id,"revision":matter["revision"],"run":{
                         "executionMode":"write","instruction":"Fail the source Run without reporting.",
@@ -1876,7 +1873,7 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
                     },
                 }));
             }
-            if history.contains("Handoff now")
+            if history.contains(&format!("Handoff {scenario} now."))
                 && matter["runs"].as_array().is_some_and(|runs| runs.len() == 1)
                 && tool_output(body, "item-381-handoff").is_none() {
                 return call("item-381-handoff", "matter_handoff_run", json!({
@@ -1885,7 +1882,7 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
                     "targetRuntime":{"instanceId":"fixture-matter-acp"},
                 }));
             }
-            if history.contains("Accept fixture result now")
+            if history.contains(&format!("Accept {scenario} fixture result now."))
                 && matter["status"] != "delivered" && matter["lifecycleState"] != "done"
                 && tool_output(body, "item-381-accept").is_none()
             {
@@ -1913,8 +1910,53 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
         }
         call("item-381-verifier-read", "read_file", json!({"path":"handoff-canary.txt"}))
     }).await;
-    let (mut client, handle) =
-        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    let native = std::env::var_os("PEER_ITEM_381_NATIVE_TEST_BINARY");
+    let (mut client, handle) = if let Some(binary) = &native {
+        use std::process::Stdio;
+
+        let mut child = tokio::process::Command::new(binary)
+            .args(["core", "--stdio"])
+            .env("HOME", home.path())
+            .env("PEER_AGENT_HOME", home.path())
+            .env(
+                "PEER_MODEL_BASE_URL",
+                endpoint.trim_end_matches("/chat/completions"),
+            )
+            .env("PEER_MODEL_ID", "mock-gpt")
+            .env("PEER_MODEL_API_KEY", "loopback-fixture")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (client, server) = tokio::io::duplex(512 * 1024);
+        let (mut read, mut write) = tokio::io::split(server);
+        let handle = tokio::spawn(async move {
+            let forward = async move {
+                tokio::io::copy(&mut read, &mut stdin).await?;
+                stdin.shutdown().await
+            };
+            let receive = async {
+                tokio::io::copy(&mut stdout, &mut write).await?;
+                write.shutdown().await
+            };
+            tokio::try_join!(forward, receive)?;
+            child.wait().await?.success().then_some(()).ok_or_else(|| {
+                std::io::Error::other("isolated peer-native host exited unsuccessfully")
+            })
+        });
+        (LiveTestClient::initialize(client).await, handle)
+    } else {
+        fs::write(home.path().join("llm-providers.json"), json!({
+            "version":2,
+            "channels":[{"id":"openai","name":"Fixture","provider":"openai","providerType":"openai",
+                "authMethod":"api_key","apiKeyConfigured":true,"enabled":true}],
+            "models":[{"id":"fixture-native","groupId":"openai","model":"mock-gpt","isDefault":true,"enabled":true}],
+        }).to_string()).unwrap();
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await
+    };
     let binary = binaries.path().join("fixture-matter-acp");
     fs::write(&binary, include_bytes!("../fixtures/matter-handoff-acp.py")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1942,7 +1984,7 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
         )
         .await;
     let service = peer_project_agent::matter::MatterService::new(home.path());
-    for scenario in ["explicit", "automatic", "blocked"] {
+    for scenario in ["blocked", "explicit", "automatic"] {
         let created = client
             .call(
                 "project.matter.create",
@@ -1956,7 +1998,7 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
         let id = created["matterId"].as_str().unwrap();
         let start = client.call("project.bot.submitInput", json!({
             "workspaceId":scope,"matterId":id,"inputId":format!("item-381-start-{scenario}"),
-            "surface":"desktop","text":"Start the source Run."
+            "surface":"desktop","text":format!("Start the {scenario} source Run.")
         })).await;
         assert_eq!(start["ok"], true, "{start}");
         let failed = wait_for_matter(&mut client, scope, id, |d| {
@@ -1966,18 +2008,24 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
         let old = failed["runs"][0]["sessionId"].as_str().unwrap();
         let handoff = client.call("project.bot.submitInput", json!({
             "workspaceId":scope,"matterId":id,"inputId":format!("item-381-resume-{scenario}"),
-            "surface":"desktop","text":"Handoff now."
+            "surface":"desktop","text":format!("Handoff {scenario} now.")
         })).await;
         assert_eq!(handoff["ok"], true, "{handoff}");
         let result = wait_for_matter(&mut client, scope, id, |d| {
             d["runs"][0]["sessionId"]
                 .as_str()
                 .is_some_and(|run| run != old)
-                && (d["runs"][0]["state"] == "settled"
+                && (matches!(d["runs"][0]["state"].as_str(), Some("settled" | "unknown"))
                     || d["runs"][0]["hostStatus"] == "waiting_agent")
         })
         .await;
         let run = &result["runs"][0];
+        assert_ne!(
+            run["state"],
+            "unknown",
+            "{}",
+            fs::read_to_string(binary.with_extension("error")).unwrap_or_default()
+        );
         let session = run["sessionId"].as_str().unwrap();
         assert_eq!(run["supersedesSessionId"], old, "{run}");
         let checkout = Path::new(run["deliveryBinding"]["worktreePath"].as_str().unwrap());
@@ -2028,7 +2076,7 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             assert_eq!(plan["delegationOrigin"]["independentVerifier"], "passed");
             let accept = client.call("project.bot.submitInput", json!({
                 "workspaceId":scope, "matterId":id, "inputId":format!("item-381-accept-{scenario}"),
-                "surface":"desktop", "text":"Accept fixture result now."
+                "surface":"desktop", "text":format!("Accept {scenario} fixture result now.")
             })).await;
             assert_eq!(accept["ok"], true, "{accept}");
             let delivered = wait_for_matter(&mut client, scope, id, |d| {
@@ -2052,6 +2100,15 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
                 .any(|body| tool_output(body, "item-381-handoff").is_some())
         );
     }
+    if native.is_some() {
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    } else {
+        handle.abort();
+    }
     stop.cancel();
-    handle.abort();
 }

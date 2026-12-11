@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createI18n } from '@peer-agent/i18n';
 import { normalizeBotMessage, visibleBotMessages } from './botConversationState.ts';
-import { matterFailureCopy } from './matterFailurePresentation.ts';
+import { matterFailureCopy, matterFailureReasonKeys, readMatterFailureDiagnostic } from './matterFailurePresentation.ts';
 
 test('distinguishes preflight, execution, verification, unknown and historical failures in both locales', () => {
   const zh = createI18n('zh-CN');
@@ -52,4 +52,32 @@ test('a worker denial remains localized after projecting the host receipt and de
   const detail = matterFailureCopy(createI18n('zh-CN'), { ...receipt, hostStatus: 'failed' });
   assert.match(detail.reason, /文件读取.*受保护/);
   assert.equal(detail.reason.split('permission_denied').length, 2);
+});
+
+test('each failure code is shown once in both languages, including projected delivery reasons', () => {
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const i18n = createI18n(locale);
+    const wrapped = (code: string) => locale === 'zh-CN' ? `（${code}）` : `(${code})`;
+    for (const failureCode of Object.keys(matterFailureReasonKeys)) {
+      const copy = matterFailureCopy(i18n, { failureCode });
+      assert.equal(copy.reason.split(wrapped(failureCode)).length, 2, `${locale} ${failureCode}`);
+    }
+    for (const deliveryReasonCode of Object.keys(matterFailureReasonKeys)
+      .filter(code => code.startsWith('matter_delivery_') && code !== 'matter_delivery_persist_failed')) {
+      const diagnostic = readMatterFailureDiagnostic({ deliveryReasonCode, deliveryReportBytes: 123 });
+      assert.equal(diagnostic.deliveryReportBytes, 123);
+      const receipt = normalizeBotMessage({
+        id: 'delivery-failure', role: 'assistant', kind: 'system_card', content: '',
+        cards: [{ cardId: 'delivery-failure', kind: 'matter_run_failure', matterId: 'm-12', number: 12,
+          title: 'Repair', transition: 'failed', failureStage: 'execution',
+          failureCode: 'matter_delivery_persist_failed', ...diagnostic }],
+      });
+      assert.ok(receipt);
+      const fact = visibleBotMessages([receipt])[0]?.cards[0]?.matterRunFailure;
+      assert.equal(fact?.deliveryReasonCode, deliveryReasonCode);
+      const copy = matterFailureCopy(i18n, fact);
+      assert.equal(copy.reason.split(wrapped(deliveryReasonCode)).length, 2, `${locale} ${deliveryReasonCode}`);
+      assert.doesNotMatch(copy.reason, /matter_delivery_persist_failed/);
+    }
+  }
 });

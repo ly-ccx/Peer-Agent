@@ -73,8 +73,9 @@ export function matterFailureCopy(
     : status === 'idle' ? 'idle' : 'blocked';
   const [title, fallback] = stageTitles[classified];
   const deliveryCode = safeCode(fact?.deliveryReasonCode);
-  const reasonCode = deliveryCode ?? safeCode(fact?.failureReasonCode) ?? code;
-  const displayedCode = deliveryCode ?? code;
+  const checkoutCode = safeCode(fact?.failureReasonCode);
+  const reasonCode = deliveryCode ?? checkoutCode ?? code;
+  const displayedCode = deliveryCode ?? code ?? checkoutCode;
   const key = reasonCode && Object.hasOwn(matterFailureReasonKeys, reasonCode)
     ? matterFailureReasonKeys[reasonCode as keyof typeof matterFailureReasonKeys] : fallback;
   const denial = fact?.workerDenial;

@@ -7,6 +7,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import traceback
 import urllib.request
 
 if sys.argv[1:] == ["--version"]:
@@ -15,6 +16,15 @@ if sys.argv[1:] == ["--version"]:
 
 mount = None
 cwd = pathlib.Path.cwd()
+
+def report_fixture_error(kind, error, frames):
+    # Keep diagnostics outside the checkout and omit HTTP request headers.
+    pathlib.Path(__file__).with_suffix(".error").write_text(
+        "".join(traceback.format_exception(kind, error, frames))
+    )
+
+
+sys.excepthook = report_fixture_error
 
 
 def emit(**message):
