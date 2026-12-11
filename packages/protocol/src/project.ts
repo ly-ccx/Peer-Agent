@@ -4,6 +4,7 @@
  */
 
 import type { BotInputDeliveryBlocker } from './bot-conversation-read.ts';
+import type { MatterRunFailure, MatterRunFailureReceipt } from './project-matter.ts';
 import type { ProjectModelPolicy } from './model-routing.ts';
 import type { PendingApprovalState, WorkSessionStatus } from './delegation.ts';
 import type { FollowUpProjection } from './task-overview.ts';
@@ -403,10 +404,15 @@ export interface BotRowState {
   readonly agentStatus?: 'idle' | 'thinking' | 'waiting_provider' | 'error';
 }
 
+export type BotPreviewCard =
+  | ({ readonly kind: 'matter_run_failure' } & Pick<MatterRunFailureReceipt, 'number' | 'title' | 'transition'> & Pick<MatterRunFailure, 'failureStage'>)
+  | { readonly kind: 'matter_delivery' };
+
 export interface BotListItem {
   readonly workspaceId: string;
   readonly profile: BotProfile;
   readonly preview: string;
+  readonly lastPreviewCard?: BotPreviewCard;
   readonly lastActiveAt: string;
   readonly state: BotRowState;
   readonly activeSessions?: readonly BotListSession[];
@@ -567,6 +573,7 @@ export interface BotListApproval {
 export interface BotListMessage {
   readonly role: 'user' | 'assistant';
   readonly text: string;
+  readonly previewCard?: BotPreviewCard;
   readonly at: string;
   /** silent replies stay in the conversation and do not raise the unread badge. */
   readonly countUnread?: boolean;
@@ -654,6 +661,7 @@ export function projectBotListItem(input: {
     workspaceId: input.profile.workspaceId,
     profile: input.profile,
     preview: lastMessage?.text ?? '',
+    ...(lastMessage?.previewCard ? { lastPreviewCard: lastMessage.previewCard } : {}),
     lastActiveAt: latestIso([
       lastMessage?.at,
       input.profile.updatedAt,

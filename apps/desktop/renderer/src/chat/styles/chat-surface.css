@@ -189,6 +189,13 @@
   white-space: pre-wrap;
 }
 
+.chat-msg-user .chat-msg-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .chat-msg-user .attachment-strip {
   margin-top: var(--space-2);
 }

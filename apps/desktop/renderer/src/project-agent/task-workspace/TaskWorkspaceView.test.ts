@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
+import type { WorkSessionFailure } from '@peer-agent/protocol';
 import { createI18n } from '@peer-agent/i18n';
 import { readDrawerSession } from '../state/drawerState.ts';
 import { frozenTaskModel } from './frozenTaskModel.ts';
@@ -74,7 +75,7 @@ const models = [
   { id: 'uuid-glm', groupId: 'glm-coding-plan-cn', model: 'glm-5.4', label: 'GLM-5.4' },
 ];
 function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', deliveryBinding?: object,
-  failure?: { code: string; message?: string },
+  failure?: WorkSessionFailure,
   extra?: {
     tab?: 'brief' | 'coordination' | 'verdict' | null;
     status?: string;
@@ -117,8 +118,8 @@ test('localizes a historical Git path failure while keeping its diagnostic in De
     ['en-US', 'Git query path does not exist or cannot be read', 'Diagnostics'],
   ] as const) {
     const markup = render(1, undefined, locale, undefined, failure);
-    assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
-    assert.ok(markup.includes(`class="bot-inspector-brief-text">${label}</p>`));
+    assert.match(markup, new RegExp(`class="bot-task-notice-text">[^<]*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^<]*</span>`));
+    assert.ok(markup.includes(`class="bot-inspector-brief-text">`) && markup.includes(label));
     assert.ok(markup.includes(`<summary>${diagnostics}</summary>`));
     assert.ok(markup.includes(`class="bot-inspector-code">${failure.code}</code>`));
     assert.ok(markup.includes(`class="bot-inspector-diagnostic">${failure.message}</p>`));
@@ -135,7 +136,7 @@ test('artifact_invalid explains the missing delivery report', () => {
       code: 'artifact_invalid',
       message: 'host detail',
     });
-    assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
+    assert.match(markup, new RegExp(`class="bot-task-notice-text">[^<]*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^<]*</span>`));
     assert.ok(markup.includes('host detail'));
   }
 });
@@ -146,12 +147,12 @@ test('unknown failure codes get a localized banner and preserve the original dia
     ['constructor', 'Original diagnostic message'],
   ]) {
     for (const [locale, label, diagnostics] of [
-      ['zh-CN', '子任务在完成确认前中断，请点击「详情」查看失败码与记录', '诊断信息'],
-      ['en-US', 'The delegated task ended before completion could be confirmed. Open Details for the failure code and diagnostic message.', 'Diagnostics'],
+      ['zh-CN', '执行未能完成，请查看执行记录。', '诊断信息'],
+      ['en-US', 'Execution did not complete. Open the run for details.', 'Diagnostics'],
     ] as const) {
       const markup = render(1, undefined, locale, undefined, { code, message });
-      assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
-      assert.ok(markup.includes(`class="bot-inspector-brief-text">${label}</p>`));
+      assert.match(markup, new RegExp(`class="bot-task-notice-text">[^<]*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^<]*</span>`));
+      assert.ok(markup.includes(`class="bot-inspector-brief-text">`) && markup.includes(label));
       assert.ok(markup.includes(`<summary>${diagnostics}</summary>`));
       assert.ok(markup.includes(`class="bot-inspector-code">${code}</code>`));
       assert.ok(markup.includes(`class="bot-inspector-diagnostic">${message}</p>`));
@@ -191,7 +192,7 @@ test('inspector disclosure summaries keep the chevron on the same line', () => {
   assert.match(css, /\.bot-inspector-section details > summary::-webkit-details-marker \{ display: none; \}/);
   assert.match(css, /\.bot-inspector-section details\[open\] > summary \.peer-icon \{ transform: rotate\(90deg\); \}/);
   const inspector = readFileSync(new URL('./TaskEvidenceInspector.tsx', import.meta.url), 'utf8');
-  assert.match(inspector, /<summary><PeerIcon name="chevronRight" size=\{13\} \/>\{isZh \? '诊断信息' : 'Diagnostics'\}<\/summary>/);
+  assert.match(inspector, /<summary><PeerIcon name="chevronRight" size=\{13\} \/>\{i18n\.t\('projectAgent\.matterFailure\.diagnostics'\)\}<\/summary>/);
   assert.match(inspector, /<summary><PeerIcon name="chevronRight" size=\{13\} \/>\{isZh \? '原始委派说明' : 'Original dispatch brief'\}<\/summary>/);
 });
 
@@ -277,4 +278,23 @@ test('the origin jump sits in the lineage row and still targets the originating 
   const source = readFileSync(new URL('./TaskWorkspaceView.tsx', import.meta.url), 'utf8');
   assert.match(source, /className="task-origin-jump"[\s\S]*onClick=\{handleBackFromScene\}/);
   assert.match(source, /onBackToBot\(originMessageId\)/);
+});
+
+test('the same structured startup failure is shown in the banner and inspector', () => {
+  const markup = render(1, undefined, 'zh-CN', undefined, {
+    code:'runtime_checkout_unverified', failureStage:'preflight', failureReasonCode:'lease_changed',
+    failureSummary:'The host execution lease expired or changed.',
+  });
+  const fact = '执行启动失败 · 宿主执行租约已过期或发生变化。（runtime_checkout_unverified）';
+  assert.ok(markup.includes(`class="bot-task-notice-text">${fact}</span>`));
+  assert.match(markup, /<h3>执行启动失败<\/h3><p class="bot-inspector-brief-text">宿主执行租约已过期或发生变化。/);
+  assert.doesNotMatch(markup, /子任务在完成确认前中断/);
+});
+
+test('an interrupted episode preserves the unknown outcome presentation', () => {
+  const markup = render(1, undefined, 'en-US', undefined, undefined, {
+    status:'awaiting_outcome', tab:'brief',
+  });
+  assert.match(markup, /The last run stopped before completion.*The execution outcome is unconfirmed/);
+  assert.match(markup, /execution_outcome_unknown/);
 });

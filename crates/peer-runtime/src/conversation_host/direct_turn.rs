@@ -491,6 +491,12 @@ impl DirectTurnToolExecutor<'_> {
         self.host.reserve_worker_checkout()
     }
 
+    /// Once handed to an external transport, a dropped executor cannot prove
+    /// whether work started. Normal completion still releases via finish().
+    pub fn retain_worker_checkout_on_drop(&mut self) {
+        self.host.retain_worker_checkout_on_drop();
+    }
+
     pub fn projection(&self) -> &RuntimeProjection {
         &self.host.projection
     }

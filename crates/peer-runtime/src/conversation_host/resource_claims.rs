@@ -139,6 +139,12 @@ impl Host<'_> {
         Ok(())
     }
 
+    pub(super) fn retain_worker_checkout_on_drop(&mut self) {
+        if let Some(worker) = &mut self.claims.worker {
+            worker.retained_on_drop = true;
+        }
+    }
+
     pub(super) fn release_worker_checkout(&mut self) -> Result<(), HostError> {
         if !self.claims.tools.is_empty() {
             let run = self

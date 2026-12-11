@@ -22,7 +22,7 @@ import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
 import { frozenTaskModel, type FrozenTaskModel } from './frozenTaskModel';
-import { formatFailureReason } from './taskFailureReason';
+import { taskFailure } from './taskFailureReason';
 import '../styles/bot-task-workspace.css';
 import '../styles/bot-touchbar.css';
 
@@ -427,6 +427,7 @@ function TaskWorkspace({
     anchorMessageId: originMessageId,
   };
 
+  const failure = taskFailure(i18n, session, matterRun);
   const verificationNotice = !verifying && session.verification?.outcome === 'failed'
     ? (session.verification.summary || (isZh ? '独立核验未通过，可展开核验查看详情或起草重跑请求。' : 'Independent verification failed.'))
     : '';
@@ -504,14 +505,14 @@ function TaskWorkspace({
           </div>
         ) : null}
 
-        {session.status === 'failed' && session.failure ? (
+        {failure ? (
           <div className="bot-task-notice" data-tone="danger" role="status">
             <PeerIcon name="warning" size={14} />
             <span className="bot-task-notice-text">
-              {formatFailureReason(session.failure.code, isZh)}
+              {failure.text}
             </span>
             <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('brief')}>
-              {isZh ? '详情' : 'Details'}
+              {i18n.t('projectAgent.matterFailure.details')}
             </button>
           </div>
         ) : verificationNotice ? (
@@ -625,6 +626,7 @@ function TaskWorkspace({
         overlay={overlayInspector}
         workspaceId={workspaceId}
         session={session}
+        matterRun={matterRun}
         model={model}
         reportState={taskReport.state}
         hasReadReport={Boolean(taskReport.detail)}

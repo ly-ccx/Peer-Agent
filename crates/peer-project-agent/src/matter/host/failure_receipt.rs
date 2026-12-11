@@ -77,10 +77,8 @@ impl MatterService {
             .or_else(|| run["sessionId"].as_str())
             .ok_or_else(invalid)?;
         let epoch = run["followUpEpoch"].as_u64().unwrap_or(0);
-        let receipt_id = format!(
-            "matter-run-failure-{}",
-            crate::sha256_json(&json!([scope, id, run_id, epoch, transition, target]))
-        );
+        let episode_key = crate::sha256_json(&json!([scope, id, run_id, epoch]));
+        let receipt_id = format!("matter-run-failure-{episode_key}");
         let failure = MatterRunFailureReceipt {
             matter_id: id.to_owned(),
             number: doc["number"].as_u64().ok_or_else(invalid)?,
@@ -94,13 +92,23 @@ impl MatterService {
         let mut card = json!(failure);
         card["cardId"] = json!(receipt_id);
         card["kind"] = json!("matter_run_failure");
-        let transition_key = crate::sha256_json(&json!([scope, id, run_id, epoch, transition]));
+        let legacy_keys = [
+            MatterFailureTransition::OutcomeUnknown,
+            MatterFailureTransition::Failed,
+            MatterFailureTransition::Blocked,
+        ]
+        .map(|transition| crate::sha256_json(&json!([scope, id, run_id, epoch, transition])));
         tx.enqueue_run_failure_receipt(
             id,
             &activity.activity_id,
-            &transition_key,
+            [
+                &episode_key,
+                &legacy_keys[0],
+                &legacy_keys[1],
+                &legacy_keys[2],
+            ],
             &json!({
-                "transitionKey":transition_key,
+                "transitionKey":episode_key,
                 "targetConversationId":target,
                 "receiptId":receipt_id,
                 "createdAt":activity.created_at,

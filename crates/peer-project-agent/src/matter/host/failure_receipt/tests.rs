@@ -155,6 +155,13 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
     );
 
     let successor = "handoff-successor";
+    let select_from = |operation| {
+        if operation == "cross-engine-handoff" {
+            "peer-builtin"
+        } else {
+            "offline-acp"
+        }
+    };
     for (operation, parent, failure) in [
         (
             "preflight-failure",
@@ -166,7 +173,9 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             handoff,
             Some(WorkerCheckoutFailure::LeaseChanged),
         ),
-        ("handoff-success", handoff, None),
+        ("dispatch-success", handoff, None),
+        ("same-engine-handoff", handoff, None),
+        ("cross-engine-handoff", handoff, None),
     ] {
         let receipt = service
             .dispatch_supervised(
@@ -183,7 +192,7 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
                     "instruction":"write the fixture", "doneMeans":["Fixture file exists"],
                     "specBody":"Offline worktree test", "workspaceMode":"worktree",
                     "isolation":"worktree", "baseRef":"refs/heads/main",
-                    "operationId":operation, "runtimeSpec":{"instanceId":"offline-acp"},
+                    "operationId":operation, "runtimeSpec":{"instanceId":select_from(operation)},
                 }),
             )
             .unwrap_or_else(|error| {
@@ -193,6 +202,30 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
                         .unwrap_or_default()
                 )
             });
+        let receipt = if operation.ends_with("-handoff") {
+            let old = receipt["sessionId"].as_str().unwrap();
+            let next = service
+                .handoff_supervised(
+                    host.supervisor(),
+                    &crate::matter::LiveDispatch {
+                        scope,
+                        workspace: &workspace,
+                        conversation_id: handoff,
+                        anchors: &["input-1".into()],
+                        holds_lease: true,
+                    },
+                    &json!({
+                        "matterId":receipt["matterId"], "operationId":format!("{operation}-next"),
+                        "brief":"write the fixture", "targetRuntime":{"instanceId":"offline-acp"},
+                    }),
+                )
+                .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
+            assert_ne!(next["sessionId"], old);
+            host.settle_worker_matter(scope);
+            next
+        } else {
+            receipt
+        };
         let matter = receipt["matterId"].as_str().unwrap();
         let session = receipt["runId"].as_str().unwrap();
         let plan = host
@@ -210,12 +243,32 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
         }
         let db =
             rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap();
-        let target = if failure == Some(WorkerCheckoutFailure::LeaseChanged) {
-            db.execute(
-                "UPDATE matter_run_leases SET heartbeat_at_ms=0 WHERE run_id=?1",
+        assert!(service.meta(matter, session)["leaseToken"].is_null());
+        let count: u64 = db
+            .query_row(
+                "SELECT count(*) FROM matter_run_leases WHERE run_id=?1",
                 [session],
+                |row| row.get(0),
             )
             .unwrap();
+        assert_eq!(count, 0, "{operation} queued without a lease");
+        let future = crate::parse_iso_ms(&now()).unwrap() + 120_000;
+        assert_eq!(
+            service
+                .reclaim_expired_runs_at(host.supervisor(), scope, future, &now())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            service.get(scope, matter, &DetailPage::default()).unwrap()["runs"][0]["state"],
+            "queued"
+        );
+        let target = if failure == Some(WorkerCheckoutFailure::LeaseChanged) {
+            // A v3-era eager lease left by an older host.
+            service
+                .store
+                .acquire_run_lease(scope, matter, session, 0)
+                .unwrap();
             let source = host
                 .conversations()
                 .read_execution_history(handoff)
@@ -320,14 +373,13 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
                 )
                 .unwrap();
             assert_eq!(lease, "released");
-            let resources =
-                rusqlite::Connection::open(home.join("project-runtime/execution-resources.sqlite"))
-                    .unwrap();
-            let claims: u64 = resources.query_row(
-                "SELECT count(*) FROM resource_owners WHERE json_extract(value,'$.owner.kind')='native_worker' AND instr(value,?1)>0",
-                [session], |row| row.get(0),
-            ).unwrap();
-            assert_eq!(claims, 0);
+            if home
+                .join("project-runtime/execution-resources.sqlite")
+                .is_file()
+            {
+                let resources = peer_store::ExecutionResourceStore::open_existing(&home).unwrap();
+                assert!(!resources.has_worker_checkout(scope, session).unwrap());
+            }
 
             assert!(service.wake_events(scope).unwrap().iter().any(|event| {
                 event["targetConversationId"] == matter
@@ -411,4 +463,83 @@ fn user_cancellation_does_not_create_a_failure_transition() {
         failure_transition(&json!({"state":"settled","hostStatus":"result_ready"})),
         None,
     );
+}
+
+#[test]
+fn failure_card_is_unique_per_run_and_epoch_even_across_transitions_and_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(workspace.path(), Some("Receipts"))
+        .unwrap();
+    let scope = &entry.workspace_id;
+    let main = profile.agent_conversation_id.as_deref().unwrap();
+    let service = MatterService::new(home.path());
+    let matter = service
+        .create_user(
+            scope,
+            "new",
+            Brief {
+                title: "Receipt identity".into(),
+                goal: "Verify epochs".into(),
+                constraints: vec![],
+                done_means: DoneMeans::Text("Receipts match".into()),
+            },
+        )
+        .unwrap();
+    let matter = matter_id(&matter.receipt).unwrap();
+    let plan = json!({"delegationOrigin":{"parentConversationId":main}});
+    let at = now();
+    service
+        .store
+        .write(scope, |tx| -> Result<()> {
+            let doc = tx.get(matter)?;
+            for (sequence, (session, epoch, state, status)) in [
+                ("run-a", 0, "unknown", "interrupted"),
+                ("run-a", 0, "settled", "failed"),
+                ("run-a", 1, "settled", "failed"),
+                ("run-b", 0, "settled", "failed"),
+                ("run-a", 1, "settled", "failed"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = format!("receipt-activity-{sequence}");
+                let run = json!({
+                    "sessionId":session,"followUpEpoch":epoch,
+                    "state":state,"hostStatus":status,
+                });
+                let mut activity = Activity {
+                    activity_id: id.clone(),
+                    seq: 0,
+                    kind: "status_changed".into(),
+                    actor_kind: "host".into(),
+                    body: String::new(),
+                    payload: run.clone(),
+                    operation_id: id,
+                    created_at: at.clone(),
+                };
+                tx.activity(matter, &mut activity)?;
+                service.enqueue_run_failure_receipt(tx, scope, &doc, &activity, &plan, &run)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    service.pump(host.supervisor(), scope, main).unwrap();
+    service.pump(host.supervisor(), scope, main).unwrap();
+    let messages = host
+        .conversations()
+        .read_execution_history(main)
+        .unwrap()
+        .history
+        .messages;
+    let failures: Vec<_> = messages
+        .iter()
+        .filter(|row| row["card"] == "matter_run_failure")
+        .collect();
+    assert_eq!(failures.len(), 3);
+    assert_eq!(failures[0]["cards"][0]["transition"], "outcome_unknown");
+    assert_eq!(failures[1]["cards"][0]["transition"], "failed");
+    assert_eq!(failures[2]["cards"][0]["transition"], "failed");
 }

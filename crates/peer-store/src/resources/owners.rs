@@ -533,6 +533,25 @@ fn find_conflict(
 }
 
 impl ExecutionResourceStore {
+    /// A reserved or retained Worker checkout is execution evidence even if
+    /// the runtime session has not yet been written back to its supervisor.
+    pub fn has_worker_checkout(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<bool, ResourceError> {
+        self.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM resource_owners
+                WHERE state!='released' AND json_extract(value,'$.owner.kind')='native_worker'
+                  AND json_extract(value,'$.owner.workspaceId')=?1
+                  AND json_extract(value,'$.owner.execution.conversationId')=?2)",
+                rusqlite::params![workspace_id, conversation_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn inspect_owned_resources(
         &self,
         requested: &[ExecutionResourceScope],

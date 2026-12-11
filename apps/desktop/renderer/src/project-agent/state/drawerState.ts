@@ -1,3 +1,4 @@
+import { readMatterFailureDiagnostic } from './matterFailurePresentation.ts';
 import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 /**
@@ -5,7 +6,7 @@ import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding } from '@peer-agent/protocol';
+import type { CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
 import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
@@ -82,7 +83,7 @@ export interface DrawerSession {
   readonly modelEffort?: ModelReasoningEffort;
   readonly summary: string;
   readonly workerOutput?: string;
-  readonly failure?: { readonly code: string; readonly message?: string; readonly at?: string };
+  readonly failure?: WorkSessionFailure;
   readonly evidenceRefs: readonly string[];
   readonly progress: string;
   readonly resourceBlocker?: ExecutionResourceBlocker;
@@ -522,7 +523,7 @@ function readString(value: unknown): string {
 function readSessionFailure(
   rawFailure: unknown,
   originError: unknown,
-): { readonly code: string; readonly message?: string; readonly at?: string } | undefined {
+): WorkSessionFailure | undefined {
   if (rawFailure && typeof rawFailure === 'object') {
     const rec = rawFailure as Record<string, unknown>;
     const code = readString(rec.code) || readString(originError);
@@ -533,6 +534,9 @@ function readSessionFailure(
         code,
         ...(message && message !== code ? { message } : {}),
         ...(at ? { at } : {}),
+        ...readMatterFailureDiagnostic(rec),
+        ...(typeof rec.failureSummary === 'string' && rec.failureSummary.trim()
+          ? { failureSummary: rec.failureSummary.trim().slice(0, 240) } : {}),
       };
     }
   }

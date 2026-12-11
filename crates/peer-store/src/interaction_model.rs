@@ -27,7 +27,7 @@ use window_groups::{CollapseRun, WindowScan, advance_run};
 
 const TAIL_BYTES: u64 = 1024 * 1024;
 const WINDOW_BYTES: usize = 256 * 1024;
-const MODEL_SCHEMA: u32 = 7;
+const MODEL_SCHEMA: u32 = 8;
 type ProjectRecord = fn(&Path, &str, Value) -> InteractionRecord;
 
 #[derive(Default)]
@@ -36,9 +36,17 @@ pub struct InteractionRecord {
     pub turn: Option<Value>,
     pub card_fact: Option<Value>,
     pub summary: bool,
+    pub directory_preview: bool,
     /// An eligible public record may share a display slot with its adjoining peers.
     pub window_group: Option<String>,
     pub window_break: bool,
+}
+
+#[derive(Default)]
+pub struct DirectoryInteractionFacts {
+    pub cards: Vec<Value>,
+    pub activity: Option<Value>,
+    pub preview: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -913,8 +921,8 @@ impl InteractionReader<'_> {
         Ok(found)
     }
 
-    pub fn directory_facts(&self) -> Result<(Vec<Value>, Option<Value>), StoreError> {
-        let (facts, latest) = match self.checked_model() {
+    pub fn directory_facts(&self) -> Result<DirectoryInteractionFacts, StoreError> {
+        let (facts, latest, preview) = match self.checked_model() {
             Ok((db, _)) => {
                 let mut stmt = db
                     .prepare("SELECT payload FROM card_facts ORDER BY seq")
@@ -936,12 +944,17 @@ impl InteractionReader<'_> {
                     .map_err(invalid)?
                     .map(|raw| decode(&raw))
                     .transpose()?;
-                (rows, latest)
+                let preview = db.query_row(
+                    "SELECT payload FROM visible WHERE directory_preview=1 ORDER BY seq DESC LIMIT 1",
+                    [], |r| r.get::<_, String>(0),
+                ).optional().map_err(invalid)?.map(|raw| decode(&raw)).transpose()?;
+                (rows, latest, preview)
             }
             Err(StoreError::ReadModelRebuilding) => {
                 let tail = self.tail()?;
                 let mut facts = Vec::new();
                 let mut latest = None;
+                let mut preview = None;
                 let mut run = None;
                 let mut first_public = true;
                 let mut partial = None;
@@ -962,6 +975,9 @@ impl InteractionReader<'_> {
                                 run.annotate(&mut message);
                             }
                         }
+                        if row.directory_preview {
+                            preview = Some(message.clone());
+                        }
                         if row.summary {
                             latest_partial = run
                                 .as_ref()
@@ -974,15 +990,19 @@ impl InteractionReader<'_> {
                         first_public = false;
                     }
                 }
-                if latest_partial {
+                if latest_partial || (preview.is_none() && !tail.complete) {
                     return Err(StoreError::ReadModelRebuilding);
                 }
-                (facts, latest)
+                (facts, latest, preview)
             }
             Err(e) => return Err(e),
         };
         self.check()?;
-        Ok((facts, latest))
+        Ok(DirectoryInteractionFacts {
+            cards: facts,
+            activity: latest,
+            preview,
+        })
     }
 
     pub fn card_facts(&self) -> Result<Vec<Value>, StoreError> {
@@ -1625,8 +1645,10 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
             "CREATE TABLE source(payload TEXT NOT NULL);
              CREATE TABLE visible(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
                payload TEXT NOT NULL, summary INTEGER NOT NULL, turn_id TEXT, offset INTEGER NOT NULL,
-               window_start INTEGER, window_payload TEXT, window_hidden INTEGER NOT NULL DEFAULT 0);
+               window_start INTEGER, window_payload TEXT, window_hidden INTEGER NOT NULL DEFAULT 0,
+               directory_preview INTEGER NOT NULL);
              CREATE INDEX summary_head ON visible(seq) WHERE summary=1;
+             CREATE INDEX preview_head ON visible(seq) WHERE directory_preview=1;
              CREATE INDEX visible_turn ON visible(turn_id);
              CREATE INDEX window_heads ON visible(seq) WHERE window_hidden=0;
              CREATE INDEX window_replacements ON visible(offset) WHERE window_payload IS NOT NULL;
@@ -1640,8 +1662,8 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
     let mut delta_safe = prefix.is_some();
     {
         let mut visible = tx
-            .prepare("INSERT INTO visible(seq,id,payload,summary,turn_id,offset,window_start,window_payload)
-                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")
+            .prepare("INSERT INTO visible(seq,id,payload,summary,turn_id,offset,window_start,window_payload,directory_preview)
+                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
             .map_err(invalid)?;
         let mut hide_head = tx
             .prepare("UPDATE visible SET window_hidden=1, window_payload=NULL WHERE seq=?1")
@@ -1694,6 +1716,7 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
                             start,
                             window_tail.as_ref().map(|run| run.first_seq),
                             window_payload,
+                            record.directory_preview,
                         ])
                         .map_err(invalid)?;
                 } else if record.window_break {
