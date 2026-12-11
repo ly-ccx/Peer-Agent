@@ -1,114 +1,292 @@
-import { useEffect, useRef, useState } from 'react';
-import type { Matter, MatterCollaborationEvent } from '@peer-agent/protocol';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { I18nRuntime } from '@peer-agent/i18n';
+import type { Matter, MatterActivity, MatterCollaborationEvent, MatterRun } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { MarkdownDocument } from '../../workbench/file-preview/MarkdownDocument';
 import { PeerIcon } from '../../ui/icons';
 import { isMatterLifecycleState } from '../state/matterDisplayState';
+import { MatterEvidence, MatterSettledEvidence, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
+import { MatterTime } from './MatterPrimitives';
 import {
   artifactEmptyCopy,
   artifactFailureCopy,
   diffArtifactPath,
   diffLinePrefix,
   diffLines,
-  diffSummaryReadable,
-  eventKindLabel,
-  eventRoleLabel,
+  foldMatterTimelineMilestones,
+  foldedStatusUpdatesLabel,
   formatBytes,
   matterDossierVisible,
   matterRevisionVisible,
   mergeMatterEvents,
-  mustFixItems,
   openTimelineArtifact,
   parseDiffDocument,
   readMatterArtifact,
   reportReadTarget,
+  resolveDossierTab,
   revisionOperationId,
   submitMatterRevision,
   type ArtifactText,
   type DiffFileView,
+  type DossierTab,
+  type FoldedTimelineEntry,
+  type TimelineMessageHint,
 } from './collaboration';
 
-type Tab = 'report' | 'diff' | 'timeline';
-type ReportSource = 'report' | 'spec';
+function settledTraceRun(found: MatterRun | undefined, target: Record<string, unknown>): MatterRun | undefined {
+  if (found?.sessionId) return found;
+  if (typeof target.sessionId !== 'string' || !target.sessionId) return undefined;
+  return {
+    sessionId: target.sessionId,
+    followUpEpoch: typeof target.followUpEpoch === 'number' ? target.followUpEpoch : 0,
+    role: typeof target.role === 'string' ? target.role : 'worker',
+    state: typeof target.state === 'string' ? target.state : 'settled',
+    ...(typeof target.planId === 'string' ? { planId: target.planId } : {}),
+  };
+}
 
-export function MatterDossier({ workspaceId, matter, isZh, dossier, diffPath, onRefresh, hideRevision = false }: {
+export function MatterDossier({
+  workspaceId,
+  matter,
+  isZh,
+  i18n,
+  botName,
+  dossier,
+  diffPath,
+  onRefresh,
+  hideRevision = false,
+  activities = [],
+  runs = [],
+  messages,
+  onRun,
+  onEvidence,
+  onQuote,
+  hasMoreActivities = false,
+  onLoadMoreActivities,
+  threadError,
+  hasPendingMessage = false,
+}: {
   workspaceId: string;
   matter: Matter;
   isZh: boolean;
-  dossier?: 'report' | 'spec' | 'diff' | 'timeline';
+  i18n?: I18nRuntime;
+  botName?: string;
+  dossier?: DossierTab;
   diffPath?: string;
   onRefresh: () => void;
   hideRevision?: boolean;
+  activities?: readonly MatterActivity[];
+  runs?: readonly MatterRun[];
+  messages?: ReadonlyMap<string, TimelineMessageHint>;
+  onRun?: (run: MatterRun) => void;
+  onEvidence?: OpenMatterEvidence;
+  onQuote?: (activity: MatterActivity) => void;
+  hasMoreActivities?: boolean;
+  onLoadMoreActivities?: () => void;
+  threadError?: string | null;
+  hasPendingMessage?: boolean;
 }) {
-  const [tab, setTab] = useState<Tab>(dossier === 'diff' ? 'diff' : dossier === 'timeline' ? 'timeline' : 'report');
-  const [source, setSource] = useState<ReportSource>(dossier === 'spec' ? 'spec' : 'report');
+  const hasDossier = matterDossierVisible(matter);
+  const [tab, setTab] = useState<DossierTab>(() => resolveDossierTab(dossier));
   const [filePath, setFilePath] = useState(diffPath && !diffPath.endsWith('diff.json') ? diffPath : '');
   const [diffDocument, setDiffDocument] = useState(diffPath?.endsWith('diff.json') ? diffPath : '');
   const [reportPath, setReportPath] = useState<string | undefined>();
+  const [events, setEvents] = useState<readonly MatterCollaborationEvent[]>([]);
+  const [eventsError, setEventsError] = useState('');
+  const seen = useRef(0);
+  const matterKey = useRef(matter.matterId);
+
   useEffect(() => {
     if (diffPath?.endsWith('diff.json')) setDiffDocument(diffPath);
     else if (diffPath) setFilePath(diffPath);
   }, [diffPath]);
+
   useEffect(() => {
     if (!dossier) return;
-    setTab(dossier === 'diff' ? 'diff' : dossier === 'timeline' ? 'timeline' : 'report');
-    if (dossier === 'spec' || dossier === 'report') {
-      setSource(dossier === 'spec' ? 'spec' : 'report');
-      setReportPath(undefined);
-    }
+    setTab(resolveDossierTab(dossier));
+    if (dossier === 'report' || dossier === 'spec') setReportPath(undefined);
   }, [dossier]);
+
+  useEffect(() => {
+    if (matterKey.current !== matter.matterId) {
+      matterKey.current = matter.matterId;
+      seen.current = 0;
+      setEvents([]);
+      setEventsError('');
+    }
+    if (!hasDossier) return;
+    let live = true;
+    const after = seen.current;
+    void clientApi.projectMatter({ method: 'events', workspaceId, matterId: matter.matterId, afterSeq: after, limit: 200 })
+      .then(result => {
+        if (!live) return;
+        if (!result.ok) { setEventsError(result.code); return; }
+        setEvents(current => mergeMatterEvents(after === 0 ? [] : current, result.events));
+        seen.current = result.latestSeq;
+        setEventsError('');
+      })
+      .catch(() => { if (live) setEventsError('MATTER_UNAVAILABLE'); });
+    return () => { live = false; };
+  }, [workspaceId, matter.matterId, matter.latestSeq, matter.revision, hasDossier]);
+
+  const timelineItems = useMemo(
+    () => foldMatterTimelineMilestones({
+      activities,
+      events: hasDossier ? events : [],
+      isZh,
+      botName,
+      messages,
+    }),
+    [activities, events, hasDossier, isZh, botName, messages],
+  );
+
   const lifecycle = isMatterLifecycleState(matter.lifecycleState) ? matter.lifecycleState : undefined;
   const terminal = lifecycle === 'done' || lifecycle === 'cancelled' || matter.status === 'delivered' || matter.status === 'cancelled';
-  if (!matterDossierVisible(matter)) return null;
-  return <section className="matter-dossier" aria-label={isZh ? '交付材料' : 'Delivery'}>
-    <div className="matter-dossier-tabs" role="tablist" aria-label={isZh ? '交付材料' : 'Delivery'}>
-      {([
-        ['report', isZh ? '完整报告' : 'Report'],
-        ['diff', isZh ? '代码改动' : 'Changes'],
-        ['timeline', isZh ? '协作时间线' : 'Timeline'],
-      ] as const).map(([id, label]) => <button key={id} type="button" role="tab" aria-selected={tab === id}
-        onClick={() => setTab(id)}>{label}</button>)}
+  const diffCount = matter.diffSummary?.filesChanged ?? 0;
+  const hasSpec = Boolean(matter.specArtifact?.relativePath);
+
+  function handleOpenArtifact(path: string) {
+    const opened = openTimelineArtifact(path);
+    setTab(opened.tab);
+    setReportPath(opened.reportPath);
+    if (opened.diffPath) setDiffDocument(opened.diffPath);
+  }
+
+  if (!hasDossier) {
+    return <section className="matter-frost-card matter-dossier matter-dossier-legacy" aria-label={isZh ? '动态' : 'Activity'}>
+      <div className="matter-dossier-legacy-head">
+        <h3>{isZh ? '动态' : 'Activity'}</h3>
+        <span className="matter-fold-summary">{timelineItems.length}</span>
+      </div>
+      <TimelinePane
+        workspaceId={workspaceId}
+        matterId={matter.matterId}
+        isZh={isZh}
+        i18n={i18n}
+        entries={timelineItems}
+        runs={runs}
+        error={eventsError}
+        onOpenArtifact={handleOpenArtifact}
+        onRun={onRun}
+        onEvidence={onEvidence}
+        onQuote={onQuote}
+        hasMoreActivities={hasMoreActivities}
+        onLoadMoreActivities={onLoadMoreActivities}
+        threadError={threadError}
+        hasPendingMessage={hasPendingMessage}
+      />
+    </section>;
+  }
+
+  return <section className="matter-frost-card matter-dossier" aria-label={isZh ? '交付材料' : 'Delivery'}>
+    <div className="matter-dossier-tabs" role="tablist" aria-label={isZh ? '任务材料' : 'Matter materials'}>
+      <button type="button" role="tab" aria-selected={tab === 'report'} data-dossier-tab="report"
+        onClick={() => { setTab('report'); setReportPath(undefined); }}>
+        <span>{isZh ? '报告' : 'Report'}</span>
+      </button>
+      <button type="button" role="tab" aria-selected={tab === 'spec'} data-dossier-tab="spec"
+        onClick={() => { setTab('spec'); setReportPath(undefined); }}>
+        <span>{isZh ? '规格' : 'Spec'}</span>
+      </button>
+      <button type="button" role="tab" aria-selected={tab === 'diff'} data-dossier-tab="diff"
+        onClick={() => setTab('diff')}>
+        <span>{isZh ? '改动' : 'Changes'}</span>
+        <span className="matter-seg-count">{diffCount}</span>
+      </button>
+      <button type="button" role="tab" aria-selected={tab === 'timeline'} data-dossier-tab="timeline"
+        onClick={() => setTab('timeline')}>
+        <span>{isZh ? '动态' : 'Activity'}</span>
+        <span className="matter-seg-count">{timelineItems.length}</span>
+      </button>
     </div>
-    {tab === 'report' ? <ReportPane workspaceId={workspaceId} matter={matter} isZh={isZh} source={source} reportPath={reportPath}
-      onSource={next => { setSource(next); setReportPath(undefined); }} /> : null}
+    {tab === 'report' || tab === 'spec' ? <DocumentPane
+      workspaceId={workspaceId}
+      matter={matter}
+      isZh={isZh}
+      kind={tab}
+      reportPath={tab === 'report' ? reportPath : undefined}
+      hasSpec={hasSpec}
+      onOpenSpec={() => { setTab('spec'); setReportPath(undefined); }}
+    /> : null}
     {tab === 'diff' ? <DiffPane workspaceId={workspaceId} matter={matter} isZh={isZh} documentPath={diffDocument} selected={filePath} onSelect={setFilePath} /> : null}
-    {tab === 'timeline' ? <TimelinePane workspaceId={workspaceId} matter={matter} isZh={isZh} onOpen={path => {
-      const opened = openTimelineArtifact(path);
-      setTab(opened.tab);
-      if (opened.source) setSource(opened.source);
-      setReportPath(opened.reportPath);
-      if (opened.diffPath) setDiffDocument(opened.diffPath);
-    }} /> : null}
+    {tab === 'timeline' ? <TimelinePane
+      workspaceId={workspaceId}
+      matterId={matter.matterId}
+      isZh={isZh}
+      i18n={i18n}
+      entries={timelineItems}
+      runs={runs}
+      error={eventsError}
+      onOpenArtifact={handleOpenArtifact}
+      onRun={onRun}
+      onEvidence={onEvidence}
+      onQuote={onQuote}
+      hasMoreActivities={hasMoreActivities}
+      onLoadMoreActivities={onLoadMoreActivities}
+      threadError={threadError}
+      hasPendingMessage={hasPendingMessage}
+    /> : null}
     {matterRevisionVisible(matter) && !hideRevision ? <MatterRevisionForm workspaceId={workspaceId} matterId={matter.matterId} revision={matter.revision}
       active={!terminal} isZh={isZh} onAccepted={onRefresh} /> : null}
   </section>;
 }
 
-function ReportPane({ workspaceId, matter, isZh, source, reportPath, onSource }: {
-  workspaceId: string; matter: Matter; isZh: boolean; source: ReportSource; reportPath?: string;
-  onSource: (source: ReportSource) => void;
+function DocumentPane({ workspaceId, matter, isZh, kind, reportPath, hasSpec, onOpenSpec }: {
+  workspaceId: string;
+  matter: Matter;
+  isZh: boolean;
+  kind: 'report' | 'spec';
+  reportPath?: string;
+  hasSpec: boolean;
+  onOpenSpec: () => void;
 }) {
   const target = reportReadTarget({
-    source, reportPath,
+    source: kind,
+    reportPath,
     specArtifact: matter.specArtifact,
     latestReportArtifact: matter.latestReportArtifact,
   });
   const path = 'read' in target ? target.read : '';
   const loaded = useArtifact(workspaceId, matter.matterId, path, matter.latestSeq, path.length > 0);
-  const kind = source === 'spec' ? 'spec' : 'report';
-  const failure = loaded?.error ? artifactFailureCopy(loaded.error, kind, isZh) : null;
-  return <div className="matter-dossier-pane">
-    <div className="matter-dossier-meta">
-      <div className="matter-source-switch" role="group" aria-label={isZh ? '报告来源' : 'Report source'}>
-        <button type="button" aria-pressed={source === 'report'} onClick={() => onSource('report')}>report.md</button>
-        <button type="button" aria-pressed={source === 'spec'} onClick={() => onSource('spec')}>{isZh ? '对照 spec.md' : 'Compare spec.md'}</button>
+  const notFound = loaded?.error ? artifactFailureCopy(loaded.error, kind, isZh) : null;
+  const empty = !path || Boolean(notFound);
+  const displayName = path ? (path.split('/').at(-1) || path) : (kind === 'spec' ? 'spec.md' : 'report.md');
+
+  if (empty) {
+    return <div className="matter-dossier-pane">
+      <div className="matter-doc-empty" role="status">
+        <div className="matter-doc-empty-badge" aria-hidden="true">
+          <PeerIcon name="fileText" size={15} />
+        </div>
+        <p className="matter-doc-empty-title">
+          {kind === 'report'
+            ? (isZh ? '尚未生成交付报告' : 'No delivery report yet')
+            : (isZh ? '暂无派单规格' : 'No specification yet')}
+        </p>
+        <p className="matter-doc-empty-sub">
+          {kind === 'report'
+            ? (isZh
+              ? <>执行完成后将自动呈现 <code>report.md</code> 结论{hasSpec ? '，当前可先查看派单规格。' : '。'}</>
+              : <>Once execution finishes, <code>report.md</code> will appear here{hasSpec ? '. You can inspect the spec meanwhile.' : '.'}</>)
+            : artifactEmptyCopy('spec', isZh)}
+        </p>
+        {kind === 'report' && hasSpec ? (
+          <button type="button" className="matter-doc-empty-cta" onClick={onOpenSpec}>
+            <span>{isZh ? '查看任务规格' : 'View task spec'}</span>
+            <PeerIcon name="chevronRight" size={11} />
+          </button>
+        ) : null}
       </div>
+    </div>;
+  }
+
+  return <div className="matter-dossier-pane">
+    <div className="matter-doc-head">
+      <code>{displayName}</code>
       {loaded?.totalBytes ? <span>{formatBytes(loaded.totalBytes)}</span> : null}
     </div>
     <div className="matter-report-doc" data-matter-report-doc>
-      {!path ? <p role="status">{artifactEmptyCopy(kind, isZh)}</p>
-        : failure ? <p role="status">{failure}</p>
-        : loaded?.error ? <p role="status">{isZh ? '这份材料暂时读不出来。' : 'This document could not be read.'} ({loaded.error})</p>
+      {loaded?.error ? <p role="status">{isZh ? '这份材料暂时读不出来。' : 'This document could not be read.'} ({loaded.error})</p>
         : loaded ? <MarkdownDocument isZh={isZh} content={loaded.text} emptyLabel={isZh ? '文档为空。' : 'The document is empty.'}
           copyLabel={isZh ? '复制' : 'Copy'} copiedLabel={isZh ? '已复制' : 'Copied'} /> : null}
     </div>
@@ -124,17 +302,25 @@ function DiffPane({ workspaceId, matter, isZh, documentPath, selected, onSelect 
   const path = diffArtifactPath({ explicitPath: documentPath, latestDiffArtifact: matter.latestDiffArtifact }) ?? '';
   const loaded = useArtifact(workspaceId, matter.matterId, path, matter.latestSeq, path.length > 0);
   const failure = loaded?.error ? artifactFailureCopy(loaded.error, 'diff', isZh) : null;
-  if (!path) {
-    const note = diffSummaryReadable(matter.diffSummary)
-      ? (isZh ? '这次没有可逐文件展开的代码改动。' : 'There is no file-level diff to open.')
-      : artifactEmptyCopy('diff', isZh);
-    return <div className="matter-dossier-pane"><p className="matter-diff-note" role="status">{note}</p></div>;
-  }
-  if (failure) return <div className="matter-dossier-pane"><p className="matter-diff-note" role="status">{failure}</p></div>;
   const parsed = loaded?.text ? parseDiffDocument(loaded.text) : null;
   const summary = matter.diffSummary;
   const quiet = summary && summary.diffStatus !== 'ready' && summary.diffStatus !== 'ok';
   const file = parsed?.files.find(item => item.path === selected) ?? parsed?.files[0];
+
+  if (!path || failure || (parsed && parsed.files.length === 0)) {
+    return <div className="matter-dossier-pane">
+      <div className="matter-doc-empty" role="status">
+        <div className="matter-doc-empty-badge" aria-hidden="true">
+          <PeerIcon name="gitBranch" size={15} />
+        </div>
+        <p className="matter-doc-empty-title">{isZh ? '暂无代码改动' : 'No code changes yet'}</p>
+        <p className="matter-doc-empty-sub">
+          {isZh ? '本次执行未产生可展示的 Git 文件级 diff。' : 'This run produced no file-level Git diff to display.'}
+        </p>
+      </div>
+    </div>;
+  }
+
   return <div className="matter-dossier-pane">
     {quiet ? <p className="matter-diff-note" role="status">{isZh ? '这次没有可展示的代码改动。' : 'This run has no code diff to show.'}</p> : null}
     {parsed?.truncated || summary?.truncated ? <p className="matter-diff-note" role="status">{isZh ? '改动较大，已展示摘要与主要片段。' : 'The change is large. This is the summary and the main excerpts.'}</p> : null}
@@ -155,7 +341,7 @@ function DiffPane({ workspaceId, matter, isZh, documentPath, selected, onSelect 
 }
 
 function DiffBody({ file, isZh }: { file?: DiffFileView; isZh: boolean }) {
-  if (!file) return <p className="matter-diff-note">{isZh ? '还没有文件级改动。' : 'No file changes yet.'}</p>;
+  if (!file) return null;
   const lines = file.patch ? diffLines(file.patch) : [];
   return <div className="matter-diff-view" data-matter-diff-view>
     <header><code>{file.path}</code></header>
@@ -164,41 +350,113 @@ function DiffBody({ file, isZh }: { file?: DiffFileView; isZh: boolean }) {
   </div>;
 }
 
-function TimelinePane({ workspaceId, matter, isZh, onOpen }: {
-  workspaceId: string; matter: Matter; isZh: boolean;
-  onOpen: (path: string) => void;
+function TimelinePane({
+  workspaceId,
+  matterId,
+  isZh,
+  i18n,
+  entries,
+  runs,
+  error,
+  onOpenArtifact,
+  onRun,
+  onEvidence,
+  onQuote,
+  hasMoreActivities,
+  onLoadMoreActivities,
+  threadError,
+  hasPendingMessage,
+}: {
+  workspaceId: string;
+  matterId: string;
+  isZh: boolean;
+  i18n?: I18nRuntime;
+  entries: readonly FoldedTimelineEntry[];
+  runs: readonly MatterRun[];
+  error: string;
+  onOpenArtifact: (path: string) => void;
+  onRun?: (run: MatterRun) => void;
+  onEvidence?: OpenMatterEvidence;
+  onQuote?: (activity: MatterActivity) => void;
+  hasMoreActivities: boolean;
+  onLoadMoreActivities?: () => void;
+  threadError?: string | null;
+  hasPendingMessage: boolean;
 }) {
-  const [events, setEvents] = useState<readonly MatterCollaborationEvent[]>([]);
-  const [error, setError] = useState('');
-  const seen = useRef(0);
-  useEffect(() => {
-    let live = true;
-    const after = seen.current;
-    void clientApi.projectMatter({ method: 'events', workspaceId, matterId: matter.matterId, afterSeq: after, limit: 200 })
-      .then(result => {
-        if (!live) return;
-        if (!result.ok) { setError(result.code); return; }
-        setEvents(current => mergeMatterEvents(after === 0 ? [] : current, result.events));
-        seen.current = result.latestSeq;
-        setError('');
-      })
-      .catch(() => { if (live) setError('MATTER_UNAVAILABLE'); });
-    return () => { live = false; };
-  }, [workspaceId, matter.matterId, matter.latestSeq, matter.revision]);
   return <div className="matter-dossier-pane" data-matter-timeline>
-    {error ? <p role="status">{isZh ? '时间线暂时读不出来。' : 'The timeline could not be read.'} ({error})</p> : null}
-    <ol className="matter-timeline">{events.map(event => <li key={event.eventId || event.seq}>
-      <header>
-        <span className="matter-role">{eventRoleLabel(event.authorRole, isZh)}</span>
-        <strong>{eventKindLabel(event.kind, isZh)}</strong>
-        <time dateTime={event.createdAt}>{event.createdAt ? new Date(event.createdAt).toLocaleString(isZh ? 'zh-CN' : 'en') : ''}</time>
-      </header>
-      {event.body ? <p>{event.body}</p> : null}
-      {mustFixItems(event).length ? <ul>{mustFixItems(event).map(item => <li key={item}>{item}</li>)}</ul> : null}
-      {event.artifactPath ? <button type="button" className="matter-report-chip" onClick={() => onOpen(event.artifactPath!)}>
-        <PeerIcon name="fileText" size={12} /><span className="matter-report-chip-name">{event.artifactPath.split('/').at(-1)}</span>
-      </button> : null}
-    </li>)}</ol>
+    {error ? <p className="matter-diff-note" role="status">{isZh ? '时间线暂时读不出来。' : 'The timeline could not be read.'} ({error})</p> : null}
+    {entries.length === 0 && !error ? (
+      <div className="matter-doc-empty" role="status">
+        <div className="matter-doc-empty-badge" aria-hidden="true">
+          <PeerIcon name="clock" size={15} />
+        </div>
+        <p className="matter-doc-empty-title">{isZh ? '暂无动态记录' : 'No activity yet'}</p>
+        <p className="matter-doc-empty-sub">{isZh ? '任务书开始推进后，关键进展与状态同步会显示在这里。' : 'Milestones and status updates will appear here once work starts.'}</p>
+      </div>
+    ) : (
+      <ol className="matter-ledger-feed matter-timeline-list">
+        {entries.map(entry => {
+          const payload = entry.activity?.payload ?? entry.event?.payload ?? {};
+          const target = typeof payload.run === 'object' && payload.run ? payload.run as Record<string, unknown> : payload;
+          const run = runs.find(candidate => candidate.sessionId === target.sessionId && candidate.followUpEpoch === target.followUpEpoch);
+          const task = run && typeof target.planId === 'string'
+            ? { sessionId: run.sessionId, planId: target.planId, followUpEpoch: run.followUpEpoch }
+            : matterEvidenceTask(run);
+          const settledRun = entry.kind === 'run_settled' ? settledTraceRun(run, target) : undefined;
+          const foldNote = foldedStatusUpdatesLabel(entry.foldedCount, isZh);
+
+          return <li key={entry.id} data-tone={entry.tone} data-matter-seq={entry.activity?.seq ?? entry.seq}>
+            <div className="matter-tl-head">
+              <span className="matter-tl-heading">
+                <span className="matter-tl-title">{entry.title}</span>
+                {entry.actor ? <span className="matter-tl-actor">· {entry.actor}</span> : null}
+              </span>
+              <span className="matter-tl-time"><MatterTime value={entry.createdAt} isZh={isZh} /></span>
+            </div>
+            {entry.body ? <p className="matter-tl-body">{entry.body}</p> : null}
+            {foldNote ? <span className="matter-tl-fold-note" data-folded-count={entry.foldedCount}>{foldNote}</span> : null}
+            {entry.mustFix.length > 0 ? <ul className="matter-tl-fixes">{entry.mustFix.map(item => <li key={item}>{item}</li>)}</ul> : null}
+            {entry.artifactPath ? <button type="button" className="matter-report-chip" onClick={() => onOpenArtifact(entry.artifactPath!)}>
+              <PeerIcon name="fileText" size={12} />
+              <span className="matter-report-chip-name">{entry.artifactPath.split('/').at(-1)}</span>
+            </button> : null}
+            {i18n && onEvidence ? (
+              entry.kind === 'run_settled' ? (
+                <MatterSettledEvidence
+                  i18n={i18n}
+                  owner={entry.title}
+                  refs={entry.evidenceRefs}
+                  traceLabel={i18n.t('projectAgent.matter.viewExecutionTrace')}
+                  onTrace={settledRun && onRun ? () => onRun(settledRun) : undefined}
+                  onOpen={ref => onEvidence(ref, entry.turnId, task)}
+                  context={{ workspaceId, matterId, turnId: entry.turnId, task }}
+                />
+              ) : entry.evidenceRefs.length > 0 ? (
+                <MatterEvidence
+                  i18n={i18n}
+                  owner={entry.title}
+                  refs={entry.evidenceRefs}
+                  onOpen={ref => onEvidence(ref, entry.turnId, task)}
+                  context={{ workspaceId, matterId, turnId: entry.turnId, task }}
+                />
+              ) : null
+            ) : null}
+            {entry.activity?.body && onQuote ? (
+              <button type="button" className="matter-text-button" onClick={() => onQuote(entry.activity!)}>
+                {isZh ? '引用' : 'Quote'}
+              </button>
+            ) : null}
+          </li>;
+        })}
+      </ol>
+    )}
+    {hasMoreActivities && onLoadMoreActivities ? (
+      <button className="matter-text-button" type="button" onClick={onLoadMoreActivities}>
+        {isZh ? '加载更多进展' : 'Load more milestones'}
+      </button>
+    ) : null}
+    {threadError ? <p className="matter-diff-note" role="status">{isZh ? '线程历史不可读取' : 'Thread history unavailable'} ({threadError})</p> : null}
+    {hasPendingMessage && i18n ? <p className="matter-diff-note" role="status">{i18n.t('projectAgent.chat.receivedWaiting')}</p> : null}
   </div>;
 }
 

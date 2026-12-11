@@ -5,6 +5,8 @@ import {
   artifactFailureCopy,
   canQuickCancelMatter,
   diffArtifactPath,
+  foldMatterTimelineMilestones,
+  foldedStatusUpdatesLabel,
   matterCancelConfirmCopy,
   matterCancelReason,
   matterDossierVisible,
@@ -17,7 +19,9 @@ import {
   parseDiffDocument,
   readMatterArtifact,
   reportReadTarget,
+  resolveDossierTab,
   resolveReportPath,
+  statusChangeSummary,
   submitMatterRevision,
   type RevisionDraft,
 } from './collaboration.ts';
@@ -105,6 +109,11 @@ test('a timeline chip opens a historical report until the source switch returns 
     source: 'spec', reportPath: 'runs/run-1/report.v1.md', latestReport: 'report.md', spec: 'spec.md',
   }), 'spec.md');
   assert.equal(openTimelineArtifact('diff.json').tab, 'diff');
+  assert.deepEqual(openTimelineArtifact('spec.md'), { tab: 'spec', source: 'spec' });
+  assert.equal(resolveDossierTab(undefined), 'report');
+  assert.equal(resolveDossierTab('spec'), 'spec');
+  assert.equal(resolveDossierTab('diff'), 'diff');
+  assert.equal(resolveDossierTab('timeline'), 'timeline');
 });
 
 test('diff.json without a ready status is not presented as zero changes', () => {
@@ -149,4 +158,100 @@ test('cancel and force close never require typed text', () => {
   assert.equal(artifactFailureCopy('ARTIFACT_NOT_FOUND', 'report', true), empty);
   assert.equal(empty.includes('NOT_FOUND'), false);
   assert.equal(artifactFailureCopy('DENIED', 'report', true), null);
+});
+
+test('foldMatterTimelineMilestones folds 4 consecutive blank status_changed rows and preserves meaningful events', () => {
+  const activities = [
+    {
+      activityId: 'act-created', seq: 1, kind: 'created', actorKind: 'user', body: '',
+      payload: {}, createdAt: '2026-12-10T00:20:00.000Z',
+    },
+    {
+      activityId: 'act-status-1', seq: 2, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: {}, createdAt: '2026-12-10T00:21:00.000Z',
+    },
+    {
+      activityId: 'act-status-2', seq: 3, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: {}, createdAt: '2026-12-10T00:21:05.000Z',
+    },
+    {
+      activityId: 'act-status-3', seq: 4, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: {}, createdAt: '2026-12-10T00:21:10.000Z',
+    },
+    {
+      activityId: 'act-status-4', seq: 5, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: {}, createdAt: '2026-12-10T00:21:15.000Z',
+    },
+  ];
+  const folded = foldMatterTimelineMilestones({ activities, events: [], isZh: true, botName: 'peer-dev' });
+  assert.equal(folded.length, 2);
+  assert.equal(folded[0]?.kind, 'status_changed');
+  assert.equal(folded[0]?.foldedCount, 3);
+  assert.equal(foldedStatusUpdatesLabel(folded[0]!.foldedCount, true), '已合并 3 条重复状态同步');
+  assert.equal(foldedStatusUpdatesLabel(folded[0]!.foldedCount, false), '3 repeated status updates folded');
+  assert.equal(foldedStatusUpdatesLabel(1, false), '1 repeated status update folded');
+  assert.equal(folded[1]?.kind, 'created');
+});
+
+test('foldMatterTimelineMilestones keeps status transition info, bodies, evidence refs and dedupes collaboration events', () => {
+  assert.equal(statusChangeSummary({ from: 'in_progress', to: 'failed' }, true), '推进中 → 执行失败');
+  assert.equal(statusChangeSummary({ from: 'in_progress', to: 'failed', reason: '策略拦截' }, true), '推进中 → 执行失败 · 策略拦截');
+  assert.equal(statusChangeSummary({ from: 'working', to: 'blocked' }, false), 'In progress → Blocked');
+
+  const activities = [
+    {
+      activityId: 'act-created', seq: 1, kind: 'created', actorKind: 'user', body: '',
+      payload: {}, createdAt: '2026-12-10T00:20:00.000Z',
+    },
+    {
+      activityId: 'ev-run', seq: 2, kind: 'worker_coordination', actorKind: 'main_bot',
+      body: '已在 Peer-Agent 创建独立 worktree 并写入 spec.md。',
+      payload: { eventId: 'ev-run' }, createdAt: '2026-12-10T00:21:00.000Z',
+    },
+    {
+      activityId: 'act-transition', seq: 3, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: { from: 'in_progress', to: 'failed' }, createdAt: '2026-12-10T00:22:00.000Z',
+    },
+    {
+      activityId: 'act-evidence', seq: 4, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: { evidenceRefs: ['docs/verification.md'] }, createdAt: '2026-12-10T00:22:10.000Z',
+    },
+    {
+      activityId: 'act-body', seq: 5, kind: 'status_changed', actorKind: 'host', body: '工作树写入被策略拦截',
+      payload: {}, createdAt: '2026-12-10T00:22:20.000Z',
+    },
+    {
+      activityId: 'act-settled', seq: 6, kind: 'run_settled', actorKind: 'host', body: '',
+      payload: { state: 'failed' }, createdAt: '2026-12-10T00:22:30.000Z',
+    },
+  ];
+  const events = [
+    {
+      seq: 1, eventId: 'ev-run', kind: 'run_started', authorRole: 'parent_bot',
+      body: '已在 Peer-Agent 创建独立 worktree 并写入 spec.md。',
+      artifactPath: 'spec.md',
+      createdAt: '2026-12-10T00:21:00.000Z',
+    },
+  ];
+
+  const merged = foldMatterTimelineMilestones({ activities, events, isZh: true, botName: 'peer-dev' });
+  // ev-run is deduplicated into the collaboration event (preserving artifactPath and botName)
+  assert.equal(merged.length, 6);
+  const runEvent = merged.find(item => item.event?.eventId === 'ev-run');
+  assert.ok(runEvent);
+  assert.equal(runEvent?.source, 'event');
+  assert.equal(runEvent?.actor, 'peer-dev');
+  assert.equal(runEvent?.artifactPath, 'spec.md');
+  assert.ok(runEvent?.activity, 'retains linked activity for quoting');
+
+  // status_changed with transition summary, evidenceRefs, and body are all preserved (not folded)
+  const transition = merged.find(item => item.activity?.activityId === 'act-transition');
+  assert.equal(transition?.body, '推进中 → 执行失败');
+  assert.equal(transition?.tone, 'highlight');
+  const withEvidence = merged.find(item => item.activity?.activityId === 'act-evidence');
+  assert.deepEqual(withEvidence?.evidenceRefs, ['docs/verification.md']);
+  const withBody = merged.find(item => item.activity?.activityId === 'act-body');
+  assert.equal(withBody?.body, '工作树写入被策略拦截');
+  assert.ok(merged.some(item => item.kind === 'run_settled'));
+  assert.ok(merged.some(item => item.kind === 'created'));
 });
