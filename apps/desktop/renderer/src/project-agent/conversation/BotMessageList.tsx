@@ -21,6 +21,7 @@ import { ReplyBubble } from './ReplyBubble';
 import { UserBubble } from './UserBubble';
 import { ConversationRow as ConversationRowView } from './ConversationRow';
 import { conversationRowKey, useConversationWindow } from './useConversationWindow';
+import { showConversationLatest } from '../state/conversationWindow';
 import { ContinuousReply } from './ContinuousReply';
 import { conversationRowShowsAuthor, replyRowContains, replyRowRunning, replyRowMood, type BotConversationViewRow } from '../state/botReplyContinuity';
 import { isActivityRunning } from '../state/botActivityState';
@@ -341,7 +342,7 @@ export function BotMessageList({
       ) : null}
       <div className="bot-thread-tail" ref={scroll.tailRef}>{trailing}</div>
     </div>
-    {!scroll.following ? <button type="button" className="bot-thread-latest" aria-label={i18n.t('projectAgent.chat.latest')} title={i18n.t('projectAgent.chat.latest')} onClick={scroll.followLatest}><PeerIcon name="chevronDown" size={18} /></button> : null}
+    {showConversationLatest(detached, scroll.following, scroll.canScrollDown) ? <button type="button" className="bot-thread-latest" aria-label={i18n.t('projectAgent.chat.latest')} title={i18n.t('projectAgent.chat.latest')} onClick={scroll.followLatest}><PeerIcon name="chevronDown" size={18} /></button> : null}
     </div>
   );
 }

@@ -84,6 +84,7 @@ export interface BotChatMeta {
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly runtimeContextUsage?: RuntimeContextUsage;
   readonly workId?: string;
+  readonly collapsedDuplicates?: { readonly count: number; readonly firstId: string };
   readonly diagnosticTiming?: { readonly startedAt?: string; readonly durationMs?: number; readonly outcome?: 'yielded' | 'stopped' | 'error' };
   readonly traceSummary?: import('@peer-agent/protocol').ReplyTraceSummary;
   readonly workTrace?: import('@peer-agent/protocol').WorkReplyTrace;
@@ -761,6 +762,10 @@ function readRuntimeContextUsage(value: unknown): RuntimeContextUsage | undefine
 function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   const hasMeta = raw.meta !== null && typeof raw.meta === 'object' && !Array.isArray(raw.meta);
   const record = hasMeta ? raw.meta as Record<string, unknown> : {};
+  const duplicates = record.collapsedDuplicates as { count?: unknown; firstId?: unknown } | undefined;
+  const collapsedDuplicates = typeof duplicates?.count === 'number' && Number.isSafeInteger(duplicates.count)
+    && duplicates.count > 1 && typeof duplicates.firstId === 'string' && duplicates.firstId
+    ? { count: duplicates.count, firstId: duplicates.firstId } : undefined;
   const surfacing = readString(record.surfacing);
   const separatorLabel = readString(record.separatorLabel);
   const pageArtifacts = readPageArtifacts(record.pageArtifacts);
@@ -777,6 +782,7 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   return {
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
     ...(runtimeContextUsage ? { runtimeContextUsage } : {}),
+    ...(collapsedDuplicates ? { collapsedDuplicates } : {}),
     replyTo: readStringList(record.replyTo),
     ...(readString(record.workId) ? { workId: readString(record.workId) } : {}),
     ...(startedAt || durationMs !== undefined || outcome ? { diagnosticTiming: {

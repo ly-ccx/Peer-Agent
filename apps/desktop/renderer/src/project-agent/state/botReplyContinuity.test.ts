@@ -24,6 +24,21 @@ const userRow = (rows: ReturnType<typeof continuousReplyRows>, id: string) => {
   return input;
 };
 const replies = (rows: ReturnType<typeof continuousReplyRows>) => rows.filter((r): r is BotReplyRow => r.type === 'reply');
+
+test('a folded host report leaves the real failure and later reply visible', () => {
+  const report = (id: string, extra: Record<string, unknown>) => message(id, 'system_card', {
+    turnId: id, replyTo: [user.id], cards: [{ cardId: id, kind: 'agent_unavailable' }], ...extra,
+  });
+  const realFailure = report('denial', { turnKind: 'user', meta: { errorCode: 'acp_permission_interrupted' } });
+  const hostReport = report('fallback-5652', { meta: {
+    errorCode: 'BACKGROUND_VERSION_CHANGED', collapsedDuplicates: { count: 5652, firstId: 'fallback-1' },
+  } });
+  const delivered = message('successful-reply', 'agent_reply', { replyTo: [user.id], content: 'Completed.' });
+  const messages = [user, realFailure, hostReport, delivered];
+  const visible = continuousReplyRows(conversationRows(messages), messages, [], []);
+  assert.deepEqual(replies(visible).map(reply => reply.message?.id), ['denial', 'successful-reply']);
+  assert.equal(userRow(visible, hostReport.id).message.meta.collapsedDuplicates?.count, 5652);
+});
 test('related details point to the same reply ID as the footer even when that reply has a different turn ID', () => {
   const stopped = message('stopped-message', 'system_card', { turnId: 'stopped-turn' });
   const turn = message('final-turn', 'agent_turn');

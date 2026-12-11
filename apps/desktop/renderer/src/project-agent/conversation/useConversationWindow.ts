@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { replyRowContains, type BotConversationViewRow } from '../state/botReplyContinuity';
-import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationRenderWindow, restoreConversationOffset, includeFocusedConversationRow } from '../state/conversationWindow';
+import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationRenderWindow, restoreConversationOffset, includeFocusedConversationRow, hasConversationScrollBelow } from '../state/conversationWindow';
 import { conversationReadingMemory, type ReadingAnchor } from '../state/conversationReadingMemory';
 import { resolveThreadFollowAfterScroll } from '../../chat/state/threadScrollPolicy';
 import { createStreamingScrollScheduler } from '../../chat/state/streamingScrollScheduler';
@@ -59,6 +59,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     ? restoreConversationOffset(keys, offsets, reading.current, initial.current?.origin) ?? initial.current?.top ?? 0
     : initial.current?.top ?? 0);
   const [height, setHeight] = useState(initial.current?.viewportHeight ?? 0);
+  const [canScrollDown, setCanScrollDown] = useState(false);
   const [following, setFollowing] = useState(pinned.current), [restoreStatus, setRestoreStatus] = useState<'none' | 'loading' | 'more' | 'missing'>('none');
   const [referenceStatus, setReferenceStatus] = useState<'none' | 'loading' | 'missing'>('none');
   const origin = () => {
@@ -124,6 +125,9 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     lastTop.current = value;
     setTop(current => Math.abs(current - value) < 0.5 ? current : value);
   };
+  const measureScrollRange = (node: HTMLDivElement | null) => {
+    setCanScrollDown(isVisibleScroller(node) && hasConversationScrollBelow(node));
+  };
   const persist = () => {
     if (!latest.current.ready || !keys.length || pendingRestore.current || latest.current.canRememberReading?.() === false) return;
     const node = scrollerRef.current;
@@ -165,6 +169,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     const node = scrollerRef.current;
     if (isVisibleScroller(node)) { node.scrollTop = node.scrollHeight; updateTop(node.scrollTop); }
     else if (node) hidden.current = true;
+    measureScrollRange(node);
     persist();
   };
   const schedulerCallbacks = useRef({ follow: () => {}, refresh: () => {}, readGesture: () => {} });
@@ -174,6 +179,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
       if (!pinned.current || !node) return;
       if (!isVisibleScroller(node)) { hidden.current = true; return; }
       node.scrollTop = node.scrollHeight; updateTop(node.scrollTop);
+      measureScrollRange(node);
     },
     refresh: () => {
       const node = scrollerRef.current;
@@ -286,6 +292,10 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     reconcilePosition(node, offsets, wasHidden);
   }, [keys, offsets, height, options.historyRevision, options.preserveMessageId, rows]);
 
+  useLayoutEffect(() => {
+    measureScrollRange(scrollerRef.current);
+  }, [rows, height, view.start, view.end, view.before, view.after, options.hasOlder, options.detached, options.preserveMessageId]);
+
   const rowObserverRef = useRef<ResizeObserver | null>(null);
   const observedTargetsRef = useRef<Set<Element>>(new Set());
 
@@ -293,7 +303,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     const node = scrollerRef.current;
     if (!node) return;
     const measure = (entries?: readonly ResizeObserverEntry[]) => {
-      if (!isVisibleScroller(node)) { hidden.current = true; return; }
+      if (!isVisibleScroller(node)) { hidden.current = true; measureScrollRange(node); return; }
       const wasHidden = hidden.current;
       hidden.current = false;
       const width = node.clientWidth;
@@ -351,6 +361,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
       }
       if (changed) setRevision(value => value + 1);
       if (wasHidden) revealCallbacks.current(node, changed, restoredByReflow);
+      measureScrollRange(node);
     };
     measure();
     let measureFrame: number | null = null;
@@ -461,7 +472,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     gestureTimer.current = setTimeout(() => { gesture.current.active = false; }, 120);
     if (direction !== 'down') { pinned.current = false; setFollowing(false); remember(); persist(); }
   };
-  return { scrollerRef, originRef, tailRef, view, visibleRows: rows.slice(view.start, view.end), rowBlockSize: (key: string) => heights.current.get(key) ?? 72, following, followLatest, restoreStatus, restoreReading, referenceStatus, locateReference, navigationEpoch: navigationEpoch.current,
+  return { scrollerRef, originRef, tailRef, view, visibleRows: rows.slice(view.start, view.end), rowBlockSize: (key: string) => heights.current.get(key) ?? 72, following, canScrollDown, followLatest, restoreStatus, restoreReading, referenceStatus, locateReference, navigationEpoch: navigationEpoch.current,
     onWheel: (event: React.WheelEvent<HTMLElement>) => { if (event.deltaY) userGesture(event.deltaY < 0 ? 'up' : 'down'); },
     onTouchStart: (event: React.TouchEvent<HTMLElement>) => { touchY.current = event.touches[0]?.clientY ?? null; userGesture('unknown'); },
     onTouchMove: (event: React.TouchEvent<HTMLElement>) => { const y = event.touches[0]?.clientY; if (y !== undefined && touchY.current !== null) userGesture(y > touchY.current ? 'up' : 'down'); touchY.current = y ?? null; },
@@ -476,6 +487,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     holdPosition: () => { cancelRestore(); remember(); pinned.current = false; setFollowing(false); persist(); },
     onScroll: () => {
       const node = scrollerRef.current;
+      measureScrollRange(node);
       if (!node) return;
       if (!isVisibleScroller(node)) { hidden.current = true; return; }
       if (hidden.current) {

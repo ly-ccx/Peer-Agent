@@ -1,7 +1,26 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationVirtualizeAfter, restoreConversationOffset, includeFocusedConversationRow } from './conversationWindow.ts';
+import { conversationRowKey, conversationOffsets, conversationRowAt, conversationViewport, conversationVirtualizeAfter, restoreConversationOffset, includeFocusedConversationRow, hasConversationScrollBelow, showConversationLatest } from './conversationWindow.ts';
 import { normalizeBotMessage } from './botConversationState.ts';
+import { resolveThreadFollowAfterScroll } from '../../chat/state/threadScrollPolicy.ts';
+
+test('the latest control separates scroll range from reading intent', () => {
+  const stoppedFollowing = resolveThreadFollowAfterScroll({
+    currentlyFollowing: true, atBottom: true, userInitiated: true, direction: 'up',
+  }).nextFollowing;
+  assert.equal(stoppedFollowing, false);
+  const short = hasConversationScrollBelow({ scrollHeight: 400, clientHeight: 400, scrollTop: -8 });
+  assert.equal(short, false);
+  assert.equal(showConversationLatest(false, stoppedFollowing, short), false);
+  assert.equal(showConversationLatest(true, true, short), true);
+
+  const scroller = { scrollHeight: 1800, clientHeight: 400 };
+  const away = hasConversationScrollBelow({ ...scroller, scrollTop: 250 });
+  assert.equal(showConversationLatest(false, stoppedFollowing, away), true);
+  const bottom = hasConversationScrollBelow({ ...scroller, scrollTop: 1399.5 });
+  assert.equal(showConversationLatest(false, stoppedFollowing, bottom), false);
+  assert.equal(showConversationLatest(false, true, away), false);
+});
 
 test('the provisional input and durable receipt share one row identity', () => {
   const pending = normalizeBotMessage({ id: 'input-a', kind: 'user_input', inputId: 'a' })!;

@@ -22,9 +22,12 @@ use std::{
     time::Duration,
 };
 
+mod window_groups;
+use window_groups::{CollapseRun, WindowScan, advance_run};
+
 const TAIL_BYTES: u64 = 1024 * 1024;
 const WINDOW_BYTES: usize = 256 * 1024;
-const MODEL_SCHEMA: u32 = 6;
+const MODEL_SCHEMA: u32 = 7;
 type ProjectRecord = fn(&Path, &str, Value) -> InteractionRecord;
 
 #[derive(Default)]
@@ -33,6 +36,9 @@ pub struct InteractionRecord {
     pub turn: Option<Value>,
     pub card_fact: Option<Value>,
     pub summary: bool,
+    /// An eligible public record may share a display slot with its adjoining peers.
+    pub window_group: Option<String>,
+    pub window_break: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +97,7 @@ struct Published {
     count: u64,
     hash: [u8; 32],
     previous: Option<AppendBoundary>,
+    window_tail: Option<CollapseRun>,
     /// Committed message excluded by a live terminal marker. Later patches of
     /// that same message keep this prefix readable.
     #[serde(default)]
@@ -109,6 +116,10 @@ fn invalid(_: rusqlite::Error) -> StoreError {
 
 fn query_version(source: &str, query: &str) -> String {
     format!("{source}.{:x}", Sha256::digest(query))
+}
+
+fn source_bytes(version: &str) -> Option<u64> {
+    version.split('.').nth(2)?.parse().ok()
 }
 
 // The version is opaque to consumers. The canonical file identity and length
@@ -340,6 +351,9 @@ impl InteractionReader<'_> {
             Some(offered) if !same_history(offered, &source_version) => InteractionChange::Refresh,
             _ => InteractionChange::Window,
         };
+        let offered_bytes = offered_version
+            .filter(|_| before.is_none() && full_window_change == InteractionChange::Window)
+            .and_then(source_bytes);
         let mut window = match self.checked_model() {
             Ok((db, published)) => {
                 if offered_version == Some(source_version.as_str()) && continuation.is_none() {
@@ -352,10 +366,28 @@ impl InteractionReader<'_> {
                         change: InteractionChange::Unchanged,
                     });
                 }
+                // An append that changes an old display slot cannot be expressed
+                // by the append-only delta contract, even across skipped versions.
+                let replaced = if let Some(bytes) = offered_bytes {
+                    db.query_row(
+                        "SELECT EXISTS (
+                           SELECT 1 FROM visible AS head
+                           JOIN visible AS first ON first.seq=head.window_start
+                           WHERE head.window_payload IS NOT NULL AND head.offset>=?1
+                             AND first.offset<?1
+                         )",
+                        [bytes],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(invalid)?
+                } else {
+                    false
+                };
                 let delta = published
                     .previous
                     .filter(|prev| {
-                        before.is_none()
+                        !replaced
+                            && before.is_none()
                             && offered_version.is_some_and(|offered| {
                                 offered == query_version(&prev.version, query)
                             })
@@ -393,9 +425,11 @@ impl InteractionReader<'_> {
                     }
                 } else {
                     let before_seq = if let Some(anchor) = before {
-                        db.query_row("SELECT seq FROM visible WHERE id=?1", [anchor], |r| {
-                            r.get::<_, u64>(0)
-                        })
+                        db.query_row(
+                            "SELECT coalesce(window_start,seq) FROM visible WHERE id=?1",
+                            [anchor],
+                            |r| r.get::<_, u64>(0),
+                        )
                         .optional()
                         .map_err(invalid)?
                         .unwrap_or(published.count.saturating_add(1))
@@ -411,7 +445,11 @@ impl InteractionReader<'_> {
                         turns,
                         has_more,
                         source_version,
-                        change: full_window_change,
+                        change: if replaced {
+                            InteractionChange::Refresh
+                        } else {
+                            full_window_change
+                        },
                     }
                 }
             }
@@ -423,54 +461,60 @@ impl InteractionReader<'_> {
                             before,
                             source_version,
                             full_window_change,
+                            accept_fragments,
+                            offered_bytes,
                         );
                     }
                     result => result?,
                 };
-                let mut before_found = before.is_none();
-                let mut visible = Vec::new();
+                let mut scan = WindowScan::new(limit, before, offered_bytes);
                 let mut turns = HashMap::new();
+                let mut first_visible = true;
+                let tail_start = tail.rows.first().map(|row| row.0);
                 for (offset, _, row) in tail.rows {
                     if let Some(turn) = row.turn {
                         turns.insert(message_id(&turn)?.to_owned(), turn);
                     }
-                    if let Some(message) = row.visible
-                        && (before.is_none() || !before_found)
-                    {
-                        if before.is_some_and(|id| message["id"] == id) {
-                            before_found = true;
-                        } else {
-                            visible.push((offset, message));
-                        }
+                    if let Some(message) = row.visible {
+                        scan.push(
+                            offset,
+                            message,
+                            row.window_group,
+                            first_visible && !tail.complete,
+                        )?;
+                        first_visible = false;
+                    } else if row.window_break {
+                        scan.run = None;
+                        first_visible = false;
                     }
                 }
-                if !tail.complete && (!before_found || visible.is_empty()) {
-                    if verify_on_miss {
+                if !tail.complete && !scan.tail_is_sufficient() {
+                    // A repeated host failure can fill the entire tail. Scan
+                    // that case with bounded memory so the first open can
+                    // return real history while the index builds.
+                    if verify_on_miss || (before.is_none() && scan.partial_first.is_some()) {
                         return self.compatibility_window(
                             limit,
                             before,
                             source_version,
                             full_window_change,
+                            accept_fragments,
+                            offered_bytes,
                         );
                     }
                     return Err(StoreError::ReadModelRebuilding);
                 }
-                // With a complete source, mirror the legacy behavior for an
-                // unknown anchor and give its latest window.
-                let page = visible
-                    .into_iter()
-                    .rev()
-                    .take(limit + 1)
-                    .map(|(offset, message)| {
-                        Ok(WindowRow {
-                            seq: 0,
-                            offset,
-                            payload: encode(&message)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, StoreError>>()?;
-                let (messages, _, has_more) =
-                    self.bounded_page(page, limit, true, accept_fragments)?;
+                let replaced = scan.replaced
+                    || !tail.complete
+                        && offered_bytes
+                            .zip(tail_start)
+                            .is_some_and(|(bytes, start)| bytes <= start);
+                let (messages, _, has_more) = self.bounded_page(
+                    scan.rows.into_iter().rev().collect(),
+                    limit,
+                    true,
+                    accept_fragments,
+                )?;
                 let mut has_more = has_more || !tail.complete;
                 if messages.is_empty() {
                     has_more = false;
@@ -480,7 +524,11 @@ impl InteractionReader<'_> {
                     turns,
                     has_more,
                     source_version,
-                    change: full_window_change,
+                    change: if replaced {
+                        InteractionChange::Refresh
+                    } else {
+                        full_window_change
+                    },
                 }
             }
             Err(error) => return Err(error),
@@ -504,37 +552,31 @@ impl InteractionReader<'_> {
         before: Option<&str>,
         source_version: String,
         change: InteractionChange,
+        accept_fragments: bool,
+        offered_bytes: Option<u64>,
     ) -> Result<InteractionWindow, StoreError> {
-        let mut selected = VecDeque::new();
+        let mut scan = WindowScan::new(limit, before, offered_bytes);
         let mut offset = 0;
-        let mut found_before = false;
-        let mut has_more = false;
         let count = self.records.scan(None, |line, row, committed| {
             let start = offset;
             offset += line.len() as u64;
-            if let Some(row) =
-                row.filter(|row| committed && !found_before && row["kind"] != "agent_turn")
-                && let Some(message) = (self.project)(&self.root, self.workspace, row).visible
-            {
-                if before.is_some_and(|id| message["id"] == id) {
-                    found_before = true;
-                } else {
-                    if selected.len() == limit {
-                        selected.pop_front();
-                        has_more = true;
-                    }
-                    selected.push_back(WindowRow {
-                        seq: 0,
-                        offset: start,
-                        payload: encode(&message)?,
-                    });
+            if let Some(row) = row.filter(|_| committed && !scan.found_before) {
+                let record = (self.project)(&self.root, self.workspace, row);
+                if let Some(message) = record.visible {
+                    scan.push(start, message, record.window_group, false)?;
+                } else if record.window_break {
+                    scan.run = None;
                 }
             }
             Ok(())
         })?;
         verify_count(&self.records, count)?;
-        let (messages, _, clipped) =
-            self.bounded_page(selected.into_iter().rev().collect(), limit, true, false)?;
+        let (messages, _, clipped) = self.bounded_page(
+            scan.rows.into_iter().rev().collect(),
+            limit,
+            true,
+            accept_fragments,
+        )?;
         let ids: HashSet<_> = messages
             .iter()
             .filter_map(|message| message["turnId"].as_str())
@@ -555,9 +597,13 @@ impl InteractionReader<'_> {
         Ok(InteractionWindow {
             messages,
             turns,
-            has_more: has_more || clipped,
+            has_more: scan.trimmed || clipped,
             source_version,
-            change,
+            change: if scan.replaced {
+                InteractionChange::Refresh
+            } else {
+                change
+            },
         })
     }
 
@@ -881,7 +927,8 @@ impl InteractionReader<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let latest = db
                     .query_row(
-                        "SELECT payload FROM visible WHERE summary=1 ORDER BY seq DESC LIMIT 1",
+                        "SELECT coalesce(window_payload,payload) FROM visible WHERE summary=1
+                         ORDER BY seq DESC LIMIT 1",
                         [],
                         |r| r.get::<_, String>(0),
                     )
@@ -895,13 +942,40 @@ impl InteractionReader<'_> {
                 let tail = self.tail()?;
                 let mut facts = Vec::new();
                 let mut latest = None;
-                for (_, _, row) in tail.rows {
+                let mut run = None;
+                let mut first_public = true;
+                let mut partial = None;
+                let mut latest_partial = false;
+                for (offset, _, row) in tail.rows {
                     if let Some(fact) = row.card_fact {
                         facts.push(fact);
                     }
-                    if let Some(message) = row.visible.filter(|_| row.summary) {
-                        latest = Some(message);
+                    if let Some(mut message) = row.visible {
+                        let joined =
+                            advance_run(&mut run, row.window_group, offset, offset, &message)?
+                                .is_some();
+                        if let Some(run) = &run {
+                            if first_public && !tail.complete {
+                                partial = Some(run.first_seq);
+                            }
+                            if joined {
+                                run.annotate(&mut message);
+                            }
+                        }
+                        if row.summary {
+                            latest_partial = run
+                                .as_ref()
+                                .is_some_and(|run| Some(run.first_seq) == partial);
+                            latest = Some(message);
+                        }
+                        first_public = false;
+                    } else if row.window_break {
+                        run = None;
+                        first_public = false;
                     }
+                }
+                if latest_partial {
+                    return Err(StoreError::ReadModelRebuilding);
                 }
                 (facts, latest)
             }
@@ -971,9 +1045,13 @@ impl InteractionReader<'_> {
             let mut size = row.payload.len();
             let mut message = decode(&row.payload)?;
             if !accept_fragments && requires_canonical(&message) {
+                let duplicates = message["meta"]["collapsedDuplicates"].clone();
                 message = self.read_public_record(message_id(&message)?, row.offset)?;
                 if let Some(fields) = message.as_object_mut() {
                     fields.remove("rounds");
+                }
+                if !duplicates.is_null() {
+                    message["meta"]["collapsedDuplicates"] = duplicates;
                 }
                 size = encode(&message)?.len();
             }
@@ -1153,9 +1231,11 @@ fn query_rows(
     ascending: bool,
 ) -> Result<Vec<WindowRow>, StoreError> {
     let sql = if ascending {
-        "SELECT seq,offset,payload FROM visible WHERE seq<?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3"
+        "SELECT seq,offset,coalesce(window_payload,payload) FROM visible
+         WHERE window_hidden=0 AND seq<?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3"
     } else {
-        "SELECT seq,offset,payload FROM visible WHERE seq<?1 AND seq>?2 ORDER BY seq DESC LIMIT ?3"
+        "SELECT seq,offset,coalesce(window_payload,payload) FROM visible
+         WHERE window_hidden=0 AND seq<?1 AND seq>?2 ORDER BY seq DESC LIMIT ?3"
     };
     let mut stmt = db.prepare(sql).map_err(invalid)?;
     let rows = stmt
@@ -1519,6 +1599,7 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
         });
     let mut hash = Sha256::new();
     let mut prefix = None;
+    let mut window_tail = None;
     let mut seq = 0;
     let mut offset = 0;
     if let Some(previous) = previous
@@ -1533,6 +1614,7 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
             version: previous.version,
             count: seq,
         });
+        window_tail = previous.window_tail;
     }
     let mut db = Connection::open(candidate.path()).map_err(invalid)?;
     let tx = db.transaction().map_err(invalid)?;
@@ -1542,9 +1624,12 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
         tx.execute_batch(
             "CREATE TABLE source(payload TEXT NOT NULL);
              CREATE TABLE visible(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
-               payload TEXT NOT NULL, summary INTEGER NOT NULL, turn_id TEXT, offset INTEGER NOT NULL);
+               payload TEXT NOT NULL, summary INTEGER NOT NULL, turn_id TEXT, offset INTEGER NOT NULL,
+               window_start INTEGER, window_payload TEXT, window_hidden INTEGER NOT NULL DEFAULT 0);
              CREATE INDEX summary_head ON visible(seq) WHERE summary=1;
              CREATE INDEX visible_turn ON visible(turn_id);
+             CREATE INDEX window_heads ON visible(seq) WHERE window_hidden=0;
+             CREATE INDEX window_replacements ON visible(offset) WHERE window_payload IS NOT NULL;
              CREATE TABLE turns(id TEXT PRIMARY KEY, payload TEXT NOT NULL) WITHOUT ROWID;
              CREATE TABLE deliveries(id TEXT PRIMARY KEY) WITHOUT ROWID;
              CREATE TABLE card_facts(seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
@@ -1555,7 +1640,11 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
     let mut delta_safe = prefix.is_some();
     {
         let mut visible = tx
-            .prepare("INSERT INTO visible VALUES(?1,?2,?3,?4,?5,?6)")
+            .prepare("INSERT INTO visible(seq,id,payload,summary,turn_id,offset,window_start,window_payload)
+                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")
+            .map_err(invalid)?;
+        let mut hide_head = tx
+            .prepare("UPDATE visible SET window_hidden=1, window_payload=NULL WHERE seq=?1")
             .map_err(invalid)?;
         let mut turns = tx
             .prepare("INSERT OR REPLACE INTO turns VALUES(?1,?2)")
@@ -1584,17 +1673,31 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
                     deliveries.execute([input]).map_err(invalid)?;
                 }
                 let record = (reader.project)(&reader.root, reader.workspace, row);
-                if let Some(message) = record.visible {
+                if let Some(mut message) = record.visible {
+                    let payload = encode(&message)?;
+                    let previous_head =
+                        advance_run(&mut window_tail, record.window_group, seq, start, &message)?;
+                    let mut window_payload = None;
+                    if let Some(head) = previous_head {
+                        hide_head.execute([head]).map_err(invalid)?;
+                        let run = window_tail.as_ref().ok_or(StoreError::HistoryCorrupt)?;
+                        run.annotate(&mut message);
+                        window_payload = Some(encode(&message)?);
+                    }
                     visible
                         .execute(params![
                             seq,
                             message_id(&message)?,
-                            encode(&message)?,
+                            payload,
                             record.summary,
                             message["turnId"].as_str(),
                             start,
+                            window_tail.as_ref().map(|run| run.first_seq),
+                            window_payload,
                         ])
                         .map_err(invalid)?;
+                } else if record.window_break {
+                    window_tail = None;
                 }
                 if let Some(turn) = record.turn {
                     let id = message_id(&turn)?;
@@ -1642,6 +1745,7 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
         count,
         hash: hash.finalize().into(),
         previous: prefix.filter(|_| delta_safe),
+        window_tail,
         excluded: reader.records.excluded().map(str::to_owned),
     };
     let data = serde_json::to_string(&source).map_err(|_| StoreError::HistoryCorrupt)?;
@@ -1701,14 +1805,130 @@ mod tests {
         if row["kind"] == "agent_turn" {
             return InteractionRecord {
                 turn: Some(json!({"id": row["id"], "publicUpdates": row["publicUpdates"]})),
+                window_break: row["windowBreak"] == true,
                 ..Default::default()
             };
         }
         InteractionRecord {
+            window_group: row["windowGroup"].as_str().map(str::to_owned),
             visible: Some(row),
             summary: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn representative_changes_refresh_old_windows_and_keep_legacy_cursors() {
+        let fixture = Fixture::new();
+        let append = |message: Value, count| {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(fixture.dir.join("bot.jsonl"))
+                .unwrap();
+            writeln!(file, "{message}").unwrap();
+            drop(file);
+            fixture.metadata(count, count);
+        };
+        let failure =
+            |id| json!({"id": id, "windowGroup": "input-1/code", "content": id, "createdAt": id});
+        append(failure("failure-a"), 3);
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let first = read(&reader, 5, None, "latest", None, None).unwrap();
+        assert!(first.messages[2]["meta"].is_null());
+
+        append(failure("failure-b"), 4);
+        let reader = fixture.reader();
+        let cold = reader
+            .compatibility_window(
+                5,
+                None,
+                "latest".into(),
+                InteractionChange::Window,
+                false,
+                source_bytes(&first.source_version),
+            )
+            .unwrap();
+        assert_eq!(cold.change, InteractionChange::Refresh);
+        fixture.ready(&reader);
+        let second = read(
+            &reader,
+            5,
+            None,
+            "latest",
+            Some(&first.source_version),
+            None,
+        )
+        .unwrap();
+        assert_eq!(second.change, InteractionChange::Refresh);
+        assert_eq!(second.messages, cold.messages);
+        assert_eq!(second.messages[2]["id"], "failure-b");
+        assert_eq!(
+            second.messages[2]["meta"]["collapsedDuplicates"],
+            json!({
+                "count": 2, "firstId":"failure-a", "firstAt":"failure-a", "lastAt":"failure-b"
+            })
+        );
+        let original = reader
+            .content_fragment("failure-a", None, None, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(original["text"], "failure-a");
+        for id in ["failure-a", "failure-b"] {
+            let page = read(&reader, 1, Some(id), "before", None, None).unwrap();
+            let compat = reader
+                .compatibility_window(
+                    1,
+                    Some(id),
+                    "before".into(),
+                    InteractionChange::Window,
+                    true,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(page.messages, compat.messages);
+            assert_eq!(page.messages[0]["id"], "reply-2");
+            assert!(page.has_more && compat.has_more);
+        }
+
+        append(
+            json!({"id":"real-attempt", "kind":"agent_turn", "windowBreak":true}),
+            5,
+        );
+        append(failure("failure-c"), 6);
+        append(json!({"id":"reply-final","content":"done"}), 7);
+        let reader = fixture.reader();
+        fixture.ready(&reader);
+        let delta = read(
+            &reader,
+            5,
+            None,
+            "latest",
+            Some(&second.source_version),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(delta.change, InteractionChange::Delta { .. }));
+        assert_eq!(
+            delta
+                .messages
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["failure-c", "reply-final"]
+        );
+        assert!(delta.messages[0]["meta"].is_null());
+        let missed = read(
+            &reader,
+            5,
+            None,
+            "latest",
+            Some(&first.source_version),
+            None,
+        )
+        .unwrap();
+        assert_eq!(missed.change, InteractionChange::Refresh);
+        assert_eq!(missed.messages[2]["id"], "failure-b");
     }
 
     impl Fixture {
@@ -1976,6 +2196,8 @@ mod tests {
                 Some("anchor"),
                 "before".into(),
                 InteractionChange::Window,
+                false,
+                None,
             )
             .unwrap();
         assert_eq!(page.messages[0]["id"], "first");

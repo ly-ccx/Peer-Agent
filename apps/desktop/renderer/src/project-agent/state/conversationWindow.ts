@@ -2,10 +2,26 @@ import type { ConversationDisplayRow } from './botConversationState';
 import type { BotReplyRow } from './botReplyContinuity';
 import { agentActivityPresentationId } from './agentActivityState.ts';
 
+const BOTTOM_EPSILON = 2;
+
+export function hasConversationScrollBelow({ scrollHeight, clientHeight, scrollTop }: {
+  readonly scrollHeight: number;
+  readonly clientHeight: number;
+  readonly scrollTop: number;
+}) {
+  const remaining = scrollHeight - clientHeight - Math.max(0, scrollTop);
+  return clientHeight > 0 && remaining > BOTTOM_EPSILON;
+}
+
+export function showConversationLatest(detached: boolean | undefined, following: boolean, canScrollDown: boolean) {
+  return Boolean(detached) || (!following && canScrollDown);
+}
+
 /** A receipt may replace a provisional message ID, but it is still the same input. */
 export const conversationRowKey = (row: ConversationDisplayRow | BotReplyRow) => row.type === 'reply' ? row.id : row.type === 'message'
   ? row.message.kind === 'agent_activity' && row.message.agentActivity ? agentActivityPresentationId(row.message.agentActivity)
-    : row.message.kind === 'user_input' && row.message.inputId ? `input-${row.message.inputId}` : row.message.id
+    : row.message.kind === 'user_input' && row.message.inputId ? `input-${row.message.inputId}`
+    : row.message.kind === 'system_card' ? row.message.meta.collapsedDuplicates?.firstId ?? row.message.id : row.message.id
   : row.type === 'activity' ? `live-${row.activity.turnId}` : row.id;
 
 /** Measured row geometry; offsets include each row's trailing spacing. */

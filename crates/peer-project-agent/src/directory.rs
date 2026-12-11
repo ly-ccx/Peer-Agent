@@ -77,6 +77,8 @@ pub struct BotListMessage {
     pub at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_unread: Option<bool>,
+    #[serde(skip)]
+    activity_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +322,9 @@ pub fn project_bot_list_message(message: &Value) -> BotListMessage {
         text: clip(&message_text(message), PREVIEW_MAX),
         at: message_at(message).to_owned(),
         count_unread,
+        activity_at: message["meta"]["collapsedDuplicates"]["firstAt"]
+            .as_str()
+            .map(str::to_owned),
     }
 }
 
@@ -824,10 +829,11 @@ pub fn project_bot_list_item(
         _ => 0,
     };
     let mut latest = String::new();
-    for candidate in std::iter::once(last_message.map(|m| m.at.as_str()))
-        .chain(std::iter::once(profile.updated_at.as_deref()))
-        .chain(sessions.iter().map(|s| s.updated_at.as_deref()))
-        .flatten()
+    for candidate in
+        std::iter::once(last_message.map(|m| m.activity_at.as_deref().unwrap_or(&m.at)))
+            .chain(std::iter::once(profile.updated_at.as_deref()))
+            .chain(sessions.iter().map(|s| s.updated_at.as_deref()))
+            .flatten()
     {
         if !candidate.is_empty() && (latest.is_empty() || candidate > latest.as_str()) {
             latest = candidate.to_owned();
@@ -906,14 +912,27 @@ pub struct BotDetail {
 }
 
 fn last_summary_message(messages: &[Value]) -> Option<BotListMessage> {
-    messages
-        .iter()
-        .rev()
-        .find(|m| {
-            is_visible_bot_message(m)
-                && !matches!(message_kind(m), "agent_activity" | CONTEXT_BOUNDARY_KIND)
-        })
-        .map(project_bot_list_message)
+    let latest = messages.iter().rposition(|m| {
+        is_visible_bot_message(m)
+            && !matches!(message_kind(m), "agent_activity" | CONTEXT_BOUNDARY_KIND)
+    })?;
+    let message = &messages[latest];
+    let mut summary = project_bot_list_message(message);
+    if let Some(key) = crate::bot_interactions::host_failure_window_key(message) {
+        for previous in messages[..latest].iter().rev() {
+            if crate::bot_interactions::breaks_host_failure_run(previous) {
+                break;
+            }
+            if !is_visible_bot_message(previous) {
+                continue;
+            }
+            if crate::bot_interactions::host_failure_window_key(previous).as_ref() != Some(&key) {
+                break;
+            }
+            summary.activity_at = Some(message_at(previous).to_owned());
+        }
+    }
+    Some(summary)
 }
 
 fn binding_from_thread_metadata(metadata: &Value) -> Option<RuntimeBinding> {
@@ -2751,7 +2770,235 @@ mod tests {
     use super::*;
     use crate::CreateBotProfile;
     use peer_store::NewProjectConversation;
+    use std::io::Write;
     use tempfile::tempdir;
+
+    #[test]
+    fn repeated_host_failure_keeps_one_sidebar_activity_time_but_reads_the_latest_receipt() {
+        let mut first = json!({
+            "id": "failure-1", "kind": "system_card", "role": "assistant",
+            "card": "agent_unavailable", "cards": [{"kind":"agent_unavailable"}],
+            "replyTo": ["input-a"], "meta": {"errorCode":"BACKGROUND_VERSION_CHANGED"},
+            "content": "Host failed", "createdAt": "2026-12-11T00:21:00.000Z",
+        });
+        let mut repeated = first.clone();
+        repeated["id"] = json!("failure-2");
+        repeated["createdAt"] = json!("2026-12-11T08:12:00.000Z");
+        let summary = last_summary_message(&[first.clone(), repeated.clone()]).unwrap();
+        assert_eq!(summary.activity_at.as_deref(), first["createdAt"].as_str());
+        assert_eq!(summary.at, repeated["createdAt"].as_str().unwrap());
+        assert_eq!(summary.count_unread, None);
+        first["turnKind"] = json!("user");
+        let separate = last_summary_message(&[first, repeated.clone()]).unwrap();
+        assert_eq!(separate.activity_at, None);
+        let reply = json!({"id":"reply","kind":"agent_reply","role":"assistant",
+            "createdAt":"2026-12-11T08:49:00.000Z","content":"Delivered"});
+        let newer = last_summary_message(&[repeated, reply]).unwrap();
+        assert_eq!(newer.text, "Delivered");
+        assert_eq!(newer.activity_at, None);
+    }
+
+    #[test]
+    fn historical_host_failure_storm_fits_in_one_interaction_window() {
+        let home = tempdir().unwrap();
+        let checkout = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (workspace, profile) = host.bind_workspace(checkout.path(), Some("Bot")).unwrap();
+        let ws = &workspace.workspace_id;
+        let conversation = profile.agent_conversation_id.unwrap();
+        let store = ConversationStore::new(home.path());
+        let directory = BotDirectory::new(home.path());
+        let at = "2026-12-11T00:21:00.000Z";
+        let body = home
+            .path()
+            .join("conversations")
+            .join(format!("{conversation}.jsonl"));
+        let index = home.path().join("conversations/index.jsonl");
+        let mut metadata = store
+            .read_metadata(&conversation)
+            .unwrap()
+            .metadata
+            .unwrap();
+        let report = |id: &str, turn: &str, code: &str| {
+            json!({
+                "kind": "system_card", "card": "agent_unavailable", "id": id, "turnId": turn,
+                "role": "assistant", "replyTo": ["input-24"], "meta": {"errorCode": code},
+                "cards": [{"kind": "agent_unavailable", "cardId": id}],
+                "content": "Temporary host failure", "createdAt": at
+            })
+        };
+        let mut file = std::io::BufWriter::new(fs::File::create(&body).unwrap());
+        for i in 0..25 {
+            let (role, kind) = if i % 2 == 0 {
+                ("user", "user_input")
+            } else {
+                ("assistant", "agent_reply")
+            };
+            writeln!(
+                file,
+                "{}",
+                json!({
+                    "id": format!("input-{i}"), "kind": kind, "role": role,
+                    "content": format!("fixture {i}"), "createdAt": at,
+                })
+            )
+            .unwrap();
+        }
+        let mut acp = report("acp-denial", "real-attempt", "acp_permission_interrupted");
+        acp["turnKind"] = json!("user");
+        writeln!(file, "{acp}").unwrap();
+        for i in 1..=5652 {
+            let turn = format!("historical-turn-{i}");
+            let card = report(
+                &format!("historical-card-{i}"),
+                &turn,
+                "BACKGROUND_VERSION_CHANGED",
+            );
+            writeln!(file, "{card}").unwrap();
+            writeln!(
+                file,
+                "{}",
+                json!({
+                    "id": turn, "turnId": turn, "kind": "agent_turn", "turnKind": "user",
+                    "role": "assistant", "replyTo": ["input-24"], "createdAt": at,
+                    "meta": {"diagnosticTiming": {"durationMs": 0, "outcome": "error"}},
+                })
+            )
+            .unwrap();
+        }
+        file.flush().unwrap();
+        drop(file);
+        assert!(body.metadata().unwrap().len() > 1024 * 1024);
+        metadata["messageCount"] = json!(11330);
+        metadata["contentRevision"] = json!(11330);
+        // The isolated fixture has exactly the one workspace conversation.
+        fs::write(&index, format!("{metadata}\n")).unwrap();
+        let original = fs::read(&body).unwrap();
+        assert!(!home.path().join("cache/read-models/interactions").exists());
+        let mut opts = ReadConversationOptions {
+            conversation_id: Some(conversation.clone()),
+            view: Some("interactions".into()),
+            limit: Some(50),
+            presentation_only: true,
+            ..Default::default()
+        };
+        let cold = directory.read_conversation(ws, &opts);
+        assert_eq!(cold["ok"], true, "{cold}");
+        let rows = cold["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 27);
+        for (i, row) in rows[..25].iter().enumerate() {
+            assert_eq!(row["id"], format!("input-{i}"));
+        }
+        assert_eq!(rows[25]["id"], "acp-denial");
+        assert_eq!(rows[26]["id"], "historical-card-5652");
+        assert_eq!(
+            rows[26]["meta"]["collapsedDuplicates"],
+            json!({
+                "count": 5652, "firstAt": at, "lastAt": at, "firstId": "historical-card-1"
+            })
+        );
+        assert_eq!(cold["nextCursor"], Value::Null);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let published = directory.read_conversation(
+                ws,
+                &ReadConversationOptions {
+                    source_version: cold["sourceVersion"].as_str().map(str::to_owned),
+                    ..opts.clone()
+                },
+            );
+            if published["status"] == "unchanged" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "model was not published");
+            assert_eq!(published["messages"], cold["messages"]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let warm = directory.read_conversation(ws, &opts);
+        assert_eq!(warm["messages"], cold["messages"]);
+        let old = store
+            .read_committed_message(&conversation, "historical-card-1")
+            .unwrap();
+        assert_eq!(
+            old.history.messages,
+            vec![report(
+                "historical-card-1",
+                "historical-turn-1",
+                "BACKGROUND_VERSION_CHANGED"
+            )]
+        );
+        let recent = directory
+            .recent_steward_messages(ws, 2, None, |row| row["id"].as_str().map(str::to_owned))
+            .unwrap();
+        assert_eq!(
+            recent.0.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+            ["historical-card-5651", "historical-card-5652"]
+        );
+        assert_eq!(fs::read(&body).unwrap(), original);
+
+        let later = "2026-12-11T08:49:00.000Z";
+        store
+            .append_message_idempotent(
+                &conversation,
+                &json!({
+                    "id": "successful-reply", "kind": "agent_reply", "role": "assistant",
+                    "content": "Delivered", "replyTo": ["input-24"], "createdAt": later,
+                }),
+                later,
+                None,
+            )
+            .unwrap();
+        let after = directory.read_conversation(ws, &opts);
+        let after_rows = after["messages"].as_array().unwrap();
+        assert_eq!(&after_rows[..27], rows);
+        assert_eq!(after_rows[27]["id"], "successful-reply");
+        assert_eq!(directory.list(&HashMap::new())[0].preview, "Delivered");
+        assert!(fs::read(&body).unwrap().starts_with(&original));
+
+        opts.limit = Some(2);
+        let after = directory.read_conversation(ws, &opts);
+        assert_eq!(after["nextCursor"], "historical-card-5652");
+        for anchor in [
+            "historical-card-1",
+            "historical-card-2152",
+            "historical-card-5652",
+        ] {
+            opts.before = Some(anchor.into());
+            let older = directory.read_conversation(ws, &opts);
+            assert_eq!(older["messages"][0]["id"], "input-24");
+            assert_eq!(older["messages"][1]["id"], "acp-denial");
+            assert_eq!(older["nextCursor"], "input-24");
+        }
+        let mut ids = after["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect::<Vec<_>>();
+        let mut next = after["nextCursor"].as_str().map(str::to_owned);
+        while next.is_some() {
+            opts.before = next;
+            let page = directory.read_conversation(ws, &opts);
+            assert_eq!(page["ok"], true, "{page}");
+            ids.splice(
+                0..0,
+                page["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["id"].clone()),
+            );
+            next = page["nextCursor"].as_str().map(str::to_owned);
+        }
+        assert_eq!(
+            ids,
+            after_rows
+                .iter()
+                .map(|row| row["id"].clone())
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn bot_directory_reads_consistent_snapshots_during_profile_saves_and_appends() {
