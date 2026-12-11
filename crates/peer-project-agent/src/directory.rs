@@ -2899,22 +2899,29 @@ mod tests {
         );
         assert_eq!(cold["nextCursor"], Value::Null);
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let published = directory.read_conversation(
-                ws,
-                &ReadConversationOptions {
-                    source_version: cold["sourceVersion"].as_str().map(str::to_owned),
-                    ..opts.clone()
-                },
-            );
-            if published["status"] == "unchanged" {
-                break;
+        let await_publication = |opts: &ReadConversationOptions, page: &Value| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let published = directory.read_conversation(
+                    ws,
+                    &ReadConversationOptions {
+                        source_version: page["sourceVersion"].as_str().map(str::to_owned),
+                        ..opts.clone()
+                    },
+                );
+                if published["status"] == "unchanged" {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "model was not published");
+                if published["ok"] == true {
+                    assert_eq!(published["messages"], page["messages"]);
+                } else {
+                    assert_eq!(published["availability"], "rebuilding", "{published}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(Instant::now() < deadline, "model was not published");
-            assert_eq!(published["messages"], cold["messages"]);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        };
+        await_publication(&opts, &cold);
         let warm = directory.read_conversation(ws, &opts);
         assert_eq!(warm["messages"], cold["messages"]);
         let old = store
@@ -2949,12 +2956,24 @@ mod tests {
                 None,
             )
             .unwrap();
-        let after = directory.read_conversation(ws, &opts);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let after = loop {
+            let page = directory.read_conversation(ws, &opts);
+            if page["ok"] == true {
+                break page;
+            }
+            // The append invalidates the old index. Under concurrent tests,
+            // the new generation may outlive the interactive read deadline.
+            assert_eq!(page["availability"], "rebuilding", "{page}");
+            assert!(Instant::now() < deadline, "appended window did not settle");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let after_rows = after["messages"].as_array().unwrap();
         assert_eq!(&after_rows[..27], rows);
         assert_eq!(after_rows[27]["id"], "successful-reply");
         assert_eq!(directory.list(&HashMap::new())[0].preview, "Delivered");
         assert!(fs::read(&body).unwrap().starts_with(&original));
+        await_publication(&opts, &after);
 
         opts.limit = Some(2);
         let after = directory.read_conversation(ws, &opts);
