@@ -405,9 +405,13 @@ impl MatterService {
             CANCEL_CAPABILITY => {
                 self.cancel_supervised(supervisor, &state.workspace_id, state.holds_lease, args)?
             }
-            "local.matter.matter_resolve" => {
-                self.resolve_supervised(supervisor, &state.workspace_id, state.holds_lease, args)?
-            }
+            "local.matter.matter_resolve" => self.resolve_supervised(
+                supervisor,
+                &state.workspace_id,
+                state.holds_lease,
+                &state.conversation_id,
+                args,
+            )?,
             "local.matter.matter_read" | "local.matter.matter_submit" => {
                 self.execute_primitive(&state.workspace_id, capability, args)?
             }

@@ -2416,8 +2416,29 @@ impl MatterService {
         supervisor: &crate::SessionSupervisor,
         scope: &str,
         holds_lease: bool,
+        conversation: &str,
         args: &Value,
     ) -> Result<Value> {
+        if args["outcome"] == "done" {
+            let bound = self.read(scope, |read| match read {
+                Some(read) => match read.get(conversation) {
+                    Ok(_) => Ok(true),
+                    Err(MatterStoreError::NotFound) => Ok(false),
+                    Err(error) => Err(error.into()),
+                },
+                None => Ok(false),
+            })?;
+            if bound {
+                let requested = self.resolve_matter_id(scope, required_text(args, "matterId")?);
+                match requested {
+                    Ok(id) if id == conversation => {}
+                    Ok(_) | Err(MatterError::Store(MatterStoreError::NotFound)) => {
+                        return Err(MatterError::Rejected("CROSS_MATTER_FORBIDDEN"));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         self.resolve_supervised_with_fingerprint(supervisor, scope, holds_lease, args, None, false)
     }
 

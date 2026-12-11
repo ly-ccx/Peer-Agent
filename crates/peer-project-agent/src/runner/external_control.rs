@@ -742,7 +742,13 @@ impl ControlEffect {
             Effect::MatterResolve => {
                 let host = self.live_matter_host()?;
                 MatterService::new(&self.home)
-                    .resolve_supervised(&host.supervisor, workspace, host.holds_lease, &self.args)
+                    .resolve_supervised(
+                        &host.supervisor,
+                        workspace,
+                        host.holds_lease,
+                        &self.host.conversation_id,
+                        &self.args,
+                    )
                     .map_err(|error| ProjectError::code(error_code(&error)))
             }
             Effect::MatterHandoffRun => {

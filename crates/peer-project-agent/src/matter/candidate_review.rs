@@ -531,6 +531,23 @@ mod tests {
             "title":"Repair reply filters", "goal":"Close the loop", "doneMeans":"Check changed files",
         })).unwrap()).unwrap();
         let id = created.receipt["matterId"].as_str().unwrap();
+        let other = service
+            .create_user(
+                scope,
+                "create-other",
+                parse(json!({
+                    "title":"Other Matter","goal":"Stay separate","doneMeans":"Keep the same scope",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            service.resolve_supervised(host.supervisor(), scope, true, id, &json!({
+                "matterId":other.receipt["matterId"],"operationId":"wrong-matter",
+                "expectedRevision":other.receipt["revision"],"outcome":"done","summary":"Wrong Matter",
+            })),
+            Err(MatterError::Rejected("CROSS_MATTER_FORBIDDEN"))
+        ));
         let activity = created.receipt["activityId"].as_str().unwrap();
         let wake = format!("matter-wake-{activity}");
         let at = "2026-12-11T14:53:12.310Z";
