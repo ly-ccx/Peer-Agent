@@ -43,8 +43,17 @@ struct WorktreeOperation {
 
 struct MatterCleanup<'a> {
     matter_id: &'a str,
-    force: bool,
+    // Only matter_cancel can retire the branch. Its force flag selects policy.
+    retire_branch: Option<bool>,
     directory_identity: Option<&'a str>,
+}
+
+fn cleanup_tree(binding: &Value, matter: bool) -> &Value {
+    if matter && binding["worktreePath"].is_null() {
+        &binding["priorWorktreePath"]
+    } else {
+        &binding["worktreePath"]
+    }
 }
 
 fn operation_generation(plan: &Value) -> Value {
@@ -68,8 +77,17 @@ impl SessionSupervisor {
         plan: &Value,
         require_tree: bool,
     ) -> Result<Option<WorktreeHandle>, ProjectError> {
+        self.worktree_handle_at(plan, &plan["deliveryBinding"]["worktreePath"], require_tree)
+    }
+
+    fn worktree_handle_at(
+        &self,
+        plan: &Value,
+        tree: &Value,
+        require_tree: bool,
+    ) -> Result<Option<WorktreeHandle>, ProjectError> {
         let binding = &plan["deliveryBinding"];
-        let Some(tree) = binding["worktreePath"].as_str().filter(|s| !s.is_empty()) else {
+        let Some(tree) = tree.as_str().filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
         let get_path = |key| {
@@ -438,6 +456,7 @@ impl SessionSupervisor {
         discard: bool,
     ) -> Result<bool, ProjectError> {
         self.cleanup_bound_worktree(workspace_id, session_id, holds_lease, discard, None)
+            .map(|receipt| receipt.is_some())
     }
 
     pub(crate) fn cleanup_matter_worktree(
@@ -446,9 +465,9 @@ impl SessionSupervisor {
         session_id: &str,
         matter_id: &str,
         holds_lease: bool,
-        force: bool,
+        retire_branch: Option<bool>,
         directory_identity: Option<&str>,
-    ) -> Result<bool, ProjectError> {
+    ) -> Result<Option<Value>, ProjectError> {
         self.cleanup_bound_worktree(
             workspace_id,
             session_id,
@@ -456,7 +475,7 @@ impl SessionSupervisor {
             true,
             Some(MatterCleanup {
                 matter_id,
-                force,
+                retire_branch,
                 directory_identity,
             }),
         )
@@ -469,19 +488,30 @@ impl SessionSupervisor {
         holds_lease: bool,
         discard: bool,
         matter: Option<MatterCleanup<'_>>,
-    ) -> Result<bool, ProjectError> {
+    ) -> Result<Option<Value>, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
-        let mut plan = self
-            .find_plan_by_session(workspace_id, session_id)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        if let Some(target) = &matter
-            && (plan["delegationOrigin"]["matterId"] != target.matter_id
-                || plan["delegationOrigin"]["workspaceId"] != workspace_id)
-        {
-            return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+        let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
+            return if matter.is_some() {
+                Ok(None)
+            } else {
+                Err(ProjectError::code("NOT_FOUND"))
+            };
+        };
+        let retiring_branch = matter
+            .as_ref()
+            .is_some_and(|target| target.retire_branch.is_some());
+        if let Some(target) = &matter {
+            if plan["delegationOrigin"]["matterId"] != target.matter_id
+                || plan["delegationOrigin"]["workspaceId"] != workspace_id
+            {
+                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+            }
+            if retiring_branch && !cleanup_tree(&plan["deliveryBinding"], true).is_string() {
+                return Ok(None);
+            }
         }
         if matter.is_none() && discard && worktree_write_reconciliation_pending(&plan) {
             self.reconcile_interrupted_write(&mut plan, true)?;
@@ -491,8 +521,27 @@ impl SessionSupervisor {
                 "worktree_cleanup_reconciliation_required",
             ));
         }
-        if plan["worktreeCleanup"]["status"] == "cleaned" {
-            return Ok(true);
+        let already_cleaned = plan["worktreeCleanup"]["status"] == "cleaned";
+        let previous = &plan["worktreeCleanup"];
+        if already_cleaned
+            && (matter
+                .as_ref()
+                .is_none_or(|target| target.retire_branch.is_none())
+                || previous["branchDeleted"] == true
+                || previous["branchReason"] == "branch_already_absent"
+                || previous["branchReason"] == "not_managed_branch"
+                || previous["branchReason"] == "branch_has_commits"
+                    && matter
+                        .as_ref()
+                        .is_some_and(|target| target.retire_branch == Some(false)))
+        {
+            let mut receipt = previous.clone();
+            if receipt["branchDeleted"] == true {
+                receipt["branchDeleted"] = json!(false);
+                receipt["branchReason"] = json!("branch_already_absent");
+            }
+            receipt["alreadyCleaned"] = json!(true);
+            return Ok(Some(receipt));
         }
         if !session_execution_ended(&plan)
             || !discard
@@ -501,12 +550,16 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("worktree_cleanup_not_admitted"));
         }
-        let Some(handle) = self.worktree_handle_from_plan(&plan, matter.is_none())? else {
-            return Ok(false);
-        };
         let binding = &plan["deliveryBinding"];
-        if matter.as_ref().is_some_and(|target| target.force)
-            && (binding["executionRoot"] != binding["worktreePath"]
+        let tree = cleanup_tree(binding, retiring_branch);
+        let Some(handle) = self.worktree_handle_at(&plan, tree, matter.is_none())? else {
+            return Ok(None);
+        };
+        if matter
+            .as_ref()
+            .is_some_and(|target| target.retire_branch == Some(true))
+            && ((binding["worktreePath"].is_string()
+                && binding["executionRoot"] != binding["worktreePath"])
                 || binding["repoRoot"] != binding["targetWorkspacePath"]
                 || binding["taskBranch"] != binding["branch"]
                 || binding["baseSha"] != binding["baselineCommit"])
@@ -518,33 +571,50 @@ impl SessionSupervisor {
         if self.other_pending_operation(&plan, &common) {
             return Err(ProjectError::code("worktree_resource_busy"));
         }
-        let plan_id = plan["planId"]
-            .as_str()
-            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
-        if matter.is_some() {
-            self.worktrees.check_matter_cleanup_path(&handle, plan_id)?;
-        }
-        let cleanup = if let Some(target) = matter.as_ref().filter(|target| target.force) {
-            self.worktrees
-                .plan_matter_force_cleanup(&handle, plan_id, target.directory_identity)?
+        let cleanup = if let Some(target) = matter {
+            let plan_id = plan["planId"]
+                .as_str()
+                .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+            let previous_tip = if already_cleaned {
+                Some(previous["taskHead"].as_str().ok_or_else(|| {
+                    ProjectError::code("worktree_cleanup_reconciliation_required")
+                })?)
+            } else {
+                None
+            };
+            self.worktrees.plan_matter_cleanup(
+                &handle,
+                plan_id,
+                target.retire_branch,
+                target.directory_identity,
+                previous_tip,
+            )?
         } else {
-            if matter.is_some() && !worktree::verify_binding(&plan["deliveryBinding"]) {
-                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
-            }
             self.worktrees
                 .plan_cleanup(&handle, discard)?
                 .ok_or_else(|| ProjectError::code("worktree_cleanup_dirty"))?
         };
-        let changed_files = self.worktrees.changed_files(&handle);
+        let changed_files = if already_cleaned {
+            serde_json::from_value(previous["changedFiles"].clone()).unwrap_or_default()
+        } else {
+            self.worktrees.changed_files(&handle)
+        };
+        // A missing checkout has no directory identity to reserve. Its
+        // remaining operation changes Git metadata under the common-dir Claim.
+        let claim_path = if handle.worktree_path.is_dir() {
+            &handle.worktree_path
+        } else {
+            &common
+        };
         self.begin_worktree_operation(
             &mut plan,
-            common,
+            common.clone(),
             WorktreeAction::Cleanup {
                 cleanup,
                 changed_files,
             },
         )?;
-        if !self.admit_worktree_operation(&mut plan, &[&handle.worktree_path])? {
+        if !self.admit_worktree_operation(&mut plan, &[claim_path])? {
             self.finish_worktree_operation(
                 &mut plan,
                 &json!({
@@ -553,7 +623,8 @@ impl SessionSupervisor {
             )?;
             return Err(ProjectError::code("worktree_resource_busy"));
         }
-        self.reconcile_cleanup(&mut plan, &handle)
+        self.reconcile_cleanup(&mut plan, &handle)?;
+        Ok(Some(plan["worktreeCleanup"].clone()))
     }
 
     fn reconcile_cleanup(
@@ -589,6 +660,24 @@ impl SessionSupervisor {
         if cleanup.force_target.is_some() {
             receipt["forced"] = json!(true);
         }
+        if let Some(target) = &cleanup.matter_target {
+            let reason = match self.worktrees.cleanup_matter_branch(
+                handle,
+                &plan["deliveryBinding"],
+                &cleanup,
+                &target.plan_id,
+            ) {
+                Ok(reason) => reason,
+                Err(_) => Some("branch_delete_failed"),
+            };
+            if reason != Some("not_managed_branch") {
+                receipt["branch"] = json!(handle.branch);
+            }
+            receipt["branchDeleted"] = json!(reason.is_none());
+            if let Some(reason) = reason {
+                receipt["branchReason"] = json!(reason);
+            }
+        }
         plan["worktreeCleanup"] = receipt.clone();
         self.finish_worktree_operation(plan, &receipt)?;
         Ok(true)
@@ -611,7 +700,11 @@ impl SessionSupervisor {
             {
                 return Ok(true);
             }
-            let Ok(Some(handle)) = self.worktree_handle_from_plan(plan, false) else {
+            let matter_cleanup = matches!(&operation.action,
+                WorktreeAction::Cleanup { cleanup, .. } if cleanup.matter_target.is_some()
+            );
+            let tree = cleanup_tree(&plan["deliveryBinding"], matter_cleanup);
+            let Ok(Some(handle)) = self.worktree_handle_at(plan, tree, false) else {
                 return Ok(true);
             };
             if GoalWorktreeAdapter::canonical_common(&handle).as_ref()
