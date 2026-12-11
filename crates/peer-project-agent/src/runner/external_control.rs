@@ -3541,8 +3541,8 @@ mod tests {
                     "goal":"Clean a linked worktree after its Run settles.",
                     "done_means":["The worktree and branch are gone."],
                     "spec_body":"Use a real managed worktree.\n",
-                    "workspace_mode":"read_only", "isolation":"worktree",
-                    "runtime_spec":{"instance_id":"codex-default"},
+                    "workspace_mode":"worktree", "isolation":"worktree",
+                    "runtime_spec":{"instance_id":"peer-builtin"},
                 }})).await;
                 let ended = parse_tool_payload(&ended);
                 assert_eq!(ended["output"]["ok"], true, "{ended}");
@@ -3553,7 +3553,7 @@ mod tests {
                 let plan = supervisor.find_plan_by_session(scope, run).unwrap();
                 let path = plan["deliveryBinding"]["worktreePath"].as_str().unwrap();
                 let branch = plan["deliveryBinding"]["branch"].as_str().unwrap();
-                assert!(supervisor.fail_session(scope, run, "TEST_WORKER_FAILURE", "Worker ended.", true).unwrap());
+                assert!(supervisor.fail_session(scope, run, "write_scope_changed", "Worker ended.", true).unwrap());
                 service.pump(supervisor, scope, &conv_a).unwrap();
                 // Reproduce a stored Matter with a settled Run and no active pointer.
                 peer_store::matter::MatterStore::new(home.path()).write(
@@ -3563,7 +3563,12 @@ mod tests {
                         let brief_revision = doc["briefRevision"].as_u64();
                         doc["revision"] = json!(revision + 1);
                         doc.as_object_mut().unwrap().remove("activeRunId");
-                        tx.replace(matter, peer_store::matter::MatterVersions { revision, brief_revision }, &doc)
+                        tx.replace(matter, peer_store::matter::MatterVersions { revision, brief_revision }, &doc)?;
+                        let mut row = tx.run(matter, run, 0)?;
+                        row.as_object_mut().unwrap().remove("worktreePath");
+                        tx.link_run(matter, run, 0, &row)?;
+                        assert!(tx.run(matter, run, 0)?["worktreePath"].is_null());
+                        Ok(())
                     },
                 ).unwrap();
                 let read = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{"matter_id":matter}})).await;
@@ -3572,15 +3577,22 @@ mod tests {
                 assert_eq!(read["output"]["latestRun"]["state"], "settled", "{read}");
                 assert_eq!(read["output"]["latestRun"]["hostStatus"], "failed", "{read}");
                 assert_eq!(read["output"]["latestRun"]["worktreePath"], path, "{read}");
-                let draft = Path::new(path).join("draft");
-                std::fs::write(&draft, "discard after confirming force").unwrap();
+                let cancelled = mcp_rpc("tools/call", json!({"name":"matter_cancel","arguments":{
+                    "matter_id":matter, "operation_id":"op-mcp-cancel-settled",
+                    "reason":"Cancel without cleaning the checkout.", "cleanup_worktree":false,
+                }})).await;
+                let cancelled = parse_tool_payload(&cancelled);
+                assert_eq!(cancelled["output"]["status"], "cancelled", "{cancelled}");
+                let mut failed = supervisor.find_plan_by_session(scope, run).unwrap();
+                crate::matter::cancel_cleanup_tests::seed_native_scope_failure(&host, &mut failed, true);
                 let cleanup = |operation, force| mcp_rpc("tools/call", json!({"name":"matter_cancel","arguments":{
                     "matter_id":matter, "operation_id":operation, "reason":"Discard the ended Run.",
                     "cleanup_worktree":true, "force":force,
                 }}));
-                let dirty = parse_tool_payload(&cleanup("op-mcp-ended-no-force", false).await);
-                assert_eq!(dirty["output"]["worktreeCleanup"]["reason"], "dirty_worktree", "{dirty}");
-                assert!(draft.is_file());
+                let kept = parse_tool_payload(&cleanup("op-mcp-ended-no-force", false).await);
+                assert_eq!(kept["output"]["worktreeCleanup"]["reason"], "worktree_cleanup_reconciliation_required", "{kept}");
+                assert!(kept["output"]["worktreeCleanup"]["message"].as_str().unwrap().contains("force: true"));
+                assert!(Path::new(path).is_dir());
                 let forced = parse_tool_payload(&cleanup("op-mcp-ended-force", true).await);
                 assert_eq!(forced["output"]["worktreeCleanup"], json!({
                     "cleaned":true, "forced":true, "branch":branch, "branchDeleted":true,
@@ -3591,8 +3603,6 @@ mod tests {
                 use crate::supervisor::isolation_tests::git;
                 assert!(!git(&repo_a_root, &["worktree", "list", "--porcelain"]).contains(path));
                 assert!(git(&repo_a_root, &["branch", "--list", branch]).is_empty());
-
-
             })
             .await;
         full_executor.finish().await.unwrap();

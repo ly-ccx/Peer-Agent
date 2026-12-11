@@ -59,6 +59,7 @@ impl SessionSupervisor {
             .map_err(|_| ProjectError::code("worktree_reconciliation_required"))
     }
 
+    #[cfg(test)]
     pub(super) fn admit_worktree_operation(
         &self,
         plan: &mut Value,

@@ -228,6 +228,14 @@ impl GoalWorktreeAdapter {
         clean(&handle.worktree_path, false)
     }
 
+    pub(crate) fn target_has_unfinished_git_operation(
+        &self,
+        handle: &WorktreeHandle,
+    ) -> Result<bool, ProjectError> {
+        let target = &handle.repository_root;
+        Ok(!metadata_idle(target)? || !safe_git(target, &["ls-files", "--unmerged"])?.is_empty())
+    }
+
     pub(crate) fn target_tip_for_repair(
         &self,
         handle: &WorktreeHandle,
