@@ -2184,7 +2184,14 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
         let conversations = peer_store::ConversationStore::new(home.path());
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
-                let history = conversations.read_execution_history(id).unwrap();
+                let history = match conversations.read_execution_history(id) {
+                    Ok(history) => history,
+                    Err(peer_store::StoreError::CommitUncertain) => {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        continue;
+                    }
+                    Err(error) => panic!("read committed Matter wake history: {error}"),
+                };
                 let acknowledgements = history
                     .history
                     .messages
@@ -2253,26 +2260,28 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             let main = bot["profile"]["agentConversationId"].as_str().unwrap();
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
-                    let (counts, _) = conversations
-                        .fold_committed(
-                            main,
-                            || (0, 0),
-                            |counts, row, _| {
-                                if row["matterId"] == id && row["card"] == "matter_delivery" {
-                                    counts.0 += 1;
-                                }
-                                if row["cards"][0]["matterId"] == id
-                                    && row["card"] == "matter_candidate_review"
-                                {
-                                    counts.1 += 1;
-                                }
-                                Ok(())
-                            },
-                        )
-                        .unwrap();
-                    if counts.0 > 0 {
-                        assert_eq!(counts, (1, 0));
-                        break;
+                    let observed = conversations.fold_committed(
+                        main,
+                        || (0, 0),
+                        |counts, row, _| {
+                            if row["matterId"] == id && row["card"] == "matter_delivery" {
+                                counts.0 += 1;
+                            }
+                            if row["cards"][0]["matterId"] == id
+                                && row["card"] == "matter_candidate_review"
+                            {
+                                counts.1 += 1;
+                            }
+                            Ok(())
+                        },
+                    );
+                    match observed {
+                        Ok((counts, _)) if counts.0 > 0 => {
+                            assert_eq!(counts, (1, 0));
+                            break;
+                        }
+                        Ok(_) | Err(peer_store::StoreError::CommitUncertain) => {}
+                        Err(error) => panic!("read committed delivery cards: {error}"),
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
