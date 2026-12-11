@@ -335,7 +335,7 @@ impl MatterService {
                 for run in runs {
                     blockers.push(MatterClosingBlocker::ActiveRun {
                         session_id: run["sessionId"].as_str().ok_or_else(invalid)?.to_owned(),
-                        follow_up_epoch: run["followUpEpoch"].as_u64().ok_or_else(invalid)?,
+                        follow_up_epoch: run["followUpEpoch"].as_u64().unwrap_or_default(),
                         state: run["state"].as_str().ok_or_else(invalid)?.to_owned(),
                     });
                 }

@@ -13,6 +13,7 @@ impl MatterService {
             return Err(MatterError::Rejected("LEASE_REQUIRED"));
         }
         let operation = args["operationId"].as_str().ok_or_else(invalid)?;
+        validate_key(operation)?;
         let summary = args["summary"].as_str().ok_or_else(invalid)?;
         validate_text(summary, MAX_TEXT)?;
         let expected = args["expectedRevision"].as_u64().ok_or_else(invalid)?;
@@ -46,7 +47,7 @@ impl MatterService {
             let mut acceptance = None;
             let mut plan = None;
             if let Some(run) = run {
-                let session_id = run["sessionId"].as_str().ok_or_else(stale)?;
+                let session_id = run["sessionId"].as_str().ok_or_else(stale_candidate)?;
                 let epoch = run["followUpEpoch"].as_u64().unwrap_or_default();
                 if let Some(requested) = args["runId"].as_str()
                     && tx
@@ -69,7 +70,7 @@ impl MatterService {
                     if run["hostStatus"] == "verification_failed" {
                         MatterError::Rejected("VERIFICATION_FAILED")
                     } else {
-                        stale()
+                        stale_candidate()
                     }
                 })?;
                 let version = MatterResultVersion {
@@ -80,7 +81,7 @@ impl MatterService {
                 let candidate = MatterReviewCandidate::Run(version);
                 let live = supervisor
                     .find_plan_by_session(scope, session_id)
-                    .ok_or_else(stale)?;
+                    .ok_or_else(stale_candidate)?;
                 if live["delegationOrigin"]["matterId"] != id {
                     return Err(MatterError::Rejected("CROSS_MATTER_FORBIDDEN"));
                 }
@@ -97,7 +98,12 @@ impl MatterService {
                 execution::candidate_git_version(&live)
                     .map_err(|_| MatterError::Rejected("CANDIDATE_HEAD_DRIFTED"))?;
                 self.check_closure_artifacts(tx, id, session_id, &run, &live)?;
-                let facts = self.candidate_facts(supervisor, tx, &doc, &candidate, Some(&live))?;
+                let facts = self
+                    .candidate_facts(supervisor, tx, &doc, &candidate, Some(&live))
+                    .map_err(|error| match error {
+                        MatterError::Rejected("DELIVERY_EVIDENCE_STALE") => stale_candidate(),
+                        other => other,
+                    })?;
                 self.record_candidate_closure_review(
                     tx, &op, &mut doc, &facts, &candidate, args, summary,
                 )?;
@@ -243,12 +249,11 @@ impl MatterService {
         let criteria = normalized_criteria(&parse(doc["doneMeans"].clone())?);
         let criteria = criteria.as_array().ok_or_else(invalid)?;
         let mut checks: Vec<MatterCriterionReview> = if args["verifiedCriteria"].is_null() {
-            if criteria.len() != 1 {
+            let plan = facts.plan.as_ref().ok_or_else(stale_candidate)?;
+            if criteria.len() != 1 && plan["verificationReport"]["passed"] != true {
                 return Err(MatterError::Rejected("DELIVERY_CRITERION_UNVERIFIED"));
             }
-            let criterion_id = criteria[0]["id"].as_str().ok_or_else(invalid)?.to_owned();
             let refs = if args["evidenceRefs"].is_null() {
-                let plan = facts.plan.as_ref().ok_or_else(stale)?;
                 let allowed = facts.refs();
                 let mut refs = result_evidence(plan)
                     .into_iter()
@@ -260,13 +265,18 @@ impl MatterService {
             } else {
                 parse(args["evidenceRefs"].clone())?
             };
-            vec![MatterCriterionReview {
-                criterion_id,
-                status: MatterReviewStatus::Met,
-                evidence_refs: refs,
-                summary: summary.to_owned(),
-                waiver_receipt_ref: None,
-            }]
+            criteria
+                .iter()
+                .map(|criterion| {
+                    Ok(MatterCriterionReview {
+                        criterion_id: criterion["id"].as_str().ok_or_else(invalid)?.to_owned(),
+                        status: MatterReviewStatus::Met,
+                        evidence_refs: refs.clone(),
+                        summary: summary.to_owned(),
+                        waiver_receipt_ref: None,
+                    })
+                })
+                .collect::<Result<_>>()?
         } else {
             parse(args["verifiedCriteria"].clone())?
         };
@@ -294,4 +304,8 @@ impl MatterService {
         op.record(tx, doc, "matter_reviewed", "", review)?;
         Ok(())
     }
+}
+
+fn stale_candidate() -> MatterError {
+    MatterError::Rejected("STALE_CANDIDATE")
 }
