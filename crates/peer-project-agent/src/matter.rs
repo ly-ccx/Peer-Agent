@@ -22,7 +22,9 @@ pub use ledger::CloseInput;
 mod deliverables;
 mod execution;
 mod file_resources;
-mod spec_files;
+#[cfg(test)]
+pub(crate) use primitives::auto_submit_external;
+pub(crate) mod spec_files;
 pub(crate) use spec_files::{
     ensure_matter_delivery, hydrate_worker_output, page_report, record_worker_delivery,
 };
@@ -41,7 +43,7 @@ mod primitives;
 mod thread;
 pub use primitives::LiveDispatch;
 pub(crate) use primitives::{
-    ResumeChoice, admit_external_run, auto_submit_external, beat_external_lease,
+    ResumeChoice, admit_external_run, auto_submit_external_bound, beat_external_lease,
     cancel_cleanup_flags, external_resume, normalize_matter_read_offsets, release_external_lease,
     remember_external_session,
 };

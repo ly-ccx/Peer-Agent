@@ -73,6 +73,8 @@ pub(crate) struct ExternalControlProvider {
     pub role: HarnessRole,
     pub matter_id: Option<String>,
     pub run_id: String,
+    pub spec_binding: Option<(u64, String)>,
+    pub delivery_authority: Option<(u64, i64)>,
     pub is_global: bool,
     pub steward: Option<GlobalSteward>,
     pub matter_host: Option<MatterControlHost>,
@@ -663,7 +665,7 @@ impl ControlEffect {
                 } else {
                     let matter = self.bound()?;
                     service
-                        .matter_read(workspace, &self.args)
+                        .matter_read_bound(workspace, &self.args, self.host.spec_binding.as_ref())
                         .map_err(|error| ProjectError::code(error_code(&error)))
                         .map(|mut value| {
                             value["matterId"] = json!(matter);
@@ -705,9 +707,18 @@ impl ControlEffect {
             }
             Effect::MatterSubmit => {
                 self.bound()?;
-                MatterService::new(&self.home)
-                    .matter_submit(workspace, &self.args, false)
-                    .map_err(|error| ProjectError::code(error_code(&error)))
+                let service = MatterService::new(&self.home);
+                match self.host.delivery_authority {
+                    Some((epoch, token)) => service.submit_worker_delivery(
+                        workspace,
+                        &self.args,
+                        epoch,
+                        Some(token),
+                        false,
+                    ),
+                    None => service.matter_submit(workspace, &self.args, false),
+                }
+                .map_err(|error| ProjectError::code(error_code(&error)))
             }
             Effect::MatterCancel => {
                 let host = self.live_matter_host()?;
@@ -1447,6 +1458,8 @@ mod tests {
             role: HarnessRole::Direct,
             matter_id: None,
             run_id: "mcp-355".into(),
+            spec_binding: None,
+            delivery_authority: None,
             is_global: true,
             steward: Some(GlobalSteward {
                 supervisor: tools.supervisor,
@@ -1635,6 +1648,8 @@ mod tests {
             role: HarnessRole::Worker,
             matter_id: Some(matter.to_owned()),
             run_id: session.to_owned(),
+            spec_binding: None,
+            delivery_authority: None,
             is_global: false,
             steward: None,
             matter_host: None,
@@ -1783,6 +1798,8 @@ mod tests {
             role: HarnessRole::Direct,
             matter_id: None,
             run_id: "run-global".into(),
+            spec_binding: None,
+            delivery_authority: None,
             is_global: true,
             steward: Some(steward),
             matter_host: None,
@@ -1901,6 +1918,8 @@ mod tests {
             role: HarnessRole::Direct,
             matter_id: None,
             run_id: "run-global".into(),
+            spec_binding: None,
+            delivery_authority: None,
             is_global: true,
             steward: Some(steward),
             matter_host: None,
@@ -2091,6 +2110,8 @@ mod tests {
             role: HarnessRole::Direct,
             matter_id: None,
             run_id: "force-cleanup-test".into(),
+            spec_binding: None,
+            delivery_authority: None,
             is_global: false,
             steward: None,
             matter_host: Some(MatterControlHost {
@@ -2514,6 +2535,8 @@ mod tests {
             role: HarnessRole::Direct,
             matter_id: None,
             run_id: "run-dispatch-admission".into(),
+            spec_binding: None,
+            delivery_authority: None,
             is_global: false,
             steward: None,
             matter_host: Some(MatterControlHost {
@@ -2844,6 +2867,8 @@ mod tests {
             role: HarnessRole::Direct,
             matter_id: None,
             run_id: "run-direct-a".into(),
+            spec_binding: None,
+            delivery_authority: None,
             is_global: false,
             steward: None,
             matter_host: Some(MatterControlHost {

@@ -15,6 +15,7 @@ export function taskFailure(i18n: I18nRuntime, session: DrawerSession, run?: Mat
     failureCode: code,
     failureStage: matchingRun?.failureStage ?? failure?.failureStage ?? (unknown ? 'outcome_unknown' : undefined),
     failureReasonCode: matchingRun?.failureReasonCode ?? failure?.failureReasonCode,
+    workerDenial: matchingRun?.workerDenial ?? failure?.workerDenial,
   }, session.status);
   const diagnostic = (matchingRun?.failureSummary ?? failure?.failureSummary ?? failure?.message)?.trim();
   return {

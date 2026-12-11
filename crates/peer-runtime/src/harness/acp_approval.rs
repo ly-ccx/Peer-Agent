@@ -24,17 +24,26 @@ use std::{
 };
 
 #[derive(Clone)]
-pub struct AcpApprovalBridge(CodexApprovalBridge);
+pub struct AcpApprovalBridge {
+    core: CodexApprovalBridge,
+    worker: bool,
+}
 
 impl Default for AcpApprovalBridge {
     fn default() -> Self {
-        Self(CodexApprovalBridge::for_acp())
+        Self {
+            core: CodexApprovalBridge::for_acp(),
+            worker: false,
+        }
     }
 }
 
 impl AcpApprovalBridge {
     pub(in crate::harness) fn worker() -> Self {
-        Self(CodexApprovalBridge::for_acp_worker())
+        Self {
+            core: CodexApprovalBridge::for_acp_worker(),
+            worker: true,
+        }
     }
 
     pub fn capabilities() -> [String; 1] {
@@ -42,7 +51,7 @@ impl AcpApprovalBridge {
     }
 
     pub fn provider(&self) -> Box<dyn CapabilityProvider> {
-        Box::new(self.0.clone())
+        Box::new(self.core.clone())
     }
 
     pub async fn review(
@@ -71,7 +80,13 @@ impl AcpApprovalBridge {
         cancel: &CancellationToken,
         observe: &mut (dyn FnMut(AcpEvent) + Send),
     ) -> Result<(), &'static str> {
-        let (id, item, alias) = match admit_acp_tool(&driver.cwd, &request, permissions) {
+        let (id, item, alias) = match admit_acp_tool_scoped(
+            &driver.cwd,
+            &request,
+            permissions,
+            driver.control_schema_dir(),
+            self.worker,
+        ) {
             AcpAdmission::Deny(denial) => {
                 driver.resolve_permission(false, false).await?;
                 let id = super::safe_id(&request.tool["toolCallId"]);
@@ -85,7 +100,7 @@ impl AcpApprovalBridge {
             AcpAdmission::Ask { id, item, alias } => (id, item, alias),
         };
         let projection = host.projection_guard().map_err(|err| err.0)?;
-        let (mut admission, outcome) = self.0.stage(item.clone())?;
+        let (mut admission, outcome) = self.core.stage(item.clone())?;
         let effect = host.execute_with_id(
             // ACP tool IDs only have uniqueness within a session.
             format!("acp-{}", uuid::Uuid::new_v4()),
@@ -126,7 +141,7 @@ impl AcpApprovalBridge {
                         || cancel.is_cancelled()
                         || projection.check().is_err()
                         || matches!(
-                            admit_acp_tool(&driver.cwd, &request, permissions),
+                            admit_acp_tool_scoped(&driver.cwd, &request, permissions, driver.control_schema_dir(), self.worker),
                             AcpAdmission::Deny(_)
                         )
                     {
@@ -188,7 +203,7 @@ impl AcpApprovalBridge {
         let mut result = tokio::time::timeout(Duration::from_secs(300), decision)
             .await
             .unwrap_or(Err("runtime_approval_expired"));
-        self.0.clear();
+        self.core.clear();
         let stop = result.is_err();
         if stop || !allowed && !finished {
             cancel.cancel();
@@ -242,10 +257,21 @@ enum LocationScope {
     Blocked,
 }
 
+#[cfg(test)]
 fn admit_acp_tool(
     workspace: &Path,
     request: &AcpPermission,
     permissions: AcpPermissions,
+) -> AcpAdmission {
+    admit_acp_tool_scoped(workspace, request, permissions, None, false)
+}
+
+fn admit_acp_tool_scoped(
+    workspace: &Path,
+    request: &AcpPermission,
+    permissions: AcpPermissions,
+    schema_dir: Option<&ControlSchemaDirectory>,
+    worker: bool,
 ) -> AcpAdmission {
     let tool = &request.tool;
     let (class, mcp_read) = classify(tool);
@@ -265,9 +291,19 @@ fn admit_acp_tool(
     if let Some(command) = tool["rawInput"]["command"]
         .as_str()
         .or(tool["rawInput"]["cmd"].as_str())
-        && command_accesses_protected_resource(command)
+        && (command_accesses_protected_resource(command)
+            || command.to_ascii_lowercase().contains(".gemini"))
     {
         return deny("protected_command_denied");
+    }
+    if let Some(schema_dir) = schema_dir
+        && is_control_schema_read(workspace, tool, schema_dir, |name| {
+            crate::harness::launch_resources::allows_control_tool(&format!(
+                "mcp__peer_control__{name}"
+            ))
+        })
+    {
+        return AcpAdmission::Allow;
     }
     if let Some(control_tool) = classify_peer_control_tool(tool) {
         if control_tool.is_read_only() {
@@ -301,6 +337,12 @@ fn admit_acp_tool(
         LocationScope::InWorkspace => true,
         LocationScope::OutsideWorkspace => false,
     };
+    if worker
+        && matches!(class, AcpClass::Edit | AcpClass::Move | AcpClass::Delete)
+        && (!in_workspace || file_targets(tool, true).next().is_none())
+    {
+        return deny("runtime_policy_denied");
+    }
     let id = super::safe_id(&tool["toolCallId"]).unwrap_or_else(|| "acp-tool".into());
     if class_is_edit(&class)
         && in_workspace
@@ -724,6 +766,7 @@ fn protected_acp_component(name: &str) -> bool {
         ".git"
             | ".claude"
             | ".peer-agent"
+            | ".gemini"
             | ".ssh"
             | "credentials"
             | "credentials.json"
@@ -750,16 +793,170 @@ fn protected_acp_path(path: &Path) -> bool {
     })
 }
 
-fn inspect_locations(workspace: &Path, tool: &Value, class: &AcpClass) -> LocationScope {
-    let Some(locations) = tool["locations"].as_array() else {
-        return LocationScope::InWorkspace;
+pub(super) struct ControlSchemaDirectory {
+    home: PathBuf,
+    directory: PathBuf,
+}
+
+/// Take the schema location from the host launch configuration, never an ACP frame.
+pub(super) fn antigravity_schema_dir(args: &[&str]) -> Option<ControlSchemaDirectory> {
+    let home = std::env::home_dir()?.canonicalize().ok()?;
+    let mut gemini = ".gemini";
+    let mut data = "antigravity-cli";
+    let mut cli = "";
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        let target = match flag {
+            "--gemini-dir" | "--gemini_dir" => &mut gemini,
+            "--app-data-dir" | "--app_data_dir" => &mut data,
+            "--cli_dir_name" => &mut cli,
+            _ => continue,
+        };
+        *target = inline.or_else(|| args.next())?;
+    }
+    let safe = |p: &Path| p.components().all(|c| !matches!(c, Component::ParentDir));
+    let configured = home.join(gemini).join(data).join(cli);
+    let supported = home.join(".gemini");
+    let app_support = home.join("Library/Application Support");
+    if !safe(&configured)
+        || (!configured.starts_with(&supported) && !configured.starts_with(&app_support))
+        || configured == supported
+        || configured == app_support
+        || protected_runtime_path(&configured)
+    {
+        return None;
+    }
+    Some(ControlSchemaDirectory {
+        home,
+        directory: configured.join("mcp/peer_control"),
+    })
+}
+
+fn is_control_schema_read(
+    workspace: &Path,
+    tool: &Value,
+    schema_dir: &ControlSchemaDirectory,
+    projected: impl Fn(&str) -> bool,
+) -> bool {
+    if tool["kind"] != "read" || !tool["content"].as_array().is_none_or(Vec::is_empty) {
+        return false;
+    }
+    let raw = &tool["rawInput"];
+    if !raw.is_null()
+        && !raw.as_object().is_some_and(|args| {
+            args.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "Path"
+                        | "path"
+                        | "file_path"
+                        | "StartLine"
+                        | "EndLine"
+                        | "start_line"
+                        | "end_line"
+                        | "toolName"
+                        | "name"
+                )
+            }) && ["toolName", "name"]
+                .into_iter()
+                .all(|key| args.get(key).is_none_or(|value| value == "read_file"))
+        })
+    {
+        return false;
+    }
+    let Ok(root) = schema_dir.directory.canonicalize() else {
+        return false;
     };
+    if root != schema_dir.directory || !root.is_dir() {
+        return false;
+    }
+    let locations = tool["locations"].as_array().into_iter().flatten();
+    let targets = locations.map(|location| &location["path"]).chain(
+        ["Path", "path", "file_path"]
+            .into_iter()
+            .filter_map(|key| raw.get(key)),
+    );
+    let mut first = None;
+    for value in targets {
+        let Some(path) = value
+            .as_str()
+            .filter(|path| !path.is_empty() && !path.contains(['\r', '\n', '\0']))
+        else {
+            return false;
+        };
+        let joined = if let Some(home_relative) = path.strip_prefix("~/") {
+            schema_dir.home.join(home_relative)
+        } else {
+            workspace.join(path)
+        };
+        let Ok(target) = joined.canonicalize() else {
+            return false;
+        };
+        let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        if target.parent() != Some(root.as_path())
+            || joined.file_name() != target.file_name()
+            || first.as_ref().is_some_and(|prior| *prior != target)
+            || !(name == "instructions.md" || name.strip_suffix(".json").is_some_and(&projected))
+            || !std::fs::symlink_metadata(&joined).is_ok_and(|meta| {
+                if !meta.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 {
+                        return false;
+                    }
+                }
+                true
+            })
+        {
+            return false;
+        }
+        first = Some(target);
+    }
+    first.is_some()
+}
+
+fn file_targets(tool: &Value, include_raw: bool) -> impl Iterator<Item = &Value> {
+    tool["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|location| &location["path"])
+        .chain(
+            [
+                "path",
+                "Path",
+                "file_path",
+                "filePath",
+                "TargetFile",
+                "target_file",
+                "destination",
+                "source",
+            ]
+            .into_iter()
+            .filter(move |_| include_raw)
+            .filter_map(|key| tool["rawInput"].get(key)),
+        )
+}
+
+fn inspect_locations(workspace: &Path, tool: &Value, class: &AcpClass) -> LocationScope {
+    let target_kind = matches!(
+        class,
+        AcpClass::Read | AcpClass::Search | AcpClass::Edit | AcpClass::Delete | AcpClass::Move
+    );
     let canonical_workspace: PathBuf = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
     let mut outside = false;
-    for location in locations {
-        let Some(path) = location["path"].as_str() else {
+    for value in file_targets(tool, target_kind) {
+        let Some(path) = value.as_str() else {
             return LocationScope::Blocked;
         };
         match inspect_location(&canonical_workspace, path, class) {
@@ -876,7 +1073,7 @@ fn classify_resolved_path(
 
 fn payload_secret(tool: &Value) -> bool {
     let mut texts = Vec::new();
-    for key in ["command", "cmd", "path", "url"] {
+    for key in ["command", "cmd", "path", "Path", "file_path", "url"] {
         if let Some(text) = tool["rawInput"][key].as_str() {
             texts.push(text);
         }
@@ -1208,6 +1405,129 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_schema_reads_only_the_current_projected_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join(".peer-agent/goal-plans/worktrees/plan/plan");
+        let runtime = root.join(".gemini/antigravity-cli/mcp");
+        let schema = runtime.join("peer_control");
+        let schema_dir = ControlSchemaDirectory {
+            home: root.clone(),
+            directory: schema.clone(),
+        };
+        let other = runtime.join("other_server");
+        for path in [&workspace, &schema, &other] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let expected = schema.join("matter_read.json");
+        let credential = root.join(".gemini/oauth_creds.json");
+        let spec = root.join(".peer-agent/spec.md");
+        for path in [
+            &expected,
+            &credential,
+            &spec,
+            &schema.join("matter_submit.json"),
+            &other.join("x.json"),
+            &schema.join("instructions.md"),
+        ] {
+            std::fs::write(path, "{}").unwrap();
+        }
+        symlink(&credential, schema.join("workspace_read.json")).unwrap();
+        let projected = |tool: &str| matches!(tool, "matter_read" | "workspace_read");
+        let read = |path: &std::path::Path, raw: &std::path::Path| json!({"kind":"read", "locations":[{"path":path}], "rawInput":{"Path":raw}});
+        let relative = std::path::Path::new(
+            "../../../../../.gemini/antigravity-cli/mcp/peer_control/matter_read.json",
+        );
+        assert!(is_control_schema_read(
+            &workspace,
+            &read(relative, &expected),
+            &schema_dir,
+            projected
+        ));
+        let tilde = Path::new("~/.gemini/antigravity-cli/mcp/peer_control/matter_read.json");
+        assert!(is_control_schema_read(
+            &workspace,
+            &read(relative, tilde),
+            &schema_dir,
+            projected
+        ));
+        assert!(is_control_schema_read(
+            &workspace,
+            &read(
+                &schema.join("instructions.md"),
+                &schema.join("instructions.md")
+            ),
+            &schema_dir,
+            projected
+        ));
+        for path in [
+            &credential,
+            &spec,
+            &schema.join("matter_submit.json"),
+            &other.join("x.json"),
+            &schema.join("workspace_read.json"),
+        ] {
+            assert!(!is_control_schema_read(
+                &workspace,
+                &read(path, path),
+                &schema_dir,
+                projected
+            ));
+        }
+        assert!(!is_control_schema_read(
+            &workspace,
+            &read(relative, &credential),
+            &schema_dir,
+            projected
+        ));
+        assert!(!is_control_schema_read(
+            &workspace,
+            &read(relative, Path::new("~/.gemini/oauth_creds.json")),
+            &schema_dir,
+            projected
+        ));
+        for kind in ["edit", "write", "move", "delete", "execute", "search"] {
+            let mut forged = read(relative, &expected);
+            forged["kind"] = json!(kind);
+            assert!(!is_control_schema_read(
+                &workspace,
+                &forged,
+                &schema_dir,
+                projected
+            ));
+        }
+        let grant = RuntimePermissionTranslator::FullAccess.generic_acp();
+        for path in [
+            &expected,
+            &credential,
+            &spec,
+            &other.join("x.json"),
+            &root.join("elsewhere"),
+        ] {
+            let request = permission(read(path, path), &["allow_once", "reject_once"]);
+            if path != &root.join("elsewhere") {
+                assert!(matches!(
+                    admit_acp_tool(&workspace, &request, grant),
+                    AcpAdmission::Deny(_)
+                ));
+            }
+        }
+        let escape = permission(
+            read(
+                std::path::Path::new("../secret"),
+                std::path::Path::new("../secret"),
+            ),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &escape, grant),
+            AcpAdmission::Deny(_)
+        ));
     }
 
     fn permission(tool: Value, kinds: &[&str]) -> AcpPermission {
@@ -1691,7 +2011,7 @@ mod tests {
             assert_eq!(item["type"], expected_type);
 
             let bridge = AcpApprovalBridge::default();
-            let (_admission, _outcome) = bridge.0.stage(item.clone()).unwrap();
+            let (_admission, _outcome) = bridge.core.stage(item.clone()).unwrap();
             let allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
             let mut registry = ProviderRegistry::default();
             registry.register(bridge.provider());

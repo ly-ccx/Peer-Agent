@@ -7,7 +7,7 @@ use peer_store::{
 };
 use std::path::Path;
 
-pub(super) fn validate_artifact_text(text: &str, field: &'static str) -> Result<()> {
+pub(crate) fn validate_artifact_text(text: &str, field: &'static str) -> Result<()> {
     if text.trim().is_empty()
         || text
             .chars()
@@ -131,10 +131,154 @@ pub(super) fn bounded_handoff_text(full: &str, spec_path: &str, absolute: Option
     )
 }
 
-pub(crate) const MISSING_DELIVERY: &str = "The delegated task ended without a valid delivery report (artifact_invalid: missing_delivery_report). The final reply was empty and the worktree has no changes. If the specification could not be read, open the trace and dispatch the task again.";
+/// Stored summaries for external workers exclude native file instructions.
+pub(crate) fn specification_assignment(brief: &str) -> &str {
+    [
+        "\n\nAuthoritative specification:",
+        "\n\nspecPath:",
+        "\n\nThe full specification is",
+    ]
+    .iter()
+    .filter_map(|marker| brief.find(marker))
+    .min()
+    .map_or(brief, |end| &brief[..end])
+}
 
-/// `Ok(None)` is not a Matter plan. `Ok(Some)` is a non-empty report body to store.
-/// `Err` is a real empty delivery and must fail as `artifact_invalid`.
+const INLINE_WORKER_SPEC_BYTES: u64 = 16 * 1024;
+
+pub(crate) struct WorkerSpecification {
+    pub(crate) revision: u64,
+    pub(crate) artifact: MatterArtifactRecord,
+    pub(crate) number: Value,
+}
+
+impl WorkerSpecification {
+    pub(crate) fn load(
+        home: &Path,
+        scope: &str,
+        matter: &str,
+        revision: u64,
+    ) -> std::result::Result<Self, crate::ProjectError> {
+        let (doc, artifact) = MatterStore::new(home)
+            .read(scope, |read| {
+                let read = read.ok_or(MatterStoreError::NotFound)?;
+                let doc = read.get(matter)?;
+                let artifact = read
+                    .latest_matter_artifacts(matter)?
+                    .into_iter()
+                    .find(|artifact| {
+                        artifact.kind == "spec" && u64::try_from(artifact.version) == Ok(revision)
+                    });
+                Ok::<_, MatterStoreError>((doc, artifact))
+            })
+            .map_err(|_| crate::ProjectError::code("matter_worker_spec_unavailable"))?;
+        let artifact = artifact
+            .filter(|_| doc["briefRevision"].as_u64() == Some(revision))
+            .ok_or_else(|| crate::ProjectError::code("matter_worker_spec_changed"))?;
+        Ok(Self {
+            revision,
+            artifact,
+            number: doc["number"].clone(),
+        })
+    }
+
+    pub(crate) fn header(&self) -> String {
+        format!(
+            "Matter {} (matterId: {}, briefRevision: {}, spec.sha256: {}, specBytes: {}).",
+            self.number,
+            self.artifact.matter_id,
+            self.revision,
+            self.artifact.sha256,
+            self.artifact.bytes,
+        )
+    }
+
+    pub(crate) fn mcp_prompt(&self, submit: bool) -> String {
+        let delivery = if submit {
+            "When done, call peer_control matter_submit with operation_id, short_summary, and the complete report_body. If submission is unavailable, put the complete report in your final reply."
+        } else {
+            "Put the complete delivery report in your final reply. The host stores it as report.md."
+        };
+        format!(
+            "{}\nFirst call matter_read on the current session's peer_control MCP tools with {{\"include_spec\":true}}. While specNextOffset is non-null, repeat with include_spec and spec_offset set to that value. Read the complete specification and check its SHA-256 against the bound digest. Use the MCP tool directly. Do not use native file tools to read the host data directory. Perform repository edits, commands, and verification in the current managed Git worktree.\n{}",
+            self.header(),
+            delivery,
+        )
+    }
+
+    pub(crate) fn inline_prompt(&self, home: &Path) -> std::result::Result<String, &'static str> {
+        if u64::try_from(self.artifact.bytes).map_or(true, |bytes| bytes > INLINE_WORKER_SPEC_BYTES)
+        {
+            return Err("matter_worker_spec_mcp_required");
+        }
+        let path = format!("spec/v{}.md", self.revision);
+        let slice = MatterFiles::new(home)
+            .read_artifact_slice(&self.artifact.matter_id, &path, 0, INLINE_WORKER_SPEC_BYTES)
+            .map_err(|_| "matter_worker_spec_unavailable")?;
+        if slice.bytes.len() as u64 != slice.total_bytes
+            || i64::try_from(slice.total_bytes) != Ok(self.artifact.bytes)
+            || crate::sha256_hex(&slice.bytes) != self.artifact.sha256
+        {
+            return Err("matter_worker_spec_changed");
+        }
+        let text = String::from_utf8(slice.bytes).map_err(|_| "matter_worker_spec_unavailable")?;
+        validate_artifact_text(&text, "spec").map_err(|_| "matter_worker_spec_unavailable")?;
+        Ok(format!(
+            "{}\nThe complete authoritative specification follows as task context. Perform repository work in the current worktree and deliver the full report in your final reply.\n\n{}",
+            self.header(),
+            text,
+        ))
+    }
+}
+
+pub(crate) const MISSING_DELIVERY: &str = "The delegated task ended without a valid delivery report (artifact_invalid: missing_delivery_report). The final reply was empty and there was no submitted report.";
+
+pub(crate) fn project_external_delivery(
+    home: &Path,
+    scope: &str,
+    plan: &mut Value,
+) -> std::result::Result<bool, &'static str> {
+    let Some(matter) = plan["delegationOrigin"]["matterId"].as_str() else {
+        return Ok(false);
+    };
+    let run = canonical_matter_run_id(plan).ok_or("matter_delivery_scope_unavailable")?;
+    let epoch = plan["delegationOrigin"]["followUpEpoch"]
+        .as_u64()
+        .unwrap_or_default();
+    let receipt = MatterStore::new(home)
+        .read(scope, |read| {
+            read.ok_or(MatterStoreError::NotFound)?
+                .worker_submission(matter, run, epoch)
+        })
+        .map_err(|_| "matter_delivery_lookup_failed")?;
+    let Some(receipt) = receipt else {
+        return Ok(false);
+    };
+    let report = &receipt["reportArtifact"];
+    let diff = &receipt["diffArtifact"];
+    for artifact in [report, diff] {
+        let path = artifact["relativePath"]
+            .as_str()
+            .ok_or("matter_delivery_artifact_unavailable")?;
+        let slice = MatterFiles::new(home)
+            .read_artifact_slice(matter, path, 0, MAX_MATTER_ARTIFACT_BYTES)
+            .map_err(|_| "matter_delivery_artifact_unavailable")?;
+        if slice.total_bytes != slice.bytes.len() as u64
+            || artifact["bytes"].as_u64() != Some(slice.total_bytes)
+            || artifact["sha256"].as_str() != Some(crate::sha256_hex(&slice.bytes).as_str())
+        {
+            return Err("matter_delivery_artifact_unavailable");
+        }
+    }
+    let origin = &mut plan["delegationOrigin"];
+    origin["reportPath"] = report["relativePath"].clone();
+    origin["reportBytes"] = report["bytes"].clone();
+    origin["reportVersion"] = receipt["reportVersion"].clone();
+    origin["diffPath"] = diff["relativePath"].clone();
+    origin["diffSummary"] = receipt["diffSummary"].clone();
+    Ok(true)
+}
+
 pub(crate) fn ensure_matter_delivery(
     home: &Path,
     plan: &Value,
@@ -146,39 +290,26 @@ pub(crate) fn ensure_matter_delivery(
     {
         return Ok(None);
     }
-    let text = output.trim();
-    if !text.is_empty() {
-        return Ok(Some(text.to_owned()));
+    if !output.trim().is_empty() {
+        return Ok(Some(output.to_owned()));
     }
-    if let Some(existing) = stored_report(home, plan) {
-        return Ok(Some(existing));
-    }
-    let changed = plan["delegationOrigin"]["diffSummary"]["filesChanged"]
-        .as_u64()
-        .unwrap_or(0);
-    if changed > 0 {
-        let summary = plan["delegationOrigin"]["diffSummary"].to_string();
-        return Ok(Some(format!(
-            "# Delivery\n\nThe worker changed {changed} worktree file(s) and left no prose report.\n\n```json\n{summary}\n```\n"
-        )));
+    let matter = plan["delegationOrigin"]["matterId"]
+        .as_str()
+        .unwrap_or_default();
+    if let Some(run) = canonical_matter_run_id(plan) {
+        let relative = format!("runs/{run}/report.md");
+        if let Ok(slice) = MatterFiles::new(home).read_artifact_slice(
+            matter,
+            &relative,
+            0,
+            MAX_MATTER_ARTIFACT_BYTES,
+        ) && let Ok(text) = String::from_utf8(slice.bytes)
+            && !text.trim().is_empty()
+        {
+            return Ok(Some(text));
+        }
     }
     Err(MISSING_DELIVERY.to_owned())
-}
-
-fn stored_report(home: &Path, plan: &Value) -> Option<String> {
-    let matter = plan["delegationOrigin"]["matterId"].as_str()?;
-    let run = canonical_matter_run_id(plan)?;
-    let relative = plan["delegationOrigin"]["reportPath"]
-        .as_str()
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("runs/{run}/report.md"));
-    let slice = MatterFiles::new(home)
-        .read_artifact_slice(matter, &relative, 0, MAX_MATTER_ARTIFACT_BYTES)
-        .ok()?;
-    let text = String::from_utf8(slice.bytes).ok()?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 pub(super) fn publish_spec(
@@ -291,6 +422,33 @@ pub(crate) fn record_worker_delivery(home: &Path, plan: &mut Value, output: &str
             }
         }
     }
+    if let Err(code) = record_worker_diff(home, plan, scope.as_deref(), &matter_id, &run_id) {
+        plan["delegationOrigin"]["diffError"] = json!(code);
+    }
+}
+
+pub(crate) fn record_external_worker_diff(
+    home: &Path,
+    scope: &str,
+    plan: &mut Value,
+) -> std::result::Result<(), &'static str> {
+    let matter_id = plan["delegationOrigin"]["matterId"]
+        .as_str()
+        .ok_or("matter_delivery_scope_unavailable")?
+        .to_owned();
+    let run_id = canonical_matter_run_id(plan)
+        .ok_or("matter_delivery_scope_unavailable")?
+        .to_owned();
+    record_worker_diff(home, plan, Some(scope), &matter_id, &run_id)
+}
+
+fn record_worker_diff(
+    home: &Path,
+    plan: &mut Value,
+    scope: Option<&str>,
+    matter_id: &str,
+    run_id: &str,
+) -> std::result::Result<(), &'static str> {
     let base = plan["deliveryBinding"]["baselineCommit"]
         .as_str()
         .unwrap_or("");
@@ -299,31 +457,25 @@ pub(crate) fn record_worker_delivery(home: &Path, plan: &mut Value, output: &str
             .collect_structured_diff(Path::new(path), base),
         _ => crate::worktree::StructuredWorktreeDiff::unavailable(base, "no_worktree"),
     };
-    if let Ok(body) = serde_json::to_string(&diff) {
-        match files.write_run_diff(&matter_id, &run_id, &body) {
-            Ok(written) => {
-                plan["delegationOrigin"]["diffPath"] = json!(written.relative_path);
-                plan["delegationOrigin"]["diffSummary"] = json!({
-                    "diffStatus": diff.diff_status,
-                    "filesChanged": diff.files_changed,
-                    "insertions": diff.insertions,
-                    "deletions": diff.deletions,
-                    "truncated": diff.truncated,
-                    "diffPath": written.relative_path,
-                });
-                if let Some(scope) = scope.as_deref()
-                    && let Err(error) = register_written(
-                        home, scope, &matter_id, &run_id, "diff", version, &written,
-                    )
-                {
-                    plan["delegationOrigin"]["diffRegisterError"] = json!(error);
-                }
-            }
-            Err(error) => {
-                plan["delegationOrigin"]["diffError"] = json!(error.to_string());
-            }
-        }
+    let body = serde_json::to_string(&diff).map_err(|_| "matter_diff_encoding_failed")?;
+    let written = MatterFiles::new(home)
+        .write_run_diff(matter_id, run_id, &body)
+        .map_err(|_| "matter_diff_write_failed")?;
+    if let Some(scope) = scope {
+        let version = MatterStore::new(home)
+            .max_artifact_version(scope, matter_id, "diff", run_id)
+            .map_err(|_| "matter_diff_lookup_failed")?
+            .saturating_add(1) as u64;
+        register_written(home, scope, matter_id, run_id, "diff", version, &written)
+            .map_err(|_| "matter_diff_register_failed")?;
     }
+    plan["delegationOrigin"]["diffPath"] = json!(written.relative_path);
+    plan["delegationOrigin"]["diffSummary"] = json!({
+        "diffStatus":diff.diff_status, "filesChanged":diff.files_changed,
+        "insertions":diff.insertions, "deletions":diff.deletions,
+        "truncated":diff.truncated, "diffPath":written.relative_path,
+    });
+    Ok(())
 }
 
 pub(crate) fn hydrate_worker_output(home: &Path, plan: &Value, fallback: &str) -> HydratedReport {

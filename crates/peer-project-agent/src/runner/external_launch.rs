@@ -242,6 +242,8 @@ impl ExternalTurn<'_> {
             role: self.role,
             matter_id: self.matter.map(str::to_owned),
             run_id,
+            spec_binding: None,
+            delivery_authority: None,
             is_global,
             steward: self.steward.clone(),
             matter_host,
@@ -406,6 +408,22 @@ pub(crate) struct ControlProjection {
 }
 
 impl ControlProjection {
+    pub(crate) fn bind_worker_spec(
+        &mut self,
+        revision: u64,
+        sha: &str,
+        authority: Option<(u64, i64)>,
+    ) {
+        self.provider.spec_binding = Some((revision, sha.to_owned()));
+        self.provider.delivery_authority = authority;
+    }
+
+    pub(crate) fn has_matter_submit(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|id| id == "local.peer_control.matter_submit")
+    }
+
     pub fn include(
         control: Option<&Self>,
         allowed: &mut Vec<String>,

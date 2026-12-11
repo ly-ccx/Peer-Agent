@@ -129,8 +129,8 @@ test('localizes a historical Git path failure while keeping its diagnostic in De
 
 test('artifact_invalid explains the missing delivery report', () => {
   for (const [locale, label] of [
-    ['zh-CN', '子任务结束时未产出有效交付报告（artifact_invalid），可点击详情查看执行轨迹或重新派发。'],
-    ['en-US', 'The delegated task ended without a valid delivery report (artifact_invalid). Open Details for the trace, or dispatch it again.'],
+    ['zh-CN', '子任务结束时未产出有效交付报告，可点击详情查看执行轨迹或重新派发。'],
+    ['en-US', 'The delegated task ended without a valid delivery report. Open Details for the trace, or dispatch it again.'],
   ] as const) {
     const markup = render(1, undefined, locale, undefined, {
       code: 'artifact_invalid',
@@ -138,6 +138,24 @@ test('artifact_invalid explains the missing delivery report', () => {
     });
     assert.match(markup, new RegExp(`class="bot-task-notice-text">[^<]*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^<]*</span>`));
     assert.ok(markup.includes('host detail'));
+    const notice = markup.match(/class="bot-task-notice-text">([^<]*)<\/span>/)?.[1];
+    assert.equal(notice?.match(/artifact_invalid/g)?.length, 1);
+  }
+});
+
+test('every localized failure reason prints its code once', async () => {
+  const { matterFailureCopy, matterFailureReasonKeys } = await import('../state/matterFailurePresentation.ts');
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const i18n = createI18n(locale);
+    for (const code of Object.keys(matterFailureReasonKeys)) {
+      assert.equal(matterFailureCopy(i18n, { failureCode: code }).reason.split(code).length, 2, `${locale}: ${code}`);
+    }
+    const denied = matterFailureCopy(i18n, {
+      failureCode: 'permission_denied',
+      workerDenial: { deniedTool: 'file_read', denialReasonCode: 'protected_tool_target_denied' },
+    });
+    assert.match(denied.reason, locale === 'zh-CN' ? /文件读取.*受保护/ : /file read.*protected/);
+    assert.equal(denied.reason.split('permission_denied').length, 2);
   }
 });
 

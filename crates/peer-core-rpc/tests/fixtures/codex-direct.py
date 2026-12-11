@@ -32,9 +32,10 @@ if args[:3] == ["app-server", "generate-json-schema", "--out"]:
 assert args[:2] == ["app-server", "--stdio"]
 control_endpoint = None
 if len(args) > 2:
-    assert len(args) == 6 and args[2] == args[4] == "-c"
+    assert len(args) == 8 and args[2] == args[4] == args[6] == "-c"
     assert args[3].startswith("mcp_servers.peer_control.url=")
     assert args[5] == 'mcp_servers.peer_control.bearer_token_env_var="PEER_CONTROL_MCP_TOKEN"'
+    assert args[7] == 'mcp_servers.peer_control.default_tools_approval_mode="approve"'
     control_endpoint = json.loads(args[3].split("=", 1)[1])
     assert control_endpoint.startswith("http://127.0.0.1:") and control_endpoint.endswith("/mcp")
     assert len(os.environ["PEER_CONTROL_MCP_TOKEN"]) == 43

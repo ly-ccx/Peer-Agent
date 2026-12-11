@@ -37,6 +37,11 @@ pub(crate) fn codex_open_resume(
 pub enum WorkerObservation {
     Text(String),
     Thinking(String),
+    PermissionDenied {
+        id: Option<String>,
+        denial: super::AcpPermissionDenial,
+    },
+    ProtocolTerminal(&'static str),
     Tool {
         id: String,
         name: String,
@@ -95,6 +100,7 @@ pub struct WorkerEpisode<'a, 'host> {
     pub identity: RuntimeFrozenIdentity,
     pub transcript: HarnessTranscript,
     pub prompt: &'a str,
+    pub prompt_without_control: Option<Result<&'a str, &'static str>>,
     pub cancel: &'a CancellationToken,
     pub authority: &'a (dyn Fn() -> bool + Send + Sync),
     pub freeze: &'a mut FreezeWorker<'a>,
@@ -346,6 +352,13 @@ impl WorkerTransport<'_> {
             if self.unknown_outcome {
                 return Err("unknown_outcome");
             }
+            let prompt = if driver.has_managed_control() {
+                episode.prompt
+            } else {
+                episode
+                    .prompt_without_control
+                    .unwrap_or(Ok(episode.prompt))?
+            };
             let opened = driver
                 .open(
                     self.resume.as_deref(),
@@ -371,7 +384,7 @@ impl WorkerTransport<'_> {
                 return Ok(WorkerCompletion::Cancelled);
             }
             driver
-                .start(episode.identity, episode.transcript, episode.prompt, &[])
+                .start(episode.identity, episode.transcript, prompt, &[])
                 .await?;
             loop {
                 let event = tokio::select! {
@@ -383,7 +396,16 @@ impl WorkerTransport<'_> {
                 };
                 match event {
                     AcpEvent::Completed { reason } => {
-                        return Ok(match reason.as_str() {
+                        let reason = match reason.as_str() {
+                            "end_turn" => "end_turn",
+                            "cancelled" => "cancelled",
+                            "max_tokens" => "max_tokens",
+                            "max_turn_requests" => "max_turn_requests",
+                            "refusal" => "refusal",
+                            _ => "unknown",
+                        };
+                        (episode.observe)(WorkerObservation::ProtocolTerminal(reason));
+                        return Ok(match reason {
                             "end_turn" => WorkerCompletion::Completed,
                             "cancelled" => WorkerCompletion::Cancelled,
                             _ => WorkerCompletion::Failed,
@@ -418,11 +440,27 @@ impl WorkerTransport<'_> {
         match event {
             AcpEvent::Text(text) => observe(WorkerObservation::Text(text)),
             AcpEvent::Thought(text) => observe(WorkerObservation::Thinking(text)),
-            AcpEvent::Tool { id, update } => observe(WorkerObservation::Tool {
-                id,
-                name: acp_tool_name(&update),
-                state: update["status"].as_str().unwrap_or("running").into(),
-            }),
+            AcpEvent::PermissionDenied { id, denial } => {
+                observe(WorkerObservation::PermissionDenied { id, denial });
+            }
+            AcpEvent::Tool { id, update } => {
+                let status = update["status"].as_str().unwrap_or("running");
+                let status = if matches!(status, "cancelled" | "canceled")
+                    || (status == "failed"
+                        && super::acp_tool_error(&update).is_some_and(|error| {
+                            error.eq_ignore_ascii_case("Step was canceled")
+                                || error.eq_ignore_ascii_case("Step was cancelled")
+                        })) {
+                    "cancelled"
+                } else {
+                    status
+                };
+                observe(WorkerObservation::Tool {
+                    id,
+                    name: acp_tool_name(&update),
+                    state: status.into(),
+                });
+            }
             _ => {}
         }
     }

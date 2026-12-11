@@ -221,7 +221,12 @@ export type WorkerEvent =
   | { readonly kind: 'tool'; readonly stepId: string; readonly name: string; readonly state: 'running' | 'completed' | 'failed' }
   | { readonly kind: 'approval'; readonly approvalId: string };
 export type MatterFailureStage = 'preflight' | 'launch' | 'execution' | 'verification' | 'cancelled' | 'outcome_unknown';
+export type MatterWorkerDenial = {
+  readonly denialReasonCode: string;
+  readonly deniedTool: string;
+};
 export type MatterRunFailure = {
+  readonly workerDenial?: MatterWorkerDenial;
   readonly failureStage?: MatterFailureStage;
   readonly failureCode?: string | null;
   readonly failureReasonCode?: string;

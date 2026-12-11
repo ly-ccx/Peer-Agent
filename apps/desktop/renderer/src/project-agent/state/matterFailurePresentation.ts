@@ -1,7 +1,7 @@
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import type { MatterRunFailure, MatterRunFailureReceipt } from '@peer-agent/protocol';
 
-const reasonKeys = {
+export const matterFailureReasonKeys = {
   tool_not_projected: 'projectAgent.matterFailure.tool_not_projected',
   agent_loop_exhausted: 'projectAgent.matterFailure.agent_loop_exhausted',
   model_timeout: 'projectAgent.matterFailure.model_timeout',
@@ -15,6 +15,10 @@ const reasonKeys = {
   verifier_permission_denied: 'projectAgent.matterFailure.verifier_permission_denied',
   verifier_report_invalid: 'projectAgent.matterFailure.verifier_report_invalid',
   verifier_host_interrupted: 'projectAgent.matterFailure.verifier_host_interrupted',
+  matter_worker_spec_changed: 'projectAgent.matterFailure.matter_worker_spec_changed',
+  matter_worker_spec_unavailable: 'projectAgent.matterFailure.matter_worker_spec_unavailable',
+  matter_worker_spec_mcp_required: 'projectAgent.matterFailure.matter_worker_spec_mcp_required',
+  matter_delivery_persist_failed: 'projectAgent.matterFailure.matter_delivery_persist_failed',
   artifact_invalid: 'projectAgent.matterFailure.artifact_invalid',
   parent_conversation_missing: 'projectAgent.matterFailure.parent_conversation_missing',
   parent_conversation_owner_mismatch: 'projectAgent.matterFailure.parent_conversation_owner_mismatch',
@@ -63,9 +67,18 @@ export function matterFailureCopy(
     : status === 'idle' ? 'idle' : 'blocked';
   const [title, fallback] = stageTitles[classified];
   const reasonCode = safeCode(fact?.failureReasonCode) ?? code;
-  const key = reasonCode && Object.hasOwn(reasonKeys, reasonCode)
-    ? reasonKeys[reasonCode as keyof typeof reasonKeys] : fallback;
-  const reason = i18n.t(key);
+  const key = reasonCode && Object.hasOwn(matterFailureReasonKeys, reasonCode)
+    ? matterFailureReasonKeys[reasonCode as keyof typeof matterFailureReasonKeys] : fallback;
+  const denial = fact?.workerDenial;
+  const tool = denial?.deniedTool === 'file_read' || denial?.deniedTool === 'search'
+    ? 'workerToolRead'
+    : denial?.deniedTool === 'command' ? 'workerToolCommand'
+      : ['file_edit', 'file_delete', 'file_move'].includes(denial?.deniedTool ?? '') ? 'workerToolWrite' : 'workerToolOther';
+  const reason = code === 'permission_denied' && denial
+    ? i18n.t(denial.denialReasonCode === 'protected_tool_target_denied'
+      ? 'projectAgent.matterFailure.workerProtectedPathDenied'
+      : 'projectAgent.matterFailure.workerPermissionDenied', { tool: i18n.t(`projectAgent.matterFailure.${tool}`) })
+    : i18n.t(key);
   return {
     title: i18n.t(title),
     reason: code ? i18n.t('projectAgent.matterFailure.withCode', { reason, code }) : reason,
@@ -75,11 +88,15 @@ export function matterFailureCopy(
 export function readMatterFailureDiagnostic(row: Record<string, unknown>): MatterRunFailure {
   const stage = row.failureStage;
   const reason = safeCode(row.failureReasonCode);
+  const denial = row.workerDenial as Record<string, unknown> | undefined;
+  const denialReasonCode = safeCode(denial?.denialReasonCode);
+  const deniedTool = safeCode(denial?.deniedTool);
   return {
     ...(stage === 'preflight' || stage === 'launch' || stage === 'execution'
       || stage === 'verification' || stage === 'cancelled' || stage === 'outcome_unknown'
       ? { failureStage: stage } : {}),
     ...(reason ? { failureReasonCode: reason } : {}),
+    ...(denialReasonCode && deniedTool ? { workerDenial: { denialReasonCode, deniedTool } } : {}),
   };
 }
 

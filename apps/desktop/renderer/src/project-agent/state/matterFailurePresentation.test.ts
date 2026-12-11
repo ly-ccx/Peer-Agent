@@ -38,3 +38,18 @@ test('host failure receipt survives conversation projection with a Matter naviga
   assert.equal(visible?.cards[0]?.matterRunFailure?.matterId, 'm-10');
   assert.equal(visible?.cards[0]?.matterRunFailure?.number, 10);
 });
+
+test('a worker denial remains localized after projecting the host receipt and detail', () => {
+  const msg = normalizeBotMessage({
+    id: 'denial', role: 'assistant', kind: 'system_card', content: '',
+    cards: [{ cardId: 'denial', kind: 'matter_run_failure', matterId: 'm-11', number: 11,
+      title: 'Repair', transition: 'failed', failureStage: 'execution', failureCode: 'permission_denied',
+      workerDenial: { deniedTool: 'file_read', denialReasonCode: 'protected_tool_target_denied' } }],
+  });
+  assert.ok(msg);
+  const receipt = visibleBotMessages([msg])[0]?.cards[0]?.matterRunFailure;
+  assert.ok(receipt);
+  const detail = matterFailureCopy(createI18n('zh-CN'), { ...receipt, hostStatus: 'failed' });
+  assert.match(detail.reason, /文件读取.*受保护/);
+  assert.equal(detail.reason.split('permission_denied').length, 2);
+});
