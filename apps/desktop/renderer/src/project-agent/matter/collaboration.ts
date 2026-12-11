@@ -1,9 +1,11 @@
 import type {
+  MatterActivity,
   MatterArtifactRead,
   MatterCollaborationEvent,
   MatterResult,
   MatterRevisionReceipt,
 } from '@peer-agent/protocol';
+import { filterHumanTimelineEvidenceRefs } from './timelineEvidence.ts';
 
 /** Documents inside this budget are read to the end. Larger files keep an explicit remainder. */
 export const MATTER_ARTIFACT_BUDGET = 256 * 1024;
@@ -150,14 +152,21 @@ export function resolveReportPath(input: {
   return input.latestReport || 'report.md';
 }
 
+export type DossierTab = 'report' | 'spec' | 'diff' | 'timeline';
+
+export function resolveDossierTab(dossier?: DossierTab): DossierTab {
+  if (dossier === 'spec' || dossier === 'diff' || dossier === 'timeline' || dossier === 'report') return dossier;
+  return 'report';
+}
+
 export function openTimelineArtifact(path: string): {
-  readonly tab: 'report' | 'diff';
+  readonly tab: 'report' | 'spec' | 'diff';
   readonly source?: 'report' | 'spec';
   readonly reportPath?: string;
   readonly diffPath?: string;
 } {
   if (path.endsWith('diff.json')) return { tab: 'diff', diffPath: path };
-  if (path.endsWith('spec.md')) return { tab: 'report', source: 'spec' };
+  if (path.endsWith('spec.md')) return { tab: 'spec', source: 'spec' };
   return { tab: 'report', source: 'report', reportPath: path };
 }
 
@@ -322,4 +331,325 @@ export function artifactEmptyCopy(kind: 'report' | 'spec' | 'diff', isZh: boolea
 export function artifactFailureCopy(code: string, kind: 'report' | 'spec' | 'diff', isZh: boolean): string | null {
   if (code !== 'NOT_FOUND' && !code.endsWith('NOT_FOUND')) return null;
   return artifactEmptyCopy(kind, isZh);
+}
+
+export const MATTER_MILESTONE_ACTIVITY_KINDS = new Set([
+  'created', 'matter_created', 'matter_delivered', 'delivered', 'matter_reopened', 'reopened',
+  'matter_cancelled', 'cancelled', 'matter_comment', 'comment', 'matter_thread_message', 'worker_coordination',
+  'matter_reviewed', 'deliverable_linked', 'matter_force_closed', 'external_linked', 'matter_waiting',
+  'external_progress', 'brief_updated', 'status_changed', 'run_dispatch_rejected', 'run_settled',
+]);
+
+const PROTECTED_ACTIVITY_KINDS = new Set([
+  'created', 'matter_created', 'delivered', 'matter_delivered', 'cancelled', 'matter_cancelled',
+  'reopened', 'matter_reopened', 'run_settled', 'run_dispatch_rejected', 'matter_force_closed',
+]);
+
+const ACTIVITY_LABELS: Record<string, readonly [string, string]> = {
+  matter_created: ['建立任务书', 'Matter created'],
+  matter_delivered: ['验收结项', 'Delivered'],
+  matter_reopened: ['重开任务书', 'Reopened'],
+  matter_cancelled: ['取消任务书', 'Cancelled'],
+  matter_comment: ['静默备注', 'Silent note'],
+  matter_thread_message: ['会话消息', 'Thread message'],
+  worker_coordination: ['协同记录', 'Coordination'],
+  matter_reviewed: ['验收记录', 'Reviewed'],
+  deliverable_linked: ['关联交付物', 'Deliverable linked'],
+  created: ['建立任务书', 'Matter created'],
+  updated: ['更新任务书', 'Matter updated'],
+  brief_updated: ['更新约定', 'Brief updated'],
+  status_changed: ['更新状态', 'Status updated'],
+  run_dispatched: ['派发执行', 'Run dispatched'],
+  run_dispatch_rejected: ['派发被拒绝', 'Dispatch rejected'],
+  run_settled: ['执行已结算', 'Run settled'],
+  decision_asked: ['请求决定', 'Decision requested'],
+  decision_answered: ['已决定', 'Decision answered'],
+  comment: ['评论', 'Comment'],
+  matter_force_closed: ['强制结案', 'Force closed'],
+  external_linked: ['关联外链', 'External link added'],
+  matter_waiting: ['更新等待状态', 'Waiting updated'],
+  external_progress: ['外部引擎提报', 'External progress'],
+  delivered: ['已交付', 'Delivered'],
+  reopened: ['重开任务书', 'Reopened'],
+  cancelled: ['取消任务书', 'Cancelled'],
+  session_claimed: ['认领旧会话', 'Session claimed'],
+};
+
+const ACTOR_LABELS: Record<string, readonly [string, string]> = {
+  user: ['你', 'You'],
+  owner: ['你', 'You'],
+  main_bot: ['主机器人', 'Main Bot'],
+  parent_bot: ['主机器人', 'Main Bot'],
+  host: ['执行端', 'Host'],
+  worker: ['协作助手', 'Worker'],
+  system: ['系统', 'System'],
+};
+
+const STATUS_LABELS: Record<string, readonly [string, string]> = {
+  pending: ['待处理', 'Pending'],
+  queued: ['排队中', 'Queued'],
+  in_progress: ['推进中', 'In progress'],
+  working: ['推进中', 'In progress'],
+  running: ['推进中', 'In progress'],
+  waiting: ['等待中', 'Waiting'],
+  waiting_input: ['等待补充', 'Waiting input'],
+  in_review: ['待验收', 'In review'],
+  review: ['待验收', 'In review'],
+  delivered: ['已交付', 'Delivered'],
+  done: ['已交付', 'Done'],
+  succeeded: ['已完成', 'Succeeded'],
+  completed: ['已完成', 'Completed'],
+  cancelled: ['已取消', 'Cancelled'],
+  canceled: ['已取消', 'Cancelled'],
+  failed: ['执行失败', 'Failed'],
+  verification_failed: ['执行失败', 'Verification failed'],
+  blocked: ['执行受阻', 'Blocked'],
+  attention: ['需你处理', 'Needs attention'],
+  idle: ['已停稳', 'Idle'],
+};
+
+const HIGHLIGHT_STATUSES = new Set(['failed', 'verification_failed', 'blocked', 'cancelled', 'canceled', 'rejected']);
+const OK_STATUSES = new Set(['delivered', 'done', 'succeeded', 'completed', 'accepted']);
+
+function readPayloadString(payload: Record<string, unknown> | undefined, keys: readonly string[]): string {
+  if (!payload) return '';
+  for (const key of keys) {
+    const value = payload[key];
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+  }
+  return '';
+}
+
+function humanizeStatusToken(raw: string, isZh: boolean): string {
+  const key = raw.trim().toLowerCase();
+  const known = STATUS_LABELS[key];
+  return known ? known[isZh ? 0 : 1] : raw.trim();
+}
+
+export function statusChangeSummary(payload: Record<string, unknown> | undefined, isZh: boolean): string {
+  if (!payload) return '';
+  const from = readPayloadString(payload, ['from', 'fromStatus', 'previousStatus', 'previousState', 'oldStatus']);
+  const to = readPayloadString(payload, ['to', 'toStatus', 'status', 'nextStatus', 'state', 'lifecycleState', 'newStatus']);
+  const reason = readPayloadString(payload, ['reason', 'summary', 'message', 'detail']);
+  if (from && to && from.toLowerCase() !== to.toLowerCase()) {
+    const transition = `${humanizeStatusToken(from, isZh)} → ${humanizeStatusToken(to, isZh)}`;
+    return reason ? `${transition} · ${reason}` : transition;
+  }
+  if (to) {
+    const target = humanizeStatusToken(to, isZh);
+    return reason ? `${target} · ${reason}` : target;
+  }
+  return reason;
+}
+
+export function foldedStatusUpdatesLabel(foldedCount: number, isZh: boolean): string {
+  if (foldedCount <= 0) return '';
+  if (isZh) return `已合并 ${foldedCount} 条重复状态同步`;
+  return foldedCount === 1
+    ? '1 repeated status update folded'
+    : `${foldedCount} repeated status updates folded`;
+}
+
+export type TimelineMessageHint = {
+  readonly content?: string;
+  readonly turnId?: string;
+};
+
+export type FoldedTimelineEntry = {
+  readonly id: string;
+  readonly source: 'event' | 'activity';
+  readonly seq: number;
+  readonly kind: string;
+  readonly title: string;
+  readonly actor: string;
+  readonly body: string;
+  readonly createdAt: string;
+  readonly tone: 'default' | 'highlight' | 'ok';
+  readonly foldedCount: number;
+  readonly artifactPath?: string | null;
+  readonly mustFix: readonly string[];
+  readonly evidenceRefs: readonly string[];
+  readonly activity?: MatterActivity;
+  readonly event?: MatterCollaborationEvent;
+  readonly turnId?: string;
+};
+
+function extractEvidenceRefs(payload: Record<string, unknown> | undefined): string[] {
+  const value = payload?.evidenceRefs;
+  return Array.isArray(value)
+    ? filterHumanTimelineEvidenceRefs(value.filter((ref): ref is string => typeof ref === 'string'))
+    : [];
+}
+
+function activityKindLabel(kind: string, isZh: boolean): string {
+  const known = ACTIVITY_LABELS[kind];
+  return known ? known[isZh ? 0 : 1] : kind.replaceAll('_', ' ');
+}
+
+function activityActorLabel(actorKind: string, isZh: boolean, botName?: string): string {
+  if ((actorKind === 'main_bot' || actorKind === 'parent_bot') && botName) return botName;
+  const known = ACTOR_LABELS[actorKind];
+  return known ? known[isZh ? 0 : 1] : actorKind.replaceAll('_', ' ');
+}
+
+function deriveTone(kind: string, payload: Record<string, unknown> | undefined): 'default' | 'highlight' | 'ok' {
+  if (kind === 'run_dispatch_rejected' || kind === 'cancelled' || kind === 'matter_cancelled'
+    || kind === 'matter_force_closed' || kind === 'needs_you') {
+    return 'highlight';
+  }
+  if (kind === 'delivered' || kind === 'matter_delivered' || kind === 'matter_reviewed'
+    || kind === 'resolution' || kind === 'submission') {
+    return 'ok';
+  }
+  const target = readPayloadString(payload, ['to', 'toStatus', 'status', 'nextStatus', 'state', 'lifecycleState', 'outcome']).toLowerCase();
+  if (target && HIGHLIGHT_STATUSES.has(target)) return 'highlight';
+  if (target && OK_STATUSES.has(target)) return 'ok';
+  return 'default';
+}
+
+function parseTimeMs(value: string | undefined): number {
+  if (!value) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function isBlankStatusSync(entry: FoldedTimelineEntry): boolean {
+  return entry.kind === 'status_changed'
+    && entry.body.length === 0
+    && entry.evidenceRefs.length === 0
+    && !entry.artifactPath
+    && entry.mustFix.length === 0;
+}
+
+function mergeUniqueRefs(left: readonly string[], right: readonly string[]): string[] {
+  if (right.length === 0) return [...left];
+  const merged = [...left];
+  for (const ref of right) {
+    if (!merged.includes(ref)) merged.push(ref);
+  }
+  return merged;
+}
+
+/**
+ * Merges Matter ledger activities and collaboration bus events into one unified newest-first timeline,
+ * enriches status_changed payloads into human-readable transitions, and folds consecutive blank status_changed spam.
+ */
+export function foldMatterTimelineMilestones(input: {
+  readonly activities: readonly MatterActivity[];
+  readonly events: readonly MatterCollaborationEvent[];
+  readonly isZh: boolean;
+  readonly botName?: string;
+  readonly messages?: ReadonlyMap<string, TimelineMessageHint>;
+}): FoldedTimelineEntry[] {
+  const { activities, events, isZh, botName, messages } = input;
+  const eventEntries: FoldedTimelineEntry[] = events.map(event => ({
+    id: `event:${event.eventId || event.seq}`,
+    source: 'event',
+    seq: event.seq,
+    kind: event.kind,
+    title: eventKindLabel(event.kind, isZh),
+    actor: event.authorRole === 'parent_bot' && botName ? botName : eventRoleLabel(event.authorRole, isZh),
+    body: event.body?.trim() || '',
+    createdAt: event.createdAt,
+    tone: deriveTone(event.kind, event.payload),
+    foldedCount: 0,
+    artifactPath: event.artifactPath ?? null,
+    mustFix: mustFixItems(event),
+    evidenceRefs: extractEvidenceRefs(event.payload),
+    event,
+  }));
+
+  const eventById = new Map<string, number>();
+  eventEntries.forEach((entry, index) => {
+    if (entry.event?.eventId) eventById.set(entry.event.eventId, index);
+  });
+
+  const activityEntries: FoldedTimelineEntry[] = [];
+  for (const activity of activities) {
+    const milestone = MATTER_MILESTONE_ACTIVITY_KINDS.has(activity.kind)
+      || (activity.kind === 'run_dispatched' && activity.payload?.state === 'rejected');
+    if (!milestone) continue;
+    const payload = activity.payload ?? {};
+    const message = typeof payload.messageId === 'string' && !payload.sourceUnavailable
+      ? messages?.get(payload.messageId)
+      : undefined;
+    const turnId = message?.turnId ?? (typeof payload.turnId === 'string' ? payload.turnId : undefined);
+    const kind = activity.kind === 'run_dispatched' ? 'run_dispatch_rejected' : activity.kind;
+    const rawBody = (activity.body || message?.content || '').trim();
+    const body = rawBody || (kind === 'status_changed' ? statusChangeSummary(payload, isZh) : '');
+    const evidenceRefs = extractEvidenceRefs(payload);
+    const coordinate = payload.exchangeKind === 'delivery'
+      ? (isZh ? '决定已投递' : 'Decision delivered')
+      : payload.exchangeKind === 'parent_answer'
+        ? (isZh ? '主持机器人已答复' : 'Host Bot answered')
+        : undefined;
+    const title = coordinate || activityKindLabel(kind, isZh);
+    const actor = coordinate ? '' : activityActorLabel(activity.actorKind, isZh, botName);
+
+    const payloadEventId = typeof payload.eventId === 'string' ? payload.eventId : '';
+    const matchedById = eventById.get(activity.activityId) ?? (payloadEventId ? eventById.get(payloadEventId) : undefined);
+    if (matchedById !== undefined) {
+      const existing = eventEntries[matchedById]!;
+      eventEntries[matchedById] = {
+        ...existing,
+        body: existing.body || body,
+        evidenceRefs: mergeUniqueRefs(existing.evidenceRefs, evidenceRefs),
+        activity,
+        turnId: existing.turnId ?? turnId,
+      };
+      continue;
+    }
+
+    const activityTime = parseTimeMs(activity.createdAt);
+    const matchedByBody = body.length > 0 && !PROTECTED_ACTIVITY_KINDS.has(kind) && evidenceRefs.length === 0
+      ? eventEntries.findIndex(entry => entry.body === body
+        && Math.abs(parseTimeMs(entry.createdAt) - activityTime) <= 2_000)
+      : -1;
+    if (matchedByBody !== -1) {
+      const existing = eventEntries[matchedByBody]!;
+      eventEntries[matchedByBody] = {
+        ...existing,
+        evidenceRefs: mergeUniqueRefs(existing.evidenceRefs, evidenceRefs),
+        activity: existing.activity ?? activity,
+        turnId: existing.turnId ?? turnId,
+      };
+      continue;
+    }
+
+    activityEntries.push({
+      id: `activity:${activity.activityId || activity.seq}`,
+      source: 'activity',
+      seq: activity.seq,
+      kind,
+      title,
+      actor,
+      body,
+      createdAt: activity.createdAt,
+      tone: deriveTone(kind, payload),
+      foldedCount: 0,
+      mustFix: [],
+      evidenceRefs,
+      activity,
+      turnId,
+    });
+  }
+
+  const combined = [...eventEntries, ...activityEntries].sort((left, right) => {
+    const timeDiff = parseTimeMs(right.createdAt) - parseTimeMs(left.createdAt);
+    if (timeDiff !== 0) return timeDiff;
+    if (left.source === right.source) return right.seq - left.seq;
+    if (right.seq !== left.seq) return right.seq - left.seq;
+    return left.source === 'event' ? -1 : 1;
+  });
+
+  const folded: FoldedTimelineEntry[] = [];
+  for (const entry of combined) {
+    const previous = folded.at(-1);
+    if (previous && isBlankStatusSync(entry) && isBlankStatusSync(previous) && previous.actor === entry.actor) {
+      folded[folded.length - 1] = { ...previous, foldedCount: previous.foldedCount + 1 };
+      continue;
+    }
+    folded.push(entry);
+  }
+  return folded;
 }
