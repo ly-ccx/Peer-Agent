@@ -6,7 +6,7 @@ import { normalizeBotMessage } from './botConversationState.ts';
 import { relatedReplyDetailIds, type BotReplyRow } from './botReplyContinuity.ts';
 import { replyDetailsFromPage } from './botActivityState.ts';
 import { activityToolProgress, replyActivityLabel } from './replyActivityLabel.ts';
-import { type TraceStep, formatContextUsage, liveReplyElapsed, replyTrace, traceDuration, traceFooter, traceHasOffsets, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
+import { type TraceStep, formatContextUsage, liveReplyElapsed, replyTrace, traceDuration, traceFilterState, traceFooter, traceHasOffsets, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
 import { stitchReplyTraces } from './continuousReplyTrace.ts';
 
 const start = Date.parse('2026-12-04T00:00:00Z');
@@ -268,4 +268,55 @@ test('ACP denied steps use shared safe diagnostics and hide arbitrary input and 
     assert.equal(step?.output, undefined);
     assert.doesNotMatch(JSON.stringify(step), /\/tmp\/|not displayable/);
   }
+});
+
+test('traceFilterState hides the filter bar without sub-filters and falls back stale selections to all', () => {
+  const read: TraceStep = { id: 'tool:read', kind: 'tool', name: 'read_file', text: '', status: 'done', details: { verb: 'read' } };
+  const edit: TraceStep = { id: 'tool:edit', kind: 'tool', name: 'edit_file', text: '', status: 'done', details: { verb: 'edit' } };
+  const modelSpan: TraceStep = { id: 'model:0', kind: 'model', name: 'model', text: '' };
+  const failedEdit: TraceStep = { id: 'tool:fail', kind: 'tool', name: 'edit_file', text: '', status: 'failed', failed: true, details: { verb: 'edit' } };
+  const command: TraceStep = { id: 'tool:bash', kind: 'tool', name: 'bash', text: '', status: 'done', details: { verb: 'bash' } };
+  const thought: TraceStep = { id: 'model:thought', kind: 'thought', name: 'model', text: '核对步骤' };
+
+  assert.deepEqual(traceFilterState([], 'all'), { total: 0, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([], 'failure'), { total: 0, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([modelSpan], 'thought'), { total: 0, options: [], effectiveFilter: 'all' });
+
+  assert.deepEqual(traceFilterState([read, edit], 'all'), { total: 2, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([read, edit], 'failure'), { total: 2, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([read, edit], 'command'), { total: 2, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([read, edit], 'thought'), { total: 2, options: [], effectiveFilter: 'all' });
+
+  assert.deepEqual(traceFilterState([read, failedEdit], 'failure'), {
+    total: 2,
+    options: [{ filter: 'all', count: 2 }, { filter: 'failure', count: 1 }],
+    effectiveFilter: 'failure',
+  });
+  assert.deepEqual(traceFilterState([read, command], 'command'), {
+    total: 2,
+    options: [{ filter: 'all', count: 2 }, { filter: 'command', count: 1 }],
+    effectiveFilter: 'command',
+  });
+  assert.deepEqual(traceFilterState([read, thought], 'thought'), {
+    total: 2,
+    options: [{ filter: 'all', count: 2 }, { filter: 'thought', count: 1 }],
+    effectiveFilter: 'thought',
+  });
+
+  // Stale selected sub-filter falls back to all when another sub-filter remains or disappears.
+  assert.deepEqual(traceFilterState([read, command], 'failure'), {
+    total: 2,
+    options: [{ filter: 'all', count: 2 }, { filter: 'command', count: 1 }],
+    effectiveFilter: 'all',
+  });
+  assert.deepEqual(traceFilterState([read, failedEdit, command, thought], 'command'), {
+    total: 4,
+    options: [
+      { filter: 'all', count: 4 },
+      { filter: 'failure', count: 1 },
+      { filter: 'command', count: 1 },
+      { filter: 'thought', count: 1 },
+    ],
+    effectiveFilter: 'command',
+  });
 });

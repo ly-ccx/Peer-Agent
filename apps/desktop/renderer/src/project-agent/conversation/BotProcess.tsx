@@ -12,7 +12,7 @@ import { isActivityRunning } from '../state/botActivityState';
 import { acpDenialPresentation } from '../state/recoveryPresentation';
 import { replyActivityLabel } from '../state/replyActivityLabel';
 import { stitchReplyTraces, type ReplyTraceMark } from '../state/continuousReplyTrace';
-import { formatContextUsage, traceDuration, traceHasOffsets, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceRow, type TraceStep } from '../state/replyTraceState';
+import { formatContextUsage, traceDuration, traceFilterState, traceHasOffsets, traceOffset, traceRows, visibleTraceSteps, type ReplyTrace, type TraceFilter, type TraceRow, type TraceStep } from '../state/replyTraceState';
 import '../styles/bot-process.css';
 import '../styles/bot-reply-trace.css';
 
@@ -21,7 +21,12 @@ export interface ProcessDisclosure {
   readonly toggle: (key: string, open: boolean) => void;
 }
 
-const FILTERS = ['all', 'failure', 'command', 'thought'] as const;
+const FILTER_LABEL_KEYS = {
+  all: 'projectAgent.trace.all',
+  failure: 'projectAgent.trace.failed',
+  command: 'projectAgent.trace.commands',
+  thought: 'projectAgent.trace.thoughts',
+} as const;
 
 export function useTraceClock(running: boolean) {
   const [now, setNow] = useState(Date.now);
@@ -146,9 +151,9 @@ function TracePanel(props: TraceControls) {
   const [full, setFull] = useState(Boolean(wide));
   const [selected, select] = useState<{ readonly id: string } | null>(null);
   const stream = useRef<HTMLDivElement>(null);
-  const counts = FILTERS.map(f => visibleTraceSteps(trace.steps, f, '', null).length);
-  const visible = visibleTraceSteps(trace.steps, filter, query, selected?.id ?? null);
-  const rows = traceRows(visible, !full && filter === 'all' && !query.trim());
+  const { total: totalVisibleSteps, options: filterOptions, effectiveFilter } = traceFilterState(trace.steps, filter);
+  const visible = visibleTraceSteps(trace.steps, effectiveFilter, query, selected?.id ?? null);
+  const rows = traceRows(visible, !full && effectiveFilter === 'all' && !query.trim());
   const selectStep = (id: string) => {
     setFilter('all');
     setQuery('');
@@ -161,17 +166,12 @@ function TracePanel(props: TraceControls) {
     step?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     step?.querySelector('summary')?.focus({ preventScroll: true });
   }, [selected]);
-  const labels = [
-    i18n.t('projectAgent.trace.all', { count: counts[0] }),
-    i18n.t('projectAgent.trace.failed', { count: counts[1] }),
-    i18n.t('projectAgent.trace.commands', { count: counts[2] }),
-    i18n.t('projectAgent.trace.thoughts', { count: counts[3] }),
-  ];
   const showWaterfall = trace.total !== undefined || trace.modelTime !== undefined || trace.toolTime !== undefined;
   const hasOffsets = traceHasOffsets(rows.flatMap(row => row.kind === 'burst' ? [...row.steps] : [row]), trace.started);
-  const facts = counts[0] ? <div className="bot-trace-facts" role="group" aria-label={i18n.t('projectAgent.trace.facts')}>
-    {FILTERS.map((item, index) => index === 0 || counts[index] > 0 ? <button type="button" key={item}
-      data-filter={item} aria-pressed={item === filter} onClick={() => { select(null); setFilter(item); }}>{labels[index]}</button> : null)}
+  const facts = filterOptions.length ? <div className="bot-trace-facts" role="group" aria-label={i18n.t('projectAgent.trace.facts')}>
+    {filterOptions.map(option => <button type="button" key={option.filter}
+      data-filter={option.filter} aria-pressed={option.filter === effectiveFilter}
+      onClick={() => { select(null); setFilter(option.filter); }}>{i18n.t(FILTER_LABEL_KEYS[option.filter], { count: option.count })}</button>)}
   </div> : null;
   return <section className="bot-turn-process bot-trace-panel" aria-label={i18n.t('projectAgent.process.heading')}>
     {wide ? <TraceHeader {...props} /> : null}
@@ -183,7 +183,7 @@ function TracePanel(props: TraceControls) {
         {facts}
       </section> : null}
       <section className="bot-trace-card bot-trace-steps-card">
-      {counts[0] >= 4 || query ? <div className="bot-trace-toolbar">
+      {totalVisibleSteps >= 4 || query ? <div className="bot-trace-toolbar">
         <label className="bot-trace-search">
           <PeerIcon name="search" size={13} />
           <input type="search" value={query} aria-label={i18n.t('projectAgent.trace.search')} placeholder={i18n.t('projectAgent.trace.search')}
@@ -218,7 +218,7 @@ function TracePanel(props: TraceControls) {
         const rest = marks.filter(mark => !shown.has(mark.segment)).map(mark => <TracePartRule key={`part:${mark.segment}`} mark={mark} i18n={i18n} />);
         return [...nodes, ...rest];
       })()}</div>
-        : <p className="bot-trace-note">{i18n.t(filter !== 'all' || query ? 'projectAgent.trace.empty'
+        : <p className="bot-trace-note">{i18n.t(effectiveFilter !== 'all' || query ? 'projectAgent.trace.empty'
           : props.running ? 'projectAgent.process.awaitingContent' : 'projectAgent.trace.noSteps')}</p>}
       </section>
     </div>

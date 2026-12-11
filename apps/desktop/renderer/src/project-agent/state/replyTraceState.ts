@@ -6,6 +6,19 @@ import { readTraceModelSpans, readTraceTool, traceClock, traceNumber } from './r
 
 export type TraceFilter = 'all' | 'failure' | 'command' | 'thought';
 
+export interface TraceFilterOption {
+  readonly filter: TraceFilter;
+  readonly count: number;
+}
+
+export interface TraceFilterState {
+  readonly total: number;
+  readonly options: readonly TraceFilterOption[];
+  readonly effectiveFilter: TraceFilter;
+}
+
+const TRACE_SUB_FILTERS = ['failure', 'command', 'thought'] as const;
+
 export interface TraceStep {
   readonly id: string;
   readonly kind: 'tool' | 'thought' | 'model';
@@ -306,6 +319,23 @@ export function visibleTraceSteps(steps: readonly TraceStep[], filter: TraceFilt
     return !search || [step.name, step.text, step.details?.verb, step.details?.commandPreview, step.details?.targetSummary,
       step.details?.errorCode, step.details?.errorSummary].some(part => part?.toLocaleLowerCase().includes(search));
   });
+}
+
+/** Hide the filter bar when no sub-filter matches, and fall back stale sub-filters to all. */
+export function traceFilterState(steps: readonly TraceStep[], filter: TraceFilter): TraceFilterState {
+  const total = visibleTraceSteps(steps, 'all', '', null).length;
+  const subOptions: TraceFilterOption[] = [];
+  for (const subFilter of TRACE_SUB_FILTERS) {
+    const count = visibleTraceSteps(steps, subFilter, '', null).length;
+    if (count > 0) subOptions.push({ filter: subFilter, count });
+  }
+  const options: readonly TraceFilterOption[] = total > 0 && subOptions.length > 0
+    ? [{ filter: 'all', count: total }, ...subOptions]
+    : [];
+  const effectiveFilter: TraceFilter = filter !== 'all' && options.some(option => option.filter === filter)
+    ? filter
+    : 'all';
+  return { total, options, effectiveFilter };
 }
 
 export type TraceRow = TraceStep | { readonly kind: 'burst'; readonly id: string; readonly steps: readonly TraceStep[] };
