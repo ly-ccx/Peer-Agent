@@ -361,24 +361,9 @@ impl MatterService {
                         .filter(|target| *target != intent.matter_id)
                         .unwrap_or(main);
                     let conversations = ConversationStore::new(&self.home);
-                    if target != main {
-                        let meta = conversations
-                            .read_metadata(target)
-                            .map_err(|_| MatterStoreError::Unavailable)?
-                            .metadata;
-                        if !crate::BotProfileStore::new(&self.home)
-                            .read(scope)
-                            .as_ref()
-                            .zip(meta.as_ref())
-                            .is_some_and(|(profile, meta)| {
-                                crate::runtime_binding::direct_conversation_owned(
-                                    profile, target, meta,
-                                )
-                            })
-                        {
-                            self.settle(scope, intent)?;
-                            continue;
-                        }
+                    if !self.delivery_target_owned(scope, main, target, &conversations)? {
+                        self.settle(scope, intent)?;
+                        continue;
                     }
                     conversations
                         .append_message_idempotent(
@@ -1004,6 +989,29 @@ impl MatterService {
             tx.replace(id, versions, &doc)?;
             Ok(Some(receipt(&doc, &activity)))
         })
+    }
+
+    pub(super) fn delivery_target_owned(
+        &self,
+        scope: &str,
+        main: &str,
+        target: &str,
+        conversations: &ConversationStore,
+    ) -> Result<bool> {
+        if target == main {
+            return Ok(true);
+        }
+        let target_meta = conversations
+            .read_metadata(target)
+            .map_err(|_| MatterStoreError::Unavailable)?
+            .metadata;
+        Ok(crate::BotProfileStore::new(&self.home)
+            .read(scope)
+            .as_ref()
+            .zip(target_meta.as_ref())
+            .is_some_and(|(profile, meta)| {
+                crate::runtime_binding::direct_conversation_owned(profile, target, meta)
+            }))
     }
 
     pub(super) fn settle(&self, scope: &str, intent: &OutboxIntent) -> Result<()> {

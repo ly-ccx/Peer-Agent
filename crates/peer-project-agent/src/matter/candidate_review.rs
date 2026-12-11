@@ -165,41 +165,46 @@ pub(super) fn review_projection(
     }
     // The committed row is authoritative across both historical settled wake
     // receipts and a crash after committing the reply but before settling the wake.
-    let ((reply, _), _) = ConversationStore::new(home)
-        .fold_committed(
-            id,
-            || (None, None::<(String, Value)>),
-            |(reply, prior), row, _| {
-                let received = row["meta"]["matterWakeEventIds"]
-                    .as_array()
-                    .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(&wake_id)));
-                if row["kind"] == "agent_reply"
-                    && row["role"] == "assistant"
-                    && row["fallback"] != true
-                    && row["id"].is_string()
-                {
-                    let confirmation = json!({
-                        "phase":Phase::AwaitingConfirmation,"candidate":candidate,
-                        "replyMessageId":row["id"],"verification":run["candidateVerifierOutcome"],
-                        "leadSummary":safe_excerpt(row["content"].as_str().unwrap_or_default()),
-                    });
-                    if received {
-                        *reply = Some(confirmation);
-                    } else if let Some(turn) = row["turnId"].as_str() {
-                        *prior = Some((turn.to_owned(), confirmation));
-                    }
-                } else if received
-                    && row["kind"] == "agent_turn"
-                    && prior
-                        .as_ref()
-                        .is_some_and(|(turn, _)| row["turnId"] == *turn)
-                {
-                    *reply = prior.take().map(|(_, confirmation)| confirmation);
+    let history = ConversationStore::new(home).fold_committed(
+        id,
+        || (None, None::<(String, Value)>),
+        |(reply, prior), row, _| {
+            let received = row["meta"]["matterWakeEventIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(&wake_id)));
+            if row["kind"] == "agent_reply"
+                && row["role"] == "assistant"
+                && row["fallback"] != true
+                && row["id"].is_string()
+            {
+                let confirmation = json!({
+                    "phase":Phase::AwaitingConfirmation,"candidate":candidate,
+                    "replyMessageId":row["id"],"verification":run["candidateVerifierOutcome"],
+                    "leadSummary":safe_excerpt(row["content"].as_str().unwrap_or_default()),
+                });
+                if received {
+                    *reply = Some(confirmation);
+                } else if let Some(turn) = row["turnId"].as_str() {
+                    *prior = Some((turn.to_owned(), confirmation));
                 }
-                Ok(())
-            },
-        )
-        .map_err(|_| MatterStoreError::Unavailable)?;
+            } else if received
+                && row["kind"] == "agent_turn"
+                && prior
+                    .as_ref()
+                    .is_some_and(|(turn, _)| row["turnId"] == *turn)
+            {
+                *reply = prior.take().map(|(_, confirmation)| confirmation);
+            }
+            Ok(())
+        },
+    );
+    let ((reply, _), _) = match history {
+        Ok(history) => history,
+        // The supervisor can publish the candidate before the wake creates its
+        // Matter thread. This absence supplies no receipt and leaves the wake pending.
+        Err(peer_store::StoreError::NotFound) => return Ok(review),
+        Err(_) => return Err(MatterStoreError::Unavailable.into()),
+    };
     Ok(reply.unwrap_or(review))
 }
 
@@ -414,11 +419,6 @@ impl MatterService {
         let id = payload["receiptId"].as_str().ok_or_else(invalid)?;
         let at = payload["createdAt"].as_str().ok_or_else(invalid)?;
         let conversations = ConversationStore::new(&self.home);
-        let profile = crate::BotProfileStore::new(&self.home).read(scope);
-        let target_meta = conversations
-            .read_metadata(target)
-            .map_err(|_| MatterStoreError::Unavailable)?
-            .metadata;
         let current = self.read(scope, |read| {
             let doc = read
                 .ok_or(MatterStoreError::NotFound)?
@@ -427,15 +427,7 @@ impl MatterService {
                 && doc["candidateReview"]["candidate"] == payload["candidate"]
                 && doc["candidateReview"]["phase"] == payload["card"]["disposition"])
         })?;
-        if current
-            && profile
-                .as_ref()
-                .filter(|p| p.is_active())
-                .zip(target_meta.as_ref())
-                .is_some_and(|(p, meta)| {
-                    crate::runtime_binding::direct_conversation_owned(p, target, meta)
-                })
-        {
+        if current && self.delivery_target_owned(scope, main, target, &conversations)? {
             conversations.append_message_idempotent(target, &json!({
                 "id":id,"kind":"system_card","role":"assistant","card":"matter_candidate_review",
                 "content":"","createdAt":at,"replyTo":payload["replyTo"],"cards":[payload["card"]],
@@ -517,7 +509,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn committed_candidate_reply_projects_and_replays_exactly_one_card() {
+    fn committed_candidate_reply_and_delivery_reach_the_active_handoff_only() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
@@ -566,8 +558,30 @@ mod tests {
             }))?;
             Ok(())
         }).unwrap();
+        assert_eq!(
+            service.get(scope, id, &DetailPage::default()).unwrap()["matter"]["candidateReview"]["phase"],
+            "awaiting_review"
+        );
         host.ensure_matter_thread(scope, id).unwrap();
         let conversations = ConversationStore::new(home.path());
+        let handoff = "handoff-candidate-origin";
+        conversations
+            .create_direct_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some(handoff),
+                    title: "Dispatch after engine handoff",
+                    workspace_id: scope,
+                    workspace_path: None,
+                    role: "project_agent",
+                    mode: "project_agent",
+                    parent_conversation_id: None,
+                    created_at: at,
+                },
+                main,
+                &peer_protocol::runtime_harness::RuntimeBinding::default(),
+                None,
+            )
+            .unwrap();
         conversations
             .append_message_idempotent(
                 id,
@@ -609,7 +623,7 @@ mod tests {
             "review-reply"
         );
         assert_eq!(detail["matter"]["revision"], 84);
-        let origin = json!({"parentConversationId":main,"independentVerifier":"passed","reportBytes":5263,
+        let origin = json!({"parentConversationId":handoff,"independentVerifier":"passed","reportBytes":5263,
             "diffSummary":{"filesChanged":4}});
         for _ in 0..3 {
             service
@@ -640,7 +654,7 @@ mod tests {
             .unwrap();
         let (cards, _) = conversations
             .fold_committed(
-                main,
+                handoff,
                 || 0,
                 |count, row, _| {
                     if row["card"] == "matter_candidate_review" {
@@ -684,6 +698,50 @@ mod tests {
             detail["matter"]["needsYouDecision"]["options"][0]["recommended"],
             true
         );
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                let mut doc = tx.get(id)?;
+                let versions = current_versions(&doc);
+                let op = Operation {
+                    scope,
+                    id: "close",
+                    actor: Actor::MainBot(id),
+                    memory_refs: &[],
+                };
+                doc["status"] = json!("delivered");
+                MatterService::record_delivery(
+                    &op,
+                    tx,
+                    &mut doc,
+                    "Accepted candidate",
+                    json!({"targetConversationId":handoff,"deliveredAt":at}),
+                )?;
+                tx.replace(id, versions, &doc)?;
+                Ok(())
+            })
+            .unwrap();
+        for _ in 0..2 {
+            service.pump(host.supervisor(), scope, main).unwrap();
+        }
+        let cards = |target| {
+            conversations
+                .fold_committed(target, Vec::new, |cards, row, _| {
+                    if let Some(kind @ ("matter_candidate_review" | "matter_delivery")) =
+                        row["card"].as_str()
+                    {
+                        cards.push(kind.to_owned());
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            cards(handoff),
+            ["matter_candidate_review", "matter_delivery"]
+        );
+        assert!(cards(main).is_empty());
     }
 
     #[test]

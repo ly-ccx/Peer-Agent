@@ -592,6 +592,19 @@ pub(crate) fn candidate_target_checkout(binding: &Value) -> (Option<bool>, Optio
     (dirty, tip_changed)
 }
 
+pub(crate) fn in_place_delivery_head(binding: &Value) -> Option<String> {
+    let root = Path::new(binding["repoRoot"].as_str()?);
+    let common = Path::new(binding["repoCommonDir"].as_str()?);
+    if binding["executionIsolation"] != "none"
+        || binding["executionRoot"].as_str().map(Path::new) != Some(root)
+        || git_path(root, "--show-toplevel").as_deref() != Some(root)
+        || git_path(root, "--git-common-dir").as_deref() != Some(common)
+    {
+        return None;
+    }
+    resolve_commit(root, "HEAD")
+}
+
 /// Read-only identity of the authorized checkout, including staged and unstaged changes.
 pub(crate) fn candidate_worktree_revision(binding: &Value) -> Option<Value> {
     if !verify_binding(binding) {

@@ -27,6 +27,7 @@ import './renderer/src/project-agent/styles/bot-matter.css';
 const params = new URLSearchParams(location.search);
 const delivered = params.get('scene') === 'delivered';
 const narrow = params.get('scene') === 'narrow';
+const reviewing = params.get('scene') === 'reviewing';
 document.documentElement.dataset.theme = params.get('theme') === 'paper' ? 'light' : 'dark';
 document.documentElement.dataset.palette = 'frost';
 const i18n = createI18n('zh-CN');
@@ -42,7 +43,7 @@ const matter = {
   diffSummary:{diffStatus:'ready',filesChanged:4,insertions:385,deletions:17,truncated:false}, latestSeq:6,
   origin:{kind:'explicit_user'},deliveryHistory:[],
   doneMeans:[{id:'matter',text:'没有可用子筛选时隐藏孤立的「全部」，保留有效筛选并验证回退。',status:delivered?'met':'open'}],
-  candidateReview:{phase:delivered?'delivered':'awaiting_confirmation',verification:'passed',leadSummary},
+  candidateReview:{phase:delivered?'delivered':reviewing?'reviewing':'awaiting_confirmation',verification:'passed',leadSummary},
   ...(delivered ? {delivery:{summary:'已核对并接受候选，不涉及合并分支。', deliveredAt:at}} : {}),
 };
 const activities = delivered ? [{activityId:'closed',seq:1,kind:'delivered',actorKind:'main_bot',
@@ -74,9 +75,14 @@ document.body.style.margin = '0';
 createRoot(document.getElementById('root')).render(<Scene />);
 `;
 
-const bootstrap = `window.peerAgent = {
+const bootstrap = `window.__reviewInputs = [];
+window.peerAgent = {
   onProjectAgentChanged:()=>()=>{},onProjectMatterChanged:()=>()=>{},onProjectAgentConversationChanged:()=>()=>{},
   projectAgentListApprovals:async()=>({ok:true,directCards:[]}),
+  projectAgentSubmitInput:request=>new Promise(resolve=>{
+    window.__reviewInputs.push(request.inputId);
+    window.__finishReview=()=>resolve({ok:true,input:{workspaceId:request.workspaceId,inputId:request.inputId}});
+  }),
   projectMatter:async request=> request.method==='events' ? {ok:true,events:[],latestSeq:6}
     : request.method==='read_artifact' ? {ok:true,text:'## 候选核对记录',offset:0,totalBytes:22,truncated:false}
     : {ok:true,...window.__reviewDetail},
@@ -141,6 +147,7 @@ try {
       clickOpened = await page.locator('.matter-detail').count() === 1;
       assert.ok(clickOpened);
     }
+    await page.mouse.move(1, 1);
     const isDelivered = scene === 'delivered';
     try {
       await page.locator(isDelivered ? '[data-matter-delivery]' : '[data-matter-candidate-receipt]').waitFor({ timeout: 5000 });
@@ -150,6 +157,7 @@ try {
     const facts = await page.evaluate(() => {
       const card = document.querySelector('.matter-candidate-receipt');
       const foreground = card?.querySelector('.matter-candidate-receipt-facts');
+      const hint = card?.querySelector('.matter-candidate-receipt-hint');
       const button = card?.querySelector('button');
       const rgb = value => value.match(/[\d.]+/g).slice(0,3).map(Number);
       const luminance = value => rgb(value).map(x => x/255).map(x => x <= 0.04045 ? x/12.92 : ((x+0.055)/1.055)**2.4)
@@ -158,6 +166,10 @@ try {
         const colors = [getComputedStyle(text).color,getComputedStyle(card).backgroundColor].map(luminance);
         return (Math.max(...colors)+0.05)/(Math.min(...colors)+0.05);
       };
+      const actionGroup = document.querySelector('.matter-ledger-review-actions');
+      const actions = [...(actionGroup?.querySelectorAll('button') ?? [])];
+      const secondary = foreground && hint && button ? [foreground,hint,button] : [];
+      const base = card && getComputedStyle(card.querySelector('strong')).color;
       const focusColor = card && getComputedStyle(button).getPropertyValue('--ui-focus-color').trim();
       let focusRgb;
       if (button && focusColor) {
@@ -172,7 +184,9 @@ try {
         deliveryCards:document.querySelectorAll('[data-matter-delivery]').length,
         checking:document.body.innerText.includes('正在审阅报告与代码改动'),
         criteria:document.querySelector('.matter-fold-summary')?.textContent?.trim(),
-        contrast:foreground ? Math.min(ratio(foreground),ratio(button),ratio(card.querySelector('strong'))) : null,
+        contrast:secondary.length ? Math.min(...secondary.map(ratio)) : null,
+        distinctSecondary:secondary.length ? secondary.every(element=>getComputedStyle(element).color !== base) : null,
+        alignedActions:actions.length === 2 && Math.abs(actions[0].getBoundingClientRect().top-actions[1].getBoundingClientRect().top) <= 1,
         neutralFocus:focusRgb ? Math.max(...focusRgb)-Math.min(...focusRgb) < 45 : null,
       };
     });
@@ -185,14 +199,33 @@ try {
     assert.equal(facts.criteria,isDelivered?'1 / 1 已验':'0 / 1 已验');
     if (!isDelivered) {
       assert.ok(facts.contrast >= 4.5,JSON.stringify(facts));
+      assert.ok(facts.distinctSecondary, JSON.stringify(facts));
       assert.ok(facts.neutralFocus,JSON.stringify(facts));
     }
+    if (scene === 'narrow') assert.ok(facts.alignedActions, JSON.stringify(facts));
     await page.screenshot({scale:'css',path:path.join(output,`item-387-${name}.png`)});
     captures[name] = {...windowState,...facts};
   }
+  const fixtureUrl = pathToFileURL(path.join(temporary,'index.html'));
+  fixtureUrl.search = new URLSearchParams({theme:'obsidian',scene:'pending'}).toString();
+  await page.goto(fixtureUrl.href);
+  const confirm = page.getByRole('button',{name:'确认结案',exact:true});
+  await confirm.waitFor();
+  const acceptedClicks = await confirm.evaluate(button => {
+    button.click();
+    button.click();
+    return window.__reviewInputs.length;
+  });
+  assert.equal(acceptedClicks,1);
+  await page.waitForFunction(()=>document.querySelector('.matter-ledger-review-actions button').disabled);
+  await page.evaluate(()=>window.__finishReview());
+  await page.waitForFunction(()=>!document.querySelector('.matter-ledger-review-actions button').disabled);
+  fixtureUrl.searchParams.set('scene','reviewing');
+  await page.goto(fixtureUrl.href);
+  await page.getByText(/无需你手动验收/).waitFor();
   assert.deepEqual(pageErrors,[]);
   assert.deepEqual(consoleErrors,[]);
-  await writeFile(path.join(output,'item-387-visual-report.json'),JSON.stringify({captures,clickOpened,pageErrors,consoleErrors},null,2)+'\n');
+  await writeFile(path.join(output,'item-387-visual-report.json'),JSON.stringify({captures,clickOpened,acceptedClicks,activeReviewDescription:true,pageErrors,consoleErrors},null,2)+'\n');
 } finally {
   await electron?.close();
   await rm(temporary,{recursive:true,force:true});

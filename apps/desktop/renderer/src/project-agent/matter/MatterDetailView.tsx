@@ -87,6 +87,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const [revisionOpen, setRevisionOpen] = useState(false);
   const operation = useRef(createMatterOperationIds());
   const lifecycle = useRef(createMatterOperationIds());
+  const confirmation = useRef(createMatterOperationIds());
   const submitLock = useRef(false);
   const decision = matter?.needsYouDecision?.answerReceiptId ? null : matter?.needsYouDecision;
   const decisionRows = matterLedgerDecisions(detail?.activities ?? [], matter?.needsYouDecision);
@@ -224,6 +225,29 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
       });
     } finally { submitLock.current = false; setBusy(false); }
   }
+  async function confirm() {
+    if (!matter || !awaitingConfirmation || submitLock.current) return;
+    submitLock.current = true;
+    setBusy(true);
+    setError('');
+    const run = detail?.runs[0];
+    const inputId = confirmation.current.for({
+      matterId, sessionId: run?.sessionId, epoch: run?.followUpEpoch,
+      version: run?.resultRevision ?? matter.candidateReview?.replyMessageId ?? matter.revision,
+    });
+    try {
+      const result = await clientApi.projectAgentSubmitInput({
+        workspaceId, matterId, inputId, surface: 'desktop',
+        text: i18n.t('projectAgent.matterReview.confirmPrompt'),
+      });
+      if (!projectInputWasReceived(result, workspaceId, inputId)) {
+        setError('code' in result && result.code ? result.code : 'MATTER_UNAVAILABLE');
+        return;
+      }
+      await read.reload();
+    } catch { setError('MATTER_UNAVAILABLE'); }
+    finally { submitLock.current = false; setBusy(false); }
+  }
   const refresh = () => { setError(''); void read.reload(); };
   const copy = error || read.error;
   const deliveryCandidate = matter?.delivery?.review?.candidate;
@@ -252,15 +276,12 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
             onOrigin={onOrigin}
             onEvidence={onEvidence}
             criteriaDefaultOpen
-            action={botReview ? <>
+            action={botReview ? <span className="matter-ledger-review-actions">
               {awaitingConfirmation ? <button type="button" className="matter-ledger-cancel" disabled={busy}
-                onClick={() => void clientApi.projectAgentSubmitInput({
-                  workspaceId, matterId, inputId: crypto.randomUUID(), surface: 'desktop',
-                  text: i18n.t('projectAgent.matterReview.confirmPrompt'),
-                }).then(refresh, () => setError('MATTER_UNAVAILABLE'))}>{i18n.t('projectAgent.matterReview.confirm')}</button> : null}
+                onClick={() => void confirm()}>{i18n.t('projectAgent.matterReview.confirm')}</button> : null}
               <button type="button" className="matter-ledger-cancel" aria-expanded={revisionOpen} disabled={busy}
                 onClick={() => setRevisionOpen(open => !open)}>{i18n.t('projectAgent.matterDetail.addRevision')}</button>
-            </>
+            </span>
               : statusAction === 'cancel' ? <button type="button" className="matter-ledger-cancel" aria-label={i18n.t('projectAgent.matterDetail.cancelMatter')} aria-expanded={change === 'cancel'} disabled={busy}
                 onClick={() => setChange(current => current === 'cancel' ? null : 'cancel')}>
                 {i18n.t('projectAgent.matterDetail.cancel')}
@@ -276,6 +297,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
                     reviewPhase === 'reviewing' ? i18n.t('projectAgent.matterDetail.hostReviewTitle', { host }) : i18n.t(presented.labelKey)
                   }</span></strong>
                   {awaitingConfirmation ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.confirmHint', { host })}</span>
+                    : reviewPhase === 'reviewing' ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterDetail.hostReviewDescription')}</span>
                     : !reviewPhase || reviewPhase === 'awaiting_review' ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.waitHint', { host })}</span>
                     : null}
                   {matter.candidateReview?.leadSummary ? <span className="matter-callout-desc">{matter.candidateReview.leadSummary}</span> : null}

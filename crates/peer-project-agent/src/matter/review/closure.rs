@@ -95,8 +95,6 @@ impl MatterService {
                 {
                     return Err(MatterError::Rejected("VERIFICATION_REQUIRED"));
                 }
-                execution::candidate_git_version(&live)
-                    .map_err(|_| MatterError::Rejected("CANDIDATE_HEAD_DRIFTED"))?;
                 self.check_closure_artifacts(tx, id, session_id, &run, &live)?;
                 let facts = self
                     .candidate_facts(supervisor, tx, &doc, &candidate, Some(&live))
@@ -194,9 +192,20 @@ impl MatterService {
         run: &Value,
         plan: &Value,
     ) -> Result<()> {
+        let drifted = || MatterError::Rejected("CANDIDATE_HEAD_DRIFTED");
+        let git = execution::candidate_git_version(plan).map_err(|_| drifted())?;
+        let binding = &plan["deliveryBinding"];
+        // An authorized in-place Git Run still has a frozen repository and base.
+        // Only a plain-directory binding has no Git snapshot to verify.
+        let requires_diff = run["executionMode"] == "write"
+            && (binding["executionIsolation"] != "none"
+                || binding["repoKey"].is_string()
+                || binding["repoRoot"].is_string()
+                || binding["repoCommonDir"].is_string()
+                || binding["baselineCommit"].is_string());
         let artifacts = tx.latest_matter_artifacts(id)?;
         for (kind, error) in [("report", "MISSING_REPORT"), ("diff", "MISSING_DIFF")] {
-            if kind == "diff" && run["executionMode"] != "write" {
+            if kind == "diff" && !requires_diff {
                 continue;
             }
             let artifact = artifacts
@@ -218,9 +227,14 @@ impl MatterService {
                 if diff["diffStatus"] != "ready" || !diff["headSha"].is_string() {
                     return Err(MatterError::Rejected(error));
                 }
-                let git = execution::candidate_git_version(plan)?;
-                if diff["headSha"] != git["commit"] || diff["baseSha"] != git["baseSha"] {
-                    return Err(MatterError::Rejected("CANDIDATE_HEAD_DRIFTED"));
+                let head = if git.is_null() {
+                    crate::worktree::in_place_delivery_head(binding).ok_or_else(drifted)?
+                } else {
+                    git["commit"].as_str().ok_or_else(drifted)?.to_owned()
+                };
+                let base = binding["baselineCommit"].as_str().ok_or_else(drifted)?;
+                if diff["headSha"] != head || diff["baseSha"] != base {
+                    return Err(drifted());
                 }
             }
         }

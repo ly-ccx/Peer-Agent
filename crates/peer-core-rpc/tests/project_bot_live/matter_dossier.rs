@@ -1835,39 +1835,61 @@ async fn adr147_migrates_a_real_accepted_run_without_replacing_acceptance() {
 #[cfg(unix)]
 #[tokio::test]
 async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
+    verify_worker_matter_delivery(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_git_native_write_matter_closes_with_verified_report() {
+    verify_worker_matter_delivery(false).await;
+}
+
+#[cfg(unix)]
+async fn verify_worker_matter_delivery(git_workspace: bool) {
     use std::os::unix::fs::PermissionsExt;
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
     let binaries = TempDir::new().unwrap();
-    init_committed_task_repo(workspace.path());
-    fs::write(
-        workspace.path().join("fixture-credential.txt"),
-        "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY_MATERIAL\n-----END PRIVATE KEY-----\n",
-    )
-    .unwrap();
-    fs::write(
-        workspace.path().join("handoff-canary.txt"),
-        "Pending verification\n",
-    )
-    .unwrap();
-    git(
-        workspace.path(),
-        &["add", "fixture-credential.txt", "handoff-canary.txt"],
-    );
-    git(
-        workspace.path(),
-        &[
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-m",
-            "Credential scanner fixture",
-        ],
-    );
-    let (endpoint, observed, stop) = dossier_model(|body| {
+    if git_workspace {
+        init_committed_task_repo(workspace.path());
+        fs::write(
+            workspace.path().join("fixture-credential.txt"),
+            "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY_MATERIAL\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        fs::write(
+            workspace.path().join("handoff-canary.txt"),
+            "Pending verification\n",
+        )
+        .unwrap();
+        git(
+            workspace.path(),
+            &["add", "fixture-credential.txt", "handoff-canary.txt"],
+        );
+        git(
+            workspace.path(),
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "Credential scanner fixture",
+            ],
+        );
+    }
+    let (endpoint, observed, stop) = dossier_model(move |body| {
+        if !git_workspace && tool_available(body, "request_parent_input") {
+            if let Some(result) = tool_output(body, "worker-write") {
+                assert_ne!(result["ok"], false, "{result}");
+                return sse_text_response("Wrote the requested canary in the plain workspace.");
+            }
+            return call("worker-write", "write_file", json!({
+                "path":"handoff-canary.txt","content":"Item 381 verified authoritative specification\n",
+            }));
+        }
         if let Some(matter) = live_matter_context(body) {
             let goal = matter["brief"]["goal"].as_str().or(matter["goal"].as_str()).unwrap_or_default();
-            let Some(scenario) = ["explicit", "automatic", "blocked"].into_iter().find(|tag| goal.contains(tag)) else {
+            let Some(scenario) = ["explicit", "automatic", "blocked", "non-Git"].into_iter().find(|tag| goal.contains(tag)) else {
                 return sse_text_response("NO_REPLY");
             };
             let id = &matter["target"]["matterId"];
@@ -1886,9 +1908,11 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             {
                 return call("item-381-start", "dispatch_matter_run", json!({
                     "matterId":id,"revision":matter["revision"],"run":{
-                        "executionMode":"write","instruction":"Fail the source Run without reporting.",
-                        "isolation":"worktree","requireIndependentVerifier":true,
-                        "runtimeSpec":{"instanceId":"fixture-matter-acp"},
+                        "executionMode":"write","instruction":if scenario == "non-Git" {"Write the non-Git canary in place."} else {"Fail the source Run without reporting."},
+                        "isolation":if scenario == "non-Git" {"none"} else {"worktree"},"requireIndependentVerifier":true,
+                        "runtimeSpec":if scenario == "non-Git" {
+                            json!({"instanceId":"peer-builtin","model":"mock-gpt"})
+                        } else {json!({"instanceId":"fixture-matter-acp"})},
                     },
                 }));
             }
@@ -2029,7 +2053,12 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
         )
         .await;
     let service = peer_project_agent::matter::MatterService::new(home.path());
-    for scenario in ["blocked", "explicit", "automatic"] {
+    let handoffs: &[&str] = if git_workspace {
+        &["blocked", "explicit", "automatic"]
+    } else {
+        &[]
+    };
+    for &scenario in handoffs {
         let created = client
             .call(
                 "project.matter.create",
@@ -2377,6 +2406,91 @@ async fn failed_matter_handoff_uses_scoped_acp_spec_delivery_and_waiting() {
             "{handoff_receipt}"
         );
         assert!(handoff_receipt["waitingOn"].is_null(), "{handoff_receipt}");
+    }
+    if !git_workspace {
+        use peer_store::MatterFiles;
+        use peer_store::matter::MatterStore;
+
+        let policies = PolicyStore::new(home.path());
+        let now = peer_project_agent::now_iso();
+        let policy = policies.read_or_register(scope, &now).unwrap();
+        policies
+            .update_existing(scope, policy.revision, LocalAccessLevel::FullLocal, &now)
+            .unwrap();
+        assert_eq!(
+            client
+                .call(
+                    "project.profile.update",
+                    json!({"workspaceId":scope,"planApproval":"never"})
+                )
+                .await["ok"],
+            true
+        );
+        let plain_matter = client
+            .call(
+                "project.matter.create",
+                json!({"workspaceId":scope,"operationId":"create-plain-delivery",
+                    "brief":{"title":"Write a plain file","goal":"Run non-Git delivery",
+                        "doneMeans":"The fixture writes and verifies its canary."}}),
+            )
+            .await;
+        let plain_id = plain_matter["matterId"].as_str().unwrap();
+        let start = client
+            .call(
+                "project.bot.submitInput",
+                json!({"workspaceId":scope,"matterId":plain_id,"inputId":"plain-delivery-start",
+                    "surface":"desktop","text":"Start the non-Git source Run."}),
+            )
+            .await;
+        assert_eq!(start["ok"], true, "{start}");
+        let ready = wait_for_matter(&mut client, scope, plain_id, |detail| {
+            detail["runs"][0]["hostStatus"] == "result_ready"
+        })
+        .await;
+        let session = ready["runs"][0]["sessionId"].as_str().unwrap();
+        let store = MatterStore::new(home.path());
+        let report = store
+            .latest_matter_artifacts(scope, plain_id)
+            .unwrap()
+            .into_iter()
+            .find(|artifact| artifact.kind == "report" && artifact.run_id == session)
+            .expect("the native Worker published its report before review");
+        let report = MatterFiles::new(home.path())
+            .read_artifact_slice(plain_id, &report.relative_path, 0, report.bytes as u64)
+            .unwrap();
+        assert!(String::from_utf8_lossy(&report.bytes).contains("plain workspace"));
+        let accept = client
+            .call(
+                "project.bot.submitInput",
+                json!({"workspaceId":scope,"matterId":plain_id,"inputId":"accept-plain-delivery",
+                    "surface":"desktop","text":"Accept non-Git fixture result now."}),
+            )
+            .await;
+        assert_eq!(accept["ok"], true, "{accept}");
+        let delivered = wait_for_matter(&mut client, scope, plain_id, |detail| {
+            detail["matter"]["status"] == "delivered"
+        })
+        .await;
+        assert_eq!(delivered["matter"]["doneMeans"][0]["status"], "met");
+        if let Some(diff) = store
+            .latest_matter_artifacts(scope, plain_id)
+            .unwrap()
+            .into_iter()
+            .find(|artifact| artifact.kind == "diff")
+        {
+            let artifact = MatterFiles::new(home.path())
+                .read_artifact_slice(plain_id, &diff.relative_path, 0, diff.bytes as u64)
+                .unwrap();
+            let document: Value = serde_json::from_slice(&artifact.bytes).unwrap();
+            assert_eq!(document["diffStatus"], "unavailable");
+            assert_eq!(document["headSha"], "");
+        }
+        assert_eq!(delivered["runs"][0]["acceptance"]["acceptedBy"], "main_bot");
+        assert!(!workspace.path().join(".git").exists());
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("handoff-canary.txt")).unwrap(),
+            "Item 381 verified authoritative specification\n"
+        );
     }
     if native.is_some() {
         drop(client);

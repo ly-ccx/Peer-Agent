@@ -461,6 +461,7 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-ledger-cover h2 { margin: 0; font-size: 15px; font-weight: 650; line-height: 1.38; letter-spacing: -0.012em; color: var(--graphite-base); overflow-wrap: anywhere; }
 .matter-ledger-cover code { margin-inline-end: 4px; color: var(--graphite-soft); font: 500 12px var(--font-mono); }
 .matter-ledger-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; color: var(--graphite-soft); font-size: 12px; }
+.matter-ledger-review-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; flex-shrink: 0; }
 .matter-meta-sep { color: color-mix(in srgb, var(--graphite-soft) 55%, transparent); }
 .matter-origin-link {
   display: inline-flex;
@@ -947,10 +948,10 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
   gap: 3px;
   padding: 2px 3px;
   font-size: 12px;
-  color: var(--graphite-base);
+  color: var(--graphite-secondary);
   white-space: nowrap;
 }
-.matter-candidate-receipt .matter-text-button:hover { background: var(--paper-sunken); }
+.matter-candidate-receipt .matter-text-button:hover { background: var(--paper-sunken); color: var(--graphite-base); }
 .matter-candidate-receipt .matter-text-button:focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
@@ -958,7 +959,7 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-candidate-receipt-facts, .matter-candidate-receipt-hint {
   margin: 6px 0 0;
   font-size: 12px;
-  color: var(--graphite-base);
+  color: var(--graphite-secondary);
 }
 .matter-candidate-receipt-excerpt {
   display: -webkit-box;
