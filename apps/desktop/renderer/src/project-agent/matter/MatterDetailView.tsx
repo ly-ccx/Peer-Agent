@@ -25,6 +25,7 @@ import {
   type TimelineMessageHint,
 } from './collaboration';
 
+import { matterFailureCopy } from '../state/matterFailurePresentation';
 import { MatterDossier } from './MatterDossier';
 import { MatterLedgerControls } from './MatterLedgerControls';
 import { MatterLedgerDecision, matterLedgerDecisions } from './MatterLedgerDecision';
@@ -37,9 +38,9 @@ function references(activity: MatterActivity): string[] {
   return Array.isArray(value) ? filterHumanTimelineEvidenceRefs(value.filter((ref): ref is string => typeof ref === 'string')) : [];
 }
 
-function calloutRunLabel(run: MatterRun, totalRuns: number, delivered: boolean, i18n: I18nRuntime, isZh: boolean): string {
+function calloutRunLabel(run: MatterRun, totalRuns: number, delivered: boolean, i18n: I18nRuntime): string {
   const index = Math.max(1, totalRuns);
-  const base = isZh ? `执行记录 #${index}` : `Run #${index}`;
+  const base = i18n.t('projectAgent.matterFailure.runLabel', { number: index });
   if (delivered) {
     const status = matterRunStatusLabel(run.hostStatus ?? run.state, i18n);
     return `${base} · ${status}`;
@@ -215,7 +216,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
     try {
       await clientApi.projectAgentSubmitInput({
         workspaceId, matterId, inputId: crypto.randomUUID(), surface: 'desktop',
-        text: isZh ? '请重新执行这项任务书。' : 'Please run this matter again.',
+        text: i18n.t('projectAgent.matterDetail.runAgainPrompt'),
       });
     } finally { submitLock.current = false; setBusy(false); }
   }
@@ -227,14 +228,15 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
       run.sessionId === deliveryCandidate.sessionId && run.followUpEpoch === deliveryCandidate.followUpEpoch))
     : undefined;
   const latestRun = detail?.runs[0];
+  const failureCopy = matterFailureCopy(i18n, latestRun, presented?.display === 'verification_failed' ? 'verification_failed' : presented?.display);
 
-  return <main className="matter-detail" hidden={hidden} aria-label={target ?? (isZh ? '任务书' : 'Matter')}>
+  return <main className="matter-detail" hidden={hidden} aria-label={target ?? i18n.t('projectAgent.matterDetail.label')}>
     {matter && change ? <MatterStatusConfirm kind={change} number={matter.number} live={matterHasLiveRun(detail?.runs ?? [])} isZh={isZh} busy={busy} onConfirm={() => void changeStatus()} onDismiss={() => setChange(null)} /> : null}
     <div ref={scroll} className="matter-detail-scroll">
       <div className="matter-detail-body">
         {copy ? <div className="matter-feedback" role="status">
-          <span>{isZh ? '任务书操作未完成' : 'Matter operation incomplete'} ({copy})</span>
-          <button className="matter-ghost" type="button" onClick={refresh}>{isZh ? '刷新' : 'Refresh'}</button>
+          <span>{i18n.t('projectAgent.matterDetail.operationIncomplete')} ({copy})</span>
+          <button className="matter-ghost" type="button" onClick={refresh}>{i18n.t('projectAgent.matterDetail.refresh')}</button>
         </div> : null}
         {detail && matter ? <>
           <MatterCover
@@ -247,47 +249,47 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
             onEvidence={onEvidence}
             criteriaDefaultOpen
             action={botReview ? <button type="button" className="matter-ledger-cancel" aria-expanded={revisionOpen} disabled={busy}
-              onClick={() => setRevisionOpen(open => !open)}>{isZh ? '补充修改意见' : 'Add a revision note'}</button>
-              : statusAction === 'cancel' ? <button type="button" className="matter-ledger-cancel" aria-label={isZh ? '取消任务书' : 'Cancel matter'} aria-expanded={change === 'cancel'} disabled={busy}
+              onClick={() => setRevisionOpen(open => !open)}>{i18n.t('projectAgent.matterDetail.addRevision')}</button>
+              : statusAction === 'cancel' ? <button type="button" className="matter-ledger-cancel" aria-label={i18n.t('projectAgent.matterDetail.cancelMatter')} aria-expanded={change === 'cancel'} disabled={busy}
                 onClick={() => setChange(current => current === 'cancel' ? null : 'cancel')}>
-                {isZh ? '取消' : 'Cancel'}
+                {i18n.t('projectAgent.matterDetail.cancel')}
               </button>
               : statusAction === 'reopen' ? <button type="button" className="matter-ledger-cancel" disabled={busy}
-                onClick={() => setChange('reopen')}>{isZh ? '重开' : 'Reopen'}</button> : null}
+                onClick={() => setChange('reopen')}>{i18n.t('projectAgent.matterDetail.reopen')}</button> : null}
             createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt}
             notice={<>
               {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
               {botReview ? <div className="matter-callout-card is-review">
                 <div className="matter-callout-copy">
-                  <strong className="matter-callout-title"><PeerIcon name="clock" size={14} /><span>{isZh ? `${host} 正在审阅报告与代码改动` : `${host} is reviewing the report and changes`}</span></strong>
-                  <span className="matter-callout-desc">{isZh ? '无需你手动验收，审阅通过后将自动结案并在主对话汇报（如需提前收口可在右上角菜单点击「提前标记完成」）' : 'You do not accept it by hand. It closes automatically after review, and the host reports back in the main chat.'}</span>
+                  <strong className="matter-callout-title"><PeerIcon name="clock" size={14} /><span>{i18n.t('projectAgent.matterDetail.hostReviewTitle', { host })}</span></strong>
+                  <span className="matter-callout-desc">{i18n.t('projectAgent.matterDetail.hostReviewDescription')}</span>
                 </div>
               </div> : null}
               {ownerWait ? <div className="matter-callout-card is-owner">
                 <div className="matter-callout-copy">
-                  <strong className="matter-callout-title"><PeerIcon name="warning" size={14} /><span>{isZh ? `${host} 请你最终确认` : `${host} is asking you to confirm`}</span></strong>
-                  <span className="matter-callout-desc">{matter.waitingOn?.reason || matter.waiting?.reason || (isZh ? '请确认是否可以结案。' : 'Confirm whether this matter can close.')}</span>
+                  <strong className="matter-callout-title"><PeerIcon name="warning" size={14} /><span>{i18n.t('projectAgent.matterDetail.ownerConfirmTitle', { host })}</span></strong>
+                  <span className="matter-callout-desc">{matter.waitingOn?.reason || matter.waiting?.reason || i18n.t('projectAgent.matterDetail.ownerConfirmDescription')}</span>
                 </div>
                 <div className="matter-role-actions">
                   <button type="button" className="matter-role-go" disabled={busy} onClick={() => void closeNow()}>
-                    <PeerIcon name="check" size={13} />{isZh ? '确认完成并结案' : 'Confirm and close'}
+                    <PeerIcon name="check" size={13} />{i18n.t('projectAgent.matterDetail.ownerConfirm')}
                   </button>
                   <button type="button" className="matter-ledger-cancel" disabled={busy} onClick={() => setRevisionOpen(open => !open)}>
-                    {isZh ? '退回修改' : 'Send back'}
+                    {i18n.t('projectAgent.matterDetail.sendBack')}
                   </button>
                 </div>
               </div> : null}
               {stalled ? <div className="matter-callout-card is-stalled">
                 <div className="matter-callout-top">
                   <div className="matter-callout-copy">
-                    <strong className="matter-callout-title"><PeerIcon name="warning" size={14} /><span>{isZh ? '上次执行在确认完成前中断' : 'The last run stopped before completion'}</span></strong>
-                    <span className="matter-callout-desc">{isZh ? '尚未生成交付报告，可重新执行或取消这项任务书。' : 'There is no delivery report yet. Run it again or cancel the matter.'}</span>
+                    <strong className="matter-callout-title"><PeerIcon name="warning" size={14} /><span>{failureCopy.title}</span></strong>
+                    <span className="matter-callout-desc">{failureCopy.reason}</span>
                   </div>
-                  <button type="button" className="matter-role-go" disabled={busy} onClick={() => void rerun()}>{isZh ? '重新执行' : 'Run again'}</button>
+                  <button type="button" className="matter-role-go" disabled={busy} onClick={() => void rerun()}>{i18n.t(latestRun ? 'projectAgent.matterFailure.runAgain' : 'projectAgent.matterFailure.startRun')}</button>
                 </div>
                 {latestRun ? <button type="button" className="matter-callout-sublink" onClick={() => onRun(latestRun)}>
-                  <span>{calloutRunLabel(latestRun, detail.runs.length, false, i18n, isZh)}</span>
-                  <span>{isZh ? '查看现场' : 'Open run'}<PeerIcon name="chevronRight" size={12} /></span>
+                  <span>{calloutRunLabel(latestRun, detail.runs.length, false, i18n)}</span>
+                  <span>{i18n.t('projectAgent.matterFailure.openRun')}<PeerIcon name="chevronRight" size={12} /></span>
                 </button> : null}
               </div> : null}
               {delivered ? <div className="matter-callout-card is-delivered">
@@ -300,8 +302,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
                 {matter.delivery?.evidenceRefs?.length ? <MatterEvidence i18n={i18n} owner={isZh ? '交付快照' : 'Delivery snapshot'} refs={matter.delivery.evidenceRefs}
                   onOpen={ref => onEvidence(ref, undefined, deliveryTask)} context={{ workspaceId, matterId: matter.matterId, task: deliveryTask }} /> : null}
                 {latestRun ? <button type="button" className="matter-callout-sublink" onClick={() => onRun(latestRun)}>
-                  <span>{calloutRunLabel(latestRun, detail.runs.length, true, i18n, isZh)}</span>
-                  <span>{isZh ? '查看现场' : 'Open run'}<PeerIcon name="chevronRight" size={12} /></span>
+                  <span>{calloutRunLabel(latestRun, detail.runs.length, true, i18n)}</span>
+                  <span>{i18n.t('projectAgent.matterFailure.openRun')}<PeerIcon name="chevronRight" size={12} /></span>
                 </button> : null}
               </div> : null}
             </>}

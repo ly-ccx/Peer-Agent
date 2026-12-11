@@ -1,0 +1,74 @@
+import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
+import type { MatterRunFailure, MatterRunFailureReceipt } from '@peer-agent/protocol';
+
+const reasonKeys = {
+  parent_conversation_missing: 'projectAgent.matterFailure.parent_conversation_missing',
+  parent_conversation_owner_mismatch: 'projectAgent.matterFailure.parent_conversation_owner_mismatch',
+  parent_conversation_untrusted: 'projectAgent.matterFailure.parent_conversation_untrusted',
+  matter_binding_mismatch: 'projectAgent.matterFailure.matter_binding_mismatch',
+  worktree_root_unmanaged: 'projectAgent.matterFailure.worktree_root_unmanaged',
+  worktree_git_missing: 'projectAgent.matterFailure.worktree_git_missing',
+  worktree_identity_mismatch: 'projectAgent.matterFailure.worktree_identity_mismatch',
+  scope_mismatch: 'projectAgent.matterFailure.scope_mismatch',
+  lease_changed: 'projectAgent.matterFailure.lease_changed',
+  runtime_turn_failed: 'projectAgent.matterFailure.runtime_turn_failed',
+  runtime_authority_changed: 'projectAgent.matterFailure.runtime_authority_changed',
+  runtime_worker_worktree_required: 'projectAgent.matterFailure.runtime_worker_worktree_required',
+  WORKER_MODEL_UNAVAILABLE: 'projectAgent.matterFailure.WORKER_MODEL_UNAVAILABLE',
+  permission_policy_changed: 'projectAgent.matterFailure.permission_policy_changed',
+} as const satisfies Record<string, TranslationKey>;
+
+const stageTitles = {
+  preflight: ['projectAgent.matterFailure.preflightTitle', 'projectAgent.matterFailure.preflightDescription'],
+  failed: ['projectAgent.matterFailure.failedTitle', 'projectAgent.matterFailure.failedDescription'],
+  unknown: ['projectAgent.matterFailure.unknownTitle', 'projectAgent.matterFailure.unknownDescription'],
+  verification: ['projectAgent.matterFailure.verificationTitle', 'projectAgent.matterFailure.verificationDescription'],
+  idle: ['projectAgent.matterFailure.idleTitle', 'projectAgent.matterFailure.idleDescription'],
+  blocked: ['projectAgent.matterFailure.blockedTitle', 'projectAgent.matterFailure.blockedDescription'],
+} as const satisfies Record<string, readonly [TranslationKey, TranslationKey]>;
+
+function safeCode(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-z0-9_]{1,96}$/i.test(value) ? value : undefined;
+}
+
+export function matterFailureCopy(
+  i18n: I18nRuntime,
+  fact?: MatterRunFailure & { hostStatus?: string; state?: string },
+  status?: string,
+): { title: string; reason: string } {
+  const signal = fact?.hostStatus ?? status;
+  const stage = fact?.failureStage;
+  const code = safeCode(fact?.failureCode);
+  const classified = stage === 'outcome_unknown' || code === 'execution_outcome_unknown'
+    || signal === 'interrupted' || signal === 'awaiting_outcome' || signal === 'outcome_unknown'
+    || fact?.state === 'unknown' ? 'unknown'
+    : stage === 'verification' || status === 'verification_failed' || signal === 'verification_failed' ? 'verification'
+    : stage === 'preflight' || stage === 'launch' || code === 'runtime_checkout_unverified' ? 'preflight'
+    : signal === 'blocked' ? 'blocked'
+    : stage === 'execution' || code || signal === 'failed' ? 'failed'
+    : status === 'idle' ? 'idle' : 'blocked';
+  const [title, fallback] = stageTitles[classified];
+  const reasonCode = safeCode(fact?.failureReasonCode) ?? code;
+  const key = reasonCode && Object.hasOwn(reasonKeys, reasonCode)
+    ? reasonKeys[reasonCode as keyof typeof reasonKeys] : fallback;
+  const reason = i18n.t(key);
+  return {
+    title: i18n.t(title),
+    reason: code ? i18n.t('projectAgent.matterFailure.withCode', { reason, code }) : reason,
+  };
+}
+
+export function readMatterRunFailureReceipt(row: Record<string, unknown>): MatterRunFailureReceipt | undefined {
+  const { matterId, number, title, transition, failureStage } = row;
+  if (row.kind !== 'matter_run_failure' || typeof matterId !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(matterId)
+    || typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1
+    || typeof title !== 'string' || !title.trim()
+    || (transition !== 'failed' && transition !== 'blocked' && transition !== 'outcome_unknown')) return undefined;
+  return {
+    matterId, number, title, transition,
+    ...(failureStage === 'preflight' || failureStage === 'launch' || failureStage === 'execution'
+      || failureStage === 'verification' || failureStage === 'outcome_unknown' ? { failureStage } : {}),
+    failureCode: safeCode(row.failureCode),
+    failureReasonCode: safeCode(row.failureReasonCode),
+  };
+}

@@ -4,6 +4,8 @@ use super::*;
 use crate::{ProjectError, SessionSupervisor};
 use peer_store::{ConversationStore, matter::OutboxIntent};
 
+mod failure_receipt;
+
 impl MatterError {
     pub(crate) fn project_error(self) -> ProjectError {
         let code = match self {
@@ -241,9 +243,9 @@ impl MatterService {
         scope: &str,
         main: &str,
     ) -> Result<Vec<Value>> {
+        let mut changed = self.reconcile_runs(supervisor, scope)?;
         let _ = self.reclaim_expired_runs(supervisor, scope)?;
         let intents = self.outbox(scope)?;
-        let mut changed = Vec::new();
         for intent in &intents {
             match intent.kind.as_str() {
                 "dispatch_run" => {
@@ -273,6 +275,11 @@ impl MatterService {
                         )
                         .map_err(|_| MatterStoreError::Unavailable)?;
                     self.settle(scope, intent)?;
+                }
+                "emit_run_failure_receipt" if intent.state == "pending" => {
+                    if let Some(receipt) = self.deliver_run_failure_receipt(scope, intent)? {
+                        changed.push(receipt);
+                    }
                 }
                 "memory_delivery_candidate"
                     if intent.state == "pending"
@@ -384,7 +391,7 @@ impl MatterService {
                         &intent.matter_id,
                         intent.id,
                         &intent.activity_id,
-                        &run,
+                        (&plan, &run),
                     )
                     .map(|commit| Some(commit.receipt));
             }
@@ -568,6 +575,9 @@ impl MatterService {
                 run["git"] = old["git"].clone();
                 run["liveIsolationLost"] = true.into();
             }
+            if run["state"] == "settled" {
+                let _ = self.close_external_session_meta(id, &summary.session_id, epoch);
+            }
             execution::retain_human_timeline_evidence(&mut run);
             let mut comparable = old.clone();
             execution::retain_human_timeline_evidence(&mut comparable);
@@ -601,6 +611,14 @@ impl MatterService {
                 let mut doc = tx.get(id)?;
                 let versions = current_versions(&doc);
                 tx.link_run(id, &summary.session_id, epoch, &run)?;
+                if run["state"] == "settled" {
+                    tx.release_settled_run_lease(
+                        id,
+                        &summary.session_id,
+                        epoch,
+                        crate::parse_iso_ms(&now()).unwrap_or_default(),
+                    )?;
+                }
                 execution::record_run_blocker(tx, id, &run, Some(&old))?;
                 let accepted = run["acceptance"]["acceptedAt"].is_string()
                     && run["acceptance"] != old["acceptance"];
@@ -631,6 +649,15 @@ impl MatterService {
                 };
                 let updated = op.record(tx, &doc, kind, "", run.clone())?;
                 let live = tx.runs(id, 0, 100, true)?;
+                if run["state"] == "settled"
+                    && matches!(run["hostStatus"].as_str(), Some("failed" | "cancelled"))
+                    && doc["activeRunId"] == summary.session_id
+                {
+                    doc["activeRunId"] = live
+                        .first()
+                        .map_or(Value::Null, |live_run| live_run["sessionId"].clone());
+                }
+                self.enqueue_run_failure_receipt(tx, scope, &doc, &updated, &plan, &run)?;
                 let human_run = live.iter().find(|run| {
                     matches!(
                         run["hostStatus"].as_str(),
@@ -685,6 +712,9 @@ impl MatterService {
                             "wakeKind": wake_kind,
                             "resultRevision":run["resultRevision"],
                             "acceptance":run["acceptance"],
+                            "failureCode":run["failureCode"], "failureStage":run["failureStage"],
+                            "failureReasonCode":run["failureReasonCode"],
+                            "failureSummary":run["failureSummary"],
                         }),
                     )?;
                 }
@@ -1733,6 +1763,16 @@ mod fair_delivery_tests {
         let detail = service.get(scope, matter, &DetailPage::default()).unwrap();
         assert_eq!(detail["runs"][0]["state"], "unknown");
         assert_eq!(detail["runs"][0]["endedAt"], t1);
+        assert_eq!(detail["runs"][0]["failureStage"], "outcome_unknown");
+        let history = host.conversations().read_execution_history(main).unwrap();
+        let failures: Vec<_> = history
+            .history
+            .messages
+            .iter()
+            .filter(|row| row["card"] == "matter_run_failure")
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["cards"][0]["transition"], "outcome_unknown");
         let wakes = service.wake_events(scope).unwrap();
         assert!(
             wakes

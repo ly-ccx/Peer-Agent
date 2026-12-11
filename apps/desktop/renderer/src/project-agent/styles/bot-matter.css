@@ -833,6 +833,17 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-callout-title > svg { flex: none; color: var(--state-warning); }
 .matter-callout-card.is-review .matter-callout-title > svg { color: var(--graphite-soft); }
 .matter-callout-card.is-delivered .matter-callout-title > svg { color: var(--state-success); }
+.matter-failure-receipt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--ui-radius-inset);
+  background: var(--paper-sunken);
+}
+.matter-failure-receipt .matter-text-button { text-align: start; white-space: normal; }
 .matter-callout-desc { color: var(--graphite-soft); font-size: 12px; line-height: 1.45; }
 .matter-callout-sublink {
   display: flex;

@@ -327,11 +327,11 @@ pub(crate) fn render_active_matter_summary(home: &Path, workspace: &str) -> Opti
                     .as_str()
                     .or_else(|| run["state"].as_str())
                     .unwrap_or("unknown");
-                let engine = run["runtimeIdentity"]["manifestId"]
+                let engine = crate::matter::matter_run_engine(run).unwrap_or("unknown");
+                let model = run["runtimeIdentity"]["model"]
                     .as_str()
-                    .or_else(|| run["runtimeIdentity"]["runRuntimeKind"].as_str())
-                    .unwrap_or("peer");
-                let model = run["runtimeIdentity"]["model"].as_str().unwrap_or("");
+                    .or_else(|| run["model"].as_str())
+                    .unwrap_or("");
                 run_part = if model.is_empty() {
                     format!("{run_status}/{engine}")
                 } else {

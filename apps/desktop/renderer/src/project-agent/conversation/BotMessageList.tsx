@@ -14,6 +14,7 @@ import {
 } from '../state/botConversationState';
 import { BotAvatar } from '../BotAvatar';
 import type { BotAvatarMood } from '../state/botAvatarState';
+import { MatterFailureReceipt } from '../matter/MatterFailureReceipt';
 import { MatterDeliveryCard } from '../matter/MatterDeliveryCard';
 import type { MatterTarget } from '../state/botNavigationState';
 import { CardView } from './CardView';
@@ -285,6 +286,8 @@ export function BotMessageList({
           </article>
         ) : row.message.kind === 'agent_activity' ? (
           row.message.agentActivity ? <AgentActivityRow messageId={row.message.id} activity={row.message.agentActivity} workIndex={workIndex} i18n={i18n} onOpen={onLocateSession} /> : null
+        ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterRunFailure && onOpenMatter ? (
+          <MatterFailureReceipt receipt={row.message.cards[0].matterRunFailure} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterDelivery && onOpenMatter ? (
           <MatterDeliveryCard workspaceId={workspaceId} anchor={row.message.cards[0].matterDelivery}
             i18n={i18n} onOpen={onOpenMatter} onEvidence={onOpenMatterEvidence} />

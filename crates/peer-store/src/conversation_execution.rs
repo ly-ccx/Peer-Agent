@@ -259,14 +259,14 @@ impl ConversationStore {
         )
     }
 
-    /// The supervisor owns the work session and verifies the actual checkout.
-    /// This writer rechecks the recorded Bot ownership while taking the claim.
+    /// The runtime verifies the checkout and the real dispatch parent's Bot
+    /// ownership. Recheck that exact parent while atomically claiming the turn.
     pub fn claim_worker_tool_execution(
         &self,
         expected: &HistorySnapshot,
         intent: &NewConversationExecution<'_>,
         workspace: &str,
-        bot_conversation: &str,
+        verified_dispatch_parent: &str,
     ) -> Result<
         (ConversationExecutionToken, ConversationMetadataPublication),
         ConversationClaimFailure,
@@ -275,7 +275,7 @@ impl ConversationStore {
             expected,
             intent,
             None,
-            Some((workspace, bot_conversation, true)),
+            Some((workspace, verified_dispatch_parent, true)),
             None,
         )
     }
@@ -309,20 +309,22 @@ impl ConversationStore {
                 return Err(StoreError::StreamStateInvalid);
             }
             let mut metadata = records.row.metadata.clone();
-            let scope_matches = if let Some((workspace, bot, worker)) = project {
+            let scope_matches = if let Some((workspace, parent, worker)) = project {
                 let role = metadata["role"].as_str();
                 let mode = metadata["mode"].as_str();
                 let bound = match (worker, role) {
                     (true, Some("work_session")) => {
-                        metadata["parentConversationId"] == bot && mode == Some("goal")
+                        metadata["parentConversationId"] == parent && mode == Some("goal")
                     }
                     (false, Some("project_agent")) => {
-                        is_project_direct_conversation(&metadata, workspace, bot)
+                        is_project_direct_conversation(&metadata, workspace, parent)
                     }
                     (
                         false,
                         Some("matter_thread" | "group_speaker" | "bus_delivery" | "routine_run"),
-                    ) => metadata["parentConversationId"] == bot && mode == Some("project_agent"),
+                    ) => {
+                        metadata["parentConversationId"] == parent && mode == Some("project_agent")
+                    }
                     _ => false,
                 };
                 bound

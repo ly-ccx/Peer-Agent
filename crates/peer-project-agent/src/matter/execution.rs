@@ -613,7 +613,7 @@ impl MatterService {
                 crate::SpawnSessionRequest {
                     workspace_id: op.scope.to_owned(),
                     workspace_path: state.workspace_path.clone(),
-                    parent_conversation_id: parent.to_owned(),
+                    parent_conversation_id: state.conversation_id.to_owned(),
                     anchor_message_ids: anchors,
                     input_id: state.current_input_id.clone(),
                     surface: supervisor.surface_str().to_owned(),
@@ -676,7 +676,8 @@ impl MatterService {
             request.execution_mode.as_str(),
             brief_revision,
         );
-        let result = self.finish_dispatch(op.scope, op.id, id, intent, activity_id, &run)?;
+        let result =
+            self.finish_dispatch(op.scope, op.id, id, intent, activity_id, (&plan, &run))?;
         if request.session_id.as_deref() == Some(&summary.session_id) {
             state.messaged_session_ids.push(summary.session_id);
         } else {
@@ -692,7 +693,7 @@ impl MatterService {
         id: &str,
         intent: i64,
         activity: &str,
-        run: &Value,
+        (plan, run): (&Value, &Value),
     ) -> Result<MatterCommit> {
         let op = Operation {
             scope,
@@ -721,6 +722,7 @@ impl MatterService {
             let mut confirmed = op.record(tx, &doc, "run_dispatched", "", json!({
                 "reservationActivityId":activity,"run":run,"targetRevision":run["briefRevision"],
             }))?;
+            self.enqueue_run_failure_receipt(tx, scope, &doc, &confirmed, plan, run)?;
             let mut handoff = reservation.payload["runtimeHandoff"].clone();
             if handoff.is_object() {
                 handoff["runId"] = run["planId"].clone();
@@ -1002,6 +1004,20 @@ pub(super) fn run_fact(
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,
     });
+    if state == "unknown" {
+        run["failureStage"] = json!("outcome_unknown");
+    } else if host_status == "verification_failed" {
+        run["failureStage"] = json!("verification");
+    } else if let Some(diagnostic) = plan["failure"]["diagnostic"].as_object() {
+        for key in ["failureStage", "failureReasonCode", "failureSummary"] {
+            if let Some(value) = diagnostic.get(key) {
+                run[key] = value.clone();
+            }
+        }
+    }
+    if state == "unknown" && run["failureCode"].is_null() {
+        run["failureCode"] = plan["runner"]["blockedReason"].clone();
+    }
     if let Some(attempt) = plan["delegationOrigin"]["initialAttemptId"]
         .as_str()
         .filter(|_| epoch == 0)
@@ -1457,6 +1473,7 @@ mod tests {
         let mut state = crate::provider::TurnExecutionState {
             current_input_anchors: vec!["input".into()],
             workspace_path: workspace.path().to_owned(),
+            conversation_id: profile.agent_conversation_id.clone().unwrap(),
             ..Default::default()
         };
         let mut dispatch = |matter_id: &str, operation: &str, run: Value| {

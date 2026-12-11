@@ -122,7 +122,8 @@ export function matterPresentation(matter: MatterDisplayInput): MatterPresentati
 }
 
 function failedHost(value: string | null | undefined): boolean {
-  return value === 'failed' || value === 'verification_failed' || value === 'blocked';
+  return value === 'failed' || value === 'verification_failed' || value === 'blocked'
+    || value === 'unknown' || value === 'interrupted' || value === 'awaiting_outcome';
 }
 
 function verificationFailedValue(value: string | null | undefined): boolean {

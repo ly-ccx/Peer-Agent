@@ -1091,6 +1091,53 @@ impl MatterWrite<'_> {
         Ok(())
     }
 
+    pub fn enqueue_run_failure_receipt(
+        &self,
+        id: &str,
+        activity_id: &str,
+        transition_key: &str,
+        payload: &Value,
+    ) -> MatterStoreResult<()> {
+        self.db.execute(
+            "INSERT INTO matter_outbox(matter_id,activity_id,kind,payload_json)
+             SELECT matter_id,?1,'emit_run_failure_receipt',?2 FROM matters
+             WHERE scope=?3 AND matter_id=?4 AND NOT EXISTS (
+                 SELECT 1 FROM matter_outbox WHERE matter_id=?4 AND kind='emit_run_failure_receipt'
+                      AND json_extract(payload_json,'$.transitionKey')=?5
+             ) ON CONFLICT DO NOTHING",
+            params![
+                activity_id,
+                encode(payload)?,
+                self.scope,
+                id,
+                transition_key
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Release the coordination lease of the current settled run. An older
+    /// episode cannot release a subsequent epoch of the same session.
+    pub fn release_settled_run_lease(
+        &self,
+        id: &str,
+        session: &str,
+        epoch: u64,
+        now_ms: i64,
+    ) -> MatterStoreResult<()> {
+        self.db.execute(
+            "UPDATE matter_run_leases SET state='released', updated_at=?1
+             WHERE matter_id=?2 AND run_id=?3 AND state='active'
+               AND (SELECT MAX(follow_up_epoch) FROM matter_runs
+                    WHERE scope=?4 AND matter_id=?2 AND session_id=?3)=?5
+               AND EXISTS (SELECT 1 FROM matter_runs
+                    WHERE scope=?4 AND matter_id=?2 AND session_id=?3
+                      AND follow_up_epoch=?5 AND state='settled')",
+            params![now_ms.to_string(), id, session, self.scope, epoch],
+        )?;
+        Ok(())
+    }
+
     pub fn settle_matter_wakes(&self, id: &str) -> MatterStoreResult<()> {
         self.db.execute(
             "UPDATE matter_outbox SET state='settled'

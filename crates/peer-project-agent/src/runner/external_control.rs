@@ -1625,6 +1625,7 @@ mod tests {
             session,
             repo.path(),
             Some(&base),
+            None,
         )
         .unwrap();
         let provider = ExternalControlProvider {
@@ -1715,6 +1716,7 @@ mod tests {
             session,
             repo.path(),
             Some(&base),
+            None,
         )
         .unwrap();
         auto_submit_external(

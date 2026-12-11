@@ -57,7 +57,8 @@ mod recovery;
 mod resource_claims;
 pub use direct_reissue::DirectTurnRecovery;
 pub use direct_turn::{
-    DirectProjectionGuard, DirectToolResult, DirectTurnOptions, DirectTurnToolExecutor,
+    DirectProjectionGuard, DirectToolResult, DirectTurnOptions, DirectTurnStartError,
+    DirectTurnToolExecutor,
 };
 mod runner;
 mod tool;

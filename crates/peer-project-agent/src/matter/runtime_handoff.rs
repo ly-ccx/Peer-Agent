@@ -388,7 +388,7 @@ impl MatterService {
             .find_plan_by_session(scope, &summary.session_id)
             .ok_or(MatterStoreError::NotFound)?;
         let run = execution::run_fact(&plan, &summary, mode, brief_revision);
-        self.finish_dispatch(scope, &operation, id, intent, &activity, &run)
+        self.finish_dispatch(scope, &operation, id, intent, &activity, (&plan, &run))
     }
 
     fn guard_handoff_thread(&self, id: &str) -> Result<()> {

@@ -16,7 +16,6 @@ pub struct WorkerTransport<'a> {
     pub permissions: RuntimePermissionTranslator,
     pub resume: Option<String>,
     pub unknown_outcome: bool,
-    pub external_session: std::sync::Mutex<Option<String>>,
 }
 
 pub(crate) fn codex_open_resume(
@@ -88,6 +87,9 @@ impl WorkerBridge {
     }
 }
 
+type FreezeWorker<'a> =
+    dyn FnMut(&RuntimeFrozenIdentity, &str) -> Result<(), &'static str> + Send + 'a;
+
 pub struct WorkerEpisode<'a, 'host> {
     pub tools: &'a mut DirectTurnToolExecutor<'host>,
     pub identity: RuntimeFrozenIdentity,
@@ -95,7 +97,7 @@ pub struct WorkerEpisode<'a, 'host> {
     pub prompt: &'a str,
     pub cancel: &'a CancellationToken,
     pub authority: &'a (dyn Fn() -> bool + Send + Sync),
-    pub freeze: &'a mut (dyn FnMut(&RuntimeFrozenIdentity) -> Result<(), &'static str> + Send),
+    pub freeze: &'a mut FreezeWorker<'a>,
     pub observe: &'a mut (dyn FnMut(WorkerObservation) + Send),
 }
 
@@ -169,12 +171,9 @@ impl WorkerTransport<'_> {
             let CodexObservation::Thread { id, model, effort, .. } = opened else {
                 return Err("runtime_invalid_frame");
             };
-            if let Ok(mut slot) = self.external_session.lock() {
-                *slot = Some(id);
-            }
             episode.identity.model = Some(model);
             episode.identity.effort = episode.identity.effort.or(effort);
-            (episode.freeze)(&episode.identity)?;
+            (episode.freeze)(&episode.identity, &id)?;
             if episode.cancel.is_cancelled() {
                 return Ok(WorkerCompletion::Cancelled);
             }
@@ -267,9 +266,6 @@ impl WorkerTransport<'_> {
                 .await
             } => result?,
         };
-        if let Ok(mut slot) = self.external_session.lock() {
-            *slot = Some(driver.session_id().to_owned());
-        }
         apply_claude_binding(&mut episode.identity, self.binding);
         let mut observe = |event| match event {
             ClaudeObservation::Text(text) => (episode.observe)(WorkerObservation::Text(text)),
@@ -295,7 +291,7 @@ impl WorkerTransport<'_> {
             _ => {}
         };
         let run = async {
-            (episode.freeze)(&episode.identity)?;
+            (episode.freeze)(&episode.identity, driver.session_id())?;
             if episode.cancel.is_cancelled() {
                 return Ok(WorkerCompletion::Cancelled);
             }
@@ -363,16 +359,14 @@ impl WorkerTransport<'_> {
                         .or(episode.identity.effort.as_deref()),
                 )
                 .await?;
-            if let Some(session) = driver.session_id()
-                && let Ok(mut slot) = self.external_session.lock()
-            {
-                *slot = Some(session.to_owned());
-            }
             episode.identity.model = opened.model;
             if opened.effort.is_some() {
                 episode.identity.effort = opened.effort;
             }
-            (episode.freeze)(&episode.identity)?;
+            (episode.freeze)(
+                &episode.identity,
+                driver.session_id().ok_or("runtime_invalid_frame")?,
+            )?;
             if episode.cancel.is_cancelled() {
                 return Ok(WorkerCompletion::Cancelled);
             }

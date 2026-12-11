@@ -1,4 +1,5 @@
 use super::*;
+use peer_protocol::project_matter::WorkerCheckoutFailure;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, WorkerEvent};
 use peer_runtime::{
     conversation_host::{ConversationAccess, DirectTurnOptions},
@@ -67,7 +68,7 @@ impl SessionSupervisor {
         let cwd = Path::new(
             binding["worktreePath"]
                 .as_str()
-                .ok_or_else(|| ProjectError::code("runtime_checkout_unverified"))?,
+                .ok_or(WorkerCheckoutFailure::WorktreeRootUnmanaged)?,
         );
         let mut selection: super::runtime_identity::WorkerSelection =
             serde_json::from_value(origin["workerRuntimeSelection"].clone())
@@ -93,7 +94,7 @@ impl SessionSupervisor {
             return Err(ProjectError::code("runtime_authority_changed"));
         }
         let (dev, ino) = peer_store::path_dev_ino(cwd)
-            .map_err(|_| ProjectError::code("runtime_checkout_unverified"))?;
+            .map_err(|_| WorkerCheckoutFailure::WorktreeIdentityMismatch)?;
         let attempt = if epoch == 0 {
             origin["initialAttemptId"].as_str().map(str::to_owned)
         } else {
@@ -120,7 +121,7 @@ impl SessionSupervisor {
             attempt_id: attempt,
         };
         let mut last_frozen = None;
-        let mut freeze = |identity: &RuntimeFrozenIdentity| {
+        let mut freeze = |identity: &RuntimeFrozenIdentity, session_ref: &str| {
             let _transition = self.transition_lock().map_err(|error| error.code)?;
             let mut latest = self.read_plan(plan_id).map_err(|error| error.code)?;
             if !owns()
@@ -136,6 +137,15 @@ impl SessionSupervisor {
             });
             latest["delegationOrigin"]["workerConversationId"] = json!(session);
             self.write_plan(&latest).map_err(|error| error.code)?;
+            if let Some(matter) = origin["matterId"].as_str() {
+                crate::matter::remember_external_session(
+                    &self.data_home,
+                    matter,
+                    session,
+                    session_ref,
+                )
+                .map_err(|_| "matter_worker_session_record_failed")?;
+            }
             last_frozen = Some(identity.clone());
             Ok(())
         };
@@ -152,6 +162,7 @@ impl SessionSupervisor {
                 session_id: session.to_owned(),
                 plan_id: Some(plan_id.to_owned()),
                 read_only,
+                follow_up_epoch: epoch,
                 matter_id: origin["matterId"].as_str().map(str::to_owned),
                 ..Default::default()
             })
@@ -187,8 +198,26 @@ impl SessionSupervisor {
             &mut allowed,
             &mut providers,
         );
+        let matter_id = origin["matterId"].as_str();
+        let lease_token = if let Some(matter) = matter_id {
+            Some(
+                crate::matter::admit_external_run(
+                    &self.data_home,
+                    workspace,
+                    matter,
+                    session,
+                    cwd,
+                    binding["baselineCommit"].as_str(),
+                    Some(epoch),
+                )
+                .map_err(|_| WorkerCheckoutFailure::LeaseChanged)?
+                .ok_or(WorkerCheckoutFailure::LeaseChanged)?,
+            )
+        } else {
+            None
+        };
         let tool_host = runtime
-            .begin_direct_turn_with_providers(
+            .begin_external_worker_turn(
                 DirectTurnOptions {
                     workspace_id: workspace,
                     workspace: cwd,
@@ -199,12 +228,15 @@ impl SessionSupervisor {
                     allowlist: &allowed,
                 },
                 permission,
-                None,
                 &local_cancel,
                 providers,
             )
             .await;
         let mut tools = tool_host?;
+        if !crate::worktree::verify_binding(binding) {
+            Box::pin(tools.finish()).await?;
+            return Err(WorkerCheckoutFailure::WorktreeIdentityMismatch.into());
+        }
         if let Err(error) = tools.reserve_external_worker() {
             Box::pin(tools.finish()).await?;
             if error.0 == "execution_resource_waiting" {
@@ -299,7 +331,6 @@ impl SessionSupervisor {
             WorkerObservation::Thinking(_) => {}
         };
         selection.binding.instance_id = Some(frozen.runtime_instance_id.clone());
-        let matter_id = origin["matterId"].as_str();
         let resume_choice = matter_id.and_then(|matter| {
             crate::matter::external_resume(&self.data_home, workspace, matter, session).ok()
         });
@@ -327,26 +358,19 @@ impl SessionSupervisor {
             }
             _ => None,
         };
-        let lease_token = matter_id.and_then(|matter| {
-            crate::matter::admit_external_run(
-                &self.data_home,
-                workspace,
-                matter,
-                session,
-                cwd,
-                binding["baselineCommit"].as_str(),
-            )
-            .ok()
-            .flatten()
-        });
         let lease_beat = if let (Some(matter), Some(token)) = (matter_id, lease_token) {
-            let _ = crate::matter::beat_external_lease(
+            if crate::matter::beat_external_lease(
                 &self.data_home,
                 workspace,
                 matter,
                 session,
                 token,
-            );
+            )
+            .is_err()
+            {
+                Box::pin(tools.finish()).await?;
+                return Err(WorkerCheckoutFailure::LeaseChanged.into());
+            }
             Some(spawn_lease_heartbeat(
                 self.data_home.clone(),
                 workspace.to_owned(),
@@ -366,7 +390,6 @@ impl SessionSupervisor {
             permissions,
             resume,
             unknown_outcome: false,
-            external_session: std::sync::Mutex::new(None),
         };
         let result = launch
             .run(transport.run(
@@ -403,16 +426,6 @@ impl SessionSupervisor {
             return self.retain_external_unknown(plan, workspace, session, owns);
         }
         if let Some(matter) = matter_id {
-            if let Ok(slot) = transport.external_session.lock()
-                && let Some(session_ref) = slot.as_deref()
-            {
-                let _ = crate::matter::remember_external_session(
-                    &self.data_home,
-                    matter,
-                    session,
-                    session_ref,
-                );
-            }
             lease_beat.abort();
             let _ =
                 crate::matter::release_external_lease(&self.data_home, workspace, matter, session);
@@ -425,7 +438,13 @@ impl SessionSupervisor {
             Ok(WorkerCompletion::Failed) => {
                 outcome("failed", content, tool_calls, Some("runtime_turn_failed"))
             }
-            Err(error) => outcome("failed", content, tool_calls, Some(error)),
+            Err(error) => {
+                let mut result = outcome("failed", content, tool_calls, Some(error));
+                if last_frozen.is_none() {
+                    result.stop["failureStage"] = json!("launch");
+                }
+                result
+            }
         })
     }
 

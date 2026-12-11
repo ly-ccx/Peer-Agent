@@ -239,6 +239,7 @@ pub use worktree::{GoalWorktreeAdapter, HandoffOutcome, WorktreeHandle};
 pub struct ProjectError {
     pub code: &'static str,
     pub detail: String,
+    pub matter_failure: Option<Box<peer_protocol::project_matter::MatterRunFailure>>,
 }
 
 impl ProjectError {
@@ -246,12 +247,34 @@ impl ProjectError {
         Self {
             code,
             detail: detail.into(),
+            matter_failure: None,
         }
     }
     pub fn code(code: &'static str) -> Self {
         Self {
             code,
             detail: code.to_owned(),
+            matter_failure: None,
+        }
+    }
+}
+
+impl From<peer_protocol::project_matter::WorkerCheckoutFailure> for ProjectError {
+    fn from(reason: peer_protocol::project_matter::WorkerCheckoutFailure) -> Self {
+        Self {
+            code: peer_protocol::project_matter::WorkerCheckoutFailure::CODE,
+            detail: reason.summary().into(),
+            matter_failure: Some(Box::new(reason.into())),
+        }
+    }
+}
+
+impl From<peer_runtime::conversation_host::DirectTurnStartError> for ProjectError {
+    fn from(error: peer_runtime::conversation_host::DirectTurnStartError) -> Self {
+        use peer_runtime::conversation_host::DirectTurnStartError;
+        match error {
+            DirectTurnStartError::Host(error) => error.into(),
+            DirectTurnStartError::WorkerCheckout(reason) => reason.into(),
         }
     }
 }

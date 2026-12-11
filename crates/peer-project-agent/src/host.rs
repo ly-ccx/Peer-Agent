@@ -693,6 +693,22 @@ impl NativeProjectHost {
         }
     }
 
+    pub fn settle_worker_matter(&self, workspace: &str) {
+        if !self.holds_lease(workspace) {
+            return;
+        }
+        let Some(profile) = self.profiles.read(workspace).filter(BotProfile::is_active) else {
+            return;
+        };
+        if let Some(main) =
+            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
+                self.conversations.read_metadata(id).ok()?.metadata
+            })
+        {
+            self.pump_matter(workspace, &main);
+        }
+    }
+
     pub fn directory(&self) -> &BotDirectory {
         &self.directory
     }

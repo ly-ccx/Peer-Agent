@@ -141,6 +141,23 @@ fn slice(
     Ok((items, next))
 }
 
+pub(crate) fn matter_run_engine(run: &Value) -> Option<&str> {
+    run["runtimeIdentity"]["manifestId"]
+        .as_str()
+        .or_else(|| run["runtimeIdentity"]["runRuntimeKind"].as_str())
+        .or_else(|| run["engine"].as_str())
+}
+
+pub(super) fn matter_run_live(run: &Value) -> bool {
+    !matches!(
+        run["state"].as_str(),
+        Some("settled" | "failed" | "cancelled")
+    ) && !matches!(
+        run["hostStatus"].as_str(),
+        Some("failed" | "cancelled" | "superseded")
+    )
+}
+
 pub(crate) fn summarize_run(run: &Value) -> Value {
     let runtime = &run["runtimeIdentity"];
     let binding = &run["deliveryBinding"];
@@ -150,7 +167,7 @@ pub(crate) fn summarize_run(run: &Value) -> Value {
         "state": run["state"].as_str(),
         "hostStatus": run["hostStatus"].as_str(),
         "phase": run["phase"].as_str().or_else(|| binding["phase"].as_str()),
-        "engine": runtime["manifestId"].as_str().or_else(|| runtime["runRuntimeKind"].as_str()).or_else(|| run["engine"].as_str()),
+        "engine": matter_run_engine(run),
         "model": runtime["model"].as_str().or_else(|| run["model"].as_str()),
         "effort": runtime["effort"].as_str().or_else(|| run["effort"].as_str()),
         "worktreePath": binding["worktreePath"].as_str().or_else(|| run["worktreePath"].as_str()),
@@ -158,6 +175,9 @@ pub(crate) fn summarize_run(run: &Value) -> Value {
         "startedAt": run["startedAt"].as_str(),
         "endedAt": run["endedAt"].as_str(),
         "updatedAt": run["updatedAt"].as_str(),
+        "failureStage": run["failureStage"],
+        "failureReasonCode": run["failureReasonCode"],
+        "failureSummary": run["failureSummary"],
         "failureCode": run["failureCode"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
         "blockReason": run["blockReason"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
         "stopReason": run["stopReason"].as_str().map(|reason| crate::runner::clip_utf8_bytes(reason, 160)),
@@ -434,15 +454,17 @@ impl MatterService {
             let open_events = read.open_collaboration_events(&id)?;
             self.project_document(&mut doc, &runs, &open_events)?;
             attach_collaboration(Some(read), &id, &doc.clone(), &mut doc)?;
-            let active_run = if include_active_run {
-                if matches!(doc["status"].as_str(), Some("cancelled" | "delivered")) {
+            let active_run = if let Some(active_id) = doc["activeRunId"].as_str() {
+                let active = if matches!(doc["status"].as_str(), Some("cancelled" | "delivered")) {
+                    None
+                } else {
+                    self.active_run_for_tool(read, scope, &id, active_id, &mut runs)?
+                        .filter(matter_run_live)
+                };
+                if active.is_none() {
                     doc["activeRunId"] = Value::Null;
                 }
-                if let Some(active_id) = doc["activeRunId"].as_str() {
-                    self.active_run_for_tool(read, scope, &id, active_id, &mut runs)?
-                } else {
-                    None
-                }
+                active
             } else {
                 None
             };
