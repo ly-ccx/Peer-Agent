@@ -398,6 +398,16 @@ impl MatterService {
     }
 
     pub fn matter_post(&self, scope: &str, args: &Value, default_role: &str) -> Result<Value> {
+        self.matter_post_with_authority(scope, args, default_role, None)
+    }
+
+    pub(crate) fn matter_post_with_authority(
+        &self,
+        scope: &str,
+        args: &Value,
+        default_role: &str,
+        worker_authority: Option<(&str, u64, i64)>,
+    ) -> Result<Value> {
         let id = required_text(args, "matterId")?;
         let operation = required_text(args, "operationId")?;
         validate_key(operation)?;
@@ -429,6 +439,18 @@ impl MatterService {
             role
         ]);
         if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
+            if let Some((run, epoch, _)) = worker_authority {
+                let event_id = receipt["eventId"].as_str().ok_or_else(invalid)?;
+                let event = self.find_event(scope, id, event_id)?;
+                if !event.is_some_and(|event| {
+                    event.run_id.as_deref() == Some(run)
+                        && serde_json::from_str::<Value>(&event.payload_json).is_ok_and(|payload| {
+                            payload["followUpEpoch"].as_u64().unwrap_or(0) == epoch
+                        })
+                }) {
+                    return Err(MatterStoreError::OperationConflict.into());
+                }
+            }
             return Ok(receipt);
         }
         let expected = args["expectedRevision"].as_u64();
@@ -443,7 +465,22 @@ impl MatterService {
                 brief_revision: doc["briefRevision"].as_u64().unwrap_or_default(),
             }));
         }
-        let run_id = self.active_run_id(scope, id)?;
+        let run_id = if let Some((run, epoch, token)) = worker_authority {
+            let current = self.store.read(scope, |read| {
+                read.ok_or(MatterStoreError::NotFound)?
+                    .worker_run_lease_is_current(id, run, epoch, token, now_ms())
+            })?;
+            if !current
+                || doc["activeRunId"]
+                    .as_str()
+                    .is_some_and(|active| active != run)
+            {
+                return Err(MatterError::Rejected("LEASE_REQUIRED"));
+            }
+            Some(run.to_owned())
+        } else {
+            self.active_run_id(scope, id)?
+        };
         if role == "worker"
             && run_id
                 .as_deref()
@@ -468,6 +505,9 @@ impl MatterService {
             "mustFix": args["mustFix"],
             "blocking": blocking,
         });
+        if let Some((_, epoch, _)) = worker_authority {
+            payload["followUpEpoch"] = json!(epoch);
+        }
         if kind == "reply" || kind == "revision_request" {
             payload["resume"] = json!(true);
             if let Some(run) = &run_id {
@@ -1937,21 +1977,8 @@ impl MatterService {
         let binding =
             RunBinding::from_previous(&plan["delegationOrigin"], &plan["deliveryBinding"])
                 .ok_or_else(invalid)?;
-        let files = MatterFiles::new(&self.home);
-        let spec_absolute = files.managed_path(matter_id, "spec.md").ok();
-        let report_absolute = files
-            .managed_path(matter_id, &format!("runs/{run_id}/report.md"))
-            .ok();
-        let spec_line = spec_absolute
-            .as_ref()
-            .map(|path| format!(" spec absolutePath {}", path.display()))
-            .unwrap_or_default();
-        let report_line = report_absolute
-            .as_ref()
-            .map(|path| format!(" report absolutePath {}", path.display()))
-            .unwrap_or_default();
         let mut text = format!(
-            "{body}\n\nMatter {matter_id} run {run_id}. Continue in this same run and worktree. Read spec.md and the latest report.md with read_file.{spec_line}{report_line} The host resolves those relative names to the Matter files and does not copy them into the worktree. This message does not include those documents."
+            "{body}\n\nMatter {matter_id} run {run_id}. Continue in this same run and worktree."
         );
         if let Some(items) = must_fix.as_array() {
             text.push_str("\nmustFix:\n");
@@ -1964,7 +1991,10 @@ impl MatterService {
         if let Some(event) = event_id {
             text.push_str(&format!("\neventId: {event}\n"));
         }
-        let text: String = text.chars().take(8_000).collect();
+        let text: String = text.chars().take(7_600).collect();
+        let text = format!(
+            "{text}\n\nAuthoritative specification: spec.md\nUse the mounted Matter reader for spec.md and report.md if applicable."
+        );
         let anchors = vec![matter_id.to_owned()];
         let outcome = supervisor
             .message_matter_session(
@@ -2076,13 +2106,18 @@ impl MatterService {
         if let Some(receipt) = self.replay(turn.scope, operation, &fingerprint)? {
             return Ok(receipt);
         }
+        if brief.len() > 3_500 {
+            return Err(MatterError::ArtifactTooLarge {
+                field: "brief",
+                bytes: brief.len() as u64,
+                limit: 3_500,
+            });
+        }
         let mut pack = json!({
             "spec": self.artifact(turn.scope, id, "spec"),
             "report": self.artifact(turn.scope, id, "report"),
             "diff": self.artifact(turn.scope, id, "diff"),
-            "brief": brief,
         });
-        attach_absolute_paths(&self.home, id, &mut pack);
         let encoded = serde_json::to_string(&pack).map_err(|_| invalid())?;
         if encoded.len() > HANDOFF_PACK_LIMIT {
             return Err(MatterError::ArtifactTooLarge {
@@ -2110,10 +2145,12 @@ impl MatterService {
             read.ok_or(MatterStoreError::NotFound)?.get(id)
         })?;
         let criteria = super::execution::criteria_from_brief(&doc)?;
-        let pointer_brief: String = format!("Continue from the stored Matter files.\n{encoded}")
-            .chars()
-            .take(3_500)
-            .collect();
+        let assignment = super::spec_files::specification_brief(
+            brief,
+            "spec.md",
+            pack["spec"]["sha256"].as_str().ok_or_else(invalid)?,
+            None,
+        );
         let summary = supervisor
             .spawn_matter_session(
                 crate::SpawnSessionRequest {
@@ -2133,7 +2170,7 @@ impl MatterService {
                         .chars()
                         .take(60)
                         .collect(),
-                    brief: pointer_brief,
+                    brief: assignment,
                     kind: "code".to_owned(),
                     read_only: false,
                     resource_tags: Vec::new(),
@@ -2178,6 +2215,7 @@ impl MatterService {
         let written = files
             .write_run_brief(id, &summary.session_id, brief)
             .map_err(file_error)?;
+        pack["runBrief"] = pointer("run_brief", &written);
         self.register(
             turn.scope,
             id,
@@ -2196,8 +2234,13 @@ impl MatterService {
             spec: &written,
             previous: Some(previous_id),
         })?;
+        receipt
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .remove("worktree");
+        receipt["specArtifact"] = pack["spec"].clone();
+        receipt["handoffBytes"] = json!(pack.to_string().len());
         receipt["handoff"] = pack;
-        receipt["handoffBytes"] = json!(encoded.len());
         self.remember(turn.scope, operation, &fingerprint, receipt)
     }
 
@@ -2852,14 +2895,21 @@ pub(crate) fn auto_submit_external(home: &Path, plan: &Value, output: &str) -> R
     auto_submit_external_bound(home, plan, output, None).map(|_| ())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExternalDelivery {
+    Submitted,
+    Missing,
+    WaitingForReply(String),
+}
+
 pub(crate) fn auto_submit_external_bound(
     home: &Path,
     plan: &Value,
     output: &str,
     authority: Option<(&str, i64)>,
-) -> Result<bool> {
+) -> Result<ExternalDelivery> {
     let Some(matter_id) = plan["delegationOrigin"]["matterId"].as_str() else {
-        return Ok(false);
+        return Ok(ExternalDelivery::Missing);
     };
     let scope = authority
         .map(|(scope, _)| scope)
@@ -2873,25 +2923,26 @@ pub(crate) fn auto_submit_external_bound(
         .as_u64()
         .unwrap_or_default();
     let service = MatterService::new(home);
-    let submitted = service.store.read(scope, |read| {
+    let delivery = service.store.read(scope, |read| {
         let read = read.ok_or(MatterStoreError::NotFound)?;
         if let Some((_, token)) = authority
             && !read.worker_run_lease_is_current(matter_id, run_id, epoch, token, now_ms())?
         {
             return Err(MatterError::Rejected("LEASE_REQUIRED"));
         }
-        Ok::<_, MatterError>(
-            read.worker_submission(matter_id, run_id, epoch)?.is_some()
-                || (authority.is_none()
-                    && epoch == 0
-                    && read.has_matter_submission(matter_id, run_id)?),
-        )
+        if read.worker_submission(matter_id, run_id, epoch)?.is_some()
+            || (authority.is_none()
+                && epoch == 0
+                && read.has_matter_submission(matter_id, run_id)?)
+        {
+            return Ok(ExternalDelivery::Submitted);
+        }
+        Ok(read
+            .open_worker_question(matter_id, run_id, epoch)?
+            .map_or(ExternalDelivery::Missing, ExternalDelivery::WaitingForReply))
     })?;
-    if submitted {
-        return Ok(true);
-    }
-    if output.trim().is_empty() {
-        return Ok(false);
+    if delivery != ExternalDelivery::Missing || output.trim().is_empty() {
+        return Ok(delivery);
     }
     let operation = format!(
         "auto-{}",
@@ -2907,7 +2958,7 @@ pub(crate) fn auto_submit_external_bound(
         authority.map(|(_, token)| token),
         true,
     )?;
-    Ok(true)
+    Ok(ExternalDelivery::Submitted)
 }
 
 fn render_spec(request: &DispatchRequest<'_>) -> String {
@@ -2959,18 +3010,6 @@ fn run_document(mode: &str, state: &str, host_status: &str, session: &str, run_i
         "sessionId": session,
         "startedAt": now(),
     })
-}
-
-fn attach_absolute_paths(home: &Path, matter_id: &str, pack: &mut Value) {
-    let files = MatterFiles::new(home);
-    for key in ["spec", "report", "diff", "brief"] {
-        let Some(relative) = pack[key]["relativePath"].as_str() else {
-            continue;
-        };
-        if let Ok(path) = files.managed_path(matter_id, relative) {
-            pack[key]["absolutePath"] = json!(path.display().to_string());
-        }
-    }
 }
 
 fn pointer(kind: &str, written: &WrittenArtifact) -> Value {
@@ -4122,6 +4161,35 @@ mod tests {
         let files = MatterFiles::new(home.path());
         let args = json!({"matterId":matter,"runId":run,"operationId":"explicit-work",
             "shortSummary":"Fixture done","reportBody":"Complete fixture report.\n"});
+        let plan = json!({"conversationId":run,"delegationOrigin":{"workspaceId":SCOPE,"matterId":matter,"sessionId":run}});
+        let question = service
+            .matter_post_with_authority(
+                SCOPE,
+                &json!({
+                    "matterId":matter,"operationId":"bound-question","kind":"question",
+                    "authorRole":"worker","body":"Which case should we cover?"
+                }),
+                "worker",
+                Some((run, 0, token)),
+            )
+            .unwrap();
+        assert_eq!(
+            auto_submit_external_bound(
+                home.path(),
+                &plan,
+                "Waiting for your reply.",
+                Some((SCOPE, token))
+            )
+            .unwrap(),
+            ExternalDelivery::WaitingForReply(question["eventId"].as_str().unwrap().to_owned())
+        );
+        assert_eq!(
+            service
+                .store
+                .max_artifact_version(SCOPE, matter, "report", run)
+                .unwrap(),
+            0
+        );
         assert!(
             service
                 .submit_worker_delivery("other-scope", &args, 0, Some(token), false)
@@ -4163,15 +4231,15 @@ mod tests {
                 .unwrap()["deduped"],
             true
         );
-        let plan = json!({"conversationId":run,"delegationOrigin":{"workspaceId":SCOPE,"matterId":matter,"sessionId":run}});
-        assert!(
+        assert_eq!(
             auto_submit_external_bound(
                 home.path(),
                 &plan,
                 "Do not duplicate",
                 Some((SCOPE, token))
             )
-            .unwrap()
+            .unwrap(),
+            ExternalDelivery::Submitted
         );
         assert_eq!(
             service

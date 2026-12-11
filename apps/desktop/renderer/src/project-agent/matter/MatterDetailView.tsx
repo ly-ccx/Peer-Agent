@@ -13,7 +13,7 @@ import { suppressExecutionFailureBanner } from '../state/deliveryBanner';
 import type { BotWorkIndex } from '../state/botWorkState';
 import { MatterTime, matterRunStatusLabel } from './MatterPrimitives';
 import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMatterDetail } from './matterState';
-import { deriveMatterDisplayState, matterPresentation } from '../state/matterDisplayState';
+import { deriveMatterDisplayState, latestMatterRunFailure, matterPresentation } from '../state/matterDisplayState';
 import {
   matterCancelConfirmCopy,
   matterCancelReason,
@@ -181,7 +181,9 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const botReview = presented?.display === 'review';
   const ownerWait = presented?.display === 'attention';
   const delivered = presented?.display === 'delivered';
-  const stalled = presented?.display === 'blocked' || presented?.display === 'verification_failed' || presented?.display === 'idle';
+  const failedRun = matter ? latestMatterRunFailure(matter, detail?.runs ?? []) : undefined;
+  const stalled = Boolean(failedRun) || ((detail?.runs.length ?? 0) === 0
+    && (presented?.display === 'blocked' || presented?.display === 'verification_failed' || presented?.display === 'idle'));
   const canCancel = Boolean(matter && (actions?.cancel ?? (matter.status !== 'cancelled' && !matter.cancelSettling)));
   useEffect(() => {
     if (!askCancelRef) return undefined;
@@ -228,7 +230,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
       run.sessionId === deliveryCandidate.sessionId && run.followUpEpoch === deliveryCandidate.followUpEpoch))
     : undefined;
   const latestRun = detail?.runs[0];
-  const failureCopy = matterFailureCopy(i18n, latestRun, presented?.display === 'verification_failed' ? 'verification_failed' : presented?.display);
+  const failureCopy = matterFailureCopy(i18n, failedRun, presented?.display);
 
   return <main className="matter-detail" hidden={hidden} aria-label={target ?? i18n.t('projectAgent.matterDetail.label')}>
     {matter && change ? <MatterStatusConfirm kind={change} number={matter.number} live={matterHasLiveRun(detail?.runs ?? [])} isZh={isZh} busy={busy} onConfirm={() => void changeStatus()} onDismiss={() => setChange(null)} /> : null}

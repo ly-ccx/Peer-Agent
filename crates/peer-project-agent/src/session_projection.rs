@@ -873,10 +873,13 @@ pub fn build_session_report(
     );
     out.insert("status".into(), json!(status));
     out.insert("summary".into(), json!(summary));
-    out.insert(
-        "taskBrief".into(),
-        json!(crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or("")).trim()),
-    );
+    let assignment = crate::direct_handoff::task_text(plan["goal"].as_str().unwrap_or("")).trim();
+    let assignment = if plan["delegationOrigin"]["matterId"].is_string() {
+        crate::matter::spec_files::specification_assignment(assignment)
+    } else {
+        std::borrow::Cow::Borrowed(assignment)
+    };
+    out.insert("taskBrief".into(), json!(assignment));
     out.insert("keyFindings".into(), json!(findings));
     out.insert("changedFiles".into(), json!(changed_files));
     out.insert("evidenceRefs".into(), json!(evidence_refs));
@@ -902,6 +905,12 @@ pub fn build_session_report(
             }
             if let Some(reason) = diagnostic.failure_reason_code {
                 fail.insert("failureReasonCode".into(), json!(reason));
+            }
+            if let Some(reason) = diagnostic.delivery_reason_code {
+                fail.insert("deliveryReasonCode".into(), json!(reason));
+            }
+            if let Some(bytes) = diagnostic.delivery_report_bytes {
+                fail.insert("deliveryReportBytes".into(), json!(bytes));
             }
             if let Some(denial) = diagnostic.worker_denial {
                 fail.insert("workerDenial".into(), json!(denial));

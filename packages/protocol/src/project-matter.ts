@@ -230,6 +230,8 @@ export type MatterRunFailure = {
   readonly failureStage?: MatterFailureStage;
   readonly failureCode?: string | null;
   readonly failureReasonCode?: string;
+  readonly deliveryReasonCode?: string;
+  readonly deliveryReportBytes?: number;
   readonly failureSummary?: string;
   readonly failureDetail?: string;
 };

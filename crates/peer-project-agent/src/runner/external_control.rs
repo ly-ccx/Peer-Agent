@@ -650,7 +650,7 @@ impl ControlEffect {
             }
             Effect::MatterRead => {
                 let service = MatterService::new(&self.home);
-                if matches!(self.host.role, HarnessRole::Direct) {
+                let mut output = if matches!(self.host.role, HarnessRole::Direct) {
                     let raw = self.args["matterId"]
                         .as_str()
                         .ok_or_else(|| ProjectError::code("tool_arguments_invalid"))?;
@@ -672,7 +672,13 @@ impl ControlEffect {
                             value["runId"] = json!(self.host.run_id);
                             value
                         })
+                }?;
+                for key in ["activeRun", "latestRun"] {
+                    if let Some(run) = output[key].as_object_mut() {
+                        run.remove("worktreePath");
+                    }
                 }
+                Ok(output)
             }
             Effect::MatterDispatch => {
                 let host = self.live_matter_host()?;
@@ -701,7 +707,14 @@ impl ControlEffect {
                     let mut args = self.args.clone();
                     args["authorRole"] = json!("worker");
                     MatterService::new(&self.home)
-                        .matter_post(workspace, &args, "worker")
+                        .matter_post_with_authority(
+                            workspace,
+                            &args,
+                            "worker",
+                            self.host
+                                .delivery_authority
+                                .map(|(epoch, token)| (self.host.run_id.as_str(), epoch, token)),
+                        )
                         .map_err(|error| ProjectError::code(error_code(&error)))
                 }
             }
@@ -753,6 +766,22 @@ impl ControlEffect {
                 service
                     .handoff_supervised(&host.supervisor, &turn, &args)
                     .map_err(|error| ProjectError::code(error_code(&error)))
+                    .map(|mut receipt| {
+                        if let Some(fields) = receipt.as_object_mut() {
+                            fields.remove("worktree");
+                            fields.remove("leaseToken");
+                        }
+                        if let Some(pack) =
+                            receipt.get_mut("handoff").and_then(Value::as_object_mut)
+                        {
+                            // Older idempotency receipts can contain host paths.
+                            pack.remove("brief");
+                            for artifact in pack.values_mut().filter_map(Value::as_object_mut) {
+                                artifact.remove("absolutePath");
+                            }
+                        }
+                        receipt
+                    })
             }
         }
     }

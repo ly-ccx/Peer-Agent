@@ -356,11 +356,9 @@ impl SessionSupervisor {
             .unwrap_or_default();
         if spec.is_none() {
             prompt.push_str(assignment);
-        } else if origin["followUpPrompt"].is_string() {
-            prompt.push_str(crate::direct_handoff::task_text(assignment));
         } else {
-            prompt.push_str(crate::matter::spec_files::specification_assignment(
-                assignment,
+            prompt.push_str(&crate::matter::spec_files::specification_assignment(
+                crate::direct_handoff::task_text(assignment),
             ));
         }
         let transcript = || {
@@ -373,6 +371,7 @@ impl SessionSupervisor {
             )
         };
         let mut content = String::new();
+        let mut report_bytes = 0_usize;
         let mut output_exceeded_limit = false;
         let mut tool_calls = 0_usize;
         let mut last_text = None::<std::time::Instant>;
@@ -390,7 +389,8 @@ impl SessionSupervisor {
             WorkerObservation::Text(text) => {
                 if spec.is_some() {
                     let limit = peer_store::MAX_MATTER_ARTIFACT_BYTES as usize;
-                    if !output_exceeded_limit && content.len().saturating_add(text.len()) <= limit {
+                    report_bytes = report_bytes.saturating_add(text.len());
+                    if report_bytes <= limit {
                         content.push_str(&text);
                     } else {
                         output_exceeded_limit = true;
@@ -583,8 +583,9 @@ impl SessionSupervisor {
             });
         }
         if result.status == "completed" && matter_id.is_some() {
+            result.stop["deliveryReportBytes"] = json!(report_bytes);
             let _transition = self.transition_lock()?;
-            let latest = self.read_plan(plan_id)?;
+            let mut latest = self.read_plan(plan_id)?;
             Self::check_episode_generation(plan, &latest)?;
             if !authority() || latest["delegationOrigin"]["phase"] != "running" {
                 return Err(ProjectError::code("runtime_authority_changed"));
@@ -596,11 +597,44 @@ impl SessionSupervisor {
                 lease_token.map(|token| (workspace, token)),
             );
             let reason = match submission {
-                Ok(false) if report_rejected => Some(if output_exceeded_limit {
-                    "matter_delivery_report_too_large"
-                } else {
-                    "matter_delivery_report_rejected"
-                }),
+                Ok(crate::matter::ExternalDelivery::WaitingForReply(event)) => {
+                    // Keep the question and run transition under the same
+                    // supervisor guard used to queue an incoming reply.
+                    latest["delegationOrigin"]["matterWaitEventId"] = json!(event);
+                    latest["delegationOrigin"]["phase"] = json!("waiting_agent");
+                    latest["delegationOrigin"]["workerConversationId"] = json!(session);
+                    latest["delegationOrigin"]["lastWorkerOutput"] = json!(result.content);
+                    latest["delegationOrigin"]["workerDiagnostic"] =
+                        result.stop["workerDiagnostic"].clone();
+                    let turns = latest["delegationOrigin"]["workerTurnsUsed"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_add(result.tool_calls as u64);
+                    latest["delegationOrigin"]["workerTurnsUsed"] = json!(turns);
+                    latest["runner"]["status"] = json!("blocked");
+                    latest["runner"]["blockedReason"] = json!("waiting_parent_agent");
+                    latest["updatedAt"] = json!(now_iso());
+                    if let Err(reason) = crate::matter::spec_files::record_external_worker_diff(
+                        &self.data_home,
+                        workspace,
+                        &mut latest,
+                    ) {
+                        latest["delegationOrigin"]["diffError"] = json!(reason);
+                    }
+                    // matter_post already owns the one wake for this question.
+                    self.write_plan(&latest)?;
+                    result.status = "waiting_agent";
+                    result.stop["status"] = json!("waiting_agent");
+                    result.stop["matterWaitEventId"] = json!(event);
+                    return Ok(result);
+                }
+                Ok(crate::matter::ExternalDelivery::Missing) if report_rejected => {
+                    Some(if output_exceeded_limit {
+                        "matter_delivery_report_too_large"
+                    } else {
+                        "matter_delivery_report_rejected"
+                    })
+                }
                 Ok(_) => None,
                 Err(crate::matter::MatterError::Rejected(code)) => Some(code),
                 Err(_) => Some("matter_delivery_write_failed"),

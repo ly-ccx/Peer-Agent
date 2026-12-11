@@ -8,7 +8,9 @@ mod secrets;
 pub use format::{
     Applicability, MemoryDetails, MemoryFrontmatter, QuotedSource, equivalent_markdown_body,
 };
-pub use secrets::{CredentialKind, credential_kind, legacy_memory_secret_reason};
+pub use secrets::{
+    CredentialKind, credential_kind, legacy_memory_secret_reason, redact_credential_text,
+};
 
 use crate::{
     memory_governance::{

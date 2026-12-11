@@ -26,6 +26,7 @@ import { conversationStore } from '../../chat/state/conversationStore';
 import type { ChatAttachment } from '../../chat/state/types';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
+import { projectStoredMatterAssignment } from './storedMatterAssignment';
 
 const noopEdit = () => {};
 const noopRegenerate = () => {};
@@ -62,7 +63,11 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
   onClose,
 }: ReadOnlyConversationViewProps) {
   const { state: convState, actions: convActions } = useConversationState(conversationId);
-  const messages = convState.messages;
+  const messages = useMemo(() => convState.messages.map(message => {
+    if (message.role !== 'user' || !message.id.startsWith('brief-')) return message;
+    const content = projectStoredMatterAssignment(message.content, i18n.t('projectAgent.matterDetail.handoffAssignment'));
+    return content === message.content ? message : { ...message, content };
+  }), [convState.messages, i18n]);
   const loadStatus = convState.loadStatus;
   const isStreaming = convState.isStreaming;
   const pendingPermissionCalls = convState.pendingPermissionCalls as ClientToolCall[];

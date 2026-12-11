@@ -1012,6 +1012,8 @@ pub(super) fn run_fact(
         for key in [
             "failureStage",
             "failureReasonCode",
+            "deliveryReasonCode",
+            "deliveryReportBytes",
             "failureSummary",
             "workerDenial",
         ] {

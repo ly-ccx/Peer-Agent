@@ -425,7 +425,25 @@ impl Request {
             },
         ))
         .await
-        .map_err(|_| ControlError::HostUnavailable)?;
+        .map_err(|error| match error.0 {
+            crate::sandbox_runtime::POST_HOOK_BLOCKED => ControlError::PostHookBlocked,
+            "lifecycle_hook_denied"
+            | "runtime_approval_unavailable"
+            | "permission_policy_changed"
+            | "permission_denied"
+            | "permission_grant_invalid" => ControlError::PolicyBlocked,
+            "CANCELLED" | "runtime_authority_changed" => ControlError::ScopeRevoked,
+            "execution_outcome_unknown" => ControlError::OutcomeUnknown,
+            _ => ControlError::HostExecutionFailed,
+        })?;
+        if result.result["evidence"]["postHook"]["decision"] == "deny" {
+            return Ok(ControlResult::HostResult(json!({
+                "ok":false,
+                "error":"POST_HOOK_BLOCKED",
+                "message":"The host completed the tool but withheld its output after a safety check.",
+                "evidenceRef":result.evidence_ref,
+            })));
+        }
         match result.result["status"].as_str() {
             Some("success") => {}
             Some("denied") => return Err(ControlError::HostDenied),
@@ -436,6 +454,7 @@ impl Request {
                         | ControlCall::MatterRead { .. }
                         | ControlCall::MatterDispatch { .. }
                         | ControlCall::MatterPost { .. }
+                        | ControlCall::MatterSubmit { .. }
                         | ControlCall::MatterCancel { .. }
                         | ControlCall::MatterResolve { .. }
                         | ControlCall::MatterHandoffRun { .. }
@@ -457,9 +476,9 @@ impl Request {
                     }
                     return Ok(ControlResult::HostResult(failure));
                 }
-                return Err(ControlError::HostUnavailable);
+                return Err(ControlError::HostExecutionFailed);
             }
-            _ => return Err(ControlError::HostUnavailable),
+            _ => return Err(ControlError::HostExecutionFailed),
         }
         let output = &result.result["output"];
         match &self.call {

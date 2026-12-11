@@ -14,7 +14,7 @@ import {
   type TaskOverviewItem,
 } from './task-overview.ts';
 
-export type WorkSessionFailure = Pick<MatterRunFailure, 'failureStage' | 'failureReasonCode' | 'failureSummary' | 'workerDenial'> & {
+export type WorkSessionFailure = Pick<MatterRunFailure, 'failureStage' | 'failureReasonCode' | 'deliveryReasonCode' | 'deliveryReportBytes' | 'failureSummary' | 'workerDenial'> & {
   readonly code: string;
   readonly message?: string;
   readonly at?: string;

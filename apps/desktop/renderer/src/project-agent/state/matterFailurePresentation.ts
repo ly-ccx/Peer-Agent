@@ -19,6 +19,12 @@ export const matterFailureReasonKeys = {
   matter_worker_spec_unavailable: 'projectAgent.matterFailure.matter_worker_spec_unavailable',
   matter_worker_spec_mcp_required: 'projectAgent.matterFailure.matter_worker_spec_mcp_required',
   matter_delivery_persist_failed: 'projectAgent.matterFailure.matter_delivery_persist_failed',
+  matter_delivery_report_rejected: 'projectAgent.matterFailure.matter_delivery_report_rejected',
+  matter_delivery_report_too_large: 'projectAgent.matterFailure.matter_delivery_report_too_large',
+  matter_delivery_write_failed: 'projectAgent.matterFailure.matter_delivery_write_failed',
+  matter_delivery_artifact_unavailable: 'projectAgent.matterFailure.matter_delivery_artifact_unavailable',
+  matter_delivery_lookup_failed: 'projectAgent.matterFailure.matter_delivery_lookup_failed',
+  matter_delivery_scope_unavailable: 'projectAgent.matterFailure.matter_delivery_scope_unavailable',
   artifact_invalid: 'projectAgent.matterFailure.artifact_invalid',
   parent_conversation_missing: 'projectAgent.matterFailure.parent_conversation_missing',
   parent_conversation_owner_mismatch: 'projectAgent.matterFailure.parent_conversation_owner_mismatch',
@@ -58,7 +64,7 @@ export function matterFailureCopy(
   const stage = fact?.failureStage;
   const code = safeCode(fact?.failureCode);
   const classified = stage === 'outcome_unknown' || code === 'execution_outcome_unknown'
-    || signal === 'interrupted' || signal === 'awaiting_outcome' || signal === 'outcome_unknown'
+    || signal === 'interrupted' || signal === 'awaiting_outcome' || signal === 'outcome_unknown' || signal === 'unknown'
     || fact?.state === 'unknown' ? 'unknown'
     : stage === 'verification' || status === 'verification_failed' || signal === 'verification_failed' ? 'verification'
     : stage === 'preflight' || stage === 'launch' || code === 'runtime_checkout_unverified' ? 'preflight'
@@ -66,7 +72,9 @@ export function matterFailureCopy(
     : stage === 'execution' || code || signal === 'failed' ? 'failed'
     : status === 'idle' ? 'idle' : 'blocked';
   const [title, fallback] = stageTitles[classified];
-  const reasonCode = safeCode(fact?.failureReasonCode) ?? code;
+  const deliveryCode = safeCode(fact?.deliveryReasonCode);
+  const reasonCode = deliveryCode ?? safeCode(fact?.failureReasonCode) ?? code;
+  const displayedCode = deliveryCode ?? code;
   const key = reasonCode && Object.hasOwn(matterFailureReasonKeys, reasonCode)
     ? matterFailureReasonKeys[reasonCode as keyof typeof matterFailureReasonKeys] : fallback;
   const denial = fact?.workerDenial;
@@ -81,13 +89,15 @@ export function matterFailureCopy(
     : i18n.t(key);
   return {
     title: i18n.t(title),
-    reason: code ? i18n.t('projectAgent.matterFailure.withCode', { reason, code }) : reason,
+    reason: displayedCode ? i18n.t('projectAgent.matterFailure.withCode', { reason, code: displayedCode }) : reason,
   };
 }
 
 export function readMatterFailureDiagnostic(row: Record<string, unknown>): MatterRunFailure {
   const stage = row.failureStage;
   const reason = safeCode(row.failureReasonCode);
+  const deliveryReason = safeCode(row.deliveryReasonCode);
+  const bytes = row.deliveryReportBytes;
   const denial = row.workerDenial as Record<string, unknown> | undefined;
   const denialReasonCode = safeCode(denial?.denialReasonCode);
   const deniedTool = safeCode(denial?.deniedTool);
@@ -96,6 +106,8 @@ export function readMatterFailureDiagnostic(row: Record<string, unknown>): Matte
       || stage === 'verification' || stage === 'cancelled' || stage === 'outcome_unknown'
       ? { failureStage: stage } : {}),
     ...(reason ? { failureReasonCode: reason } : {}),
+    ...(deliveryReason ? { deliveryReasonCode: deliveryReason } : {}),
+    ...(typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0 ? { deliveryReportBytes: bytes } : {}),
     ...(denialReasonCode && deniedTool ? { workerDenial: { denialReasonCode, deniedTool } } : {}),
   };
 }

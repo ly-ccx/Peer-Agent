@@ -491,7 +491,7 @@ pub(crate) fn contains_secret(value: &str) -> bool {
     use std::sync::LazyLock;
     static CREDENTIAL: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)(?:^|[^a-z0-9])(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}",
+            r"(?i)(?-u:\b)(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}",
             r"|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}",
             r"|akia[a-z0-9]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}",
             r"|bearer\s+|api[_-]?key\s*[:=]|token\s*[:=]|password\s*[:=]",
@@ -509,7 +509,7 @@ pub(crate) fn contains_high_confidence_secret(value: &str) -> bool {
 
     static FORMATS: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)(?:^|[^a-z0-9])(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}",
+            r"(?i)(?-u:\b)(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}",
             r"|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}",
             r"|akia[a-z0-9]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,})",
             r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
@@ -517,7 +517,7 @@ pub(crate) fn contains_high_confidence_secret(value: &str) -> bool {
         .expect("credential value formats")
     });
     static BEARER: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)\bbearer[ \t]+([^\s"'\x60<>]+)"#).expect("bearer value")
+        regex::Regex::new(r#"(?i)(?-u:\b)bearer[ \t]+([^\s"'\x60<>]+)"#).expect("bearer value")
     });
     static ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(

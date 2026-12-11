@@ -197,7 +197,7 @@ test('MatterDetailView embeds run link in stalled callout and omits duplicate Mi
     onEvidence: () => {},
     read: {
       value: {
-        matter: { ...baseMatter, latestRunHostStatus: 'failed' },
+        matter: { ...baseMatter, lifecycleState: 'waiting_input', waitingOn: 'parent_bot', latestRunHostStatus: 'failed' },
         activities: blankSpamActivities,
         runs: [{
           sessionId: 'run-1',
@@ -205,6 +205,8 @@ test('MatterDetailView embeds run link in stalled callout and omits duplicate Mi
           role: 'worker',
           state: 'settled',
           hostStatus: 'failed',
+          failureCode: 'matter_delivery_persist_failed',
+          deliveryReasonCode: 'matter_delivery_report_rejected',
           git: { repo: 'Peer-Agent', baseBranch: 'main', baseSha: '447ce088', taskBranch: 'work/4', isolation: 'worktree' },
         }],
         nextActivitySeq: null,
@@ -219,6 +221,8 @@ test('MatterDetailView embeds run link in stalled callout and omits duplicate Mi
     },
   }));
   assert.match(html, /matter-callout-card is-stalled/);
+  assert.match(html, /等待主 Bot 回复/);
+  assert.equal(html.match(/matter_delivery_report_rejected/g)?.length, 1);
   assert.match(html, /matter-callout-sublink/);
   assert.match(html, /执行记录 #1 · worktree/);
   assert.doesNotMatch(html, /<h3>关键进展<\/h3>/);
