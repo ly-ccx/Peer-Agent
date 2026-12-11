@@ -6,14 +6,11 @@ use peer_protocol::{
 use peer_runtime::{
     CancellationToken,
     manifest::RuntimeInstanceStore,
-    model::{ModelConfig, NativeModel, wire::Wire},
     session_host::{LocalPermissionDecision, PermissionInput},
 };
 use peer_store::NewProjectConversation;
 use std::path::PathBuf;
-use std::{
-    future::Future, os::unix::fs::PermissionsExt, pin::Pin, process::Command, time::Duration,
-};
+use std::{future::Future, os::unix::fs::PermissionsExt, pin::Pin, process::Command};
 
 struct Approve;
 
@@ -74,7 +71,16 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
     .replace("import sys", "import sys\nimport traceback\ndef log_exception(kind, value, trace):\n    pathlib.Path(__file__).with_suffix(\".errors\").write_text(\"\".join(traceback.format_exception(kind, value, trace)))\nsys.excepthook = log_exception")
     .replace("assert \"OPENCODE_CONFIG_CONTENT\" in os.environ", "")
     .replace("assert not params[\"mcpServers\"] and", "assert (worker or not params[\"mcpServers\"]) and")
-    .replace("if worker and \"write the fixture\" in mode:", "if worker and \"write the fixture\" in mode:\n            pathlib.Path(\"worker-prompt-observed\").touch()");
+    .replace("if worker and \"write the fixture\" in mode:", r#"if worker and "independent read-only Verification Reviewer" in mode:
+            refs = json.loads(mode.split("Known Worker Evidence Refs: ", 1)[1].splitlines()[0])
+            update("agent_message_chunk", content={"type":"text","text":json.dumps({
+                "passed": bool(refs), "summary": "Offline verifier reached", "evidenceRefs": refs,
+            })})
+            finish("end_turn")
+            prompt = None
+            continue
+        if worker and "write the fixture" in mode:
+            pathlib.Path("worker-prompt-observed").touch()"#);
     std::fs::write(&executable, fixture).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     RuntimeInstanceStore::new(&home)
@@ -124,18 +130,29 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
         )
         .unwrap();
     let service = MatterService::new(&home);
-    let model = NativeModel::new(
-        ModelConfig {
-            endpoint: "http://127.0.0.1:9/chat/completions".into(),
-            model: "fixture".into(),
-            provider: "openai".into(),
-            wire: Wire::Chat,
-            generation: Default::default(),
+    std::fs::write(home.join("settings.json"), json!({
+        "modelRouting":{"roles":{"verifier":{"mode":"fixed","target":{"runtimeId":"offline-acp","modelId":"default"}}}},
+    }).to_string()).unwrap();
+
+    let outside_worktree = service.dispatch_supervised(
+        host.supervisor(),
+        &crate::matter::LiveDispatch {
+            scope,
+            workspace: &workspace,
+            conversation_id: handoff,
+            anchors: &["input-1".into()],
+            holds_lease: true,
         },
-        None,
-        Duration::from_secs(1),
-    )
-    .unwrap();
+        &json!({
+            "title":"External without a worktree", "goal":"No prompt",
+            "doneMeans":["No effects"], "specBody":"Control", "workspaceMode":"worktree",
+            "isolation":"none", "operationId":"no-worktree", "runtimeSpec":{"instanceId":"offline-acp"},
+        }),
+    ).unwrap_err();
+    assert!(
+        matches!(outside_worktree, MatterError::RuntimeRejected(error)
+        if error.code == "runtime_worker_worktree_required")
+    );
 
     let successor = "handoff-successor";
     for (operation, parent, failure) in [
@@ -255,7 +272,7 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             .run_promoted_external_worker(
                 scope,
                 session,
-                Some(&model),
+                None,
                 &mut Approve,
                 &CancellationToken::new(),
             )
@@ -341,6 +358,20 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
         } else {
             let result = result.unwrap();
             assert_eq!(result.status, "completed", "{:?}", result.stop);
+            let completed = host
+                .supervisor()
+                .find_plan_by_session(scope, session)
+                .unwrap();
+            assert_eq!(
+                completed["verificationReport"]["passed"], true,
+                "{}",
+                completed["verificationReport"]
+            );
+            assert_eq!(
+                completed["verificationReport"]["summary"], "Offline verifier reached",
+                "{}",
+                completed["verificationReport"],
+            );
             assert!(tree.join("worker-prompt-observed").exists());
             assert_eq!(
                 std::fs::read_to_string(tree.join("fixture-effect.txt")).unwrap(),
