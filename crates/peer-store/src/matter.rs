@@ -1437,7 +1437,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = MatterStore::new(dir.path());
         create(&store, "matter", "create").unwrap();
-        let run = |state, epoch| json!({"sessionId":"run","state":state,"followUpEpoch":epoch});
+        let run = |state, epoch| {
+            json!({
+                "sessionId":"run","state":state,"followUpEpoch":epoch,
+                "role":"worker","executionMode":"write"
+            })
+        };
         store
             .write("scope", |tx| {
                 tx.link_run("matter", "run", 0, &run("queued", 0))

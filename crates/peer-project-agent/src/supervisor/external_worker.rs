@@ -739,7 +739,10 @@ mod tests {
                     json!({
                         "title":"Lease fixture","goal":"goal","doneMeans":"done","status":"pending",
                         "revision":1,"briefRevision":1,"createdAt":"2026-12-01T00:00:00Z",
+                        "origin":{"kind":"explicit_user","ref":"create"},
+                        "needsYou":false,"cancelSettling":false,"deliveryHistory":[],
                         "updatedAt":"2026-12-01T00:00:00Z",
+                        "lastEffectiveChangeAt":"2026-12-01T00:00:00Z",
                     }),
                 )
             })
@@ -751,7 +754,8 @@ mod tests {
                     matter,
                     run,
                     0,
-                    &json!({"sessionId":run,"state":"queued","followUpEpoch":0}),
+                    &json!({"sessionId":run,"state":"queued","followUpEpoch":0,
+                        "role":"worker","executionMode":"write"}),
                 )
             })
             .unwrap();
@@ -764,15 +768,18 @@ mod tests {
         let started = tokio::time::Instant::now();
         let token = lease.fencing_token;
         let data_home = temp.path().to_owned();
+        let (beats, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let task = spawn_lease_heartbeat(lost.clone(), local_cancel.clone(), move || {
             let at = 120_000 + started.elapsed().as_millis() as i64;
-            peer_store::matter::MatterStore::new(&data_home)
+            let beat = peer_store::matter::MatterStore::new(&data_home)
                 .heartbeat_run_lease("scope", run, token, at)
-                .is_ok()
+                .is_ok();
+            let _ = beats.send((at, beat));
+            beat
         });
         for sec in [150_000, 180_000, 210_000] {
             tokio::time::advance(Duration::from_secs(30)).await;
-            tokio::task::yield_now().await;
+            assert_eq!(observed.recv().await, Some((sec, true)));
             assert_eq!(store.reclaim_expired_run_leases(sec).unwrap(), 0);
             assert!(!local_cancel.is_cancelled());
         }
@@ -785,6 +792,7 @@ mod tests {
             .unwrap();
         assert_ne!(token, newer.fencing_token);
         tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(observed.recv().await, Some((240_000, false)));
         task.await.unwrap();
         assert!(lost.is_cancelled());
         assert!(local_cancel.is_cancelled());
