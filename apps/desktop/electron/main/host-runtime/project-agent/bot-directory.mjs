@@ -15,11 +15,12 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 
-import { parseQuietReply, projectBotListItem, sortBotList } from '@peer-agent/protocol';
+import { BOT_CONTEXT_BOUNDARY_KIND, parseQuietReply, projectBotListItem, sortBotList } from '@peer-agent/protocol';
 
 import { pathOf } from '../data-store.mjs';
 import { createBotProfileStore, isBotWorkspaceId } from './bot-profile-store.mjs';
 import { projectBotAttention } from './attention.mjs';
+import { redactOutputSecrets } from './output-redaction.mjs';
 import { projectReplyQuestions } from './question-lifecycle.mjs';
 
 const VISIBLE_KINDS = new Set(['user_input', 'agent_reply', 'system_card', 'agent_activity']);
@@ -67,13 +68,55 @@ export function isVisibleBotMessage(message) {
   return false;
 }
 
+function projectPreviewCard(message) {
+  if (messageKind(message) !== 'system_card' || !Array.isArray(message.cards)) return null;
+  for (const card of message.cards) {
+    if (card?.kind === 'matter_delivery'
+        && typeof card.matterId === 'string' && typeof card.activityId === 'string') {
+      return { text: 'Matter delivered', previewCard: { kind: card.kind } };
+    }
+    if (card?.kind !== 'matter_run_failure' || !Number.isSafeInteger(card.number) || card.number <= 0
+        || !['failed', 'blocked', 'outcome_unknown'].includes(card.transition)) continue;
+    const { kind, transition, number } = card;
+    const stage = ['preflight', 'launch', 'execution', 'verification', 'cancelled', 'outcome_unknown'].includes(card.failureStage)
+      ? card.failureStage : card.failureCode === 'runtime_checkout_unverified' ? 'preflight' : undefined;
+    const title = clip(redactOutputSecrets(typeof card.title === 'string' ? card.title : ''));
+    const label = transition === 'outcome_unknown' || stage === 'outcome_unknown' ? 'Execution outcome unknown'
+      : stage === 'preflight' || stage === 'launch' ? 'Execution failed to start'
+      : stage === 'verification' ? 'Verification failed'
+      : transition === 'blocked' ? 'Execution blocked' : 'Execution failed';
+    return {
+      text: `${label} · #${number} ${title}`,
+      previewCard: { kind, transition, number, title, ...(stage ? { failureStage: stage } : {}) },
+    };
+  }
+  return null;
+}
+
+function latestSummary(messages) {
+  let latest = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (!isVisibleBotMessage(message) || ['agent_activity', BOT_CONTEXT_BOUNDARY_KIND].includes(messageKind(message))) continue;
+    const projected = projectBotListMessage(message);
+    latest ??= projected;
+    if (projected.text) {
+      return { ...latest, text: projected.text, ...(projected.previewCard ? { previewCard: projected.previewCard } : {}) };
+    }
+  }
+  return latest;
+}
+
 export function projectBotListMessage(message, previewLength = PREVIEW_MAX) {
   const kind = messageKind(message);
   const role = kind === 'user_input' || message?.role === 'user' ? 'user' : 'assistant';
   const surfacing = message?.kind === 'agent_activity' ? 'silent' : message?.meta?.surfacing || message?.surfacing;
+  const text = clip(messageText(message), previewLength);
+  const card = text ? null : projectPreviewCard(message);
   return {
     role,
-    text: clip(messageText(message), previewLength),
+    text: card ? clip(card.text, previewLength) : text,
+    ...(card ? { previewCard: card.previewCard } : {}),
     at: messageAt(message),
     ...(surfacing === 'silent' || message?.meta?.unread === false ? { countUnread: false } : {}),
   };
@@ -173,8 +216,7 @@ export function createBotDirectory({
 
   function projectRow(profile, messageBatch = null, approvalBatch = null, sessionBatch = null) {
     const messages = summaryMessagesOf(profile, messageBatch);
-    const visible = messages.filter(message => isVisibleBotMessage(message) && messageKind(message) !== 'agent_activity');
-    const last = visible.length ? projectBotListMessage(visible[visible.length - 1]) : null;
+    const last = latestSummary(messages);
     const sessions = sessionsOf(profile.workspaceId, sessionBatch);
     const mappedSessions = sessions.map(session => ({ status: session?.status, updatedAt: session?.updatedAt }));
     const approvals = approvalBatch instanceof Map && approvalBatch.has(profile.workspaceId)
@@ -231,8 +273,7 @@ export function createBotDirectory({
           let last = null;
           try {
             const loaded = summaryMessagesOf(profile, messages);
-            const visible = loaded.filter(message => isVisibleBotMessage(message) && messageKind(message) !== 'agent_activity');
-            last = visible.length ? projectBotListMessage(visible[visible.length - 1]) : null;
+            last = latestSummary(loaded);
           } catch { /* 预览读不到时仍保留机器人本身。 */ }
           return {
             item: projectBotListItem({ profile: { ...profile }, lastMessage: last, sessions: [], attention: [] }),

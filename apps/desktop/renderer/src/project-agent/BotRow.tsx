@@ -7,6 +7,7 @@ import { BotAttentionBadge } from './BotAttentionBadge';
 import { PeerIcon } from '../ui/icons';
 import { SidebarSubtaskDisclosure, type SidebarSubtaskActivity } from './SidebarSubtaskDisclosure';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
+import { matterFailureCopy } from './state/matterFailurePresentation';
 import { stripPreviewMarkdown } from './workspace/rosterPreviewFormat';
 
 interface BotRowProps {
@@ -46,9 +47,17 @@ export const BotRow = memo(function BotRow({
   const activeCount = item.state.running;
   const isZh = i18n.locale.startsWith('zh');
   const hasDisclosure = Boolean(subtasks && onToggleExpand);
+  const card = item.lastPreviewCard;
+  const cardPreview = card?.kind === 'matter_run_failure'
+    ? i18n.t('projectAgent.matterFailure.sidebarRun', {
+        title: matterFailureCopy(i18n, card, card.transition).title,
+        number: card.number,
+        matterTitle: card.title,
+      }).trim()
+    : card?.kind === 'matter_delivery' ? i18n.t('projectAgent.matterFailure.sidebarDelivery') : '';
   const preview = activeCount > 0
     ? (isZh ? `${activeCount} 个工作中` : `${activeCount} working`)
-    : stripPreviewMarkdown(item.preview).trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
+    : cardPreview || stripPreviewMarkdown(item.preview).trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
 
   return (
     <div

@@ -1,5 +1,6 @@
 import { CopyButton } from '../../ui/CopyButton';
 import { memo, useRef } from 'react';
+import type { MatterRun } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
 import { useInteractionLayer } from '../../app/hooks/useInteractionLayer';
@@ -12,7 +13,7 @@ import { TaskVerification } from '../drawer/TaskVerification';
 import { CoordinationDetails } from '../drawer/CoordinationDetails';
 import { EvidencePreview } from '../drawer/EvidencePreview';
 import { TaskBranchLineageDetails } from './TaskBranchLineage';
-import { failureDiagnosticText, formatFailureReason } from './taskFailureReason';
+import { taskFailure } from './taskFailureReason';
 import '../styles/bot-task-detail.css';
 
 export type InspectorTab = 'brief' | 'verdict' | 'coordination';
@@ -22,6 +23,7 @@ export interface TaskEvidenceInspectorProps {
   readonly overlay: boolean;
   readonly workspaceId: string;
   readonly session: DrawerSession;
+  readonly matterRun?: MatterRun;
   readonly model: FrozenTaskModel | null;
   readonly reportState: TaskReportState;
   readonly hasReadReport: boolean;
@@ -41,6 +43,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
   overlay,
   workspaceId,
   session,
+  matterRun,
   model,
   reportState,
   hasReadReport,
@@ -92,8 +95,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
   const messageId = context?.messageId || session.anchorMessageId || undefined;
   const updateText = context?.content.replace(/\s+/g, ' ').trim() ?? '';
   const updatePreview = updateText.length > 240 ? `${updateText.slice(0, 240)}…` : updateText;
-  const failureReason = session.failure ? formatFailureReason(session.failure.code, isZh) : '';
-  const failureDiagnostic = session.failure ? failureDiagnosticText(session.failure, isZh) : '';
+  const failure = taskFailure(i18n, session, matterRun);
 
   return (
     <aside
@@ -159,19 +161,23 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
                 {i18n.t('projectAgent.drawer.task.viewUpdate')}
               </button>
             </section>}
-            {session.failure ? (
+            {failure ? (
               <section className="bot-inspector-section">
-                <h3>{isZh ? '中止原因' : 'Failure detail'}</h3>
-                <p className="bot-inspector-brief-text">{failureReason}</p>
-                <details>
-                  <summary><PeerIcon name="chevronRight" size={13} />{isZh ? '诊断信息' : 'Diagnostics'}</summary>
-                  <code className="bot-inspector-code">{session.failure.code}</code>
-                  <CopyButton text={session.failure.code} zh={isZh} label={isZh ? '复制失败码' : 'Copy failure code'} />
-                  {failureDiagnostic ? <>
-                    <p className="bot-inspector-diagnostic">{failureDiagnostic}</p>
-                    <CopyButton text={failureDiagnostic} zh={isZh} label={isZh ? '复制诊断信息' : 'Copy diagnostic'} />
-                  </> : null}
-                </details>
+                <h3>{failure.title}</h3>
+                <p className="bot-inspector-brief-text">{failure.reason}</p>
+                {failure.code || failure.diagnostic ? (
+                  <details>
+                    <summary><PeerIcon name="chevronRight" size={13} />{i18n.t('projectAgent.matterFailure.diagnostics')}</summary>
+                    {failure.code ? <>
+                      <code className="bot-inspector-code">{failure.code}</code>
+                      <CopyButton text={failure.code} zh={isZh} label={i18n.t('projectAgent.matterFailure.copyCode')} />
+                    </> : null}
+                    {failure.diagnostic ? <>
+                      <p className="bot-inspector-diagnostic">{failure.diagnostic}</p>
+                      <CopyButton text={failure.diagnostic} zh={isZh} label={i18n.t('projectAgent.matterFailure.copyDiagnostic')} />
+                    </> : null}
+                  </details>
+                ) : null}
               </section>
             ) : null}
             {session.summary ? (

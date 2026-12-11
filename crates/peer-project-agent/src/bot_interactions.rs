@@ -47,10 +47,8 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
         hydrate_public_turn(home, workspace, &mut turn, &row["rounds"]);
         turn
     });
-    let summary = !matches!(
-        kind,
-        "agent_activity" | peer_protocol::CONTEXT_BOUNDARY_KIND
-    );
+    let summary = crate::directory::is_directory_summary(&row);
+    let directory_preview = summary && crate::directory::has_directory_preview(&row);
     let card_fact = card_fact(&row);
     let visible = is_visible_bot_message(&row).then(|| {
         let mut row = row;
@@ -94,6 +92,7 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
         turn,
         card_fact,
         summary,
+        directory_preview,
         window_group,
         window_break,
     }

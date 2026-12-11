@@ -104,8 +104,8 @@ pub use goal::{
 mod history;
 mod interaction_model;
 pub use interaction_model::{
-    InteractionChange, InteractionModelSubscription, InteractionQuery, InteractionReader,
-    InteractionRecord, InteractionWindow, interaction_model_epoch,
+    DirectoryInteractionFacts, InteractionChange, InteractionModelSubscription, InteractionQuery,
+    InteractionReader, InteractionRecord, InteractionWindow, interaction_model_epoch,
     subscribe_interaction_model_published, wait_for_interaction_model,
 };
 mod hook_config;

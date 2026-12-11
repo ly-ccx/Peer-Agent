@@ -89,6 +89,11 @@
   white-space: nowrap;
 }
 
+.bot-task-notice[data-tone="danger"] .bot-task-notice-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* Main Worker Conversation Stage (fills remaining height cleanly) */
 .bot-task-conversation-stage {
   flex: 1;

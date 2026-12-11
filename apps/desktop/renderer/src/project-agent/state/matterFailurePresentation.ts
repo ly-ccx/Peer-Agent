@@ -2,6 +2,20 @@ import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import type { MatterRunFailure, MatterRunFailureReceipt } from '@peer-agent/protocol';
 
 const reasonKeys = {
+  tool_not_projected: 'projectAgent.matterFailure.tool_not_projected',
+  agent_loop_exhausted: 'projectAgent.matterFailure.agent_loop_exhausted',
+  model_timeout: 'projectAgent.matterFailure.model_timeout',
+  model_transport_failed: 'projectAgent.matterFailure.model_transport_failed',
+  model_stream_interrupted: 'projectAgent.matterFailure.model_stream_interrupted',
+  model_http_rejected: 'projectAgent.matterFailure.model_http_rejected',
+  BACKGROUND_VERSION_CHANGED: 'projectAgent.matterFailure.BACKGROUND_VERSION_CHANGED',
+  permission_denied: 'projectAgent.matterFailure.permission_denied',
+  git_path_not_found: 'projectAgent.matterFailure.git_path_not_found',
+  verifier_timeout: 'projectAgent.matterFailure.verifier_timeout',
+  verifier_permission_denied: 'projectAgent.matterFailure.verifier_permission_denied',
+  verifier_report_invalid: 'projectAgent.matterFailure.verifier_report_invalid',
+  verifier_host_interrupted: 'projectAgent.matterFailure.verifier_host_interrupted',
+  artifact_invalid: 'projectAgent.matterFailure.artifact_invalid',
   parent_conversation_missing: 'projectAgent.matterFailure.parent_conversation_missing',
   parent_conversation_owner_mismatch: 'projectAgent.matterFailure.parent_conversation_owner_mismatch',
   parent_conversation_untrusted: 'projectAgent.matterFailure.parent_conversation_untrusted',
@@ -58,17 +72,26 @@ export function matterFailureCopy(
   };
 }
 
+export function readMatterFailureDiagnostic(row: Record<string, unknown>): MatterRunFailure {
+  const stage = row.failureStage;
+  const reason = safeCode(row.failureReasonCode);
+  return {
+    ...(stage === 'preflight' || stage === 'launch' || stage === 'execution'
+      || stage === 'verification' || stage === 'cancelled' || stage === 'outcome_unknown'
+      ? { failureStage: stage } : {}),
+    ...(reason ? { failureReasonCode: reason } : {}),
+  };
+}
+
 export function readMatterRunFailureReceipt(row: Record<string, unknown>): MatterRunFailureReceipt | undefined {
-  const { matterId, number, title, transition, failureStage } = row;
+  const { matterId, number, title, transition } = row;
   if (row.kind !== 'matter_run_failure' || typeof matterId !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(matterId)
     || typeof number !== 'number' || !Number.isSafeInteger(number) || number < 1
     || typeof title !== 'string' || !title.trim()
     || (transition !== 'failed' && transition !== 'blocked' && transition !== 'outcome_unknown')) return undefined;
   return {
     matterId, number, title, transition,
-    ...(failureStage === 'preflight' || failureStage === 'launch' || failureStage === 'execution'
-      || failureStage === 'verification' || failureStage === 'outcome_unknown' ? { failureStage } : {}),
+    ...readMatterFailureDiagnostic(row),
     failureCode: safeCode(row.failureCode),
-    failureReasonCode: safeCode(row.failureReasonCode),
   };
 }

@@ -871,7 +871,7 @@ impl MatterService {
                 limit: HANDOFF_PACK_LIMIT as u64,
             });
         }
-        let meta = json!({
+        let mut meta = json!({
             "runId": run_id,
             "sessionId": session_id,
             "epoch": 0,
@@ -913,6 +913,10 @@ impl MatterService {
             },
         )?;
         let lease = self.store.acquire_run_lease(scope, id, &run_id, now_ms())?;
+        meta["leaseToken"] = json!(lease.fencing_token);
+        files
+            .write_run_meta(id, &run_id, &meta.to_string())
+            .map_err(file_error)?;
         self.remember(
             scope,
             operation,
@@ -1806,7 +1810,7 @@ impl MatterService {
         }
         let text: String = text.chars().take(8_000).collect();
         let anchors = vec![matter_id.to_owned()];
-        supervisor
+        let outcome = supervisor
             .message_matter_session(
                 crate::MessageSessionRequest {
                     workspace_id: scope,
@@ -1822,6 +1826,38 @@ impl MatterService {
                 None,
             )
             .map_err(MatterError::RuntimeRejected)?;
+        let summary = &outcome.summary;
+        let next_session = &summary.session_id;
+        let next_epoch = summary.follow_up_epoch.unwrap_or_default();
+        if next_session != &run_id
+            || next_epoch
+                != plan["delegationOrigin"]["followUpEpoch"]
+                    .as_u64()
+                    .unwrap_or_default()
+        {
+            let next_plan = supervisor
+                .find_plan_by_session(scope, next_session)
+                .ok_or(MatterStoreError::NotFound)?;
+            self.with_doc(scope, matter_id, |tx, doc| {
+                tx.link_run(
+                    matter_id,
+                    next_session,
+                    next_epoch,
+                    &super::execution::run_fact(
+                        &next_plan,
+                        summary,
+                        next_plan["delegationOrigin"]["matterExecutionMode"]
+                            .as_str()
+                            .ok_or_else(invalid)?,
+                        next_plan["delegationOrigin"]["matterBriefRevision"]
+                            .as_u64()
+                            .ok_or_else(invalid)?,
+                    ),
+                )?;
+                doc["activeRunId"] = json!(next_session);
+                Ok(())
+            })?;
+        }
         if let Some(event) = event_id {
             let mut meta = self.meta(matter_id, &run_id);
             meta["deliveredEventId"] = json!(event);
@@ -1829,7 +1865,7 @@ impl MatterService {
                 .write_run_meta(matter_id, &run_id, &meta.to_string())
                 .map_err(file_error)?;
         }
-        Ok(Some(run_id))
+        Ok(Some(next_session.clone()))
     }
 
     pub fn handoff_supervised(
@@ -1839,7 +1875,16 @@ impl MatterService {
         args: &Value,
     ) -> Result<Value> {
         let id = required_text(args, "matterId")?;
-        let previous = self.active_run_id(turn.scope, id)?;
+        let previous = match self.active_run_id(turn.scope, id)? {
+            Some(active) => Some(active),
+            None => self.read(turn.scope, |read| {
+                let run = read
+                    .ok_or(MatterStoreError::NotFound)?
+                    .runs(id, 0, 1, false)?
+                    .pop();
+                Ok(run.and_then(|run| run["sessionId"].as_str().map(str::to_owned)))
+            })?,
+        };
         let Some(previous_id) = previous else {
             return self.matter_handoff_run(turn.scope, args);
         };
@@ -2318,7 +2363,7 @@ impl MatterService {
             .as_str()
             .unwrap_or("")
             .to_owned();
-        let mut meta = json!({
+        let meta = json!({
             "runId": session_id,
             "sessionId": session_id,
             "epoch": plan["delegationOrigin"]["followUpEpoch"].as_u64().unwrap_or(0),
@@ -2403,13 +2448,6 @@ impl MatterService {
         if let Some(row) = started_row {
             self.mirror_event(matter_id, &row);
         }
-        let lease = self
-            .store
-            .acquire_run_lease(scope, matter_id, session_id, now_ms())?;
-        meta["leaseToken"] = json!(lease.fencing_token);
-        files
-            .write_run_meta(matter_id, session_id, &meta.to_string())
-            .map_err(file_error)?;
         let detail = self.get(scope, matter_id, &DetailPage::default())?;
         Ok(json!({
             "ok": true,
@@ -2417,7 +2455,6 @@ impl MatterService {
             "matterId": matter_id,
             "runId": session_id,
             "sessionId": session_id,
-            "leaseToken": lease.fencing_token,
             "revision": detail["matter"]["revision"],
             "specArtifact": pointer("spec", spec),
             "worktree": worktree,
@@ -2520,17 +2557,6 @@ fn event_digest(service: &MatterService, scope: &str, matter_id: &str) -> String
 }
 
 impl MatterService {
-    pub(crate) fn reclaim_expired_run_leases(&self) -> u64 {
-        if !self
-            .home
-            .join(peer_store::matter::MATTER_DATABASE)
-            .is_file()
-        {
-            return 0;
-        }
-        self.store.reclaim_expired_run_leases(now_ms()).unwrap_or(0)
-    }
-
     fn artifact_for_home(&self, matter_id: &str) -> (String, String) {
         let files = MatterFiles::new(&self.home);
         let path = files
@@ -2564,6 +2590,8 @@ pub(crate) fn admit_external_run(
         return Ok(None);
     }
     let service = MatterService::new(home);
+    let files = MatterFiles::new(home);
+    let mut meta = service.meta(matter_id, run_id);
     let write_binding = |meta: &mut Value, token: Option<i64>| {
         if let Some(token) = token {
             meta["leaseToken"] = json!(token);
@@ -2572,27 +2600,31 @@ pub(crate) fn admit_external_run(
         if let Some(sha) = base_sha.filter(|sha| !sha.is_empty()) {
             meta["baseSha"] = json!(sha);
         }
-        let _ = MatterFiles::new(home).write_run_meta(matter_id, run_id, &meta.to_string());
+        files
+            .write_run_meta(matter_id, run_id, &meta.to_string())
+            .map_err(file_error)
     };
     if let Some(epoch) = required_epoch {
-        let mut meta = service.meta(matter_id, run_id);
-        let existing = meta["leaseToken"]
-            .as_i64()
-            .filter(|_| meta["epoch"] == epoch);
-        let lease = if let Some(token) = existing {
+        if meta["unknownOutcome"] == true {
+            return Err(MatterError::Rejected("execution_outcome_unknown"));
+        }
+        let lease =
             service
                 .store
-                .heartbeat_run_lease(scope, run_id, token, now_ms())?
-        } else {
-            service
-                .store
-                .acquire_worker_run_lease(scope, matter_id, run_id, epoch, now_ms())?
-        };
-        if lease.matter_id != matter_id {
-            return Err(invalid());
+                .acquire_worker_run_lease(scope, matter_id, run_id, epoch, now_ms())?;
+        if meta["externalSessionEpoch"].is_null()
+            && (meta["externalSessionRef"].is_string() || meta["externalSessionAlive"] == true)
+        {
+            // Keep the provenance of the resumable session when starting a new episode.
+            meta["externalSessionEpoch"] = json!(meta["epoch"].as_u64().unwrap_or_default());
         }
         meta["epoch"] = json!(epoch);
-        write_binding(&mut meta, Some(lease.fencing_token));
+        if let Err(error) = write_binding(&mut meta, Some(lease.fencing_token)) {
+            let _ = service
+                .store
+                .release_run_lease(scope, run_id, lease.fencing_token, now_ms());
+            return Err(error);
+        }
         return Ok(Some(lease.fencing_token));
     }
     match service
@@ -2600,15 +2632,13 @@ pub(crate) fn admit_external_run(
         .acquire_run_lease(scope, matter_id, run_id, now_ms())
     {
         Ok(lease) => {
-            let mut meta = service.meta(matter_id, run_id);
-            write_binding(&mut meta, Some(lease.fencing_token));
+            write_binding(&mut meta, Some(lease.fencing_token))?;
             Ok(Some(lease.fencing_token))
         }
         Err(MatterStoreError::NotFound) => Ok(None),
         Err(MatterStoreError::SessionOwned) => {
-            let mut meta = service.meta(matter_id, run_id);
             let token = meta["leaseToken"].as_i64();
-            write_binding(&mut meta, token);
+            write_binding(&mut meta, token)?;
             Ok(token)
         }
         Err(error) => Err(error.into()),
@@ -2631,15 +2661,12 @@ pub(crate) fn beat_external_lease(
 pub(crate) fn release_external_lease(
     home: &Path,
     scope: &str,
-    matter_id: &str,
     run_id: &str,
+    token: i64,
 ) -> Result<()> {
-    let service = MatterService::new(home);
-    if let Some(token) = service.meta(matter_id, run_id)["leaseToken"].as_i64() {
-        service
-            .store
-            .release_run_lease(scope, run_id, token, now_ms())?;
-    }
+    MatterService::new(home)
+        .store
+        .release_run_lease(scope, run_id, token, now_ms())?;
     Ok(())
 }
 
@@ -2680,6 +2707,7 @@ pub(crate) fn remember_external_session(
     let service = MatterService::new(home);
     let mut meta = service.meta(matter_id, run_id);
     meta["externalSessionRef"] = json!(session_ref);
+    meta["externalSessionEpoch"] = json!(meta["epoch"].as_u64().unwrap_or_default());
     meta["externalSessionAlive"] = json!(true);
     MatterFiles::new(home)
         .write_run_meta(matter_id, run_id, &meta.to_string())
@@ -3485,6 +3513,10 @@ mod tests {
                 &json!({"matterId":matter,"operationId":"op-next","brief":"Continue from the stored spec.\n"}),
             )
             .unwrap();
+        assert_eq!(
+            service.meta(matter, handed["runId"].as_str().unwrap())["leaseToken"],
+            handed["leaseToken"]
+        );
         let pack = handed["handoff"].to_string();
         assert!(pack.len() <= 8192);
         assert!(handed["handoff"]["runBrief"]["sha256"].is_string());

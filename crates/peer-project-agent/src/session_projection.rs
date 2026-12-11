@@ -893,6 +893,23 @@ pub fn build_session_report(
         if let Some(at) = opt_str(&plan["failure"]["at"]) {
             fail.insert("at".into(), json!(at));
         }
+        if let Ok(diagnostic) = serde_json::from_value::<
+            peer_protocol::project_matter::MatterRunFailure,
+        >(plan["failure"]["diagnostic"].clone())
+        {
+            if let Some(stage) = diagnostic.failure_stage {
+                fail.insert("failureStage".into(), json!(stage));
+            }
+            if let Some(reason) = diagnostic.failure_reason_code {
+                fail.insert("failureReasonCode".into(), json!(reason));
+            }
+            if let Some(summary) = diagnostic.failure_summary {
+                fail.insert(
+                    "failureSummary".into(),
+                    json!(crate::runner::redact_continuity_text(&summary, 240)),
+                );
+            }
+        }
         out.insert("failure".into(), Value::Object(fail));
     }
     if !summary.is_empty() {

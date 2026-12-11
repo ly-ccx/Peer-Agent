@@ -70,6 +70,7 @@ pub struct MatterRunLease {
     pub run_id: String,
     pub matter_id: String,
     pub fencing_token: i64,
+    pub follow_up_epoch: u64,
     pub heartbeat_at_ms: i64,
     pub ttl_ms: i64,
     pub state: String,
@@ -128,6 +129,14 @@ impl MatterWrite<'_> {
             created_at: draft.created_at,
         })
     }
+}
+
+/// Host evidence used when reclaiming an expired execution lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunLeaseExpiry {
+    Live,
+    Unstarted,
+    Interrupted,
 }
 
 impl MatterStore {
@@ -267,12 +276,28 @@ impl MatterStore {
             let existing = load_lease(tx.read.db, run_id)?;
             if let Some(epoch) = worker_epoch {
                 let run = tx.run(matter_id, run_id, epoch)?;
-                if !matches!(run["state"].as_str(), Some("queued" | "running"))
-                    || existing.as_ref().is_some_and(|lease| {
-                        lease.matter_id != matter_id || lease.state != "released"
-                    })
+                let current: u64 = tx.read.db.query_row(
+                    "SELECT MAX(follow_up_epoch) FROM matter_runs
+                     WHERE matter_id=?1 AND scope=?2 AND session_id=?3",
+                    params![matter_id, scope, run_id],
+                    |row| row.get(0),
+                )?;
+                if epoch != current || !matches!(run["state"].as_str(), Some("queued" | "running"))
                 {
                     return Err(MatterStoreError::Invalid);
+                }
+                if let Some(lease) = &existing {
+                    if lease.matter_id != matter_id {
+                        return Err(MatterStoreError::Invalid);
+                    }
+                    if lease.state == "active"
+                        && lease.heartbeat_at_ms.saturating_add(lease.ttl_ms) > now_ms
+                    {
+                        return Err(MatterStoreError::SessionOwned);
+                    }
+                    if lease.state != "released" {
+                        return Err(MatterStoreError::Invalid);
+                    }
                 }
             }
             let (token, heartbeat) = match existing {
@@ -286,21 +311,23 @@ impl MatterStore {
             };
             tx.read.db.execute(
                 "INSERT INTO matter_run_leases (
-                    run_id, matter_id, fencing_token, heartbeat_at_ms, ttl_ms, state, updated_at
-                 ) VALUES (?1,?2,?3,?4,60000,'active',?5)
+                    run_id, matter_id, fencing_token, heartbeat_at_ms, ttl_ms, state, updated_at, follow_up_epoch
+                 ) VALUES (?1,?2,?3,?4,60000,'active',?5,?6)
                  ON CONFLICT(run_id) DO UPDATE SET
                     matter_id=excluded.matter_id,
                     fencing_token=excluded.fencing_token,
                     heartbeat_at_ms=excluded.heartbeat_at_ms,
                     ttl_ms=excluded.ttl_ms,
                     state='active',
-                    updated_at=excluded.updated_at",
-                params![run_id, matter_id, token, heartbeat, now_ms.to_string()],
+                    updated_at=excluded.updated_at,
+                    follow_up_epoch=excluded.follow_up_epoch",
+                params![run_id, matter_id, token, heartbeat, now_ms.to_string(), worker_epoch.unwrap_or_default()],
             )?;
             Ok(MatterRunLease {
                 run_id: run_id.to_owned(),
                 matter_id: matter_id.to_owned(),
                 fencing_token: token,
+                follow_up_epoch: worker_epoch.unwrap_or_default(),
                 heartbeat_at_ms: heartbeat,
                 ttl_ms: 60_000,
                 state: "active".to_owned(),
@@ -361,12 +388,14 @@ impl MatterStore {
     pub fn reclaim_expired_run_leases(&self, now_ms: i64) -> MatterStoreResult<u64> {
         let ended_at = epoch_ms_to_iso(now_ms);
         Ok(self
-            .reclaim_expired_run_leases_with_filter(None, now_ms, &ended_at, |_| false)?
+            .reclaim_expired_run_leases_with_filter(None, now_ms, &ended_at, |_| {
+                RunLeaseExpiry::Interrupted
+            })?
             .len() as u64)
     }
 
     /// Reclaims expired active run leases (filtered by optional `scope` and a
-    /// caller-supplied `is_alive` check so this store never opens
+    /// caller-supplied execution evidence so this store never opens
     /// `execution-resources.sqlite`). For any `matter_runs` row still in
     /// `running`, atomically transitions it to `state: "unknown"` /
     /// `hostStatus: "interrupted"` with `endedAt`, appends a host Matter event,
@@ -377,12 +406,12 @@ impl MatterStore {
         scope: Option<&str>,
         now_ms: i64,
         ended_at: &str,
-        mut is_alive: impl FnMut(&MatterRunLease) -> bool,
+        mut classify: impl FnMut(&MatterRunLease) -> RunLeaseExpiry,
     ) -> MatterStoreResult<Vec<MatterRunLease>> {
         self.write(scope.unwrap_or(""), |tx| {
             let candidates = {
                 let mut stmt = tx.read.db.prepare(
-                    "SELECT l.run_id, l.matter_id, l.fencing_token, l.heartbeat_at_ms, l.ttl_ms, l.state, m.scope
+                    "SELECT l.run_id, l.matter_id, l.fencing_token, l.heartbeat_at_ms, l.ttl_ms, l.state, m.scope, l.follow_up_epoch
                      FROM matter_run_leases l
                      LEFT JOIN matters m ON m.matter_id = l.matter_id
                      WHERE l.state='active' AND l.heartbeat_at_ms + l.ttl_ms <= ?1
@@ -397,6 +426,7 @@ impl MatterStore {
                             heartbeat_at_ms: row.get(3)?,
                             ttl_ms: row.get(4)?,
                             state: row.get(5)?,
+                            follow_up_epoch: row.get(7)?,
                         },
                         row.get::<_, Option<String>>(6)?,
                     ))
@@ -406,7 +436,8 @@ impl MatterStore {
 
             let mut reclaimed = Vec::new();
             for (mut lease, matter_scope) in candidates {
-                if is_alive(&lease) {
+                let expiry = classify(&lease);
+                if expiry == RunLeaseExpiry::Live {
                     continue;
                 }
                 let updated_lease = tx.read.db.execute(
@@ -419,14 +450,19 @@ impl MatterStore {
                     continue;
                 }
                 lease.state = "expired".to_owned();
+                if expiry == RunLeaseExpiry::Unstarted {
+                    reclaimed.push(lease);
+                    continue;
+                }
 
                 let running_rows: Vec<(String, u64, String)> = {
                     let mut stmt = tx.read.db.prepare(
                         "SELECT scope, follow_up_epoch, document
                          FROM matter_runs
-                         WHERE matter_id=?1 AND session_id=?2 AND state='running'",
+                         WHERE matter_id=?1 AND session_id=?2 AND state='running'
+                           AND follow_up_epoch=?3",
                     )?;
-                    let rows = stmt.query_map(params![lease.matter_id, lease.run_id], |row| {
+                    let rows = stmt.query_map(params![lease.matter_id, lease.run_id, lease.follow_up_epoch], |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })?;
                     rows.collect::<Result<Vec<_>, _>>()?
@@ -828,7 +864,7 @@ fn load_lease(
 ) -> MatterStoreResult<Option<MatterRunLease>> {
     Ok(db
         .query_row(
-            "SELECT matter_id, fencing_token, heartbeat_at_ms, ttl_ms, state
+            "SELECT matter_id, fencing_token, heartbeat_at_ms, ttl_ms, state, follow_up_epoch
              FROM matter_run_leases WHERE run_id=?1",
             [run_id],
             |row| {
@@ -839,6 +875,7 @@ fn load_lease(
                     heartbeat_at_ms: row.get(2)?,
                     ttl_ms: row.get(3)?,
                     state: row.get(4)?,
+                    follow_up_epoch: row.get(5)?,
                 })
             },
         )

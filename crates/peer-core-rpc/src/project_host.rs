@@ -2018,9 +2018,8 @@ impl ProjectHostRuntime {
                             | "coordination_projection_pending"
                     )
                 {
-                    let _ = self.host.supervisor().fail_worker_session(
-                        workspace_id,
-                        session_id,
+                    let _ = self.host.supervisor().fail_worker_episode(
+                        &plan,
                         &err,
                         worker_lease.as_deref().is_some_and(|lease| {
                             self.host.holds_lease_generation(workspace_id, lease)

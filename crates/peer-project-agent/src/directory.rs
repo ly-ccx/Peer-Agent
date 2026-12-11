@@ -25,6 +25,7 @@ use std::{
 
 const PREVIEW_MAX: usize = 80;
 use peer_protocol::CONTEXT_BOUNDARY_KIND;
+use peer_protocol::project_matter::{MatterFailureStage, MatterFailureTransition};
 use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
 
 const VISIBLE_KINDS: [&str; 5] = [
@@ -69,11 +70,31 @@ pub struct BotListSession {
     pub plan_id: Option<String>,
 }
 
+/// Small presentation facts from an already visible, committed card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum BotPreviewCard {
+    MatterRunFailure {
+        number: u64,
+        title: String,
+        transition: MatterFailureTransition,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_stage: Option<MatterFailureStage>,
+    },
+    MatterDelivery,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotListMessage {
     pub role: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_card: Option<BotPreviewCard>,
     pub at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count_unread: Option<bool>,
@@ -99,6 +120,8 @@ pub struct BotListItem {
     pub workspace_id: String,
     pub profile: BotProfile,
     pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_preview_card: Option<BotPreviewCard>,
     pub last_active_at: String,
     pub state: BotRowState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -297,6 +320,59 @@ pub fn is_visible_bot_message(message: &Value) -> bool {
     kind.is_empty() && matches!(message["role"].as_str(), Some("user" | "assistant"))
 }
 
+fn preview_card(message: &Value) -> Option<BotPreviewCard> {
+    if message_kind(message) != "system_card" {
+        return None;
+    }
+    for card in message["cards"].as_array().into_iter().flatten() {
+        match card["kind"].as_str() {
+            Some("matter_run_failure") => {
+                let Some(number) = card["number"]
+                    .as_u64()
+                    .filter(|number| *number > 0 && *number <= 9_007_199_254_740_991)
+                else {
+                    continue;
+                };
+                let Ok(transition) = serde_json::from_value(card["transition"].clone()) else {
+                    continue;
+                };
+                let mut failure_stage = serde_json::from_value(card["failureStage"].clone()).ok();
+                if failure_stage.is_none() && card["failureCode"] == "runtime_checkout_unverified" {
+                    failure_stage = Some(MatterFailureStage::Preflight);
+                }
+                return Some(BotPreviewCard::MatterRunFailure {
+                    number,
+                    title: crate::runner::redact_continuity_text(
+                        card["title"].as_str().unwrap_or(""),
+                        PREVIEW_MAX,
+                    ),
+                    transition,
+                    failure_stage,
+                });
+            }
+            Some("matter_delivery")
+                if card["matterId"].is_string() && card["activityId"].is_string() =>
+            {
+                return Some(BotPreviewCard::MatterDelivery);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub(crate) fn is_directory_summary(message: &Value) -> bool {
+    is_visible_bot_message(message)
+        && !matches!(
+            message_kind(message),
+            "agent_activity" | CONTEXT_BOUNDARY_KIND
+        )
+}
+
+pub(crate) fn has_directory_preview(message: &Value) -> bool {
+    !message_text(message).trim().is_empty() || preview_card(message).is_some()
+}
+
 pub fn project_bot_list_message(message: &Value) -> BotListMessage {
     let kind = message_kind(message);
     let role = if kind == "user_input" || message["role"] == "user" {
@@ -317,9 +393,39 @@ pub fn project_bot_list_message(message: &Value) -> BotListMessage {
         } else {
             None
         };
+    let mut text = clip(&message_text(message), PREVIEW_MAX);
+    let preview_card = if text.is_empty() {
+        preview_card(message)
+    } else {
+        None
+    };
+    if let Some(card) = &preview_card {
+        text = match card {
+            BotPreviewCard::MatterRunFailure {
+                number,
+                title,
+                transition,
+                failure_stage,
+            } => {
+                use MatterFailureStage::{Launch, OutcomeUnknown, Preflight, Verification};
+                let label = match (transition, failure_stage) {
+                    (MatterFailureTransition::OutcomeUnknown, _) | (_, Some(OutcomeUnknown)) => {
+                        "Execution outcome unknown"
+                    }
+                    (_, Some(Preflight | Launch)) => "Execution failed to start",
+                    (_, Some(Verification)) => "Verification failed",
+                    (MatterFailureTransition::Blocked, _) => "Execution blocked",
+                    _ => "Execution failed",
+                };
+                clip(&format!("{label} · #{number} {title}"), PREVIEW_MAX)
+            }
+            BotPreviewCard::MatterDelivery => "Matter delivered".to_owned(),
+        };
+    }
     BotListMessage {
         role: role.to_owned(),
-        text: clip(&message_text(message), PREVIEW_MAX),
+        text,
+        preview_card,
         at: message_at(message).to_owned(),
         count_unread,
         activity_at: message["meta"]["collapsedDuplicates"]["firstAt"]
@@ -852,6 +958,7 @@ pub fn project_bot_list_item(
         workspace_id: profile.workspace_id.clone(),
         profile,
         preview: last_message.map(|m| m.text.clone()).unwrap_or_default(),
+        last_preview_card: last_message.and_then(|m| m.preview_card.clone()),
         last_active_at: latest,
         state: BotRowState {
             needs_you: attention.len(),
@@ -912,10 +1019,7 @@ pub struct BotDetail {
 }
 
 fn last_summary_message(messages: &[Value]) -> Option<BotListMessage> {
-    let latest = messages.iter().rposition(|m| {
-        is_visible_bot_message(m)
-            && !matches!(message_kind(m), "agent_activity" | CONTEXT_BOUNDARY_KIND)
-    })?;
+    let latest = messages.iter().rposition(is_directory_summary)?;
     let message = &messages[latest];
     let mut summary = project_bot_list_message(message);
     if let Some(key) = crate::bot_interactions::host_failure_window_key(message) {
@@ -931,6 +1035,16 @@ fn last_summary_message(messages: &[Value]) -> Option<BotListMessage> {
             }
             summary.activity_at = Some(message_at(previous).to_owned());
         }
+    }
+    if summary.text.is_empty()
+        && let Some(previous) = messages[..latest]
+            .iter()
+            .rev()
+            .find(|row| is_directory_summary(row) && has_directory_preview(row))
+    {
+        let previous = project_bot_list_message(previous);
+        summary.text = previous.text;
+        summary.preview_card = previous.preview_card;
     }
     Some(summary)
 }
@@ -2666,16 +2780,26 @@ impl BotDirectory {
         let presented = self.presented_profile(snapshot.profile.clone());
         let read_profile = Self::profile_for_summary_read(&presented);
         let reader = self.interaction_reader(&read_profile)?;
-        let (messages, head) = reader
+        let facts = reader
             .as_ref()
             .map(|reader| reader.directory_facts())
             .transpose()?
             .unwrap_or_default();
         snapshot.check()?;
-        let last_message = head.as_ref().map(project_bot_list_message);
+        let last_message = facts.activity.as_ref().map(|head| {
+            let mut activity = project_bot_list_message(head);
+            if activity.text.is_empty()
+                && let Some(preview) = &facts.preview
+            {
+                let preview = project_bot_list_message(preview);
+                activity.text = preview.text;
+                activity.preview_card = preview.preview_card;
+            }
+            activity
+        });
         let row = self.project_row_with_preview(
             presented.clone(),
-            &messages,
+            &facts.cards,
             last_message.as_ref(),
             sessions_by_workspace,
             now_ms,
@@ -2772,6 +2896,97 @@ mod tests {
     use peer_store::NewProjectConversation;
     use std::io::Write;
     use tempfile::tempdir;
+
+    #[test]
+    fn structured_preview_and_empty_card_fallback_match_list_and_get() {
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Preview"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let conversation = profile.agent_conversation_id.unwrap();
+        let store = ConversationStore::new(home.path());
+        let directory = BotDirectory::new(home.path());
+        let inputs = [
+            (
+                json!({"role":"user","kind":"user_input","content":"original"}),
+                "original",
+                0,
+                1,
+            ),
+            (
+                json!({"kind":"system_card","cards":[{"kind":"unknown"}],"content":" "}),
+                "original",
+                1,
+                2,
+            ),
+            (
+                json!({"kind":"system_card","cards":[{"kind":"matter_run_failure","title":"Repair","number":10,"transition":"failed","failureStage":"preflight","failureSummary":"sensitive detail"}]}),
+                "Execution failed to start · #10 Repair",
+                1,
+                3,
+            ),
+            (
+                json!({"kind":"system_card","cards":[{"kind":"verdict"}]}),
+                "Execution failed to start · #10 Repair",
+                1,
+                3,
+            ),
+            (
+                json!({"kind":"system_card","cards":[{"kind":"matter_delivery","matterId":"m","activityId":"a"}],"content":""}),
+                "Matter delivered",
+                1,
+                5,
+            ),
+            (
+                json!({"kind":"system_card","content":"","attachments":[{"name":"report.md"}]}),
+                "report.md",
+                1,
+                6,
+            ),
+            (
+                json!({"kind":"system_card","content":" "}),
+                "report.md",
+                1,
+                7,
+            ),
+        ];
+        let empty = directory.get_bot(scope, &HashMap::new()).unwrap().item;
+        assert!(empty.preview.is_empty());
+        for (index, (mut row, expected, unread, last)) in inputs.into_iter().enumerate() {
+            let at = format!("2026-12-11T00:00:0{}.000Z", index + 1);
+            row["createdAt"] = json!(at);
+            row["id"] = json!(format!("preview-{index}"));
+            if row["role"].is_null() {
+                row["role"] = json!("assistant");
+            }
+            store
+                .append_message_idempotent(&conversation, &row, &at, None)
+                .unwrap();
+            let list = directory
+                .list(&HashMap::new())
+                .into_iter()
+                .find(|item| item.workspace_id == *scope)
+                .unwrap();
+            let get = directory.get_bot(scope, &HashMap::new()).unwrap().item;
+            assert_eq!(list.preview, expected);
+            assert_eq!(get.preview, expected);
+            assert_eq!(list.last_preview_card, get.last_preview_card);
+            assert_eq!(get.state.unread, unread);
+            assert_eq!(
+                get.last_active_at,
+                format!("2026-12-11T00:00:0{last}.000Z")
+                    .max(profile.updated_at.clone().unwrap_or_default())
+            );
+            assert!(
+                !serde_json::to_string(&get.last_preview_card)
+                    .unwrap()
+                    .contains("sensitive detail")
+            );
+        }
+    }
 
     #[test]
     fn repeated_host_failure_keeps_one_sidebar_activity_time_but_reads_the_latest_receipt() {

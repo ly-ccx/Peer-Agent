@@ -2581,7 +2581,7 @@ impl SessionSupervisor {
         retry: Option<(u64, &Value)>,
         fresh_followup_attachments: Option<&[Value]>,
         dispatch: Option<parent_coordination::ParentDispatch>,
-        matter: Option<(crate::matter::RunBinding, bool)>,
+        mut matter: Option<(crate::matter::RunBinding, bool)>,
         handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if req.anchor_message_ids.is_empty() {
@@ -2630,8 +2630,36 @@ impl SessionSupervisor {
                 return Err(ProjectError::code("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
             }
             if let Some(requested) = &req.runtime_spec {
-                runtime_handoff =
-                    self.prepare_session_runtime_handoff(&req.workspace_id, previous, requested)?;
+                if let Some((binding, _)) = matter.as_mut()
+                    && previous["delegationOrigin"]["matterId"] == binding.matter_id
+                {
+                    let source = previous["delegationOrigin"]["workerRuntimeSelection"]["binding"]
+                        ["instanceId"]
+                        .as_str()
+                        .unwrap_or("peer-builtin");
+                    if source != requested.instance_id {
+                        // The Matter host supplies the file-backed brief. Recheck the
+                        // same source plan after stop and keep the old checkout lineage.
+                        self.guard_handoff_plan(previous)?;
+                        let old = &previous["deliveryBinding"];
+                        let old_repo = old["repoKey"].as_str();
+                        if req.target_repo.as_deref() != old_repo {
+                            return Err(ProjectError::code("HANDOFF_WORKTREE_SCOPE_CHANGED"));
+                        }
+                        let revision = crate::worktree::candidate_worktree_revision(old)
+                            .filter(|revision| revision["clean"] == true)
+                            .ok_or_else(|| {
+                                ProjectError::code("HANDOFF_BLOCKED_WORKTREE_UNSETTLED")
+                            })?;
+                        binding.handoff_commit = revision["commit"].as_str().map(str::to_owned);
+                    }
+                } else {
+                    runtime_handoff = self.prepare_session_runtime_handoff(
+                        &req.workspace_id,
+                        previous,
+                        requested,
+                    )?;
+                }
             } else if let Some(binding) =
                 previous["delegationOrigin"]["workerRuntimeSelection"].get("binding")
                 && let Some(id) = binding["instanceId"].as_str()
@@ -3210,6 +3238,35 @@ impl SessionSupervisor {
         )
     }
 
+    pub fn fail_worker_episode(
+        &self,
+        expected: &Value,
+        failure: &ProjectError,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        if !holds_lease {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let _transition = self.transition_lock()?;
+        let plan_id = expected["planId"]
+            .as_str()
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
+        let mut plan = self.read_plan(plan_id)?;
+        Self::check_episode_generation(expected, &plan)?;
+        if plan["delegationOrigin"]["phase"] != "running" {
+            return Ok(false);
+        }
+        self.fail_plan(
+            &mut plan,
+            WorkerFailure {
+                code: failure.code,
+                detail: &failure.detail,
+                diagnostic: failure.matter_failure.as_deref(),
+            },
+            None,
+        )
+    }
+
     fn fail_session_with_receipt(
         &self,
         workspace_id: &str,
@@ -3237,7 +3294,10 @@ impl SessionSupervisor {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
-        ) || plan["delegationOrigin"]["phase"] == "blocked"
+        ) || matches!(
+            plan["delegationOrigin"]["phase"].as_str(),
+            Some("blocked" | "awaiting_outcome")
+        ) || plan["delegationOrigin"]["runtimeOutcome"] == "unknown"
         {
             return Ok(false);
         }
@@ -3324,7 +3384,8 @@ impl SessionSupervisor {
         if matches!(
             plan["status"].as_str(),
             Some("completed" | "failed" | "cancelled")
-        ) {
+        ) || plan["delegationOrigin"]["runtimeOutcome"] == "unknown"
+        {
             return Ok(());
         }
         let at = now_iso();
@@ -3908,7 +3969,7 @@ impl SessionSupervisor {
                     && let Ok(mut live_plan) = self.read_plan(&plan_id)
                     && !matches!(
                         derive_session_status(&live_plan).as_str(),
-                        "accepted" | "cancelled" | "paused" | "superseded"
+                        "accepted" | "cancelled" | "paused" | "superseded" | "awaiting_outcome"
                     )
                 {
                     live_plan["delegationOrigin"]["workerConversationId"] = json!(wcid);
@@ -5647,21 +5708,39 @@ impl SessionSupervisor {
         Ok(self.summarize(&plan))
     }
 
-    pub(crate) fn mark_expired_lease_plan_interrupted(
+    /// The caller holds the supervisor transition lock across lease reclamation
+    /// and passes the current plan used to classify the expired lease.
+    pub(crate) fn settle_expired_matter_lease(
         &self,
-        workspace_id: &str,
-        session_id: &str,
-    ) -> Result<bool, ProjectError> {
-        let _transition = self.transition_lock()?;
-        let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
-            return Ok(false);
-        };
+        mut plan: Value,
+        expiry: peer_store::matter::RunLeaseExpiry,
+    ) -> Result<(), ProjectError> {
+        use peer_store::matter::RunLeaseExpiry;
         if plan["delegationOrigin"]["phase"] != "running" {
-            return Ok(false);
+            return Ok(());
         }
-        external_worker::mark_unknown(&mut plan);
-        self.write_plan(&plan)?;
-        Ok(true)
+        match expiry {
+            RunLeaseExpiry::Unstarted => {
+                let error = ProjectError::from(
+                    peer_protocol::project_matter::WorkerCheckoutFailure::LeaseChanged,
+                );
+                self.fail_plan(
+                    &mut plan,
+                    WorkerFailure {
+                        code: error.code,
+                        detail: &error.detail,
+                        diagnostic: error.matter_failure.as_deref(),
+                    },
+                    None,
+                )?;
+            }
+            RunLeaseExpiry::Interrupted => {
+                external_worker::mark_unknown(&mut plan);
+                self.write_plan(&plan)?;
+            }
+            RunLeaseExpiry::Live => {}
+        }
+        Ok(())
     }
 
     /// Startup recovery for an owned workspace: marks orphaned `open` approvals as `stale`/`expired`,
@@ -5677,7 +5756,6 @@ impl SessionSupervisor {
         }
         let matter_service = crate::matter::MatterService::new(&self.data_home);
         let _ = matter_service.reclaim_expired_runs(self, workspace_id);
-        let _ = matter_service.reclaim_expired_run_leases();
         let at = now_iso();
         let summaries = self.list_sessions(workspace_id);
         let mut plans = Vec::new();

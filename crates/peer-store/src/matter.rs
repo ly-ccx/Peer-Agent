@@ -17,11 +17,13 @@ mod artifact;
 mod collaboration;
 mod erasure;
 pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifact};
-pub use collaboration::{MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease};
+pub use collaboration::{
+    MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease, RunLeaseExpiry,
+};
 pub use erasure::MatterErasureReceipt;
 
 const MATTER_CLOCK_INDEX: &str = "CREATE INDEX IF NOT EXISTS matter_active_clock ON matters(scope, needs_you, last_effective_change_at DESC, number DESC) WHERE status NOT IN ('delivered','cancelled');";
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 pub const MATTER_DATABASE: &str = "project-runtime/matters.sqlite";
 
 #[derive(Debug)]
@@ -212,10 +214,13 @@ impl MatterStore {
                 if current < 3 {
                     tx.execute_batch(include_str!("matter/collaboration_bus.sql"))?;
                 }
+                if current < 4 {
+                    tx.execute_batch("ALTER TABLE matter_run_leases ADD COLUMN follow_up_epoch INTEGER NOT NULL DEFAULT 0;")?;
+                }
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
-            // Writable opens migrate v0–v2 to v3. Read-only opens never migrate.
+            // Writable opens migrate older versions. Read-only opens never migrate.
             db.execute_batch(MATTER_CLOCK_INDEX)?;
         } else if version == 0 {
             return Ok(None);
@@ -1095,7 +1100,7 @@ impl MatterWrite<'_> {
         &self,
         id: &str,
         activity_id: &str,
-        transition_key: &str,
+        receipt_keys: [&str; 4],
         payload: &Value,
     ) -> MatterStoreResult<()> {
         self.db.execute(
@@ -1103,14 +1108,17 @@ impl MatterWrite<'_> {
              SELECT matter_id,?1,'emit_run_failure_receipt',?2 FROM matters
              WHERE scope=?3 AND matter_id=?4 AND NOT EXISTS (
                  SELECT 1 FROM matter_outbox WHERE matter_id=?4 AND kind='emit_run_failure_receipt'
-                      AND json_extract(payload_json,'$.transitionKey')=?5
+                      AND json_extract(payload_json,'$.transitionKey') IN (?5,?6,?7,?8)
              ) ON CONFLICT DO NOTHING",
             params![
                 activity_id,
                 encode(payload)?,
                 self.scope,
                 id,
-                transition_key
+                receipt_keys[0],
+                receipt_keys[1],
+                receipt_keys[2],
+                receipt_keys[3]
             ],
         )?;
         Ok(())
@@ -1127,9 +1135,8 @@ impl MatterWrite<'_> {
     ) -> MatterStoreResult<()> {
         self.db.execute(
             "UPDATE matter_run_leases SET state='released', updated_at=?1
-             WHERE matter_id=?2 AND run_id=?3 AND state='active'
-               AND (SELECT MAX(follow_up_epoch) FROM matter_runs
-                    WHERE scope=?4 AND matter_id=?2 AND session_id=?3)=?5
+             WHERE matter_id=?2 AND run_id=?3 AND state IN ('active','expired')
+               AND follow_up_epoch=?5
                AND EXISTS (SELECT 1 FROM matter_runs
                     WHERE scope=?4 AND matter_id=?2 AND session_id=?3
                       AND follow_up_epoch=?5 AND state='settled')",
@@ -1193,7 +1200,7 @@ mod tests {
 
     #[test]
     fn all_prior_versions_upgrade_and_paginate_scoped_tied_clocks_without_sorting() {
-        for version in 0..=2 {
+        for version in 0..=3 {
             let dir = tempfile::tempdir().unwrap();
             let store = MatterStore::new(dir.path());
             fs::create_dir_all(store.path.parent().unwrap()).unwrap();
@@ -1202,8 +1209,12 @@ mod tests {
                 old.execute_batch(include_str!("matter/schema.sql"))
                     .unwrap();
                 old.execute_batch("DROP INDEX matter_active_clock").unwrap();
-                if version == 2 {
+                if version >= 2 {
                     old.execute_batch(include_str!("matter/dossier.sql"))
+                        .unwrap();
+                }
+                if version == 3 {
+                    old.execute_batch(include_str!("matter/collaboration_bus.sql"))
                         .unwrap();
                 }
                 old.pragma_update(None, "user_version", version).unwrap();
@@ -1421,6 +1432,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worker_lease_fences_previous_followup_epochs_and_queue_has_no_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(dir.path());
+        create(&store, "matter", "create").unwrap();
+        let run = |state, epoch| {
+            json!({
+                "sessionId":"run","state":state,"followUpEpoch":epoch,
+                "role":"worker","executionMode":"write"
+            })
+        };
+        store
+            .write("scope", |tx| {
+                tx.link_run("matter", "run", 0, &run("queued", 0))
+            })
+            .unwrap();
+        assert_eq!(store.reclaim_expired_run_leases(120_000).unwrap(), 0);
+        let first = store
+            .acquire_worker_run_lease("scope", "matter", "run", 0, 120_000)
+            .unwrap();
+        assert!(matches!(
+            store.acquire_worker_run_lease("scope", "matter", "run", 0, 120_010),
+            Err(MatterStoreError::SessionOwned)
+        ));
+        store
+            .write("scope", |tx| -> MatterStoreResult<()> {
+                tx.link_run("matter", "run", 0, &run("settled", 0))?;
+                tx.release_settled_run_lease("matter", "run", 0, 120_010)?;
+                tx.link_run("matter", "run", 1, &run("queued", 1))?;
+                Ok(())
+            })
+            .unwrap();
+        let next = store
+            .acquire_worker_run_lease("scope", "matter", "run", 1, 120_020)
+            .unwrap();
+        assert_eq!(next.follow_up_epoch, 1);
+        assert_ne!(first.fencing_token, next.fencing_token);
+        assert!(
+            store
+                .release_run_lease("scope", "run", first.fencing_token, 120_030)
+                .is_err()
+        );
+        assert!(
+            store
+                .heartbeat_run_lease("scope", "run", first.fencing_token, 120_030)
+                .is_err()
+        );
+        store
+            .write("scope", |tx| {
+                tx.release_settled_run_lease("matter", "run", 0, 120_030)
+            })
+            .unwrap();
+        assert!(
+            store
+                .heartbeat_run_lease("scope", "run", next.fencing_token, 120_030)
+                .is_ok()
+        );
+        assert!(
+            store
+                .acquire_worker_run_lease("scope", "matter", "run", 0, 120_040)
+                .is_err()
+        );
+    }
+
     fn seed_legacy(version: i64) -> (tempfile::TempDir, MatterStore) {
         let home = tempfile::tempdir().unwrap();
         let store = MatterStore::new(home.path());
@@ -1430,6 +1505,10 @@ mod tests {
             .unwrap();
         if version >= 2 {
             old.execute_batch(include_str!("matter/dossier.sql"))
+                .unwrap();
+        }
+        if version >= 3 {
+            old.execute_batch(include_str!("matter/collaboration_bus.sql"))
                 .unwrap();
         }
         old.pragma_update(None, "user_version", version).unwrap();
@@ -1444,8 +1523,8 @@ mod tests {
     }
 
     #[test]
-    fn v1_and_v2_migrate_to_v3_without_losing_rows_and_readonly_stays() {
-        for version in [1_i64, 2] {
+    fn legacy_versions_migrate_without_losing_rows_and_readonly_stays() {
+        for version in [1_i64, 2, 3] {
             let (_home, store) = seed_legacy(version);
             let row = store
                 .append_matter_event(

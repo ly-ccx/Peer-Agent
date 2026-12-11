@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::{ProjectError, SessionSupervisor};
-use peer_store::{ConversationStore, matter::OutboxIntent};
+use peer_store::{
+    ConversationStore,
+    matter::{OutboxIntent, RunLeaseExpiry},
+};
 
 mod failure_receipt;
 
@@ -49,34 +52,97 @@ fn wake_intent_is_due(intent: &OutboxIntent, now_ms: i64) -> bool {
         .is_none_or(|next_ms| next_ms <= now_ms)
 }
 
-fn is_run_process_alive(
-    home: &Path,
-    supervisor: &SessionSupervisor,
-    scope: &str,
-    session_id: &str,
-) -> bool {
-    let Some(plan) = supervisor.find_plan_by_session(scope, session_id) else {
-        return false;
-    };
-    let Some(host_plan) = crate::host_resource_plan_from_plan(&plan) else {
-        return false;
-    };
-    let Ok(rstore) = peer_store::ExecutionResourceStore::open_existing(home) else {
-        return false;
-    };
-    rstore
-        .claims_for(&host_plan)
-        .unwrap_or_default()
-        .into_iter()
-        .any(|claim| {
-            if claim["state"].as_str() != Some("active") {
-                return false;
+fn classify_expired_lease(home: &Path, plan: &Value, meta: &Value) -> RunLeaseExpiry {
+    let origin = &plan["delegationOrigin"];
+    let external = matches!(
+        origin["workerRuntimeSelection"]["binding"]["kind"].as_str(),
+        Some("codex" | "claude_code" | "acp")
+    );
+    let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
+    let admission = &origin["runtimeAdmission"];
+    let admitted = !admission.is_null() && admission["epoch"].as_u64().is_none_or(|at| at == epoch);
+    let external_session = (meta["externalSessionRef"].is_string()
+        || meta["externalSessionAlive"] == true)
+        && meta["externalSessionEpoch"]
+            .as_u64()
+            .or_else(|| meta["epoch"].as_u64())
+            .is_none_or(|at| at == epoch);
+    let mut unstarted = external
+        && origin["runtimeOutcome"] != "unknown"
+        && !admitted
+        && !external_session
+        && meta["unknownOutcome"] != true;
+    if let Some(host_plan) = crate::host_resource_plan_from_plan(plan) {
+        let resources = home.join("project-runtime/execution-resources.sqlite");
+        match resources.try_exists() {
+            Ok(false) => {}
+            Ok(true) => {
+                let Ok(store) = peer_store::ExecutionResourceStore::open_existing(home) else {
+                    return RunLeaseExpiry::Interrupted;
+                };
+                let Ok(claims) = store.claims_for(&host_plan) else {
+                    return RunLeaseExpiry::Interrupted;
+                };
+                let Ok(holds_checkout) = store.has_worker_checkout(
+                    origin["workspaceId"].as_str().unwrap_or_default(),
+                    origin["sessionId"].as_str().unwrap_or_default(),
+                ) else {
+                    return RunLeaseExpiry::Interrupted;
+                };
+                unstarted &= claims.is_empty() && !holds_checkout;
+                if claims.iter().any(|claim| {
+                    claim["state"] == "active"
+                        && claim["claimId"]
+                            .as_str()
+                            .and_then(|id| store.owner_status(id).ok().flatten())
+                            .is_none_or(|status| status.live)
+                }) {
+                    return RunLeaseExpiry::Live;
+                }
             }
-            claim["claimId"]
-                .as_str()
-                .and_then(|id| rstore.owner_status(id).ok().flatten())
-                .is_none_or(|status| status.live)
-        })
+            Err(_) => return RunLeaseExpiry::Interrupted,
+        }
+    } else {
+        unstarted = false;
+    }
+    if unstarted {
+        RunLeaseExpiry::Unstarted
+    } else {
+        RunLeaseExpiry::Interrupted
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn expiry_classifies_transport_evidence_for_the_current_follow_up_epoch() {
+    let home = tempfile::tempdir().unwrap();
+    let mut plan = json!({
+        "planId":"plan",
+        "delegationOrigin":{
+            "sessionId":"session","workspaceId":"scope","followUpEpoch":1,
+            "workerRuntimeSelection":{"binding":{"kind":"acp"}},
+            "runtimeAdmission":{"epoch":0}
+        },
+    });
+    let mut meta = json!({
+        "epoch":1,"externalSessionEpoch":0,
+        "externalSessionRef":"resumable","externalSessionAlive":false,
+    });
+    assert_eq!(
+        classify_expired_lease(home.path(), &plan, &meta),
+        RunLeaseExpiry::Unstarted
+    );
+    plan["delegationOrigin"]["runtimeAdmission"]["epoch"] = json!(1);
+    assert_eq!(
+        classify_expired_lease(home.path(), &plan, &meta),
+        RunLeaseExpiry::Interrupted
+    );
+    plan["delegationOrigin"]["runtimeAdmission"] = Value::Null;
+    meta["externalSessionEpoch"] = json!(1);
+    assert_eq!(
+        classify_expired_lease(home.path(), &plan, &meta),
+        RunLeaseExpiry::Interrupted
+    );
 }
 
 fn run_wait(doc: &Value, human: Option<&Value>, runs: &[Value]) -> Option<Waiting> {
@@ -225,14 +291,41 @@ impl MatterService {
         {
             return Ok(0);
         }
+        let _transition = supervisor.transition_lock_for_matter()?;
+        let mut episodes = std::collections::HashMap::new();
         let reclaimed = self.store.reclaim_expired_run_leases_with_filter(
             Some(scope),
             now_ms,
             ended_at,
-            |lease| is_run_process_alive(&self.home, supervisor, scope, &lease.run_id),
+            |lease| {
+                let Some(plan) = supervisor.find_plan_by_session(scope, &lease.run_id) else {
+                    return RunLeaseExpiry::Interrupted;
+                };
+                if plan["delegationOrigin"]["followUpEpoch"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    != lease.follow_up_epoch
+                {
+                    return RunLeaseExpiry::Unstarted;
+                }
+                if plan["delegationOrigin"]["phase"] != "running" {
+                    return RunLeaseExpiry::Unstarted;
+                }
+                let expiry = classify_expired_lease(
+                    &self.home,
+                    &plan,
+                    &self.meta(&lease.matter_id, &lease.run_id),
+                );
+                episodes.insert(lease.run_id.clone(), (plan, expiry));
+                expiry
+            },
         )?;
         for lease in &reclaimed {
-            let _ = supervisor.mark_expired_lease_plan_interrupted(scope, &lease.run_id);
+            if let Some((plan, expiry)) = episodes.remove(&lease.run_id) {
+                supervisor
+                    .settle_expired_matter_lease(plan, expiry)
+                    .map_err(MatterError::RuntimeRejected)?;
+            }
         }
         Ok(reclaimed.len())
     }
@@ -478,6 +571,7 @@ impl MatterService {
 
         let mut changes = Vec::new();
         let mut recent_worker_events = None;
+        let _transition = supervisor.transition_lock_for_matter()?;
         for plan in supervisor.workspace_matter_plans(scope) {
             let origin = &plan["delegationOrigin"];
             let Some(id) = origin["matterId"].as_str() else {
@@ -1459,6 +1553,8 @@ mod fair_delivery_tests {
                 "matterExecutionMode": "write",
                 "matterBriefRevision": 1,
                 "followUpEpoch": 0,
+                "workerRuntimeSelection": {"binding":{"kind":"acp"}},
+                "runtimeAdmission": {"epoch":0,"identity":{"runId":plan_id}},
             }
         });
         host.supervisor().save_plan_json(&plan).unwrap();
@@ -1559,6 +1655,38 @@ mod fair_delivery_tests {
         // Reconciliation preserves the recorded interruption and timer even
         // though the effects of the interrupted plan are still unknown.
         service.pump(host.supervisor(), scope, main).unwrap();
+        let error =
+            ProjectError::from(peer_protocol::project_matter::WorkerCheckoutFailure::LeaseChanged);
+        assert!(
+            !host
+                .supervisor()
+                .fail_worker_episode(&plan, &error, true)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .supervisor()
+                .fail_worker_session(scope, session_id, &error, true)
+                .unwrap()
+        );
+        service.pump(host.supervisor(), scope, main).unwrap();
+        let receipts: Vec<_> = host
+            .conversations()
+            .read_execution_history(main)
+            .unwrap()
+            .history
+            .messages
+            .into_iter()
+            .filter(|row| row["card"] == "matter_run_failure")
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["cards"][0]["transition"], "outcome_unknown");
+        let plan = host
+            .supervisor()
+            .find_plan_by_session(scope, session_id)
+            .unwrap();
+        assert_eq!(plan["delegationOrigin"]["runtimeOutcome"], "unknown");
+        assert_eq!(plan["delegationOrigin"]["phase"], "awaiting_outcome");
         let after_pump = service.get(scope, matter, &DetailPage::default()).unwrap();
         assert_eq!(after_pump["runs"][0]["state"], "unknown");
         assert_eq!(after_pump["runs"][0]["hostStatus"], "interrupted");
