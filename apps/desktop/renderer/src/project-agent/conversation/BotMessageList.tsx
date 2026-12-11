@@ -286,7 +286,7 @@ export function BotMessageList({
           </article>
         ) : row.message.kind === 'agent_activity' ? (
           row.message.agentActivity ? <AgentActivityRow messageId={row.message.id} activity={row.message.agentActivity} workIndex={workIndex} i18n={i18n} onOpen={onLocateSession} /> : null
-        ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterRunFailure && onOpenMatter ? (
+        ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterRunFailure ? (
           <MatterFailureReceipt receipt={row.message.cards[0].matterRunFailure} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterDelivery && onOpenMatter ? (
           <MatterDeliveryCard workspaceId={workspaceId} anchor={row.message.cards[0].matterDelivery}

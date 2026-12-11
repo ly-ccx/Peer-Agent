@@ -15,11 +15,13 @@ const fixture = `
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createI18n } from '@peer-agent/i18n';
+import { BotMessageList } from './renderer/src/project-agent/conversation/BotMessageList.tsx';
 import { MatterDetailView } from './renderer/src/project-agent/matter/MatterDetailView.tsx';
 import { MatterFailureReceipt } from './renderer/src/project-agent/matter/MatterFailureReceipt.tsx';
 import { normalizeBotMessage } from './renderer/src/project-agent/state/botConversationState.ts';
 import './renderer/src/styles.css';
 import './renderer/src/project-agent/styles/bot-work-panel.css';
+import './renderer/src/project-agent/styles/bot-conversation.css';
 import './renderer/src/project-agent/styles/bot-matter.css';
 
 const params = new URLSearchParams(location.search);
@@ -29,6 +31,7 @@ document.documentElement.dataset.palette = 'frost';
 const i18n = createI18n('zh-CN');
 const at = '2026-12-11T05:56:55.251Z';
 const noop = () => {};
+const workIndex = { byId:new Map(), groups:[] };
 const diagnostic = scene === 'unknown'
   ? { state:'unknown', hostStatus:'awaiting_outcome', failureStage:'outcome_unknown', failureCode:'execution_outcome_unknown' }
   : scene === 'legacy'
@@ -60,13 +63,20 @@ function Frame() {
     display:'grid', gridTemplateColumns:'minmax(0, 1fr) 444px', gap:20, padding:20,
     height:'100vh', background:'var(--chrome-canvas)', color:'var(--graphite-base)',
   }}>
-    <section aria-label="peer-dev" style={{ minWidth:0 }}>
+    <section aria-label="peer-dev" style={{
+      minWidth:0, background:'var(--paper-base)', padding:16, borderRadius:'var(--ui-radius-panel)',
+    }}>
       <h2>peer-dev</h2><p>已派发到独立工作树。</p>
-      <MatterFailureReceipt receipt={message.cards[0].matterRunFailure} i18n={i18n} onOpen={setTarget} />
+      {scene === 'readonly' ? <div className="bot-convo">
+        <BotMessageList workspaceId="fixture" workIndex={workIndex}
+          avatar={{kind:'generated', shape:'circle', color:'neutral'}} label="peer-dev" avatarMood="idle"
+          rows={[{type:'message', message}]} ready locateMessage={async () => false}
+          highlightedId={null} i18n={i18n} onJump={noop} onRetry={noop} onLocateSession={noop} />
+      </div> : <MatterFailureReceipt receipt={message.cards[0].matterRunFailure} i18n={i18n} onOpen={setTarget} />}
     </section>
     {target && <aside style={{ display:'flex', minHeight:0, flexDirection:'column', borderRadius:'var(--ui-radius-panel)', overflow:'hidden' }}>
       <MatterDetailView workspaceId="fixture" matterId={target.matterId} read={read} hidden={false}
-        workIndex={{ byId:new Map(), groups:[] }} i18n={i18n} isZh={true} botName="peer-dev"
+        workIndex={workIndex} i18n={i18n} isZh={true} botName="peer-dev"
         onRun={noop} onEvidence={noop} />
     </aside>}
   </main>;
@@ -132,15 +142,57 @@ window.peerAgent = {
   await mkdir(output, { recursive: true });
 
   const snapshots = [];
-  for (const [scene, theme] of [['preflight', 'paper'], ['preflight', 'obsidian'], ['unknown', 'paper'], ['legacy', 'paper']]) {
+  for (const [scene, theme] of [
+    ['preflight', 'paper'], ['preflight', 'obsidian'], ['unknown', 'paper'], ['legacy', 'paper'], ['readonly', 'paper'],
+  ]) {
     const url = new URL(page.url());
     url.search = new URLSearchParams({ scene, theme });
     await page.goto(url.href);
     const card = page.locator('.matter-failure-receipt');
     await card.waitFor();
+    const button = card.getByRole('button', { name: /查看任务书 #10/ });
+    let focusRing = null;
+    let typography = null;
+    if (scene === 'readonly') {
+      assert.equal(await card.getByRole('button').count(), 0);
+      assert.equal(await card.locator('.matter-callout-desc').last().innerText(), '#10 · 回复详情筛选行修复');
+      assert.match(await card.innerText(), /执行启动失败.*派发会话归属校验未通过/s);
+    } else {
+      typography = await button.evaluate(element => ({
+        buttonFontSize: parseFloat(getComputedStyle(element).fontSize),
+        titleFontSize: parseFloat(getComputedStyle(element.closest('article').querySelector('strong')).fontSize),
+      }));
+      assert.ok(typography.buttonFontSize <= typography.titleFontSize, JSON.stringify(typography));
+      assert.ok(typography.buttonFontSize <= 12.5, JSON.stringify(typography));
+    }
     if (scene === 'preflight') {
       assert.equal(await page.locator('.matter-detail').count(), 0);
-      await card.getByRole('button', { name: /查看任务书 #10/ }).click();
+      await page.keyboard.press('Tab');
+      focusRing = await button.evaluate(element => {
+        const style = getComputedStyle(element);
+        const tokenColor = document.createElement('span').style;
+        tokenColor.color = style.getPropertyValue('--ui-focus-color');
+        return {
+          focusVisible: element.matches(':focus-visible'),
+          outlineStyle: style.outlineStyle,
+          outlineWidth: style.outlineWidth,
+          outlineColor: style.outlineColor,
+          outlineOffset: style.outlineOffset,
+          radius: style.borderRadius,
+          usesFocusColor: style.outlineColor === tokenColor.color,
+        };
+      });
+      assert.equal(focusRing.focusVisible, true);
+      assert.equal(focusRing.outlineStyle, 'solid');
+      assert.equal(focusRing.outlineWidth, '2px');
+      assert.equal(focusRing.outlineOffset, '2px');
+      assert.equal(focusRing.radius, '3px');
+      assert.equal(focusRing.usesFocusColor, true);
+      await button.click();
+      await page.mouse.move(2, 2);
+      await button.blur();
+      assert.equal(await button.evaluate(element => element.matches(':hover, :focus-visible')), false);
+      assert.equal(await button.evaluate(element => getComputedStyle(element).textDecorationLine), 'none');
     }
     const alert = page.locator('.matter-detail .matter-callout-card.is-stalled');
     await alert.waitFor();
@@ -154,7 +206,7 @@ window.peerAgent = {
     const link = await alert.getByRole('button', { name: /执行记录 #1.*查看现场/ }).count();
     assert.equal(link, 1);
     assert.equal(await page.locator('[data-capture-target]').getAttribute('data-capture-target'), 'item-374-fixture');
-    if (scene === 'preflight') {
+    if (scene === 'preflight' || scene === 'readonly') {
       assert.equal(title, '执行启动失败');
       assert.match(reason, /派发会话归属校验未通过.*runtime_checkout_unverified/);
       assert.match(await card.innerText(), /执行启动失败.*派发会话归属校验未通过/s);
@@ -166,9 +218,13 @@ window.peerAgent = {
       assert.doesNotMatch(reason, /undefined|\(\)/);
     }
     const name = scene === 'preflight' ? `item-374-preflight-failure-${theme}.png` : 'item-374-unknown-outcome-paper.png';
-    const screenshot = scene === 'legacy' ? null : path.join(output, name);
+    const screenshot = scene === 'legacy' || scene === 'readonly' ? null : path.join(output, name);
     if (screenshot) await page.screenshot({ path: screenshot, animations: 'disabled' });
-    snapshots.push({ scene, theme, ...facts, title, reason, runLink: link === 1, receiptOpensMatter: scene === 'preflight', screenshot });
+    snapshots.push({
+      scene, theme, ...facts, title, reason, runLink: link === 1,
+      receiptOpensMatter: scene === 'preflight', readOnlyReceipt: scene === 'readonly',
+      ...typography, focusRing, screenshot,
+    });
   }
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(consoleErrors, []);
