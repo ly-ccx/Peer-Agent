@@ -430,3 +430,27 @@ test('frozen worker selection carries only the recorded and recognized effort', 
   assert.equal(glm.modelId, 'glm-5.4');
   assert.equal(glm.modelProviderId, 'glm-coding-plan-cn');
 });
+
+test('active running session never displays misleading stalled interruption copy from legacy projection', () => {
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  const running = readDrawerSession({
+    sessionId: 'run-stalled-label',
+    status: 'running',
+    statusLabel: '推进中断',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
+  })!;
+  assert.equal(formatDrawerSessionStatus(running, zh), '仍在执行，暂无新输出');
+  assert.equal(formatDrawerSessionStatus(running, en), 'Still running · awaiting output');
+  assert.equal(formatDrawerSessionStatus(running, zh, '推进中断'), '仍在执行，暂无新输出');
+  assert.equal(formatDrawerSessionStatus(running, en, '推进中断'), 'Still running · awaiting output');
+
+  const starting = readDrawerSession({ sessionId: 'start-stalled-label', status: 'starting', statusLabel: '推进中断' })!;
+  assert.equal(formatDrawerSessionStatus(starting, zh), '仍在执行，暂无新输出');
+
+  // True paused or failed states keep their actual stopped/interrupted labels.
+  const paused = readDrawerSession({ sessionId: 'paused-real', status: 'paused', statusLabel: '推进中断' })!;
+  assert.equal(formatDrawerSessionStatus(paused, zh), '推进中断');
+  const failed = readDrawerSession({ sessionId: 'failed-real', status: 'failed', statusLabel: '已失败' })!;
+  assert.equal(formatDrawerSessionStatus(failed, zh), '已失败');
+});

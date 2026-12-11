@@ -57,3 +57,25 @@ test('a narrow task composer gives the frozen model room to wrap beside access c
   assert.match(workspaceCss, /@container task-stage \(max-width: 440px\) \{\s*\.bot-task-stage > \.bot-composer-shell/);
   assert.match(workspaceCss, /@container task-followup \(max-width: 500px\) \{\s*\.bot-task-followup-leading \{ flex-wrap: wrap/);
 });
+
+test('TaskWorkspaceView and ReadOnlyConversationView preserve an unbroken flex height chain for scrolling', () => {
+  const resourceCss = readFileSync(new URL('../workbench/resource-workspace.css', import.meta.url), 'utf8');
+  for (const [css, selector] of [
+    [chatCss, '.chat-surface-shell'],
+    [workspaceCss, '.bot-task-conversation-stage'],
+    [workspaceCss, '.bot-inline-scene--seamless'],
+    [workspaceCss, '.bot-inline-scene--seamless > .conversation-chat-drawer-shell'],
+    [workspaceCss, '.bot-inline-scene--seamless .conversation-chat-drawer__body'],
+    [resourceCss, '.conversation-chat-drawer__body'],
+  ] as const) {
+    const body = ruleBody(css, selector);
+    assert.match(body, /display:\s*flex;/, selector);
+    assert.match(body, /flex-direction:\s*column;/, selector);
+    assert.match(body, /min-height:\s*0;/, selector);
+    assert.match(body, /overflow:\s*hidden;/, selector);
+  }
+  assert.match(ruleBody(chatCss, '.chat-thread'), /overflow-y:\s*auto;/);
+  assert.match(ruleBody(chatCss, '.chat-thread'), /min-height:\s*0;/);
+  assert.match(ruleBody(workspaceCss, '.bot-task-workspace .bot-inline-scene--seamless .chat-thread'), /padding-bottom:\s*var\(--space-5\);/);
+  assert.match(ruleBody(chatCss, '.chat-surface--readonly .chat-scroll-bottom-btn'), /bottom:\s*var\(--space-4\);/);
+});

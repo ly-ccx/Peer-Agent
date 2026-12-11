@@ -5,7 +5,7 @@
  */
 import type { BotListItem, BotListSession, FollowUpProjection, MatterRun, MatterSummary } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
+import { isActivelyVerifying, isAwaitingBotReport, isStalledRunningStatusLabel, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
 export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> & {
   readonly focusDecision?: boolean;
@@ -218,7 +218,7 @@ function fromBotListSession(session: BotListSession): SidebarTaskEntry | null {
     ...(session.startedAt ? { startedAt: session.startedAt } : {}),
     ...(session.endedAt ? { endedAt: session.endedAt } : {}),
     followUp: session.followUp,
-    phaseLabel: session.phaseLabel,
+    phaseLabel: isStalledRunningStatusLabel(session.status, session.phaseLabel) ? undefined : session.phaseLabel,
     anchorMessageId: session.anchorMessageId,
     planId: session.planId,
   };
@@ -236,7 +236,7 @@ function fromDrawerSession(session: DrawerSession): SidebarTaskEntry {
     followUp: session.followUp,
     verificationActive: session.verificationActive,
     blockedReason: session.blockedReason,
-    phaseLabel: session.statusLabel,
+    phaseLabel: isStalledRunningStatusLabel(session.status, session.statusLabel) ? undefined : session.statusLabel,
     anchorMessageId: session.anchorMessageId || undefined,
     planId: session.planId,
   };

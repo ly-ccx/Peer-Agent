@@ -616,7 +616,7 @@ html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resour
 .resource-return-detail > svg { flex: none; }
 .bot-detail-content { display: flex; flex-direction: column; min-width: 0; gap: var(--space-3); }
 .bot-detail-content[hidden], .bot-task-detail[hidden] { display: none; }
-.bot-inline-scene { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
+.bot-inline-scene { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
 .bot-inline-scene-heading { display: flex; flex: none; align-items: center; gap: var(--space-2); margin-bottom: var(--space-2); }
 .bot-inline-scene-heading > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-chat-drawer {
@@ -631,12 +631,17 @@ html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resour
 
 .conversation-chat-drawer-shell {
   display: flex;
+  flex: 1 1 0;
+  min-width: 0;
   height: 100%;
   min-height: 0;
+  overflow: hidden;
 }
 
 .conversation-chat-drawer__body {
-  flex: 1;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
@@ -655,7 +660,9 @@ html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resour
   flex: 1 1 100%;
 }
 
-.conversation-chat-drawer__body > .chat-surface {
+.conversation-chat-drawer__body > .chat-surface,
+.conversation-chat-drawer__body > .chat-surface-shell {
+  flex: 1 1 0;
   height: 100%;
   min-height: 0;
 }
@@ -672,8 +679,8 @@ html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resour
   box-shadow: none;
 }
 
-.bot-inline-scene > .conversation-chat-drawer-shell { flex: 1; min-height: 320px; width: 100%; }
-.bot-inline-scene .conversation-chat-drawer__body { min-width: 0; width: 100%; }
+.bot-inline-scene > .conversation-chat-drawer-shell { flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; width: 100%; overflow: hidden; }
+.bot-inline-scene .conversation-chat-drawer__body { display: flex; flex-direction: column; flex: 1 1 0; min-width: 0; min-height: 0; width: 100%; overflow: hidden; }
 .resource-conversation-view { padding: var(--space-3); box-sizing: border-box; }
 .resource-conversation-view .bot-inline-scene > .conversation-chat-drawer-shell { min-height: 0; }
 .resource-conversation-view .bot-inline-scene-heading { padding: 0 var(--space-1); }

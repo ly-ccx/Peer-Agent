@@ -15,7 +15,6 @@ import type { TaskConversationContext, TaskConversationRequest } from '../state/
 import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
 import { CoordinationDecision } from '../coordination/CoordinationDecision';
-import { CoordinationLog } from '../coordination/CoordinationLog';
 import { MatterLineage } from '../matter/MatterPrimitives';
 import { createMatterOperationIds } from '../matter/matterState';
 import { TaskBranchLineage } from './TaskBranchLineage';
@@ -490,11 +489,12 @@ function TaskWorkspace({
               }
             } catch { setVerifyUnknown(true); }
           }}>{isZh ? '重读状态' : 'Refresh status'}</button></div>}
-        <div className="bot-task-coordination-facts">
-          <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available={session.status !== 'unavailable'}
-            card={session.coordinationDecision} blockedReason={session.blockedReason} refresh={refreshCoordination} />
-          <CoordinationLog workspaceId={workspaceId} sessionId={sessionId} followUpEpoch={matterRun?.followUpEpoch} i18n={i18n} />
-        </div>
+        {session.status !== 'unavailable' && (session.coordinationDecision || session.blockedReason === 'parent_decision_pending_delivery') ? (
+          <div className="bot-task-coordination-facts">
+            <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available
+              card={session.coordinationDecision} blockedReason={session.blockedReason} refresh={refreshCoordination} />
+          </div>
+        ) : null}
 
         {context?.question && !session.coordinationDecision ? (
           <div className="bot-task-notice" data-tone="warn" role="status">
