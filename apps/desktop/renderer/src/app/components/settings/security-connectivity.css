@@ -58,7 +58,19 @@
 .security-row:hover { background: transparent; }
 
 .security-row-main { min-width: 0; }
-.security-row-main p { margin-top: 3px; }
+.security-row-main h3 {
+  font-size: .875rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--graphite-base);
+}
+.security-row-main p {
+  margin-top: 3px;
+  font-size: var(--settings-help-size, .75rem);
+  font-weight: 400;
+  line-height: 1.55;
+  color: var(--settings-help-color, var(--graphite-soft));
+}
 .security-row-action, .security-pairing-actions {
   display: flex;
   align-items: center;
@@ -114,12 +126,7 @@
   box-shadow: none;
 }
 
-.security-page .peer-switch { width: 36px; height: 20px; flex-shrink: 0; }
-.security-page .peer-switch-thumb { width: 14px; height: 14px; }
-.security-page .peer-switch[data-state='unchecked'] { background: var(--control-fill-active); }
-.security-page .peer-switch[data-state='unchecked'] .peer-switch-thumb { background: var(--graphite-soft); }
-.security-page .peer-switch[data-state='checked'] { background: var(--chrome-keycap-bg); }
-.security-page .peer-switch[data-state='checked'] .peer-switch-thumb { background: var(--chrome-keycap-fg); }
+.security-page .peer-switch { flex-shrink: 0; }
 
 .security-key,
 .security-fingerprint {

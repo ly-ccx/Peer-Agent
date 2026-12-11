@@ -223,8 +223,8 @@
   border-radius: var(--ui-radius-row);
   background: var(--paper-sunken);
 }
-.routing-prefer-copy-title { font-size: 12.5px; font-weight: 550; color: var(--graphite-base); }
-.routing-prefer-copy-desc { font-size: 11.5px; color: var(--graphite-fade); margin-top: 2px; }
+.routing-prefer-copy-title { font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
+.routing-prefer-copy-desc { margin-top: 3px; font-size: var(--settings-help-size, .75rem); font-weight: 400; line-height: 1.55; color: var(--settings-help-color, var(--graphite-soft)); }
 
 /* Role Rows — ZERO horizontal lines */
 .routing-role-list { display: flex; flex-direction: column; gap: 3px; }
@@ -243,11 +243,11 @@
   gap: 12px;
 }
 .routing-role-title-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-.routing-role-name { font-size: 13px; font-weight: 550; color: var(--graphite-base); }
+.routing-role-name { font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
 .routing-role-note-dot { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--graphite-fade); }
 .routing-role-note-dot.ok { color: var(--state-success); }
 .routing-role-note-dot.warn { color: var(--state-warning); }
-.routing-role-desc { font-size: 11.5px; color: var(--graphite-fade); margin-top: 2px; }
+.routing-role-desc { margin-top: 3px; font-size: var(--settings-help-size, .75rem); font-weight: 400; line-height: 1.55; color: var(--settings-help-color, var(--graphite-soft)); }
 
 .routing-role-mode-btn {
   border: none;

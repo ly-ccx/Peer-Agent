@@ -354,13 +354,14 @@
   cursor: pointer;
 }
 .llm-fallback-vision-toggle:hover { background: var(--paper-hover); }
-.llm-fallback-vision-copy strong { font-size: 12.5px; font-weight: 600; }
+.llm-fallback-vision-copy strong { display: block; font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
 .llm-fallback-vision-help {
   display: block;
-  margin-block-start: 4px;
-  color: var(--graphite-soft);
-  font-size: 12px;
-  line-height: 1.45;
+  margin-block-start: 3px;
+  color: var(--settings-help-color, var(--graphite-soft));
+  font-size: var(--settings-help-size, .75rem);
+  font-weight: 400;
+  line-height: 1.55;
 }
 .llm-fallback-vision-summary { display: grid; gap: 4px; min-width: 0; max-width: 45%; }
 .llm-fallback-vision-model, .llm-fallback-vision-service { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }

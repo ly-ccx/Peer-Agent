@@ -317,7 +317,7 @@
 .settings-flat-page .personalization-group > .frost-group-content { padding-inline: 0; }
 .personalization-legacy-rules { margin-block-start: var(--space-4); }
 .personalization-legacy-copy { flex: 1 1 32ch; min-width: 0; }
-.personalization-legacy-copy h3 { margin: 0 0 var(--space-1); color: var(--graphite-base); font-size: var(--ui-font-control); }
+.personalization-legacy-copy h3 { margin: 0 0 var(--space-1); color: var(--graphite-base); font-size: .875rem; font-weight: 600; line-height: 1.4; }
 .personalization-legacy-preview {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -334,8 +334,24 @@
   padding-block-start: 0;
 }
 .settings-memory-header { display: flex; flex-wrap: wrap; gap: var(--space-3); justify-content: space-between; align-items: flex-start; }
-.settings-memory-header h2 { margin: 0; font-size: .875rem; font-weight: 600; }
-.settings-memory-header p { margin: var(--space-1) 0 0; color: var(--graphite-soft); font-size: var(--ui-font-caption); }
+.settings-memory-header h2 { margin: 0; color: var(--graphite-base); font-size: 13px; font-weight: 620; line-height: 1.4; }
+.settings-memory-header p { margin: 4px 0 0; color: var(--settings-help-color, var(--graphite-soft)); font-size: var(--settings-help-size, .75rem); font-weight: 400; line-height: 1.55; }
 .settings-user-memory .bot-memory-settings-card { border: 0; border-radius: 0; background: transparent; }
-.settings-user-memory .bot-memory-setting-row { padding-inline: 0; }
+.settings-content .settings-user-memory .bot-memory-setting-row { padding: 13px 0; border-radius: 0; background: transparent; }
+.settings-content .settings-user-memory .bot-memory-setting-row:hover { background: transparent; }
+.settings-content .settings-user-memory .bot-memory-setting-row > div > span {
+  display: block;
+  margin: 0;
+  color: var(--graphite-base);
+  font-size: .875rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.settings-content .settings-user-memory .bot-memory-setting-row .bot-drawer-note {
+  margin: 3px 0 0;
+  color: var(--settings-help-color, var(--graphite-soft));
+  font-size: var(--settings-help-size, .75rem);
+  font-weight: 400;
+  line-height: 1.55;
+}
 .settings-user-memory .bot-memory-section { padding-inline: 0; }

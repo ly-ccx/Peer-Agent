@@ -58,10 +58,14 @@
   font-size: var(--ui-font-control); font-weight: 500; line-height: 1;
 }
 .settings-content .frost-settings-group .general-setting-error { padding: 4px 0 6px; }
-.settings-content .frost-settings-group .ui-settings-row { padding-inline: 0; border-block-start: 0; }
+.settings-content .frost-settings-group .ui-settings-row { padding: 13px 0; min-block-size: 0; border-block-start: 0; }
 .settings-content .frost-settings-group .ui-editor-body { padding: 4px 0 6px; }
 .settings-content .general-setting-copy h3 { margin: 0; font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
+.settings-content .general-setting-copy h3 > label { display: block; font: inherit; color: inherit; cursor: pointer; }
+.settings-content .general-setting-copy > label { display: block; margin: 0; font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); cursor: pointer; }
 .settings-content .general-setting-copy p { margin: 3px 0 0; font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
+.settings-content .ui-settings-copy label { display: block; margin: 0; font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
+.settings-content .ui-settings-copy p { margin: 3px 0 0; font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
 .settings-content .general-language-select { width: 100%; min-width: 0; }
 .settings-content .input-prediction-settings .peer-switch { justify-self: end; }
 .settings-content .input-prediction-settings .ui-form-feedback { margin-top: var(--space-2); font-size: var(--settings-help-size); }
@@ -113,16 +117,18 @@
 .settings-content .appearance-settings-row { padding: 13px 0; min-height: 0; margin-inline: 0; border-radius: 0; background: transparent; }
 .settings-content .appearance-settings-row + .appearance-settings-row { border-top: 0; }
 .settings-content .appearance-settings-row:hover { background: transparent; }
-.settings-content .appearance-settings-row-title { font-size: .875rem; font-weight: 600; }
+.settings-content .appearance-settings-row-title { font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
 .settings-content .model-routing-card .frost-group-content { padding: 0; }
 .settings-content .remote-access-card { padding: 4px 20px 14px; }
 .settings-content .remote-access-enable, .settings-content .remote-access-section-title, .settings-content .remote-access-activity > h3 { padding: 14px 0 8px; margin: 0; background: transparent; border: 0; border-radius: 0; }
 .settings-content .remote-access-card h3 { font-size: 13px; font-weight: 620; color: var(--graphite-base); }
 .settings-content .remote-access-card p { font-size: var(--ui-font-control); line-height: 1.6; }
+.settings-content .remote-access-enable h3 { font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
+.settings-content .remote-access-enable p { margin: 3px 0 0; font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
 .settings-content .remote-access-gateway input { min-height: 38px; border-radius: var(--ui-radius-control); font-size: var(--ui-font-control); }
 .settings-content .llm-fallback-vision { padding: 13px 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
-.settings-content .llm-fallback-vision-copy strong { font-size: .875rem; font-weight: 500; }
-.settings-content .llm-fallback-vision-copy p { font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
+.settings-content .llm-fallback-vision-copy strong { display: block; font-size: .875rem; font-weight: 600; line-height: 1.4; color: var(--graphite-base); }
+.settings-content .llm-fallback-vision-copy :is(p, .llm-fallback-vision-help) { margin: 3px 0 0; font-size: var(--settings-help-size); font-weight: 400; line-height: 1.55; color: var(--settings-help-color); }
 @container settings (max-width: 760px) {
   .settings-content > * { padding: 24px 20px 28px; }
   .settings-content :is(.frost-settings-group, .security-section, .shortcut-group, .remote-access-card, .routing-section-block, .provider-detail, .archived-conversations-panel, .settings-user-memory) { padding-inline: 14px; }

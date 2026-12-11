@@ -568,12 +568,19 @@
 }
 
 .shortcuts-panel__header p,
-.shortcut-description span,
 .shortcut-feedback {
   margin: var(--space-1) 0 0;
   color: var(--graphite-soft);
   font-size: 0.78rem;
   line-height: 1.45;
+}
+
+.shortcut-description span {
+  margin: 3px 0 0;
+  color: var(--settings-help-color, var(--graphite-soft));
+  font-size: var(--settings-help-size, 0.75rem);
+  font-weight: 400;
+  line-height: 1.55;
 }
 
 .shortcut-header-actions,
@@ -637,8 +644,9 @@
 .shortcut-description strong,
 .shortcut-reference dt {
   color: var(--graphite-base);
-  font-size: 0.84rem;
+  font-size: 0.875rem;
   font-weight: 600;
+  line-height: 1.4;
 }
 
 .shortcut-controls { flex: none; }
