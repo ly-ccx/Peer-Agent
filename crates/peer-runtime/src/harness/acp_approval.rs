@@ -270,7 +270,7 @@ fn admit_acp_tool_scoped(
     workspace: &Path,
     request: &AcpPermission,
     permissions: AcpPermissions,
-    schema_dir: Option<&Path>,
+    schema_dir: Option<&ControlSchemaDirectory>,
     worker: bool,
 ) -> AcpAdmission {
     let tool = &request.tool;
@@ -793,8 +793,13 @@ fn protected_acp_path(path: &Path) -> bool {
     })
 }
 
+pub(super) struct ControlSchemaDirectory {
+    home: PathBuf,
+    directory: PathBuf,
+}
+
 /// Take the schema location from the host launch configuration, never an ACP frame.
-pub(super) fn antigravity_schema_dir(args: &[&str]) -> Option<PathBuf> {
+pub(super) fn antigravity_schema_dir(args: &[&str]) -> Option<ControlSchemaDirectory> {
     let home = std::env::home_dir()?.canonicalize().ok()?;
     let mut gemini = ".gemini";
     let mut data = "antigravity-cli";
@@ -824,13 +829,16 @@ pub(super) fn antigravity_schema_dir(args: &[&str]) -> Option<PathBuf> {
     {
         return None;
     }
-    Some(configured.join("mcp/peer_control"))
+    Some(ControlSchemaDirectory {
+        home,
+        directory: configured.join("mcp/peer_control"),
+    })
 }
 
 fn is_control_schema_read(
     workspace: &Path,
     tool: &Value,
-    schema_dir: &Path,
+    schema_dir: &ControlSchemaDirectory,
     projected: impl Fn(&str) -> bool,
 ) -> bool {
     if tool["kind"] != "read" || !tool["content"].as_array().is_none_or(Vec::is_empty) {
@@ -859,10 +867,10 @@ fn is_control_schema_read(
     {
         return false;
     }
-    let Ok(root) = schema_dir.canonicalize() else {
+    let Ok(root) = schema_dir.directory.canonicalize() else {
         return false;
     };
-    if root != schema_dir || !root.is_dir() {
+    if root != schema_dir.directory || !root.is_dir() {
         return false;
     }
     let locations = tool["locations"].as_array().into_iter().flatten();
@@ -879,7 +887,11 @@ fn is_control_schema_read(
         else {
             return false;
         };
-        let joined = workspace.join(path);
+        let joined = if let Some(home_relative) = path.strip_prefix("~/") {
+            schema_dir.home.join(home_relative)
+        } else {
+            workspace.join(path)
+        };
         let Ok(target) = joined.canonicalize() else {
             return false;
         };
@@ -1404,6 +1416,10 @@ mod tests {
         let workspace = root.join(".peer-agent/goal-plans/worktrees/plan/plan");
         let runtime = root.join(".gemini/antigravity-cli/mcp");
         let schema = runtime.join("peer_control");
+        let schema_dir = ControlSchemaDirectory {
+            home: root.clone(),
+            directory: schema.clone(),
+        };
         let other = runtime.join("other_server");
         for path in [&workspace, &schema, &other] {
             std::fs::create_dir_all(path).unwrap();
@@ -1430,7 +1446,14 @@ mod tests {
         assert!(is_control_schema_read(
             &workspace,
             &read(relative, &expected),
-            &schema,
+            &schema_dir,
+            projected
+        ));
+        let tilde = Path::new("~/.gemini/antigravity-cli/mcp/peer_control/matter_read.json");
+        assert!(is_control_schema_read(
+            &workspace,
+            &read(relative, tilde),
+            &schema_dir,
             projected
         ));
         assert!(is_control_schema_read(
@@ -1439,7 +1462,7 @@ mod tests {
                 &schema.join("instructions.md"),
                 &schema.join("instructions.md")
             ),
-            &schema,
+            &schema_dir,
             projected
         ));
         for path in [
@@ -1452,21 +1475,30 @@ mod tests {
             assert!(!is_control_schema_read(
                 &workspace,
                 &read(path, path),
-                &schema,
+                &schema_dir,
                 projected
             ));
         }
         assert!(!is_control_schema_read(
             &workspace,
             &read(relative, &credential),
-            &schema,
+            &schema_dir,
+            projected
+        ));
+        assert!(!is_control_schema_read(
+            &workspace,
+            &read(relative, Path::new("~/.gemini/oauth_creds.json")),
+            &schema_dir,
             projected
         ));
         for kind in ["edit", "write", "move", "delete", "execute", "search"] {
             let mut forged = read(relative, &expected);
             forged["kind"] = json!(kind);
             assert!(!is_control_schema_read(
-                &workspace, &forged, &schema, projected
+                &workspace,
+                &forged,
+                &schema_dir,
+                projected
             ));
         }
         let grant = RuntimePermissionTranslator::FullAccess.generic_acp();
