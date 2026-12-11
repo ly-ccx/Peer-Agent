@@ -132,7 +132,7 @@ impl MatterWrite<'_> {
 }
 
 /// Host evidence used when reclaiming an expired execution lease.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunLeaseExpiry {
     Live,
     Unstarted,
