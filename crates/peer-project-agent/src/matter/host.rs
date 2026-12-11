@@ -58,11 +58,19 @@ fn classify_expired_lease(home: &Path, plan: &Value, meta: &Value) -> RunLeaseEx
         origin["workerRuntimeSelection"]["binding"]["kind"].as_str(),
         Some("codex" | "claude_code" | "acp")
     );
+    let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
+    let admission = &origin["runtimeAdmission"];
+    let admitted = !admission.is_null() && admission["epoch"].as_u64().is_none_or(|at| at == epoch);
+    let external_session = (meta["externalSessionRef"].is_string()
+        || meta["externalSessionAlive"] == true)
+        && meta["externalSessionEpoch"]
+            .as_u64()
+            .or_else(|| meta["epoch"].as_u64())
+            .is_none_or(|at| at == epoch);
     let mut unstarted = external
         && origin["runtimeOutcome"] != "unknown"
-        && origin["runtimeAdmission"].is_null()
-        && meta["externalSessionRef"].is_null()
-        && meta["externalSessionAlive"] != true
+        && !admitted
+        && !external_session
         && meta["unknownOutcome"] != true;
     if let Some(host_plan) = crate::host_resource_plan_from_plan(plan) {
         let resources = home.join("project-runtime/execution-resources.sqlite");
@@ -102,6 +110,39 @@ fn classify_expired_lease(home: &Path, plan: &Value, meta: &Value) -> RunLeaseEx
     } else {
         RunLeaseExpiry::Interrupted
     }
+}
+
+#[cfg(test)]
+#[test]
+fn expiry_classifies_transport_evidence_for_the_current_follow_up_epoch() {
+    let home = tempfile::tempdir().unwrap();
+    let mut plan = json!({
+        "planId":"plan",
+        "delegationOrigin":{
+            "sessionId":"session","workspaceId":"scope","followUpEpoch":1,
+            "workerRuntimeSelection":{"binding":{"kind":"acp"}},
+            "runtimeAdmission":{"epoch":0}
+        },
+    });
+    let mut meta = json!({
+        "epoch":1,"externalSessionEpoch":0,
+        "externalSessionRef":"resumable","externalSessionAlive":false,
+    });
+    assert_eq!(
+        classify_expired_lease(home.path(), &plan, &meta),
+        RunLeaseExpiry::Unstarted
+    );
+    plan["delegationOrigin"]["runtimeAdmission"]["epoch"] = json!(1);
+    assert_eq!(
+        classify_expired_lease(home.path(), &plan, &meta),
+        RunLeaseExpiry::Interrupted
+    );
+    plan["delegationOrigin"]["runtimeAdmission"] = Value::Null;
+    meta["externalSessionEpoch"] = json!(1);
+    assert_eq!(
+        classify_expired_lease(home.path(), &plan, &meta),
+        RunLeaseExpiry::Interrupted
+    );
 }
 
 fn run_wait(doc: &Value, human: Option<&Value>, runs: &[Value]) -> Option<Waiting> {

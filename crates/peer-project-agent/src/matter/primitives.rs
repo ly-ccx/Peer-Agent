@@ -2612,6 +2612,12 @@ pub(crate) fn admit_external_run(
             service
                 .store
                 .acquire_worker_run_lease(scope, matter_id, run_id, epoch, now_ms())?;
+        if meta["externalSessionEpoch"].is_null()
+            && (meta["externalSessionRef"].is_string() || meta["externalSessionAlive"] == true)
+        {
+            // Keep the provenance of the resumable session when starting a new episode.
+            meta["externalSessionEpoch"] = json!(meta["epoch"].as_u64().unwrap_or_default());
+        }
         meta["epoch"] = json!(epoch);
         if let Err(error) = write_binding(&mut meta, Some(lease.fencing_token)) {
             let _ = service
@@ -2701,6 +2707,7 @@ pub(crate) fn remember_external_session(
     let service = MatterService::new(home);
     let mut meta = service.meta(matter_id, run_id);
     meta["externalSessionRef"] = json!(session_ref);
+    meta["externalSessionEpoch"] = json!(meta["epoch"].as_u64().unwrap_or_default());
     meta["externalSessionAlive"] = json!(true);
     MatterFiles::new(home)
         .write_run_meta(matter_id, run_id, &meta.to_string())
