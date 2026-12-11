@@ -255,43 +255,185 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin-top: 8px;
-}
-
-.quota-offline-list > p,
-.quota-offline-panel p {
-  margin: 0;
+  margin-top: 10px;
 }
 
 .quota-offline-list > p {
+  margin: 0;
+  padding: 0 4px 2px;
   color: var(--graphite-fade);
   font-size: 11px;
   font-weight: 600;
 }
 
-.quota-offline-row,
-.quota-offline-panel {
+.quota-offline-list .quota-offline-row {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
   border: 0;
   border-radius: var(--ui-radius-control-compact);
   background: transparent;
-  color: var(--graphite-soft);
+  color: var(--graphite-base);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
   text-align: start;
+  cursor: pointer;
+}
+
+.quota-offline-list .quota-offline-row:hover {
+  background: var(--chrome-hover);
+}
+
+.usage-quota-modal .quota-offline-list button.quota-offline-row:focus-visible,
+.usage-settings .quota-offline-list button.quota-offline-row:focus-visible,
+.quota-offline-list button.quota-offline-row:focus-visible {
+  outline: var(--ui-focus-width) solid oklch(from var(--ui-focus-color) l 0 h);
+  outline-offset: -2px;
+  box-shadow: none;
+}
+
+.quota-offline-row > small {
+  margin-inline-start: auto;
+  color: var(--graphite-soft);
+  font-size: 11.5px;
+  font-weight: 400;
+  white-space: nowrap;
 }
 
 .quota-offline-panel {
-  flex-direction: column;
-  align-items: flex-start;
-  padding: 8px 0 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: var(--ui-radius-inset);
+  background: var(--usage-card, var(--paper-sunken));
+  color: var(--graphite-base);
+  text-align: start;
 }
 
-.quota-offline-panel button {
+.quota-offline-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.quota-offline-identity > .quota-brand-badge {
+  margin-top: 1px;
+}
+
+.quota-offline-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.quota-offline-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quota-offline-name {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--graphite-base);
+}
+
+.quota-offline-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--graphite-soft);
+}
+
+.quota-offline-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: var(--ui-radius-circle);
+  background: var(--state-warning);
+}
+
+.quota-offline-status[data-tone='muted'] .quota-offline-dot {
+  background: var(--graphite-fade);
+}
+
+.quota-offline-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--graphite-soft);
+}
+
+.quota-offline-panel .quota-offline-retry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 12px;
   border: 0;
   border-radius: var(--ui-radius-control-compact);
-  background: var(--chrome-hover);
+  background: var(--paper-raised);
   color: var(--graphite-base);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.quota-offline-panel .quota-offline-retry:hover {
+  background: var(--chrome-hover);
+}
+
+[data-theme="dark"] .quota-offline-panel .quota-offline-retry {
+  background: color-mix(in srgb, var(--graphite-base) 10%, transparent);
+}
+
+[data-theme="dark"] .quota-offline-panel .quota-offline-retry:hover {
+  background: var(--chrome-hover);
+}
+
+.quota-offline-panel .quota-offline-retry[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.usage-quota-modal .quota-offline-panel button.quota-offline-retry:focus-visible,
+.usage-settings .quota-offline-panel button.quota-offline-retry:focus-visible,
+.quota-offline-panel button.quota-offline-retry:focus-visible {
+  outline: var(--ui-focus-width) solid oklch(from var(--ui-focus-color) l 0 h);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+@media (max-width: 480px) {
+  .quota-offline-panel {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
 }
 
 .usage-channel-section {

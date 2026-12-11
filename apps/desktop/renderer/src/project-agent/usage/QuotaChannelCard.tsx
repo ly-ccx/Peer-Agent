@@ -72,3 +72,44 @@ export function QuotaChannelGrid({ cards, expandedId, onSelect, t, locale }: {
     })}
   </div>;
 }
+
+function offlineStatusTone(refreshFailure: string | undefined): 'muted' | 'warn' {
+  if (!refreshFailure || /not_logged_in|signed_out|auth_required/i.test(refreshFailure)) {
+    return 'muted';
+  }
+  return 'warn';
+}
+
+export function QuotaOfflinePanel({ card, summary, loading, onRetry, t }: {
+  readonly card: QuotaChannelCardModel;
+  readonly summary: string;
+  readonly loading: boolean;
+  readonly onRetry: () => void;
+  readonly t: I18nRuntime['t'];
+}) {
+  const statusTone = offlineStatusTone(card.refreshFailure);
+  return <div className="quota-offline-panel" role="status" data-channel-id={card.channelId} data-freshness={card.freshness}>
+    <div className="quota-offline-identity">
+      <QuotaChannelBrandIcon channelId={card.channelId} providerName={card.name} />
+      <div className="quota-offline-copy">
+        <div className="quota-offline-title">
+          <strong className="quota-offline-name">{card.name}</strong>
+          <span className="quota-offline-status" data-tone={statusTone}>
+            <span className="quota-offline-dot" aria-hidden="true" />
+            <span>{summary}</span>
+          </span>
+        </div>
+        <p className="quota-offline-hint">{t('projectAgent.usageQuota.offlineHint')}</p>
+      </div>
+    </div>
+    <button
+      type="button"
+      className="quota-offline-retry"
+      aria-disabled={loading}
+      onClick={() => { if (!loading) onRetry(); }}
+    >
+      <PeerIcon name="refresh" size={12} />
+      <span>{t(loading ? 'projectAgent.usageQuota.checkingAgain' : 'projectAgent.usageQuota.checkAgain')}</span>
+    </button>
+  </div>;
+}

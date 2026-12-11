@@ -5,7 +5,7 @@ import { Overlay } from '../../app/components/Overlay';
 import { PeerIcon, type PeerIconName } from '../../ui/icons/PeerIcon';
 import { readLocalUsageLogsOptIn, useLocalUsageLogsOptIn, writeLocalUsageLogsOptIn } from '../../settings/unifiedUsage';
 import { UsageActivityChart, type UsageMetric } from './UsageActivityChart';
-import { QuotaChannelGrid } from './QuotaChannelCard';
+import { QuotaChannelGrid, QuotaOfflinePanel } from './QuotaChannelCard';
 import { QuotaChannelBrandIcon } from './QuotaChannelBrandIcon';
 import { groupQuotaEntriesByChannel, presentQuotaChannel } from './groupQuotaEntriesByChannel';
 import {
@@ -214,7 +214,7 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
                 <span className="usage-quota-nav-value" data-tone={card.tone}>{view.metricText}</span>
               </button>;
             })}
-            {offlineCards.length > 0 && <p>{isZh ? '本机引擎' : 'Local engines'}</p>}
+            {offlineCards.length > 0 && <p>{t('projectAgent.usageQuota.localEngines')}</p>}
             {offlineCards.map(card => {
               const view = presentQuotaChannel(card, t, locale, now, false);
               return <button key={card.id} className="usage-quota-nav-row" type="button" data-tone={card.tone}
@@ -266,11 +266,13 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
             {activeCards.length > 0 && (selection === 'overview' || (selectedCard && selectedCard.freshness !== 'unavailable')) && <QuotaChannelGrid
               cards={activeCards} expandedId={selectedCard?.freshness === 'unavailable' ? undefined : selectedCard?.id}
               onSelect={id => setSelection(`channel:${id}`)} t={t} locale={locale} />}
-            {selectedCard?.freshness === 'unavailable' && <div className="quota-offline-panel" role="status">
-              <QuotaChannelBrandIcon channelId={selectedCard.channelId} providerName={selectedCard.name} />
-              <p>{presentQuotaChannel(selectedCard, t, locale, now, true).summary}</p>
-              <button type="button" onClick={() => { if (!loading) refresh(); }}>{isZh ? '重新检测' : 'Check again'}</button>
-            </div>}
+            {selectedCard?.freshness === 'unavailable' && <QuotaOfflinePanel
+              card={selectedCard}
+              summary={presentQuotaChannel(selectedCard, t, locale, now, true).summary}
+              loading={loading}
+              onRetry={refresh}
+              t={t}
+            />}
             {projection.state === 'loading' && cards.length === 0 && <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.loadingQuotas')}</p>}
             {projection.state === 'empty' && !loading && failures.length === 0 && <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.emptyQuotas')}</p>}
             {projection.state === 'refresh_failed' && cards.length === 0 && <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.stale')}</p>}
@@ -308,7 +310,11 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
             ].filter(Boolean).join(' · ')}</p>}
           </div>
           {selectedCard && !selectedCard.activitySource
-            ? <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.noChannelLedger')}</p>
+            ? <div className="usage-quota-ledger-empty" role="status">
+              <PeerIcon name="usageChart" size={16} />
+              <strong>{t('projectAgent.usageQuota.noChannelLedger')}</strong>
+              <p>{t('projectAgent.usageQuota.noChannelLedgerHint')}</p>
+            </div>
             : <UsageActivityChart key={`${selection}/${period}/${logs.join(',')}`} i18n={i18n} locale={locale} metric={metric} onMetricChange={setMetric} days={daily}
               totals={totals} sources={chartSources} names={names} methodology={methodology}
               loading={localLoading} unavailable={localUnavailable} periodLabel={rangeLabel} />}
