@@ -54,11 +54,24 @@ impl MatterRead<'_> {
     /// boolean, never expose another workspace's Plan or worker identity.
     pub fn binding_fenced(&self, key: &str) -> MatterStoreResult<bool> {
         self.require_fences()?;
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM managed_worktrees t JOIN worker_fences f USING(worktree_id)
-        WHERE f.fenced=1 AND (t.binding_key=?1 OR json_extract(t.binding_key,'$.path')=json_extract(?1,'$.path')
-        OR json_extract(t.binding_key,'$.directory')=json_extract(?1,'$.directory')
-        OR (json_extract(t.binding_key,'$.common')=json_extract(?1,'$.common') AND json_extract(t.binding_key,'$.branch')=json_extract(?1,'$.branch'))))",
-        [key],|r|r.get(0))?)
+        Ok(self.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM managed_worktrees t JOIN worker_fences f USING(worktree_id)
+                WHERE f.fenced=1 AND (
+                    t.binding_key=?1
+                    OR (length(COALESCE(json_extract(?1,'$.path'),''))>0
+                        AND json_extract(t.binding_key,'$.path')=json_extract(?1,'$.path'))
+                    OR (length(COALESCE(json_extract(?1,'$.directory'),''))>0
+                        AND json_extract(t.binding_key,'$.directory')=json_extract(?1,'$.directory'))
+                    OR (length(COALESCE(json_extract(?1,'$.common'),''))>0
+                        AND length(COALESCE(json_extract(?1,'$.branch'),''))>0
+                        AND json_extract(t.binding_key,'$.common')=json_extract(?1,'$.common')
+                        AND json_extract(t.binding_key,'$.branch')=json_extract(?1,'$.branch'))
+                )
+            )",
+            [key],
+            |r| r.get(0),
+        )?)
     }
     /// A committed dispatch reservation is the start of the durable effect.
     /// Do not release its control ticket if dispatch fails later.
@@ -320,6 +333,54 @@ mod tests {
             ));
         }
     }
+    #[test]
+    fn adr160_binding_fence_requires_nonempty_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = MatterStore::new(dir.path()).connect(true).unwrap().unwrap();
+        let tx = fixture(&db);
+        let empty = json!({"path":"","directory":"","common":"","branch":""});
+        for (id, key) in [
+            ("empty", empty.clone()),
+            ("detached", json!({"common":"repo","branch":""})),
+            ("unbound", json!({"common":"","branch":"topic"})),
+            (
+                "bound",
+                json!({"path":"/tree","directory":"dev:ino","common":"repo","branch":"topic"}),
+            ),
+        ] {
+            tx.index_worktree(&key.to_string(), id, id).unwrap();
+            let worker = WorkerKey {
+                session_id: id.into(),
+                run_id: id.into(),
+                generation: "generation".into(),
+                attempt_id: "attempt".into(),
+                follow_up_epoch: 0,
+                worktree_id: Some(id.into()),
+            };
+            tx.transition_worker(&worker, 1, Stop::Abandon("unconfirmed"))
+                .unwrap();
+        }
+        for key in [
+            json!({"path":""}),
+            json!({"directory":""}),
+            json!({"path":"/other","common":"","branch":""}),
+            json!({"path":"/other","common":"","branch":"topic"}),
+            json!({"path":"/other","common":"repo","branch":""}),
+            json!({"common":"repo","branch":"other"}),
+            json!({"common":"other","branch":"topic"}),
+        ] {
+            assert!(!tx.binding_fenced(&key.to_string()).unwrap(), "{key}");
+        }
+        for key in [
+            empty, // Exact binding identity remains authoritative.
+            json!({"path":"/tree"}),
+            json!({"directory":"dev:ino"}),
+            json!({"common":"repo","branch":"topic"}),
+        ] {
+            assert!(tx.binding_fenced(&key.to_string()).unwrap(), "{key}");
+        }
+    }
+
     #[test]
     fn adr160_fence_cas_lease_restart_and_ref_scope() {
         let dir = tempfile::tempdir().unwrap();

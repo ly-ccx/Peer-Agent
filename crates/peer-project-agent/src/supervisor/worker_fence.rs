@@ -76,9 +76,17 @@ fn worker_key(plan: &Value, tree: Option<String>) -> Result<WorkerKey, ProjectEr
     let generation = required(&origin["executionGeneration"])?;
     let admission = &origin["runtimeAdmission"];
     let attempt = if admission["generation"] == generation && admission["epoch"] == epoch {
-        required(&admission["identity"]["attemptId"])?
+        required(&admission["identity"]["attemptId"])?.to_owned()
+    } else if let Some(initial) = origin["initialAttemptId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        initial.to_owned()
+    } else if session_execution_ended(plan) {
+        // Older completed Plans predate attempt IDs. Only project a historical identity.
+        format!("legacy:{generation}:{epoch}")
     } else {
-        required(&origin["initialAttemptId"])?
+        return Err(ProjectError::code("OUTCOME_UNKNOWN"));
     };
     Ok(WorkerKey {
         session_id: session.into(),
@@ -87,7 +95,7 @@ fn worker_key(plan: &Value, tree: Option<String>) -> Result<WorkerKey, ProjectEr
         } else {
             format!("{session}-{epoch}-{attempt}")
         },
-        attempt_id: attempt.into(),
+        attempt_id: attempt,
         follow_up_epoch: epoch,
         generation: generation.into(),
         worktree_id: tree,
@@ -385,6 +393,64 @@ fn mark_cancelled(plan: &mut Value) {
     plan["delegationOrigin"]["cancellation"]["completedAt"] = json!(now_iso());
     plan["runner"]["status"] = json!("cancelled");
     plan["runner"]["blockedReason"] = Value::Null;
+}
+
+#[cfg(test)]
+#[test]
+fn adr160_legacy_worker_is_visible_only_after_execution_ends() {
+    use super::isolation_tests::{Fixture, init};
+    let f = Fixture::new();
+    init(f.workspace.path());
+    let sup = f.host.supervisor();
+    let (summary, mut plan) = f.spawn("worktree", None, None);
+    let origin = plan["delegationOrigin"].as_object_mut().unwrap();
+    origin.remove("initialAttemptId");
+    origin.remove("runtimeAdmission");
+    origin.insert("phase".into(), json!("running"));
+    plan["status"] = json!("executing");
+    plan["runner"]["status"] = json!("running");
+    assert!(!session_execution_ended(&plan));
+    assert_eq!(worker_key(&plan, None).unwrap_err().code, "OUTCOME_UNKNOWN");
+    assert_eq!(sup.worker_view(&plan).unwrap_err().code, "OUTCOME_UNKNOWN");
+
+    plan["delegationOrigin"]["phase"] = json!("completed");
+    plan["status"] = json!("completed");
+    plan["runner"]["status"] = json!("completed");
+    assert!(session_execution_ended(&plan));
+    sup.save_plan_json(&plan).unwrap();
+    let view = sup.worker_view(&plan).unwrap();
+    let generation = plan["delegationOrigin"]["executionGeneration"]
+        .as_str()
+        .unwrap();
+    assert_eq!(view["sessionId"], summary.session_id);
+    assert_eq!(view["attemptId"], format!("legacy:{generation}:0"));
+    assert_eq!(view["disposition"], "settled");
+    assert_eq!(view["fenced"], false);
+    for method in [
+        "project.worker.list",
+        "project.worktree.list",
+        "project.worktree.ps",
+    ] {
+        let rows = sup
+            .owner_workbench(&sup.data_home, &f.scope, 1, method, &json!({}))
+            .unwrap();
+        let row = &rows["items"][0];
+        let worker = if method == "project.worker.list" {
+            row
+        } else {
+            &row["workers"][0]
+        };
+        assert_eq!(worker, &view, "{method}");
+    }
+
+    let origin = &mut plan["delegationOrigin"];
+    origin["initialAttemptId"] = json!("initial");
+    origin["runtimeAdmission"] =
+        json!({"generation":"stale","epoch":0,"identity":{"attemptId":"old"}});
+    assert_eq!(worker_key(&plan, None).unwrap().attempt_id, "initial");
+    plan["delegationOrigin"]["runtimeAdmission"] =
+        json!({"generation":view["generation"],"epoch":0,"identity":{}});
+    assert_eq!(worker_key(&plan, None).unwrap_err().code, "OUTCOME_UNKNOWN");
 }
 
 #[cfg(all(
