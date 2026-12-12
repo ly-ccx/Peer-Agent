@@ -3,7 +3,6 @@
 import hashlib
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tomllib
@@ -185,10 +184,18 @@ def main(out, update):
         edges = []
         for n in meta["resolve"]["nodes"]:
             deps = {ids[i] for i in n["dependencies"]}
-            if ids[n["id"]].startswith("pkg:cargo:webview2-com-sys@"):
+            if ids[n["id"]].startswith("pkg:cargo/webview2-com-sys@"):
                 deps.add(SDK)
                 edges.append({"ref": SDK, "dependsOn": []})
             edges.append({"ref": ids[n["id"]], "dependsOn": sorted(deps)})
+        declared = {c["bom-ref"] for c in components} | {root["bom-ref"]}
+        if (
+            len(declared) != len(components) + 1
+            or {e["ref"] for e in edges} != declared
+        ):
+            raise ValueError("missing or duplicate component in dependency graph")
+        if any(d not in declared for edge in edges for d in edge["dependsOn"]):
+            raise ValueError("dangling component reference")
         bom = {
             "bomFormat": "CycloneDX",
             "specVersion": "1.5",
