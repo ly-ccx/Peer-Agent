@@ -63,7 +63,7 @@ fn reusable_workspace(plan: &Value) -> bool {
     }
     !matches!(
         plan["deliveryHandoff"]["status"].as_str(),
-        Some("merged" | "delivered" | "reconciling")
+        Some("merged" | "delivered" | "published_branch" | "closed_external" | "reconciling")
     ) && plan["worktreeCleanup"]["status"] != "cleaned"
         && plan["worktreeOperation"].is_null()
         && worktree::verify_binding(&plan["deliveryBinding"])

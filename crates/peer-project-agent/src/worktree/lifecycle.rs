@@ -1,6 +1,7 @@
 //! Git-side observation and mutation. The supervisor owns authorization and
 //! persists each operation before invoking this module.
 use super::*;
+pub(crate) mod targets;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +25,8 @@ pub(crate) struct DeliverySnapshot {
 pub(crate) struct CleanupIntent {
     pub task_head: String,
     pub discard: bool,
+    #[serde(default)]
+    pub allow_ignored: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_target: Option<CleanupTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,6 +550,7 @@ impl GoalWorktreeAdapter {
         }
         Ok(branch_tip(handle).map(|task_head| CleanupIntent {
             task_head,
+            allow_ignored: false,
             discard,
             force_target: None,
             matter_target: None,
@@ -648,6 +652,7 @@ impl GoalWorktreeAdapter {
         };
         Ok(CleanupIntent {
             task_head,
+            allow_ignored: false,
             discard: true,
             force_target: force.then(|| target.clone()),
             matter_target: retire_branch.map(|_| target),
@@ -767,7 +772,7 @@ impl GoalWorktreeAdapter {
         }
         if !missing
             && (!verify_handle_for_cleanup(handle, &common)
-                || !force && !clean(&handle.worktree_path, true)?)
+                || !force && !clean(&handle.worktree_path, !intent.allow_ignored)?)
         {
             return Ok(false);
         }

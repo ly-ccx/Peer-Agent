@@ -34,7 +34,9 @@ export function mergeConversationCards(messages: readonly BotChatMessage[], card
     // Recovery belongs to its persisted attempt in the paged timeline. An open
     // historical failure is not a new failure of the latest successful reply.
     if (isReplyAttemptCard(card)) continue;
-    if (attached.has(String(card.cardId)) || card.resolvedState === 'resolved' || (card.refs as { replyMessageId?: string } | undefined)?.replyMessageId) continue;
+    const status = (card.handoff as { status?: string } | undefined)?.status;
+    const deliveryReceipt = status === 'published_branch' || status === 'closed_external';
+    if (attached.has(String(card.cardId)) || (card.resolvedState === 'resolved' && !deliveryReceipt) || (card.refs as { replyMessageId?: string } | undefined)?.replyMessageId) continue;
     const message = normalizeBotMessage({ id: card.cardId, kind: 'system_card', role: 'assistant', content: '', cards: [card] });
     if (message) result.push(message);
   }

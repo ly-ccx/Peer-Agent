@@ -282,6 +282,7 @@ impl TaskCommit {
                 return Err(HostError("worktree_git_candidate_unavailable"));
             }
             let environment = GitEnvironment {
+                publish: false,
                 index: Some(&private),
                 object_overlay: Some((&private_objects, &shared_objects)),
             };

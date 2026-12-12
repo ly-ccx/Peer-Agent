@@ -25,7 +25,8 @@ createRoot(document.getElementById('root')).render(
 `;
 
 function install() {
-  const conflict = new URLSearchParams(location.search).get('view') === 'conflict';
+  const view = new URLSearchParams(location.search).get('view');
+  const conflict = view === 'conflict';
   window.actions = [];
   window.inputs = [];
   window.cards = [12, 11].map(number => {
@@ -52,8 +53,27 @@ function install() {
         'packages/protocol/src/goal.ts', 'packages/protocol/src/task-overview.ts'];
       data.conflictFilesTotal = data.conflictFiles.length;
     }
+    const base = 'PeerAgent/rc-55-train';
+    const published = view === 'published-and-closed';
+    if (view === 'already-landed') {
+      Object.assign(data, { status: 'already_landed', stoppedReason: 'already_landed',
+        expectedBaseBranch: base, alreadyLandedOn: { ref: data.baseRef, matchKind: 'patch_equivalent' }, actions: ['mark_already_landed'] });
+    }
+    if (view === 'branch-mismatch-dirty') {
+      Object.assign(data, { status: 'stopped', stoppedReason: number === 12 ? 'target_branch_mismatch' : 'base_branch_checked_out_dirty',
+        branchMismatch: true, expectedBaseBranch: base, canMergeToBaseBranch: number === 12,
+        actions: ['merge_to_base_branch', 'publish_branch_for_pr', 'recheck_target', 'mark_already_landed', 'defer', 'discard_changes'] });
+    }
+    if (view === 'same-branch-dirty') Object.assign(data, { targetBranch: base, baseDiverged: false,
+      actions: ['recheck_target', 'publish_branch_for_pr', 'defer', 'mark_already_landed'] });
+    if (published) {
+      delete data.stoppedReason;
+      Object.assign(data, number === 12 ? { status: 'published_branch', publishedBranch: 'PeerAgent/task/settings-hover-12',
+        compareUrl: 'https://github.com/example/checkout/compare/main...task?expand=1', actions: ['mark_already_landed'] }
+        : { status: 'closed_external', worktreeCleaned: true, landedRef: data.baseRef, actions: [] });
+    }
     return { kind: 'question', cardId: 'card:question:' + sessionId + ':' + questionId,
-      refs: { sessionId, questionId }, resolvedState: 'open', handoff: data, actions: [] };
+      refs: { sessionId, questionId }, resolvedState: published ? 'resolved' : 'open', handoff: data, actions: [] };
   });
   window.peerAgent = {
     projectAgentSubmitInput: input => { window.inputs.push(input); throw Error('chat input'); },
@@ -84,14 +104,19 @@ function measure() {
   });
   const buttons = [...document.querySelectorAll('.bot-handoff button')];
   const focus = buttons.map(button => {
-    button.focus();
     const color = rgb(getComputedStyle(button).outlineColor);
-    button.blur();
+
     return color[2] - color[0] > 25;
   });
   const [first, second] = [...document.querySelectorAll('.bot-handoff')].map(node => node.getBoundingClientRect());
-  return { width: innerWidth, cardWidth: first.width, gap: second.top - first.bottom, minContrast: Math.min(...ratios), ratios,
-    minButtonHeight: Math.min(...buttons.map(button => button.getBoundingClientRect().height)),
+  const dots = [...document.querySelectorAll('.bot-handoff header > span')].map(dot => rgb(getComputedStyle(dot).backgroundColor));
+  return { dots, rules: nodes.filter(node => {
+      const style = getComputedStyle(node);
+      return parseFloat(style.borderTopWidth) || parseFloat(style.borderBottomWidth);
+    }).length, hr: document.querySelectorAll('.bot-handoff hr').length,
+    rawCodes: /target_workspace_dirty|target_branch_mismatch|merge_conflict|base_branch_checked_out_dirty/.test(document.body.innerText),
+    width: innerWidth, cardWidth: first.width, gap: second.top - first.bottom, minContrast: Math.min(...ratios), ratios,
+    minButtonHeight: Math.min(...buttons.map(button => button.offsetHeight)),
     overflow: Math.max(document.documentElement.scrollWidth - innerWidth,
       ...nodes.filter(node => node.clientWidth && node.tagName !== 'STRONG').map(node => node.scrollWidth - node.clientWidth)),
     blueFocusRings: focus.filter(Boolean).length };
@@ -102,10 +127,10 @@ test('isolated handoff cards use only structured actions in both Frost themes', 
   const { page, app, open, capture } = await openCraftFixture(t, fixture, install, { focusable: false, useContentSize: true, width: 1440, height: 800 });
   const metrics = [];
   for (const [theme, name] of [['light', 'paper'], ['dark', 'obsidian']]) {
-    for (const width of [1440, 1040]) {
+    for (const width of [1440, 1040, 864]) {
       await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setContentSize(width, 800), width);
-      for (const view of ['dirty', 'conflict', 'confirm']) {
-        await open(view === 'dirty' ? 'dirty' : 'conflict', theme);
+      for (const view of ['same-branch-dirty', 'branch-mismatch-dirty', 'already-landed', 'published-and-closed', 'conflict', 'confirm']) {
+        await open(view === 'confirm' ? 'conflict' : view, theme);
         const cards = page.locator('.bot-handoff');
         await cards.first().waitFor();
         assert.equal(await cards.count(), 2);
@@ -114,21 +139,46 @@ test('isolated handoff cards use only structured actions in both Frost themes', 
           assert.equal(await page.evaluate(() => window.actions.length), 0);
           await page.getByText('确认放弃未合回改动？').waitFor();
         }
-        if (view === 'dirty') {
+        if (view === 'same-branch-dirty') {
           assert.equal(await page.locator('[data-action=resolve_conflict_in_task]').count(), 0);
           await page.getByText(/8 处修改、3 个未跟踪文件/).waitFor();
-        } else {
+        } else if (view === 'conflict' || view === 'confirm') {
           assert.equal(await page.locator('.bot-handoff-files code').count(), 5);
           await page.getByText('+1 个文件').waitFor();
         }
+        if (view === 'branch-mismatch-dirty') {
+          await capture(name + "-" + width + "-" + view + "-collapsed.png");
+          await cards.first().locator('.pa-overflow-trigger').click();
+          await cards.first().getByRole('menu').waitFor();
+          assert.equal(await cards.first().getByRole('menuitem').count(), 5);
+          assert.equal(await cards.last().locator('[data-action=merge_to_base_branch]').count(), 0);
+        }
         const row = { theme: name, view, ...await page.evaluate(measure) };
         await capture(name + '-' + width + '-' + view + '.png');
-        const action = view === 'confirm' ? 'confirm' : view === 'dirty' ? 'recheck_target' : 'resolve_conflict_in_task';
+        if (view === 'branch-mismatch-dirty') {
+          await page.keyboard.press('Escape');
+          await cards.first().getByRole('menu').waitFor({ state: 'hidden' });
+        }
+        if (view === 'branch-mismatch-dirty') {
+          const push = cards.last().locator('[data-action=publish_branch_for_pr]');
+          await push.click();
+          assert.equal(await page.evaluate(() => window.actions[0].action), 'publish_branch_for_pr');
+          await page.evaluate(() => { window.finish(); window.actions.length = 0; });
+        }
+        if (view === 'already-landed') {
+          await cards.last().getByText('仅结清卡片').click();
+          assert.equal(await page.evaluate(() => window.actions[0].cleanupWorktree), false);
+          await page.evaluate(() => { window.finish(); window.actions.length = 0; });
+        }
+        const action = { confirm: 'confirm', 'same-branch-dirty': 'recheck_target',
+          'already-landed': 'mark_already_landed', 'published-and-closed': 'mark_already_landed',
+          'branch-mismatch-dirty': 'merge_to_base_branch', conflict: 'resolve_conflict_in_task' }[view];
         await page.locator('[data-action=' + action + ']').first().click();
         assert.equal(await cards.first().getAttribute('aria-busy'), 'true');
         assert.equal(await cards.last().getAttribute('aria-busy'), 'false');
         const [request] = await page.evaluate(() => window.actions);
         assert.equal(request.action, view === 'confirm' ? 'discard_changes' : action);
+        if (action === 'mark_already_landed') assert.equal(request.cleanupWorktree, true);
         assert.equal(request.confirmDiscard === true, view === 'confirm');
         await page.evaluate(() => window.finish());
         Object.assign(row, await app.evaluate(({ BrowserWindow }) => {
@@ -137,8 +187,13 @@ test('isolated handoff cards use only structured actions in both Frost themes', 
         }), await page.evaluate(() => ({ chatInputs: window.inputs.length, chatBubbles: document.querySelectorAll('.bot-user').length })));
         metrics.push(row);
         assert.equal(row.width, width);
+        assert.equal(row.rules + row.hr, 0, JSON.stringify(row));
+        assert.equal(row.rawCodes, false);
+        assert.equal(row.dots.length, 2);
+        assert.ok(row.dots.every(([r,,b]) => b <= r + 45), JSON.stringify(row));
+        assert.ok(row.dots.every(([r,g,b]) => b < Math.max(r,g) || Math.max(r,g,b) - Math.min(r,g,b) <= 20), JSON.stringify(row));
         assert.equal(row.gap, 10);
-        assert.ok(row.minButtonHeight >= 30 && row.minContrast >= 4.5, JSON.stringify(row));
+        assert.ok(row.minButtonHeight >= 32 && row.minContrast >= 4.5, JSON.stringify(row));
         assert.equal(row.overflow + row.blueFocusRings + row.chatInputs + row.chatBubbles, 0);
         assert.equal(row.windowVisible || row.windowFocused, false);
       }

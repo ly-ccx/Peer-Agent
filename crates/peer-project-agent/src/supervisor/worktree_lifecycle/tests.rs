@@ -6,6 +6,14 @@ use crate::{
 use peer_protocol::LocalAccessLevel;
 use peer_store::{ApprovalStore, ExecutionResourceStore, PolicyStore};
 
+// A named baseline that still targets this checkout even after the local tip advances.
+fn frozen_remote(repo: &Path) -> String {
+    let branch = git(repo, &["branch", "--show-current"]);
+    let reference = format!("refs/remotes/origin/{branch}");
+    git(repo, &["update-ref", &reference, "HEAD"]);
+    reference
+}
+
 fn reviewed(f: &Fixture, plan: &mut Value) {
     let supervisor = f.host.supervisor();
     // Exercise the real criterion Evidence register and diff artifact path.
@@ -156,11 +164,11 @@ fn adr144_handoff_conflict_restores_main_and_retains_worktree() {
     let f = Fixture::new();
     let repo = f.workspace.path();
     init(repo);
-    git(repo, &["branch", "baseline"]);
+    let baseline = frozen_remote(repo);
     fs::write(repo.join("file"), "target").unwrap();
     git(repo, &["add", "file"]);
     let before = commit(repo, "target");
-    let (summary, mut plan) = f.spawn("auto", None, Some("baseline"));
+    let (summary, mut plan) = f.spawn("auto", None, Some(&baseline));
     assert_eq!(plan["deliveryBinding"]["expectedTargetTip"], before);
     let incoming = worker_commit(&plan);
     reviewed(&f, &mut plan);
@@ -784,11 +792,11 @@ async fn adr144_restart_preserves_in_progress_merge_and_claims_until_rollback_is
     let f = Fixture::new();
     let repo = f.workspace.path();
     init(repo);
-    git(repo, &["branch", "baseline"]);
+    let baseline = frozen_remote(repo);
     fs::write(repo.join("file"), "target").unwrap();
     git(repo, &["add", "file"]);
     let before = commit(repo, "target");
-    let (summary, mut plan) = f.spawn("auto", None, Some("baseline"));
+    let (summary, mut plan) = f.spawn("auto", None, Some(&baseline));
     let incoming = worker_commit(&plan);
     reviewed(&f, &mut plan);
     let supervisor = f.host.supervisor();
@@ -1033,11 +1041,11 @@ async fn repaired_handoff(tip_changed: bool) {
     let supervisor = f.host.supervisor();
     let mut request = f.request("auto", None, None);
     if !tip_changed {
-        git(repo, &["branch", "baseline"]);
+        let baseline = frozen_remote(repo);
         fs::write(repo.join("file"), "worker target").unwrap();
         git(repo, &["add", "file"]);
         commit(repo, "target");
-        request.base_ref = Some("baseline".into());
+        request.base_ref = Some(baseline);
     }
     let summary = supervisor.spawn_session(request, true).unwrap();
     let mut plan = supervisor.read_plan(&summary.plan_id).unwrap();

@@ -75,3 +75,19 @@ test('a recheck replaces only that task’s prior decision and never duplicates 
   assert.deepEqual(after.flatMap(message => message.cards.map(card => card.cardId)),
     ['card:question:one:handoff-2', 'card:question:two:handoff-1']);
 });
+
+test('resolved handoff receipts replace stale pauses without reviving a question', () => {
+  const card = { kind: 'question', refs: { sessionId: 's' }, cardId: 'card:question:s:handoff-old',
+    handoff: { title: 'Task', actions: ['recheck_target'], stoppedReason: 'target_workspace_dirty' } };
+  let messages = mergeConversationCards([], [card]);
+  for (const status of ['published_branch', 'closed_external']) {
+    const receipt = { ...card, cardId: 'card:question:s:handoff-' + status, resolvedState: 'resolved',
+      handoff: { title: 'Task', actions: status === 'published_branch' ? ['mark_already_landed'] : [], status } };
+    messages = mergeConversationCards(messages, [receipt]);
+    for (const view of [messages, mergeConversationCards([], [receipt])]) {
+      assert.equal(view.length, 1);
+      assert.equal(view[0]?.cards[0]?.handoff?.status, status);
+      assert.equal(view[0]?.cards[0]?.resolvedState, 'resolved');
+    }
+  }
+});

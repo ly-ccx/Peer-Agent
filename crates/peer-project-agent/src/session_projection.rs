@@ -192,9 +192,9 @@ fn decide_goal_plan(
 
     if status == "completed" {
         if let Some(hs) = handoff_status
-            && hs != "delivered"
+            && !matches!(hs, "delivered" | "published_branch" | "closed_external")
         {
-            if hs == "stopped" {
+            if hs == "stopped" || hs == "already_landed" {
                 if is_digestible_handoff_verdict(handoff_verdict) {
                     return ProjectionDecision {
                         action_right: "terminal",
@@ -208,7 +208,9 @@ fn decide_goal_plan(
                     action_right: "needs_you",
                     needs_you_reason: Some("decision"),
                     next_action: "decide_blocked",
-                    status_label: if crate::is_handoff_conflict(&plan["deliveryHandoff"]) {
+                    status_label: if hs == "already_landed" {
+                        "改动已合入"
+                    } else if crate::is_handoff_conflict(&plan["deliveryHandoff"]) {
                         "存在合并冲突"
                     } else {
                         "合回已暂停"

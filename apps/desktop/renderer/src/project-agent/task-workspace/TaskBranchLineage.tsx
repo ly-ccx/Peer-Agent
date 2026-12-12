@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import type { WorkSessionDeliveryBinding } from '@peer-agent/protocol';
+import { handoffReason, type WorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import { PeerIcon } from '../../ui/icons';
 import '../styles/task-branch-lineage.css';
 
@@ -91,12 +91,15 @@ export function TaskBranchLineageDetails({ binding, i18n }: {
     {binding.deliveryHandoff ? <div>
       <dt>{i18n.t('projectAgent.lineage.handoff')}</dt>
       <dd>{i18n.t(({
+        already_landed: 'projectAgent.handoff.already_landed',
+        published_branch: 'projectAgent.handoff.published_branch',
+        closed_external: 'projectAgent.handoff.closed_external',
         delivered: 'projectAgent.lineage.delivered',
         nothing_to_merge: 'projectAgent.lineage.nothingToMerge',
         stopped: 'projectAgent.lineage.handoffStopped',
         reconciling: 'projectAgent.lineage.reconciling',
       } as const)[binding.deliveryHandoff.status])}
-        {binding.deliveryHandoff.reason ? <> · <code>{binding.deliveryHandoff.reason}</code></> : null}
+        {binding.deliveryHandoff.reason ? <> · {i18n.t(`projectAgent.handoff.${handoffReason(binding.deliveryHandoff.reason)}`)}</> : null}
       </dd>
     </div> : null}
     {binding.worktreeCleanup ? <div>

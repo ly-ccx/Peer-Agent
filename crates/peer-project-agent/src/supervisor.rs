@@ -5414,7 +5414,8 @@ impl SessionSupervisor {
             "evidenceRefs": verdict.evidence_refs,
             "changedFiles": self.session_changed_files(&plan),
             "resultAcceptance": plan["resultAcceptance"],
-            "deliveryHandoff": plan["deliveryHandoff"],
+            "deliveryHandoff": crate::acceptance::build_handoff_fact(&plan, session_id)
+                .map(|fact|fact.handoff).unwrap_or_else(||plan["deliveryHandoff"].clone()),
             "deliveryReview": plan["deliveryReview"],
             "worktreeCleanup": plan["worktreeCleanup"],
         }))

@@ -13,6 +13,7 @@ use peer_store::{
 };
 mod commit_provider;
 mod hook_scan;
+pub(crate) use lifecycle::targets::*;
 mod lifecycle;
 mod structured_diff;
 pub(crate) mod workbench;
@@ -83,6 +84,7 @@ fn task_branch_suffix(plan_id: &str) -> String {
 
 #[derive(Clone, Copy, Default)]
 struct GitEnvironment<'a> {
+    publish: bool,
     index: Option<&'a Path>,
     object_overlay: Option<(&'a Path, &'a Path)>,
 }
@@ -139,7 +141,14 @@ fn git_output_with_environment(
         .current_dir(cwd)
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ALLOW_PROTOCOL", "")
+        .env(
+            "GIT_ALLOW_PROTOCOL",
+            if environment.publish {
+                "https:ssh:file"
+            } else {
+                ""
+            },
+        )
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .output()
@@ -363,7 +372,7 @@ fn discover(root: &Path) -> Result<Vec<RepoCandidate>, &'static str> {
     Ok(repos)
 }
 
-fn current_branch(path: &Path) -> Result<Option<String>, &'static str> {
+pub(crate) fn current_branch(path: &Path) -> Result<Option<String>, &'static str> {
     let head = git_output(path, &["symbolic-ref", "--quiet", "HEAD"])
         .map_err(|_| "git_discovery_failed")?;
     match head.status.code() {

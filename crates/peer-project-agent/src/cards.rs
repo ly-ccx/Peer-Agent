@@ -1340,6 +1340,38 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
             });
         let reason = row.handoff["stoppedReason"].as_str().unwrap_or("");
         let (cn, english) = match reason {
+            _ if row.handoff["status"] == "closed_external" => {
+                ("已另行合入并结清", "Closed after external delivery")
+            }
+            _ if row.handoff["status"] == "published_branch" => {
+                ("已推送任务分支", "Task branch published")
+            }
+            "already_landed" => (
+                "改动已合入，请确认结清",
+                "Changes have landed. Confirm closure",
+            ),
+            "target_branch_mismatch" => (
+                "主目录分支与任务基线不一致",
+                "Checkout differs from the task base",
+            ),
+            "base_branch_checked_out_dirty" => (
+                "基线在另一工作树中有未提交改动",
+                "Another checkout of the base has local changes",
+            ),
+            "base_branch_missing" => ("未找到可合回的基线分支", "Base branch unavailable"),
+            "worktree_resource_busy" => (
+                "另一工作树正使用该分支",
+                "Branch in use by another checkout",
+            ),
+            "publish_remote_missing" => ("未配置推送远端", "Push remote unavailable"),
+            "publish_push_failed" => (
+                "推送失败，请检查网络和权限",
+                "Push failed. Check access and connectivity",
+            ),
+            "worktree_has_uncommitted_changes" => (
+                "任务工作树有未提交改动，请仅结清卡片",
+                "Task has unsaved changes. Close without cleanup",
+            ),
             "merge_conflict" => ("存在合并冲突", "Changes conflict"),
             "target_workspace_dirty" | "target_checkout_dirty" => (
                 "目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并",
@@ -1360,10 +1392,7 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
             _ if handoff_actions(&row.handoff).contains(&HandoffAction::MergeNow) => {
                 ("待合回改动", "Ready to merge")
             }
-            _ => (
-                "合回已暂停，请核对原因码",
-                "Merge paused. Check the reason code",
-            ),
+            _ => ("合回已暂停，请重新检查", "Merge paused. Check again"),
         };
         let content = if en {
             format!("{} · Target branch: {target}. {english}.", row.title)
@@ -1383,8 +1412,20 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
             card_id,
             "question",
             content,
-            row.deferred,
-            if row.deferred {
+            row.deferred
+                || matches!(
+                    row.handoff["status"].as_str(),
+                    Some("published_branch" | "closed_external")
+                ),
+            if matches!(
+                row.handoff["status"].as_str(),
+                Some("published_branch" | "closed_external")
+            ) {
+                row.handoff["status"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            } else if row.deferred {
                 "deferred".to_owned()
             } else {
                 String::new()
@@ -1403,6 +1444,23 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
             "baseRef",
             "baseCommit",
             "baseDiverged",
+            "branchMismatch",
+            "expectedBaseBranch",
+            "baseBranchTip",
+            "baseWorktreePath",
+            "canMergeToBaseBranch",
+            "alreadyLandedOn",
+            "deliveryMode",
+            "deliveredCommit",
+            "deliveredTargetBranch",
+            "publishedRemote",
+            "publishedBranch",
+            "publishedCommit",
+            "compareUrl",
+            "landedRef",
+            "landedCommit",
+            "matchKind",
+            "worktreeCleaned",
             "status",
             "stoppedReason",
             "dirtySummary",

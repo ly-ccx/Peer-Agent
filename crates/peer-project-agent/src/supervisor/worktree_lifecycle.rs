@@ -4,6 +4,7 @@ use crate::worktree::{CleanupIntent, MergeIntent};
 
 mod card;
 mod claims;
+mod delivery;
 mod review;
 
 pub(crate) const WORKTREE_WRITE_RECONCILIATION: &str = "worktree_write_reconciliation_required";
@@ -15,6 +16,14 @@ pub(crate) fn worktree_write_reconciliation_pending(plan: &Value) -> bool {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum WorktreeAction {
+    BaseMerge {
+        merge: MergeIntent,
+        branch: String,
+        path: PathBuf,
+    },
+    Publish {
+        incoming: String,
+    },
     Handoff {
         merge: MergeIntent,
     },
@@ -417,6 +426,12 @@ impl SessionSupervisor {
                 "A previous worktree operation still needs reconciliation.",
             ));
         }
+        if matches!(
+            plan["deliveryHandoff"]["status"].as_str(),
+            Some("closed_external" | "published_branch")
+        ) {
+            return Ok(HandoffOutcome::NothingToMerge);
+        }
         if plan["deliveryHandoff"]["status"] == "delivered"
             && let Some(sha) = plan["deliveryHandoff"]["commitSha"].as_str()
         {
@@ -459,6 +474,25 @@ impl SessionSupervisor {
             ));
         }
         let binding = &plan["deliveryBinding"];
+        if let Some(base) = binding["baseRef"]
+            .as_str()
+            .and_then(worktree::expected_branch)
+            && worktree::current_branch(&handle.repository_root)
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(base)
+        {
+            let outcome = stop(
+                "target_branch_mismatch",
+                "The checkout is on a different branch.",
+            );
+            let mut receipt = Self::merge_receipt(&plan, &outcome);
+            worktree::diagnose(binding, &mut receipt);
+            plan["deliveryHandoff"] = receipt;
+            self.write_plan(&plan)?;
+            return Ok(outcome);
+        }
         let before = binding["expectedTargetTip"]
             .as_str()
             .or_else(|| binding["targetTip"].as_str())
@@ -514,7 +548,10 @@ impl SessionSupervisor {
                 },
             );
             match scanned {
-                Ok(()) => self.worktrees.merge(&handle, &merge),
+                Ok(()) => {
+                    self.allow_worktree_dispatch(&mut plan)?;
+                    self.worktrees.merge(&handle, &merge)
+                }
                 Err(reason) => stop(
                     reason,
                     "The handoff policy rejected the frozen Git objects.",
@@ -892,6 +929,10 @@ impl SessionSupervisor {
                 receipt["branchReason"] = json!(reason);
             }
         }
+        if cleanup.allow_ignored && plan["externalClosure"].is_object() {
+            plan["deliveryHandoff"] = std::mem::take(&mut plan["externalClosure"]);
+            plan["deliveryHandoff"]["worktreeCleaned"] = json!(true);
+        }
         plan["worktreeCleanup"] = receipt.clone();
         self.finish_worktree_operation(plan, &receipt)?;
         Ok(true)
@@ -943,6 +984,35 @@ impl SessionSupervisor {
                 return Ok(true);
             }
             match operation.action {
+                WorktreeAction::BaseMerge {
+                    merge,
+                    branch,
+                    path,
+                } => {
+                    let tip = worktree::base_tip(&handle.repository_root, &branch);
+                    if !path.try_exists().unwrap_or(true)
+                        && tip.as_deref().is_some_and(|tip| {
+                            worktree::verified_merge_tip(&handle.repository_root, tip, &merge)
+                        })
+                    {
+                        let receipt = Self::base_receipt(
+                            plan,
+                            &branch,
+                            &merge,
+                            &HandoffOutcome::Merged {
+                                commit_sha: tip.unwrap(),
+                            },
+                        );
+                        plan["deliveryHandoff"] = receipt.clone();
+                        self.finish_worktree_operation(plan, &receipt)?;
+                    } else {
+                        self.protect_worktree_operation(plan)?;
+                    }
+                }
+                WorktreeAction::Publish { .. } => {
+                    // A local tracking ref cannot prove a remote write. Never retry on recovery.
+                    self.protect_worktree_operation(plan)?;
+                }
                 WorktreeAction::Handoff { merge } => {
                     let outcome = if worktree::verify_binding(&plan["deliveryBinding"])
                         && let Ok(Some(commit_sha)) = self.worktrees.observed_merge(&handle, &merge)
@@ -976,7 +1046,8 @@ impl SessionSupervisor {
                 WorktreeAction::Cleanup { .. } => {
                     // A still-present checkout may have changed after the
                     // original owner decision. Never repeat destructive work.
-                    if operation.operation_id.starts_with("workbench-")
+                    if (operation.operation_id.starts_with("workbench-")
+                        || plan["externalClosure"].is_object())
                         && handle.worktree_path.try_exists().unwrap_or(true)
                     {
                         self.protect_worktree_operation(plan)?;

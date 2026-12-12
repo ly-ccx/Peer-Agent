@@ -118,7 +118,7 @@ function CardItem({
   const waitingForFacts = submitted === key && card.resolvedState !== 'resolved';
   const sending = useRef(false);
   const submitInput = useContext(BotInputContext);
-  const resolved = card.resolvedState === 'resolved';
+  const resolved = card.resolvedState === 'resolved' && card.handoff?.status !== 'published_branch' && card.handoff?.status !== 'closed_external';
   const failure = card.kind === 'agent_unavailable' ? agentFailurePresentation(card) : undefined;
   const failureTitle = failure ? i18n.t(failure.messageKey) : '';
   const acpDiagnostic = card.meta?.errorCode === 'acp_permission_interrupted' ? card.meta.diagnostic : undefined;

@@ -141,7 +141,7 @@ function defaultMergeTarget(plan) {
 }
 
 function alreadyDelivered(plan) {
-  return plan?.deliveryHandoff?.status === 'delivered';
+  return ['delivered', 'published_branch', 'closed_external', 'already_landed'].includes(plan?.deliveryHandoff?.status);
 }
 
 function parsePorcelainPath(line) {

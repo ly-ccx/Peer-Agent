@@ -47,37 +47,52 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("STALE_HANDOFF_CARD"));
         }
-        if !handoff_actions(&fact.handoff).contains(&request.action) {
+        // Keep the original merge button safe across a checkout change between
+        // rendering and dispatch. These checks can only return a fresh pause.
+        let blocked_merge = request.action == HandoffAction::MergeNow
+            && fact.handoff["status"] == "stopped"
+            && !crate::is_handoff_conflict(&fact.handoff)
+            && (fact.handoff["branchMismatch"] == true
+                || fact.handoff["stoppedReason"] == "target_workspace_dirty");
+        let pending = !matches!(
+            fact.handoff["status"].as_str(),
+            Some("published_branch" | "closed_external")
+        );
+        let base_request = pending
+            && request.action == HandoffAction::MergeToBaseBranch
+            && !crate::is_handoff_conflict(&fact.handoff)
+            && fact.handoff["status"] != "already_landed";
+        let recheck = pending
+            && request.action == HandoffAction::RecheckTarget
+            && !crate::is_handoff_conflict(&fact.handoff);
+        if !(handoff_actions(&fact.handoff).contains(&request.action)
+            || blocked_merge
+            || base_request
+            || recheck)
+            || (request.cleanup_worktree.is_some()
+                && request.action != HandoffAction::MarkAlreadyLanded)
+        {
             return Err(ProjectError::code("HANDOFF_ACTION_NOT_ALLOWED"));
         }
         if request.action == HandoffAction::DiscardChanges && !request.confirm_discard {
             return Err(ProjectError::code("DISCARD_CONFIRMATION_REQUIRED"));
         }
-        let binding = &plan["deliveryBinding"];
-        let tip = binding["expectedTargetTip"]
-            .as_str()
-            .or_else(|| binding["targetTip"].as_str());
-        if request
-            .expected_target_branch
-            .as_deref()
-            .is_some_and(|b| binding["targetBranch"] != b)
-            || request
-                .expected_target_tip
+        if !recheck
+            && (request
+                .expected_target_branch
                 .as_deref()
-                .is_some_and(|t| Some(t) != tip)
-            || fact.handoff["targetBranch"]
-                .as_str()
-                .is_some_and(|b| binding["targetBranch"] != b)
-            || fact.handoff["targetTip"]
-                .as_str()
-                .is_some_and(|t| Some(t) != tip)
+                .is_some_and(|b| fact.handoff["targetBranch"] != b)
+                || request
+                    .expected_target_tip
+                    .as_deref()
+                    .is_some_and(|t| fact.handoff["targetTip"] != t))
         {
             return Err(ProjectError::code("HANDOFF_TARGET_MISMATCH"));
         }
-        if plan["handoffOperations"].as_object().is_some_and(|ops| {
-            ops.values()
-                .any(|v| v["cardId"] == request.card_id && v["receipt"].is_null())
-        }) {
+        if plan["handoffOperations"]
+            .as_object()
+            .is_some_and(|ops| ops.values().any(|v| v["receipt"].is_null()))
+        {
             return Err(ProjectError::code("HANDOFF_RECONCILIATION_REQUIRED"));
         }
         plan["handoffOperations"][op] = json!({
@@ -91,7 +106,9 @@ impl SessionSupervisor {
         ) {
             self.write_plan(&plan)?;
         }
-        let mut receipt = match self.execute_card_action(request, &mut plan) {
+        // New actions persist their identity atomically with the worktree
+        // intent or the local decision. A crash before admission has no effects.
+        let mut receipt = match self.execute_card_action(request, &mut plan, fact.handoff) {
             Ok(result) => result,
             Err(err) => json!({"ok":false,"handled":true,"status":"failed","reason":err.code}),
         };
@@ -118,14 +135,36 @@ impl SessionSupervisor {
         &self,
         request: &HandoffCardRequest,
         plan: &mut Value,
+        snapshot: Value,
     ) -> Result<Value, ProjectError> {
         use HandoffAction::*;
         let ws = &request.workspace_id;
         let sid = &request.session_id;
         let at = now_iso();
         let status = match request.action {
-            MergeNow | RecheckTarget => {
+            MarkAlreadyLanded => return self.close_external(plan, request, snapshot),
+            PublishBranchForPr => return self.deliver_branch(plan, &snapshot, true),
+            MergeToBaseBranch
+                if snapshot["branchMismatch"] == true
+                    || !snapshot["expectedBaseBranch"].is_string() =>
+            {
+                return self.deliver_branch(plan, &snapshot, false);
+            }
+            MergeNow | MergeToBaseBranch | RecheckTarget => {
                 let recheck = request.action == RecheckTarget;
+                if snapshot["status"] == "already_landed" || snapshot["branchMismatch"] == true {
+                    let mut receipt = snapshot;
+                    if !recheck && receipt["branchMismatch"] == true {
+                        receipt["reason"] = json!("target_branch_mismatch");
+                        receipt["stoppedReason"] = receipt["reason"].clone();
+                    }
+                    receipt["updatedAt"] = json!(at);
+                    plan["deliveryHandoff"] = receipt.clone();
+                    plan["updatedAt"] = json!(at);
+                    plan["delegationOrigin"]["handoffAuthorizedAt"] = Value::Null;
+                    plan["delegationOrigin"]["handoffAuthorizedTargetTip"] = Value::Null;
+                    return Ok(super::delivery::result(&receipt));
+                }
                 let tip = plan["deliveryBinding"]["expectedTargetTip"].clone();
                 let origin = &mut plan["delegationOrigin"];
                 origin["handoffAuthorizedAt"] = if recheck { Value::Null } else { json!(at) };
@@ -140,7 +179,7 @@ impl SessionSupervisor {
                         .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?,
                 )?;
                 // Early safety stops precede the Git operation and need a fresh card too.
-                let handoff = if plan["deliveryHandoff"] != prior {
+                let mut handoff = if plan["deliveryHandoff"] != prior {
                     plan["deliveryHandoff"].clone()
                 } else {
                     let receipt = Self::merge_receipt(plan, &outcome);
@@ -150,6 +189,17 @@ impl SessionSupervisor {
                     }
                     receipt
                 };
+                if handoff["status"] == "stopped" {
+                    worktree::diagnose(&plan["deliveryBinding"], &mut handoff);
+                    if !recheck
+                        && handoff["branchMismatch"] == true
+                        && handoff["status"] == "stopped"
+                    {
+                        handoff["reason"] = json!("target_branch_mismatch");
+                        handoff["stoppedReason"] = handoff["reason"].clone();
+                    }
+                    plan["deliveryHandoff"] = handoff.clone();
+                }
                 let ready = handoff["reason"] == "handoff_confirmation_required";
                 let mut result = handoff.clone();
                 if ready {
@@ -202,13 +252,30 @@ impl SessionSupervisor {
         if self.other_pending_operation(plan, &common) || self.paused_or_unknown_write(plan)? {
             return Err(ProjectError::code("worktree_resource_busy"));
         }
-        let repair_tip = self.worktrees.target_tip_for_repair(&handle)?;
-        if plan["deliveryBinding"]["expectedTargetTip"] != repair_tip {
+        let isolated = plan["deliveryHandoff"]["deliveryMode"] == "isolated_base_worktree";
+        let (branch, repair_tip, expected) = if isolated {
+            let branch = plan["deliveryHandoff"]["targetBranch"]
+                .as_str()
+                .ok_or_else(|| ProjectError::code("base_branch_missing"))?;
+            (
+                branch,
+                worktree::base_tip(&handle.repository_root, branch)
+                    .ok_or_else(|| ProjectError::code("base_branch_missing"))?,
+                &plan["deliveryHandoff"]["targetTip"],
+            )
+        } else {
+            (
+                handle.target_branch.as_str(),
+                self.worktrees.target_tip_for_repair(&handle)?,
+                &plan["deliveryBinding"]["expectedTargetTip"],
+            )
+        };
+        if expected.as_str() != Some(&repair_tip) {
             return Err(ProjectError::code("target_tip_changed"));
         }
         let instruction = format!(
-            "用户要求解决合回问题：merge_conflict。基于目标分支 {}（提交 {repair_tip}）解决冲突，只修改自己的托管工作树，提交并重新验证，再交回结果。禁止修改主仓或推送远端。",
-            handle.target_branch
+            "用户要求解决合回问题。基于目标分支 {}（提交 {repair_tip}）解决冲突，只修改自己的托管工作树，提交并重新验证，再交回结果。禁止修改主仓或推送远端。",
+            branch
         );
         let origin = &plan["delegationOrigin"];
         let epoch = origin["followUpEpoch"]
