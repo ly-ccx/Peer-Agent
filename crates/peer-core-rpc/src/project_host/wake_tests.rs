@@ -737,7 +737,10 @@ for raw in sys.stdin:
     std::fs::set_permissions(&bin_path, perms).unwrap();
 
     let store = RuntimeInstanceStore::new(home.path());
+    // A configured BYOS launch must have its own existing account directory.
+    let account = tempfile::tempdir().unwrap();
     let mut settings = preset(ManifestCatalog::get("claude_code").unwrap()).settings;
+    settings.config_dir = Some(account.path().to_string_lossy().into_owned());
     settings.binary_path = Some(bin_path.to_string_lossy().into_owned());
     store
         .upsert(RuntimeInstanceUpsertInput {

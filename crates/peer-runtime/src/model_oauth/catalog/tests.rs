@@ -41,11 +41,7 @@ impl Fixture {
         std::fs::write(home.join(".synthetic-vault-key"), [17u8; 32]).unwrap();
         let config = json!({"version":2,"channels":[{"id":"group","authMethod":"oauth_chatgpt","oauthConfigured":true}],"models":[{"id":"entry","groupId":"group","model":"gpt-6.9-future"}]});
         std::fs::write(home.join("llm-providers.json"), config.to_string()).unwrap();
-        let exe = std::env::current_exe().unwrap();
-        let path = exe.parent().unwrap().parent().unwrap().join(format!(
-            "examples/vault-fixture{}",
-            std::env::consts::EXE_SUFFIX
-        ));
+        let path = super::super::tests::vault_fixture();
         let helper = HelperClient::new(&path, home, Duration::from_secs(10)).unwrap();
         let cancel = CancellationToken::new();
         let key = "model/group/oauth-tokens";
