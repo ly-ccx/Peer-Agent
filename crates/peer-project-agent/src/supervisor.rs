@@ -3795,6 +3795,22 @@ impl SessionSupervisor {
                 bot_cap_policy.as_ref(),
                 &mut session_profile,
             );
+            if plan["handoffRepair"]["targetTip"].is_string() {
+                // A repair may edit the managed tree. The scoped task commit provider
+                // below is its only Git write surface, including under FullLocal.
+                session_profile.allowlist.retain(|cap| {
+                    matches!(
+                        cap.as_str(),
+                        "local.file.read"
+                            | "local.file.search"
+                            | "local.file.list"
+                            | "local.file.write"
+                            | "local.file.edit"
+                            | "local.git.query"
+                            | "local.tool-result.read"
+                    )
+                });
+            }
             if plan["delegationOrigin"]["matterExecutionMode"] == "read_only_research" {
                 session_profile.allowlist.retain(|cap| {
                     matches!(

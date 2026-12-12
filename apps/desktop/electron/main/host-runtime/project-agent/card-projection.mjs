@@ -9,7 +9,7 @@ import path from 'node:path';
 import { pathOf } from '../data-store.mjs';
 import { isDirectTurnApproval, workerApprovalAllows, workerApprovalNeedsReview } from './approval-store.mjs';
 import { projectReplyQuestions } from './question-lifecycle.mjs';
-import { formatGoalDeliveryHandoff } from '@peer-agent/protocol';
+import { formatGoalDeliveryHandoff, handoffActions, handoffTarget } from '@peer-agent/protocol';
 
 const WORKSPACE_DIR = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const ID_MAX = 200;
@@ -224,17 +224,28 @@ function taskQuestionCards(facts) {
 
 function handoffCards(facts) {
   return asList(facts.handoffs).filter(row => row.status === 'completed' && row.accepted && row.worktreePath
-    && !['delivered', 'delivering'].includes(row.handoff?.status)).map(row => {
-    const conflict = row.conflict === true;
-    const reason = formatGoalDeliveryHandoff({ deliveryHandoff: row.handoff,
-      deliveryBinding: { executionIsolation: 'worktree' } });
+    && !['delivered', 'delivering', 'reconciling', 'nothing_to_merge'].includes(row.handoff?.status)).map(row => {
+    const binding = row.deliveryBinding ?? row.binding;
+    const targetBranch = handoffTarget(row.handoff, binding);
+    const baseRef = row.handoff?.baseRef ?? binding?.baseRef;
+    const stoppedReason = row.handoff?.stoppedReason ?? row.handoff?.reason;
+    const actions = handoffActions(row.handoff?.status, stoppedReason);
+    const reason = formatGoalDeliveryHandoff({ deliveryHandoff: { ...row.handoff, stoppedReason },
+      deliveryBinding: { ...binding, executionIsolation: 'worktree' } });
     const questionId = row.questionId || 'handoff';
     const cardId = cardIdOf('question', `${row.sessionId}:${questionId}`);
+    const { dirtySummary, conflictFiles, conflictFilesTotal, conflictFilesTruncated, conflictFilesUnknown, updatedAt } = row.handoff ?? {};
     return draft({ cardId, kind: 'question',
-      content: conflict ? `「${row.title}」${reason || '合回未成功'}。要让任务处理、自己处理，还是放弃？`
-        : `「${row.title}」已签收。要把改动合回项目吗？`,
+      content: `「${row.title}」${reason || `待合回改动，目标分支：${targetBranch || '未确认目标分支'}`}`,
+      handoff: { title: row.title, matterNumber: row.matterNumber, matterId: row.matterId, targetBranch,
+        targetTip: row.handoff?.targetTip ?? binding?.expectedTargetTip ?? binding?.targetTip, baseRef,
+        baseCommit: row.handoff?.baseCommit ?? binding?.baseCommit, repoId: row.handoff?.repoId ?? binding?.repoId ?? binding?.repoKey,
+        baseDiverged: Boolean(row.handoff?.baseDiverged || binding?.baseDiverged ||
+          (baseRef && baseRef !== 'HEAD' && targetBranch && baseRef.replace(/^origin\//, '') !== targetBranch)),
+        stoppedReason, dirtySummary, conflictFiles, conflictFilesTotal, conflictFilesTruncated, conflictFilesUnknown, updatedAt, actions },
       factResolved: row.deferred === true, factState: row.deferred ? 'deferred' : '',
-      actions: answerActions(cardId, conflict ? ['让任务自己解决', '我来处理', '放弃这次改动'] : ['合回改动', '暂不合回']),
+      actions: actions.map(action => ({ id: action, channel: 'project-agent:act-handoff-card',
+        payload: { action, sessionId: row.sessionId, questionId, cardId } })),
       refs: refs({ sessionId: row.sessionId, questionId }),
     });
   });
@@ -407,7 +418,7 @@ function applyResolution(card, stored) {
   const unsupportedRetry = stored?.resolution === 'retried' && !card.factResolved
     && ['agent_unavailable', 'agent_stopped'].includes(card.kind);
   // Authority-bearing cards follow current host facts, never an old presentation resolution.
-  const factOwned = ['approval', 'plan_approval', 'confirm_result', 'completion_review'].includes(card.kind);
+  const factOwned = Boolean(card.handoff) || ['approval', 'plan_approval', 'confirm_result', 'completion_review'].includes(card.kind);
   const storeResolved = !factOwned && stored?.resolvedState === 'resolved' && !unsupportedRetry && !card.failureStatus;
   const resolved = card.factResolved || storeResolved;
   const resolution = card.factResolved
@@ -426,6 +437,7 @@ function applyResolution(card, stored) {
     ...(card.policyRevision != null ? { policyRevision: card.policyRevision } : {}),
     ...(card.failureStatus ? { failureStatus: card.failureStatus } : {}),
     ...(card.recoveryAction ? { recoveryAction: card.recoveryAction } : {}),
+    ...(card.handoff ? { handoff: card.handoff } : {}),
     ...(card.completionReview ? { completionReview: card.completionReview } : {}),
     ...(!resolved && card.recovery ? { recovery: card.recovery, recoveryWorkState: card.recoveryWorkState } : {}),
     actions: resolved ? [] : card.actions,

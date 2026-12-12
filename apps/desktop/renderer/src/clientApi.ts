@@ -180,6 +180,7 @@ const unavailableApi: ClientApi = {
   projectAgentUpdateProfile: unavailableMethod('projectAgentUpdateProfile'),
   projectAgentRebindFolder: unavailableMethod('projectAgentRebindFolder'),
   projectAgentDelete: unavailableMethod('projectAgentDelete'),
+  projectAgentActHandoffCard: unavailableMethod('projectAgentActHandoffCard'),
   projectAgentSubmitInput: unavailableMethod('projectAgentSubmitInput'),
   projectAgentReadInputDraft: unavailableMethod('projectAgentReadInputDraft'),
   projectAgentWriteInputDraft: unavailableMethod('projectAgentWriteInputDraft'),

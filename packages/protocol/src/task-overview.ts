@@ -1,3 +1,4 @@
+import { handoffReason } from './handoff-card.ts';
 import type { WorkSessionStatus } from './delegation.ts';
 
 /**
@@ -1065,7 +1066,7 @@ function decideGoalPlan(snapshot: GoalPlanProjectionSnapshot): ProjectionDecisio
           actionRight: 'needs_you',
           needsYouReason: 'decision',
           nextAction: 'decide_blocked',
-          statusLabel: '合不进源头',
+          statusLabel: handoffReason(snapshot.deliveryHandoffStoppedReason) === 'conflict' ? '存在合并冲突' : '合回已暂停',
           actionLabel: '查看进度',
         };
       }
@@ -1074,7 +1075,7 @@ function decideGoalPlan(snapshot: GoalPlanProjectionSnapshot): ProjectionDecisio
         return {
           actionRight: 'peer_advancing',
           nextAction: 'none',
-          statusLabel: '正在合进源头',
+          statusLabel: '正在合回',
           actionLabel: '查看 →',
         };
       }

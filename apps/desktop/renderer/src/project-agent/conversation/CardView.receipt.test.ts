@@ -34,6 +34,7 @@ const modules: Record<string, unknown> = {
   '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: 'markdown' },
   '../../ui/icons': { PeerIcon: 'icon' },
   '../state/botConversationState': {}, '../state/replyRecoveryState': { budgetFailureDetail: () => null }, '../state/cardActionError': {},
+  './HandoffCardView': { HandoffCardView: 'handoff' },
   './CompletionReview': { CompletionReview: 'review' }, './BotInputContext': { BotInputContext: {} },
   './useQuestionDismissal': { useQuestionDismissal: () => ({ present: true }) },
   './useCardPresence': { useCardPresence: (cards: BotChatCard[]) => ({ visible: cards, close() {} }) },
@@ -200,4 +201,10 @@ test('ACP payload card shows the tool and verified relative target with no raw e
   assert.match(visible, /write_file/);
   assert.match(visible, /docs\/guide\.md/);
   assert.doesNotMatch(visible, /protected_payload_denied|\/tmp\/private\.md|engine details/);
+});
+
+test('session handoff cards cannot use the generic chat answer renderer, even with a legacy action', () => {
+  const card: BotChatCard = { kind: 'question', cardId: 'card:question:s:handoff_conflict-old', content: 'legacy',
+    actions: [{ id: 'answer', channel: 'project-agent:submit-input', payload: { text: '合回改动' } }] };
+  assert.equal(render(card).type, 'handoff');
 });

@@ -356,10 +356,10 @@ test('completed but still delivering stays visible as peer_advancing', () => {
     status: 'completed',
     accepted: true,
     deliveryHandoffStatus: 'delivering',
-    deliveryHandoffLabel: '正在合进源头',
+    deliveryHandoffLabel: '正在合回',
   }));
   assert.equal(item.actionRight, 'peer_advancing');
-  assert.equal(item.statusLabel, '正在合进源头');
+  assert.equal(item.statusLabel, '正在合回');
   assert.equal(item.deliveryHandoffStatus, 'delivering');
 });
 
@@ -372,7 +372,7 @@ test('completed handoff stopped stays visible as needs_you', () => {
   }));
   assert.equal(item.actionRight, 'needs_you');
   assert.equal(item.needsYouReason, 'decision');
-  assert.equal(item.statusLabel, '合不进源头');
+  assert.equal(item.statusLabel, '合回已暂停');
 });
 
 test('stopped empty-shell / stale verdicts leave the workbench as completed', () => {

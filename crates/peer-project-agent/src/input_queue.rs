@@ -27,6 +27,19 @@ const MAX_QUEUE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 200_000;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub fn is_handoff_answer(answer: &str) -> bool {
+    answer
+        .trim()
+        .strip_prefix("card:question:")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(session, question)| {
+            !matches!(session, "reply" | "objective")
+                && question
+                    .split(':')
+                    .any(|part| part.trim().starts_with("handoff"))
+        })
+}
+
 pub fn input_message_id(input_id: &str) -> Result<String, ProjectError> {
     let trimmed = input_id.trim();
     if !is_valid_input_id(trimmed) {
@@ -469,6 +482,9 @@ impl InputQueue {
             ProjectError,
         >,
     ) -> Result<ProjectInput, ProjectError> {
+        if request.answer_to.as_deref().is_some_and(is_handoff_answer) {
+            return Err(ProjectError::code("HANDOFF_ACTION_REQUIRED"));
+        }
         let ws = request.workspace_id.trim();
         let input_id = request.input_id.trim();
         if !is_valid_workspace_id(ws) {
@@ -898,7 +914,10 @@ impl InputQueue {
             .into_iter()
             .take(delivered)
             .skip(executed)
-            .filter(|input| !cursor_skips(&cursor, &input.input_id))
+            .filter(|input| {
+                !input.answer_to.as_deref().is_some_and(is_handoff_answer)
+                    && !cursor_skips(&cursor, &input.input_id)
+            })
             .collect())
     }
 
@@ -1003,6 +1022,10 @@ impl InputQueue {
                     lock.check_owned()?;
                     self.write_cursor_state(ws, cursor)
                 };
+                if item.answer_to.as_deref().is_some_and(is_handoff_answer) {
+                    quarantine(&mut cursor, "HANDOFF_ACTION_REQUIRED")?;
+                    continue;
+                }
                 if let Err(err) = item.validate_for_delivery() {
                     quarantine(&mut cursor, err.code)?;
                     continue;
@@ -1129,7 +1152,10 @@ impl InputQueue {
         let replies: HashSet<&str> = replied_message_ids.iter().map(String::as_str).collect();
         for item in &inputs[..=delivered_idx] {
             let msg_id = format!("input-{}", item.input_id);
-            if completed.contains(&item.input_id) || replies.contains(msg_id.as_str()) {
+            if item.answer_to.as_deref().is_some_and(is_handoff_answer)
+                || completed.contains(&item.input_id)
+                || replies.contains(msg_id.as_str())
+            {
                 acked.insert(item.input_id.clone());
             }
         }
@@ -1524,6 +1550,71 @@ mod tests {
             );
         }
         assert_eq!(queue.list("ws").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn legacy_handoff_input_is_quarantined_even_if_previously_delivered() {
+        let dir = tempdir().unwrap();
+        let conv_store = ConversationStore::new(dir.path());
+        let conv = conv_store
+            .create_project_conversation(
+                &NewProjectConversation {
+                    id: None,
+                    title: "Bot",
+                    workspace_id: "ws-1",
+                    workspace_path: Some("/tmp/repo"),
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "project_agent",
+                    created_at: &now_iso(),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let conv_id = conv["id"].as_str().unwrap();
+
+        let queue = InputQueue::new(dir.path());
+        let mut req = SubmitInputRequest {
+            workspace_id: "ws-1",
+            input_id: "in-1",
+            surface: "tui",
+            text: "Hello bot",
+            anchor_refs: vec![],
+            quote_refs: vec![],
+            task_refs: vec![],
+            attachment_refs: vec![],
+            attachments: vec![],
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        };
+        let legacy = "card:question:s:handoff_conflict-old";
+        req.answer_to = Some(legacy.into());
+        assert_eq!(
+            queue.submit_input(&req).unwrap_err().code,
+            "HANDOFF_ACTION_REQUIRED"
+        );
+        req.answer_to = None;
+        let mut row = queue.submit_input(&req).unwrap();
+        row.answer_to = Some(legacy.into());
+        fs::write(
+            queue.queue_file("ws-1").unwrap(),
+            format!("{}\n", json!(row)),
+        )
+        .unwrap();
+        let outcome = queue.consume("ws-1", conv_id, &conv_store, true).unwrap();
+        assert!(outcome.consumed.is_empty() && outcome.pending_execution.is_empty());
+        let mut cursor = queue.read_cursor_state("ws-1").unwrap();
+        cursor.executed_input_id = None;
+        cursor.completed_input_ids.clear();
+        assert!(
+            queue
+                .compute_pending_execution("ws-1", &[row], &mut cursor, &[], &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use crate::{
     BotListSession, BotProfileStore, InputQueue, MemoryFilter, MemoryStore, ObjectiveActions,
     ObjectiveStore, ProjectError, QueuedInputMeta,
-    acceptance::{handoff_question_id, is_handoff_conflict},
+    acceptance::{HandoffAction, HandoffFact, build_handoff_fact, handoff_actions},
     directory::{
         QuestionState, is_answer_recorded, project_reply_questions,
         project_reply_questions_with_queued,
@@ -75,6 +75,7 @@ struct DraftCard {
     has_failure_status: bool,
     failure_status: Option<Value>,
     recovery_action: Option<Value>,
+    handoff: Option<Value>,
     completion_review: Option<Value>,
     recovery: Option<Value>,
     recovery_work_state: Option<Value>,
@@ -102,6 +103,7 @@ impl DraftCard {
             has_failure_status: false,
             failure_status: None,
             recovery_action: None,
+            handoff: None,
             completion_review: None,
             recovery: None,
             recovery_work_state: None,
@@ -709,10 +711,11 @@ fn build_confirm_cards(
 }
 
 fn apply_resolution(card: DraftCard, stored: Option<&CardResolution>) -> Value {
-    let fact_owned = matches!(
-        card.kind,
-        "approval" | "plan_approval" | "confirm_result" | "completion_review"
-    );
+    let fact_owned = card.handoff.is_some()
+        || matches!(
+            card.kind,
+            "approval" | "plan_approval" | "confirm_result" | "completion_review"
+        );
     let unsupported_retry = stored.is_some_and(|s| s.resolution == "retried")
         && !card.fact_resolved
         && matches!(card.kind, "agent_unavailable" | "agent_stopped");
@@ -755,6 +758,9 @@ fn apply_resolution(card: DraftCard, stored: Option<&CardResolution>) -> Value {
     }
     if let Some(recovery_action) = card.recovery_action {
         obj.insert("recoveryAction".into(), recovery_action);
+    }
+    if let Some(handoff) = card.handoff {
+        obj.insert("handoff".into(), handoff);
     }
     if let Some(completion_review) = card.completion_review {
         obj.insert("completionReview".into(), completion_review);
@@ -1118,7 +1124,13 @@ pub fn project_workspace_cards(
                 }
             }
 
-            if let Some(handoff_draft) = build_handoff_fact(p, sid) {
+            if let Some(mut handoff_draft) = build_handoff_fact(p, sid) {
+                if let Some(id) = handoff_draft.handoff["matterId"].as_str()
+                    && let Ok(Some(doc)) = peer_store::matter::MatterStore::new(data_home)
+                        .read(workspace_id, |tx| tx.map(|tx| tx.get(id)).transpose())
+                {
+                    handoff_draft.handoff["matterNumber"] = doc["number"].clone();
+                }
                 handoffs.push(handoff_draft);
             }
         }
@@ -1185,62 +1197,6 @@ pub fn project_workspace_cards(
         }
     }
     Ok(cards)
-}
-
-struct HandoffFact {
-    session_id: String,
-    title: String,
-    handoff: Value,
-    conflict: bool,
-    deferred: bool,
-    question_id: String,
-}
-
-fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact> {
-    if sid.is_empty()
-        || plan["status"].as_str() != Some("completed")
-        || plan["worktreeCleanup"]["status"] == "cleaned"
-        || !plan["worktreeOperation"].is_null()
-    {
-        return None;
-    }
-    let accepted_at = plan["resultAcceptance"]["acceptedAt"]
-        .as_str()
-        .filter(|s| !s.is_empty())?;
-    let worktree_path = plan["deliveryBinding"]["worktreePath"]
-        .as_str()
-        .filter(|s| !s.is_empty())?;
-    if worktree_path.is_empty() {
-        return None;
-    }
-    let handoff = &plan["deliveryHandoff"];
-    if matches!(
-        handoff["status"].as_str(),
-        Some("delivered" | "delivering" | "nothing_to_merge" | "reconciling")
-    ) {
-        return None;
-    }
-    let conflict = is_handoff_conflict(handoff);
-    let updated_at = handoff["updatedAt"].as_str().filter(|s| !s.is_empty());
-    let deferred = plan["delegationOrigin"]["handoffDeferredAt"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .is_some_and(|d| updated_at.is_none_or(|u| u == d));
-    let question_id = handoff_question_id(
-        accepted_at,
-        conflict,
-        updated_at,
-        handoff["commitSha"].as_str().filter(|s| !s.is_empty()),
-        handoff["stoppedReason"].as_str().filter(|s| !s.is_empty()),
-    );
-    Some(HandoffFact {
-        session_id: sid.to_owned(),
-        title: plan["title"].as_str().unwrap_or("").to_owned(),
-        handoff: handoff.clone(),
-        conflict,
-        deferred,
-        question_id,
-    })
 }
 
 fn build_completion_review_cards(
@@ -1365,164 +1321,65 @@ fn build_readme_cards(
     ));
 }
 
-fn compact_branch_name(value: Option<&str>) -> Option<&str> {
-    let branch = value.map(str::trim).filter(|s| !s.is_empty())?;
-    Some(
-        branch
-            .strip_prefix("PeerAgent/")
-            .filter(|s| !s.is_empty())
-            .unwrap_or(branch),
-    )
-}
-
-fn handoff_target_label(handoff: &Value) -> Option<String> {
-    let repo = handoff["repoId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let branch = handoff["targetBranch"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match (repo, branch) {
-        (Some(r), Some(b)) => Some(format!("{r} / {b}")),
-        (None, Some(b)) => Some(b.to_owned()),
-        (Some(r), None) => Some(r.to_owned()),
-        (None, None) => None,
-    }
-}
-
-fn format_goal_delivery_handoff(language: CardLanguage, handoff: &Value) -> Option<String> {
-    let status = handoff["status"]
-        .as_str()
-        .filter(|s| !s.is_empty() && *s != "idle")?;
-    let target = handoff_target_label(handoff);
-    let branch = compact_branch_name(handoff["targetBranch"].as_str());
-    if matches!(language, CardLanguage::English) {
-        let destination = target.as_deref().or(branch).unwrap_or("the project");
-        let explanation = match status {
-            "delivering" => format!("Merging into {destination}"),
-            "delivered" => format!("Changes delivered to {destination}"),
-            "stopped" => match handoff["stoppedReason"].as_str() {
-                Some("target_branch_moved") => format!("{destination} has changed"),
-                Some("same_target_busy") => {
-                    format!("Another merge into {destination} is in progress")
-                }
-                Some("merge_conflict") => format!("Changes conflict with {destination}"),
-                Some("target_checkout_dirty") => format!("{destination} has uncommitted changes"),
-                Some("git_timeout") => {
-                    format!("The merge into {destination} timed out. You can retry")
-                }
-                Some("git_lock") => "The repository is busy. You can retry".into(),
-                Some("quality_review_pending") => {
-                    "Complete the remaining checks before merging".into()
-                }
-                Some("missing_task_commits") => "Commit the task’s changes before merging".into(),
-                Some("missing_worktree") => {
-                    "The task’s working directory could not be found".into()
-                }
-                _ => format!("Could not merge into {destination}"),
-            },
-            _ => return None,
-        };
-        return Some(explanation);
-    }
-    match status {
-        "delivering" => Some(match branch {
-            Some(b) => format!("正在合进 {b}"),
-            None => "正在合进源头".to_owned(),
-        }),
-        "delivered" => {
-            if handoff["deliveryMode"].as_str() == Some("direct") {
-                Some(match target {
-                    Some(t) => format!("已随 {t} 交付"),
-                    None => "已随源头交付".to_owned(),
-                })
-            } else {
-                Some(match target {
-                    Some(t) => format!("已合进 {t}"),
-                    None => "已合进源头".to_owned(),
-                })
-            }
-        }
-        "stopped" => {
-            let dest = branch.unwrap_or("源头");
-            let text = match handoff["stoppedReason"].as_str() {
-                Some("target_branch_moved") => format!("{dest} 已更新"),
-                Some("same_target_busy") => format!("同一目标正在合进 {dest}"),
-                Some("merge_conflict") => format!("合并进 {dest} 时发生冲突"),
-                Some("target_checkout_dirty") => {
-                    format!("你正在 {dest} 上改别的东西，还没提交。没法把这条任务合进去。")
-                }
-                Some("git_timeout") => format!("合并进 {dest} 超时，可重试"),
-                Some("git_lock") => "仓库正被占用，可重试".to_owned(),
-                Some("quality_review_pending") => {
-                    "质量自检还没过线，没法合进发版线。点「继续修」，把缺的检查补上后再合。"
-                        .to_owned()
-                }
-                Some("missing_task_commits") => {
-                    "任务线还没有可合入的提交。改动还在工作区里，先提交再合并。".to_owned()
-                }
-                Some("missing_worktree") => "找不到这条任务的隔离现场，没法合并。".to_owned(),
-                _ => format!("合不进 {dest}"),
-            };
-            Some(text)
-        }
-        _ => None,
-    }
-}
-
 fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &mut Vec<DraftCard>) {
     for row in handoffs {
-        let qid = if row.question_id.is_empty() {
-            "handoff"
-        } else {
-            row.question_id.as_str()
-        };
+        let qid = &row.question_id;
         let card_id = card_id_of("question", &format!("{}:{qid}", row.session_id));
         if card_id.is_empty() {
             continue;
         }
-        let reason = format_goal_delivery_handoff(language, &row.handoff);
-        let content = if matches!(language, CardLanguage::English) {
-            if row.conflict {
-                format!(
-                    "“{}”: {}. Should the task resolve this, will you handle it, or should these changes be discarded?",
-                    row.title,
-                    reason.as_deref().unwrap_or("The merge did not finish")
-                )
+        let en = matches!(language, CardLanguage::English);
+        let target = row.handoff["targetBranch"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(if en {
+                "unconfirmed target branch"
             } else {
-                format!(
-                    "“{}” was accepted. Merge its changes into the project?",
-                    row.title
-                )
+                "未确认目标分支"
+            });
+        let reason = row.handoff["stoppedReason"].as_str().unwrap_or("");
+        let (cn, english) = match reason {
+            "merge_conflict" => ("存在合并冲突", "Changes conflict"),
+            "target_workspace_dirty" | "target_checkout_dirty" => (
+                "目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并",
+                "Target checkout has local changes or an unfinished Git operation. Merge has not started",
+            ),
+            "target_branch_changed" | "target_branch_moved" | "target_tip_changed" => {
+                ("目标分支或提交已变化", "Target branch or commit changed")
             }
-        } else if row.conflict {
-            let reason_str = reason
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("合回未成功");
-            format!(
-                "「{}」{reason_str}。要让任务处理、自己处理，还是放弃？",
-                row.title
-            )
-        } else {
-            format!("「{}」已签收。要把改动合回项目吗？", row.title)
+            "worktree_dirty" => (
+                "任务工作树有未提交改动或未完成的 Git 操作",
+                "Task worktree is not clean",
+            ),
+            "candidate_evidence_missing" | "handoff_evidence_required" => (
+                "缺少候选提交的核验证据",
+                "Candidate review evidence is missing",
+            ),
+            "git_merge_failed" => ("Git 合并失败", "Git merge failed"),
+            _ if handoff_actions(&row.handoff).contains(&HandoffAction::MergeNow) => {
+                ("待合回改动", "Ready to merge")
+            }
+            _ => (
+                "合回已暂停，请核对原因码",
+                "Merge paused. Check the reason code",
+            ),
         };
-        let options: Vec<String> = if row.conflict {
-            vec![
-                "让任务自己解决".to_owned(),
-                "我来处理".to_owned(),
-                "放弃这次改动".to_owned(),
-            ]
+        let content = if en {
+            format!("{} · Target branch: {target}. {english}.", row.title)
         } else {
-            vec!["合回改动".to_owned(), "暂不合回".to_owned()]
+            format!("「{}」目标分支：{target}。{cn}。", row.title)
         };
-        let actions = answer_actions(&card_id, &options);
+        let actions=handoff_actions(&row.handoff).iter().map(|action| {
+            json!({
+                "id":action, "channel":"project-agent:act-handoff-card",
+                "payload":{"action":action,"sessionId":row.session_id,"questionId":qid,"cardId":card_id},
+            })
+        }).collect();
         let mut refs = Map::new();
         insert_bounded_ref(&mut refs, "sessionId", Some(&row.session_id), None);
         insert_bounded_ref(&mut refs, "questionId", Some(qid), None);
-        out.push(DraftCard::basic(
+        let mut card = DraftCard::basic(
             card_id,
             "question",
             content,
@@ -1534,7 +1391,34 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
             },
             actions,
             refs,
-        ));
+        );
+        let mut metadata = Map::new();
+        for key in [
+            "title",
+            "matterNumber",
+            "matterId",
+            "repoId",
+            "targetBranch",
+            "targetTip",
+            "baseRef",
+            "baseCommit",
+            "baseDiverged",
+            "status",
+            "stoppedReason",
+            "dirtySummary",
+            "conflictFiles",
+            "conflictFilesTotal",
+            "conflictFilesTruncated",
+            "conflictFilesUnknown",
+            "updatedAt",
+            "actions",
+        ] {
+            if let Some(value) = row.handoff.get(key) {
+                metadata.insert(key.into(), value.clone());
+            }
+        }
+        card.handoff = Some(Value::Object(metadata));
+        out.push(card);
     }
 }
 
@@ -2514,6 +2398,7 @@ fn build_unavailable_cards(
             has_failure_status: true,
             failure_status: Some(failure_status),
             recovery_action: Some(Value::Object(recovery_action)),
+            handoff: None,
             completion_review: None,
             recovery,
             recovery_work_state: work_state.map(|s| json!(s)),
@@ -2646,6 +2531,41 @@ pub fn project_waiting_user_question_cards_with_queued(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn handoff_shared_reasons_and_legacy_target_projection() {
+        let vectors: Vec<[String; 4]> = serde_json::from_str(include_str!(
+            "../../../packages/protocol/test-fixtures/handoff-reasons.json"
+        ))
+        .unwrap();
+        for [reason, _, label, action] in vectors {
+            let mut plan = json!({"status":"completed","title":"Task","resultAcceptance":{"acceptedAt":"t"},
+                "deliveryBinding":{"targetBranch":"PeerAgent/settings","worktreePath":"tree","baseRef":"origin/PeerAgent/train"},
+                "deliveryHandoff":{"status":"stopped","stoppedReason":reason,"detail":"unsafe stderr"}});
+            for expected in ["PeerAgent/settings", "attempt", "未确认目标分支"] {
+                if expected == "attempt" {
+                    plan["deliveryHandoff"]["targetBranch"] = json!("attempt");
+                }
+                if expected == "未确认目标分支" {
+                    plan["deliveryHandoff"]["targetBranch"] = Value::Null;
+                    plan["deliveryBinding"]["targetBranch"] = Value::Null;
+                }
+                let row = build_handoff_fact(&plan, "session").unwrap();
+                let mut drafts = vec![];
+                build_handoff_cards(CardLanguage::Chinese, &[row], &mut drafts);
+                let card = apply_resolution(drafts.pop().unwrap(), None);
+                let body = card["content"].as_str().unwrap();
+                assert!(body.contains(&label) && body.contains(expected), "{body}");
+                assert_eq!(card["actions"][0]["id"], action);
+                assert_eq!(card["handoff"]["stoppedReason"], reason);
+                assert!(
+                    !["源头", "unsafe stderr", "submit-input", "answerTo"]
+                        .iter()
+                        .any(|s| card.to_string().contains(s))
+                );
+            }
+        }
+    }
 
     #[test]
     fn projects_approval_plan_image_confirm_and_task_question_cards() {
@@ -3247,7 +3167,7 @@ mod tests {
         assert_eq!(co["actions"][0]["payload"]["text"], "开始");
 
         // 8. Handoff conflict card
-        let ho_qid = handoff_question_id(
+        let ho_qid = crate::acceptance::handoff_question_id(
             "2026-11-22T00:02:00Z",
             true,
             Some("2026-11-22T00:03:00Z"),
@@ -3255,7 +3175,10 @@ mod tests {
             Some("merge_conflict"),
         );
         let ch = by_id[&format!("card:question:sess-ho:{ho_qid}").as_str()];
-        assert_eq!(ch["actions"][0]["payload"]["text"], "让任务自己解决");
+        assert_eq!(
+            ch["actions"][0]["payload"]["action"],
+            "resolve_conflict_in_task"
+        );
 
         // 9. Completion review card
         let crv = cards

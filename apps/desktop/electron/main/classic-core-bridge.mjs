@@ -1589,6 +1589,10 @@ export function createClassicCoreBridge({
     return requireClient().request('project.bot.rebindFolder', params || {}, { timeoutMs: 60_000 });
   }
 
+  async function projectBotActHandoffCard(params) {
+    return requireClient().request('project.bot.actHandoffCard', params, { timeoutMs: 60_000 });
+  }
+
   async function projectBotSubmitInput(params = {}) {
     return requireClient().request('project.bot.submitInput', params || {}, { timeoutMs: 60_000 });
   }
@@ -1852,6 +1856,7 @@ export function createClassicCoreBridge({
     attestAutomationCutover,
     projectBotDelete,
     projectBotRebindFolder,
+    projectBotActHandoffCard,
     projectBotSubmitInput,
     projectBotStopResponse,
     projectBotCancelSession,

@@ -18,12 +18,12 @@ use crate::{
     ProjectRecoveryBarrier, ProjectRegistry, ProjectRegistryEntry, QuestionState,
     RecoveryDiagnostic, SessionSupervisor, SpawnCriterion, SpawnSessionRequest, SubmitInputRequest,
     WatchHost, WatchPublisher, build_session_report, collect_conversation_search_documents,
-    get_session_projected, handoff_question_id,
+    get_session_projected,
     input_delivery::{
         AccountAdmissionHold, InputDeliveryBlocker, InputDeliveryStage, account_admission_code,
     },
     input_queue::ConsumeOutcome,
-    is_handoff_conflict, now_iso, parse_iso_ms, project_completion_review_for_plan,
+    now_iso, parse_iso_ms, project_completion_review_for_plan,
     runner::{
         FailureHoldSignal, IsolatedBotContext, ProjectAgentRunner, RunTurnOptions, TurnAdmission,
         TurnEndKind,
@@ -3309,7 +3309,7 @@ impl NativeProjectHost {
                     "action": "merge",
                     "status": "nothing_to_merge",
                 }),
-                HandoffOutcome::Stopped { reason, detail } => json!({
+                HandoffOutcome::Stopped { reason, detail, .. } => json!({
                     "action": "merge",
                     "status": if reason == "handoff_reconciliation_required" { "reconciling" } else { "stopped" },
                     "reason": reason,
@@ -4507,188 +4507,28 @@ impl NativeProjectHost {
         MatterService::new(&self.data_home).ensure_thread(workspace, id, parent)
     }
 
-    /// Handle a user reply answering a worktree handoff / merge-conflict question card.
-    pub fn handle_handoff_answer(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        answer_to: &str,
-        text: &str,
-    ) -> Result<Value, ProjectError> {
-        let sid = session_id.trim();
-        if sid.is_empty() {
-            return Ok(json!({ "handled": false }));
-        }
-        let Some(mut plan) = self.supervisor.find_plan_by_session(workspace_id, sid) else {
-            return Ok(json!({ "handled": false }));
+    pub fn act_handoff_card(&self, request: &crate::acceptance::HandoffCardRequest) -> Value {
+        let ws = &request.workspace_id;
+        let reject =
+            |reason| json!({"ok":false,"handled":false,"status":"rejected","reason":reason});
+        let Some(epoch) = self.lease_epoch(ws) else {
+            return reject("LEASE_REQUIRED");
         };
-        if !self.holds_lease(workspace_id) {
-            return Ok(json!({ "handled": false }));
-        }
-        if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
-            return Ok(json!({ "handled": false }));
-        }
-        let accepted_at = plan["resultAcceptance"]["acceptedAt"].as_str();
-        let worktree_path = plan["deliveryBinding"]["worktreePath"].as_str();
-        if accepted_at.is_none()
-            || worktree_path.is_none()
-            || plan["status"] != "completed"
-            || plan["worktreeCleanup"]["status"] == "cleaned"
-            || !plan["worktreeOperation"].is_null()
+        if self
+            .profiles
+            .read(ws)
+            .filter(BotProfile::is_active)
+            .is_none()
         {
-            return Ok(json!({ "handled": false }));
+            return reject("BOT_NOT_BOUND");
         }
-        let handoff = plan
-            .get("deliveryHandoff")
-            .filter(|v| !v.is_null() && v.is_object());
-        let conflict = handoff.is_some_and(is_handoff_conflict);
-        let question_id = handoff_question_id(
-            accepted_at.unwrap_or(""),
-            conflict,
-            handoff.and_then(|h| h["updatedAt"].as_str()),
-            handoff.and_then(|h| h["commitSha"].as_str()),
-            handoff.and_then(|h| h["stoppedReason"].as_str()),
-        );
-        if answer_to != format!("card:question:{sid}:{question_id}") {
-            return Ok(json!({ "handled": false }));
+        match self
+            .supervisor
+            .act_handoff_card(request, || self.holds_lease_generation(ws, &epoch))
+        {
+            Ok(receipt) => receipt,
+            Err(err) => reject(err.code),
         }
-        let at = now_iso();
-        if !conflict && text == "合回改动" {
-            plan["delegationOrigin"]["handoffAuthorizedAt"] = json!(at);
-            if plan["handoffRepair"]["targetTip"].is_string() {
-                plan["delegationOrigin"]["handoffAuthorizedTargetTip"] =
-                    plan["deliveryBinding"]["expectedTargetTip"].clone();
-            }
-            plan["delegationOrigin"]["handoffDeferredAt"] = Value::Null;
-            plan["updatedAt"] = json!(at);
-            self.supervisor.save_plan_json(&plan)?;
-            let outcome = self.handoff_session_worktree(workspace_id, sid, true)?;
-            return Ok(json!({ "handled": true, "outcome": outcome }));
-        }
-        if conflict && text == "让任务自己解决" {
-            let stopped_reason = plan["deliveryHandoff"]["stoppedReason"]
-                .as_str()
-                .unwrap_or("merge_conflict");
-            let repair_tip = if stopped_reason == "target_tip_changed"
-                || plan["handoffRepair"]["targetTip"].is_string()
-            {
-                Some(self.supervisor.target_tip_for_handoff_repair(&plan)?)
-            } else {
-                None
-            };
-            let target_branch = plan["deliveryBinding"]["targetBranch"]
-                .as_str()
-                .unwrap_or("HEAD");
-            let target = repair_tip.as_deref().map_or_else(
-                || target_branch.into(),
-                |tip| format!("{target_branch}（提交 {tip}）"),
-            );
-            let instruction = format!(
-                "用户要求解决合回问题：{stopped_reason}。基于目标分支 {target} 处理合回问题，只修改自己的 worktree，提交并重新验证，再交回结果。"
-            );
-            let origin = &plan["delegationOrigin"];
-            let next = |key: &str| {
-                origin[key]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .filter(|value| *value <= 9_007_199_254_740_991)
-                    .ok_or_else(|| ProjectError::code("session_message_limit"))
-            };
-            let epoch = next("followUpEpoch")?;
-            let seq = next("pendingSteerSeq")?;
-            let child_conv = plan["conversationId"].as_str().unwrap_or(sid);
-            self.conversations.append_message_idempotent(
-                child_conv,
-                &json!({
-                    "id": format!("handoff-repair-{question_id}"),
-                    "role": "user",
-                    "kind": "user_input",
-                    "content": instruction,
-                    "createdAt": at,
-                    "followUpEpoch": epoch,
-                    "steerSeq": seq,
-                }),
-                &at,
-                None,
-            )?;
-            let mut tasks = plan["tasks"].as_array().cloned().unwrap_or_default();
-            tasks.push(json!({
-                "taskId": format!("repair-{}", uuid::Uuid::new_v4()),
-                "title": instruction,
-                "status": "pending",
-            }));
-            plan["status"] = json!("executing");
-            plan["resultAcceptance"] = Value::Null;
-            plan["qualityReview"] = Value::Null;
-            plan["handoffRepair"] = json!({
-                "requestedAt":at, "priorHandoff":std::mem::take(&mut plan["deliveryHandoff"]),
-                "targetTip": repair_tip,
-            });
-            for key in [
-                "deliveryReview",
-                "verificationReport",
-                "criterionResults",
-                "modelReviews",
-            ] {
-                plan[key] = Value::Null;
-            }
-            plan["tasks"] = Value::Array(tasks);
-            plan["delegationOrigin"]["phase"] = json!("queued");
-            // This answer authorizes work on the task branch. The next
-            // reviewed result has its own handoff card and authorization.
-            plan["delegationOrigin"]["handoffAuthorizedAt"] = Value::Null;
-            plan["delegationOrigin"]["handoffAuthorizedTargetTip"] = Value::Null;
-            plan["delegationOrigin"]["independentVerifier"] = Value::Null;
-            plan["delegationOrigin"]["followUpEpoch"] = json!(epoch);
-            plan["delegationOrigin"]["executionGeneration"] =
-                json!(uuid::Uuid::new_v4().to_string());
-            plan["delegationOrigin"]["continueWorkerConversation"] = Value::Null;
-            plan["delegationOrigin"]["followUpPrompt"] = Value::Null;
-            plan["delegationOrigin"]["pendingSteerEpoch"] = json!(epoch);
-            plan["delegationOrigin"]["pendingSteerSeq"] = json!(seq);
-            plan["delegationOrigin"]["workerTurnsUsed"] = json!(0);
-            plan["delegationOrigin"]["handoffDeferredAt"] = Value::Null;
-            plan["runner"] = json!({
-                "enabled": true,
-                "status": "running",
-                "phase": "orient",
-                "intent": "execute",
-                "turnCount": 0,
-            });
-            plan["updatedAt"] = json!(at);
-            self.supervisor.save_plan_json(&plan)?;
-            let _ = self.supervisor.promote_queued(workspace_id, true);
-            return Ok(json!({ "handled": true, "repairing": true }));
-        }
-        if (conflict && text == "我来处理") || (!conflict && text == "暂不合回") {
-            let deferred_at = plan["deliveryHandoff"]["updatedAt"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| at.clone());
-            plan["delegationOrigin"]["handoffDeferredAt"] = json!(deferred_at);
-            plan["updatedAt"] = json!(at);
-            self.supervisor.save_plan_json(&plan)?;
-            return Ok(json!({ "handled": true, "deferred": true }));
-        }
-        if conflict && text == "放弃这次改动" {
-            match self.supervisor.discard_worktree(workspace_id, sid, true) {
-                Ok(true) => {
-                    if let Some(mut refreshed) =
-                        self.supervisor.find_plan_by_session(workspace_id, sid)
-                    {
-                        refreshed["status"] = json!("cancelled");
-                        refreshed["delegationOrigin"]["phase"] = json!("cancelled");
-                        refreshed["updatedAt"] = json!(at);
-                        let _ = self.supervisor.save_plan_json(&refreshed);
-                    }
-                    return Ok(json!({ "handled": true, "discarded": true }));
-                }
-                Ok(false) => return Ok(json!({ "handled": true, "error": "cleanup_failed" })),
-                Err(err) => return Ok(json!({ "handled": true, "error": err.code })),
-            }
-        }
-        Ok(json!({ "handled": false }))
     }
 
     /// Explicit human confirmation of a `manual_dod_confirmation_required` completion review gate.

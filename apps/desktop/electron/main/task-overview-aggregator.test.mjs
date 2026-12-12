@@ -532,7 +532,7 @@ test('toGoalPlanSnapshot 有交付线即可展示合回状态，不必先验收'
   const stopped = toGoalPlanSnapshot({
     planId: 'p-stopped',
     status: 'completed',
-    title: '合不进源头',
+    title: '合回已暂停',
     originWorkspacePath: '/Users/x/peer-knowledge',
     targetWorkspacePath: '/Users/x/peer_agent',
     targetRepoId: 'peer_agent',
@@ -545,7 +545,7 @@ test('toGoalPlanSnapshot 有交付线即可展示合回状态，不必先验收'
       updatedAt: '2026-08-14T01:01:00.000Z',
     },
   });
-  assert.equal(stopped.deliveryHandoffLabel, '同一目标正在合进 0.0.4');
+  assert.equal(stopped.deliveryHandoffLabel, 'PeerAgent/0.0.4：目标分支正在合并。');
 
   const hidden = toGoalPlanSnapshot({
     planId: 'p-hidden',

@@ -418,3 +418,20 @@ test('readConversation preserves matching matter activity and filters cross-thre
   service.dispose();
   unresolvedService.dispose();
 });
+
+test('handoff decisions keep their identity and never fall back to input on Core failure', async () => {
+  const request = { workspaceId: 'w', sessionId: 's', questionId: 'q', cardId: 'c', action: 'merge_now', operationId: 'op' };
+  const bridge = {
+    isAvailable: () => true, isProjectBotHostActive: () => true,
+    projectBotSubmitInput: () => assert.fail('handoff entered chat'),
+    projectBotActHandoffCard: async payload => {
+      assert.deepEqual(payload, request);
+      return { ok: false, handled: true, status: 'stopped', reason: 'target_workspace_dirty' };
+    },
+  };
+  const service = createProjectAgentApplicationService({ enabled: () => true, directory: { list: () => [] }, classicCoreBridge: bridge });
+  assert.equal((await service.actHandoffCard(request)).reason, 'target_workspace_dirty');
+  bridge.isProjectBotHostActive = () => false;
+  assert.equal((await service.actHandoffCard(request)).handled, false);
+  service.dispose();
+});

@@ -2,6 +2,7 @@
 use super::*;
 use crate::worktree::{CleanupIntent, MergeIntent};
 
+mod card;
 mod claims;
 mod review;
 
@@ -68,6 +69,7 @@ fn stop(reason: &'static str, detail: &'static str) -> HandoffOutcome {
     HandoffOutcome::Stopped {
         reason,
         detail: detail.to_owned(),
+        diagnostics: Value::Null,
     }
 }
 
@@ -358,34 +360,26 @@ impl SessionSupervisor {
             })
     }
 
-    fn merge_receipt(outcome: &HandoffOutcome) -> Value {
+    fn merge_receipt(plan: &Value, outcome: &HandoffOutcome) -> Value {
         let at = now_iso();
-        match outcome {
+        let mut receipt = match outcome {
             HandoffOutcome::Merged { commit_sha } => {
                 json!({"status":"delivered", "commitSha":commit_sha, "updatedAt":at})
             }
             HandoffOutcome::NothingToMerge => json!({"status":"nothing_to_merge", "updatedAt":at}),
-            HandoffOutcome::Stopped { reason, detail } => json!({
+            HandoffOutcome::Stopped { reason, detail, .. } => json!({
                 "status":if *reason == "handoff_reconciliation_required" { "reconciling" } else { "stopped" },
                 "reason":reason, "stoppedReason":reason, "detail":detail, "updatedAt":at,
             }),
-        }
-    }
-
-    pub(crate) fn target_tip_for_handoff_repair(
-        &self,
-        plan: &Value,
-    ) -> Result<String, ProjectError> {
-        let _transition = self.transition_lock()?;
-        let Some(handle) = self.worktree_handle_from_plan(plan, true)? else {
-            return Err(ProjectError::code("worktree_identity_mismatch"));
         };
-        let common = GoalWorktreeAdapter::canonical_common(&handle)?;
-        let _common = self.worktrees.common_lock(&common)?;
-        if self.other_pending_operation(plan, &common) || self.paused_or_unknown_write(plan)? {
-            return Err(ProjectError::code("worktree_resource_busy"));
+        if let HandoffOutcome::Stopped {
+            diagnostics: Value::Object(fields),
+            ..
+        } = outcome
+        {
+            receipt.as_object_mut().unwrap().extend(fields.clone());
         }
-        self.worktrees.target_tip_for_repair(&handle)
+        crate::acceptance::with_handoff_binding(receipt, &plan["deliveryBinding"])
     }
 
     pub fn handoff_worktree(
@@ -398,6 +392,15 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
+        self.handoff_locked(workspace_id, session_id, false)
+    }
+
+    fn handoff_locked(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        recheck: bool,
+    ) -> Result<HandoffOutcome, ProjectError> {
         let mut plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
@@ -427,7 +430,8 @@ impl SessionSupervisor {
                 "The task worktree was already removed.",
             ));
         }
-        if plan["handoffRepair"]["targetTip"].is_string()
+        if !recheck
+            && plan["handoffRepair"]["targetTip"].is_string()
             && (plan["delegationOrigin"]["handoffAuthorizedAt"].is_null()
                 || plan["delegationOrigin"]["handoffAuthorizedTargetTip"]
                     != plan["deliveryBinding"]["expectedTargetTip"])
@@ -471,9 +475,15 @@ impl SessionSupervisor {
             .reviewed_commit(&plan, accepted_at, &approved_at)
             .unwrap_or_default();
         let merge = match self.worktrees.plan_merge(&handle, before, &reviewed)? {
+            Ok(_) if recheck => {
+                return Ok(stop(
+                    "handoff_confirmation_required",
+                    "Target checks passed. Confirm the merge.",
+                ));
+            }
             Ok(merge) => merge,
             Err(outcome) => {
-                plan["deliveryHandoff"] = Self::merge_receipt(&outcome);
+                plan["deliveryHandoff"] = Self::merge_receipt(&plan, &outcome);
                 plan["updatedAt"] = json!(now_iso());
                 self.write_plan(&plan)?;
                 return Ok(outcome);
@@ -516,7 +526,7 @@ impl SessionSupervisor {
                 "The task or target has an active resource claim.",
             )
         };
-        let receipt = Self::merge_receipt(&outcome);
+        let receipt = Self::merge_receipt(&plan, &outcome);
         plan["deliveryHandoff"] = receipt.clone();
         if receipt["status"] == "reconciling" {
             plan["worktreeOperation"]["mergeProcessStopped"] = json!(true);
@@ -584,6 +594,16 @@ impl SessionSupervisor {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
+        self.cleanup_locked(workspace_id, session_id, discard, matter)
+    }
+
+    fn cleanup_locked(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        discard: bool,
+        matter: Option<MatterCleanup<'_>>,
+    ) -> Result<Option<Value>, ProjectError> {
         let Some(mut plan) = self.find_plan_by_session(workspace_id, session_id) else {
             return if matter.is_some() {
                 Ok(None)
@@ -941,7 +961,7 @@ impl SessionSupervisor {
                             "The interrupted merge requires review of the target checkout.",
                         )
                     };
-                    let receipt = Self::merge_receipt(&outcome);
+                    let receipt = Self::merge_receipt(plan, &outcome);
                     if receipt["status"] != "reconciling" {
                         plan["deliveryHandoff"] = receipt.clone();
                         self.finish_worktree_operation(plan, &receipt)?;

@@ -142,8 +142,11 @@ impl SessionSupervisor {
         let read_only = origin["readOnly"] == true;
         let access = ConversationAccess::for_bot(&self.data_home, workspace)?;
         let policy = access.snapshot()?;
+        let repair = plan["handoffRepair"]["targetTip"].is_string();
         let permissions = if read_only {
             RuntimePermissionTranslator::ReadOnly
+        } else if repair && policy.0 == peer_protocol::LocalAccessLevel::FullLocal {
+            RuntimePermissionTranslator::AutoWorkspace
         } else {
             policy.0.into()
         };
@@ -290,6 +293,9 @@ impl SessionSupervisor {
             &mut allowed,
             &mut providers,
         );
+        if repair {
+            allowed.retain(|cap| !cap.starts_with("local.shell."));
+        }
         let tool_host = runtime
             .begin_external_worker_turn(
                 DirectTurnOptions {

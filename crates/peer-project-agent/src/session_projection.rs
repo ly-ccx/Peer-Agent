@@ -208,7 +208,11 @@ fn decide_goal_plan(
                     action_right: "needs_you",
                     needs_you_reason: Some("decision"),
                     next_action: "decide_blocked",
-                    status_label: "合不进源头",
+                    status_label: if crate::is_handoff_conflict(&plan["deliveryHandoff"]) {
+                        "存在合并冲突"
+                    } else {
+                        "合回已暂停"
+                    },
                     action_label: "查看进度",
                 };
             }
@@ -217,7 +221,7 @@ fn decide_goal_plan(
                     action_right: "peer_advancing",
                     needs_you_reason: None,
                     next_action: "none",
-                    status_label: "正在合进源头",
+                    status_label: "正在合回",
                     action_label: "查看 →",
                 };
             }

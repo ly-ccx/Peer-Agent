@@ -396,6 +396,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentUpdateProfile: (params) => ipcRenderer.invoke('project-agent:update-profile', params),
   projectAgentRebindFolder: (params) => ipcRenderer.invoke('project-agent:rebind-folder', params),
   projectAgentDelete: (params) => ipcRenderer.invoke('project-agent:delete', params),
+  projectAgentActHandoffCard: (params) => ipcRenderer.invoke('project-agent:act-handoff-card', params),
   projectAgentSubmitInput: (params) => ipcRenderer.invoke('project-agent:submit-input', params),
   inputPredictionRequest: params => ipcRenderer.invoke('input-prediction:request', params),
   inputPredictionCancel: params => ipcRenderer.invoke('input-prediction:cancel', params),
