@@ -1,0 +1,238 @@
+//! Control exits never pass through the legacy CliExit interpretation.
+mod parse;
+mod session;
+use crate::{
+    VERSION,
+    workspace_rpc::{Reply, request, workspace},
+};
+use peer_core_rpc::DaemonClient;
+use peer_protocol::orchestration::*;
+use serde_json::{Value, json};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
+
+fn usage(domain: &str) -> String {
+    let mut lines = String::new();
+    for d in CONTROL.iter().filter(|d| d.path[0] == domain) {
+        let mut args = d
+            .positionals
+            .iter()
+            .map(|p| format!("<{}>", p.name))
+            .collect::<Vec<_>>();
+        for a in &d.flags {
+            let flag = match a.kind {
+                "boolean" => a.name.clone(),
+                _ if a.name == "--input" => "--input -".into(),
+                _ => format!("{} <{}>", a.name, a.kind),
+            };
+            args.push(if a.required {
+                flag
+            } else {
+                format!("[{flag}]")
+            });
+        }
+        lines += &format!("  peer {} {}\n", d.path.join(" "), args.join(" "));
+    }
+    if domain == "matter" {
+        lines.push_str(crate::bots::matter::USAGE);
+    }
+    lines
+}
+pub fn run(argv: &[String]) -> Option<ControlExit> {
+    if session::managed()
+        && !matches!(argv, [arg] if matches!(arg.as_str(), "version" | "help" | "--version" | "-v" | "--help" | "-h"))
+    {
+        let args = if argv.first().is_some_and(|s| s == "--json") {
+            &argv[1..]
+        } else {
+            argv
+        };
+        if !CONTROL
+            .iter()
+            .any(|d| args.starts_with(&d.path.iter().map(|s| s.to_string()).collect::<Vec<_>>()))
+        {
+            let (reply, exit) = envelope(Err(failure("PERMISSION_DENIED")), None);
+            let _ = writeln!(io::stdout().lock(), "{reply}");
+            return Some(exit);
+        }
+    }
+    let args = if argv.first().is_some_and(|s| s == "--json") {
+        &argv[1..]
+    } else {
+        argv
+    };
+    let alias = matches!(args,[a,m,..] if matches!(a.as_str(),"bot"|"bots")&&m=="matter");
+    let args = if alias { &args[1..] } else { args };
+    let domain = args.first()?.as_str();
+    if !CONTROL.iter().any(|d| d.path[0] == domain) {
+        return None;
+    }
+    if domain == "matter"
+        && (matches!(
+            args.get(1)?.as_str(),
+            "comment" | "send" | "open" | "report" | "diff" | "events"
+        ) || alias
+            && matches!(
+                args[1].as_str(),
+                "list" | "show" | "answer" | "--help" | "-h"
+            ))
+    {
+        return None;
+    }
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+        && !argv.iter().any(|a| a == "--json")
+    {
+        let _ = writeln!(io::stdout().lock(), "{}", usage(domain));
+        return Some(ControlExit::Success);
+    }
+    let descriptor = CONTROL.iter().find(|d| {
+        args.starts_with(&d.path.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            && (d.path != ["matter", "answer"]
+                || args.iter().any(|a| a == "--decision-id")
+                    == (d.rpc == Some("project.matter.answer_decision")))
+    });
+    let op = descriptor.filter(|d| d.mutating).map(|d| {
+        argv.windows(2)
+            .find(|w| {
+                w[0] == "--idempotency-key"
+                    || (d.rpc == Some("project.matter.answer_decision") && w[0] == "--input-id")
+            })
+            .filter(|w| valid_operation(&w[1]))
+            .map(|w| w[1].clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+    });
+    let result = (|| {
+        let d = descriptor.ok_or_else(parse::invalid)?;
+        if argv.iter().filter(|s| s.as_str() == "--json").count() > 1 {
+            return Err(parse::invalid());
+        }
+        let (ws, params) = parse::params(d, &args[d.path.len()..], op.as_deref())?;
+        if !d.requires_daemon {
+            return Ok(agent_context(VERSION));
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| failure("INTERNAL"))?
+            .block_on(execute(d, ws, params, op.as_deref()))
+    })();
+    let (reply, exit) = envelope(result, op.as_deref());
+    if writeln!(io::stdout().lock(), "{reply}").is_err() {
+        return Some(ControlExit::Failure);
+    }
+    Some(exit)
+}
+
+async fn execute(
+    d: &Descriptor,
+    ws: Option<String>,
+    mut p: Value,
+    op: Option<&str>,
+) -> Reply<Value> {
+    if session::managed() {
+        return session::request(d, ws, p).await;
+    }
+    let home = peer_protocol::data_home().ok_or_else(|| failure("DAEMON_REQUIRED"))?;
+    let mut client = tokio::time::timeout(
+        Duration::from_secs(10),
+        DaemonClient::connect_data_home(&home, "peer-control-cli", VERSION.trim(), vec![]),
+    )
+    .await
+    .map_err(|_| failure("RPC_TIMEOUT"))?
+    .map_err(|err| {
+        failure(match err.kind() {
+            io::ErrorKind::NotFound => "DAEMON_REQUIRED",
+            io::ErrorKind::PermissionDenied => "PERMISSION_DENIED",
+            io::ErrorKind::TimedOut => "RPC_TIMEOUT",
+            _ => "DAEMON_UNAVAILABLE",
+        })
+    })?;
+    let method = d.rpc.unwrap();
+    if p["scope"] != "all" {
+        let resolved = workspace(&home, ws.as_deref())?;
+        if let Some(id) = ws
+            .as_deref()
+            .filter(|s| **s == resolved && peer_project_agent::is_valid_workspace_id(s))
+            && let Ok(path) = std::path::Path::new(id).canonicalize()
+            && let Some(path) = path.to_str()
+            && match workspace(&home, Some(path)) {
+                Ok(other) => other != resolved,
+                Err(err) => err["code"] == "WORKSPACE_AMBIGUOUS",
+            }
+        {
+            return Err(failure("AMBIGUOUS_SELECTOR"));
+        }
+        p["workspaceId"] = resolved.into();
+    }
+    if p["matterId"].as_str().is_some_and(|id| id.starts_with('#'))
+        && method != "project.matter.get"
+        && d.availability == Availability::Available
+    {
+        let detail=request(&mut client,"project.matter.get",json!({"version":1,"workspaceId":p["workspaceId"],"matterId":p["matterId"],"page":{"activityLimit":1,"runLimit":1}})).await?;
+        p["matterId"] = detail["matter"]["matterId"]
+            .as_str()
+            .ok_or_else(|| failure("INTERNAL"))?
+            .into();
+    }
+    let mut finished = vec![];
+    if method == "project.matter.list" {
+        let mut page = json!({"limit":p["limit"],"deliveredLimit":p["limit"]});
+        if let Some(c) = p["cursor"].as_str() {
+            let mut cursors: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(c).map_err(|_| parse::invalid())?;
+            if cursors.is_empty() {
+                return Err(parse::invalid());
+            }
+            for key in GROUPS {
+                if let Some(cursor) = cursors.remove(key) {
+                    page[format!("{key}Cursor")] = cursor.into()
+                } else {
+                    finished.push(key)
+                }
+            }
+            if !cursors.is_empty() {
+                return Err(parse::invalid());
+            }
+        }
+        p = json!({"version":1,"workspaceId":p["workspaceId"],"page":page});
+    }
+    if method == "project.matter.get" {
+        p = json!({"version":1,"workspaceId":p["workspaceId"],"matterId":p["matterId"],"page":{"activityLimit":p["limit"],"activityCursor":p["cursor"]}});
+    }
+    let mut data = request(&mut client, method, p.clone())
+        .await
+        .map_err(|mut e| {
+            if let Some(id) = p["matterId"].as_str() {
+                e["handle"] = format!("matter:{id}").into();
+            }
+            e
+        })?;
+    if method == "project.matter.list" {
+        let mut next = json!({});
+        for key in GROUPS {
+            let cursor = format!("{key}Cursor");
+            if finished.contains(&key) {
+                data[key] = json!([]);
+                data[&cursor] = Value::Null;
+            }
+            if data[&cursor].is_string() {
+                next[key] = data[&cursor].clone();
+            }
+        }
+        data["nextCursor"] = if next == json!({}) {
+            Value::Null
+        } else {
+            next.to_string().into()
+        };
+    }
+    if method == "project.matter.get" {
+        data["nextCursor"] = data["activityPage"]["nextCursor"].clone();
+    }
+    if let Some(operation) = op {
+        data["operationId"] = operation.into();
+    }
+    Ok(data)
+}
+const GROUPS: [&str; 4] = ["needsYou", "active", "delivered", "cancelled"];

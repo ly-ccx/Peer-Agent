@@ -96,6 +96,29 @@ try {
   for (const [family, actions] of workspaceActions) {
     for (const action of actions) add(family + ' ' + action, optionNames(help(family, ...action.split(' '))));
   }
+  const context = JSON.parse(execFileSync(binary, ['agent-context', '--json'], {
+    cwd: home, env: { HOME: home, PATH: '/nonexistent' }, encoding: 'utf8',
+  })).data;
+  const { binaryVersion, commands: catalog, ...metadata } = context;
+  assert.equal(binaryVersion, readFileSync(new URL('../../VERSION', import.meta.url), 'utf8').trim());
+  const snapshot = new URL('agent-context.json', file);
+  // Keep one command per line so a descriptor change yields a focused review.
+  const encoded = JSON.stringify(metadata).slice(0, -1) + ',"commands":[\n' +
+    catalog.map((entry: unknown) => JSON.stringify(entry)).join(',\n') + '\n]}\n';
+  if (process.argv.includes('--write')) writeFileSync(snapshot, encoded);
+  else assert.equal(readFileSync(snapshot, 'utf8').replaceAll('\r\n', '\n'), encoded);
+  for (const entry of catalog) {
+    for (const path of [entry.path, ...entry.aliases] as string[][]) {
+      if (!path.length || path[0].startsWith('-')) continue;
+      if (path[0] === 'bot') commands.set('bot', 'Compatibility alias for bots matter');
+      for (let i = 1; i < path.length; i++) {
+        const parent = path.slice(0, i).join(' ');
+        add(parent, [...(children.get(parent) ?? []), path[i]]);
+      }
+      const key = path.join(' ');
+      if (entry.flags.length) add(key, [...(children.get(key) ?? []), ...entry.flags.map((f: { name: string }) => f.name)]);
+    }
+  }
   const flags = ['--global', '--classic', '--help', '--version'];
   const flagDescriptions = [
     'Open the global Peer bot, even when hidden',

@@ -17,6 +17,7 @@ mod classic_streams;
 mod classic_usage;
 pub mod client;
 mod computer_use_rpc;
+mod control;
 pub mod daemon;
 mod external_provider;
 mod group_chat;

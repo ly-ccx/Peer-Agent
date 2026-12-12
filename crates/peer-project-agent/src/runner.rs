@@ -2412,6 +2412,8 @@ impl ProjectAgentRunner {
                 } else {
                     &memory.safe_prompt
                 });
+                let system_prompt =
+                    crate::system_context::with_control_context(system_prompt, active_tools);
                 let request = model
                     .prepare_browser_history(
                         &self.data_home,
@@ -4362,6 +4364,18 @@ impl ProjectAgentRunner {
                 &registered_project_tools,
                 memory_is_current(),
             );
+            if global
+                || thread.is_some()
+                || opts.kind != "user"
+                || current_input_anchors.is_empty()
+                || opts
+                    .user_inputs
+                    .iter()
+                    .any(|i| crate::matter::tools::explicitly_without_matter(&i.text))
+                || isolated.is_some_and(|context| context.background)
+            {
+                capabilities.retain(|id| id != "local.matter.matter_create");
+            }
             if non_git_global {
                 capabilities.retain(|id| id != "local.git.query");
             }
@@ -4376,7 +4390,8 @@ impl ProjectAgentRunner {
             }
             if remote {
                 capabilities.retain(|id| {
-                    !matches!(id.as_str(), "local.page.create" | "local.page.update")
+                    crate::orchestration::services::tool_for(id).is_none()
+                        && !matches!(id.as_str(), "local.page.create" | "local.page.update")
                         && (!crate::verifier::WORKER_CAPABILITY_CEILING.contains(&id.as_str())
                             || crate::verifier::READ_ONLY_CAPABILITY_CEILING.contains(&id.as_str()))
                 });

@@ -220,6 +220,18 @@ impl MatterService {
         call_id: &str,
         args: &Value,
     ) -> Result<Value> {
+        self.execute_operation(supervisor, state, capability, call_id, args, None)
+    }
+
+    fn execute_operation(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut TurnExecutionState,
+        capability: &str,
+        call_id: &str,
+        args: &Value,
+        control_key: Option<&str>,
+    ) -> Result<Value> {
         let string = |name| args[name].as_str().ok_or_else(invalid);
         if matches!(
             capability,
@@ -253,10 +265,17 @@ impl MatterService {
             .as_deref()
             .ok_or(MatterError::Rejected("CURRENT_SOURCE_REQUIRED"))?;
         self.admits_memory(&authorization.memory_refs)?;
-        let operation_id = format!(
-            "turn:{}",
-            crate::sha256_hex(format!("{}:{source}:{call_id}", state.turn_id).as_bytes())
-        );
+        let operation_id = if let Some(key) = control_key {
+            format!(
+                "control:{}",
+                crate::sha256_json(&json!([workspace, source, key]))
+            )
+        } else {
+            format!(
+                "turn:{}",
+                crate::sha256_hex(format!("{}:{source}:{call_id}", state.turn_id).as_bytes())
+            )
+        };
         let op = Operation {
             scope: &workspace,
             id: &operation_id,
@@ -430,5 +449,31 @@ impl MatterService {
             state.matter_changes.push(value.clone());
         }
         Ok(value)
+    }
+}
+
+impl MatterService {
+    pub(crate) fn control_create(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut TurnExecutionState,
+        args: &Value,
+    ) -> Result<Value> {
+        let mut brief = args["brief"].clone();
+        let done = brief
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .remove("done_means")
+            .ok_or_else(invalid)?;
+        brief["doneMeans"] = done;
+        let key = args["operation_id"].as_str().ok_or_else(invalid)?;
+        self.execute_operation(
+            supervisor,
+            state,
+            "local.matter.create_matter",
+            key,
+            &json!({"brief":brief}),
+            Some(key),
+        )
     }
 }

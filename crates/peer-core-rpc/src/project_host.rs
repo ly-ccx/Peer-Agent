@@ -901,6 +901,7 @@ impl ProjectHostRuntime {
     }
 
     fn start_loops(self: &Arc<Self>, cancel: CancellationToken) {
+        crate::control::start_domains(self, &cancel);
         // Activity forwarder channel -> `project.bot.activity`
         let (act_tx, mut act_rx) = mpsc::unbounded_channel::<(ProjectAgentActivity, String)>();
         self.host.runner().set_activity_listener(Some(Arc::new(

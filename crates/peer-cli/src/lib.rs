@@ -4,6 +4,7 @@ pub mod acp;
 pub mod bot_exec;
 pub mod bots;
 mod cancellation;
+pub mod control;
 pub mod core_rpc;
 pub mod daemon_pair;
 pub mod doctor;

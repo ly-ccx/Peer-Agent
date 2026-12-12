@@ -970,6 +970,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         }
         manifests.push(Self::manifest("memory_read_topic","local.memory.read_topic","Read a governed Markdown topic by stable identity and optional revision.",json!({"type":"object","required":["topic_id"],"properties":{"topic_id":{"type":"string"},"revision":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false})));
         manifests.extend(crate::matter::tools::manifests());
+        manifests.extend(crate::orchestration::services::manifests());
         manifests.extend(crate::routine_tools::manifests());
         manifests.extend(crate::bot_bus::tools::manifests());
         manifests
@@ -993,7 +994,10 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                 self.lease_epoch.clone(),
             );
         }
-        if !capability.starts_with("local.delegation.")
+        if let Some(tool) = crate::orchestration::services::tool_for(capability) {
+            tool.validate_orchestration(&args)
+                .map_err(|_| HostError("INVALID_INPUT"))?;
+        } else if !capability.starts_with("local.delegation.")
             && !capability.starts_with("local.memory.")
             && !capability.starts_with("local.objective.")
             && !capability.starts_with("local.continuity.")
@@ -1076,7 +1080,13 @@ impl PreparedEffect for PreparedProjectEffect {
     }
 
     fn permission(&self) -> ProviderPermission {
-        ProviderPermission::ProjectControl
+        if crate::orchestration::services::tool_for(&self.capability)
+            .is_some_and(|t| t.is_read_only())
+        {
+            ProviderPermission::Read
+        } else {
+            ProviderPermission::ProjectControl
+        }
     }
 
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, HostError> {
@@ -1119,6 +1129,30 @@ impl PreparedEffect for PreparedProjectEffect {
                 });
             let res = if lease_changed {
                 Err(ProjectError::code("LEASE_REQUIRED").into())
+            } else if let Some(tool) = crate::orchestration::services::tool_for(&self.capability) {
+                (|| -> Result<_, ProjectError> {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| ProjectError::code("TURN_UNAVAILABLE"))?;
+                    if state.conversation_id != call.conversation_id()
+                        || self.lease_epoch.as_deref().is_none_or(|epoch| {
+                            !self
+                                .coordination
+                                .holds_generation(&state.workspace_id, epoch)
+                        })
+                    {
+                        return Err(ProjectError::code("LEASE_REQUIRED"));
+                    }
+                    crate::orchestration::services::execute(
+                        &self.data_home,
+                        &self.supervisor,
+                        &mut state,
+                        tool,
+                        &self.args,
+                    )
+                })()
+                .map_err(Into::into)
             } else if crate::bot_bus::tools::CAPABILITIES.contains(&self.capability.as_str()) {
                 (|| -> Result<_, ProjectError> {
                     let state = self

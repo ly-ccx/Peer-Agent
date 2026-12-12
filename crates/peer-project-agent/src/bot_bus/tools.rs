@@ -45,6 +45,35 @@ struct Empty {}
 fn args<T: serde::de::DeserializeOwned>(value: &Value, limit: usize) -> Result<T> {
     wire::decode(&wire::bounded(value, limit).map_err(reject)?, limit).map_err(reject)
 }
+pub(crate) fn control_mail(
+    bus: &BotBus,
+    state: &crate::provider::TurnExecutionState,
+    tool: peer_runtime::control_mcp::ControlTool,
+    args: &Value,
+) -> std::result::Result<Value, Value> {
+    use crate::orchestration::services;
+    let ws = &state.workspace_id;
+    let principal = format!("bot:{ws}");
+    match tool {
+        peer_runtime::control_mcp::ControlTool::MailInbox => {
+            services::inbox(bus, ws, &principal, args)
+        }
+        peer_runtime::control_mcp::ControlTool::MailReply => {
+            let p = json!({"deliveryId":args["delivery_id"],"operationId":args["operation_id"],"disposition":args["disposition"],"summary":args["summary"],"etaMs":args["eta_ms"]});
+            services::mail(
+                &bus.home,
+                bus,
+                ws,
+                &principal,
+                &state.turn_id,
+                "bus.reply",
+                &p,
+            )
+        }
+        _ => Err(peer_protocol::orchestration::failure("UNSUPPORTED_METHOD")),
+    }
+}
+
 pub(crate) fn execute(
     bus: &BotBus,
     cap: &str,

@@ -226,7 +226,42 @@ impl ExternalTurn<'_> {
                 scope.allowed_tools.insert(ControlTool::InterBotMail);
             }
         }
+        if let Some(host) = &matter_host
+            && host.holds_lease
+            && host.control != super::external_control::LeadControl::Denied
+        {
+            scope
+                .allowed_tools
+                .extend([ControlTool::ProjectSearch, ControlTool::MailInbox]);
+            if scope.mail.is_none() {
+                scope.mail = Some(peer_runtime::control_mcp::MailScope {
+                    allowed_recipients: Default::default(),
+                    parent_delivery_id: None,
+                    hop_count: 0,
+                    max_hops: 3,
+                });
+            }
+            if permission_tier != RuntimePermissionLevel::Readonly {
+                scope.allowed_tools.insert(ControlTool::MailReply);
+                if host.control == super::external_control::LeadControl::UserRequest
+                    && !is_global
+                    && self.matter.is_none()
+                    && !host.anchors.is_empty()
+                {
+                    scope.allowed_tools.insert(ControlTool::MatterCreate);
+                }
+            }
+        }
         let capabilities = project_control_capabilities(&scope);
+        let context_note = match crate::system_context::control_syntax(|name| {
+            scope
+                .allowed_tools
+                .iter()
+                .any(|tool| tool.wire_name() == name)
+        }) {
+            Some(summary) => compose_context_note(context_note.as_deref(), Some(&summary)),
+            None => context_note,
+        };
         launch
             .mount_control(
                 instance,
@@ -594,6 +629,7 @@ mod tests {
             coordination: std::sync::Arc::clone(host.coordination()),
             epoch: epoch.clone(),
             holds_lease: true,
+            control: crate::runner::external_control::LeadControl::UserRequest,
             anchors: vec!["msg-1".into()],
         };
 

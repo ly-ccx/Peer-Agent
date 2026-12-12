@@ -4,6 +4,7 @@ pub mod browser;
 pub mod design_selection;
 pub mod group_chat;
 pub mod model_routing;
+pub mod orchestration;
 pub mod pages;
 pub mod presence;
 pub mod prompt_skill;

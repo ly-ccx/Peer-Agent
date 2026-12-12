@@ -23,7 +23,35 @@ pub use collaboration::{
 pub use erasure::MatterErasureReceipt;
 
 const MATTER_CLOCK_INDEX: &str = "CREATE INDEX IF NOT EXISTS matter_active_clock ON matters(scope, needs_you, last_effective_change_at DESC, number DESC) WHERE status NOT IN ('delivered','cancelled');";
-const SCHEMA_VERSION: i64 = 4;
+pub mod control_ops;
+pub mod decision_gates;
+pub mod event_waits;
+pub mod worktree_fences;
+
+type Migration = Option<(u32, &'static str)>;
+const MIGRATIONS: [Migration; 4] = [
+    Some((5, include_str!("matter/control_ops.sql"))),
+    event_waits::MIGRATION,
+    worktree_fences::MIGRATION,
+    decision_gates::MIGRATION,
+];
+const fn last_version(slots: &[Migration]) -> i64 {
+    let mut i = 0;
+    let mut last = 4;
+    while i < slots.len() {
+        if let Some((n, sql)) = slots[i] {
+            assert!(
+                n == 5 + i as u32 && n == last + 1,
+                "non-contiguous Matter migration"
+            );
+            assert!(!sql.trim_ascii().is_empty(), "empty Matter migration");
+            last = n;
+        }
+        i += 1;
+    }
+    last as i64
+}
+const SCHEMA_VERSION: i64 = last_version(&MIGRATIONS);
 pub const MATTER_DATABASE: &str = "project-runtime/matters.sqlite";
 
 #[derive(Debug)]
@@ -52,7 +80,9 @@ impl From<serde_json::Error> for MatterStoreError {
 
 pub type MatterStoreResult<T> = Result<T, MatterStoreError>;
 
+pub type RevisionHook = fn(&MatterWrite<'_>, &str, &Value, bool) -> MatterStoreResult<()>;
 pub struct MatterStore {
+    hook: Option<RevisionHook>,
     path: PathBuf,
     read_request: Option<ReadRequest>,
 }
@@ -118,7 +148,13 @@ impl MatterStore {
         Self {
             path: data_home.join(MATTER_DATABASE),
             read_request: None,
+            hook: None,
         }
+    }
+
+    pub fn with_revision_hook(mut self, hook: RevisionHook) -> Self {
+        self.hook = Some(hook);
+        self
     }
 
     /// Opt in on a service owned by one page-list request. No read transaction
@@ -216,6 +252,11 @@ impl MatterStore {
                 }
                 if current < 4 {
                     tx.execute_batch("ALTER TABLE matter_run_leases ADD COLUMN follow_up_epoch INTEGER NOT NULL DEFAULT 0;")?;
+                }
+                for &(n, sql) in MIGRATIONS.iter().flatten() {
+                    if current < i64::from(n) {
+                        tx.execute_batch(sql)?;
+                    }
                 }
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
@@ -327,7 +368,10 @@ impl MatterStore {
             scope,
             version,
         };
-        let result = command(&MatterWrite { read })?;
+        let result = command(&MatterWrite {
+            read,
+            hook: self.hook,
+        })?;
         tx.commit().map_err(MatterStoreError::from)?;
         Ok(result)
     }
@@ -353,7 +397,9 @@ fn configure_wal(db: &Connection) -> MatterStoreResult<()> {
 
 fn check_version(db: &Connection) -> MatterStoreResult<i64> {
     let found = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=SCHEMA_VERSION).contains(&found) {
+    if !(0..=SCHEMA_VERSION).contains(&found)
+        || found >= 5 && !db.table_exists(None, "control_operations")?
+    {
         return Err(MatterStoreError::Schema {
             found,
             supported: SCHEMA_VERSION,
@@ -998,6 +1044,7 @@ fn documents(
 
 /// Restricted transaction methods keep scope, sequence and CAS in the store.
 pub struct MatterWrite<'a> {
+    hook: Option<RevisionHook>,
     read: MatterRead<'a>,
 }
 impl<'a> std::ops::Deref for MatterWrite<'a> {
@@ -1049,6 +1096,12 @@ impl MatterWrite<'_> {
         versions: MatterVersions,
         document: &Value,
     ) -> MatterStoreResult<()> {
+        if let Some(hook) = self.hook
+            && matches!(document["status"].as_str(), Some("cancelled" | "delivered"))
+            && self.get(id)?["status"] != document["status"]
+        {
+            hook(self, id, document, true)?;
+        }
         if self.db.execute(
             "UPDATE matters SET document=?1 WHERE scope=?2 AND matter_id=?3
              AND revision=?4 AND (?5 IS NULL OR brief_revision=?5)",
@@ -1063,6 +1116,11 @@ impl MatterWrite<'_> {
         {
             Self::verify(&self.get(id)?, versions)?;
             return Err(MatterStoreError::Unavailable);
+        }
+        if let Some(hook) = self.hook
+            && document["revision"].as_u64() != Some(versions.revision)
+        {
+            hook(self, id, document, false)?;
         }
         Ok(())
     }
@@ -1594,8 +1652,12 @@ mod tests {
             old.execute_batch(include_str!("matter/collaboration_bus.sql"))
                 .unwrap();
         }
+        if version >= 4 {
+            old.execute_batch("ALTER TABLE matter_run_leases ADD COLUMN follow_up_epoch INTEGER NOT NULL DEFAULT 0; INSERT INTO matter_run_leases VALUES ('run','kept',9,1,60000,'expired','then',77);").unwrap();
+        }
         old.pragma_update(None, "user_version", version).unwrap();
-        let doc = document("kept");
+        let mut doc = document("kept");
+        doc["claim"] = json!({"outcome":"unknown","executionEpoch":73});
         old.execute(
             "INSERT INTO matters(matter_id,scope,number,document) VALUES ('kept','scope',1,?1)",
             [doc.to_string()],
@@ -1607,8 +1669,33 @@ mod tests {
 
     #[test]
     fn legacy_versions_migrate_without_losing_rows_and_readonly_stays() {
-        for version in [1_i64, 2, 3] {
+        for version in [1_i64, 2, 3, 4] {
             let (_home, store) = seed_legacy(version);
+            store
+                .read("scope", |r| {
+                    let r = r.unwrap();
+                    assert!(matches!(
+                        r.armed_wait_count("kept"),
+                        Err(MatterStoreError::Schema { .. })
+                    ));
+                    assert!(r.open_gate("kept").is_err());
+                    assert!(r.has_unreconciled_fence("kept").is_err());
+                    assert_eq!(check_version(r.db)?, version);
+                    Ok::<_, MatterStoreError>(())
+                })
+                .unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(||store.write("scope", |tx| {
+                        assert_eq!(tx.version,SCHEMA_VERSION);
+                        assert_eq!(tx.get("kept")?["claim"],json!({"outcome":"unknown","executionEpoch":73}));
+                        if version==4 {
+                            assert_eq!(tx.db.query_row("SELECT follow_up_epoch FROM matter_run_leases WHERE run_id='run'",[],|r|r.get::<_,i64>(0))?,77);
+                        }
+                        Ok::<_,MatterStoreError>(())
+                    }).unwrap());
+                }
+            });
             let row = store
                 .append_matter_event(
                     "scope",

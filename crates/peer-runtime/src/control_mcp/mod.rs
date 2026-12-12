@@ -2,7 +2,9 @@
 //! host owns admission, approval, execution, durable receipts and recovery.
 mod broker;
 pub use broker::{ControlBroker, project_control_capabilities};
+mod orchestration;
 mod tools;
+pub use orchestration::{installed, request_managed};
 mod transport;
 
 pub use tools::{ControlCall, ControlTool, ExternalMemorySource};
@@ -59,6 +61,7 @@ pub struct McpScopeSpec {
 pub struct McpScopeToken {
     spec: McpScopeSpec,
     bearer: Bearer,
+    expires: std::time::Instant,
     revoked: CancellationToken,
 }
 
@@ -68,7 +71,7 @@ impl McpScopeToken {
     }
 
     pub fn is_revoked(&self) -> bool {
-        self.revoked.is_cancelled()
+        self.revoked.is_cancelled() || std::time::Instant::now() >= self.expires
     }
 }
 
@@ -76,6 +79,7 @@ impl McpScopeToken {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ControlError {
     ScopeRevoked,
+    UnsupportedMethod,
     ToolNotAllowed,
     InvalidArguments,
     ResourceDenied,
@@ -93,6 +97,7 @@ pub enum ControlError {
 impl ControlError {
     fn code(self) -> &'static str {
         match self {
+            Self::UnsupportedMethod => "UNSUPPORTED_METHOD",
             Self::ScopeRevoked => "SCOPE_REVOKED",
             Self::ToolNotAllowed => "TOOL_NOT_ALLOWED",
             Self::InvalidArguments => "INVALID_ARGUMENTS",
@@ -212,6 +217,7 @@ impl PeerControlMcpServer {
             scope: Arc::new(McpScopeToken {
                 spec,
                 bearer: Bearer::generate()?,
+                expires: std::time::Instant::now() + Duration::from_secs(86400),
                 revoked: cancel.child_token(),
             }),
             host,
@@ -235,7 +241,7 @@ impl PeerControlMcpServer {
 
     fn visible(&self, tool: ControlTool) -> bool {
         let scope = &self.scope.spec;
-        if !scope.allowed_tools.contains(&tool) {
+        if !tool.mounted() || self.scope.is_revoked() || !scope.allowed_tools.contains(&tool) {
             return false;
         }
         if !tool.is_read_only() && scope.permission_tier == RuntimePermissionLevel::Readonly {
@@ -255,7 +261,10 @@ impl PeerControlMcpServer {
         {
             return false;
         }
-        tool != ControlTool::InterBotMail || scope.mail.is_some()
+        !matches!(
+            tool,
+            ControlTool::InterBotMail | ControlTool::MailInbox | ControlTool::MailReply
+        ) || scope.mail.is_some()
     }
 
     pub(crate) fn visible_tools(&self) -> impl Iterator<Item = ControlTool> + '_ {
@@ -285,6 +294,9 @@ impl PeerControlMcpServer {
     }
 
     async fn execute(&self, tool: ControlTool, args: Value) -> Result<Value, ControlError> {
+        if !tool.mounted() {
+            return Err(ControlError::UnsupportedMethod);
+        }
         if !self.visible(tool) {
             return Err(ControlError::ToolNotAllowed);
         }
@@ -512,3 +524,6 @@ mod visibility_tests {
         }
     }
 }
+mod gates;
+mod waits;
+mod workbench;

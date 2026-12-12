@@ -324,6 +324,15 @@ impl ManagedCli {
             if let CliEnvironment::Extra(items) = environment {
                 c.envs(items.iter().copied());
             }
+            // The bearer is restricted to this run. Managed CLI children must
+            // fail closed when an engine has no mount.
+            c.env("PEER_AGENT_HOME", cwd.join(".peer-managed-unavailable"));
+            if let Some((endpoint, token)) = super::launch_resources::control_endpoint()
+                .zip(super::launch_resources::control_bearer())
+            {
+                c.env("PEER_CONTROL_MCP_ENDPOINT", endpoint)
+                    .env(super::launch_resources::CONTROL_TOKEN_ENV, token);
+            }
             c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
         });
         cmd.wrap(KillOnDrop);
