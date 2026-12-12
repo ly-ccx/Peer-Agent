@@ -1,0 +1,353 @@
+//! Each connection owns its own reader, priority writer and request table.
+//! UI callers only reserve a slot and try_send. No socket or process I/O under the lock.
+use super::*;
+use crossbeam_channel::{Receiver, Sender, bounded, select_biased, tick};
+
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+const MAX_PENDING: usize = 256;
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum RpcError {
+    Overloaded,
+    Disconnected,
+    FrameTooLarge,
+    InvalidFrame,
+    Timeout,
+    OutcomeUnknown,
+}
+
+fn frame(reader: &mut impl BufRead) -> Result<V, RpcError> {
+    let mut bytes = Vec::new();
+    loop {
+        let buf = reader.fill_buf().map_err(|_| RpcError::Disconnected)?;
+        if buf.is_empty() {
+            return Err(RpcError::Disconnected);
+        }
+        let n = buf.iter().position(|b| *b == b'\n').unwrap_or(buf.len());
+        if bytes.len() + n > MAX_FRAME {
+            return Err(RpcError::FrameTooLarge);
+        }
+        let end = n < buf.len();
+        bytes.extend_from_slice(&buf[..n]);
+        reader.consume(n + usize::from(end));
+        if end {
+            break;
+        }
+    }
+    let v: V = serde_json::from_slice(&bytes).map_err(|_| RpcError::InvalidFrame)?;
+    if v["jsonrpc"] != "2.0" {
+        return Err(RpcError::InvalidFrame);
+    }
+    Ok(v)
+}
+fn control(method: &str) -> bool {
+    matches!(
+        method,
+        "core.initialize"
+            | "core.ping"
+            | "project.bot.cancelSession"
+            | "$/cancelRequest"
+            | "core.shutdown"
+    )
+}
+
+struct Pending {
+    method: &'static str,
+    params: V,
+    sent: Instant,
+    deadline: Instant,
+}
+impl Pending {
+    fn finish(self, value: V) -> Event {
+        println!(
+            "{}",
+            json!({"rpc":self.method,"ok":value["ok"]!=false,"reason":value.get("code").or(value.get("reason")),"elapsedMs":self.sent.elapsed().as_secs_f64()*1000.})
+        );
+        Event {
+            method: self.method,
+            request: self.params,
+            value,
+        }
+    }
+    fn fail(self, why: RpcError) -> Event {
+        let code = format!("{why:?}");
+        self.finish(json!({"ok":false,"reason":code,"code":code}))
+    }
+}
+
+struct Link {
+    next: u64,
+    pending: HashMap<u64, Pending>,
+    priority: Sender<V>,
+    data: Sender<V>,
+}
+type Shared = Arc<Mutex<Option<Link>>>;
+
+fn publish(event: Event) {
+    let _ = BUS.0.send_blocking(Wake::Response(event));
+}
+
+impl Link {
+    fn new() -> (Self, Receiver<V>, Receiver<V>) {
+        let (priority, pc) = bounded(32);
+        let (data, dc) = bounded(64);
+        (
+            Self {
+                next: 0,
+                pending: HashMap::new(),
+                priority,
+                data,
+            },
+            pc,
+            dc,
+        )
+    }
+    fn submit(&mut self, p: Pending) -> Result<(), Pending> {
+        let high = control(p.method);
+        // Keep headroom for protocol traffic even if every data slot is occupied.
+        if self.pending.len() >= if high { MAX_PENDING } else { MAX_PENDING - 16 } {
+            return Err(p);
+        }
+        self.next += 1;
+        let id = self.next;
+        let v = json!({"jsonrpc":"2.0","id":id,"method":p.method,"params":p.params});
+        if (if high { &self.priority } else { &self.data })
+            .try_send(v)
+            .is_err()
+        {
+            return Err(p);
+        }
+        self.pending.insert(id, p);
+        Ok(())
+    }
+    fn expire(&mut self, now: Instant) -> Vec<Pending> {
+        self.pending
+            .extract_if(|_, p| now >= p.deadline)
+            .map(|(_, p)| p)
+            .collect()
+    }
+}
+pub struct Core {
+    link: Shared,
+    stop: Sender<()>,
+    supervisor: Option<thread::JoinHandle<()>>,
+}
+impl Core {
+    pub fn start() -> Self {
+        let link = Arc::new(Mutex::new(None));
+        let (stop, halt) = bounded(1);
+        let shared = link.clone();
+        let supervisor = thread::spawn(move || {
+            for generation in 1..=3 {
+                if generation > 1
+                    && halt
+                        .recv_timeout(Duration::from_millis(40 * generation))
+                        .is_ok()
+                {
+                    return;
+                }
+                let why = match connect() {
+                    Ok((child, out, input, init)) => {
+                        println!(
+                            "{}",
+                            json!({"corePid":child.0.id(),"generation":generation,"daemon":init["authToken"].is_string()})
+                        );
+                        let result = serve(&shared, &halt, out, input, init);
+                        let old = shared.lock().unwrap().take();
+                        if let Some(link) = old {
+                            if result.is_ok() {
+                                let _ = link.priority.send_timeout(json!({"jsonrpc":"2.0","id":link.next+1,"method":"core.shutdown","params":{"shutdownDaemon":true}}),Duration::from_millis(100));
+                            }
+                            drop(link.data);
+                            drop(link.priority);
+                            for (_, p) in link.pending {
+                                publish(p.fail(RpcError::OutcomeUnknown))
+                            }
+                        }
+                        drop(child);
+                        match result {
+                            Ok(()) => return,
+                            Err(why) => why,
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Core: {e}");
+                        RpcError::Disconnected
+                    }
+                };
+                println!("{}", json!({"lost":generation,"error":format!("{why:?}")}));
+                publish(Event {
+                    method: "disconnected",
+                    request: V::Null,
+                    value: V::Null,
+                });
+            }
+        });
+        Self {
+            link,
+            stop,
+            supervisor: Some(supervisor),
+        }
+    }
+    pub fn call(&self, method: &'static str, params: V) -> Result<(), Event> {
+        let sent = Instant::now();
+        let p = Pending {
+            method,
+            params,
+            sent,
+            deadline: sent + TIMEOUT,
+        };
+        let mut state = self.link.lock().unwrap();
+        let Some(link) = state.as_mut() else {
+            return Err(p.fail(RpcError::Disconnected));
+        };
+        link.submit(p).map_err(|p| p.fail(RpcError::Overloaded))
+    }
+}
+impl Drop for Core {
+    fn drop(&mut self) {
+        // Only after the host loop returned. Wake any producer blocked by a closed UI.
+        BUS.1.close();
+        let _ = self.stop.try_send(());
+        self.supervisor.take().unwrap().join().unwrap();
+    }
+}
+
+fn serve(
+    shared: &Shared,
+    halt: &Receiver<()>,
+    out: Reader,
+    mut input: Writer,
+    init: V,
+) -> Result<(), RpcError> {
+    let (mut link, priority, data) = Link::new();
+    let (tx, frames) = bounded(64);
+    let errors = tx.clone();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(out);
+        loop {
+            let msg = frame(&mut reader);
+            let last = msg.is_err();
+            if tx.send(msg).is_err() || last {
+                break;
+            }
+        }
+    });
+    thread::spawn(move || {
+        loop {
+            let v = select_biased! {
+                recv(priority)->v=>v,
+                recv(data)->v=>v,
+            };
+            let Ok(v) = v else { break };
+            if writeln!(input, "{v}").and_then(|_| input.flush()).is_err() {
+                let _ = errors.send(Err(RpcError::Disconnected));
+                break;
+            }
+            if v["method"] == "core.shutdown" {
+                break;
+            }
+        }
+    });
+    let now = Instant::now();
+    link.submit(Pending {
+        method: "core.initialize",
+        params: init,
+        sent: now,
+        deadline: now + TIMEOUT,
+    })
+    .map_err(|_| RpcError::Overloaded)?;
+    let mut opening = Some(link);
+    let started = now;
+    let clock = tick(Duration::from_millis(100));
+    let ping = tick(Duration::from_secs(30));
+    loop {
+        select_biased! {
+            recv(halt)->_=>return Ok(()),
+            recv(clock)->_=>{
+                let now=Instant::now();
+                if opening.is_some(){
+                    if now.duration_since(started)>=TIMEOUT{return Err(RpcError::Timeout)}
+                    continue
+                }
+                let expired=shared.lock().unwrap().as_mut().unwrap().expire(now);
+                for p in expired {
+                    let failed=p.method=="core.ping";
+                    publish(p.fail(RpcError::Timeout));
+                    if failed {return Err(RpcError::Timeout)}
+                }
+            },
+            recv(ping)->_=>{
+                let sent=Instant::now();
+                if let Some(link)=shared.lock().unwrap().as_mut(){
+                    link.submit(Pending{method:"core.ping",params:V::Null,sent,deadline:sent+TIMEOUT}).map_err(|_|RpcError::Overloaded)?;
+                }
+            },
+            recv(frames)->msg=>{
+                let v=msg.map_err(|_|RpcError::Disconnected)??;
+                let mut guard=shared.lock().unwrap();
+                let link=opening.as_mut().or_else(||guard.as_mut()).unwrap();
+                if v["method"].is_string(){
+                    if !v["id"].is_null(){
+                        link.priority.try_send(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"Unsupported host request"}})).map_err(|_|RpcError::Overloaded)?;
+                    } else if v["method"]=="project.bot.activity"{
+                        drop(guard);
+                        publish(Event{method:"activity",request:V::Null,value:v["params"]["activity"].clone()});
+                    }
+                }else if let Some(p)=v["id"].as_u64().and_then(|id|link.pending.remove(&id)){
+                    let value=v.get("result").cloned().unwrap_or_else(||json!({"ok":false,"reason":v["error"]["message"]}));
+                    if p.method=="core.initialize" {
+                        if value["protocolVersion"]!=1{return Err(RpcError::InvalidFrame)}
+                        *guard=opening.take();
+                    }
+                    drop(guard);
+                    publish(p.finish(value));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pending(method: &'static str) -> Pending {
+        let sent = Instant::now();
+        Pending {
+            method,
+            params: V::Null,
+            sent,
+            deadline: sent + TIMEOUT,
+        }
+    }
+    #[test]
+    fn saturation_and_deadlines() {
+        let (mut link, priority, data) = Link::new();
+        for _ in 0..64 {
+            assert!(link.submit(pending("read")).is_ok());
+        }
+        for _ in 0..128 {
+            assert!(link.submit(pending("write")).is_err());
+        }
+        for method in ["core.ping", "project.bot.cancelSession", "core.shutdown"] {
+            assert!(link.submit(pending(method)).is_ok());
+            assert_eq!(priority.try_recv().unwrap()["method"], method);
+        }
+        while link.pending.len() < MAX_PENDING {
+            assert!(link.submit(pending("core.ping")).is_ok());
+            priority.try_recv().unwrap();
+        }
+        assert!(link.submit(pending("write")).is_err());
+        assert!(link.submit(pending("core.ping")).is_err());
+        assert_eq!(data.len(), 64);
+        link.pending.get_mut(&1).unwrap().deadline = Instant::now();
+        assert_eq!(link.expire(Instant::now()).len(), 1);
+        assert_eq!(link.expire(Instant::now() + TIMEOUT).len(), MAX_PENDING - 1);
+    }
+    #[test]
+    fn reject_unterminated_oversize_before_parsing() {
+        let mut input = BufReader::new(io::repeat(b'x').take(MAX_FRAME as u64 + 1));
+        assert_eq!(frame(&mut input), Err(RpcError::FrameTooLarge));
+    }
+}

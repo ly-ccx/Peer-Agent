@@ -5,7 +5,7 @@ use std::{
     env,
     io::{self, BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -17,8 +17,7 @@ pub struct Event {
     pub value: V,
 }
 pub enum Wake {
-    Frame(u64, V),
-    Lost(u64),
+    Response(Event),
     Command(String),
 }
 pub static BUS: std::sync::LazyLock<(async_channel::Sender<Wake>, async_channel::Receiver<Wake>)> =
@@ -43,8 +42,9 @@ pub fn smoke() -> bool {
 }
 fn connect() -> io::Result<(Owned, Reader, Writer, V)> {
     let mut init = json!({"protocolVersion":1,"client":{"name":"peer-nsh","version":"0.1.0"}});
-    let daemon = !smoke() && env::var("PEER_CORE_DAEMON").as_deref() != Ok("0");
-    let mut cmd = if smoke() {
+    let mock = smoke() || env::args().any(|s| s == "--lab");
+    let daemon = !mock && env::var("PEER_CORE_DAEMON").as_deref() != Ok("0");
+    let mut cmd = if mock {
         let mut c = Command::new(env::current_exe()?);
         c.arg("--mock-core");
         c
@@ -110,157 +110,8 @@ fn connect() -> io::Result<(Owned, Reader, Writer, V)> {
     Err(io::Error::other("isolated daemon unavailable"))
 }
 
-pub struct Core {
-    generation: u64,
-    next: u64,
-    pending: HashMap<u64, (&'static str, V, Instant)>,
-    child: Option<Owned>,
-    writer: Option<mpsc::SyncSender<V>>,
-    retries: u8,
-}
-impl Core {
-    pub fn start() -> Self {
-        let mut c = Self {
-            generation: 0,
-            next: 0,
-            pending: HashMap::new(),
-            child: None,
-            writer: None,
-            retries: 0,
-        };
-        c.open();
-        c
-    }
-    fn open(&mut self) {
-        self.generation += 1;
-        let g = self.generation;
-        let (child, out, mut input, init) = match connect() {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("Core: {e}");
-                let _ = BUS.0.try_send(Wake::Lost(g));
-                return;
-            }
-        };
-        println!(
-            "{}",
-            json!({"generation":g,"corePid":child.0.id(),"daemon":init["authToken"].is_string()})
-        );
-        self.child = Some(child);
-        let (tx, rx) = mpsc::sync_channel::<V>(64);
-        self.writer = Some(tx);
-        thread::spawn(move || {
-            for frame in rx {
-                if writeln!(input, "{frame}")
-                    .and_then(|_| input.flush())
-                    .is_err()
-                {
-                    let _ = BUS.0.send_blocking(Wake::Lost(g));
-                    break;
-                }
-            }
-        });
-        thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                let Ok(v) = serde_json::from_str::<V>(&line) else {
-                    break;
-                };
-                if v["jsonrpc"] != "2.0" || BUS.0.send_blocking(Wake::Frame(g, v)).is_err() {
-                    break;
-                }
-            }
-            let _ = BUS.0.send_blocking(Wake::Lost(g));
-        });
-        self.call("core.initialize", init);
-    }
-    fn write(&self, v: V) -> bool {
-        self.writer.as_ref().is_some_and(|w| w.try_send(v).is_ok())
-    }
-    pub fn call(&mut self, method: &'static str, params: V) {
-        self.next += 1;
-        if !self.write(json!({"jsonrpc":"2.0","id":self.next,"method":method,"params":params})) {
-            let _ = BUS.0.try_send(Wake::Lost(self.generation));
-        }
-        self.pending
-            .insert(self.next, (method, params, Instant::now()));
-    }
-    pub fn heartbeat(&mut self) {
-        if self
-            .pending
-            .values()
-            .any(|(_, _, t)| t.elapsed() > Duration::from_secs(15))
-        {
-            let _ = BUS.0.try_send(Wake::Lost(self.generation));
-        } else if self.writer.is_some() {
-            self.call("core.ping", json!({}));
-        }
-    }
-    pub fn receive(&mut self, w: Wake) -> Vec<Event> {
-        let mut out = vec![];
-        match w {
-            Wake::Lost(g) if g == self.generation => {
-                for (_, (method, request, _)) in self.pending.drain() {
-                    out.push(Event {
-                        method,
-                        request,
-                        value: json!({"ok":false,"reason":"连接中断，操作结果未知"}),
-                    });
-                }
-                out.push(Event {
-                    method: "disconnected",
-                    request: V::Null,
-                    value: V::Null,
-                });
-                self.close();
-                if self.retries < 2 {
-                    self.retries += 1;
-                    self.open();
-                }
-            }
-            Wake::Frame(g, frame) if g == self.generation => {
-                if frame["method"].is_string() {
-                    if !frame["id"].is_null() {
-                        self.write(json!({"jsonrpc":"2.0","id":frame["id"],"error":{"code":-32601,"message":"Unsupported host request"}}));
-                    } else if frame["method"] == "project.bot.activity" {
-                        out.push(Event {
-                            method: "activity",
-                            request: V::Null,
-                            value: frame["params"]["activity"].clone(),
-                        });
-                    }
-                } else if let Some((method, request, _)) =
-                    frame["id"].as_u64().and_then(|id| self.pending.remove(&id))
-                {
-                    let value = frame
-                        .get("result")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"ok":false,"reason":frame["error"]["message"]}));
-                    println!(
-                        "{}",
-                        json!({"rpc":method,"ok":value["ok"]!=false,"reason":value.get("code").or(value.get("reason"))})
-                    );
-                    out.push(Event {
-                        method,
-                        request,
-                        value,
-                    });
-                }
-            }
-            _ => {}
-        }
-        out
-    }
-    fn close(&mut self) {
-        self.write(json!({"jsonrpc":"2.0","id":self.next+1,"method":"core.shutdown","params":{"shutdownDaemon":true}}));
-        self.writer.take();
-        self.child.take();
-    }
-}
-impl Drop for Core {
-    fn drop(&mut self) {
-        self.close()
-    }
-}
+mod transport;
+pub use transport::Core;
 pub fn mock() {
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         let q: V = serde_json::from_str(&line).unwrap();
@@ -284,17 +135,6 @@ pub fn handoff(ws: &V, card: &V, operation: String) -> V {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn queue_applies_backpressure() {
-        let (tx, rx) = async_channel::bounded(64);
-        for n in 0..64 {
-            tx.try_send(Wake::Frame(1, json!(n))).unwrap();
-        }
-        assert!(tx.try_send(Wake::Lost(1)).is_err());
-        for n in 0..64 {
-            assert!(matches!(rx.try_recv(),Ok(Wake::Frame(1,v)) if v==n));
-        }
-    }
     #[test]
     fn owned_process_is_reaped() {
         let mut c = Command::new(env::current_exe().unwrap());

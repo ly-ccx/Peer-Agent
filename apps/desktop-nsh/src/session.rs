@@ -11,15 +11,18 @@ pub fn start() {
     CORE.lock().unwrap().replace(Core::start());
 }
 pub fn stop() {
-    CORE.lock().unwrap().take();
+    let core = CORE.lock().unwrap().take();
+    drop(core);
 }
 pub fn heartbeat() {
-    if let Some(c) = CORE.lock().unwrap().as_mut() {
-        c.heartbeat()
-    }
+    call("core.ping", json!({}));
 }
+thread_local! { static UI: std::cell::Cell<Option<Session>> = const { std::cell::Cell::new(None) }; }
 pub(crate) fn call(method: &'static str, params: V) {
-    CORE.lock().unwrap().as_mut().unwrap().call(method, params);
+    let result = CORE.lock().unwrap().as_ref().unwrap().call(method, params);
+    if let Err(event) = result {
+        UI.with(|s| s.get().expect("mounted session").apply(event))
+    }
 }
 pub(crate) fn id() -> String {
     format!(
@@ -225,10 +228,12 @@ impl Session {
             handoff(&self.scope()["workspaceId"], &c, id()),
         );
     }
+    pub fn mount(self) {
+        UI.with(|ui| ui.set(Some(self)))
+    }
     pub fn receive(self, w: crate::core_rpc::Wake) {
-        let events = CORE.lock().unwrap().as_mut().unwrap().receive(w);
-        for ev in events {
-            self.apply(ev)
+        if let crate::core_rpc::Wake::Response(event) = w {
+            self.apply(event);
         }
     }
     fn apply(
