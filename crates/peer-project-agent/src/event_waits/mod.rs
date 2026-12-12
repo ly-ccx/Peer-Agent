@@ -146,6 +146,17 @@ pub fn control(home: &Path, ws: &str, principal: &str, method: &str, p: &Value) 
     command(home, ws, principal, method, p, &HostClock)
 }
 
+enum WriteError {
+    Store(Error),
+    Terminal { status: String, revision: u64 },
+}
+
+impl From<Error> for WriteError {
+    fn from(e: Error) -> Self {
+        Self::Store(e)
+    }
+}
+
 fn command(
     home: &Path,
     ws: &str,
@@ -220,7 +231,7 @@ fn command(
         None
     };
     let receipt = db
-        .write(ws, |tx| -> StoreResult<Value> {
+        .write(ws, |tx| -> Result<Value, WriteError> {
             if let Some(v) = replay(tx)? {
                 return Ok(v);
             }
@@ -228,7 +239,7 @@ fn command(
             let (w, rev) = if let Some(source) = source {
                 let parent = matter(tx, p)?;
                 if deadline.is_some_and(|d| d <= now) {
-                    return Err(Error::Invalid);
+                    return Err(Error::Invalid.into());
                 }
                 let w = EventWait {
                     wait_id: uuid::Uuid::new_v4().to_string(),
@@ -254,10 +265,17 @@ fn command(
                 (w, rev)
             } else {
                 let w = tx.wait(id("wait", &p["waitId"])?)?;
-                if w.version != version(&p["expectedVersion"])? || w.status != "armed" {
+                if w.version != version(&p["expectedVersion"])? {
                     return Err(Error::RevisionConflict {
                         revision: w.version,
                         brief_revision: 0,
+                    }
+                    .into());
+                }
+                if w.status != "armed" {
+                    return Err(WriteError::Terminal {
+                        status: w.status,
+                        revision: w.version,
                     });
                 }
                 finish(tx, w, End::Cancel, now)?
@@ -271,8 +289,19 @@ fn command(
             Ok(result)
         })
         .map_err(|e| {
-            let mut v = error(e);
-            if v["code"] == "VERSION_CONFLICT" {
+            let mut v = match e {
+                WriteError::Store(e) => error(e),
+                WriteError::Terminal { status, revision } => {
+                    let mut v = failure("ALREADY_TERMINAL");
+                    v["details"]["status"] = status.into();
+                    v["details"]["currentVersion"] = revision.into();
+                    v
+                }
+            };
+            if matches!(
+                v["code"].as_str(),
+                Some("VERSION_CONFLICT" | "ALREADY_TERMINAL")
+            ) {
                 v["details"]["handle"] = if create {
                     p["matterId"].clone()
                 } else {
@@ -322,10 +351,22 @@ fn finish(
     w.updated_at = iso(now);
     w.version += 1;
     tx.finish_wait(&w)?;
-    let revision = record(tx, &w, None)?;
+    // Background transitions still use the store's revision fence if the
+    // parent has closed. Only a direct command reports a terminal target.
+    let revision = record(tx, &w, None).map_err(|e| match e {
+        WriteError::Store(e) => e,
+        WriteError::Terminal { revision, .. } => Error::RevisionConflict {
+            revision,
+            brief_revision: 0,
+        },
+    })?;
     Ok((w, revision))
 }
-fn record(tx: &MatterWrite<'_>, w: &EventWait, expected: Option<u64>) -> StoreResult<Option<u64>> {
+fn record(
+    tx: &MatterWrite<'_>,
+    w: &EventWait,
+    expected: Option<u64>,
+) -> Result<Option<u64>, WriteError> {
     let wake = matches!(w.status.as_str(), "fired" | "expired");
     let reason = format!("wait_{}", w.status);
     let outcome = w
@@ -351,11 +392,18 @@ fn record(tx: &MatterWrite<'_>, w: &EventWait, expected: Option<u64>) -> StoreRe
         brief_revision: None,
     };
     MatterWrite::verify(&doc, versions)?;
-    if revision >= MAX_SAFE || matches!(doc["status"].as_str(), Some("cancelled" | "delivered")) {
+    if let Some(status @ ("cancelled" | "delivered")) = doc["status"].as_str() {
+        return Err(WriteError::Terminal {
+            status: status.into(),
+            revision,
+        });
+    }
+    if revision >= MAX_SAFE {
         return Err(Error::RevisionConflict {
             revision,
             brief_revision: 0,
-        });
+        }
+        .into());
     }
     let activity_id = crate::sha256_json(&json!([w.bot_id, id, reason, w.wait_id]));
     tx.activity(

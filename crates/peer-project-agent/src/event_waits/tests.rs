@@ -54,6 +54,10 @@ impl Fixture {
             .read(&self.ws, |tx| tx.unwrap().bot_wakes())
             .unwrap()
     }
+    fn row_counts(&self) -> (u64, u64) {
+        rusqlite::Connection::open(self.home().join(peer_store::matter::MATTER_DATABASE)).unwrap().query_row(
+            "SELECT (SELECT count(*) FROM event_waits), (SELECT count(*) FROM control_operations)",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap()
+    }
     fn timer(&self, op: &str) -> Value {
         json!({"operationId":op,"kind":"timer_once","deadlineAt":iso(2000)})
     }
@@ -446,4 +450,145 @@ async fn adr160_host_only_runs_model_once_for_a_due_wait() {
             .to_string()
             .contains("timer_elapsed")
     );
+}
+
+#[test]
+fn adr160_failed_and_stopped_turns_are_not_bot_wait_receipts() {
+    for success in ["agent_reply", "agent_turn"] {
+        let f = Fixture::new();
+        f.run(CREATE, &f.timer("wake"), 1000).unwrap();
+        recovery::reconcile(f.home(), &f.ws, true, &Fake(2000)).unwrap();
+        let event = f.wakes().pop().unwrap();
+        let db =
+            rusqlite::Connection::open(f.home().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+        let state = || {
+            db.query_row(
+                "SELECT state FROM bot_wait_outbox WHERE event_id=?1",
+                [event["eventId"].as_str().unwrap()],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let append = |id: &str, kind: &str, mut meta: Value| {
+            meta["wakeEventIds"] = json!([event["eventId"]]);
+            let at = crate::now_iso();
+            let row = json!({"id":id,"turnId":id,"kind":kind,"role":"assistant","content":"fixture","createdAt":at,"meta":meta});
+            f.host
+                .conversations()
+                .append_message_idempotent(&f.conversation, &row, &at, None)
+                .unwrap();
+        };
+        let mut batch = vec![event.clone()];
+        for (id, kind, meta) in [
+            (
+                "error",
+                "agent_turn",
+                json!({"diagnosticTiming":{"outcome":"error"}}),
+            ),
+            (
+                "stopped",
+                "agent_turn",
+                json!({"diagnosticTiming":{"outcome":"stopped"}}),
+            ),
+            (
+                "cancel",
+                "agent_turn",
+                json!({"diagnosticTiming":{"outcome":"stopped"},"errorCode":"CANCELLED"}),
+            ),
+            ("legacy", "agent_turn", json!({"errorCode":"unavailable"})),
+            ("card", "system_card", json!({})),
+        ] {
+            append(id, kind, meta);
+            assert!(recovery::dispatch(&f.host, &f.ws).unwrap(), "{id}");
+            assert_eq!(state(), "dispatched");
+            recovery::recheck(f.home(), &f.ws, &f.conversation, &mut batch).unwrap();
+            assert_eq!(state(), "dispatched");
+            assert_eq!(batch, std::slice::from_ref(&event));
+        }
+        append(
+            "success",
+            success,
+            json!({"diagnosticTiming":{"outcome":"done"}}),
+        );
+        if success == "agent_reply" {
+            assert!(!recovery::dispatch(&f.host, &f.ws).unwrap());
+            assert_eq!(state(), "settled");
+        }
+        recovery::recheck(f.home(), &f.ws, &f.conversation, &mut batch).unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(state(), "settled");
+        assert!(!recovery::dispatch(&f.host, &f.ws).unwrap());
+    }
+}
+
+#[test]
+fn adr160_terminal_cancel_checks_version_before_status_without_recording_rejection() {
+    let f = Fixture::new();
+    let wait = f.run(CREATE, &f.timer("once"), 1000).unwrap();
+    let handle = format!("wait:{}", wait["wait"]["waitId"].as_str().unwrap());
+    let cancel = |op: &str, version: u64| {
+        f.run(
+            CANCEL,
+            &json!({"operationId":op,"waitId":handle,"expectedVersion":version}),
+            1500,
+        )
+    };
+    let done = cancel("first", 1).unwrap();
+    assert_eq!(done["wait"]["status"], "cancelled");
+    assert_eq!(done["wait"]["version"], 2);
+    assert_eq!(cancel("first", 1).unwrap()["replayed"], true);
+    let before = f.row_counts();
+    for (expected, code) in [(1, "VERSION_CONFLICT"), (2, "ALREADY_TERMINAL")] {
+        let err = cancel("again", expected).unwrap_err();
+        assert_eq!(err["code"], code);
+        assert_eq!(err["details"]["currentVersion"], 2);
+        assert_eq!(err["details"]["handle"], handle);
+        if expected == 2 {
+            assert_eq!(err["details"]["status"], "cancelled");
+        }
+        assert_eq!(f.row_counts(), before);
+    }
+}
+
+#[test]
+fn adr160_terminal_matter_checks_revision_before_status_and_rolls_back_wait() {
+    let f = Fixture::new();
+    let service = MatterService::new(f.home());
+    let brief =
+        serde_json::from_value(json!({"title":"Test","goal":"Wait","doneMeans":"Done"})).unwrap();
+    let doc = service.create_user(&f.ws, "seed", brief).unwrap();
+    let id = doc.receipt["matterId"].as_str().unwrap();
+    service
+        .cancel(
+            &f.ws,
+            "close",
+            id,
+            MatterVersions {
+                revision: 1,
+                brief_revision: None,
+            },
+            "stop",
+        )
+        .unwrap();
+    let current = service.get(&f.ws, id, &DetailPage::default()).unwrap()["matter"]["revision"]
+        .as_u64()
+        .unwrap();
+    let mut request = f.timer("later");
+    request["matterId"] = "#1".into();
+    let before = f.row_counts();
+    for (revision, code) in [
+        (current - 1, "VERSION_CONFLICT"),
+        (current, "ALREADY_TERMINAL"),
+    ] {
+        request["revision"] = revision.into();
+        let err = f.run(CREATE, &request, 1000).unwrap_err();
+        assert_eq!(err["code"], code);
+        assert_eq!(err["details"]["handle"], "#1");
+        if revision == current {
+            assert_eq!(err["details"]["status"], "cancelled");
+        } else {
+            assert_eq!(err["details"]["currentVersion"], current);
+        }
+        assert_eq!(f.row_counts(), before);
+    }
 }

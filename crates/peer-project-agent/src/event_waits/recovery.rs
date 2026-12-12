@@ -151,7 +151,19 @@ fn complete(home: &Path, w: &EventWait, end: End, clock: &dyn Clock) -> StoreRes
 fn observed(home: &Path, target: &str, events: &[Value]) -> StoreResult<HashSet<String>> {
     let (seen, _) = peer_store::ConversationStore::new(home)
         .fold_committed(target, HashSet::new, |seen, row, _| {
-            for id in row["meta"]["wakeEventIds"]
+            // Older external turns also stamped wake IDs on failed attempts.
+            let meta = &row["meta"];
+            let committed = row["kind"] == "agent_reply"
+                || (row["kind"] == "agent_turn"
+                    && meta["errorCode"].is_null()
+                    && !matches!(
+                        meta["diagnosticTiming"]["outcome"].as_str(),
+                        Some("error" | "stopped")
+                    ));
+            if !committed {
+                return Ok(());
+            }
+            for id in meta["wakeEventIds"]
                 .as_array()
                 .into_iter()
                 .flatten()

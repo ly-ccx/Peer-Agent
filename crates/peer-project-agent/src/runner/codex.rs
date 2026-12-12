@@ -1133,7 +1133,7 @@ impl ProjectAgentRunner {
         if let Some(facts) = diagnostic {
             turn_meta["diagnostic"] = facts;
         }
-        if !prepared.wake_event_ids.is_empty() {
+        if phase == "done" && !prepared.wake_event_ids.is_empty() {
             turn_meta["wakeEventIds"] = json!(prepared.wake_event_ids);
         }
         if !prepared.matter_wake_event_ids.is_empty() {
@@ -1613,6 +1613,75 @@ mod tests {
             Some(FailureHoldSignal::AuthRejected)
         ));
         assert!(auth_failed.halt_foreground);
+    }
+
+    #[test]
+    fn only_successful_external_turns_commit_bot_wake_ids() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("Wake Bot")).unwrap();
+        let conversation = profile.agent_conversation_id.unwrap();
+        let runner = host.runner();
+        let events = [
+            json!({"eventId":"wait-wake-w","botWaitId":"w","kind":"wait_expired"}),
+            json!({"eventId":"matter-wake-m","matterOutboxId":1,"kind":"matter_wake"}),
+        ];
+        let opts = RunTurnOptions {
+            workspace_id: &entry.workspace_id,
+            workspace_path: ws.path(),
+            conversation_id: &conversation,
+            kind: "wake",
+            user_inputs: &[],
+            wake_events: &events,
+            holds_lease: true,
+            manual_trial: false,
+            worker_model_selection: Value::Null,
+        };
+        for (phase, result) in [
+            ("error", Err(ProjectError::code("codex_rate_limit"))),
+            ("stopped", Err(ProjectError::code("CANCELLED"))),
+            ("done", Ok(())),
+        ] {
+            let prepared = runner
+                .prepare_external_turn_input(&opts, Some(phase))
+                .unwrap();
+            let frozen = serde_json::from_value(json!({
+                "runRuntimeKind":RuntimeKind::Codex,"runtimeInstanceId":"local:codex",
+                "runId":prepared.turn_id,"turnId":prepared.turn_id,"attemptId":prepared.turn_id
+            }))
+            .unwrap();
+            let mut content = TurnContent {
+                reply: "ready".into(),
+                ..Default::default()
+            };
+            runner
+                .settle_external_turn(
+                    &opts,
+                    &frozen,
+                    &prepared,
+                    "wake-reply",
+                    &mut content,
+                    result,
+                )
+                .unwrap();
+            let messages = ConversationStore::new(home.path())
+                .read_committed(&conversation, None, 1024 * 1024)
+                .unwrap()
+                .history
+                .messages;
+            let turn = messages
+                .iter()
+                .find(|m| m["kind"] == "agent_turn" && m["turnId"] == prepared.turn_id)
+                .unwrap();
+            assert_eq!(turn["meta"]["diagnosticTiming"]["outcome"], phase);
+            assert_eq!(turn["meta"]["matterWakeEventIds"], json!(["matter-wake-m"]));
+            if phase == "done" {
+                assert_eq!(turn["meta"]["wakeEventIds"], json!(prepared.wake_event_ids));
+            } else {
+                assert!(turn["meta"].get("wakeEventIds").is_none());
+            }
+        }
     }
 
     #[test]
