@@ -8,4 +8,4 @@ export {
   listEntries,
   migrateFromLegacy,
   pathOf,
-} from '@peer-agent/runtime-node/storage';
+} from './host-runtime/storage.mjs';

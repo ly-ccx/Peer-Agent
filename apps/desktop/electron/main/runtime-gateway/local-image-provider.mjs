@@ -1,4 +1,4 @@
-import { createLocalImageProvider } from '@peer-agent/runtime-node';
+import { createLocalImageProvider } from '../host-runtime/index.mjs';
 import { decodeDesktopImage } from './local-image-decoder.mjs';
 
 export function createDesktopLocalImageProvider(options = {}) {

@@ -315,3 +315,28 @@ test('routing parameter updates preserve bindings and reject unsupported channel
   assert.equal(JSON.stringify(host.getSettings()), before);
   assert.equal(host.getSettings().modelRouting.tiers.economy.primary, 'removed');
 });
+
+test('engine targets persist with compatible Peer fields and retain old auto pools', () => {
+  const legacy = { mode: 'auto', pool: ['peer-default', 'peer-backup'] };
+  const { service, getSettings } = createHarness({
+    settings: { modelRouting: { roles: { explorer: legacy } } },
+  });
+  const providers = [
+    { id: 'peer-default', model: 'default-model', apiKeyConfigured: true, isDefault: true },
+    { id: 'peer-backup', model: 'backup-model', apiKeyConfigured: true },
+  ];
+  const runtime = {
+    instanceId: 'codex-default', displayName: 'Codex CLI', kind: 'codex', manifestId: 'codex', ready: true,
+    models: [{ id: 'gpt-5.4', label: 'gpt-5.4', family: 'openai', reasoningEffortLevels: ['xhigh'] }],
+  };
+  const target = { runtimeId: runtime.instanceId, modelId: 'gpt-5.4', reasoningEffort: 'xhigh' };
+  const backup = { modelId: 'peer-backup' };
+  service.updateModelRouting({ tiers: { strong: { primaryTarget: target, fallbackTargets: [backup] } } }, providers, [runtime]);
+  assert.deepEqual(getSettings().modelRouting.tiers.strong, { primary: 'peer-backup', fallbacks: [], primaryTarget: target, fallbackTargets: [backup] });
+  assert.deepEqual(getSettings().modelRouting.roles.explorer, legacy);
+  const get = service.describeModelRouting(providers, [runtime]);
+  assert.equal(get.routing.tiers.fast.primaryTarget.modelId, 'peer-default');
+  assert.deepEqual(get.runtimes.map((row) => row.instanceId), ['local:peer', 'codex-default']);
+  const preview = service.previewModelRouting(providers, { runtimes: [runtime] });
+  assert.equal(preview.resolutions.find((row) => row.role === 'session_worker').runtimeId, runtime.instanceId);
+});

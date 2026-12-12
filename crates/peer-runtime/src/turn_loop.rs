@@ -139,7 +139,7 @@ impl LoopOutcome {
         if self.stop != LoopStop::MaxTurns {
             return None;
         }
-        self.input_rejection.map(|input| {
+        self.input_rejection.as_ref().map(|input| {
             format!(
                 "The turn reached its tool-turn limit after an input rejection. {}",
                 input.message()

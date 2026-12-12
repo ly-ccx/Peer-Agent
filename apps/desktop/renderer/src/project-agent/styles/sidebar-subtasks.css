@@ -302,7 +302,7 @@ button.bot-sidebar-task {
 
 .bot-subtask-glyph {
   --peer-corner: round;
-  --bot-subtask-dot: var(--graphite-fade);
+  --bot-subtask-dot: var(--graphite-soft);
   --bot-subtask-glow: transparent;
   flex: none;
   width: 8px;
@@ -314,11 +314,11 @@ button.bot-sidebar-task {
 
 :is([data-tone="active"], [data-task-tone="active"]) .bot-subtask-glyph,
 .bot-subtask-glyph[data-tone="active"] {
-  --bot-subtask-dot: var(--sidebar-subtask-blue);
-  --bot-subtask-glow: var(--sidebar-subtask-blue-soft);
+  --bot-subtask-dot: var(--state-success);
+  --bot-subtask-glow: var(--state-success-soft);
 }
 
-:is([data-tone="warn"], [data-task-tone="warn"]) .bot-subtask-glyph {
+:is([data-tone="warn"], [data-task-tone="warn"], [data-task-tone="waiting"]) .bot-subtask-glyph {
   --bot-subtask-dot: var(--state-warning);
   --bot-subtask-glow: var(--state-warning-soft);
 }
@@ -329,7 +329,7 @@ button.bot-sidebar-task {
 
 [data-task-tone="danger"] .bot-subtask-glyph {
   --bot-subtask-dot: var(--state-danger);
-  --bot-subtask-glow: color-mix(in srgb, var(--state-danger) 13%, transparent);
+  --bot-subtask-glow: var(--state-danger-soft);
 }
 
 .bot-subtask-toggle--hero .bot-subtask-glyph,

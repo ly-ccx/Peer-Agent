@@ -1,8 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { MatterSummary } from '@peer-agent/protocol';
-import { MatterBadge } from '../matter/MatterPrimitives';
 import { MatterWorkList, WorkHistory } from '../matter/MatterWorkList';
+import { matterQuickCancelRequest } from '../matter/collaboration';
 import { MatterLedgerControls } from '../matter/MatterLedgerControls';
 import { useMatterList } from '../matter/matterState';
 import { useResourceRead } from '../../ui/resources/useResourceState';
@@ -10,18 +10,20 @@ import { ArchivedWorkActions, ClassicWorkHistory } from './ArchivedWorkActions';
 import { displayShortcut, useDesktopShortcuts } from '../../app/state/desktopShortcuts';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { clientApi } from '../../clientApi';
-import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
+import { PeerIcon } from '../../ui/icons';
 import { isImeKey } from '../../chat/state/compositionGuard';
 import { interactionLayers } from '../../app/components/interactionLayers';
 import { useInteractionLayer } from '../../app/hooks/useInteractionLayer';
 import { watchVisualMotion } from '../../app/state/visualMotion';
-import { useResourceWorkspace } from '../../workbench/ResourceWorkspaceContext';
+import { useResourceWorkspaceOwner } from '../../workbench/ResourceWorkspaceContext';
 import type { BotChatMessage } from '../state/botConversationState';
 import type { BotWorkIndex } from '../state/botWorkState';
-import { BOT_WORK_PANEL_MIN_WIDTH, workPanelCards, workPanelGroups, type WorkPanelCard, type WorkPanelRow } from '../state/botWorkPanelState';
+import { BOT_WORK_PANEL_MIN_WIDTH, workPanelBadgeCount, workPanelBadgeText, workPanelCards, workPanelGroups, type WorkPanelCard, type WorkPanelFocusRequest, type WorkPanelRow } from '../state/botWorkPanelState';
 import { useBotSwitchSlot } from '../state/useBotSwitchView';
 import type { ObligationGrantView } from './ObligationGrantCard';
 import '../styles/bot-work-panel.css';
+import { closeInlineCanvasRelay, useInlineCanvasRelay } from '../../chat/components/markdown/inlineCanvasRelay';
+import { InlineCanvasPopout } from '../../chat/components/markdown/RichMediaBlocks';
 
 interface BoardActions {
   readonly onOpenTask: (id: string) => void;
@@ -33,7 +35,7 @@ interface BoardActions {
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
 export function BotWorkPanel({ workspaceId, global = false, suppressed = false, covered = false, viewing = true, workIndex, messages, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
-  onOpenDocuments, onOpenAutomations, widePreference, onWidePreference, onRefreshWork, obligationGrants, children, onCloseMatterPane, onRevealWorkPanel, ...actions }: BoardActions & {
+  onOpenDocuments, onOpenAutomations, widePreference, onWidePreference, onRefreshWork, obligationGrants, archiveTotal = 0, focusRequest, onDismissWorkFocus, children, onCloseMatterPane, onRevealWorkPanel, matterDetail, matterDetailFull = false, ...actions }: BoardActions & {
   readonly workspaceId: string;
   readonly suppressed?: boolean;
   readonly covered?: boolean;
@@ -55,7 +57,13 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   readonly onWidePreference?: (open: boolean) => void;
   readonly onRefreshWork: () => Promise<void>;
   readonly obligationGrants: readonly ObligationGrantView[];
+  readonly archiveTotal?: number;
+  readonly focusRequest?: WorkPanelFocusRequest | null;
+  /** Clears a reveal after the user dismisses the panel, so a later mount does not pop it open. */
+  readonly onDismissWorkFocus?: () => void;
   readonly children: ReactNode;
+  readonly matterDetail?: ReactNode;
+  readonly matterDetailFull?: boolean;
 }) {
   const switchSlot = useBotSwitchSlot(workspaceId);
   const id = useId();
@@ -111,10 +119,26 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const current = [...groups.needsYou, ...groups.doing];
   const activeMatters = current.filter(row => row.matterId);
   const otherCurrent = current.filter(row => !row.matterId);
-  const open = !suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true);
+  const matterPhase = matterDetail ? (matterDetailFull ? 'full' : 'detail') : 'overview';
+  const detailOpen = matterPhase !== 'overview';
+  const relay = useInlineCanvasRelay();
+  const baseOpen = detailOpen || (!suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true));
+  const open = baseOpen || (!suppressed && relay !== null);
+  const relayKey = relay ? `${relay.id}:${relay.bytes}:${relay.title}` : '';
+  useEffect(() => {
+    if (!relayKey) return;
+    onRevealWorkPanel?.();
+  }, [relayKey, onRevealWorkPanel]);
   const chooseOpen = (value: boolean) => {
-    if (wide && onWidePreference) onWidePreference(value);
-    else setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: value }));
+    // Dismissing clears both layouts. A wide visit used to leave the compact
+    // choice set, so the next narrow window popped the overlay scrim back up.
+    if (!value) {
+      onWidePreference?.(false);
+      setChoices({ wide: false, compact: false });
+      return;
+    }
+    if (wide && onWidePreference) onWidePreference(true);
+    setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: true }));
   };
   const zh = i18n.locale.startsWith('zh');
   const waitingMatter = matters.value?.active.find(row => row.status === 'waiting')
@@ -130,12 +154,28 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   }, [open, ledgerId, waitingMatter?.revision, ledger.reload, ledger.snapshot]);
   const refreshLedger = () => { void ledger.reload(); void matters.reload(); };
   const overlayVisible = !wide && (open || paintedMode === 'compact');
+  // A compact row hands the panel back when the task closes. An explicit dismiss does not.
+  const handoff = useRef(false);
+  const returning = useRef<{ id: string; top: number; navigated: boolean; conversationRequestId?: number } | null>(null);
+  const revealedFocus = useRef(0);
+  const focusedToken = useRef(0);
   const close = () => {
+    if (relay) closeInlineCanvasRelay();
+    const navigating = handoff.current;
+    handoff.current = false;
+    if (!navigating) {
+      returning.current = null;
+      if (focusRequest) {
+        focusedToken.current = focusRequest.token;
+        revealedFocus.current = focusRequest.token;
+      }
+      onDismissWorkFocus?.();
+    }
     trigger.current?.focus({ preventScroll: true });
     chooseOpen(false);
   };
   const leave = (action: () => void) => {
-    if (!wide) close();
+    if (!wide) { handoff.current = true; close(); }
     action();
   };
   useLayoutEffect(() => {
@@ -172,12 +212,11 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
     return motion.cancel;
   }, [wide, open, paintedMode]);
   useInteractionLayer(viewing && open && !wide, { roots: [panel, scrim], trigger, restoreFocus: false, onClose: close });
-  const resources = useResourceWorkspace();
-  const workspacePath = resources?.owner?.workspaceId === workspaceId && resources.ready ? resources.owner.path : null;
+  const owner = useResourceWorkspaceOwner();
+  const workspacePath = owner?.workspaceId === workspaceId && owner.ready ? owner.path : null;
   const needsYou = activeMatters.some(row => row.lane === 'needsYou');
   const [lastSelected, setLastSelected] = useState<string | null>(null);
   const selectedId = selectedMatterId ? `matter:${selectedMatterId}` : selectedSessionId ? `session:${selectedSessionId}` : lastSelected;
-  const returning = useRef<{ id: string; top: number; navigated: boolean; conversationRequestId?: number } | null>(null);
   const previous = useRef(new Map<string, string>());
   const [unread, setUnread] = useState<ReadonlySet<string>>(new Set());
   useEffect(() => {
@@ -211,6 +250,27 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
     if (row?.getClientRects().length) row.focus({ preventScroll: true });
     else root.querySelector<HTMLElement>('.bot-work-panel-group-heading')?.focus({ preventScroll: true });
   }, [selectedMatterId, selectedSessionId, conversationRequestId, open, wide]);
+  useLayoutEffect(() => {
+    const request = focusRequest;
+    if (!request || request.token === focusedToken.current) return;
+    if (!open) {
+      if (revealedFocus.current !== request.token) {
+        revealedFocus.current = request.token;
+        onRevealWorkPanel?.();
+        setChoices(current => ({ ...current, wide: true, ...(wide ? {} : { compact: true }) }));
+        if (wide) onWidePreference?.(true);
+      }
+      return;
+    }
+    const selector = request.matterId ? `[data-matter-row="${CSS.escape(request.matterId)}"]`
+      : request.sessionId ? `[data-session-id="${CSS.escape(request.sessionId)}"]` : '';
+    if (!selector) { focusedToken.current = request.token; return; }
+    const row = scroll.current?.querySelector<HTMLElement>(selector);
+    if (!row) return;
+    focusedToken.current = request.token;
+    row.scrollIntoView({ block: 'nearest' });
+    if (row.getClientRects().length) row.focus({ preventScroll: true });
+  }, [focusRequest, open, matters.value, groups, onRevealWorkPanel, onWidePreference]);
   const openRow = (row: WorkPanelRow) => {
     setLastSelected(row.id);
     setUnread(existing => new Set([...existing].filter(id => id !== row.id)));
@@ -233,6 +293,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
     : undefined;
   const waiting = !matters.value && !matters.error;
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [cancelNotice, setCancelNotice] = useState('');
   const historyHeading = useRef<HTMLElement>(null);
   const historySearch = useRef<HTMLInputElement>(null);
   const openHistory = () => {
@@ -247,23 +308,36 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const archiveLoading = matters.loading || Boolean(workIndex.more?.loading);
   const activeMore = more(['needsYou', 'active']);
   const expanded = open || (suppressed && !!onCloseMatterPane);
+  const activeCount = matters.value?.activeCount ?? activeMatters.length;
+  const pendingCount = groups.needsYou.length;
+  const badgeCount = open ? 0 : workPanelBadgeCount(activeCount, pendingCount);
+  const panelLabel = open || (suppressed && onCloseMatterPane)
+    ? i18n.t('projectAgent.workPanel.close')
+    : activeCount > 0 ? i18n.t('projectAgent.workPanel.openActive', { count: activeCount })
+      : pendingCount > 0 ? i18n.t('projectAgent.workPanel.openPending', { count: pendingCount })
+        : i18n.t('projectAgent.workPanel.open');
   const toggle = <button ref={trigger} type="button" className="bot-profile is-icon bot-work-panel-toggle"
-    aria-label={[i18n.t(expanded ? 'projectAgent.workPanel.close' : 'projectAgent.workPanel.open'), needsYou ? i18n.t('projectAgent.workPanel.needsYou') : null].filter(Boolean).join(', ')}
-    title={`${i18n.t(expanded ? 'projectAgent.workPanel.close' : 'projectAgent.workPanel.open')} (${displayShortcut(bindings.toggleDrawer.accelerator)})`}
+    aria-label={panelLabel}
+    title={`${panelLabel} (${displayShortcut(bindings.toggleDrawer.accelerator)})`}
     aria-expanded={expanded} aria-controls={suppressed ? undefined : id} data-needs-user={needsYou} data-active-matter={activeMatters.length > 0} onClick={() => {
       if (suppressed) {
         returning.current = null;
         close();
         onCloseMatterPane?.();
-      } else if (open) close();
+      } else if (open) {
+        if (detailOpen) onCloseMatterPane?.();
+        close();
+      }
       else { onRevealWorkPanel?.(); explicitFocus.current = true; chooseOpen(true); }
-    }}><PeerIcon name="listPanel" size={14} />{activeMatters.length ? <span className="bot-work-panel-notice" aria-hidden="true" /> : null}</button>;
+    }}><PeerIcon name="listPanel" size={16} />{badgeCount > 0 ? <span className="bot-work-panel-badge" data-work-badge aria-hidden="true">{workPanelBadgeText(badgeCount)}</span> : null}</button>;
   const panelContent = <aside ref={panel} id={id} inert={!open} aria-hidden={!open}
-      data-motion-open={open} data-warm-entry={warmEntry.current || undefined} data-work-panel-wide={wide} hidden={!open && !paintedMode}
+      data-motion-open={open} data-matter-phase={matterPhase} data-warm-entry={warmEntry.current || undefined} data-work-panel-wide={wide} hidden={!open && !paintedMode}
       className="bot-work-panel" aria-label={i18n.t('projectAgent.workPanel.title')} onKeyDown={event => {
         if (wide && event.key === 'Escape' && !event.defaultPrevented && !isImeKey(event.nativeEvent)
           && !interactionLayers.topInteractive() && panel.current?.contains(event.target as Node)) { event.preventDefault(); event.stopPropagation(); close(); }
       }}>
+      <div className="bot-work-panel-stack">
+      <div className="bot-work-panel-view is-overview" inert={detailOpen || relay ? true : undefined} aria-hidden={detailOpen || relay ? true : undefined} hidden={relay ? true : undefined}>
       <header className="bot-work-panel-head">
         <div className="bot-work-panel-heading">
           <PeerIcon name="listPanel" size={15} />
@@ -290,7 +364,23 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
           onRefresh={refreshLedger} showTitle />}
         {ledger.error && <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')} retry={refreshLedger} i18n={i18n} />}
         <MatterWorkList matters={activeMatters} count={matters.value?.activeCount ?? activeMatters.length} current={otherCurrent} loading={archiveLoading} available={!!matters.value}
-          active={open} selectedId={selectedId} unread={unread} i18n={i18n} more={activeMore} onOpen={openRow} />
+          active={open} selectedId={selectedId} unread={unread} i18n={i18n} more={activeMore} onOpen={openRow}
+          onQuickCancel={async row => {
+            if (row.target.kind !== 'matter') return false;
+            const matter = row.target.matter;
+            try {
+              const result = await clientApi.projectMatter(matterQuickCancelRequest({
+                workspaceId, matterId: matter.matterId, revision: matter.revision, briefRevision: matter.briefRevision,
+                reason: '', isZh: zh, operationId: crypto.randomUUID(),
+              }));
+              if (result.ok) {
+                setCancelNotice(zh ? `已取消 #${matter.number} 并移入历史` : `Cancelled #${matter.number} and moved it to history`);
+                await matters.reload();
+              }
+              return result.ok;
+            } catch { return false; }
+          }} />
+        {cancelNotice ? <p className="bot-work-panel-note" role="status">{cancelNotice}</p> : null}
         {waiting && <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p>}
         <section className="bot-work-panel-foundation">
           <header className="bot-work-panel-section-head"><h3>{i18n.t('projectAgent.workPanel.workbench')}</h3></header>
@@ -301,7 +391,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
             <PeerIcon name="clock" size={15} />{i18n.t('projectAgent.workPanel.automationsAndWatches')}<PeerIcon name="chevronRight" size={12} />
           </button>
         </section>
-        <WorkHistory i18n={i18n} rows={groups.closed} loading={archiveLoading || waiting} open={historyOpen}
+        <WorkHistory i18n={i18n} rows={groups.closed} knownTotal={archiveTotal} loading={archiveLoading || waiting} open={historyOpen}
           headingRef={historyHeading} searchRef={historySearch} onToggle={setHistoryOpen}
           unavailable={Boolean(matters.error || (!waiting && !workIndex.available))} onMore={archiveMore} onChoose={openRow}
           renderActions={row => row.session && <ArchivedWorkActions workspaceId={workspaceId} workspacePath={workspacePath ?? ''}
@@ -310,14 +400,16 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
           renderClassic={query => !global && workspacePath && <ClassicWorkHistory workspaceId={workspaceId}
             workspacePath={workspacePath} query={query} i18n={i18n} />} />
       </div>
+      </div>
+      {relay ? <InlineCanvasPopout title={relay.title} file={relay.file} html={relay.html} bytes={relay.bytes} zh={zh} onClose={closeInlineCanvasRelay} /> : null}
+      <div className="bot-work-panel-view is-detail" hidden={relay ? true : undefined} inert={!detailOpen || relay ? true : undefined} aria-hidden={!detailOpen || relay ? true : undefined}>
+        {matterDetail}
+      </div>
+      </div>
     </aside>;
-  return <div ref={layout} className="bot-main-body bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide}>
+  return <div ref={layout} className="bot-main-body bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide} data-matter-phase={matterPhase}>
     {(!suppressed || onCloseMatterPane) && (headerTarget ? createPortal(toggle, headerTarget) : <div className="bot-work-panel-local-trigger">{toggle}</div>)}
-    <div className="bot-work-primary">
-      {!selectedMatterId && !selectedSessionId && !suppressed && (matters.value?.needsYou.length || matters.value?.active.length) ? <div className="ws-matter-capsules">
-        {[...matters.value!.needsYou,...matters.value!.active].map(matter => <button key={matter.matterId} className="matter-chip" onClick={() => onOpenMatter({ ...matter, focusDecision: matter.needsYou })}>
-          <CraftedObjectIcon kind="matter" size={15} />#{matter.number} {matter.title} · <MatterBadge status={matter.needsYou?'needsYou':matter.status} isZh={i18n.locale.startsWith('zh')}/> <PeerIcon name="chevronRight" size={12} /></button>)}
-      </div> : null}{children}</div>
+    <div className="bot-work-primary">{children}</div>
     {overlayVisible ? <div ref={scrim} className="bot-work-panel-scrim" data-motion-open={open} aria-hidden="true" onClick={open ? close : undefined} /> : null}
     {panelContent}
 

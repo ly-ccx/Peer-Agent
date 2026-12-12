@@ -59,6 +59,7 @@ impl SessionSupervisor {
             .map_err(|_| ProjectError::code("worktree_reconciliation_required"))
     }
 
+    #[cfg(test)]
     pub(super) fn admit_worktree_operation(
         &self,
         plan: &mut Value,
@@ -101,6 +102,7 @@ impl SessionSupervisor {
     }
 
     pub(super) fn allow_worktree_dispatch(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        self.authorize_plan(plan)?;
         plan["worktreeOperation"]["dispatchAllowed"] = json!(true);
         self.write_plan(plan)
     }

@@ -194,6 +194,7 @@ fn archive_quota_failure_preserves_pending_dispatch_and_recovery_never_replays_i
     let server = Server::new(vec![
         reply_tool("read_file", json!({"path":"input.txt"})),
         reply_text("New task admitted."),
+        reply_text("Independent task admitted."),
     ]);
     let f = Fixture::new(&server);
     let text = "large observed content\n".repeat(1000);
@@ -246,25 +247,46 @@ fn archive_quota_failure_preserves_pending_dispatch_and_recovery_never_replays_i
         text
     );
     f.seed("p2", "c2", "s2", "work2", "epoch2");
-    let blocked = f.command("exec", "p2").output().unwrap();
+    // ADR 127 / #618: a dead writer no longer blocks a new task, but its
+    // unknown dispatch must remain auditable and must never be replayed.
+    let stop = &receipt["facts"]["control"]["stopReceipt"];
+    let claim_id = stop["resourceClaims"][0]["claimId"].as_str().unwrap();
+    let claim = || {
+        ExecutionResourceStore::open_existing_writable(f.root.path())
+            .unwrap()
+            .claim(claim_id)
+            .unwrap()
+            .unwrap()
+    };
+    let before = claim();
+    assert_eq!(before["state"], "reconciling");
+    assert_eq!(before["evidenceCalls"], stop["unknownCalls"]);
+    let next = f.command("exec", "p2").output().unwrap();
     assert!(
-        !blocked.status.success(),
-        "the unresolved original scope stays protected"
+        next.status.success(),
+        "{}",
+        String::from_utf8_lossy(&next.stderr)
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    let audit = claim();
+    assert_eq!(audit["state"], "released");
+    assert_eq!(audit["releaseReason"], "owner_dead_auto_reaped");
+    assert_eq!(audit["releasedUnknownCalls"], stop["unknownCalls"]);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(f.history().len(), 1);
+    f.seed("p3", "c3", "s3", "work3", "epoch3");
     let independent = f.root.path().join("independent-workspace");
     std::fs::create_dir(&independent).unwrap();
-    let path = f.root.path().join("goal-plans/p2.json");
+    let path = f.root.path().join("goal-plans/p3.json");
     let mut goal = get(&path);
     goal["targetWorkspacePath"] = json!(independent);
     put(&path, &goal);
-    let later = f.command("exec", "p2").output().unwrap();
+    let later = f.command("exec", "p3").output().unwrap();
     assert!(
         later.status.success(),
         "{}",
         String::from_utf8_lossy(&later.stderr)
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
 }
 
 #[test]

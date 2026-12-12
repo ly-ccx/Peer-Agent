@@ -78,7 +78,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             project_bot_read::handle_bot_list_obligation_grants,
         ),
         "project.bot.readConversation" => {
-            let latest = params["view"] == "interactions"
+            let interactive_view =
+                matches!(params["view"].as_str(), Some("interactions" | "cards"));
+            let latest = interactive_view
                 && [
                     "before",
                     "processFor",
@@ -102,7 +104,72 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.bot.getSession" => (Background, project_bot_read::handle_bot_get_session),
         "project.bot.listApprovals" => (Background, project_bot::handle_bot_list_approvals),
         "project.bot.listHistory" => (Background, project_bot::handle_bot_list_history),
-        "project.bot.search" => (Background, project_bot::handle_bot_search),
+        "project.matter.ask_gate" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.matter.ask_gate", p)
+        }),
+        "project.matter.answer_gate" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.matter.answer_gate", p)
+        }),
+        "project.worker.list" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.list", p)
+        }),
+        "project.worker.get" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.get", p)
+        }),
+        "project.worker.read" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.read", p)
+        }),
+        "project.worker.start" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.start", p)
+        }),
+        "project.worker.stop" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.stop", p)
+        }),
+        "project.worker.abandon" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worker.abandon", p)
+        }),
+        "project.worktree.list" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.list", p)
+        }),
+        "project.worktree.get" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.get", p)
+        }),
+        "project.worktree.ps" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.ps", p)
+        }),
+        "project.worktree.ports" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.ports", p)
+        }),
+        "project.worktree.ref_add" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.ref_add", p)
+        }),
+        "project.worktree.ref_rm" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.ref_rm", p)
+        }),
+        "project.worktree.cleanup_preview" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.cleanup_preview", p)
+        }),
+        "project.worktree.cleanup_run" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.cleanup_run", p)
+        }),
+        "project.wait.list" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.wait.list", p)
+        }),
+        "project.wait.get" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "project.wait.get", p)
+        }),
+        "project.wait.create" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.wait.create", p)
+        }),
+        "project.wait.cancel" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.wait.cancel", p)
+        }),
+        "bus.send" => (Write, |ctx, p| crate::control::handle(ctx, "bus.send", p)),
+        "bus.inbox" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "bus.inbox", p)
+        }),
+        "bus.reply" => (Write, |ctx, p| crate::control::handle(ctx, "bus.reply", p)),
+        "project.bot.search" => (Background, crate::control::search::handle),
         "project.bot.diagnostics" => (Background, project_bot_ops::handle_bot_diagnostics),
         "project.bot.readEvidence" => (Background, project_bot_ops::handle_bot_read_evidence),
         "project.session.coordination_log" => {
@@ -143,12 +210,21 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.get" => (Background, |ctx, params| {
             project_matter::handle(ctx, "get", params)
         }),
+        "project.matter.read_artifact" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "read_artifact", params)
+        }),
+        "project.matter.events" => (Background, |ctx, params| {
+            project_matter::handle(ctx, "events", params)
+        }),
         "project.matter.resolve_deliverable" => (Background, |ctx, params| {
             project_matter::handle(ctx, "resolve_deliverable", params)
         }),
         "project.matter.export_markdown" => (Background, |ctx, params| {
             project_matter::handle(ctx, "export_markdown", params)
         }),
+        "project.conversation.setRuntime" => {
+            (Write, project_bot_live::handle_set_conversation_runtime)
+        }
         "project.conversation.handoff.preview" => (
             Interactive,
             project_bot_live::handle_conversation_handoff_preview,
@@ -158,6 +234,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         }
         "project.bot.newConversation" => (Write, project_bot_live::handle_new_conversation),
         "project.bot.markRead" => (Write, project_bot::handle_bot_mark_read),
+        "project.bot.actHandoffCard" => (Write, project_bot_live::handle_handoff_card),
         "project.bot.submitInput" => (Write, project_bot_live::handle_submit_input),
         "project.bot.continueHistory" => (Write, project_bot_ops::handle_bot_continue_history),
         "project.bot.writeInputDraft" => (Write, project_bot_ops::handle_bot_write_input_draft),
@@ -186,6 +263,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         }),
         "project.matter.comment" => (Write, |ctx, params| {
             project_matter::handle(ctx, "comment", params)
+        }),
+        "project.matter.request_revision" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "request_revision", params)
         }),
         "project.matter.answer_decision" => (Write, |ctx, params| {
             project_matter::handle(ctx, "answer_decision", params)
@@ -245,9 +325,9 @@ pub(crate) struct ProjectIo {
 impl Default for ProjectIo {
     fn default() -> Self {
         Self {
-            interactive: Arc::new(Semaphore::new(3)),
-            background: Arc::new(Semaphore::new(2)),
-            writes: Arc::new(Semaphore::new(2)),
+            interactive: Arc::new(Semaphore::new(8)),
+            background: Arc::new(Semaphore::new(6)),
+            writes: Arc::new(Semaphore::new(4)),
             queued: [32, 32, 64].map(|n| Arc::new(Semaphore::new(n))),
             write_keys: Mutex::default(),
             reads: Mutex::default(),

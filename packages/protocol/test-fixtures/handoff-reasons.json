@@ -1,0 +1,14 @@
+[
+  ["target_workspace_dirty", "dirty", "尚未开始合并", "recheck_target"],
+  ["target_checkout_dirty", "dirty", "尚未开始合并", "recheck_target"],
+  ["merge_conflict", "conflict", "存在合并冲突", "resolve_conflict_in_task"],
+  ["target_branch_changed", "changed", "目标分支或提交已变化", "recheck_target"],
+  ["target_tip_changed", "changed", "目标分支或提交已变化", "recheck_target"],
+  ["target_branch_moved", "changed", "目标分支或提交已变化", "recheck_target"],
+  ["worktree_dirty", "worktree", "任务工作树", "recheck_target"],
+  ["candidate_evidence_missing", "evidence", "缺少候选提交的核验证据", "recheck_target"],
+  ["handoff_evidence_required", "evidence", "缺少候选提交的核验证据", "recheck_target"],
+  ["git_merge_failed", "failed", "Git 合并失败", "recheck_target"],
+  ["unexpected_code", "unknown", "合回已暂停", "recheck_target"],
+  ["handoff_confirmation_required", "ready", "待合回改动", "merge_now"]
+]

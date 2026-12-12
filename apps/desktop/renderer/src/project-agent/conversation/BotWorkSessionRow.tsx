@@ -1,19 +1,47 @@
+import { useState } from 'react';
 import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
-import type { I18nRuntime } from '@peer-agent/i18n';
+import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import { formatDrawerSessionStatus } from '../state/drawerState';
+import { matterDisplayKey, matterPresentation, type MatterDisplayState } from '../state/matterDisplayState';
+import { canQuickCancelMatter } from '../matter/collaboration';
 import { workPanelRelativeTime, type WorkPanelRow, type WorkPanelStatus } from '../state/botWorkPanelState';
 
 const paths: Record<WorkPanelStatus, React.ReactNode> = {
   attention: <><path d="M8 5.2v3.2" /><circle cx="8" cy="10.8" r=".7" fill="currentColor" stroke="none" /></>,
   running: <path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor" stroke="none" />,
+  review: null,
+  verification_failed: <path d="m6 6 4 4m0-4-4 4" />,
+  blocked: null,
   waiting: <path d="M8 4.8V8l2 1.4" />,
+  idle: null,
   delivered: <path d="m5.6 8.2 1.6 1.6 3.3-3.5" />,
   failed: <path d="m6 6 4 4m0-4-4 4" />,
   cancelled: <path d="M5.5 8h5" />,
 };
 
-export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = false, i18n, onOpen }: {
+const sessionStatusKey: Record<WorkPanelStatus, TranslationKey> = {
+  attention: 'projectAgent.workPanel.row.attention',
+  running: 'projectAgent.workPanel.row.running',
+  review: 'projectAgent.workPanel.matter.review',
+  verification_failed: 'projectAgent.workPanel.matter.verificationFailed',
+  blocked: 'projectAgent.workPanel.matter.blocked',
+  waiting: 'projectAgent.workPanel.row.waiting',
+  idle: 'projectAgent.workPanel.matter.idle',
+  delivered: 'projectAgent.workPanel.row.delivered',
+  failed: 'projectAgent.workPanel.row.failed',
+  cancelled: 'projectAgent.workPanel.row.cancelled',
+};
+
+function matterState(status: WorkPanelStatus): MatterDisplayState {
+  return status === 'failed' ? 'blocked' : status;
+}
+
+export function workPanelStatusKey(row: Pick<WorkPanelRow, 'status' | 'matterNumber'>): TranslationKey {
+  return row.matterNumber !== undefined ? matterDisplayKey(matterState(row.status)) : sessionStatusKey[row.status];
+}
+
+export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = false, i18n, onOpen, onQuickCancel }: {
   row: WorkPanelRow;
   now: number;
   selected?: boolean;
@@ -21,32 +49,70 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   absoluteTime?: boolean;
   i18n: I18nRuntime;
   onOpen: (row: WorkPanelRow) => void;
+  onQuickCancel?: (row: WorkPanelRow) => Promise<boolean>;
 }) {
   const relative = workPanelRelativeTime(row.timestamp, now, Boolean(i18n.locale?.startsWith('zh')));
-  const status = i18n.t(`projectAgent.workPanel.row.${row.status}`);
+  const status = i18n.t(sessionStatusKey[row.status]);
   const detail = row.session ? formatDrawerSessionStatus(row.session, i18n, row.session.statusLabel || status) : status;
   const signal = row.status === 'attention' || !unread ? null
     : i18n.t(row.status === 'failed' ? 'projectAgent.workPanel.unreadFailure' : 'projectAgent.workPanel.unreadProgress');
   const isMatter = row.matterNumber !== undefined;
-  const zh = i18n.locale.startsWith('zh');
-  const matterStatus = row.status === 'attention' ? (zh ? '待你拍板' : 'Needs your decision') : status;
+  const presented = isMatter && row.target.kind === 'matter'
+    ? matterPresentation(row.target.workSessions?.length
+      ? { ...row.target.matter, workSessions: row.target.workSessions }
+      : row.target.matter)
+    : null;
+  const matterStatus = presented ? i18n.t(presented.labelKey) : i18n.t(matterDisplayKey(matterState(row.status)));
+  const matterHint = presented?.hintKey ? i18n.t(presented.hintKey) : '';
   const stamp = relative && absoluteTime ? new Date(row.timestamp).toLocaleTimeString(i18n.locale,
     { hour: '2-digit', minute: '2-digit' }) : relative;
   const title = isMatter ? `#${row.matterNumber} ${row.title}` : row.title || status;
-  return <button type="button" className="bot-work-panel-row"
-    data-work-row={row.id} data-matter-row={row.matterId} data-session-id={row.sessionId}
-    data-status={row.status} aria-current={selected ? 'true' : undefined}
-    aria-label={[title, isMatter ? matterStatus : detail, signal, stamp].filter(Boolean).join(' · ')} title={`${title}\n${detail}`}
-    onClick={() => onOpen(row)}>
+  const quickCancel = isMatter && onQuickCancel && row.target.kind === 'matter' && canQuickCancelMatter(row.target.matter);
+  const body = <>
     {isMatter ? <CraftedObjectIcon kind="matter" size={17} /> : <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
       strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <circle cx="8" cy="8" r={row.status === 'attention' ? 5.6 : 5.5} />{paths[row.status]}
     </svg>}
     <span className="bot-work-panel-row-title"><FrozenExecutorBadge identity={row.session?.runtimeIdentity} />{title}</span>
-    {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={row.status} aria-hidden="true" />
-      {matterStatus}<PeerIcon name="chevronRight" size={12} /></span>
+    {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={presented?.display ?? row.status} data-lifecycle={presented?.lifecycle} aria-hidden="true" />
+      {matterStatus}{matterHint ? <span className="matter-lifecycle-hint">{matterHint}</span> : null}<PeerIcon className="bot-work-matter-chevron" name="chevronRight" size={12} /></span>
       : row.status === 'attention' ? <span className="bot-work-panel-pending">{status}</span>
       : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}
     {!isMatter && relative ? <time dateTime={row.timestamp} title={new Date(row.timestamp).toLocaleString(i18n.locale)}>{stamp}</time> : null}
+  </>;
+  if (quickCancel && row.matterNumber !== undefined) {
+    const matterLabel = [title, matterStatus, matterHint, signal, stamp].filter(Boolean).join(' · ');
+    return <div className="bot-work-panel-row bot-work-matter-row"
+      data-matter-row={row.matterId} data-status={row.status} aria-current={selected ? 'true' : undefined}>
+      <button type="button" className="bot-work-panel-row-main" data-work-row={row.id} data-session-id={row.sessionId}
+        aria-label={matterLabel} title={[title, detail, matterHint].filter(Boolean).join('\n')}
+        onClick={() => onOpen(row)}>{body}</button>
+      <MatterQuickClose number={row.matterNumber} isZh={Boolean(i18n.locale?.startsWith('zh'))} onCancel={() => onQuickCancel(row)} />
+    </div>;
+  }
+  const rowLabel = [title, isMatter ? matterStatus : detail, matterHint, signal, stamp].filter(Boolean).join(' · ');
+  return <button type="button" className="bot-work-panel-row"
+    data-work-row={row.id} data-matter-row={row.matterId} data-session-id={row.sessionId}
+    data-status={row.status} aria-current={selected ? 'true' : undefined}
+    aria-label={rowLabel} title={[title, detail, matterHint].filter(Boolean).join('\n')}
+    onClick={() => onOpen(row)}>{body}</button>;
+}
+
+function MatterQuickClose({ number, isZh, onCancel }: { number: number; isZh: boolean; onCancel: () => Promise<boolean> }) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  if (!open) return <button type="button" className="bot-work-matter-close" title={isZh ? '取消任务书' : 'Cancel matter'}
+    aria-label={isZh ? `取消任务书 #${number}` : `Cancel matter #${number}`}
+    onClick={event => { event.stopPropagation(); setOpen(true); }}>
+    <PeerIcon name="close" size={13} />
   </button>;
+  return <div className="bot-work-matter-confirm" role="group" aria-label={isZh ? `取消任务书 #${number}？` : `Cancel matter #${number}?`}
+    onClick={event => event.stopPropagation()}>
+    <span>{isZh ? `取消任务书 #${number}？` : `Cancel matter #${number}?`}</span>
+    <button type="button" disabled={busy} onClick={() => setOpen(false)}>{isZh ? '算了' : 'Keep'}</button>
+    <button type="button" className="is-confirm" disabled={busy} onClick={() => {
+      setBusy(true);
+      void onCancel().then(ok => { if (!ok) { setBusy(false); return; } setOpen(false); });
+    }}>{isZh ? '确认取消' : 'Confirm cancel'}</button>
+  </div>;
 }

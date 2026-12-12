@@ -151,15 +151,15 @@ export async function checkSharedUiConventions({ page, app, report, captureDirec
     const segments = await modes.getByRole('radio').evaluateAll(nodes => nodes.map(node => {
       const style = getComputedStyle(node);
       const { left, right, width, height } = node.getBoundingClientRect();
-      return { radius: style.borderRadius, expected: style.getPropertyValue('--ui-radius-control-compact').trim(),
+      const control = parseFloat(style.getPropertyValue('--ui-radius-control'));
+      return { radius: parseFloat(style.borderRadius), expected: control - 3,
         width, height, left, right };
     }));
     const viewportWidth = await page.evaluate(() => innerWidth);
     assert.deepEqual(await modes.getByRole('radio').allTextContents(), ['浅色', '深色', '跟随系统']);
     for (const [index, segment] of segments.entries()) {
-      assert.match(segment.expected, /^\d+(?:\.\d+)?px$/);
-      assert.equal(segment.radius, segment.expected, 'theme segments use the shared compact control radius');
-      assert.ok(parseFloat(segment.radius) > 0 && parseFloat(segment.radius) < Math.min(segment.width, segment.height) / 2);
+      assert.equal(segment.radius, segment.expected, 'theme segments use the concentric inner radius');
+      assert.ok(segment.radius > 0 && segment.radius < Math.min(segment.width, segment.height) / 2);
       assert.ok(segment.left >= 0 && segment.right <= viewportWidth);
       if (index > 0) assert.ok(segments[index - 1].right <= segment.left);
     }

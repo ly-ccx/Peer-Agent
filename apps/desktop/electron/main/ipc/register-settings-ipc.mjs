@@ -30,7 +30,7 @@ function owner(owner, register) {
   return Object.freeze({ owner, register });
 }
 
-export function createSettingsIpcRegistrations({ settings, permissions, listProviders, roleSpendUsd } = {}) {
+export function createSettingsIpcRegistrations({ settings, permissions, listProviders, roleSpendUsd, listRoutingRuntimes } = {}) {
   const getSettings = assertFunction(settings?.get, 'settings.get');
   const updateSettings = assertFunction(settings?.update, 'settings.update');
   const exportSettings = assertFunction(settings?.exportSettings, 'settings.exportSettings');
@@ -68,16 +68,21 @@ export function createSettingsIpcRegistrations({ settings, permissions, listProv
       ipc.handle('settings:import', () => importSettings());
     }),
     owner('model-routing-ipc', (ipc) => {
-      ipc.handle('model-routing:get', () => describeModelRouting(readProviders()));
-      ipc.handle('model-routing:update', (_event, partial) => {
-        const current = describeModelRouting(readProviders());
-        if (!current.providers.length) return current;
-        updateModelRouting(partial, readProviders());
-        return describeModelRouting(readProviders());
-      });
-      ipc.handle('model-routing:preview', () => previewModelRouting(readProviders(), {
+      const describe = (runtimes) => describeModelRouting(readProviders(), runtimes);
+      const update = (partial, runtimes) => {
+        const providers = readProviders();
+        if (!runtimes && !describeModelRouting(providers).providers.length) return describe();
+        updateModelRouting(partial, providers, runtimes);
+        return describe(runtimes);
+      };
+      const preview = (runtimes) => previewModelRouting(readProviders(), {
         spentByRole: readSpend() || {},
-      }));
+        ...(runtimes ? { runtimes } : {}),
+      });
+      const withRuntimes = (action) => listRoutingRuntimes ? listRoutingRuntimes().then(action) : action();
+      ipc.handle('model-routing:get', () => withRuntimes(describe));
+      ipc.handle('model-routing:update', (_event, partial) => withRuntimes((runtimes) => update(partial, runtimes)));
+      ipc.handle('model-routing:preview', () => withRuntimes(preview));
     }),
     owner('developer-settings-ipc', (ipc) => {
       ipc.handle('developer-settings:get', () => getDeveloperSettings());

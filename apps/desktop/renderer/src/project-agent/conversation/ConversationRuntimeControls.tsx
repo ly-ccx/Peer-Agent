@@ -7,13 +7,15 @@ import { runtimeReason } from '../../settings/runtimeCatalog';
 import { runtimeDisplayName, runtimeSelectable, type RuntimeDirectoryEntry } from '../../settings/runtimeDirectoryState';
 import { useRuntimeDirectory } from '../../settings/useRuntimeDirectory';
 import { PeerIcon } from '../../ui/icons';
+import { blankConversationLabel, handoffActionLabel, threadEngineEligible } from './globalPeerEngines';
+import { handoffCanDiscardQueued, queuedInputHandoffNote } from './conversationRuntimeCopy';
 import { ExecutorIcon, executorKindFromRuntime } from '../ExecutorIcon';
 import '../styles/conversation-runtime.css';
 
 export type ThreadAction = 'handoff' | 'blank';
 
-function engineName(kind: string, zh: boolean) {
-  if (kind === 'peer') return zh ? 'Peer 内置引擎' : 'Peer built-in engine';
+function engineName(kind: string, _zh: boolean) {
+  if (kind === 'peer') return 'Peer Core';
   if (kind === 'codex') return 'Codex CLI';
   if (kind === 'claude_code') return 'Claude Code';
   return kind;
@@ -41,10 +43,9 @@ function handoffReason(code: string, zh: boolean) {
   }
 }
 
-export function LockedConversationMenu({ thread, row, global, zh, onAction }: {
+export function LockedConversationMenu({ thread, row, zh, onAction }: {
   thread: DirectConversationRuntime;
   row?: RuntimeDirectoryEntry;
-  global: boolean;
   zh: boolean;
   onAction: (action: ThreadAction) => void;
 }) {
@@ -55,37 +56,41 @@ export function LockedConversationMenu({ thread, row, global, zh, onAction }: {
   const hint = thread.runtimeState === 'unavailable'
     ? (zh ? '冻结的实例不可用。可修复原实例或交接上下文。' : 'The locked instance is unavailable. Repair it or hand off the context.')
     : (locked && !thread.handoffDestinationId)
-      ? (zh ? '本对话已锁定当前引擎，同引擎模型可在右侧直接切换。' : 'This conversation is locked to its engine. Switch models for this engine on the right.')
+      ? (zh ? `当前会话已锁定使用 ${label}，开启新对话可切换其他引擎` : `This conversation is locked to ${label}. Start a new chat to switch engines.`)
       : (zh ? '原对话与草稿保留在此。' : 'The original conversation and draft are available here.');
   return <Dropdown value="" menuPlacement="up" className="bot-locked-runtime"
-    ariaLabel={`${label} · ${state}`} triggerLabel={`${label} · ${state}`} menuLabel={hint}
+    ariaLabel={locked ? hint : `${label} · ${state}`} triggerLabel={locked ? label : `${label} · ${state}`} title={hint} menuLabel={hint}
     prefix={locked ? <ExecutorIcon kind={executorKindFromRuntime(locked.kind, row?.manifest.icon)} size={14} /> : undefined}
+    suffix={locked ? <PeerIcon name="lock" size={11} className="bot-runtime-lock" /> : undefined}
     options={[
-      ...(!global && !thread.handoffDestinationId
-        ? [{ value: 'handoff', label: zh ? '交接上下文到其他引擎…' : 'Hand off context to another engine…', hint: zh ? '新开对话' : 'New chat' }]
+      ...(!thread.handoffDestinationId
+        ? [{ value: 'handoff', label: handoffActionLabel(zh), hint: zh ? '新开对话' : 'New chat' }]
         : []),
-      { value: 'blank', label: global ? (zh ? '新开空白对话…' : 'Start a blank chat…')
-        : (zh ? '使用其他引擎新开空白对话…' : 'Start a blank chat with another engine…'), hint: zh ? '不带历史' : 'Empty chat' },
+      { value: 'blank', label: blankConversationLabel(zh), hint: zh ? '不带历史' : 'Empty chat' },
     ]}
     onChange={value => { if (value === 'handoff' || value === 'blank') onAction(value); }}
   />;
 }
 
-export function ConversationRuntimeDialog({ action, thread, workspaceId, global, zh, restoreFocusRef, onClose, onOpenThread }: {
+export function ConversationRuntimeDialog({ action, thread, workspaceId, zh, restoreFocusRef, onClose, onOpenThread, preferredTargetId }: {
   action: ThreadAction;
   thread: DirectConversationRuntime;
   workspaceId: string;
-  global: boolean;
   zh: boolean;
   restoreFocusRef: RefObject<HTMLElement | null>;
   onClose: () => void;
   onOpenThread: (id: string) => void;
+  /** Engine chosen in the unified capsule before this dialog opens. */
+  preferredTargetId?: string;
 }) {
   const { entries } = useRuntimeDirectory();
-  const eligible = entries.filter(row => row.source === 'configured' && runtimeSelectable(row)
-    && (!global || row.manifest.category === 'builtin')
-    && (global || row.instance.instanceId !== thread.lockedRuntime?.instanceId));
-  const [selection, setSelection] = useState('');
+  const eligible = entries.filter(row => threadEngineEligible(
+    row.source,
+    runtimeSelectable(row),
+    row.instance.instanceId,
+    thread.lockedRuntime?.instanceId,
+  ));
+  const [selection, setSelection] = useState(preferredTargetId ?? '');
   const target = eligible.find(row => row.instance.instanceId === selection) ?? eligible[0];
   const targetId = target?.instance.instanceId ?? '';
   const sourceId = thread.conversationId;
@@ -110,8 +115,10 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, global,
 
   const receipt = preview?.target === targetId ? preview.result : undefined;
   const readyPreview = receipt?.ok ? receipt : undefined;
+  const blockers = readyPreview?.blockers ?? [];
+  const discardQueued = handoffCanDiscardQueued(blockers);
   const canCommit = Boolean(targetId) && (action === 'blank' ||
-    Boolean(readyPreview?.settled && readyPreview.pack && readyPreview.targetAdmission.admitted));
+    Boolean(readyPreview?.pack && readyPreview.targetAdmission.admitted && (readyPreview.settled || discardQueued)));
   const title = action === 'handoff'
     ? zh ? '交接上下文到新对话' : 'Hand off context to a new chat'
     : zh ? '新开空白对话' : 'Start a blank chat';
@@ -126,7 +133,9 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, global,
   ] : [];
   const status = readyPreview
     ? (readyPreview.settled ? (zh ? '源对话已停稳' : 'Source conversation has settled')
-      : readyPreview.blockers.map(code => handoffReason(code, zh)).join(' · '))
+      : discardQueued
+        ? queuedInputHandoffNote(zh)
+        : readyPreview.blockers.map(code => handoffReason(code, zh)).join(' · '))
     : receipt ? handoffReason(receipt.ok ? 'HANDOFF_GOAL_UNAVAILABLE' : receipt.code, zh)
       : (targetId ? (zh ? '正在检查源对话' : 'Checking the source conversation')
         : (zh ? '暂无已准入的目标引擎' : 'No eligible target engine'));
@@ -142,11 +151,12 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, global,
       } else {
         if (!readyPreview || !sourceId) return;
         const targetRevision = readyPreview.targetAdmission.revision;
-        const key = JSON.stringify([sourceId, targetId, readyPreview.sourceRevision, targetRevision]);
+        const key = JSON.stringify([sourceId, targetId, readyPreview.sourceRevision, targetRevision, discardQueued]);
         if (retry.current?.key !== key) retry.current = { key, operationId: crypto.randomUUID() };
         result = await clientApi.projectConversationHandoffCommit({
           workspaceId, sourceConversationId: sourceId, targetInstanceId: targetId,
           targetRevision, sourceRevision: readyPreview.sourceRevision, operationId: retry.current.operationId,
+          ...(discardQueued ? { discardQueuedInputs: true } : {}),
         });
       }
       if (!result.ok) {
@@ -217,7 +227,9 @@ export function ConversationRuntimeDialog({ action, thread, workspaceId, global,
         <button type="button" className="bot-handoff-cancel" disabled={inFlight} onClick={requestClose}>{zh ? '取消' : 'Cancel'}</button>
         <button type="button" className="bot-handoff-confirm" disabled={!canCommit || inFlight} onClick={() => void submit(requestClose)}>
           {inFlight ? (zh ? '正在创建…' : 'Creating…') : action === 'handoff'
-            ? (zh ? '创建新对话并交接' : 'Create chat and hand off')
+            ? (discardQueued
+              ? (zh ? '放弃排队输入并交接' : 'Discard queued input and hand off')
+              : (zh ? '创建新对话并交接' : 'Create chat and hand off'))
             : (zh ? '创建空白对话' : 'Create blank chat')}
         </button>
       </footer>

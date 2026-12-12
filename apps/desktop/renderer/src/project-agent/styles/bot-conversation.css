@@ -42,6 +42,12 @@
   padding: 20px 0 8px;
 }
 
+.bot-thread:focus,
+.bot-thread:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 .bot-thread-shell {
   position: relative;
   display: flex;
@@ -111,6 +117,38 @@
   padding-bottom: var(--motion-layout-space);
 }
 
+.bot-thread-row:focus,
+.bot-thread-row:focus-visible,
+.bot-thread :is(.bot-reply, .bot-user, .bot-system, .bot-context-boundary, .bot-reply-alias)[tabindex="-1"]:focus,
+.bot-thread :is(.bot-reply, .bot-user, .bot-system, .bot-context-boundary, .bot-reply-alias)[tabindex="-1"]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+/* Settled history rows skip offscreen style and layout. Focus and open menus
+   drop containment so popovers are not clipped. Hover must not: the cursor
+   sits on the row being measured, and a hover-sized border box feeds back
+   into the virtual window until React stops the update. */
+.bot-thread-row[data-settled="true"] {
+  content-visibility: auto;
+  contain: layout style;
+  /* The stored row size is the border box and already includes this row's
+     trailing gap. contain-intrinsic-size is the content box, so the gap stays
+     outside it. Counting the gap twice makes the placeholder taller than the
+     rendered row and walks the virtual window. */
+  contain-intrinsic-block-size: auto calc(var(--row-intrinsic-size, 72px) - var(--motion-layout-space, 16px));
+}
+
+.bot-thread-row[data-settled="true"]:focus-within,
+.bot-thread-row[data-settled="true"]:has([aria-expanded="true"]),
+.bot-thread-row[data-settled="true"]:has([data-failed]),
+.bot-thread-row[data-settled="true"]:has([data-copied]),
+.bot-thread-row[data-settled="true"]:has(.bot-message-actions[data-pinned="true"]),
+.bot-thread-row[data-settled="true"].motion-enter-layout {
+  content-visibility: visible;
+  contain: none;
+}
+
 /* A one-line status follows the message it belongs to. It does not take a full paragraph gap. */
 .bot-thread-row:has(> .bot-agent-activity),
 .bot-thread-row:has(> .bot-separator),
@@ -164,7 +202,7 @@
   justify-content: center;
 }
 
-.bot-thread[data-single-system="true"] .bot-system:not(:has(> .bot-narration, > .bot-cards > .bot-card > .bot-reply-body)) {
+.bot-thread[data-single-system="true"] .bot-system:not(.bot-system-handoff):not(:has(> .bot-narration, > .bot-cards > .bot-card > .bot-reply-body)) {
   width: min(420px, 100%);
   margin-inline: auto;
 }
@@ -1124,6 +1162,15 @@
   margin-top: 6px;
 }
 
+/* Status lines sit in the same centered column as the composer, with no frame. */
+.bot-convo > .bot-thread-error {
+  align-self: center;
+  box-sizing: border-box;
+  width: var(--bot-column-width);
+  min-width: 0;
+  margin: 8px var(--bot-column-gutter) 0;
+}
+
 .bot-composer {
   display: flex;
   flex-direction: column;
@@ -1135,6 +1182,12 @@
   background: var(--control-composer);
   box-shadow: var(--shadow-composer);
   transition: border-color var(--za-motion-fast) var(--za-ease-standard);
+  container-type: inline-size;
+  container-name: composer;
+}
+
+.bot-convo > .bot-composer {
+  width: min(var(--bot-column-max), calc(100cqw - 2 * var(--bot-column-gutter)));
 }
 
 .bot-composer:focus-within {
@@ -1230,15 +1283,29 @@
   opacity: 1;
 }
 
+.bot-composer textarea[readonly] {
+  caret-color: transparent;
+}
+
 .bot-composer-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .bot-composer > .bot-composer-bar {
   flex-wrap: wrap;
+}
+
+@media (min-width: 1280px) {
+  .bot-composer > .bot-composer-bar,
+  .bot-composer > .bot-composer-bar > :is(.bot-composer-leading, .bot-composer-actions),
+  .bot-composer > .bot-composer-bar .bot-model-toolbar {
+    flex-wrap: nowrap;
+  }
 }
 
 .bot-composer-actions {
@@ -1420,7 +1487,21 @@
 
 .bot-composer-leading { display: flex; flex: none; align-items: center; gap: 8px; min-width: 0; }
 .bot-composer-leading p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bot-composer-bar .bot-attach-button { color: var(--graphite-soft); padding: 6px; border: 0; border-radius: var(--ui-radius-control); background: transparent; flex: none; }
+.bot-composer-bar .bot-composer-leading :is(.bot-attach-button, .bot-access-picker > button, .bot-branch-trigger) {
+  box-sizing: border-box;
+  width: auto;
+  height: 28px;
+  min-height: 28px;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+}
+.bot-composer-bar .bot-composer-leading .bot-attach-button {
+  width: 28px;
+  padding: 0;
+  color: var(--graphite-soft);
+  flex: none;
+}
 .bot-composer-bar .bot-attach-button:hover:not(:disabled) { background: var(--control-fill); color: var(--graphite-base); }
 .bot-composer.is-file-drop { border-color: var(--graphite-soft); }
 .bot-file-drop-hint { position: absolute; inset: 0; border-radius: inherit; display: grid; place-items: center; background: var(--paper-base); pointer-events: none; z-index: 2; }
@@ -1436,6 +1517,7 @@
 .bot-attachment-remove { position: absolute; right: -5px; top: -5px; display: grid; place-items: center; border: 1px solid var(--chrome-hairline); padding: 3px; border-radius: var(--ui-radius-circle); background: var(--paper-base); color: var(--graphite-soft); cursor: pointer; }
 .bot-attachment:has(.bot-attachment-remove) { margin-right: 3px; }
 .bot-attachment-error { margin: 0; font-size: 12px; color: var(--state-danger); }
+.bot-attachment-warning { margin: 0 0 6px; font-size: 12px; line-height: 1.45; color: var(--state-warning); }
 .bot-attachment-status { margin: 0; font-size: 12px; color: var(--graphite-soft); }
 
 .bot-message-author {
@@ -1618,4 +1700,102 @@
   content: "";
   flex: 1;
   border-block-start: 1px solid var(--border-hairline, var(--chrome-hairline));
+}
+
+@container composer (max-width: 500px) {
+  .bot-composer > .bot-composer-bar,
+  .bot-composer > .bot-composer-bar > :is(.bot-composer-leading, .bot-composer-actions),
+  .bot-composer > .bot-composer-bar .bot-model-toolbar { flex-wrap: nowrap; }
+  .bot-composer-leading > * { flex: none; }
+  .bot-composer-bar .bot-composer-actions .bot-model-toolbar { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  /* Reserve room for the capsule and fixed send/stop controls. If the
+     container cannot fit both groups, move the whole trailing group down. */
+  .bot-composer > .bot-composer-bar:has(.unified-runtime-anchor) { flex-wrap: wrap; }
+  .bot-composer-bar .bot-composer-actions:has(.unified-runtime-anchor) {
+    flex: 1 1 174px;
+    min-width: min(174px, 100%);
+    flex-wrap: wrap;
+  }
+  .bot-composer-actions > button { flex: none; }
+}
+
+/* Session handoffs share no generic question chrome or conversational controls. */
+.bot-thread-row:has(> .bot-system-handoff):has(+ .bot-thread-row > .bot-system-handoff) {
+  --motion-layout-space: 10px;
+  padding-bottom: 10px;
+}
+.bot-cards:has(> .bot-handoff) { gap: 10px; }
+.bot-handoff {
+  --paper-elevated: var(--paper-raised);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  gap: 9px;
+  padding: 14px 16px;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-inset);
+  background: var(--paper-elevated);
+  color: var(--graphite-base);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.bot-handoff header { display: flex; align-items: center; gap: 8px; }
+.bot-handoff header > span {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ui-radius-circle);
+  background: var(--graphite-soft);
+}
+.bot-handoff[data-status="paused"] header > span { background: var(--state-warn); }
+.bot-handoff[data-status="conflict"] header > span { background: var(--state-danger-text); }
+.bot-handoff header strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  font-weight: 580;
+}
+.bot-handoff time,
+.bot-handoff-target,
+.bot-handoff-files span {
+  color: var(--graphite-soft);
+  font-size: 11.5px;
+}
+.bot-handoff-target { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 8px; }
+.bot-handoff code {
+  color: var(--graphite-base);
+  font: 12px/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.bot-handoff-reason code { color: var(--graphite-soft); margin-inline-start: 8px; font-size: 11px; }
+.bot-handoff-files { display: grid; gap: 2px; }
+.bot-handoff-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bot-handoff-actions button {
+  min-height: 30px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  color: var(--graphite-base);
+  font-size: 12px;
+  background: transparent;
+}
+.bot-handoff-actions button:first-child { background: var(--control-fill); font-weight: 550; }
+.bot-handoff-actions button:hover:not(:disabled) { background: var(--control-fill-hover); }
+.bot-handoff-actions button:focus-visible { outline: 2px solid var(--graphite-soft); outline-offset: 2px; }
+.bot-handoff-actions button:disabled { cursor: wait; }
+.bot-handoff-actions button[data-action="discard_changes"],
+.bot-handoff [role="alert"] { color: var(--state-danger-text); }
+.bot-handoff-actions button[data-action="confirm"],
+.bot-handoff-actions button[data-action="confirm"]:hover:not(:disabled) {
+  background: var(--state-danger);
+  color: var(--chrome-keycap-fg);
 }

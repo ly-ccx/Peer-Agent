@@ -46,13 +46,45 @@ async fn live_probe_and_claude_permissions_close_native_shell() {
         let permissions = permission.claude();
         assert_eq!(permissions.permission_mode, "dontAsk");
         assert_eq!(permissions.allowed_tools, "");
-        for tool in ["Bash", "PowerShell"] {
-            assert!(!permissions.tools.split(',').any(|allowed| allowed == tool));
+        assert!(
+            !permissions
+                .tools
+                .split(',')
+                .any(|allowed| allowed == "PowerShell")
+        );
+        assert!(
+            permissions
+                .disallowed_tools
+                .split(',')
+                .any(|denied| denied == "PowerShell")
+        );
+        if permission == RuntimePermissionTranslator::FullAccess {
+            assert!(
+                permissions
+                    .tools
+                    .split(',')
+                    .any(|allowed| allowed == "Bash")
+            );
+            assert!(
+                !permissions
+                    .disallowed_tools
+                    .split(',')
+                    .any(|denied| denied == "Bash")
+            );
+            assert!(!permissions.allows_bash_command("cat .env"));
+            assert!(!permissions.allows_bash_command("cat ~/.ssh/id_rsa"));
+        } else {
+            assert!(
+                !permissions
+                    .tools
+                    .split(',')
+                    .any(|allowed| allowed == "Bash")
+            );
             assert!(
                 permissions
                     .disallowed_tools
                     .split(',')
-                    .any(|denied| denied == tool)
+                    .any(|denied| denied == "Bash")
             );
         }
     }

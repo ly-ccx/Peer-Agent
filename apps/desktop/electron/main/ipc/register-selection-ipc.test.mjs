@@ -5,12 +5,16 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createConversationStore } from '../../../../../packages/conversation-store/src/index.mjs';
+import { projectConversationHistory } from '@peer-agent/runtime-core';
 import { selectionTextHash } from '../../../../../packages/conversation-store/src/selection-reference.mjs';
 import { createSelectionIpcRegistrations } from './register-selection-ipc.mjs';
 import { createCatalogIpcMain } from './catalog-ipc-main.mjs';
 import { createTrustedWindowRegistry } from './trusted-window-registry.mjs';
-import { appendSelectionQuote } from '../../../renderer/src/chat/state/selectionQuoteAttachment.ts';
-import { toApiMessages } from '../../../renderer/src/chat/state/apiMessageMapping.ts';
+import { appendSelectionQuote } from '../../../renderer/src/chat/state/composerQuote.ts';
+
+function toApiMessages(messages) {
+  return projectConversationHistory(messages).messages;
+}
 
 function setup(t, role = 'main') {
   const root = mkdtempSync(join(tmpdir(), 'selection-ipc-'));

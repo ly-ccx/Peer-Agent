@@ -2,6 +2,7 @@ use super::{
     cli_resolve::ResolvedLaunch,
     process::{ManagedCli, PROBE_CLEANUP_BUDGET},
 };
+use peer_protocol::model_routing::{RoutingRuntimeModel, sort_reasoning_efforts};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -10,6 +11,7 @@ use std::path::Path;
 pub(super) struct CodexModels {
     pub models: Vec<String>,
     pub shared_efforts: Vec<String>,
+    pub routing_models: Vec<RoutingRuntimeModel>,
 }
 
 #[derive(Deserialize)]
@@ -24,6 +26,10 @@ struct ModelPage {
 struct CatalogModel {
     model: String,
     hidden: bool,
+    #[serde(default)]
+    input_modalities: Vec<String>,
+    #[serde(default)]
+    default_reasoning_effort: Option<String>,
     supported_reasoning_efforts: Vec<EffortOption>,
 }
 
@@ -38,17 +44,16 @@ pub(super) async fn handshake(
     dir: &Path,
 ) -> Result<CodexModels, &'static str> {
     let mut driver = CodexAppServerHarness::connect(launch, dir, dir).await?;
-    let models = tokio::time::timeout(Duration::from_millis(200), driver.models())
+    // A cold authenticated app-server may fetch its catalog upstream before responding.
+    let models = tokio::time::timeout(Duration::from_secs(12), driver.models())
         .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+        .unwrap_or(Err("runtime_model_catalog_timeout"));
     driver
         .cli
         .stop_with_budget(PROBE_CLEANUP_BUDGET)
         .await
         .map_err(|_| "runtime_stop_unconfirmed")?;
-    Ok(models)
+    models
 }
 
 pub(super) async fn inspect(
@@ -102,27 +107,30 @@ pub(super) async fn schema(
         super::process::CliEnvironment::Native,
     )
     .await?;
-    let verified = |filename: &str, required: &[&str]| {
+    let read_schema = |filename: &str| -> Option<Value> {
         let path = if filename.contains("RequestApprovalParams") {
             output.join(filename)
         } else {
             output.join("v2").join(filename)
         };
-        let Ok(meta) = path.symlink_metadata() else {
-            return false;
-        };
+        let meta = path.symlink_metadata().ok()?;
         if !meta.is_file() || meta.len() > 512 * 1024 {
-            return false;
+            return None;
         }
-        let Some(doc) = std::fs::read(path)
+        std::fs::read(path)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        else {
+    };
+    let verified = |filename: &str, required: &[&str]| {
+        let Some(doc) = read_schema(filename) else {
             return false;
         };
         required
             .iter()
             .all(|field| doc["properties"].get(field).is_some())
+    };
+    let Some(turn_start_doc) = read_schema("TurnStartParams.json") else {
+        return Err("runtime_schema_incompatible");
     };
     if !verified(
         "ThreadStartParams.json",
@@ -133,12 +141,13 @@ pub(super) async fn schema(
             "approvalPolicy",
             "approvalsReviewer",
         ],
-    ) || !verified(
-        "TurnStartParams.json",
-        &["threadId", "input", "model", "effort"],
-    ) {
+    ) || !["threadId", "input", "model", "effort"]
+        .iter()
+        .all(|field| turn_start_doc["properties"].get(field).is_some())
+    {
         return Err("runtime_schema_incompatible");
     }
+    let supports_image_input = schema_supports_image_user_input(&turn_start_doc);
     Ok(RuntimeCapabilities {
         supports_direct_chat: true,
         supports_persistent_thread: verified(
@@ -182,9 +191,32 @@ pub(super) async fn schema(
             target_os = "macos",
             target_os = "linux"
         )),
+        supports_image_input: Some(supports_image_input),
         quota_source: QuotaSource::Combined,
         models: vec![],
         efforts: vec![],
+    })
+}
+
+fn schema_supports_image_user_input(doc: &Value) -> bool {
+    let Some(user_input) = doc.pointer("/definitions/UserInput") else {
+        return false;
+    };
+    let variants = user_input["oneOf"]
+        .as_array()
+        .or_else(|| user_input["anyOf"].as_array());
+    let Some(variants) = variants else {
+        return false;
+    };
+    variants.iter().any(|variant| {
+        variant
+            .pointer("/properties/type/enum")
+            .and_then(Value::as_array)
+            .is_some_and(|kinds| {
+                kinds
+                    .iter()
+                    .any(|kind| matches!(kind.as_str(), Some("localImage" | "image")))
+            })
     })
 }
 
@@ -207,6 +239,7 @@ pub enum CodexOperation<'a> {
         identity: Box<RuntimeFrozenIdentity>,
         transcript: Box<super::HarnessTranscript>,
         input: String,
+        images: Vec<super::ExternalImageAttachment>,
     },
     Steer(String),
     Interrupt,
@@ -324,6 +357,7 @@ pub struct CodexAppServerHarness {
     sandbox: Sandbox,
     model: Option<String>,
     usage: Option<CodexUsage>,
+    turn_images_dir: Option<tempfile::TempDir>,
 }
 
 struct Production {
@@ -450,6 +484,10 @@ impl CodexAppServerHarness {
                 control_url,
                 "-c",
                 "mcp_servers.peer_control.bearer_token_env_var=\"PEER_CONTROL_MCP_TOKEN\"",
+                // This scoped Core endpoint applies Peer authorization and records Evidence.
+                // Codex's MCP confirmation would stop the request before it reaches Core.
+                "-c",
+                "mcp_servers.peer_control.default_tools_approval_mode=\"approve\"",
             ]);
         }
         let mut cli = ManagedCli::spawn_production(&launch, &args, cwd)
@@ -476,6 +514,7 @@ impl CodexAppServerHarness {
     }
 
     pub(super) async fn stop_process(&mut self) -> Result<(), &'static str> {
+        self.turn_images_dir = None;
         self.poisoned = true;
         self.cli
             .stop()
@@ -492,6 +531,7 @@ impl CodexAppServerHarness {
         {
             return false;
         }
+        self.turn_images_dir = None;
         self.thread = None;
         self.model = None;
         true
@@ -525,20 +565,32 @@ impl CodexAppServerHarness {
             sandbox: Sandbox::ReadOnly,
             model: None,
             usage: None,
+            turn_images_dir: None,
         }
     }
     pub fn unresolved_attempt(&self) -> Option<&RuntimeFrozenIdentity> {
         self.attempt.as_ref()
     }
     async fn frame(&mut self) -> Result<Value, &'static str> {
-        let bytes = self
-            .cli
-            .line(128 * 1024)
-            .await
-            .map_err(|_| "runtime_disconnected")?;
+        let bytes = self.cli.line(128 * 1024).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                "runtime_frame_limit"
+            } else {
+                "runtime_disconnected"
+            }
+        })?;
         serde_json::from_slice(&bytes).map_err(|_| "runtime_invalid_frame")
     }
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, &'static str> {
+        self.request_observed(method, params, None).await
+    }
+
+    async fn request_observed(
+        &mut self,
+        method: &str,
+        params: Value,
+        on_dispatched: Option<&mut (dyn FnMut() + Send)>,
+    ) -> Result<Value, &'static str> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -548,20 +600,34 @@ impl CodexAppServerHarness {
             .send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await
             .map_err(|_| "runtime_disconnected")?;
+        if let Some(dispatched) = on_dispatched {
+            dispatched();
+        }
         for _ in 0..32 {
             let frame = self.frame().await?;
             if frame.get("method").is_some() && self.frames.len() < 32 {
                 self.frames.push_back(frame);
             } else if frame["id"] == id && frame.get("method").is_none() {
                 if let Some(error) = frame.get("error") {
+                    let message = error["message"].as_str().unwrap_or("");
+                    let lower = message.to_ascii_lowercase();
+                    if error["code"] == 401
+                        || error["code"] == 403
+                        || lower.contains("forbidden")
+                        || lower.contains("unauthorized")
+                        || lower.contains("authentication")
+                        || lower.contains("invalid api key")
+                        || lower.contains("invalid_api_key")
+                        || lower.contains("401")
+                    {
+                        return Err("codex_unauthorized");
+                    }
                     return Err(
                         if method == "thread/resume"
                             && error["code"].as_i64() == Some(-32600)
                             && params["threadId"].as_str().is_some_and(|thread| {
-                                error["message"].as_str().is_some_and(|message| {
-                                    message.strip_prefix("no rollout found for thread id ")
-                                        == Some(thread)
-                                })
+                                message.strip_prefix("no rollout found for thread id ")
+                                    == Some(thread)
                             })
                         {
                             "runtime_thread_missing"
@@ -582,8 +648,10 @@ impl CodexAppServerHarness {
         let mut cursor = None;
         let mut seen_cursors = BTreeSet::new();
         let mut models = BTreeSet::new();
-        let mut shared_efforts: Option<BTreeSet<String>> = None;
-        for _ in 0..4 {
+        let mut routing_models = std::collections::BTreeMap::new();
+        let mut shared_efforts: Option<Vec<String>> = None;
+        // 64 pages x 128 KiB per response, also bounded by the handshake deadline.
+        for _ in 0..64 {
             let reply = self
                 .request(
                     "model/list",
@@ -596,35 +664,54 @@ impl CodexAppServerHarness {
                 if row.model.is_empty() || row.model.len() > 256 {
                     return Err("runtime_invalid_frame");
                 }
-                models.insert(row.model);
-                let supported: BTreeSet<_> = row
-                    .supported_reasoning_efforts
-                    .into_iter()
-                    .map(|option| option.reasoning_effort)
-                    .collect();
+                if !super::instance::safe_catalog_id(&row.model)
+                    || !models.insert(row.model.clone())
+                {
+                    continue;
+                }
+                let supported = sort_reasoning_efforts(
+                    row.supported_reasoning_efforts
+                        .into_iter()
+                        .map(|option| option.reasoning_effort),
+                );
                 match &mut shared_efforts {
                     Some(shared) => shared.retain(|effort| supported.contains(effort)),
-                    None => shared_efforts = Some(supported),
+                    None => shared_efforts = Some(supported.clone()),
                 }
+                routing_models.insert(
+                    row.model.clone(),
+                    RoutingRuntimeModel {
+                        label: row.model.clone(),
+                        id: row.model,
+                        family: "openai".into(),
+                        supports_vision: row.input_modalities.iter().any(|kind| kind == "image"),
+                        reasoning_effort_levels: supported,
+                        default_reasoning_effort: row.default_reasoning_effort,
+                    },
+                );
             }
             match page.next_cursor {
                 None => {
                     return Ok(CodexModels {
                         models: models.into_iter().collect(),
-                        shared_efforts: shared_efforts.unwrap_or_default().into_iter().collect(),
+                        shared_efforts: shared_efforts.unwrap_or_default(),
+                        routing_models: routing_models.into_values().collect(),
                     });
                 }
                 Some(next)
-                    if !next.is_empty()
+                    if !next.trim().is_empty()
                         && next.len() <= 256
                         && seen_cursors.insert(next.clone()) =>
                 {
                     cursor = Some(next)
                 }
-                Some(_) => return Err("runtime_invalid_frame"),
+                Some(next) if next.trim().is_empty() || next.len() > 256 => {
+                    return Err("runtime_catalog_invalid_cursor");
+                }
+                Some(_) => return Err("runtime_catalog_cursor_loop"),
             }
         }
-        Err("runtime_message_limit")
+        Err("runtime_catalog_page_limit")
     }
 
     async fn open(
@@ -642,7 +729,7 @@ impl CodexAppServerHarness {
             params["excludeTurns"] = json!(true);
             match self.request("thread/resume", params).await {
                 Ok(reply) => (reply, Some(thread), None),
-                Err("runtime_thread_missing") => (
+                Err("runtime_thread_missing" | "runtime_request_rejected") => (
                     self.request("thread/start", start).await?,
                     None,
                     Some(thread),
@@ -675,16 +762,19 @@ impl CodexAppServerHarness {
     pub async fn cancel_turn(&mut self) -> Result<(), &'static str> {
         if self.turn.is_some() && !self.poisoned {
             let _ = tokio::time::timeout(Duration::from_millis(190), async {
-                self.operate(CodexOperation::Interrupt).await?;
+                self.operate(CodexOperation::Interrupt, None).await?;
                 loop {
                     match self.next().await? {
                         CodexObservation::Completed { .. } => return Ok::<(), &'static str>(()),
                         CodexObservation::Approval { ticket, .. } => {
-                            self.operate(CodexOperation::Decide {
-                                ticket,
-                                approval: None,
-                                checkout: None,
-                            })
+                            self.operate(
+                                CodexOperation::Decide {
+                                    ticket,
+                                    approval: None,
+                                    checkout: None,
+                                },
+                                None,
+                            )
                             .await?;
                         }
                         _ => {}
@@ -693,6 +783,7 @@ impl CodexAppServerHarness {
             })
             .await;
         }
+        self.turn_images_dir = None;
         self.poisoned = true;
         self.cli
             .stop()
@@ -932,6 +1023,7 @@ impl CodexAppServerHarness {
                 transcript.finish(identity, &status, thread)?;
                 self.transcript = None;
                 self.turn = None;
+                self.turn_images_dir = None;
                 self.items.clear();
                 self.approved_items.clear();
                 self.seen.clear();
@@ -1005,7 +1097,11 @@ impl CodexAppServerHarness {
         Err("runtime_message_limit")
     }
 
-    async fn operate(&mut self, op: CodexOperation<'_>) -> Result<CodexObservation, &'static str> {
+    async fn operate(
+        &mut self,
+        op: CodexOperation<'_>,
+        on_dispatched: Option<&mut (dyn FnMut() + Send)>,
+    ) -> Result<CodexObservation, &'static str> {
         match op {
             CodexOperation::Open { model, resume } if self.thread.is_none() => {
                 self.open(model, resume).await
@@ -1014,6 +1110,7 @@ impl CodexAppServerHarness {
                 identity,
                 transcript,
                 input,
+                images,
             } if self.attempt.is_none() && self.thread.is_some() => {
                 self.progress = transcript.progress(&identity)?;
                 if self.progress.stalled() {
@@ -1024,8 +1121,23 @@ impl CodexAppServerHarness {
                 } else {
                     input
                 };
-                let mut params =
-                    json!({"threadId":self.thread,"input":[{"type":"text","text":input}]});
+                let mut input_items = Vec::with_capacity(images.len() + 1);
+                let staged_dir = if images.is_empty() {
+                    None
+                } else {
+                    let (dir, paths) = super::media::materialize_codex_turn_images(&images)?;
+                    for path in paths {
+                        input_items.push(json!({
+                            "type": "localImage",
+                            "path": path.to_string_lossy(),
+                        }));
+                    }
+                    Some(dir)
+                };
+                if !input.trim().is_empty() || input_items.is_empty() {
+                    input_items.push(json!({"type": "text", "text": input}));
+                }
+                let mut params = json!({"threadId": self.thread, "input": input_items});
                 let (model, effort) = match &self.production {
                     Some(selection) => (&selection.model, &selection.effort),
                     None => (&identity.model, &identity.effort),
@@ -1042,7 +1154,10 @@ impl CodexAppServerHarness {
                 )?;
                 self.transcript = Some(transcript);
                 self.attempt = Some(*identity);
-                let result = self.request("turn/start", params).await?;
+                self.turn_images_dir = staged_dir;
+                let result = self
+                    .request_observed("turn/start", params, on_dispatched)
+                    .await?;
                 let id = wire_id(&result["turn"]["id"])?;
                 self.turn = Some(id.clone());
                 Ok(CodexObservation::Turn(id))
@@ -1115,15 +1230,27 @@ impl CodexAppServerHarness {
 impl<'a> HarnessRuntime<CodexOperation<'a>> for CodexAppServerHarness {
     type Output = Result<CodexObservation, &'static str>;
     async fn drive(&mut self, op: CodexOperation<'a>) -> Self::Output {
+        self.drive_with_dispatch(op, None).await
+    }
+}
+
+impl CodexAppServerHarness {
+    /// The callback observes a successfully written turn/start before its RPC reply.
+    pub async fn drive_with_dispatch(
+        &mut self,
+        op: CodexOperation<'_>,
+        on_dispatched: Option<&mut (dyn FnMut() + Send)>,
+    ) -> Result<CodexObservation, &'static str> {
         if matches!(op, CodexOperation::Close) {
             if !self.poisoned && self.turn.is_some() {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(75),
-                    self.operate(CodexOperation::Interrupt),
+                    self.operate(CodexOperation::Interrupt, None),
                 )
                 .await;
             }
             self.pending.take();
+            self.turn_images_dir = None;
             self.poisoned = true;
             self.cli
                 .stop()
@@ -1134,11 +1261,12 @@ impl<'a> HarnessRuntime<CodexOperation<'a>> for CodexAppServerHarness {
         if self.poisoned {
             return Err("runtime_session_closed");
         }
-        let result = tokio::time::timeout(Duration::from_secs(30), self.operate(op))
+        let result = tokio::time::timeout(Duration::from_secs(30), self.operate(op, on_dispatched))
             .await
             .unwrap_or(Err("runtime_protocol_timeout"));
         if result.is_err() {
             self.pending.take();
+            self.turn_images_dir = None;
             self.poisoned = true;
             self.cli
                 .stop()

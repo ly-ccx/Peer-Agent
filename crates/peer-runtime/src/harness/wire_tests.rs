@@ -102,6 +102,7 @@ async fn codex_duplex_approval_steer_interrupt_and_unknown_effect() {
                 identity: Box::new(identity(RuntimeKind::Codex)),
                 transcript: Box::new(transcript()),
                 input: mode.into(),
+                images: Vec::new(),
             })
             .await;
         if mode == "disconnect" {
@@ -202,7 +203,20 @@ async fn codex_isolated_model_list_keeps_only_visible_models_and_shared_efforts(
         .await
         .unwrap();
     assert_eq!(catalog.models, ["codex-a", "codex-b"]);
-    assert_eq!(catalog.shared_efforts, ["medium"]);
+    assert_eq!(catalog.shared_efforts, ["low", "medium", "high", "xhigh"]);
+    let [a, b] = catalog.routing_models.as_slice() else {
+        panic!("expected both visible routing models");
+    };
+    assert_eq!(a.id, "codex-a");
+    assert_eq!(
+        a.reasoning_effort_levels,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(b.id, "codex-b");
+    assert_eq!(
+        b.reasoning_effort_levels,
+        ["low", "medium", "high", "xhigh"]
+    );
 }
 
 #[tokio::test]
@@ -218,7 +232,6 @@ async fn codex_resume_replaces_only_a_missing_rollout_and_checks_reviewer() {
     for (old_thread, expected) in [
         ("t", Ok(None)),
         ("gone", Ok(Some("gone".into()))),
-        ("error", Err("runtime_request_rejected")),
         ("wrong-reviewer", Err("runtime_scope_mismatch")),
     ] {
         let mut driver = CodexAppServerHarness::connect(&launch, &scope, &scope)
@@ -261,6 +274,7 @@ async fn codex_resume_replaces_only_a_missing_rollout_and_checks_reviewer() {
                             "unauthorized"
                         }
                         .into(),
+                        images: Vec::new(),
                     })
                     .await,
                 Ok(Event::Turn("u".into()))
@@ -281,6 +295,92 @@ async fn codex_resume_replaces_only_a_missing_rollout_and_checks_reviewer() {
         }
         assert_eq!(driver.drive(Op::Close).await, Ok(Event::Ack));
     }
+}
+
+#[tokio::test]
+async fn codex_resume_falls_back_on_request_rejected_but_not_on_auth_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let scope = dir.path().canonicalize().unwrap();
+    let exe = install(
+        &scope,
+        "codex-resume-fallback",
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+def read():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+msg = read()
+assert msg["method"] == "initialize"
+send({"id": msg["id"], "result": {"userAgent": "fixture/1.0"}})
+msg = read()
+assert msg["method"] == "initialized"
+
+msg = read()
+assert msg["method"] == "thread/resume"
+thread = msg["params"]["threadId"]
+if thread == "auth-error":
+    send({"id": msg["id"], "error": {"code": -32000, "message": "401 Unauthorized: invalid api key"}})
+    # Must NOT open a new thread on auth error
+    sys.exit(0 if not sys.stdin.readline() else 1)
+
+send({"id": msg["id"], "error": {"code": -32600, "message": "thread directory unreadable"}})
+msg = read()
+assert msg["method"] == "thread/start"
+send({
+    "id": msg["id"],
+    "result": {
+        "thread": {"id": "fresh-codex-thread"},
+        "model": "fixture",
+        "cwd": os.getcwd(),
+        "sandbox": {"type": "readOnly"},
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+    },
+})
+"#,
+    );
+    let launch = super::cli_resolve::fixture_launch(&exe);
+
+    let mut fallback_driver = CodexAppServerHarness::connect(&launch, &scope, &scope)
+        .await
+        .unwrap();
+    let opened = fallback_driver
+        .drive(Op::Open {
+            model: None,
+            resume: Some("rejected-thread".into()),
+        })
+        .await
+        .unwrap();
+    match opened {
+        Event::Thread {
+            id,
+            replaced_thread,
+            ..
+        } => {
+            assert_eq!(id, "fresh-codex-thread");
+            assert_eq!(replaced_thread.as_deref(), Some("rejected-thread"));
+        }
+        other => panic!("unexpected observation {other:?}"),
+    }
+    assert_eq!(fallback_driver.drive(Op::Close).await, Ok(Event::Ack));
+
+    let mut auth_driver = CodexAppServerHarness::connect(&launch, &scope, &scope)
+        .await
+        .unwrap();
+    let err = auth_driver
+        .drive(Op::Open {
+            model: None,
+            resume: Some("auth-error".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err, "codex_unauthorized");
+    assert_eq!(auth_driver.drive(Op::Close).await, Ok(Event::Ack));
 }
 
 #[tokio::test]
@@ -388,6 +488,7 @@ async fn managed_file_callbacks_revalidate_worker_claim_and_physical_diff() {
             .drive(Op::Start {
                 identity: Box::new(frozen.clone()),
                 input: mode.into(),
+                images: Vec::new(),
                 transcript: Box::new(super::HarnessTranscript::new(
                     &home,
                     &cid,
@@ -473,7 +574,7 @@ fi
         super::codex::handshake(&slow, &home),
         super::codex::schema(&slow, &home)
     );
-    handshake.unwrap();
+    assert_eq!(handshake.unwrap_err(), "runtime_disconnected");
     assert!(schema.unwrap().supports_direct_chat);
 
     let stalled_home = home.join("stalled");
@@ -490,4 +591,587 @@ fi
     .expect("both probe attempts must stop inside their hard deadlines");
     assert_eq!(handshake.unwrap_err(), "runtime_probe_timeout");
     assert_eq!(schema.unwrap_err(), "runtime_probe_timeout");
+}
+
+#[tokio::test]
+async fn codex_local_image_uses_isolated_tempdir_cleans_up_and_schema_detects_image_support() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let capture = home.join("codex-turn-start.json");
+    let script = install(
+        &home,
+        "codex-image-mock",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, stat, sys
+
+capture_path = {capture:?}
+if len(sys.argv) >= 3 and sys.argv[2] == "generate-json-schema":
+    out = sys.argv[sys.argv.index("--out") + 1]
+    os.makedirs(os.path.join(out, "v2"), exist_ok=True)
+    with open(os.path.join(out, "v2", "ThreadStartParams.json"), "w") as f:
+        json.dump({{"properties": {{"cwd": {{}}, "model": {{}}, "sandbox": {{}}, "approvalPolicy": {{}}, "approvalsReviewer": {{}}}}}}, f)
+    with open(os.path.join(out, "v2", "TurnStartParams.json"), "w") as f:
+        json.dump({{
+            "properties": {{"threadId": {{}}, "input": {{}}, "model": {{}}, "effort": {{}}}},
+            "definitions": {{
+                "UserInput": {{
+                    "oneOf": [
+                        {{"properties": {{"type": {{"enum": ["text"]}}}}}},
+                        {{"properties": {{"type": {{"enum": ["localImage"]}}, "path": {{"type": "string"}}}}}},
+                    ]
+                }}
+            }}
+        }}, f)
+    sys.exit(0)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    mid = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"id": mid, "result": {{"userAgent": "codex-mock/1.0"}}}}) + "\n")
+    elif method == "thread/start":
+        cwd = msg["params"]["cwd"]
+        sys.stdout.write(json.dumps({{
+            "id": mid,
+            "result": {{
+                "thread": {{"id": "thr-img"}},
+                "model": "gpt-5",
+                "cwd": cwd,
+                "sandbox": {{"type": "readOnly"}},
+                "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
+            }}
+        }}) + "\n")
+    elif method == "turn/start":
+        inp = msg["params"]["input"]
+        img_item = [x for x in inp if x.get("type") == "localImage"][0]
+        p = img_item["path"]
+        st_file = os.stat(p)
+        st_dir = os.stat(os.path.dirname(p))
+        with open(capture_path, "w") as f:
+            json.dump({{
+                "input": inp,
+                "exists": os.path.isfile(p),
+                "fileMode": stat.S_IMODE(st_file.st_mode),
+                "dirMode": stat.S_IMODE(st_dir.st_mode),
+                "dirPath": os.path.dirname(p),
+            }}, f)
+        sys.stdout.write(json.dumps({{"id": mid, "result": {{"turn": {{"id": "turn-img"}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "method": "turn/completed",
+            "params": {{"threadId": "thr-img", "turn": {{"id": "turn-img", "status": "completed"}}}},
+        }}) + "\n")
+    sys.stdout.flush()
+"#,
+            capture = capture.to_string_lossy()
+        ),
+    );
+    let launch = super::cli_resolve::fixture_launch(&script);
+    let caps = super::codex::schema(&launch, &home).await.unwrap();
+    assert_eq!(caps.supports_image_input, Some(true));
+
+    let cid = conversation(&home);
+    let transcript =
+        super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
+    let mut harness = super::CodexAppServerHarness::connect(&launch, &home, &home)
+        .await
+        .unwrap();
+    harness
+        .drive(Op::Open {
+            model: None,
+            resume: None,
+        })
+        .await
+        .unwrap();
+    let img = super::ExternalImageAttachment {
+        mime_type: "image/png".into(),
+        bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
+        name: Some("secret.png".into()),
+    };
+    harness
+        .drive(Op::Start {
+            identity: Box::new(identity(RuntimeKind::Codex)),
+            transcript: Box::new(transcript),
+            input: "check image".into(),
+            images: vec![img],
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        harness.drive(Op::Next).await.unwrap(),
+        Event::Completed { status, .. } if status == "completed"
+    ));
+    let recorded: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+    assert_eq!(recorded["exists"], true);
+    assert_eq!(recorded["dirMode"], 0o700);
+    assert_eq!(recorded["fileMode"], 0o600);
+    let dir_path = PathBuf::from(recorded["dirPath"].as_str().unwrap());
+    assert!(!dir_path.to_string_lossy().contains(".peer-agent"));
+    // Tempdir must already be deleted once turn/completed finished.
+    assert!(!dir_path.exists());
+    let items = recorded["input"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["type"], "localImage");
+    assert_eq!(
+        items[1],
+        serde_json::json!({"type": "text", "text": "check image"})
+    );
+    harness.drive(Op::Close).await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_stream_json_sends_image_content_blocks_image_only_and_preserves_text_only_string() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let ws = home.join("ws");
+    fs::create_dir(&ws).unwrap();
+    let capture = home.join("claude-stdin.jsonl");
+    let script = install(
+        &home,
+        "claude-mock",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+capture_path = {capture:?}
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        rid = msg["request_id"]
+        sys.stdout.write(json.dumps({{
+            "type": "control_response",
+            "response": {{"subtype": "success", "request_id": rid, "response": {{"models": []}}}},
+        }}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("type") == "user":
+        sid = msg.get("session_id", "")
+        with open(capture_path, "a") as f:
+            f.write(json.dumps(msg) + "\n")
+        sys.stdout.write(json.dumps({{
+            "type": "system",
+            "subtype": "init",
+            "session_id": sid,
+            "model": "claude-sonnet-4-6",
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "session_id": sid,
+            "is_error": False,
+            "result": "done",
+        }}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+            capture = capture.to_string_lossy()
+        ),
+    );
+    let manifest = crate::manifest::ManifestCatalog::get("claude_code").unwrap();
+    let mut config = crate::manifest::preset(manifest);
+    config.settings.binary_path = Some(script.to_string_lossy().into_owned());
+    let frozen_inst = crate::manifest::FrozenRuntimeInstance {
+        revision: 1,
+        instance: config,
+    };
+    let cid = conversation(&home);
+    let png = super::ExternalImageAttachment {
+        mime_type: "image/png".into(),
+        bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
+        name: Some("pic.png".into()),
+    };
+
+    for (tag, prompt, imgs) in [
+        ("text-only", "hello plain", vec![]),
+        ("img-text", "describe it", vec![png.clone()]),
+        ("img-only", "   ", vec![png.clone()]),
+    ] {
+        let mut launch = super::cli_resolve::fixture_launch(&script);
+        let cfg_dir = home.join(format!("cfg-{tag}"));
+        fs::create_dir(&cfg_dir).unwrap();
+        launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
+        let mut driver = super::ClaudeStreamJsonDriver::connect(
+            super::AdmittedClaudeLaunch(launch),
+            &frozen_inst,
+            &ws,
+            &home,
+            super::RuntimePermissionTranslator::ReadOnly,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut id = identity(RuntimeKind::ClaudeCode);
+        id.attempt_id = format!("attempt-{tag}");
+        let tr =
+            super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
+        driver.start(id, tr, prompt, &imgs).await.unwrap();
+        let cancel = crate::CancellationToken::new();
+        assert!(matches!(
+            driver.next(&cancel).await.unwrap(),
+            super::ClaudeObservation::Completed { success: true, .. }
+        ));
+        driver.stop().await.unwrap();
+    }
+
+    let lines: Vec<serde_json::Value> = fs::read_to_string(&capture)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    // 1. text-only keeps plain string content (zero regression)
+    assert_eq!(
+        lines[0]["message"]["content"],
+        serde_json::json!("hello plain")
+    );
+    // 2. image + text uses Anthropic content blocks array
+    let c1 = lines[1]["message"]["content"].as_array().unwrap();
+    assert_eq!(c1.len(), 2);
+    assert_eq!(c1[0]["type"], "image");
+    assert_eq!(c1[0]["source"]["type"], "base64");
+    assert_eq!(c1[0]["source"]["media_type"], "image/png");
+    assert_eq!(c1[0]["source"]["data"], png.base64());
+    assert_eq!(
+        c1[1],
+        serde_json::json!({"type": "text", "text": "describe it"})
+    );
+    // 3. image-only omits empty text block
+    let c2 = lines[2]["message"]["content"].as_array().unwrap();
+    assert_eq!(c2.len(), 1);
+    assert_eq!(c2[0]["type"], "image");
+}
+
+#[tokio::test]
+async fn claude_connect_configured_passes_model_effort_and_preserves_failure_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let ws = root.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    let args_capture = root.join("claude-args.json");
+    let script = install(
+        &root,
+        "claude-configured",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open({args_capture:?}, "w") as f:
+    json.dump(args, f)
+session = None
+for i, a in enumerate(args):
+    if a in ("--session-id", "--resume") and i + 1 < len(args):
+        session = args[i + 1]
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        sys.stdout.write(json.dumps({{
+            "type": "control_response",
+            "response": {{"subtype": "success", "request_id": msg["request_id"], "response": {{}}}}
+        }}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("type") == "user":
+        sys.stdout.write(json.dumps({{"type": "system", "subtype": "init", "session_id": session, "model": "claude-sonnet-4-6"}}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "type": "assistant",
+            "session_id": session,
+            "message": {{
+                "id": "m1",
+                "content": [{{"type": "tool_use", "id": "tu-1", "name": "Read", "input": {{"file_path": "/tmp/a.txt"}}}}]
+            }}
+        }}) + "\n")
+        sys.stdout.write(json.dumps({{
+            "type": "result",
+            "subtype": "error_during_execution",
+            "is_error": True,
+            "session_id": session,
+            "uuid": "res-1",
+            "result": "No conversation found with session ID abc",
+            "usage": {{"input_tokens": 12, "output_tokens": 5}}
+        }}) + "\n")
+        sys.stdout.flush()
+        break
+"#,
+            args_capture = args_capture.to_string_lossy()
+        ),
+    );
+    let manifest = crate::manifest::ManifestCatalog::get("claude_code").unwrap();
+    let mut config = crate::manifest::preset(manifest);
+    config.settings.binary_path = Some(script.to_string_lossy().into_owned());
+    let frozen_inst = crate::manifest::FrozenRuntimeInstance {
+        revision: 1,
+        instance: config,
+    };
+    let cid = conversation(&home);
+    let mut launch = super::cli_resolve::fixture_launch(&script);
+    let cfg_dir = home.join("cfg-model");
+    fs::create_dir(&cfg_dir).unwrap();
+    launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
+
+    let mut driver = super::ClaudeStreamJsonDriver::connect_configured(
+        super::AdmittedClaudeLaunch(launch),
+        &frozen_inst,
+        &ws,
+        &home,
+        super::RuntimePermissionTranslator::ReadOnly,
+        None,
+        Some("claude-sonnet-4-6"),
+        Some("high"),
+    )
+    .await
+    .unwrap();
+    let mut id = identity(RuntimeKind::ClaudeCode);
+    id.attempt_id = "attempt-configured".into();
+    let tr = super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
+    driver.start(id, tr, "hi", &[]).await.unwrap();
+    let cancel = crate::CancellationToken::new();
+    let first = driver.next(&cancel).await.unwrap();
+    assert!(matches!(
+        first,
+        super::ClaudeObservation::ToolProposed { ref id, name: "Read" } if id == "tu-1"
+    ));
+    let tool_input = driver.take_tool_input("tu-1").unwrap();
+    assert_eq!(tool_input["file_path"], "/tmp/a.txt");
+    let second = driver.next(&cancel).await.unwrap();
+    assert!(matches!(
+        second,
+        super::ClaudeObservation::Completed {
+            success: false,
+            result: None
+        }
+    ));
+    assert_eq!(driver.observed_model(), Some("claude-sonnet-4-6"));
+    assert_eq!(driver.observed_usage().unwrap().total_tokens, 17);
+    assert_eq!(
+        driver.last_error_detail(),
+        Some("No conversation found with session ID abc")
+    );
+    driver.stop().await.unwrap();
+
+    let passed_args: Vec<String> =
+        serde_json::from_str(&fs::read_to_string(&args_capture).unwrap()).unwrap();
+    assert!(
+        passed_args
+            .windows(2)
+            .any(|w| w == ["--model", "claude-sonnet-4-6"])
+    );
+    assert!(passed_args.windows(2).any(|w| w == ["--effort", "high"]));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_hook_admits_workspace_discovery_tools_and_full_access_safe_bash() {
+    use super::RuntimePermissionTranslator;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("data-home");
+    let ws = root.join("workspace");
+    let src = ws.join("src");
+    let ssh = ws.join(".ssh");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&ssh).unwrap();
+    fs::write(src.join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(ssh.join("id_rsa"), "private").unwrap();
+    let outside = root.join("outside-dir");
+    fs::create_dir_all(&outside).unwrap();
+
+    let script = install(
+        &home,
+        "claude-hook-parity",
+        r#"#!/usr/bin/env python3
+import http.client, json, os, sys
+
+args = sys.argv[1:]
+sid = args[args.index("--session-id") + 1]
+port = int(os.environ["PEER_CLAUDE_HOOK_PORT"])
+token = os.environ["PEER_CLAUDE_HOOK_TOKEN"]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def call_hook(tool_use_id, tool_name, tool_input):
+    event = {
+        "hook_event_name": "PreToolUse",
+        "session_id": sid,
+        "cwd": os.getcwd(),
+        "tool_use_id": tool_use_id,
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+    }
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request("POST", "/pre-tool-use", json.dumps(event), {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    })
+    resp = conn.getresponse()
+    body = json.loads(resp.read().decode("utf-8"))
+    conn.close()
+    return body["hookSpecificOutput"]["permissionDecision"]
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "control_request":
+        send({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}},
+        })
+        continue
+    if msg.get("type") == "user":
+        cases = json.loads(msg["message"]["content"])
+        send({"type": "system", "subtype": "init", "session_id": sid, "model": "claude-sonnet-4-6"})
+        blocks = [
+            {"type": "tool_use", "id": c["id"], "name": c["name"], "input": c["input"]}
+            for c in cases
+        ]
+        send({"type": "assistant", "session_id": sid, "message": {"id": "m1", "content": blocks}})
+        decisions = {}
+        results = []
+        for c in cases:
+            dec = call_hook(c["id"], c["name"], c["input"])
+            decisions[c["id"]] = dec
+            results.append({
+                "type": "tool_result",
+                "tool_use_id": c["id"],
+                "is_error": dec != "allow",
+                "content": dec,
+            })
+        send({"type": "user", "session_id": sid, "message": {"content": results}})
+        send({
+            "type": "result",
+            "session_id": sid,
+            "subtype": "success",
+            "is_error": False,
+            "result": json.dumps(decisions),
+        })
+        sys.exit(0)
+"#,
+    );
+
+    let manifest = crate::manifest::ManifestCatalog::get("claude_code").unwrap();
+    let mut config = crate::manifest::preset(manifest);
+    config.settings.binary_path = Some(script.to_string_lossy().into_owned());
+    let frozen_inst = crate::manifest::FrozenRuntimeInstance {
+        revision: 1,
+        instance: config,
+    };
+
+    let run_cases = |permission: RuntimePermissionTranslator,
+                     cases: serde_json::Value,
+                     suffix: &str| {
+        let script = script.clone();
+        let frozen_inst = frozen_inst.clone();
+        let ws = ws.clone();
+        let home = home.clone();
+        let suffix = suffix.to_owned();
+        async move {
+            let cid = conversation(&home);
+            let mut launch = super::cli_resolve::fixture_launch(&script);
+            let cfg_dir = home.join(format!("cfg-{suffix}"));
+            fs::create_dir_all(&cfg_dir).unwrap();
+            launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
+            let mut driver = super::ClaudeStreamJsonDriver::connect_configured(
+                super::AdmittedClaudeLaunch(launch),
+                &frozen_inst,
+                &ws,
+                &home,
+                permission,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let mut id = identity(RuntimeKind::ClaudeCode);
+            id.attempt_id = format!("attempt-{suffix}");
+            id.turn_id = format!("turn-{suffix}");
+            let tr =
+                super::HarnessTranscript::new(&home, &cid, "bot", None, super::HarnessRole::Direct);
+            driver.start(id, tr, &cases.to_string(), &[]).await.unwrap();
+            let cancel = crate::CancellationToken::new();
+            let final_result;
+            loop {
+                if let super::ClaudeObservation::Completed { success, result } =
+                    driver.next(&cancel).await.unwrap()
+                {
+                    assert!(success, "expected completed turn for {suffix}");
+                    final_result = result;
+                    break;
+                }
+            }
+            driver.stop().await.unwrap();
+            serde_json::from_str::<serde_json::Value>(final_result.as_deref().unwrap()).unwrap()
+        }
+    };
+
+    // 1. ReadOnly: in-workspace Glob/Grep/LS allowed; outside/.ssh/traversal/Bash denied
+    let ro_decisions = run_cases(
+        RuntimePermissionTranslator::ReadOnly,
+        json!([
+            {"id": "g1", "name": "Glob", "input": {"pattern": "**/*.rs"}},
+            {"id": "r1", "name": "Grep", "input": {"pattern": "fn main", "path": "src"}},
+            {"id": "l1", "name": "LS", "input": {"path": "src"}},
+            {"id": "g_out", "name": "Glob", "input": {"path": outside.to_string_lossy(), "pattern": "*"}},
+            {"id": "r_ssh", "name": "Grep", "input": {"path": ".ssh", "pattern": "private"}},
+            {"id": "g_trav", "name": "Glob", "input": {"pattern": "../outside-dir/*"}},
+            {"id": "b_ro", "name": "Bash", "input": {"command": "git status --short"}},
+        ]),
+        "readonly",
+    )
+    .await;
+    assert_eq!(ro_decisions["g1"], "allow", "{ro_decisions}");
+    assert_eq!(ro_decisions["r1"], "allow", "{ro_decisions}");
+    assert_eq!(ro_decisions["l1"], "allow", "{ro_decisions}");
+    assert_eq!(ro_decisions["g_out"], "deny", "{ro_decisions}");
+    assert_eq!(ro_decisions["r_ssh"], "deny", "{ro_decisions}");
+    assert_eq!(ro_decisions["g_trav"], "deny", "{ro_decisions}");
+    assert_eq!(ro_decisions["b_ro"], "deny", "{ro_decisions}");
+
+    // 2. Ask & AutoWorkspace: Bash remains denied
+    for (tier, tag) in [
+        (RuntimePermissionTranslator::Ask, "ask"),
+        (RuntimePermissionTranslator::AutoWorkspace, "auto"),
+    ] {
+        let decisions = run_cases(
+            tier,
+            json!([{"id": "b1", "name": "Bash", "input": {"command": "git status --short"}}]),
+            tag,
+        )
+        .await;
+        assert_eq!(decisions["b1"], "deny", "{tag}: {decisions}");
+    }
+
+    // 3. FullAccess: in-workspace Glob/Grep/LS & safe Bash allowed; .env/.ssh Bash & PowerShell denied
+    let full_decisions = run_cases(
+        RuntimePermissionTranslator::FullAccess,
+        json!([
+            {"id": "g2", "name": "Glob", "input": {"pattern": "**/*.rs"}},
+            {"id": "r2", "name": "Grep", "input": {"pattern": "fn main", "path": "src"}},
+            {"id": "l2", "name": "LS", "input": {"path": "src"}},
+            {"id": "b_ok", "name": "Bash", "input": {"command": "git status --short"}},
+            {"id": "b_env", "name": "Bash", "input": {"command": "cat .env"}},
+            {"id": "b_ssh", "name": "Bash", "input": {"command": "cat ~/.ssh/id_rsa"}},
+            {"id": "ps1", "name": "PowerShell", "input": {"command": "Get-Location"}},
+        ]),
+        "full",
+    )
+    .await;
+    assert_eq!(full_decisions["g2"], "allow", "{full_decisions}");
+    assert_eq!(full_decisions["r2"], "allow", "{full_decisions}");
+    assert_eq!(full_decisions["l2"], "allow", "{full_decisions}");
+    assert_eq!(full_decisions["b_ok"], "allow", "{full_decisions}");
+    assert_eq!(full_decisions["b_env"], "deny", "{full_decisions}");
+    assert_eq!(full_decisions["b_ssh"], "deny", "{full_decisions}");
+    assert_eq!(full_decisions["ps1"], "deny", "{full_decisions}");
 }

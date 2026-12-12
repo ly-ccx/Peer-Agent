@@ -1,4 +1,4 @@
-import { createContext, useContext, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { clientApi } from '../../clientApi';
 import { useConfirm } from '../../app/components/ConfirmProvider';
@@ -28,7 +28,11 @@ export function TaskCancellationProvider({ workspaceId, onRefresh, children }: {
   const currentWorkspace = useRef(workspaceId);
   currentWorkspace.current = workspaceId;
   const [states, setStates] = useState<Readonly<Record<string, CancellationState>>>({});
-  async function cancel(task: CancellationTask, i18n: I18nRuntime) {
+  const onRefreshRef = useRef(onRefresh);
+  onRefreshRef.current = onRefresh;
+  const confirmRef = useRef(confirm);
+  confirmRef.current = confirm;
+  const cancel = useCallback(async (task: CancellationTask, i18n: I18nRuntime) => {
     const { sessionId, title, cancelable, status } = task;
     const key = `${workspaceId}:${sessionId}`;
     if (!workspaceId || !canCancelTask(status, cancelable) || pending.current.has(key)) return false;
@@ -36,7 +40,7 @@ export function TaskCancellationProvider({ workspaceId, onRefresh, children }: {
       if (confirming.current) return false;
       confirming.current = true;
       try {
-        if (!await confirm({
+        if (!await confirmRef.current({
           title: i18n.t('projectAgent.task.withdrawTitle'),
           message: i18n.t('projectAgent.task.withdrawConfirm', { title }),
           confirmText: i18n.t('projectAgent.task.withdraw'),
@@ -53,18 +57,19 @@ export function TaskCancellationProvider({ workspaceId, onRefresh, children }: {
     try {
       const result = await clientApi.projectAgentCancelSession({ workspaceId, sessionId, reason: 'user_cancelled' });
       if (!result.ok) throw new Error('Cancellation incomplete');
-      await onRefresh();
+      await onRefreshRef.current();
       return true;
     } catch {
       failed = true;
-      await onRefresh();
+      await onRefreshRef.current();
       return false;
     } finally {
       pending.current.delete(key);
       setStates(current => ({ ...current, [key]: { pending: false, failed } }));
     }
-  }
-  return <TaskCancellation.Provider value={{ workspaceId, states, cancel }}>{children}</TaskCancellation.Provider>;
+  }, [workspaceId]);
+  const value = useMemo(() => ({ workspaceId, states, cancel }), [workspaceId, states, cancel]);
+  return <TaskCancellation.Provider value={value}>{children}</TaskCancellation.Provider>;
 }
 
 export function useTaskCancellation() {

@@ -20,11 +20,9 @@
   background: transparent;
   border-right: 0;
   -webkit-app-region: drag;
-  transition:
-    flex-basis var(--za-motion-medium, 180ms) var(--za-ease-standard, ease),
-    width var(--za-motion-medium, 180ms) var(--za-ease-standard, ease),
-    padding var(--za-motion-medium, 180ms) var(--za-ease-standard, ease),
-    opacity var(--za-motion-fast, 120ms) ease;
+  /* Snap flex-basis/width/padding in one layout frame so toggling or resizing
+     never forces 20+ consecutive chat reflow frames. Only opacity transitions. */
+  transition: opacity var(--za-motion-fast, 120ms) ease;
 }
 
 .bot-column.is-collapsed {
@@ -57,13 +55,21 @@
   padding: 0 2px 6px;
 }
 
-/* Only the first row shares the traffic lights’ space, also in native fullscreen. */
+/* Darwin traffic lights are placed at { x: 16, y: 14 }. Their rendered center
+   is ~22px. An 8px top inset puts a 28px tool button on that same line
+   (8 + 14). Native fullscreen keeps the vertical rhythm. */
 :root[data-os='darwin'] .bot-column {
-  padding-top: 6px;
+  padding-top: 8px;
 }
 
+/* Column gutter is 10px, so 74px of inset lands the first button at x = 84
+   (~14px clear of the green light). Fullscreen hides the lights. */
 :root[data-os='darwin'] .bot-sidebar-utilbar {
-  padding-left: 68px;
+  padding-left: 74px;
+}
+
+:root[data-os='darwin'] .app-shell.is-fullscreen .bot-sidebar-utilbar {
+  padding-left: 0;
 }
 
 .bot-util-nav {
@@ -148,20 +154,6 @@
     background var(--za-motion-fast) var(--za-ease-standard),
     border-color var(--za-motion-fast) var(--za-ease-standard),
     transform var(--za-motion-fast) var(--za-ease-standard);
-}
-
-.bot-new-icon {
-  display: block;
-  width: 14px;
-  height: 14px;
-  overflow: visible;
-}
-
-.bot-new-icon path {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
-  stroke-linecap: round;
 }
 
 .bot-new:hover {
@@ -337,7 +329,8 @@
   background: var(--chrome-glass-hover);
 }
 
-.bot-list:focus-visible:has(.bot-row.is-highlighted) {
+.bot-list:focus,
+.bot-list:focus-visible {
   outline: none;
 }
 
@@ -555,7 +548,8 @@
 }
 
 .bot-column-footer {
-  --bot-footer-update-space: clamp(0px, calc(var(--peer-bot-list-width, 292px) - 240px), 6px);
+  /* The margins, button widths and label padding share the same extra width. */
+  --bot-footer-update-space: clamp(0px, calc((var(--peer-bot-list-width, 292px) - 244px) / 8), 6px);
   display: flex;
   align-items: center;
   flex: none;
@@ -566,7 +560,7 @@
 }
 
 /* Keep the English update label and full RC suffix readable at the minimum sidebar width. */
-:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) {
+:lang(en) .bot-column-footer:has(.bot-upgrade) {
   padding-inline: min(var(--bot-column-gutter), calc(var(--space-1) + var(--bot-footer-update-space)));
 }
 
@@ -575,9 +569,39 @@
   padding-inline: min(var(--space-1), var(--bot-footer-update-space));
 }
 
-:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .bot-usage-button {
-  width: min(26px, calc(24px + var(--bot-footer-update-space)));
+:lang(en) .bot-column-footer:has(.bot-upgrade) :is(.bot-usage-button, .bot-remote-button) {
+  width: min(26px, calc(22px + var(--bot-footer-update-space)));
   margin-inline-start: min(2px, var(--bot-footer-update-space));
+}
+
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) {
+  padding-inline: 2px;
+}
+
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
+  gap: 2px;
+  padding-inline: 0;
+}
+
+/* Keep the six-pixel minimum gap even with a three-digit RC and Restart. */
+:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
+  font-size: min(12px, calc(11px + var(--bot-footer-update-space)));
+}
+
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
+  flex: none;
+  min-width: max-content;
+  gap: 4px;
+}
+
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-version-subtitle {
+  flex: none;
+  min-width: max-content;
+  overflow: visible;
+}
+
+.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-upgrade:not(.is-progress, .is-error) {
+  padding-inline: min(4px, calc(1px + var(--bot-footer-update-space)));
 }
 
 :lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
@@ -636,6 +660,46 @@
   background: var(--chrome-active);
   color: var(--graphite-base);
 }
+
+.bot-remote-button {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin-inline-start: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+  color: var(--graphite-soft);
+  cursor: pointer;
+}
+
+.bot-remote-button:hover {
+  background: var(--chrome-hover);
+  color: var(--graphite-base);
+}
+
+.bot-remote-button:active,
+.bot-remote-button.is-active {
+  background: var(--control-fill-active);
+  color: var(--graphite-base);
+}
+
+.bot-remote-dot {
+  position: absolute;
+  inset: 4px 4px auto auto;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--ui-radius-circle);
+  box-shadow: 0 0 0 1.5px var(--chrome-canvas);
+  pointer-events: none;
+}
+
+.bot-remote-dot[data-tone='ok'] { background: var(--state-success); }
+.bot-remote-dot[data-tone='warn'] { background: var(--state-warning); }
 
 .bot-usage-alert {
   position: absolute;
@@ -702,6 +766,7 @@
 
 .bot-settings-button:focus-visible,
 .bot-usage-button:focus-visible,
+.bot-remote-button:focus-visible,
 .bot-sidebar-attention:focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);
   outline-offset: 2px;
@@ -754,7 +819,7 @@
 
 .bot-column-resizer:hover::after,
 .bot-column-resizer[data-active='true']::after {
-  background: var(--azure-seal);
+  background: color-mix(in srgb, var(--graphite-base) 30%, transparent);
 }
 .bot-column-resizer:focus-visible::after {
   width: var(--ui-focus-width);
@@ -776,11 +841,18 @@
   min-width: 0;
   min-height: 0;
   margin: 8px 8px 8px 0;
-  background: var(--paper-sheet);
+  background: var(--paper-raised);
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-panel);
   box-shadow: var(--shadow-card);
   overflow: hidden;
+}
+
+.bot-main:focus,
+.bot-main:focus-visible,
+.bot-crumb-current[tabindex="-1"]:focus,
+.bot-crumb-current[tabindex="-1"]:focus-visible {
+  outline: none;
 }
 
 .bot-shell.is-sidebar-collapsed {
@@ -804,14 +876,22 @@
   -webkit-app-region: drag;
 }
 
+/* 38px rail, border-box: 8px top + 28px button + 2px bottom. The button
+   center is y = 22, the same line as the expanded tools and the lights. */
+:root[data-os='darwin'] .bot-collapsed-chrome-bar {
+  align-items: flex-start;
+  padding-top: 8px;
+  padding-bottom: 2px;
+}
+
 :root[data-os='darwin'] .app-shell:not(.is-fullscreen) .bot-collapsed-chrome-bar {
-  padding-left: 76px;
+  padding-left: 84px;
 }
 
 .bot-collapsed-chrome-bar .bot-util-btn {
-  width: 26px;
-  height: 26px;
-  margin-block-start: 2px;
+  width: 28px;
+  height: 28px;
+  margin-block-start: 0;
   -webkit-app-region: no-drag;
 }
 
@@ -955,9 +1035,13 @@
   gap: 10px;
   align-items: center;
   flex: none;
-  min-height: 52px;
+  box-sizing: border-box;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
   padding: 0 27px;
-  background: var(--paper-sheet);
+  overflow: hidden;
+  background: transparent;
   border-bottom: 1px solid var(--chrome-hairline);
   -webkit-app-region: drag;
 }
@@ -1715,6 +1799,7 @@ html[data-vibrancy='true'] :is(.bot-main, .resource-workspace) {
   border-radius: var(--ui-radius-panel);
   box-shadow: var(--glass-edge-highlight), var(--shadow-card);
 }
+html[data-vibrancy='true'] .bot-main { background: var(--paper-raised); }
 
 /* 6px 命中区居中放在侧栏的右内边距内。 */
 html[data-vibrancy='true'] .bot-column:not(.is-collapsed) > .bot-column-resizer {

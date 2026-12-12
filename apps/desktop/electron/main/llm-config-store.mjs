@@ -3,7 +3,7 @@ import electron from 'electron';
 import { createPredictionCredentialResolver } from './input-prediction/credential-resolver.mjs';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { modelReasoningLevels } from '@peer-agent/protocol';
-import { readModelConfigFile, replaceModelConfigFile, withModelConfigLock, modelConfigBinding, retiredModelConfigCode } from '@peer-agent/runtime-node/storage';
+import { readModelConfigFile, replaceModelConfigFile, withModelConfigLock, modelConfigBinding, retiredModelConfigCode } from './host-runtime/storage.mjs';
 import {
   modelApiKeyCredentialKey,
   modelOauthCredentialKey,
@@ -21,7 +21,6 @@ import {
 import {
   DEFAULT_SUBSCRIPTION_MODEL,
   SUBSCRIPTION_CATALOG,
-  SUBSCRIPTION_MODEL_IDS,
   getSubscriptionModelMetadata,
 } from './provider-adapters/openai-model-catalog.mjs';
 import {
@@ -37,6 +36,11 @@ import {
   validateCustomHeaders,
 } from './provider-channels.mjs';
 import { resolveSubscriptionContextWindow } from './provider-adapters/openai-model-catalog.mjs';
+import {
+  OPENAI_COMPLETION_TOKEN_PROBE,
+  adaptOpenAIChatParamRejection,
+  usesMaxCompletionTokens,
+} from './provider-encoders/openai-completion-tokens.mjs';
 import {
   fetchModelsDevRegistry,
   fillMissingPricingFromRegistry,
@@ -184,6 +188,10 @@ const MODEL_PRICE_FIELDS = [
   'longContextInputThreshold', 'longContextInputPrice', 'longContextOutputPrice', 'longContextCacheReadPrice',
 ];
 
+function validSubscriptionId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) && !id.includes('..');
+}
+
 function applyExplicitModelMetadataPatch(item, patch) {
   const keepManualPricing = item.pricingSource === 'manual' && patch.pricingSource !== 'manual';
   if (patch.modelLabel !== undefined) {
@@ -224,6 +232,7 @@ function applyExplicitModelMetadataPatch(item, patch) {
     'maxOutputTokens',
     ...MODEL_PRICE_FIELDS,
     'reasoningParamStyle',
+    'reasoningDefaultEffort',
     'reasoningEffortMap',
     'supportsPromptCaching',
     'supportsVision',
@@ -240,6 +249,7 @@ export function createLlmConfigStore({
   configFile = pathOf('llmProviders'),
   credentialClient: providedCredentialClient,
   credentialDataHome,
+  invalidateCatalog = () => {},
   legacySecretDecryptor = decryptLegacySecret,
   providerFetch = fetchWithConnectionRecovery,
 } = {}) {
@@ -420,13 +430,9 @@ export function createLlmConfigStore({
     }
   }
 
-  // 订阅(codex 平面)provider 的就地迁移:
-  // - 旧版默认 model 是 gpt-5 / gpt-5-codex(按量计费命名),订阅平面已不适用;
-  //   非合法订阅 id 一律纠正为权威默认(gpt-5.5)。
-  // - 订阅链路原生支持思考强度(reasoning),历史记录里 supportsReasoning 多为 false,
-  //   统一开启,使聊天区出现思考强度档位。
-  // 返回是否发生改动,供 readAll 决定是否回写。
+  // Apply offline metadata only to legacy or bundled entries.
   function applySubscriptionModelMetadata(item) {
+    if (item?.metadataSource === 'remote' || item?.metadataSource === 'manual') return false;
     const metadata = getSubscriptionModelMetadata(item?.model);
     if (!metadata) return false;
     let changed = false;
@@ -500,23 +506,15 @@ export function createLlmConfigStore({
   function migrateSubscriptionItem(item) {
     if (!item || item.authMethod !== 'oauth_chatgpt') return false;
     let changed = false;
-    // 订阅条目自愈规则：
-    // 1) model 不在权威目录 -> 纠正为默认（历史行为，覆盖 gpt-5 / gpt-5-codex 等按量计费命名）。
-    // 2) model 与 modelLabel 错位（历史上 builtin 目录同步只更新了 label，未同步 model id，
-    //    导致显示 GPT-6 Astra 实发 gpt-5.5 的 404）：若 label 能唯一对应目录条目，则按 label
-    //    恢复真实 model id；无法恢复时回退默认。
-    if (!item.model || !SUBSCRIPTION_MODEL_IDS.has(item.model)) {
-      const label = typeof item.modelLabel === 'string' ? item.modelLabel.trim() : '';
-      const byLabel = label
-        ? SUBSCRIPTION_CATALOG.filter((m) => m.label === label)
-        : [];
-      if (byLabel.length === 1) {
-        item.model = byLabel[0].id;
-      } else {
-        item.model = DEFAULT_SUBSCRIPTION_MODEL;
-      }
+    // Only repair the recorded legacy label/id mismatch. Absence from the
+    // offline list says nothing about entitlement or user-entered ids.
+    const legacy = item.model === 'gpt-5.5' && !['manual', 'remote'].includes(item.metadataSource)
+      ? SUBSCRIPTION_CATALOG.filter(m => m.label === item.modelLabel?.trim()) : [];
+    if (!item.model || legacy.length === 1) {
+      item.model = legacy[0]?.id ?? DEFAULT_SUBSCRIPTION_MODEL;
       changed = true;
     }
+    if (['manual', 'remote'].includes(item.metadataSource)) return changed;
     if (item.supportsReasoning !== true) {
       item.supportsReasoning = true;
       changed = true;
@@ -1145,7 +1143,13 @@ export function createLlmConfigStore({
     const isSubscription = method === 'oauth_chatgpt';
     const isGrokOAuth = method === 'oauth_grok';
     const selectedModel = model || (isSubscription ? DEFAULT_SUBSCRIPTION_MODEL : defaults.model);
-    const subscriptionMetadata = isSubscription ? getSubscriptionModelMetadata(selectedModel) : null;
+    if (isSubscription && !validSubscriptionId(selectedModel)) {
+      throw new Error('model_selection_invalid');
+    }
+    const discovered = isSubscription && ['manual', 'remote'].includes(metadataSource);
+    const subscriptionMetadata = discovered
+      ? { contextWindow, supportsReasoning, supportsVision, reasoningEffortLevels: reasoningEffortValues }
+      : isSubscription ? getSubscriptionModelMetadata(selectedModel) : null;
     const resolved = resolveChannel({
       channelId,
       wireOverride,
@@ -1180,10 +1184,9 @@ export function createLlmConfigStore({
       connectionState: 'pending_verification',
       name: isSubscription ? CHATGPT_SUBSCRIPTION_NAME : isGrokOAuth ? (name || 'Grok 官方') : name || provider || 'Untitled',
       baseUrl: isSubscription ? CHATGPT_SUBSCRIPTION_BASE_URL : baseUrl || defaults.baseUrl,
-      // 订阅默认落到权威清单的最新模型(gpt-5.5),非订阅沿用各家 preset。
       model: selectedModel,
       modelLabel: modelLabel || undefined,
-      metadataSource: isSubscription ? 'builtin' : metadataSource,
+      metadataSource: isSubscription && !discovered ? 'builtin' : metadataSource,
       pricingSource: isSubscription ? undefined : pricingSource,
       currency: !isSubscription && ['USD', 'CNY'].includes(input.currency) ? input.currency : undefined,
       metadataSyncedAt: isSubscription ? new Date().toISOString() : metadataSyncedAt,
@@ -1223,7 +1226,7 @@ export function createLlmConfigStore({
       reasoningEffortLevels: subscriptionMetadata?.reasoningEffortLevels
         ? [...subscriptionMetadata.reasoningEffortLevels]
         : resolved.reasoningEffortLevels || undefined,
-      reasoningDefaultEffort: resolved.reasoningDefaultEffort || undefined,
+      reasoningDefaultEffort: input.reasoningDefaultEffort ?? subscriptionMetadata?.reasoningDefaultEffort ?? resolved.reasoningDefaultEffort,
       customHeaders: customHeaders || undefined,
     };
     item.provider = legacyProviderForWire(resolved.wire);
@@ -1279,6 +1282,7 @@ export function createLlmConfigStore({
     if (patch.model !== undefined) {
       const nextModel = String(patch.model || '').trim();
       if (!nextModel) throw new Error('model is required');
+      if (item.authMethod === 'oauth_chatgpt' && !validSubscriptionId(nextModel)) throw new Error('model_selection_invalid');
       // 同渠道内 model id 必须唯一；允许保留自身当前值。
       if (items.some((other) => other.id !== id
         && (other.groupId || other.id) === groupId
@@ -1305,6 +1309,7 @@ export function createLlmConfigStore({
       delete item.customHeadersInvalid;
     }
     if (leavingOAuth) {
+      invalidateCatalog(groupId);
       syncGroupSecretMetadata(items, groupId, {
         oauthConfigured: false,
         oauthExpires: undefined,
@@ -1317,7 +1322,13 @@ export function createLlmConfigStore({
       item.channelId = 'openai';
       delete item.wireOverride;
       item.provider = 'openai';
-      item.supportsReasoning = true;
+      if (item.metadataSource === 'remote') {
+        delete item.modelOptions;
+        delete item.modelOptionValues;
+        if (Array.isArray(patch.reasoningEffortValues)) item.reasoningEffortLevels = [...patch.reasoningEffortValues];
+      } else {
+        item.supportsReasoning = true;
+      }
       applySubscriptionModelMetadata(item);
     }
     if (item.authMethod === 'oauth_grok') {
@@ -1388,6 +1399,7 @@ export function createLlmConfigStore({
       () => removeGroupSecrets(groupId),
       () => {
         writeAll(items, remainingChannels);
+        invalidateCatalog(groupId);
         return items.map(toView);
       },
     );
@@ -1547,6 +1559,8 @@ export function createLlmConfigStore({
       supportsPromptCaching: patch.supportsPromptCaching,
       reasoningParamStyle: patch.reasoningParamStyle,
       reasoningEffortMap: patch.reasoningEffortMap,
+      reasoningEffortValues: patch.reasoningEffortValues,
+      reasoningDefaultEffort: patch.reasoningDefaultEffort,
       customHeaders: patch.customHeaders ?? source.customHeaders,
     });
   }
@@ -1625,6 +1639,7 @@ export function createLlmConfigStore({
       () => setGroupOAuthTokens(groupId, tokens),
       () => {
         writeAll(items);
+        invalidateCatalog(groupId);
         return toView(item);
       },
       { denyPendingOAuth: options.allowPending !== true },
@@ -1665,16 +1680,18 @@ export function createLlmConfigStore({
         );
       } else {
         const start = Date.now();
+        // 错误文本在源头脱敏：API Key 与自定义 Header 值，截断之前完成。
+        const secrets = connectionTestSecrets(apiKey, item.customHeaders);
         try {
           const resolved = resolveChannel({ ...item, apiKey });
           if (resolved.wire === 'anthropic-messages') {
-            result = await testAnthropic(resolved, item.model, start, providerFetch, apiKey);
+            result = await testAnthropic(resolved, item.model, start, providerFetch, secrets);
           } else if (resolved.wire === 'openai-responses') {
-            result = await testOpenAIResponses(resolved, item.model, start, providerFetch, apiKey);
+            result = await testOpenAIResponses(resolved, item.model, start, providerFetch, secrets);
           } else if (resolved.wire === 'gemini') {
-            result = await testGemini(resolved, item.model, start, providerFetch, apiKey);
+            result = await testGemini(resolved, item.model, start, providerFetch, secrets);
           } else {
-            result = await testOpenAI(resolved, item.model, start, providerFetch, apiKey);
+            result = await testOpenAI(resolved, item.model, start, providerFetch, secrets);
           }
           result = enrichTestResultWithDiagnostics(result, {
             ...diagnosticContext,
@@ -1684,7 +1701,7 @@ export function createLlmConfigStore({
           result = enrichTestResultWithDiagnostics(
             {
               success: false,
-              error: redactTestCredential(err?.message || 'Connection failed', apiKey),
+              error: redactTestCredential(err?.message || 'Connection failed', secrets),
               latencyMs: Date.now() - start,
             },
             {
@@ -1848,18 +1865,16 @@ export function createLlmConfigStore({
         const parts = body?.candidates?.[0]?.content?.parts;
         text = Array.isArray(parts) ? parts.map((part) => part?.text || '').join('').trim() : '';
       } else {
-        const res = await fetchImpl(resolved.endpoint, {
-          method: 'POST',
-          headers: resolved.headers,
-          body: JSON.stringify({
-            model: item.model,
-            messages: [{ role: 'user', content: userPrompt }],
-            max_tokens: tokenLimit,
-            temperature: 0.2,
-          }),
-          signal: AbortSignal.timeout(45000),
-        });
-        const body = await res.json().catch(() => ({}));
+        const payload = {
+          model: item.model,
+          messages: [{ role: 'user', content: userPrompt }],
+        };
+        if (usesMaxCompletionTokens(item.model)) payload.max_completion_tokens = tokenLimit;
+        else {
+          payload.max_tokens = tokenLimit;
+          payload.temperature = 0.2;
+        }
+        const { res, body } = await postOpenAIChatOnce(fetchImpl, resolved.endpoint, resolved.headers, payload, 45000);
         if (!res.ok) {
           return {
             success: false,
@@ -1902,39 +1917,89 @@ export function createLlmConfigStore({
     refreshOAuthTokens, testConnection, completePrompt, backfillMissingPricingFromModelsDev };
 }
 
-function redactTestCredential(text, key) {
-  return text.replaceAll(key, '[redacted]');
+// 连接测试的错误文本在源头脱敏的取值：API Key 与自定义 Header 值。
+// 自定义 Header 明文落盘、不走 Vault，网关常用它传令牌，所以与 API Key 同等对待。
+// 短于该长度的 Header 值不替换，避免把 default 这类普通取值从报错里抹掉。
+const MIN_HEADER_SECRET_LENGTH = 8;
+
+function connectionTestSecrets(apiKey, customHeaders) {
+  const headerValues = customHeaders && typeof customHeaders === 'object'
+    ? Object.values(customHeaders).map((value) => String(value ?? ''))
+    : [];
+  // 长的先替换，避免一个值是另一个值的前缀时留下残余。
+  return [apiKey, ...headerValues.filter((value) => value.length >= MIN_HEADER_SECRET_LENGTH)]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
 }
 
-async function testOpenAI(resolved, model, start, fetchImpl, apiKey) {
-  const url = resolved.endpoint;
-  const res = await fetchImpl(url, {
+function redactTestCredential(text, secrets) {
+  let output = text;
+  for (const value of secrets) output = output.replaceAll(value, '[redacted]');
+  return output;
+}
+
+function openAIProbeBody(model) {
+  const body = { model, messages: [{ role: 'user', content: 'hi' }] };
+  if (usesMaxCompletionTokens(model)) body.max_completion_tokens = OPENAI_COMPLETION_TOKEN_PROBE;
+  else body.max_tokens = 1;
+  return body;
+}
+
+async function postOpenAIChat(fetchImpl, url, headers, body, timeoutMs) {
+  return fetchImpl(url, {
     method: 'POST',
-    headers: resolved.headers,
-    body: JSON.stringify({
-      model,
-      messages: [{ role: 'user', content: 'hi' }],
-      max_tokens: 1,
-    }),
-    signal: AbortSignal.timeout(15000),
+    headers,
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
   });
+}
+
+async function readResponseJson(res) {
+  const raw = await res.text().catch(() => '');
+  if (!raw) return { raw, body: {} };
+  try {
+    return { raw, body: JSON.parse(raw) };
+  } catch {
+    return { raw, body: {} };
+  }
+}
+
+async function postOpenAIChatOnce(fetchImpl, url, headers, payload, timeoutMs) {
+  let res = await postOpenAIChat(fetchImpl, url, headers, payload, timeoutMs);
+  let { raw, body } = await readResponseJson(res);
+  if (!res.ok) {
+    const adapted = adaptOpenAIChatParamRejection(payload, res.status, raw);
+    if (adapted) {
+      res = await postOpenAIChat(fetchImpl, url, headers, adapted, timeoutMs);
+      ({ raw, body } = await readResponseJson(res));
+    }
+  }
+  return { res, raw, body };
+}
+
+async function testOpenAI(resolved, model, start, fetchImpl, secrets) {
+  const { res, raw, body } = await postOpenAIChatOnce(
+    fetchImpl,
+    resolved.endpoint,
+    resolved.headers,
+    openAIProbeBody(model),
+    15000,
+  );
   const latencyMs = Date.now() - start;
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(raw, secrets).slice(0, 200)}`, latencyMs };
   }
-  const data = await res.json();
-  return { success: true, model: data.model || model, latencyMs };
+  return { success: true, model: body.model || model, latencyMs };
 }
 
-async function testOpenAIResponses(resolved, model, start, fetchImpl, apiKey) {
+async function testOpenAIResponses(resolved, model, start, fetchImpl, secrets) {
   const res = await fetchImpl(resolved.endpoint, {
     method: 'POST',
     headers: resolved.headers,
     body: JSON.stringify({
       model,
       input: [{ role: 'user', content: [{ type: 'input_text', text: 'hi' }] }],
-      max_output_tokens: 1,
+      max_output_tokens: OPENAI_COMPLETION_TOKEN_PROBE,
       store: false,
     }),
     signal: AbortSignal.timeout(15000),
@@ -1942,13 +2007,13 @@ async function testOpenAIResponses(resolved, model, start, fetchImpl, apiKey) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, secrets).slice(0, 200)}`, latencyMs };
   }
   const data = await res.json();
   return { success: true, model: data.model || model, latencyMs };
 }
 
-async function testAnthropic(resolved, model, start, fetchImpl, apiKey) {
+async function testAnthropic(resolved, model, start, fetchImpl, secrets) {
   const url = resolved.endpoint;
   const res = await fetchImpl(url, {
     method: 'POST',
@@ -1963,13 +2028,13 @@ async function testAnthropic(resolved, model, start, fetchImpl, apiKey) {
   const latencyMs = Date.now() - start;
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, secrets).slice(0, 200)}`, latencyMs };
   }
   const data = await res.json();
   return { success: true, model: data.model || model, latencyMs };
 }
 
-async function testGemini(resolved, model, start, fetchImpl, apiKey) {
+async function testGemini(resolved, model, start, fetchImpl, secrets) {
   const res = await fetchImpl(resolved.testEndpoint || resolved.endpoint, {
     method: 'POST',
     headers: resolved.headers,
@@ -1986,7 +2051,7 @@ async function testGemini(resolved, model, start, fetchImpl, apiKey) {
       const gemini = classifyGemini429(text);
       return { success: false, error: gemini.errorCategory, ...gemini, latencyMs };
     }
-    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, apiKey).slice(0, 200)}`, latencyMs };
+    return { success: false, error: `HTTP ${res.status}: ${redactTestCredential(text, secrets).slice(0, 200)}`, latencyMs };
   }
   await res.json().catch(() => ({}));
   return { success: true, model, latencyMs };

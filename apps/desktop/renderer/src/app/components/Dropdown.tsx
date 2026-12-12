@@ -71,6 +71,7 @@ export function Dropdown({
   className,
   title,
   prefix,
+  suffix,
   triggerLabel: triggerLabelOverride,
   menuLabel,
   menuPlacement = 'down',
@@ -93,6 +94,7 @@ export function Dropdown({
   readonly className?: string;
   readonly title?: string;
   readonly prefix?: ReactNode;
+  readonly suffix?: ReactNode;
   /** Closed trigger text. Menu items still use each option's own label. */
   readonly triggerLabel?: string;
   /** Optional visible heading above the choices. */
@@ -421,6 +423,7 @@ export function Dropdown({
       >
         {prefix ? <span className="pa-dropdown-prefix" aria-hidden>{prefix}</span> : null}
         <span className="pa-dropdown-value">{triggerLabel}</span>
+        {suffix ? <span className="pa-dropdown-suffix" aria-hidden>{suffix}</span> : null}
         <PeerIcon name="chevronDown" size={16} className="pa-dropdown-caret" />
       </button>
       {menu}

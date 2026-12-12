@@ -1,4 +1,4 @@
-use super::*;
+use super::{spec_files, *};
 use crate::{SessionSupervisor, WorkSessionReport};
 
 pub(super) struct DeliveryFact {
@@ -421,6 +421,104 @@ fn ensure_concurrency(runs: &[Value], request: &Dispatch) -> Result<()> {
 }
 
 impl MatterService {
+    pub(crate) fn start_existing_worker(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut crate::provider::TurnExecutionState,
+        args: &Value,
+        owner: bool,
+    ) -> Result<Value> {
+        if !state.holds_lease {
+            return Err(MatterError::Rejected("LEASE_REQUIRED"));
+        }
+        let scope = state.workspace_id.clone();
+        let id = args["matterId"].as_str().ok_or_else(invalid)?;
+        let revision = args["revision"].as_u64().ok_or_else(invalid)?;
+        let operation = args["operationId"].as_str().ok_or_else(invalid)?;
+        let spec = args["specRef"].as_str().ok_or_else(invalid)?;
+        let doc = self.read(&scope, |read| {
+            let tx = read.ok_or(MatterStoreError::NotFound)?;
+            let doc = tx.get(id)?;
+            if doc["revision"] != revision {
+                return Err(MatterError::Rejected("VERSION_CONFLICT"));
+            }
+            crate::orchestration::workbench::guard_matter(tx, id)?;
+            require_active(&doc)?;
+            Ok(doc)
+        })?;
+        let versions = current_versions(&doc);
+        let brief = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
+        let registered = spec_files::WorkerSpecification::load(&self.home, &scope, id, brief)
+            .map_err(MatterError::RuntimeRejected)?;
+        let artifact = registered.artifact;
+        if spec != artifact.relative_path
+            && spec != format!("spec/v{brief}.md")
+            && spec != format!("sha256:{}", artifact.sha256)
+        {
+            return Err(invalid());
+        }
+        let bytes = peer_store::MatterFiles::new(&self.home)
+            .read_artifact_slice(
+                id,
+                &format!("spec/v{brief}.md"),
+                0,
+                peer_store::MAX_MATTER_ARTIFACT_BYTES,
+            )
+            .map_err(|_| invalid())?;
+        if crate::sha256_hex(&bytes.bytes) != artifact.sha256
+            || bytes.total_bytes != bytes.bytes.len() as u64
+        {
+            return Err(MatterError::Rejected("VERSION_CONFLICT"));
+        }
+        let instruction = format!(
+            "Follow the registered Matter specification (sha256:{}).",
+            artifact.sha256
+        );
+        let request = Dispatch {
+            execution_mode: ExecutionMode::Write,
+            instruction,
+            resource_tags: vec![],
+            required_capabilities: vec![],
+            session_id: None,
+            expected_epoch: None,
+            review_commit: None,
+            require_independent_verifier: false,
+            isolation: Some("worktree".into()),
+            target_repo: None,
+            base_ref: None,
+            runtime_spec: args.get("runtimeSpec").cloned().map(parse).transpose()?,
+            handoff: None,
+        };
+        supervisor
+            .admit_matter_dispatch(
+                (&scope, &state.workspace_path),
+                "worktree",
+                false,
+                (None, None),
+                request.runtime_spec.as_ref(),
+            )
+            .map_err(MatterError::RuntimeRejected)?;
+        let op = Operation {
+            scope: &scope,
+            id: operation,
+            actor: if owner {
+                Actor::User
+            } else {
+                Actor::MainBot(operation)
+            },
+            memory_refs: &[],
+        };
+        let commit = self.dispatch_bound_run(
+            supervisor,
+            state,
+            &op,
+            id,
+            versions,
+            request,
+            Some(artifact.relative_path),
+        )?;
+        Ok(commit.receipt)
+    }
     pub(super) fn dispatch_run(
         &self,
         supervisor: &SessionSupervisor,
@@ -430,7 +528,20 @@ impl MatterService {
         versions: MatterVersions,
         request: Dispatch,
     ) -> Result<MatterCommit> {
-        validate_text(&request.instruction, 3000)?;
+        self.dispatch_bound_run(supervisor, state, op, id, versions, request, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_bound_run(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut crate::provider::TurnExecutionState,
+        op: &Operation<'_>,
+        id: &str,
+        versions: MatterVersions,
+        request: Dispatch,
+        registered_spec: Option<String>,
+    ) -> Result<MatterCommit> {
+        spec_files::validate_artifact_text(&request.instruction, "instruction")?;
         if request.session_id.is_some() != request.expected_epoch.is_some()
             || crate::bot_bus::validate_tags(&request.resource_tags).is_err()
             || request.required_capabilities.len() > 24
@@ -486,11 +597,22 @@ impl MatterService {
         if anchors.is_empty() {
             return Err(MatterError::Rejected("CURRENT_USER_REQUIRED"));
         }
+        let current = self.read(op.scope, |read| {
+            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
+        })?;
+        let spec_path = match registered_spec {
+            Some(path) => path,
+            None => {
+                spec_files::publish_spec(&self.home, op.scope, &current, &request.instruction)?
+                    .relative_path
+            }
+        };
         let mut criteria = Vec::new();
         let mut retry_blocked = false;
         let mut review_repo = None;
         let reserve = self.mutate(op, &json!(["dispatch",id,versions.revision,request]), |tx| {
             let mut doc = checked(tx, id, versions)?;
+            crate::orchestration::workbench::guard_matter(tx,id)?;
             require_active(&doc)?;
             if doc["needsYou"] == true || tx.has_dispatch_intent(id)? {
                 return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
@@ -607,7 +729,7 @@ impl MatterService {
                 crate::SpawnSessionRequest {
                     workspace_id: op.scope.to_owned(),
                     workspace_path: state.workspace_path.clone(),
-                    parent_conversation_id: parent.to_owned(),
+                    parent_conversation_id: state.conversation_id.to_owned(),
                     anchor_message_ids: anchors,
                     input_id: state.current_input_id.clone(),
                     surface: supervisor.surface_str().to_owned(),
@@ -617,7 +739,12 @@ impl MatterService {
                         .chars()
                         .take(60)
                         .collect(),
-                    brief: worker_brief(&doc, &request.instruction),
+                    brief: worker_brief(
+                        &doc,
+                        &request.instruction,
+                        Some(&spec_path),
+                        spec_files::absolute_artifact(&self.home, id, &spec_path).as_deref(),
+                    ),
                     kind: if request.execution_mode == ExecutionMode::ReadOnlyResearch {
                         "research"
                     } else {
@@ -665,7 +792,8 @@ impl MatterService {
             request.execution_mode.as_str(),
             brief_revision,
         );
-        let result = self.finish_dispatch(op.scope, op.id, id, intent, activity_id, &run)?;
+        let result =
+            self.finish_dispatch(op.scope, op.id, id, intent, activity_id, (&plan, &run))?;
         if request.session_id.as_deref() == Some(&summary.session_id) {
             state.messaged_session_ids.push(summary.session_id);
         } else {
@@ -681,7 +809,7 @@ impl MatterService {
         id: &str,
         intent: i64,
         activity: &str,
-        run: &Value,
+        (plan, run): (&Value, &Value),
     ) -> Result<MatterCommit> {
         let op = Operation {
             scope,
@@ -689,7 +817,7 @@ impl MatterService {
             actor: Actor::Host,
             memory_refs: &[],
         };
-        self.store.write(scope, |tx| {
+        let (commit, started) = self.store.write(scope, |tx| -> Result<_> {
             let mut doc = tx.get(id)?;
             let versions = current_versions(&doc);
             let reservation = tx
@@ -697,18 +825,52 @@ impl MatterService {
                 .ok_or(MatterStoreError::NotFound)?;
             let session = run["sessionId"].as_str().ok_or_else(invalid)?;
             let epoch = run["followUpEpoch"].as_u64().ok_or_else(invalid)?;
+            let new_run = reservation.payload["sessionId"].as_str() != Some(session);
             tx.link_run(id, session, epoch, run)?;
+            record_run_blocker(tx, id, run, None)?;
             if !tx.set_intent_state(intent, "dispatched", "settled")?
                 && !tx.set_intent_state(intent, "unknown", "settled")?
             {
                 return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
             }
-            if run["state"] == "running" && doc["cancelSettling"] != true {
+            let started = if new_run {
+                let started = tx.append_matter_event(
+                    id,
+                    peer_store::matter::MatterEventDraft {
+                        event_id: super::primitives::event_id(
+                            &format!("{id}:{operation}"),
+                            "dispatch-run",
+                        ),
+                        kind: "run_started".to_owned(),
+                        author_role: "host".to_owned(),
+                        author_id: "host".to_owned(),
+                        run_id: Some(session.to_owned()),
+                        reply_to_event_id: None,
+                        blocking: false,
+                        body: "Run recorded.".to_owned(),
+                        payload_json: json!({"runId": session, "sessionId": session}).to_string(),
+                        artifact_path: None,
+                        artifact_sha256: None,
+                        created_at: now(),
+                    },
+                )?;
+                doc["latestSeq"] = json!(started.seq);
+                Some(started)
+            } else {
+                None
+            };
+            let replaced_worker_wait =
+                new_run && worker_wait_run(&doc).is_some_and(|waiting| waiting != session);
+            let running_without_gate = run["state"] == "running"
+                && doc["waiting"]["source"]["kind"] != "user_decision"
+                && (!new_run || doc["status"] != "waiting");
+            if doc["cancelSettling"] != true && (replaced_worker_wait || running_without_gate) {
                 set_state(&mut doc, Status::InProgress, None)?;
             }
             let mut confirmed = op.record(tx, &doc, "run_dispatched", "", json!({
                 "reservationActivityId":activity,"run":run,"targetRevision":run["briefRevision"],
             }))?;
+            self.enqueue_run_failure_receipt(tx, scope, &doc, &confirmed, plan, run)?;
             let mut handoff = reservation.payload["runtimeHandoff"].clone();
             if handoff.is_object() {
                 handoff["runId"] = run["planId"].clone();
@@ -727,15 +889,22 @@ impl MatterService {
                 }
             }
             tx.replace_operation_receipt(operation, id, &result)?;
-            Ok(MatterCommit {
-                receipt: result,
-                replay: false,
-            })
-        })
+            Ok((
+                MatterCommit {
+                    receipt: result,
+                    replay: false,
+                },
+                started,
+            ))
+        })?;
+        if let Some(started) = started {
+            self.mirror_event(id, &started);
+        }
+        Ok(commit)
     }
 }
 
-pub(super) fn criteria_from_brief(doc: &Value) -> Result<Vec<crate::SpawnCriterion>> {
+pub(crate) fn criteria_from_brief(doc: &Value) -> Result<Vec<crate::SpawnCriterion>> {
     let done: DoneMeans = parse(doc["doneMeans"].clone())?;
     let criteria = match done {
         DoneMeans::Text(text) => vec![("matter".to_owned(), text)],
@@ -785,13 +954,166 @@ pub(super) fn run_started_at(plan: &Value, epoch: u64) -> Option<&str> {
         .as_str()
 }
 
-pub(super) fn worker_brief(doc: &Value, instruction: &str) -> String {
-    let text = format!(
-        "Matter goal: {}\nConstraints: {}\n\n{instruction}",
-        doc["goal"].as_str().unwrap_or_default(),
-        doc["constraints"]
-    );
-    text.chars().take(4000).collect()
+pub(super) fn worker_brief(
+    doc: &Value,
+    instruction: &str,
+    spec_path: Option<&str>,
+    absolute: Option<&Path>,
+) -> String {
+    spec_files::bounded_handoff_text(
+        &spec_files::render_matter_spec(doc, instruction),
+        spec_path.unwrap_or("spec.md"),
+        absolute,
+    )
+}
+
+/// Whether a ref belongs on the human Matter timeline.
+/// Plan and task evidence stay complete for the verifier; this only drops process locators.
+pub(super) fn is_human_timeline_evidence_ref(reference: &str) -> bool {
+    let reference = reference.trim();
+    !reference.is_empty()
+        && !process_timeline_scheme(reference)
+        && !machine_tool_archive(reference)
+        && !machine_cache_basename(reference)
+}
+
+pub(super) fn human_timeline_evidence_refs(refs: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut kept = Vec::new();
+    for reference in refs {
+        let reference = reference.trim();
+        if reference.is_empty() || !is_human_timeline_evidence_ref(reference) {
+            continue;
+        }
+        if !kept.iter().any(|existing| existing == reference) {
+            kept.push(reference.to_owned());
+        }
+    }
+    kept
+}
+
+pub(super) fn retain_human_timeline_evidence(run: &mut Value) {
+    let Some(current) = run.get("evidenceRefs").cloned() else {
+        return;
+    };
+    run["evidenceRefs"] = json!(human_timeline_evidence_list(&current));
+}
+
+fn human_timeline_evidence_list(value: &Value) -> Vec<String> {
+    human_timeline_evidence_refs(
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.as_str().map(str::to_owned)),
+    )
+}
+
+fn process_timeline_scheme(reference: &str) -> bool {
+    let Some((scheme, _)) = reference.split_once("://") else {
+        return false;
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    scheme == "tool-result"
+        || scheme == "tool-attempt"
+        || scheme == "working-plan"
+        || (scheme.starts_with("local-") && scheme.ends_with("-artifact"))
+}
+
+fn machine_tool_archive(reference: &str) -> bool {
+    let lowered = reference.to_ascii_lowercase();
+    lowered.contains(".tool-results/") || lowered.contains(".tool-results\\")
+}
+
+fn machine_cache_basename(reference: &str) -> bool {
+    let name = reference
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(reference)
+        .to_ascii_lowercase();
+    let stem = name
+        .strip_suffix(".json")
+        .or_else(|| name.strip_suffix(".txt"))
+        .unwrap_or(&name);
+    call_uuid_basename(stem) || hex_cache_basename(stem)
+}
+
+fn call_uuid_basename(stem: &str) -> bool {
+    let Some(rest) = stem.strip_prefix("call-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let widths = [8, 4, 4, 4, 12];
+    widths.iter().all(|width| {
+        parts.next().is_some_and(|part| {
+            part.len() == *width && part.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    }) && parts.next().is_none()
+}
+
+fn hex_cache_basename(stem: &str) -> bool {
+    (32..=64).contains(&stem.len()) && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) fn plan_verification_failed(plan: &Value) -> bool {
+    let origin = &plan["delegationOrigin"];
+    let accepted = plan["resultAcceptance"]["acceptedAt"]
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty());
+    let verifying = origin["phase"].as_str() == Some("verifying");
+    !accepted
+        && !verifying
+        && (origin["independentVerifier"].as_str() == Some("failed")
+            || plan["verificationReport"]["passed"].as_bool() == Some(false))
+}
+
+pub(super) const UNKNOWN_BLOCK_REASON: &str = "RUN_BLOCKED_REASON_UNAVAILABLE";
+
+pub(super) fn run_block_reason(plan: &Value) -> Option<&str> {
+    [
+        &plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"],
+        &plan["runner"]["blockedReason"],
+        &plan["failure"]["code"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|reason| !reason.trim().is_empty())
+}
+
+pub(super) fn record_run_blocker(
+    tx: &peer_store::matter::MatterWrite<'_>,
+    matter_id: &str,
+    run: &Value,
+    previous: Option<&Value>,
+) -> Result<()> {
+    let Some(reason) = run["blockReason"].as_str() else {
+        return Ok(());
+    };
+    if previous.is_some_and(|old| old["blockReason"] == reason) {
+        return Ok(());
+    }
+    let run_id = run["sessionId"].as_str().ok_or_else(invalid)?;
+    tx.append_matter_event(
+        matter_id,
+        peer_store::matter::MatterEventDraft {
+            event_id: uuid::Uuid::new_v4().to_string(),
+            kind: "progress".into(),
+            author_role: "host".into(),
+            author_id: "host".into(),
+            run_id: Some(run_id.into()),
+            reply_to_event_id: None,
+            blocking: false,
+            body: format!("Run blocked: {reason}"),
+            payload_json: json!({
+                "state":run["state"], "reason":reason, "code":run["failureCode"],
+                "followUpEpoch":run["followUpEpoch"],
+            })
+            .to_string(),
+            artifact_path: None,
+            artifact_sha256: None,
+            created_at: now(),
+        },
+    )?;
+    Ok(())
 }
 
 pub(super) fn run_fact(
@@ -801,8 +1123,15 @@ pub(super) fn run_fact(
     brief_revision: u64,
 ) -> Value {
     let phase = summary.phase.as_str();
-    let state = match (summary.status.as_str(), phase) {
-        ("awaiting_outcome" | "interrupted", _) => "unknown",
+    let host_status = if phase == "verifying" {
+        "verifying"
+    } else if summary.status == "result_ready" && plan_verification_failed(plan) {
+        "verification_failed"
+    } else {
+        summary.status.as_str()
+    };
+    let state = match (host_status, phase) {
+        ("awaiting_outcome" | "interrupted", _) | (_, "awaiting_outcome") => "unknown",
         ("stopping", _) => "stopping",
         ("blocked", _) => "blocked",
         (
@@ -823,12 +1152,37 @@ pub(super) fn run_fact(
         "sessionId":summary.session_id,"followUpEpoch":epoch,
         "workspaceId":summary.workspace_id,"planId":summary.plan_id,
         "workerConversationId":plan["delegationOrigin"]["workerConversationId"],
-        "role":"worker","executionMode":mode,"state":state,"hostStatus":summary.status,
+        "role":"worker","executionMode":mode,"state":state,"hostStatus":host_status,
+        "phase":phase,"updatedAt":plan["updatedAt"],"failureCode":plan["failure"]["code"],
         "approvalId":summary.approval_id,
-        "startedAt":run_started_at(plan, epoch),"endedAt": if state == "settled" { plan["updatedAt"].clone() } else { Value::Null },
+        "startedAt":run_started_at(plan, epoch),"endedAt": if matches!(state, "settled" | "unknown" | "blocked") { plan["updatedAt"].clone() } else { Value::Null },
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,
     });
+    if state == "unknown" {
+        run["failureStage"] = json!("outcome_unknown");
+    } else if host_status == "verification_failed" {
+        run["failureStage"] = json!("verification");
+    } else if let Some(diagnostic) = plan["failure"]["diagnostic"].as_object() {
+        for key in [
+            "failureStage",
+            "failureReasonCode",
+            "deliveryReasonCode",
+            "deliveryReportBytes",
+            "failureSummary",
+            "workerDenial",
+        ] {
+            if let Some(value) = diagnostic.get(key) {
+                run[key] = value.clone();
+            }
+        }
+    }
+    if plan["delegationOrigin"]["workerDiagnostic"].is_object() {
+        run["workerDiagnostic"] = plan["delegationOrigin"]["workerDiagnostic"].clone();
+    }
+    if state == "unknown" && run["failureCode"].is_null() {
+        run["failureCode"] = plan["runner"]["blockedReason"].clone();
+    }
     if let Some(attempt) = plan["delegationOrigin"]["initialAttemptId"]
         .as_str()
         .filter(|_| epoch == 0)
@@ -838,6 +1192,16 @@ pub(super) fn run_fact(
     if let Some(identity) = crate::session_projection::frozen_runtime_identity(plan) {
         run["runtimeIdentity"] = identity.clone();
         run["attemptId"] = identity["attemptId"].clone();
+    }
+    let selection = &plan["delegationOrigin"]["workerRuntimeSelection"];
+    for (key, value) in [
+        ("engine", &selection["manifestId"]),
+        ("model", &selection["binding"]["model"]),
+        ("effort", &selection["binding"]["effort"]),
+    ] {
+        if let Some(value) = value.as_str() {
+            run[key] = json!(value);
+        }
     }
     if let Some(mut binding) = crate::session_projection::session_delivery_binding(plan) {
         binding["branch"] = plan["deliveryBinding"]["branch"].clone();
@@ -851,16 +1215,32 @@ pub(super) fn run_fact(
     }
     if matches!(summary.status.as_str(), "result_ready" | "accepted") {
         run["resultRevision"] = review::result_revision(plan).clone();
+        run["candidateVerifierOutcome"] = plan["delegationOrigin"]["independentVerifier"].clone();
+        run["candidateMainTreeDirty"] = plan["deliveryBinding"]["mainTreeDirty"].clone();
         run["resultClean"] = plan["matterResultGit"]["clean"].clone();
         run["resultCommit"] = plan["matterResultGit"]["commit"].as_str().map_or_else(
             || plan["deliveryReview"]["snapshot"]["taskHead"].clone(),
             |commit| json!(commit),
         );
-        run["evidenceRefs"] = json!(review::result_evidence(plan));
+        run["evidenceRefs"] = json!(human_timeline_evidence_refs(review::result_evidence(plan)));
         run["acceptance"] = plan["resultAcceptance"].clone();
     }
-    if state == "blocked" {
-        run["nextAction"] = json!("retry-isolation");
+    let isolation_blocked = plan["deliveryBinding"]["isolationDiagnostic"].is_object();
+    if state == "blocked" || (state == "waiting" && isolation_blocked) {
+        let reason = crate::runner::clip_utf8_bytes(
+            run_block_reason(plan).unwrap_or(UNKNOWN_BLOCK_REASON),
+            160,
+        );
+        run["blockReason"] = json!(reason);
+        if run["failureCode"]
+            .as_str()
+            .is_none_or(|code| code.trim().is_empty())
+        {
+            run["failureCode"] = run["blockReason"].clone();
+        }
+        if state == "blocked" && isolation_blocked {
+            run["nextAction"] = json!("retry-isolation");
+        }
     }
     run
 }
@@ -1260,6 +1640,7 @@ mod tests {
         let mut state = crate::provider::TurnExecutionState {
             current_input_anchors: vec!["input".into()],
             workspace_path: workspace.path().to_owned(),
+            conversation_id: profile.agent_conversation_id.clone().unwrap(),
             ..Default::default()
         };
         let mut dispatch = |matter_id: &str, operation: &str, run: Value| {
@@ -1470,4 +1851,259 @@ mod tests {
         assert_ne!(checkout.worktree_path, handle.worktree_path);
         assert_eq!(checkout.baseline_commit, handle.baseline_commit);
     }
+
+    #[test]
+    fn run_fact_projects_human_timeline_refs_without_changing_plan_evidence() {
+        let hash = "a".repeat(64);
+        let other = "b".repeat(64);
+        let archive = format!("/tmp/conversations/c.tool-results/{hash}.json");
+        let archive_win = format!("C:\\tmp\\conversations\\c.tool-results\\{other}.json");
+        let call = "tool-result://call-00491945-902c-46d4-aa1f-5b3c6b1e1234";
+        let shell = "local-shell-artifact://handle/stdout";
+        let report = "runs/run-1/report.md";
+        let diff = "runs/run-1/diff.json";
+        let file = "src/app.tsx";
+        let plan = json!({
+            "evidenceRefs": [archive, call, report],
+            "verificationReport": {"evidenceRefs": [shell, diff]},
+            "tasks": [{"taskId": "write", "evidenceRefs": [archive_win, file, "working-plan://plan-1"]}],
+        });
+        let before = plan.clone();
+        let summary = crate::WorkSessionSummary {
+            session_id: "session-1".into(),
+            workspace_id: "ws".into(),
+            conversation_id: "conv".into(),
+            plan_id: "plan-1".into(),
+            title: "Matter".into(),
+            status: "result_ready".into(),
+            phase: "reporting".into(),
+            read_only: false,
+            priority: "normal".into(),
+            updated_at: "2026-12-09T00:00:00Z".into(),
+            accepted: false,
+            result_accepted_at: None,
+            matter_id: None,
+            accepted_by: None,
+            worktree_path: None,
+            approval_id: None,
+            handoff_status: None,
+            anchor_message_ids: Vec::new(),
+            follow_up_epoch: Some(0),
+        };
+        let run = run_fact(&plan, &summary, "delegated", 1);
+        assert_eq!(plan, before);
+        assert_eq!(
+            plan["evidenceRefs"],
+            json!([
+                format!("/tmp/conversations/c.tool-results/{hash}.json"),
+                call,
+                report,
+            ])
+        );
+        let refs: Vec<_> = run["evidenceRefs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(refs, vec![diff, report, file]);
+
+        let digest = "c".repeat(32);
+        let long = "d".repeat(64);
+        let dropped = [
+            call.to_owned(),
+            format!("{call}.json"),
+            "TOOL-RESULT://CALL-00491945-902C-46D4-AA1F-5B3C6B1E1234".into(),
+            "local-file-artifact://handle".into(),
+            "local-git-artifact://repo".into(),
+            shell.into(),
+            "working-plan://plan-1".into(),
+            "tool-attempt://call-00491945-902c-46d4-aa1f-5b3c6b1e1234".into(),
+            archive,
+            archive_win,
+            "call-00491945-902c-46d4-aa1f-5b3c6b1e1234".into(),
+            digest,
+            format!("{long}.txt"),
+            format!("{long}.JSON"),
+            "  ".into(),
+        ];
+        assert!(
+            dropped
+                .iter()
+                .all(|reference| !is_human_timeline_evidence_ref(reference))
+        );
+        let short = "e".repeat(31);
+        let longer = "f".repeat(65);
+        for reference in [
+            report,
+            diff,
+            file,
+            "notes.txt",
+            "https://github.com/org/repo/pull/12",
+            "local-file://src/app.tsx",
+            short.as_str(),
+            longer.as_str(),
+        ] {
+            assert!(is_human_timeline_evidence_ref(reference), "{reference}");
+        }
+        let mut bare = json!({"state": "running"});
+        retain_human_timeline_evidence(&mut bare);
+        assert!(bare.get("evidenceRefs").is_none());
+    }
+
+    #[test]
+    fn run_fact_stamps_ended_at_for_settled_unknown_and_blocked_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("EndedAtBot"))
+            .unwrap();
+        let scope = entry.workspace_id;
+        let parent = profile.agent_conversation_id.unwrap();
+        let updated_at = "2026-12-10T08:00:00.000Z";
+        let cases = [
+            (
+                "completed",
+                "completed",
+                "completed",
+                Value::Null,
+                "settled",
+                true,
+            ),
+            (
+                "paused",
+                "awaiting_outcome",
+                "blocked",
+                json!("unknown"),
+                "unknown",
+                true,
+            ),
+            (
+                "accepted",
+                "blocked",
+                "blocked",
+                Value::Null,
+                "blocked",
+                true,
+            ),
+            (
+                "executing",
+                "running",
+                "running",
+                Value::Null,
+                "running",
+                false,
+            ),
+        ];
+        for (plan_status, phase, runner_status, runtime_outcome, expected_state, expect_ended) in
+            cases
+        {
+            let mut runner = json!({ "status": runner_status });
+            if phase == "awaiting_outcome" {
+                runner["blockedReason"] = json!("execution_outcome_unknown");
+            }
+            let plan = json!({
+                "planId": "plan-ended",
+                "title": "EndedAt check",
+                "status": plan_status,
+                "createdAt": "2026-12-10T07:00:00.000Z",
+                "updatedAt": updated_at,
+                "tasks": [],
+                "runner": runner,
+                "delegationOrigin": {
+                    "workspaceId": scope,
+                    "sessionId": "sess-1",
+                    "parentConversationId": parent,
+                    "workerConversationId": "worker-1",
+                    "phase": phase,
+                    "runtimeOutcome": runtime_outcome,
+                    "followUpEpoch": 0,
+                }
+            });
+            let summary = host.supervisor().summarize(&plan);
+            let run = run_fact(&plan, &summary, "write", 1);
+            assert_eq!(run["state"], expected_state, "{plan_status}/{phase}");
+            if expect_ended {
+                assert_eq!(
+                    run["endedAt"], updated_at,
+                    "{plan_status}/{phase} must stamp endedAt"
+                );
+            } else {
+                assert!(
+                    run["endedAt"].is_null(),
+                    "{plan_status}/{phase} must keep endedAt null"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn adr160_worker_start_only_accepts_the_existing_registered_specification() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    crate::supervisor::isolation_tests::init(&repo);
+    let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(&repo, Some("Worktree")).unwrap();
+    let scope = &entry.workspace_id;
+    let service = MatterService::new(home.path());
+    let opened = service
+        .create_user(
+            scope,
+            "create",
+            Brief {
+                title: "Existing task".into(),
+                goal: "Check registered fixture".into(),
+                constraints: vec![],
+                done_means: DoneMeans::Text("Review result".into()),
+            },
+        )
+        .unwrap();
+    let id = matter_id(&opened.receipt).unwrap();
+    let mut state = crate::provider::TurnExecutionState {
+        workspace_id: scope.clone(),
+        workspace_path: repo,
+        holds_lease: true,
+        conversation_id: id.into(),
+        current_input_id: "worker-start-test".into(),
+        current_input_anchors: vec!["worker-start-test".into()],
+        ..Default::default()
+    };
+    let mut start = |matter: &str, rev: u64, spec: &str| {
+        service.start_existing_worker(
+            host.supervisor(),
+            &mut state,
+            &json!({"operationId":"test-start","matterId":matter,"revision":rev,"specRef":spec}),
+            true,
+        )
+    };
+    assert!(start("missing", 1, "spec/v1.md").is_err());
+    assert!(matches!(
+        start(id, 2, "spec/v1.md"),
+        Err(MatterError::Rejected("VERSION_CONFLICT"))
+    ));
+    assert!(start(id, 1, "../spec.md").is_err());
+    assert!(host.supervisor().list_workspace_plans(scope).is_empty());
+    let run = start(id, 1, "spec/v1.md").unwrap();
+    assert_eq!(run["matterId"], id);
+    assert!(run["run"]["sessionId"].is_string());
+    assert_eq!(host.supervisor().list_workspace_plans(scope).len(), 1);
+    assert!(start(id, 1, "spec/v1.md").is_err());
+    assert_eq!(host.supervisor().list_workspace_plans(scope).len(), 1);
+    // Legacy run-only cancellation cannot manufacture an exit receipt.
+    let cancel =
+        json!({"matterId":id,"operationId":"run-only","reason":"owner","scope":"run_only"});
+    let result = service
+        .cancel_supervised(host.supervisor(), scope, true, &cancel)
+        .unwrap();
+    assert_eq!(result["stoppedLive"], false);
+    assert!(result["cancelledRunId"].is_null());
+    assert_eq!(result["worker"]["disposition"], "abandoned");
+    assert_eq!(result["worker"]["fenced"], true);
+    let replay = service
+        .cancel_supervised(host.supervisor(), scope, true, &cancel)
+        .unwrap();
+    assert_eq!(replay["worker"], result["worker"]);
 }

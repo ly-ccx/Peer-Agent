@@ -514,6 +514,55 @@ fn check_discovery(discovery: &RuntimeDiscoverySpec) -> Result<(), &'static str>
     }
 }
 
+/// Locate npm, node, or uv using the same PATH, version-manager, and Homebrew dirs as CLI discovery.
+pub(crate) fn locate_host_tool(name: &str) -> Option<PathBuf> {
+    let base = EngineCli::Codex.discovery();
+    let spec = RuntimeDiscoverySpec {
+        binary_names: vec![name.to_owned()],
+        static_dirs_unix: base.static_dirs_unix.clone(),
+        static_dirs_win: base.static_dirs_win.clone(),
+        version_args: Vec::new(),
+        default_acp_args: Vec::new(),
+        binary_acp_args: std::collections::BTreeMap::new(),
+        version_regex: None,
+        min_version: None,
+        install_hint: None,
+        login_hint: None,
+        windows_npm_entry: None,
+    };
+    let context = ResolveContext::from_host();
+    let path = context.fast_path(&spec);
+    #[cfg(unix)]
+    {
+        let mut path = path;
+        if let Ok(found) = path.locate(&spec) {
+            return Some(found);
+        }
+        path.extend(shell::observed_path(&context));
+        if let Ok(found) = path.locate(&spec) {
+            return Some(found);
+        }
+        context.add_nvm_fallback(&spec, &mut path, true);
+        path.locate(&spec).ok()
+    }
+    #[cfg(windows)]
+    {
+        for dir in &path.dirs {
+            for candidate in [
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                name.to_owned(),
+            ] {
+                let file = dir.join(&candidate);
+                if file.is_file() {
+                    return Some(file);
+                }
+            }
+        }
+        None
+    }
+}
+
 pub(super) fn refresh_shell_path() {
     #[cfg(unix)]
     shell::refresh();
@@ -747,6 +796,8 @@ case "$1:${2-}" in
     read -r init
     printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'
     read -r ready
+    read -r models
+    printf '%s\n' '{"id":2,"result":{"data":[],"nextCursor":null}}'
     ;;
   app-server:generate-json-schema)
     /bin/mkdir "$4/v2"
@@ -919,6 +970,50 @@ printf 'ignored banner\n__PEER_PATH_BEGIN__\n%s/project-bin:.\n__PEER_PATH_END__
             shell::login_path(&context, OsStr::new(FINDER_PATH))
                 .await
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn pi_adapter_ignores_the_vendor_binary_and_keeps_node_on_the_launch_path() {
+        static DISCOVERY: std::sync::LazyLock<
+            peer_protocol::runtime_manifest::RuntimeDiscoverySpec,
+        > = std::sync::LazyLock::new(|| {
+            let mut discovery = crate::manifest::ManifestCatalog::get("pi")
+                .unwrap()
+                .discovery
+                .clone();
+            discovery.static_dirs_unix = vec!["~/.local/bin".into()];
+            discovery
+        });
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().canonicalize().unwrap();
+        let shell = write(
+            home.join("bash"),
+            "#!/bin/sh\nprintf '\\n__PEER_PATH_BEGIN__\\n%s\\n__PEER_PATH_END__\\n' \"$PATH\"\n",
+            0o700,
+        );
+        let isolated = ResolveContext {
+            shell: Some(shell),
+            ..context(&home)
+        };
+        write(home.join(".local/bin/pi"), "#!/bin/sh\nexit 0\n", 0o700);
+        assert_eq!(
+            resolve_in_spec(&DISCOVERY, isolated.clone(), None)
+                .await
+                .unwrap_err(),
+            "runtime_not_installed"
+        );
+        let bin = home.join(".local/bin");
+        write(bin.join("node"), "#!/bin/sh\nexit 0\n", 0o700);
+        let program = write(bin.join("pi-acp"), "#!/usr/bin/env node\nexit 0\n", 0o700);
+        let launch = resolve_in_spec(&DISCOVERY, isolated, None).await.unwrap();
+        assert_eq!(launch.program, program);
+        let dirs: Vec<_> = env::split_paths(&launch.effective_path).collect();
+        assert!(
+            dirs.iter()
+                .any(|dir| executable(&dir.join("node")).is_some()),
+            "{}",
+            launch.effective_path.to_string_lossy()
         );
     }
 }

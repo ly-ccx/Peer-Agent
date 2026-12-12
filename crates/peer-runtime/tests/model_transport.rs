@@ -1,7 +1,7 @@
 use peer_runtime::{
     CancellationToken,
     model::{
-        LiveHistory, ModelConfig, ModelDelta, NativeModel,
+        LiveHistory, ModelConfig, ModelDelta, ModelFailurePhase, NativeModel,
         wire::{GenerationOptions, Wire},
     },
 };
@@ -400,4 +400,305 @@ async fn mid_stream_stall_exceeding_inactivity_deadline_fails_with_model_timeout
         .unwrap()
         .expect("stalled stream must release its socket on inactivity timeout");
     thread.join().unwrap();
+}
+
+fn http_message(status_line: &str, content_type: &str, body: &str) -> String {
+    format!(
+        "{status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn chat_text_ok(content: &str) -> String {
+    let payload =
+        json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
+    http_message(
+        "HTTP/1.1 200 OK",
+        "text/event-stream",
+        &format!("data: {payload}\n\ndata: [DONE]\n\n"),
+    )
+}
+
+fn chat_json_status(status_line: &str, message: &str) -> String {
+    let body = json!({"error":{"message":message,"type":"invalid_request_error"}}).to_string();
+    http_message(status_line, "application/json", &body)
+}
+
+fn scripted_chat(responses: Vec<String>) -> (String, std::sync::mpsc::Receiver<Vec<Vec<u8>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for response in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut header = Vec::new();
+            let mut byte = [0];
+            while !header.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+                assert!(header.len() < 65536);
+            }
+            let header = String::from_utf8(header).unwrap();
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).unwrap();
+            bodies.push(body);
+            socket.write_all(response.as_bytes()).unwrap();
+        }
+        let _ = send.send(bodies);
+    });
+    (endpoint, recv)
+}
+
+fn chat_model(endpoint: String, model: &str) -> NativeModel {
+    NativeModel::new(
+        ModelConfig {
+            endpoint,
+            model: model.into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions {
+                max_output_tokens: Some(32.),
+                ..GenerationOptions::default()
+            },
+        },
+        None,
+        Duration::from_secs(3),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn unknown_model_switches_to_max_completion_tokens_after_one_http_400() {
+    let (url, captured) = scripted_chat(vec![
+        chat_json_status(
+            "HTTP/1.1 400 Bad Request",
+            "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+        ),
+        chat_text_ok("ok"),
+    ]);
+    let turn = chat_model(url, "future-gateway-model")
+        .turn(
+            "context",
+            &json!({"messages":[{"role":"user","content":"hi"}]}),
+            &json!([]),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("the parameter retry must succeed");
+    assert_eq!(turn.content, "ok");
+    let bodies = captured
+        .recv_timeout(Duration::from_secs(5))
+        .expect("both requests");
+    assert_eq!(bodies.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(first["max_tokens"], 32);
+    assert!(first.get("max_completion_tokens").is_none());
+    assert_eq!(second["max_completion_tokens"], 32);
+    assert!(second.get("max_tokens").is_none());
+}
+
+#[tokio::test]
+async fn known_model_falls_back_to_max_tokens_when_the_gateway_rejects_completion_tokens() {
+    let (url, captured) = scripted_chat(vec![
+        chat_json_status(
+            "HTTP/1.1 400 Bad Request",
+            "Unsupported parameter: 'max_completion_tokens' is not supported with this model. Use 'max_tokens' instead.",
+        ),
+        chat_text_ok("legacy"),
+    ]);
+    let turn = chat_model(url, "gpt-6.2-sol")
+        .turn(
+            "context",
+            &json!({"messages":[{"role":"user","content":"hi"}]}),
+            &json!([]),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("the legacy gateway retry must succeed");
+    assert_eq!(turn.content, "legacy");
+    let bodies = captured
+        .recv_timeout(Duration::from_secs(5))
+        .expect("both requests");
+    let first: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert_eq!(first["max_completion_tokens"], 32);
+    assert!(first.get("max_tokens").is_none());
+    assert_eq!(second["max_tokens"], 32);
+    assert!(second.get("max_completion_tokens").is_none());
+}
+
+#[tokio::test]
+async fn http_500_does_not_retry_a_token_field_mismatch() {
+    let (url, captured) = scripted_chat(vec![chat_json_status(
+        "HTTP/1.1 500 Internal Server Error",
+        "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+    )]);
+    let error = match chat_model(url, "future-gateway-model")
+        .turn(
+            "context",
+            &json!({"messages":[{"role":"user","content":"hi"}]}),
+            &json!([]),
+            &CancellationToken::new(),
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("a server error must stay failed"),
+    };
+    assert_eq!(error.code, "model_http_rejected");
+    assert_eq!(error.http_status, Some(500));
+    let bodies = captured
+        .recv_timeout(Duration::from_secs(5))
+        .expect("one request");
+    assert_eq!(bodies.len(), 1);
+}
+
+fn chat_frame(content: &str, finish: Option<&str>) -> String {
+    let chunk = json!({"choices":[{"index":0,"delta":{"content":content},"finish_reason":finish}]});
+    format!("data: {chunk}\n\n")
+}
+
+async fn send_with_retry_deadline(
+    model: &NativeModel,
+    retry_deadline: Option<tokio::time::Instant>,
+) -> Result<peer_runtime::model::ModelTurn, peer_runtime::model::ModelError> {
+    model
+        .prepare_request(
+            "context",
+            &json!({"messages":[{"role":"user","content":"stream past the replay window"}]}),
+            &json!([]),
+            &LiveHistory::default(),
+        )
+        .unwrap()
+        .send_with_deltas(&CancellationToken::new(), retry_deadline, async |_| Ok(()))
+        .await
+}
+
+#[tokio::test]
+async fn retry_deadline_does_not_abort_model_stream_after_http_200() {
+    let (url, done, thread) = streaming_server(
+        vec![
+            (Duration::from_millis(300), chat_frame("hello ", None)),
+            (Duration::from_millis(40), chat_frame("world", Some("stop"))),
+            (Duration::from_millis(20), "data: [DONE]\n\n".to_owned()),
+        ],
+        false,
+    );
+    let model = NativeModel::new(
+        ModelConfig {
+            endpoint: url,
+            model: "model".into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions::default(),
+        },
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    // Headers return immediately. The body continues past this 150ms budget.
+    let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(150);
+    let turn = send_with_retry_deadline(&model, Some(retry_deadline))
+        .await
+        .expect("a live HTTP 200 stream must outlive the replay window");
+    assert_eq!(turn.content, "hello world");
+    assert!(
+        started.elapsed() > Duration::from_millis(300),
+        "the stream must keep reading after the replay deadline, elapsed {:?}",
+        started.elapsed()
+    );
+    tokio::time::timeout(Duration::from_secs(3), done)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the provider must finish the SSE body");
+    thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn retry_deadline_times_out_model_headers_without_the_full_request_deadline() {
+    let (url, closed, thread, _request) = server(None);
+    let model = NativeModel::new(
+        ModelConfig {
+            endpoint: url,
+            model: "model".into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions::default(),
+        },
+        None,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let error = match send_with_retry_deadline(
+        &model,
+        Some(tokio::time::Instant::now() + Duration::from_millis(150)),
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("headers past the replay budget must time out"),
+    };
+    let elapsed = started.elapsed();
+    assert_eq!(error.code, "model_timeout");
+    assert_eq!(error.failure_phase, Some(ModelFailurePhase::Headers));
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "header wait must stop at the replay budget, elapsed {elapsed:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(3), closed)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("a header timeout must release the socket");
+    thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn expired_retry_deadline_fails_model_before_connect() {
+    let model = NativeModel::new(
+        ModelConfig {
+            endpoint: "http://127.0.0.1:1/chat/completions".into(),
+            model: "model".into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions::default(),
+        },
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let error = match send_with_retry_deadline(
+        &model,
+        Some(tokio::time::Instant::now() - Duration::from_millis(5)),
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("an elapsed replay deadline must not open a socket"),
+    };
+    assert_eq!(error.code, "model_timeout");
+    assert_eq!(error.failure_phase, Some(ModelFailurePhase::Connect));
+    assert!(error.http_status.is_none());
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "expired replay budget must fail before connect, elapsed {:?}",
+        started.elapsed()
+    );
 }

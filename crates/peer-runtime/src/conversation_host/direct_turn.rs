@@ -2,6 +2,9 @@
 //! the tool journal, permission decisions and native effect lifetime.
 use super::*;
 use crate::turn_loop::ToolStep;
+use peer_protocol::project_matter::WorkerCheckoutFailure;
+
+mod worker_checkout;
 
 pub struct DirectTurnOptions<'a> {
     pub workspace_id: &'a str,
@@ -12,6 +15,39 @@ pub struct DirectTurnOptions<'a> {
     pub holds_lease: &'a (dyn Fn() -> bool + Send + Sync),
     /// The project host's currently admitted capability IDs.
     pub allowlist: &'a [String],
+}
+
+#[derive(Debug)]
+pub enum DirectTurnStartError {
+    Host(HostError),
+    WorkerCheckout(WorkerCheckoutFailure),
+}
+
+impl From<HostError> for DirectTurnStartError {
+    fn from(error: HostError) -> Self {
+        Self::Host(error)
+    }
+}
+
+impl From<peer_store::StoreError> for DirectTurnStartError {
+    fn from(error: peer_store::StoreError) -> Self {
+        Self::Host(error.into())
+    }
+}
+
+impl From<WorkerCheckoutFailure> for DirectTurnStartError {
+    fn from(reason: WorkerCheckoutFailure) -> Self {
+        Self::WorkerCheckout(reason)
+    }
+}
+
+impl From<DirectTurnStartError> for HostError {
+    fn from(error: DirectTurnStartError) -> Self {
+        match error {
+            DirectTurnStartError::Host(error) => error,
+            DirectTurnStartError::WorkerCheckout(_) => Self(WorkerCheckoutFailure::CODE),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -87,33 +123,86 @@ impl NativeConversationRuntime {
         output: Option<&'a mut dyn ConversationOutput>,
         cancel: &CancellationToken,
         extra_providers: Vec<Box<dyn CapabilityProvider>>,
-        mut recovery: Option<DirectTurnRecovery>,
+        recovery: Option<DirectTurnRecovery>,
     ) -> Result<DirectTurnToolExecutor<'a>, HostError> {
+        self.begin_direct_turn_inner(
+            options,
+            permission,
+            output,
+            cancel,
+            extra_providers,
+            recovery,
+        )
+        .await
+        .map_err(HostError::from)
+    }
+
+    pub async fn begin_external_worker_turn<'a>(
+        &self,
+        options: DirectTurnOptions<'a>,
+        permission: &'a mut dyn PermissionInput,
+        cancel: &CancellationToken,
+        extra_providers: Vec<Box<dyn CapabilityProvider>>,
+    ) -> Result<DirectTurnToolExecutor<'a>, DirectTurnStartError> {
+        self.begin_direct_turn_inner(options, permission, None, cancel, extra_providers, None)
+            .await
+    }
+
+    async fn begin_direct_turn_inner<'a>(
+        &self,
+        options: DirectTurnOptions<'a>,
+        permission: &'a mut dyn PermissionInput,
+        output: Option<&'a mut dyn ConversationOutput>,
+        cancel: &CancellationToken,
+        extra_providers: Vec<Box<dyn CapabilityProvider>>,
+        mut recovery: Option<DirectTurnRecovery>,
+    ) -> Result<DirectTurnToolExecutor<'a>, DirectTurnStartError> {
+        let external_worker = self.worker_runtime.as_ref().filter(|(identity, _, _)| {
+            identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer
+        });
+        let scope_mismatch = || {
+            if external_worker.is_some() {
+                WorkerCheckoutFailure::ScopeMismatch.into()
+            } else {
+                HostError("conversation_scope_changed").into()
+            }
+        };
         let bot = self
             .access
             .bot_principal()?
             .ok_or(HostError("access_policy_bot_required"))?;
         if bot.workspace_id != options.workspace_id || bot.home != self.home {
-            return Err(HostError("conversation_scope_changed"));
+            return Err(scope_mismatch());
         }
         self.access.snapshot()?;
         if cancel.is_cancelled() {
-            return Err(HostError("CANCELLED"));
+            return Err(HostError("CANCELLED").into());
         }
         if !(options.holds_lease)() {
-            return Err(HostError("project_host_lease_changed"));
+            return Err(if external_worker.is_some() {
+                WorkerCheckoutFailure::LeaseChanged.into()
+            } else {
+                HostError("project_host_lease_changed").into()
+            });
         }
         let identity = ConversationExecutionIdentity {
             conversation_id: options.conversation_id.into(),
             stream_id: options.turn_id.into(),
         };
         if !identity.valid() {
-            return Err(HostError("invalid_conversation_input"));
+            return Err(HostError("invalid_conversation_input").into());
         }
+        let invalid_workspace = || {
+            if external_worker.is_some() {
+                WorkerCheckoutFailure::WorktreeRootUnmanaged.into()
+            } else {
+                HostError("invalid_workspace").into()
+            }
+        };
         let workspace =
-            std::fs::canonicalize(options.workspace).map_err(|_| HostError("invalid_workspace"))?;
+            std::fs::canonicalize(options.workspace).map_err(|_| invalid_workspace())?;
         if !workspace.is_dir() || workspace.to_str().is_none() {
-            return Err(HostError("invalid_workspace"));
+            return Err(invalid_workspace());
         }
         let at = now();
         let owner = crate::recorder::local_recorder(options.host_epoch, &at)
@@ -131,49 +220,21 @@ impl NativeConversationRuntime {
         let bound_workspace = bot_meta["workspacePath"]
             .as_str()
             .and_then(|path| std::fs::canonicalize(path).ok());
-        let external_worker = self.worker_runtime.as_ref().filter(|(identity, _, _)| {
-            identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer
-        });
         if bot_meta["role"] != "project_agent" || bot_meta["workspaceId"] != options.workspace_id {
-            return Err(HostError("conversation_scope_changed"));
+            return Err(scope_mismatch());
         }
-        if let Some((identity, workspace_id, _)) = external_worker {
-            let managed = self
-                .home
-                .canonicalize()
-                .map_err(|_| HostError("runtime_checkout_unverified"))?
-                .join("goal-plans/worktrees");
-            let (dev, ino) = peer_store::path_dev_ino(&workspace)
-                .map_err(|_| HostError("runtime_checkout_unverified"))?;
-            if !workspace.starts_with(managed)
-                || !workspace
-                    .join(".git")
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.is_file())
-                || identity.worktree_id.as_deref() != Some(&format!("{dev:x}-{ino:x}"))
-                || identity.attempt_id != options.turn_id
-                || workspace_id != options.workspace_id
-                || meta["role"] != "work_session"
-                || meta["workspaceId"] != options.workspace_id
-                || meta["parentConversationId"] != bot.conversation_id
-                || bound_workspace.as_ref()
-                    != meta["workspacePath"]
-                        .as_str()
-                        .and_then(|path| std::fs::canonicalize(path).ok())
-                        .as_ref()
-                || self.delegated_contract.as_ref().is_none_or(|contract| {
-                    contract.session_id != options.conversation_id
-                        || contract.plan_id.as_deref() != Some(&identity.run_id)
-                })
-            {
-                return Err(HostError("runtime_checkout_unverified"));
-            }
-            self.delegated_write_scope
-                .as_ref()
-                .ok_or(HostError("runtime_checkout_unverified"))?
-                .check_workspace(&workspace)?;
+        if let Some((identity, workspace_id, matter_id)) = external_worker {
+            self.verify_external_worker_checkout(
+                &options,
+                &workspace,
+                &meta,
+                &bot_meta,
+                identity,
+                workspace_id,
+                matter_id.as_deref(),
+            )?;
         } else if bound_workspace.as_ref() != Some(&workspace) {
-            return Err(HostError("conversation_scope_changed"));
+            return Err(HostError("conversation_scope_changed").into());
         }
         let context_binding = binding(&meta)?;
         let hooks = Arc::new(peer_store::HookConfig::observe(&self.home, &workspace)?);
@@ -209,6 +270,14 @@ impl NativeConversationRuntime {
         {
             providers.confine_writes(scope.clone());
         }
+        if let Some(root) = self
+            .delegated_contract
+            .as_ref()
+            .and_then(|contract| contract.matter_id.as_deref())
+            .and_then(|id| crate::providers::canonical_matter_root(&self.home, id))
+        {
+            providers.mount_matter_reads(root);
+        }
         for provider in extra_providers {
             providers.register(provider);
         }
@@ -225,13 +294,17 @@ impl NativeConversationRuntime {
         if recovery.as_ref().is_some_and(|proof| {
             proof.stopped.identity != identity || proof.stopped.owner.host_id == options.host_epoch
         }) {
-            return Err(HostError("project_reissue_scope_changed"));
+            return Err(HostError("project_reissue_scope_changed").into());
         }
         if cancel.is_cancelled() {
-            return Err(HostError("CANCELLED"));
+            return Err(HostError("CANCELLED").into());
         }
         if !(options.holds_lease)() {
-            return Err(HostError("project_host_lease_changed"));
+            return Err(if external_worker.is_some() {
+                WorkerCheckoutFailure::LeaseChanged.into()
+            } else {
+                HostError("project_host_lease_changed").into()
+            });
         }
         let previous = store.read_conversation_execution(options.conversation_id)?;
         let settled = previous.as_ref().filter(|run| run.permits_new_run());
@@ -275,7 +348,11 @@ impl NativeConversationRuntime {
         )
         .map_err(HostError)?;
         if !(options.holds_lease)() {
-            return Err(HostError("project_host_lease_changed"));
+            return Err(if external_worker.is_some() {
+                WorkerCheckoutFailure::LeaseChanged.into()
+            } else {
+                HostError("project_host_lease_changed").into()
+            });
         }
         let attempt = self
             .live
@@ -291,11 +368,14 @@ impl NativeConversationRuntime {
             at: &at,
         };
         let claimed = if external_worker.is_some() {
+            let verified_parent = meta["parentConversationId"]
+                .as_str()
+                .ok_or(WorkerCheckoutFailure::ParentConversationMissing)?;
             store.claim_worker_tool_execution(
                 &expected,
                 &intent,
                 options.workspace_id,
-                &bot.conversation_id,
+                verified_parent,
             )
         } else {
             store.claim_project_turn_execution(
@@ -316,7 +396,13 @@ impl NativeConversationRuntime {
                 if let Some(cleanup) = error.into_cleanup() {
                     cleanup.close_unstarted(&store, &now())?;
                 }
-                return Err(original.into());
+                return Err(
+                    if external_worker.is_some() && original == peer_store::StoreError::OutOfScope {
+                        WorkerCheckoutFailure::ScopeMismatch.into()
+                    } else {
+                        original.into()
+                    },
+                );
             }
         };
         publication.advance_execution(&mut expected)?;
@@ -405,6 +491,12 @@ impl DirectTurnToolExecutor<'_> {
         self.host.reserve_worker_checkout()
     }
 
+    /// Once handed to an external transport, a dropped executor cannot prove
+    /// whether work started. Normal completion still releases via finish().
+    pub fn retain_worker_checkout_on_drop(&mut self) {
+        self.host.retain_worker_checkout_on_drop();
+    }
+
     pub fn projection(&self) -> &RuntimeProjection {
         &self.host.projection
     }
@@ -486,14 +578,51 @@ impl DirectTurnToolExecutor<'_> {
         call_id: String,
         call: ModelToolCall,
     ) -> Result<DirectToolResult, HostError> {
+        self.execute_with_id_for(call_id, call, false).await
+    }
+
+    pub(crate) async fn execute_control_with_id(
+        &mut self,
+        call_id: String,
+        call: ModelToolCall,
+    ) -> Result<DirectToolResult, HostError> {
+        let outcome = self.execute_with_id_for(call_id.clone(), call, true).await;
+        if matches!(
+            outcome,
+            Err(HostError(crate::sandbox_runtime::POST_HOOK_BLOCKED))
+        ) && let Some(result) = self.host.direct_result.take()
+            && result.tool_call_id == call_id
+            && result.result["evidence"]["postHook"]["decision"] == "deny"
+        {
+            // The effect is settled. Return its withheld-result receipt so the
+            // broker can explain the policy decision without the original output.
+            return Ok(result);
+        }
+        outcome
+    }
+
+    async fn execute_with_id_for(
+        &mut self,
+        call_id: String,
+        call: ModelToolCall,
+        retain_live_output: bool,
+    ) -> Result<DirectToolResult, HostError> {
         self.host.direct_call_id = Some(call_id);
-        let result = self.execute(call).await;
+        let result = self.execute_for(call, retain_live_output).await;
         self.host.direct_call_id = None;
         self.host.direct_reissue = None;
         result
     }
 
     pub async fn execute(&mut self, call: ModelToolCall) -> Result<DirectToolResult, HostError> {
+        self.execute_for(call, false).await
+    }
+
+    async fn execute_for(
+        &mut self,
+        call: ModelToolCall,
+        retain_live_output: bool,
+    ) -> Result<DirectToolResult, HostError> {
         self.host.authority()?;
         let resolving_dialog = self.host.browser_dialog.is_some();
         if let Some(pending) = &self.host.browser_dialog {
@@ -545,7 +674,7 @@ impl DirectTurnToolExecutor<'_> {
         };
         self.host.direct_result = None;
         self.host.browser_dispatch = browser;
-        let outcome = self.host.tool(call).await;
+        let outcome = self.host.tool(call, retain_live_output).await;
         self.host.browser_dispatch = false;
         let call = match outcome {
             Ok(

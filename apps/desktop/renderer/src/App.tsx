@@ -12,12 +12,10 @@ import type { SettingsSection } from './app/components/SettingsPage';
 import { BrandStartupLoader } from './app/components/BrandStartupLoader';
 import { FullDiskAccessStartupGate } from './app/components/FullDiskAccessStartupGate';
 import { navigateToNotificationConversation } from './app/state/notificationConversationNavigation';
-import { CONVERSATION_LIST_PAGE_SIZE, useDesktopBootstrap } from './app/state/useDesktopBootstrap';
+import { useDesktopBootstrap } from './app/state/useDesktopBootstrap';
 import { ResourceFeedback } from './ui/resources/ResourceFeedback';
-import { BackgroundRunsProvider } from './workbench/GlobalBackgroundTasksButton';
 import { useConversationStreamRouter } from './chat/hooks/useConversationStreamRouter';
 import { conversationStore } from './chat/state/conversationStore';
-import { normalizeConversationListPage } from './chat/state/conversationListPagination';
 import { clientApi } from './clientApi';
 import { WorkbenchProvider } from './workbench/WorkbenchContext';
 import { BotResourceLayout, type BotResourceOwner } from './workbench/ResourceWorkspaceContext';
@@ -26,11 +24,14 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExt
 import { SettingsPage } from './app/components/deferredPanels';
 import { useDesktopShortcutHandler } from './app/state/desktopShortcuts';
 import { ConversationSearchPalette, type ProjectSearchHit } from './chat/components/ConversationSearchPalette';
+import { TrayPopoverApp } from './tray/TrayPopoverApp';
 
 type AppPage = 'chat' | 'automations' | 'tools' | 'settings';
 
 export function App() {
-  const windowView = new URLSearchParams(window.location.search).get('window');
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('surface') === 'tray-popover') return <TrayPopoverApp />;
+  const windowView = params.get('window');
   if (windowView === 'browser-resource') return <NativeBrowserWindow />;
   if (windowView === 'resource') return <ResourceEditAppFrame><NativeResourceWindow /></ResourceEditAppFrame>;
 
@@ -63,9 +64,8 @@ function MainApp() {
   const settingsTrigger = useRef<HTMLElement | null>(null);
   const restoreSettingsFocus = useRef(false);
 
-  // Resource conversation scenes share the Desktop stream and background-run projections.
+  // Resource conversation scenes share the Desktop stream projection.
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
-  const [conversations, setConversations] = useState<readonly { id: string; title: string; workspacePath?: string | null }[]>([]);
   const [activeWorkspace, setActiveWorkspace] = useState<string | null>(null);
   // 窗口是否处于原生全屏。全屏时交通灯被系统隐藏,据此收掉顶部为其预留的留白。
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -95,24 +95,8 @@ function MainApp() {
     setProviders((current) => (current.length > 0 ? current : bootstrapProviders));
   }, [bootstrapProviders]);
 
-  const refreshSeqRef = useRef(0);
-  const refreshConversations = useCallback(async () => {
-    const seq = ++refreshSeqRef.current;
-    try {
-      const page = await clientApi.conversationsList({
-        status: 'active',
-        limit: CONVERSATION_LIST_PAGE_SIZE,
-        paginated: true,
-        includeMessageCount: false,
-      });
-      if (seq === refreshSeqRef.current) {
-        setConversations(normalizeConversationListPage(page).items);
-      }
-    } catch {
-      // Keep the last successful projection on transient failures.
-    }
-  }, []);
-  useConversationStreamRouter({ activeConversationId, onConversationUpdated: refreshConversations });
+  const noopRefreshConversations = useCallback(async () => {}, []);
+  useConversationStreamRouter({ activeConversationId });
 
   useEffect(() => { void refreshProviders(); }, [refreshProviders]);
 
@@ -122,26 +106,10 @@ function MainApp() {
     void clientApi.workspaceList().then(result => {
       if (current) setActiveWorkspace(result.activeWorkspace);
     }).catch(() => {});
-    void refreshConversations();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const refreshSources = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => { void refreshConversations(); }, 120);
-    };
-    const refreshVisibleSources = () => {
-      if (document.visibilityState === 'visible') refreshSources();
-    };
-    const unsubscribe = clientApi.onConversationsChanged(refreshSources);
-    window.addEventListener('focus', refreshVisibleSources);
-    document.addEventListener('visibilitychange', refreshVisibleSources);
     return () => {
       current = false;
-      clearTimeout(timer);
-      unsubscribe();
-      window.removeEventListener('focus', refreshVisibleSources);
-      document.removeEventListener('visibilitychange', refreshVisibleSources);
     };
-  }, [refreshConversations, showMainShell]);
+  }, [showMainShell]);
 
   useEffect(() => {
     const settle = ({ streams }: Awaited<ReturnType<typeof clientApi.chatStreamListActive>>) => {
@@ -182,12 +150,12 @@ function MainApp() {
           await clientApi.workspaceSetActive({ path });
           setActiveWorkspace(path);
         },
-        refreshConversations,
+        refreshConversations: noopRefreshConversations,
         selectConversation: setActiveConversationId,
       });
       if (planId) await clientApi.setActiveConversation({ conversationId, planId });
     })().catch(() => {});
-  }), [refreshConversations, setActivePage]);
+  }), [noopRefreshConversations, setActivePage]);
 
   const openSettings = useCallback((section: SettingsSection = 'general', ruleId?: string, trigger?: HTMLElement) => {
     requestSettingsNavigation(() => {
@@ -248,7 +216,6 @@ function MainApp() {
 
   return (
     <I18nContext.Provider value={i18n}>
-      <BackgroundRunsProvider isZh={isZh} sources={conversations} onSource={handleOpenConversation}>
         <main className={`app-shell${isFullscreen ? ' is-fullscreen' : ''}${!showMainShell ? ' is-starting' : ''}${showMainShell && showStartupLoader ? ' is-revealing' : ''}${showMainShell && startupRevealed ? ' is-revealed' : ''}`}>
           {showMainShell ? (
             <Fragment key="main-shell">
@@ -273,6 +240,7 @@ function MainApp() {
                       automationRunTarget={automationRunTarget}
                       onOpenSettings={trigger => openSettings('general', undefined, trigger)}
                       onOpenUsageSettings={trigger => openSettings('usage', undefined, trigger)}
+                      onOpenRemoteSettings={trigger => openSettings('remote', undefined, trigger)}
                       usageProviders={providers}
                       onOpenRules={ruleId => openSettings('rules', ruleId)}
                       onOpenProviders={() => openSettings('providers')}
@@ -290,7 +258,6 @@ function MainApp() {
               </section>
               {activePage === 'settings' ? (
                 <SettingsPage
-                  onOpenBot={workspaceId => { settingsTrigger.current = null; setActivePage('chat'); setBotNotificationFocus({ workspaceId, messageId: null, requestId: ++botNotificationRequestRef.current }); }}
                   key={JSON.stringify(settingsRoute)}
                   availableLocales={availableLocales}
                   i18n={i18n}
@@ -304,7 +271,6 @@ function MainApp() {
                     void refreshProviders();
                   }}
                   onLocaleChanged={refreshBootstrap}
-                  onArchivedConversationsChanged={refreshConversations}
                 />
               ) : null}
 
@@ -346,7 +312,6 @@ function MainApp() {
               知识库：peer-knowledge/knowledge/experience/full-disk-access-startup-gate-archive.md */}
           {false && <FullDiskAccessStartupGate enabled={showMainShell} isZh={isZh} />}
         </main>
-      </BackgroundRunsProvider>
     </I18nContext.Provider>
   );
 }

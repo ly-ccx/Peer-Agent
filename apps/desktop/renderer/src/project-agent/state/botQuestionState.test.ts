@@ -56,3 +56,11 @@ test('继续提问在持久回执后收起旧对话选项，失败或发送中�
   assert.equal(shown[0]?.cards[0]?.resolvedState, 'resolved');
   assert.equal(shown.at(-1)?.cards[0]?.resolvedState, 'open');
 });
+
+test('legacy chat acknowledgments do not retire a live handoff decision', () => {
+  const cardId = 'card:question:s:handoff-v';
+  const system = normalizeBotMessage({ id: 'card', kind: 'system_card', cards: [{ cardId, kind: 'question',
+    resolvedState: 'open', handoff: { title: 'Task', actions: ['merge_now', 'defer'] } }] })!;
+  const input = { inputId: 'old', text: '合回改动', quoteRefs: [], createdAt: 'now', answerTo: cardId, state: 'received' as const };
+  assert.equal(hideAcknowledgedQuestions(applyOptimistic([system], [input]))[0]?.cards[0]?.resolvedState, 'open');
+});

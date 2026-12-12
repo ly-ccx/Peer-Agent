@@ -15,6 +15,35 @@ interface DirectoryState {
 let state: DirectoryState = { manifests: [], entries: [], probes: {}, checking: new Set() };
 let reading: Promise<void> | undefined;
 const listeners = new Set<() => void>();
+let pendingRuntimeFocus: { id: string; token: number } | undefined;
+let runtimeFocusToken = 0;
+const focusListeners = new Set<() => void>();
+
+/** Ask the execution-engine page to select this instance the next time it is shown. */
+export function focusRuntimeInstance(instanceId: string) {
+  runtimeFocusToken += 1;
+  pendingRuntimeFocus = { id: instanceId, token: runtimeFocusToken };
+  for (const listener of focusListeners) listener();
+}
+
+function subscribeRuntimeFocus(listener: () => void) {
+  focusListeners.add(listener);
+  return () => { focusListeners.delete(listener); };
+}
+
+/** Applies a pending engine selection once, including after Strict Mode remounts the page. */
+export function useRuntimeInstanceFocus(onFocus: (instanceId: string) => void) {
+  const token = useSyncExternalStore(subscribeRuntimeFocus, () => runtimeFocusToken);
+  useEffect(() => {
+    const pending = pendingRuntimeFocus;
+    if (!pending) return;
+    onFocus(pending.id);
+    const timer = window.setTimeout(() => {
+      if (pendingRuntimeFocus?.token === pending.token) pendingRuntimeFocus = undefined;
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [onFocus, token]);
+}
 
 function publish(patch: Partial<DirectoryState>) {
   const next = { ...state, ...patch };
@@ -56,7 +85,8 @@ export function refreshRuntimeDirectory() {
 /** Core runs the all-instance probe with bounded concurrency and returns its revision. */
 export async function probeRuntimeDirectory(ids: readonly string[], all = false) {
   if (!ids.length || (all && state.checking.size > 0)) return;
-  const requested = ids.filter(id => !state.checking.has(id));
+  const requested = [...new Set(ids)].filter(id => !state.checking.has(id));
+  const requestedRevision = state.snapshot?.revision;
   if (!requested.length) return;
   publish({ checking: new Set([...state.checking, ...requested]), error: undefined });
   try {
@@ -67,8 +97,16 @@ export async function probeRuntimeDirectory(ids: readonly string[], all = false)
     let probes = state.probes;
     for (const result of results) probes = acceptRuntimeProbes(state.snapshot?.revision, probes, result);
     publish({ probes });
+    return results.filter(result => result.revision === state.snapshot?.revision)
+      .flatMap(result => result.probes);
   } catch {
-    publish({ error: 'runtime_probe_unavailable' });
+    if (requestedRevision !== state.snapshot?.revision) return;
+    const probes = { ...state.probes };
+    for (const id of requested) {
+      const prior = probes[id];
+      if (prior) probes[id] = { ...prior, admitted: false, diagnostic: 'runtime_probe_unavailable' };
+    }
+    publish({ probes, error: 'runtime_probe_unavailable' });
   } finally {
     publish({ checking: new Set([...state.checking].filter(id => !requested.includes(id))) });
   }

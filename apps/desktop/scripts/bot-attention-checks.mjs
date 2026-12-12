@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { createConversationStore } from '@peer-agent/conversation-store';
 import { openBotListSearch } from './bot-reply-details-checks.mjs';
+import { closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 
 /** Production directory, IPC, input queue and real renderer on the writable Bot history. */
 export async function checkBotAttention({ page, attentionNative, until, report, captureDirectory, home, bots }) {
+  await closeCompactWorkPanel(page);
   await (await openBotListSearch(page)).fill('');
   const store = createConversationStore({ storeDir: path.join(home, 'conversations') });
   const first = bots[0], other = bots[1];
@@ -49,7 +51,7 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   assert.equal(await firstBadge.evaluate(node => document.activeElement === node), true);
 
   await firstRow.click({ button: 'right' });
-  await page.getByRole('menuitem', { name: '置顶到顶部大头像区', exact: true }).click();
+  await page.getByRole('menuitem', { name: '置顶到顶部', exact: true }).click();
   const firstTile = page.locator(`.ws-pin[id="bot-row-${first.workspaceId}"]`);
   const pinnedBadge = firstTile.locator('.bot-badge');
   await pinnedBadge.waitFor({ state: 'visible' });
@@ -68,7 +70,9 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   const globalButton = page.locator('.bot-sidebar-attention').and(page.getByRole('button', { name: /^待你处理 \d+ 项$/ }));
   await globalButton.click(); await panel.waitFor();
   await panel.getByRole('alert').waitFor();
-  await panel.getByRole('button', { name: '重新读取', exact: true }).click();
+  // The sheet also refreshes 100ms after a host change. The entrance animation
+  // keeps this button unstable until that refresh removes it, so click now.
+  await panel.getByRole('button', { name: '重新读取', exact: true }).click({ force: true });
   await until(() => panel.locator('.bot-attention-group').count(), n => n === 2);
   assert.equal(await panel.locator('.bot-attention-group').count(), 2);
   await panel.locator('[data-attention-id="card:question:reply:attention-current"]').getByRole('button', { name: '查看原文并处理', exact: true }).click();

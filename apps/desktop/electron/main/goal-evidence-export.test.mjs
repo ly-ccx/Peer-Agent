@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { EVIDENCE_EXPORT_KIND } from '@peer-agent/runtime-core';
-import { createGoalPlanStore } from '@peer-agent/runtime-node';
+import { createGoalPlanStore } from './host-runtime/index.mjs';
 import { buildPlanEvidenceExport, serializeEvidenceExportDocument } from './goal-evidence-export.mjs';
 
 function plan(overrides = {}) {

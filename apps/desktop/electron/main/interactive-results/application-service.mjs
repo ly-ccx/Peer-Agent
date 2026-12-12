@@ -1,4 +1,4 @@
-import { createInteractivePresentationStore, createInteractiveTextReader, createInteractiveViewService } from '@peer-agent/runtime-node/interactive-results';
+import { createInteractivePresentationStore, createInteractiveTextReader, createInteractiveViewService } from '../host-runtime/interactive-results.mjs';
 import { interactiveFeedbackFromFollowup, normalizeResourceFeedbackList, normalizeInteractiveOwner, normalizeResourceWindowRequest } from '@peer-agent/protocol';
 import { desktopInteractiveRuntime } from './runtime-port.mjs';
 

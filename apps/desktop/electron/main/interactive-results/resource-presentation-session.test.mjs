@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import test from 'node:test';
 import { validateDraft } from '@peer-agent/interactive-content';
-import { createInteractiveResultStore, createInteractiveStateStore } from '@peer-agent/runtime-node/interactive-results';
+import { createInteractiveResultStore, createInteractiveStateStore } from '../host-runtime/interactive-results.mjs';
 import { createDesktopInteractiveApplication } from './application-service.mjs';
 import { createResourcePresentationSession } from '../../../renderer/src/workbench/interactive/resourcePresentationSession.ts';
 const owner = { workspaceId: 'bot-a', conversationId: 'parent-a' };

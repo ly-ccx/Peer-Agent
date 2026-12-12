@@ -186,6 +186,7 @@ impl SessionSupervisor {
             self.find_plan_by_session(req.workspace_id, req.session_id)
                 .ok_or_else(|| ProjectError::code("NOT_FOUND"))?
         };
+        self.authorize_plan(&plan)?;
         let origin = &plan["delegationOrigin"];
         if origin["matterId"].is_string()
             && req.intent == "followup"
@@ -311,6 +312,26 @@ impl SessionSupervisor {
         ) {
             return Err(ProjectError::code("session_not_messageable"));
         }
+        // A blocking Matter question ends the external prompt. A reply is a
+        // new admission, never a steer of the already frozen attempt.
+        let epoch = if matter.is_some()
+            && status == "waiting_agent"
+            && super::external_worker::external(&plan)
+            && plan["delegationOrigin"]["matterWaitEventId"].is_string()
+        {
+            self.check_recovery_gates(&plan)?;
+            let next = epoch
+                .checked_add(1)
+                .ok_or_else(|| ProjectError::code("session_message_limit"))?;
+            let origin = &mut plan["delegationOrigin"];
+            origin["followUpEpoch"] = json!(next);
+            origin["executionGeneration"] = json!(uuid::Uuid::new_v4().to_string());
+            origin["initialAttemptId"] = json!(uuid::Uuid::new_v4().to_string());
+            origin["matterWaitEventId"] = Value::Null;
+            next
+        } else {
+            epoch
+        };
         let conv_id = plan["conversationId"]
             .as_str()
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
@@ -333,6 +354,9 @@ impl SessionSupervisor {
             message["directHandoff"] = json!(handoff);
         }
         self.append_session_input(&conv_id, message)?;
+        if matter.is_some() && super::external_worker::external(&plan) {
+            plan["delegationOrigin"]["followUpPrompt"] = json!(text);
+        }
         if is_waiting || status == "paused" {
             if self.load_worker_checkpoint(&plan)?.is_some() {
                 plan["delegationOrigin"]["continueWorkerConversation"] = json!(true);
@@ -431,6 +455,7 @@ impl SessionSupervisor {
                 binding.apply(origin);
             }
             origin["followUpEpoch"] = json!(next_epoch);
+            origin["initialAttemptId"] = json!(uuid::Uuid::new_v4().to_string());
             origin["parentCoordinationMaxRounds"] =
                 json!(self.parent_question_round_limit(req.workspace_id));
             origin["continueWorkerConversation"] = json!(true);

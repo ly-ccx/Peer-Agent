@@ -58,3 +58,16 @@ test('late probe results cannot admit a configuration at a different CAS revisio
   assert.equal(acceptRuntimeProbes(2, previous, { revision: 1, probes }), previous);
   assert.deepEqual(acceptRuntimeProbes(2, previous, { revision: 2, probes }), { 'synthetic-acp-default': probes[0] });
 });
+
+test('successful catalogs replace, failures keep previous models but deny admission', () => {
+  const apply = (previous: Record<string,RuntimeInstanceProbeResult>, models?: string[]) => acceptRuntimeProbes(2, previous, {revision:2,
+    probes:[{...observed('codex',!!models),capabilities: models ? {models,efforts:[]} as unknown as RuntimeInstanceProbeResult['capabilities'] : null}]});
+  const old = apply({},Array.from({length:11},(_,i)=>'old-'+i));
+  const ids = ['gpt-6.3-astra',...Array.from({length:8},(_,i)=>'new-'+i)];
+  const next = apply(old,ids);
+  assert.deepEqual(next.codex.capabilities?.models,ids);
+  const failed = apply(next);
+  assert.equal(failed.codex.admitted,false);
+  assert.deepEqual(failed.codex.capabilities?.models,ids);
+  assert.deepEqual(apply(failed,[]).codex.capabilities?.models,[]);
+});

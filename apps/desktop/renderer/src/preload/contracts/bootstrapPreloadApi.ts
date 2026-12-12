@@ -1,5 +1,6 @@
+import type { ModelRoutingPreview, ModelRoutingView } from '@peer-agent/protocol';
 import type { DaemonRemoteAccessRpc, DaemonRemoteAccessFailure } from '@peer-agent/protocol';
-import type { RuntimeInstanceWriteReceipt, RuntimeManifestRpc } from '@peer-agent/protocol';
+import type { RuntimeInstallProgress, RuntimeInstanceWriteReceipt, RuntimeManifestRpc } from '@peer-agent/protocol';
 import type { MenuShortcut, SendMessageShortcut, ShortcutSaveResult, ShortcutSnapshot, WindowShortcut } from '../../../../electron/shared/desktop-shortcuts.mjs';
 import type { RuntimeSdkEvent } from '@peer-agent/runtime-sdk';
 import type {
@@ -314,42 +315,15 @@ export interface UsageStatsSnapshot {
 /** 设置页「模型分工」。真相在 main 的 settings.modelRouting，这里只是投影。 */
 export type ModelRoutingProviderOption = ModelRoutingMenuOption;
 
-export interface ModelRoutingView {
-  readonly routing: {
-    readonly tiers: Partial<Record<ModelTier, ModelTierBinding>>;
-    readonly roles: Partial<Record<ModelRole, RoleSetting>>;
-    readonly verifierPreferDifferentFamily: boolean;
-    readonly dailySpendCapUsd?: number;
-    readonly roleSpendCaps?: Partial<Record<ModelRole, number>>;
-  };
-  readonly providers: readonly ModelRoutingProviderOption[];
-  readonly singleModel: boolean;
-}
+export type { ModelRoutingPreview, ModelRoutingPreviewRow, ModelRoutingView } from '@peer-agent/protocol';
 
 export interface ModelRoutingPatch {
   readonly tiers?: Partial<Record<ModelTier, ModelTierBinding>>;
-  readonly roles?: Partial<Record<ModelRole, RoleSetting>>;
+  /** Null removes the explicit role setting so the default applies. */
+  readonly roles?: Partial<Record<ModelRole, RoleSetting | null>>;
   readonly verifierPreferDifferentFamily?: boolean;
   readonly dailySpendCapUsd?: number;
   readonly roleSpendCaps?: Partial<Record<ModelRole, number | null>>;
-}
-
-export interface ModelRoutingPreviewRow {
-  readonly role: ModelRole;
-  readonly ok: boolean;
-  readonly modelProviderId: string | null;
-  readonly reasoningEffort?: string | null;
-  readonly fastMode?: boolean | null;
-  readonly label: string;
-  readonly source: string | null;
-  readonly missing: string | null;
-  readonly reason: string | null;
-  readonly spendExceeded: boolean;
-  readonly sameFamilyAsWorker: boolean | null;
-}
-
-export interface ModelRoutingPreview extends ModelRoutingView {
-  readonly resolutions: readonly ModelRoutingPreviewRow[];
 }
 
 /** 请求日志按天聚合（Token 热力图 / 趋势，对应 main `usage:daily`）。 */
@@ -1117,6 +1091,11 @@ export interface BootstrapPreloadApi {
   readonly botBus: import('@peer-agent/protocol').BotBusApi;
   readonly projectAgentListAttention: (params?: import('@peer-agent/protocol').BotAttentionRequest) => Promise<import('@peer-agent/protocol').BotAttentionResult>;
   readonly projectAgentCreateDirectConversation: (payload: { readonly workspaceId: string; readonly targetInstanceId?: string }) => Promise<import('@peer-agent/protocol').CreateDirectConversationResult>;
+  readonly projectAgentSetConversationRuntime: (payload: {
+    readonly workspaceId: string;
+    readonly conversationId?: string;
+    readonly runtimeBinding: import('@peer-agent/protocol').RuntimeBinding;
+  }) => Promise<{ readonly ok: true; readonly conversationId: string; readonly threadRuntime: import('@peer-agent/protocol').DirectConversationRuntime } | { readonly ok: false; readonly code: string; readonly message?: string }>;
   readonly projectConversationHandoffPreview: (payload: import('@peer-agent/protocol').ConversationHandoffPreviewRequest) => Promise<import('@peer-agent/protocol').ConversationHandoffPreviewResult>;
   readonly projectConversationHandoffCommit: (payload: import('@peer-agent/protocol').ConversationHandoffCommitRequest) => Promise<import('@peer-agent/protocol').ConversationHandoffCommitResult>;
   readonly projectAgentNewConversation: (payload: { readonly workspaceId: string }) => Promise<import('@peer-agent/protocol').NewBotConversationResult>;
@@ -1125,6 +1104,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentGlobalPreferencesUpdate: (params: import('@peer-agent/protocol').GlobalBotPreferencesUpdate) => Promise<import('@peer-agent/protocol').GlobalBotPreferencesResult>;
   readonly resolveChromeEndpoint: (mode: 'auto' | 'pick') => Promise<string | null>;
   readonly preparePageCanvas: (params: {pageId: string; revision: number}) => Promise<{ok: true; partition: string} | {ok: false; code: string}>;
+  readonly readInlineCanvas: (params: { readonly workspaceId: string; readonly file: string }) => Promise<{ ok: true; html: string; bytes: number; fileName: string } | { ok: false; code: string; bytes?: number }>;
   readonly projectAgentWorkspaceRequest: <M extends keyof import('@peer-agent/protocol').PersistentWorkspaceRpc>(method: M, params: import('@peer-agent/protocol').PersistentWorkspaceRpc[M]['params']) => Promise<import('@peer-agent/protocol').PersistentWorkspaceRpc[M]['result']>;
   readonly onProjectAgentPresenceChanged: (callback: (update: import('@peer-agent/protocol').PresenceChanged) => void) => () => void;
   readonly onProjectAgentVaultChanged: (callback: (update: import('@peer-agent/protocol').VaultChanged) => void) => () => void;
@@ -1148,6 +1128,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentWriteInputDraft: (params: import('@peer-agent/protocol').ProjectInputDraftWriteRequest) => Promise<import('@peer-agent/protocol').ProjectInputDraftWriteResult>;
   readonly projectMatter: import('@peer-agent/protocol').ProjectMatterRpc;
   readonly onProjectMatterChanged: (listener: (event: import('@peer-agent/protocol').MatterChanged) => void) => () => void;
+  readonly projectAgentActHandoffCard: (params: import('@peer-agent/protocol').HandoffCardRequest) => Promise<import('@peer-agent/protocol').HandoffCardResult>;
   readonly projectAgentSubmitInput: (params: {
     runtimeOverride?: import('@peer-agent/protocol').RuntimeBinding;
     workspaceId: string;
@@ -1220,6 +1201,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentGitBranches: (params: import('@peer-agent/protocol').BotGitRepositoryRequest) => Promise<import('@peer-agent/protocol').BotGitBranches>;
   readonly projectAgentGitSwitchBranch: (params: import('@peer-agent/protocol').BotGitSwitchRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;
   readonly projectAgentGitCreateBranch: (params: import('@peer-agent/protocol').BotGitCreateRequest) => Promise<import('@peer-agent/protocol').BotGitMutation>;
+  readonly projectAgentGitSetDefaultBase: (params: import('@peer-agent/protocol').BotGitSetBaseRequest) => Promise<import('@peer-agent/protocol').BotGitSetBaseResult>;
   readonly projectObjectivesList: (params: ProjectObjectiveListRequest) => Promise<ProjectObjectiveListResult>;
   readonly projectObjectivesUpdate: (params: ProjectObjectiveUpdateRequest) => Promise<ProjectObjectiveItemResult>;
   readonly projectObjectivesPause: (params: ProjectObjectiveCommandRequest) => Promise<ProjectObjectiveItemResult>;
@@ -1303,6 +1285,8 @@ export interface BootstrapPreloadApi {
   readonly runtimePoolStatus: () => Promise<import('@peer-agent/protocol').RuntimePoolStatus>;
   readonly runtimePoolRelease: (params: import('@peer-agent/protocol').RuntimePoolReleaseInput) => Promise<import('@peer-agent/protocol').RuntimePoolReleaseResult>;
   readonly runtimeProbe: (params: { kind: import('@peer-agent/protocol').RuntimeKind }) => Promise<import('@peer-agent/protocol').RuntimeProbeResult>;
+  readonly runtimeInstall: (params: RuntimeManifestRpc['runtime.install']['params']) => Promise<RuntimeManifestRpc['runtime.install']['result']>;
+  readonly onRuntimeInstallProgress: (listener: (payload: RuntimeInstallProgress) => void) => () => void;
   readonly usageGetSnapshot: (query: import('@peer-agent/protocol').UnifiedUsageQuery) => Promise<import('@peer-agent/protocol').UnifiedUsageSnapshot>;
   readonly usageGetStats: () => Promise<UsageStatsSnapshot>;
   readonly modelRoutingGet: () => Promise<ModelRoutingView>;
@@ -1782,7 +1766,7 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
     refreshed: number;
   }) => void) => () => void;
   // ADR 28(方案 B): 列出订阅可用模型(远程拉取,失败回退内置清单)。
-  readonly llmListModels: (params: { id: string }) => Promise<LlmModelListResult>;
+  readonly llmListModels: (params: { id: string; force?: boolean }) => Promise<LlmModelListResult>;
   // 用表单临时配置(未落盘)直接拉模型,供"添加渠道"弹窗预览/多选。
   readonly llmFetchModels: (params: LlmModelFetchRequest) => Promise<LlmModelListResult>;
   readonly initialSettings: Record<string, unknown>;
@@ -1845,4 +1829,35 @@ readonly conversationsCreate: (params?: { title?: string; workspacePath?: string
     planId?: string | null;
   }) => Promise<{ ok: boolean; conversationId: string | null }>;
   readonly onRuntimeEvent: (listener: (payload: RuntimeSdkEvent) => void) => () => void;
+  readonly traySnapshot: () => Promise<{
+    readonly locale?: string;
+    readonly needsYouCount?: number;
+    readonly workingCount?: number;
+    readonly needsYou?: readonly TrayPopoverBot[];
+    readonly working?: readonly TrayPopoverBot[];
+    readonly automation?: { readonly activeCount?: number; readonly globallyPaused?: boolean };
+  }>;
+  readonly trayAct: (action:
+    | { readonly action: 'dismiss' | 'open-main' | 'open-automations' | 'ask-peer' | 'quota' | 'settings' | 'quit' }
+    | { readonly action: 'open-bot'; readonly workspaceId: string }
+    | { readonly action: 'toggle-automations'; readonly paused: boolean }
+  ) => Promise<{ readonly ok?: boolean }>;
+  readonly trayLayout: (payload: { readonly height: number }) => void;
+  readonly onTraySnapshotChanged: (listener: (payload: {
+    readonly locale?: string;
+    readonly needsYouCount?: number;
+    readonly workingCount?: number;
+    readonly needsYou?: readonly TrayPopoverBot[];
+    readonly working?: readonly TrayPopoverBot[];
+    readonly automation?: { readonly activeCount?: number; readonly globallyPaused?: boolean };
+  }) => void) => () => void;
+  readonly onTrayNavigate: (listener: (payload: { readonly kind?: 'settings' | 'quota' }) => void) => () => void;
+}
+
+interface TrayPopoverBot {
+  readonly workspaceId: string;
+  readonly name: string;
+  readonly avatar?: { readonly kind: string } | null;
+  readonly summary?: string;
+  readonly mood?: string;
 }

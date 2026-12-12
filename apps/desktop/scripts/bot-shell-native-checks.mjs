@@ -178,7 +178,9 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   await until(() => retryButton.isEnabled(), Boolean);
   // Start in the same reply after re-entry settles. Sidebar focus restoration
   // can run while the Composer is mounting, independent of this tab order.
-  const process = stopped.locator('xpath=ancestor::article[1]').locator('.bot-trace-inline');
+  const article = stopped.locator('xpath=ancestor::article[1]');
+  assert.equal(await article.locator('.bot-trace-inline').count(), 0, 'stop before tool dispatch has no tool trace');
+  const process = article.locator('.bot-message-action-details');
   await process.focus();
   assert.equal(await process.evaluate(node => document.activeElement === node), true);
   for (let step = 0; step < 4 && !await retryButton.evaluate(node => document.activeElement === node); step++) {
@@ -237,9 +239,9 @@ async function checkMatterDelivery(page, matterId, completion) {
   await row.waitFor({ state: 'attached' });
   await openWorkPanel(page);
   await row.click();
-  const dossier = page.locator('.ws-matter');
+  const dossier = page.locator('.bot-work-panel .matter-detail-layer, .ws-matter');
   await dossier.getByText(completion, { exact: true }).waitFor();
-  await dossier.getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await dossier.getByRole('button', { name: '关闭面板', exact: true }).click();
 }
 
 export async function checkNativeBotInterruptedQueue({ page, model, until, report, bots, home, captureDirectory }) {

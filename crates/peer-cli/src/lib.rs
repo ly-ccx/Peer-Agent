@@ -4,6 +4,7 @@ pub mod acp;
 pub mod bot_exec;
 pub mod bots;
 mod cancellation;
+pub mod control;
 pub mod core_rpc;
 pub mod daemon_pair;
 pub mod doctor;
@@ -137,14 +138,18 @@ pub fn command(argv: &[String]) -> Command {
     }
     let matter_args = match argv {
         [family, rest @ ..] if family == "matter" => Some(rest),
-        [family, name, rest @ ..] if family == "bots" && name == "matter" => Some(rest),
+        [family, name, rest @ ..]
+            if matches!(family.as_str(), "bot" | "bots") && name == "matter" =>
+        {
+            Some(rest)
+        }
         _ => None,
     };
     if let Some(args) = matter_args {
         if args.is_empty()
             || matches!(args, [help] if matches!(help.as_str(), "-h" | "--help"))
             || matches!(args, [action, help] if matches!(help.as_str(), "-h" | "--help")
-                && matches!(action.as_str(), "list" | "show" | "comment" | "send" | "answer" | "open"))
+                && matches!(action.as_str(), "list" | "show" | "comment" | "send" | "answer" | "open" | "report" | "diff" | "events"))
         {
             return Command::BotsMatterHelp;
         }
@@ -216,7 +221,7 @@ pub fn command(argv: &[String]) -> Command {
         Some("models") if argv.len() == 1 => Command::Models,
         Some("models")
             if argv.len() == 3
-                && matches!(argv[1].as_str(), "auth" | "logout" | "status" | "reconcile") =>
+                && matches!(argv[1].as_str(), "auth" | "logout" | "status" | "reconcile" | "catalog") =>
         {
             Command::ModelAuth {
                 action: argv[1].clone(),
@@ -347,7 +352,10 @@ mod tests {
             direct.extend(args.into_iter().map(str::to_owned));
             let mut nested = vec!["bots".to_owned()];
             nested.extend_from_slice(&direct);
+            let mut singular = vec!["bot".to_owned()];
+            singular.extend_from_slice(&direct);
             assert_eq!(command(&direct), command(&nested));
+            assert_eq!(command(&direct), command(&singular));
         }
     }
 

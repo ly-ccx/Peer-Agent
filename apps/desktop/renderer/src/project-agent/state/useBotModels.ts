@@ -5,6 +5,7 @@ import { readBotDetails } from './botDetails';
 import { useBotSwitchFailed, useBotSwitchValue } from './useBotSwitchView';
 import type { BotSwitchSlot } from './botSwitchViewCache';
 import { createBotModelState, rebaseBotModelPolicy, botModelPolicyKey } from './botModelState';
+import { activeBotConversationId } from './botListState';
 
 const pendingPolicies = new Map<string, { policy: ProjectModelPolicy; base: ProjectModelPolicy | null }>();
 
@@ -40,8 +41,9 @@ export function useBotModels(workspaceId: string | null, profile: BotProfile | n
       policy: () => latest.current.profile?.modelPolicy,
       onData: result => {
         const confirmed = result.profile ?? result.item?.profile;
+        const confirmedId = confirmed ? activeBotConversationId(confirmed) : undefined;
         if (slot && !slot.read('detail')?.value && slot.generation() === generation
-          && (!confirmed || confirmed.agentConversationId === slot.conversationId)) {
+          && (!confirmed || confirmed.agentConversationId === slot.conversationId || confirmedId === slot.conversationId)) {
           setLive({ slot, generation, value: { path: result.path, pathExists: result.pathExists, profile: confirmed, modelOptions: result.modelOptions, modelViews: result.modelViews } });
         }
       },

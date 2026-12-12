@@ -9,12 +9,14 @@ mod closure;
 mod database;
 mod materialization;
 mod owners;
+mod reaper;
 mod scopes;
 mod settlement;
 pub use owners::{
     OwnedResourceClaim, ResourceAcquire, ResourceBlocker, StoppedWorktreeClaim,
     WorktreeOperationIntent, WorktreeReconciliation,
 };
+pub use reaper::{OwnerStatus, ReapReport, ReapedClaim, RecordedProcess, StaleClaimQuery};
 pub use scopes::{
     ResourceIdentity, checkout_write_scope, directory_resource, file_metadata_identity,
     file_resource, git_common_dir, provider_execution_scopes, provider_file_scopes,

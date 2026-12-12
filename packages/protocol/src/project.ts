@@ -4,6 +4,7 @@
  */
 
 import type { BotInputDeliveryBlocker } from './bot-conversation-read.ts';
+import type { MatterRunFailure, MatterRunFailureReceipt } from './project-matter.ts';
 import type { ProjectModelPolicy } from './model-routing.ts';
 import type { PendingApprovalState, WorkSessionStatus } from './delegation.ts';
 import type { FollowUpProjection } from './task-overview.ts';
@@ -142,9 +143,33 @@ export interface RuntimeCapabilities {
   readonly supportsCancel: boolean;
   readonly supportsPreDispatchRoundLimit: boolean;
   readonly supportsProcessTreeContainment: boolean;
+  readonly supportsImageInput?: boolean;
   readonly quotaSource: 'subscription' | 'api_ledger' | 'log' | 'combined';
   readonly models: readonly string[];
   readonly efforts: readonly string[];
+}
+
+/**
+ * Three-state resolution of whether a runtime supports native image attachments.
+ * Mirrors `peer_protocol::runtime_harness::resolve_image_input_support`:
+ * - `true` / `false`: observed capability or safe kind default.
+ * - `undefined`: unrefreshed legacy ACP cache without vision-marked models.
+ */
+export function resolveRuntimeImageInputSupport(
+  kind: RuntimeKind,
+  capabilities?: Pick<RuntimeCapabilities, 'supportsImageInput'> | null,
+  routingModels?: readonly { readonly supportsVision?: boolean }[] | null,
+): boolean | undefined {
+  if (typeof capabilities?.supportsImageInput === 'boolean') {
+    return capabilities.supportsImageInput;
+  }
+  if (kind === 'peer' || kind === 'codex' || kind === 'claude_code') {
+    return true;
+  }
+  if (routingModels?.some((model) => model.supportsVision === true)) {
+    return true;
+  }
+  return undefined;
 }
 
 export interface RuntimeProbeResult {
@@ -250,6 +275,8 @@ export interface ConversationHandoffCommitRequest extends ConversationHandoffPre
   readonly operationId: string;
   readonly sourceRevision: string;
   readonly targetRevision?: number;
+  /** Drop unread queued inputs when they are the only reason the source cannot settle. */
+  readonly discardQueuedInputs?: boolean;
 }
 
 export type ConversationHandoffPreviewResult =
@@ -274,7 +301,10 @@ export interface BotProfile {
   readonly displayName: string;
   readonly avatar: BotAvatar;
   readonly managed?: boolean;
+  /** Immutable root for direct-conversation ownership and Matter parentage. */
   readonly agentConversationId?: string;
+  /** Current direct thread. Absent means the root is still the active thread. */
+  readonly activeConversationId?: string;
   readonly proactivity?: 'inherit' | 'quiet' | 'low' | 'standard' | 'high' | 'muted';
   readonly communicationStyle?: BotProfileCommunicationStyle;
   /** Absent means this bot uses memory. */
@@ -374,15 +404,22 @@ export interface BotRowState {
   readonly agentStatus?: 'idle' | 'thinking' | 'waiting_provider' | 'error';
 }
 
+export type BotPreviewCard =
+  | ({ readonly kind: 'matter_run_failure' } & Pick<MatterRunFailureReceipt, 'number' | 'title' | 'transition'> & Pick<MatterRunFailure, 'failureStage'>)
+  | { readonly kind: 'matter_delivery' };
+
 export interface BotListItem {
   readonly workspaceId: string;
   readonly profile: BotProfile;
   readonly preview: string;
+  readonly lastPreviewCard?: BotPreviewCard;
   readonly lastActiveAt: string;
   readonly state: BotRowState;
   readonly activeSessions?: readonly BotListSession[];
   readonly activeSessionTotal?: number;
   readonly historySessionTotal?: number;
+  /** Engine of the live direct thread. Absent until that thread chooses one. */
+  readonly activeRuntimeBinding?: RuntimeBinding;
 }
 
 export interface BotListFilter {
@@ -408,8 +445,12 @@ export interface ReplyTraceTool {
 }
 
 export interface ReplyTraceModelSpan {
+  readonly id?: number;
+  readonly timingSource?: 'measured' | 'engine_events';
   readonly startedAtMs: number;
-  readonly endedAtMs: number;
+  /** Omitted for the single provisional model span in live Activity. */
+  readonly endedAtMs?: number;
+  readonly inProgress?: boolean;
   readonly durationMs: number;
   readonly failed?: boolean;
   /** Public assistant commentary following host admission and redaction. */
@@ -532,6 +573,7 @@ export interface BotListApproval {
 export interface BotListMessage {
   readonly role: 'user' | 'assistant';
   readonly text: string;
+  readonly previewCard?: BotPreviewCard;
   readonly at: string;
   /** silent replies stay in the conversation and do not raise the unread badge. */
   readonly countUnread?: boolean;
@@ -619,6 +661,7 @@ export function projectBotListItem(input: {
     workspaceId: input.profile.workspaceId,
     profile: input.profile,
     preview: lastMessage?.text ?? '',
+    ...(lastMessage?.previewCard ? { lastPreviewCard: lastMessage.previewCard } : {}),
     lastActiveAt: latestIso([
       lastMessage?.at,
       input.profile.updatedAt,

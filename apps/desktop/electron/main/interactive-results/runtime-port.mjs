@@ -1,4 +1,4 @@
-import { INTERACTIVE_TOOL_DEFINITIONS, interactiveCapabilitiesForProfile } from '@peer-agent/runtime-node/interactive-results';
+import { INTERACTIVE_TOOL_DEFINITIONS, interactiveCapabilitiesForProfile } from '../host-runtime/interactive-results.mjs';
 import { createFailedClientToolResult } from '../runtime-gateway/tool-result-factory.mjs';
 
 let current = null;

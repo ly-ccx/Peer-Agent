@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, writeFileSync, realpathSync, rmSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createGoalPlanStore } from '@peer-agent/runtime-node';
+import { createGoalPlanStore } from '../host-runtime/index.mjs';
 import { createLocalDesktopPreviewProvider } from './local-desktop-preview-provider.mjs';
 import { fingerprintPreviewSources, fingerprintPreviewBuild } from './desktop-preview-adapter.mjs';
 import { desktopPreviewObservationSource } from './desktop-preview-service.mjs';

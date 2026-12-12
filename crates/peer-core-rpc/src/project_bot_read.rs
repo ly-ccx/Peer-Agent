@@ -9,7 +9,7 @@
 
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
-    BotDirectory, BotProfile, ListSessionsQuery, ReadConversationOptions, SessionSupervisor,
+    BotProfile, ListSessionsQuery, ReadConversationOptions, SessionSupervisor,
     get_session_projected, is_valid_workspace_id, list_persisted_obligation_grants_enriched,
     list_sessions_with_matter_owners,
 };
@@ -59,7 +59,12 @@ pub fn handle_bot_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcEr
     let data_home = &ctx.config.data_home;
     let sessions = SessionSupervisor::new(data_home, None).list_bot_sessions(workspace_id);
     let sessions_by_ws = std::collections::HashMap::from([(workspace_id.to_owned(), sessions)]);
-    match BotDirectory::new(data_home).get_bot(workspace_id, &sessions_by_ws) {
+    match ctx
+        .project_host
+        .host()
+        .directory()
+        .get_bot(workspace_id, &sessions_by_ws)
+    {
         Ok(detail) => {
             let path_exists =
                 !detail.path.is_empty() && std::path::Path::new(&detail.path).is_dir();
@@ -117,6 +122,15 @@ fn remove_delivered_pending(page: &mut Value) {
     }
 }
 
+fn attach_matter_activity(
+    page: &mut Value,
+    activity: Option<peer_project_agent::ProjectAgentActivity>,
+    matter_id: &str,
+) {
+    let matched = activity.filter(|act| act.conversation_id == matter_id);
+    page["activity"] = json!(matched);
+}
+
 pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
@@ -151,21 +165,30 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         let thread_target =
             peer_project_agent::matter::ConversationThreadTarget::Matter(id.to_owned());
         let pending = before.is_none().then(|| {
-            BotDirectory::new(&ctx.config.data_home)
+            ctx.project_host
+                .host()
+                .directory()
                 .pending_input_projection(workspace_id, &thread_target)
         });
         let mut page = service
             .thread_history(workspace_id, id, before, limit)
             .unwrap_or_else(crate::project_matter::error);
         // A withheld or unauthorized Matter cannot disclose its queued inputs.
-        if page["ok"] == true
-            && let Some(Value::Object(pending)) = pending
-        {
-            page.as_object_mut().unwrap().extend(pending);
-            page["deliveryBlocker"] = json!(
-                ctx.project_host
-                    .input_delivery_blocker_for(workspace_id, &thread_target)
-            );
+        if page["ok"] == true {
+            if let Some(Value::Object(pending)) = pending {
+                page.as_object_mut().unwrap().extend(pending);
+                page["deliveryBlocker"] = json!(
+                    ctx.project_host
+                        .input_delivery_blocker_for(workspace_id, &thread_target)
+                );
+            }
+            if before.is_none() {
+                attach_matter_activity(
+                    &mut page,
+                    ctx.project_host.host().runner().activity_for(workspace_id),
+                    id,
+                );
+            }
         }
         remove_delivered_pending(&mut page);
         return Ok(page);
@@ -186,14 +209,18 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             return Ok(json!({"ok": false, "code":"INVALID_INPUT"}));
         }
         return Ok(
-            match BotDirectory::new(&ctx.config.data_home).read_scoped_interaction_fragment(
-                workspace_id,
-                conversation_id,
-                message.unwrap(),
-                params["fragmentAttachmentId"].as_str(),
-                params["fragmentField"].as_str(),
-                offset.unwrap(),
-            ) {
+            match ctx
+                .project_host
+                .host()
+                .directory()
+                .read_scoped_interaction_fragment(
+                    workspace_id,
+                    conversation_id,
+                    message.unwrap(),
+                    params["fragmentAttachmentId"].as_str(),
+                    params["fragmentField"].as_str(),
+                    offset.unwrap(),
+                ) {
                 Ok(fragment) => json!({"ok":true, "fragment":fragment}),
                 Err(error) => json!({"ok":false, "code":error.code}),
             },
@@ -258,7 +285,11 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             .and_then(Value::as_str)
             .map(str::to_owned),
     };
-    let mut page = BotDirectory::new(&ctx.config.data_home).read_conversation(workspace_id, &opts);
+    let mut page = ctx
+        .project_host
+        .host()
+        .directory()
+        .read_conversation(workspace_id, &opts);
     if opts.view.as_deref() == Some("interactions")
         && opts.before.is_none()
         && page["code"] != "NOT_FOUND"
@@ -379,4 +410,154 @@ pub fn handle_coordination_log(ctx: &ServerContext, params: Value) -> Result<Val
             Err(error) => json!({"ok":false,"code":error.code}),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_project_agent::ProjectAgentActivity;
+
+    #[tokio::test]
+    async fn matter_failure_receipt_preserves_navigation_and_diagnostic_in_public_conversation() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let engine =
+            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
+        let ctx = engine.context_for_client(1);
+        let host = ctx.project_host.host();
+        let (workspace, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
+        let conv = profile.agent_conversation_id.unwrap();
+        let at = "2026-12-11T00:00:00.000Z";
+        let card = json!({
+            "cardId":"receipt", "kind":"matter_run_failure", "matterId":"matter-10", "number":10,
+            "title":"Fix the filter", "transition":"failed", "failureStage":"preflight",
+            "failureReasonCode":"parent_conversation_owner_mismatch",
+            "failureCode":"runtime_checkout_unverified",
+        });
+        host.conversations().append_message_idempotent(
+            &conv,
+            &json!({
+                "id":"receipt", "role":"assistant", "kind":"system_card", "card":"matter_run_failure",
+                "content":"", "cards":[card], "createdAt":at,
+            }),
+            at,
+            None,
+        ).unwrap();
+        let result = handle_bot_read_conversation(
+            &ctx,
+            json!({
+                "workspaceId":workspace.workspace_id,"conversationId":conv,"view":"interactions",
+                "presentationOnly":true,"acceptFragments":true,"limit":50,
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["messages"][0]["cards"][0], card);
+    }
+
+    #[tokio::test]
+    async fn interaction_rpc_preserves_distinct_failures_and_pages_before_legacy_members() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let engine =
+            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
+        let ctx = engine.context_for_client(1);
+        let host = ctx.project_host.host();
+        let (workspace, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
+        let conv = profile.agent_conversation_id.unwrap();
+        let at = "2026-12-11T00:00:00.000Z";
+        let append = |row| {
+            host.conversations()
+                .append_message_idempotent(&conv, &row, at, None)
+                .unwrap()
+        };
+        let fallback = |id, code| {
+            json!({
+                "id": id, "kind":"system_card", "role": "assistant", "card":"agent_unavailable",
+                "replyTo":["input-a"], "cards":[{"kind":"agent_unavailable","cardId":id}],
+                "meta":{"errorCode":code}, "createdAt":at, "content":"fixture",
+            })
+        };
+        append(
+            json!({"id":"input-a","kind":"user_input","role":"user","createdAt":at,"content":"fixture"}),
+        );
+        append(fallback("old-duplicate", "BACKGROUND_VERSION_CHANGED"));
+        append(fallback("new-duplicate", "BACKGROUND_VERSION_CHANGED"));
+        append(fallback("other-error", "MODEL_UNAVAILABLE"));
+        append(
+            json!({"id":"input-b","kind":"user_input","role":"user","createdAt":at,"content":"fixture"}),
+        );
+        append(fallback("new-run", "BACKGROUND_VERSION_CHANGED"));
+        let read = |limit, before: Option<&str>| {
+            let mut result = handle_bot_read_conversation(&ctx, json!({
+                "workspaceId":workspace.workspace_id,"conversationId":conv, "view":"interactions",
+                "presentationOnly":true,"acceptFragments":true,"limit":limit,"before":before,
+            })).unwrap();
+            assert_eq!(result["ok"], true, "{result}");
+            result["messages"].take()
+        };
+        let rows = read(50, None);
+        assert_eq!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "input-a",
+                "new-duplicate",
+                "other-error",
+                "input-b",
+                "new-run"
+            ]
+        );
+        assert_eq!(rows[1]["meta"]["collapsedDuplicates"]["count"], 2);
+        assert!(rows[4]["meta"]["collapsedDuplicates"].is_null());
+        assert_eq!(read(1, Some("old-duplicate"))[0]["id"], "input-a");
+        engine.shutdown_and_drain().await;
+    }
+
+    fn sample_activity(conversation_id: &str) -> ProjectAgentActivity {
+        ProjectAgentActivity {
+            workspace_id: "ws-1".into(),
+            conversation_id: conversation_id.into(),
+            turn_id: "turn-1".into(),
+            work_id: None,
+            revision: 1,
+            started_at: "2026-12-10T00:00:00.000Z".into(),
+            finished_at: None,
+            reply_to: vec!["input-1".into()],
+            phase: "thinking".into(),
+            reply_text: "streaming".into(),
+            segments: Vec::new(),
+            model_spans: Vec::new(),
+            prior_work_trace: None,
+        }
+    }
+
+    #[test]
+    fn attach_matter_activity_includes_only_matching_matter_conversation() {
+        let mut matching_page = json!({ "ok": true, "messages": [] });
+        attach_matter_activity(
+            &mut matching_page,
+            Some(sample_activity("matter-42")),
+            "matter-42",
+        );
+        assert_eq!(matching_page["activity"]["conversationId"], "matter-42");
+        assert_eq!(matching_page["activity"]["phase"], "thinking");
+
+        let mut other_page = json!({ "ok": true, "messages": [] });
+        attach_matter_activity(
+            &mut other_page,
+            Some(sample_activity("main-conv")),
+            "matter-42",
+        );
+        assert_eq!(other_page["activity"], Value::Null);
+
+        let mut empty_page = json!({ "ok": true, "messages": [] });
+        attach_matter_activity(&mut empty_page, None, "matter-42");
+        assert_eq!(empty_page["activity"], Value::Null);
+    }
 }

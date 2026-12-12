@@ -19,7 +19,7 @@ import {
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_DIR = path.resolve(SCRIPT_DIR, '..');
 const REPO_ROOT = path.resolve(DESKTOP_DIR, '..', '..');
-const PANEL_RELATIVE = path.join('apps', 'desktop', 'renderer', 'src', 'workbench', 'BackgroundRuntimePanel.tsx');
+const PANEL_RELATIVE = path.join('apps', 'desktop', 'renderer', 'src', 'project-agent', 'drawer', 'BotProfileDrawer.tsx');
 const DAILY_PANEL = path.join(REPO_ROOT, PANEL_RELATIVE);
 const DAILY_DIST_INDEX = path.join(DESKTOP_DIR, 'dist', 'index.html');
 
@@ -123,8 +123,8 @@ test('injecting isolated source leaves the daily panel hash unchanged', () => {
 
   const injected = injectIsolatedSource(prepared.isolated, PANEL_RELATIVE, (source) => (
     source.replace(
-      '<header className="background-runtime-header" data-testid="background-runtime-state" data-read-state={readState}>',
-      '<header className="background-runtime-header" data-testid="background-runtime-state" data-read-state={readState} style={{ height: \'16px\', overflow: \'hidden\' }}>',
+      '<h2 className="bot-drawer-watch-title">',
+      '<h2 className="bot-drawer-watch-title" style={{ height: \'16px\', overflow: \'hidden\' }}>',
     )
   ));
   assert.notEqual(injected.afterHash, injected.beforeHash);
@@ -162,7 +162,7 @@ test('title crop injects isolated source and dist, not the daily repo', () => {
   const dailyDistBefore = fileHash(DAILY_DIST_INDEX);
   const prepared = prepareLabIsolation({ sourceRoot: REPO_ROOT, labHome });
   writeIsolatedDist(prepared.isolated, {
-    'assets/panel.js': 't.jsxs("header",{className:"background-runtime-header","data-testid":"background-runtime-state","data-read-state":J,children:[]})',
+    'assets/panel.js': 't.jsx("h2",{className:"bot-drawer-watch-title",children:J})',
   });
   const injected = injectIsolatedTitleCrop(prepared.isolated);
   assert.ok(injected.distHits.length > 0);

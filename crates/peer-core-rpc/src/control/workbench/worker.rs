@@ -1,0 +1,21 @@
+pub(super) fn fields(method: &str) -> Option<(&'static [&'static str], bool)> {
+    Some(match method {
+        "project.worker.list" => (&["matterId", "limit", "cursor"], false),
+        "project.worker.get" => (&["runId"], false),
+        "project.worker.read" => (&["runId", "afterSeq", "limit"], false),
+        "project.worker.start" => (
+            &[
+                "matterId",
+                "revision",
+                "specRef",
+                "runtimeSpec",
+                "operationId",
+            ],
+            true,
+        ),
+        "project.worker.stop" | "project.worker.abandon" => {
+            (&["runId", "expectedVersion", "reason", "operationId"], true)
+        }
+        _ => return None,
+    })
+}

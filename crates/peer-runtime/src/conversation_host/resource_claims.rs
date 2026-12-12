@@ -41,14 +41,26 @@ impl ScopedClaim {
 }
 impl Drop for ScopedClaim {
     fn drop(&mut self) {
-        if !self.closed {
-            // If this fallback cannot write, the existing record still blocks.
-            if self.retained_on_drop {
-                let _ = self.store.retain_owned_unknown(&self.token, &now());
-            } else {
-                let _ = self.store.finish_owned(&self.token, &now());
-            }
+        if self.closed {
+            return;
         }
+        // A dead turn must not become a reconciling row. Retain only when an
+        // external process may still be writing; the next liveness check
+        // releases that row once the process is gone.
+        if self.retained_on_drop {
+            let _ = self.store.retain_owned_unknown(&self.token, &now());
+        } else {
+            let _ = self.store.finish_owned(&self.token, &now());
+        }
+    }
+}
+
+impl Drop for Claims {
+    fn drop(&mut self) {
+        // Tool claims first. The worker checkout can then finish even if a
+        // tool had to stay retained for a live child.
+        self.tools.clear();
+        self.worker.take();
     }
 }
 
@@ -113,9 +125,7 @@ impl Host<'_> {
         let mut store = ExecutionResourceStore::open_or_initialize(&self.home)?;
         match store.acquire_owned(owner, &[scope], None, &now())? {
             ResourceAcquire::Acquired(token) => {
-                let mut claim = ScopedClaim::new(store, token);
-                claim.retained_on_drop = true;
-                self.claims.worker = Some(claim);
+                self.claims.worker = Some(ScopedClaim::new(store, token));
                 Ok(())
             }
             ResourceAcquire::Blocked(_) => Err(HostError("execution_resource_waiting")),
@@ -129,21 +139,35 @@ impl Host<'_> {
         Ok(())
     }
 
+    pub(super) fn retain_worker_checkout_on_drop(&mut self) {
+        if let Some(worker) = &mut self.claims.worker {
+            worker.retained_on_drop = true;
+        }
+    }
+
     pub(super) fn release_worker_checkout(&mut self) -> Result<(), HostError> {
         if !self.claims.tools.is_empty() {
             let run = self
                 .store
                 .read_conversation_execution(&self.identity.conversation_id)?
                 .ok_or(HostError("conversation_execution_changed"))?;
-            for (call, claim) in std::mem::take(&mut self.claims.tools) {
-                if !run
+            for (call, mut claim) in std::mem::take(&mut self.claims.tools) {
+                let pending = run
                     .pending_tools
                     .iter()
-                    .any(|pending| pending.tool_call_id == call)
-                {
+                    .any(|pending| pending.tool_call_id == call);
+                let live_external = claim.live_connection
+                    || run.handles.iter().any(|handle| {
+                        handle["toolCallId"] == call
+                            && handle["state"] != "ended"
+                            && !handle["state"].is_null()
+                    });
+                if pending && live_external {
+                    claim.retained_on_drop = true;
+                    drop(claim);
+                } else {
                     claim.finish()?;
                 }
-                // A pending dispatch deliberately drops into RetainedUnknown.
             }
         }
         if let Some(worker) = self.claims.worker.take() {
@@ -350,14 +374,7 @@ impl Host<'_> {
         }
         if needs_claim && let Some(blocker) = self.claim_effect(&grant.call, scopes)? {
             let mut outcome = EffectOutcome::not_dispatched("execution_resource_conflict");
-            let legacy_stop =
-                blocker.owner_kind == "legacy_plan" && blocker.code == "execution_stop_unconfirmed";
-            outcome.output = json!({"resourceConflict": blocker});
-            if legacy_stop {
-                outcome.output["message"] = json!(
-                    "An older task is still protecting this directory because its stop was never confirmed. Nothing was dispatched. Inspect the claimId in obligationIds with inspect_execution_obligation. The user can select Review workspace protection in Desktop to review and authorize release."
-                );
-            }
+            outcome.output = json!({"resourceConflict": &blocker, "message": blocker.message});
             return Ok((outcome, None, false));
         }
         let receipt =
@@ -396,7 +413,6 @@ impl Host<'_> {
             ResourceAcquire::Acquired(token) => {
                 let mut claim = ScopedClaim::new(store, token);
                 claim.store.dispatch_owned(&claim.token, &now())?;
-                claim.retained_on_drop = true;
                 self.claims.tools.insert(call.into(), claim);
                 Ok(None)
             }
@@ -436,11 +452,18 @@ impl Host<'_> {
             }) {
                 claim.store.keep_live_connection(&claim.token, &now())?;
                 claim.live_connection = true;
+                claim.retained_on_drop = true;
                 return Ok(());
             }
             self.settle_tool_claim(call)?;
         }
         Ok(())
+    }
+
+    pub(super) fn retain_uncontained_claim(&mut self, call: &str) {
+        if let Some(claim) = self.claims.tools.get_mut(call) {
+            claim.retained_on_drop = true;
+        }
     }
 
     pub(super) fn settle_tool_claim(&mut self, call: &str) -> Result<(), HostError> {
@@ -477,4 +500,106 @@ pub(super) fn reconcile_stopped_claims(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScopedClaim;
+    use peer_protocol::ExecutionResourceOwner;
+    use peer_store::{ExecutionResourceStore, ResourceAcquire};
+
+    fn direct(label: &str) -> ExecutionResourceOwner {
+        ExecutionResourceOwner::DirectTurn {
+            workspace_id: format!("ws-{label}"),
+            conversation_id: format!("conv-{label}"),
+            turn_id: format!("turn-{label}"),
+            tool_call_id: format!("call-{label}"),
+            host_epoch: "epoch".into(),
+        }
+    }
+
+    fn directory(path: &std::path::Path) -> peer_protocol::ExecutionResourceScope {
+        peer_protocol::ExecutionResourceScope::Directory {
+            path: path.to_str().unwrap().into(),
+        }
+    }
+
+    fn hold(
+        home: &std::path::Path,
+        dir: &std::path::Path,
+        label: &str,
+    ) -> (ExecutionResourceStore, peer_store::OwnedResourceClaim) {
+        let mut store = ExecutionResourceStore::open_or_initialize(home).unwrap();
+        match store
+            .acquire_owned(
+                direct(label),
+                std::slice::from_ref(&directory(dir)),
+                None,
+                "2026-12-08T10:00:00.000Z",
+            )
+            .unwrap()
+        {
+            ResourceAcquire::Acquired(token) => (store, token),
+            ResourceAcquire::Blocked(blocker) => panic!("{blocker:?}"),
+        }
+    }
+
+    #[test]
+    fn drop_after_cancel_releases_the_claim() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (store, token) = hold(home.path(), dir.path(), "cancelled");
+        let id = token.id().to_owned();
+        drop(ScopedClaim::new(store, token));
+
+        let store = ExecutionResourceStore::open_existing(home.path()).unwrap();
+        let status = store.owner_status(&id).unwrap().unwrap();
+        assert_eq!(status.state, "released");
+        assert!(!status.live);
+        assert!(status.release_reason.is_none());
+
+        let mut store = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+        assert!(matches!(
+            store
+                .acquire_owned(
+                    direct("next"),
+                    std::slice::from_ref(&directory(dir.path())),
+                    None,
+                    "2026-12-08T10:00:01.000Z",
+                )
+                .unwrap(),
+            ResourceAcquire::Acquired(_)
+        ));
+    }
+
+    #[test]
+    fn drop_of_an_uncontained_child_stays_until_the_next_acquire() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (store, token) = hold(home.path(), dir.path(), "child");
+        let id = token.id().to_owned();
+        let mut claim = ScopedClaim::new(store, token);
+        claim.retained_on_drop = true;
+        drop(claim);
+
+        let store = ExecutionResourceStore::open_existing(home.path()).unwrap();
+        let status = store.owner_status(&id).unwrap().unwrap();
+        assert_eq!(status.state, "retained_unknown");
+        assert!(status.release_reason.is_none());
+
+        let mut store = ExecutionResourceStore::open_or_initialize(home.path()).unwrap();
+        assert!(matches!(
+            store
+                .acquire_owned(
+                    direct("next"),
+                    std::slice::from_ref(&directory(dir.path())),
+                    None,
+                    "2026-12-08T10:00:01.000Z",
+                )
+                .unwrap(),
+            ResourceAcquire::Acquired(_)
+        ));
+        let audit = store.stored_release(&id).unwrap().unwrap();
+        assert_eq!(audit["releaseReason"], "owner_dead_auto_reaped");
+    }
 }

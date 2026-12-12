@@ -182,6 +182,31 @@ function normalizeDocumentTab(raw: unknown): DocumentTabSession | null {
   };
 }
 
+function canonicalTaskKey(task: BotDocumentReference['task'] | undefined): string {
+  if (!task) return '';
+  return JSON.stringify([task.sessionId ?? '', task.planId ?? '']);
+}
+
+function canonicalComparisonKey(comparison: DocumentComparison | undefined): string {
+  if (!comparison) return '';
+  return JSON.stringify([comparison.fromRef, comparison.toRef ?? '', comparison.comparison ?? '']);
+}
+
+function documentTabDedupeKey(tab: DocumentTabSession): string {
+  return JSON.stringify([
+    tab.absPath,
+    tab.reference?.workspaceId,
+    tab.reference?.relativeTo,
+    canonicalTaskKey(tab.reference?.task),
+    documentRevisionKey(tab.reference?.revision),
+    deliveryBindingKey(tab.delivery),
+    canonicalComparisonKey(tab.comparison),
+    tab.draftId,
+  ]);
+}
+
+const FORBIDDEN_DOC_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function normalizeDocumentSessionState(raw: unknown): DocumentSessionState {
   if (!raw || typeof raw !== 'object') return createDocumentSessionState();
   const value = raw as Record<string, unknown>;
@@ -191,7 +216,7 @@ export function normalizeDocumentSessionState(raw: unknown): DocumentSessionStat
     .map(normalizeDocumentTab)
     .filter((tab): tab is DocumentTabSession => {
       if (!tab) return false;
-      const key = JSON.stringify([tab.absPath, tab.reference?.workspaceId, tab.reference?.relativeTo, tab.reference?.task, documentRevisionKey(tab.reference?.revision), deliveryBindingKey(tab.delivery), tab.comparison, tab.draftId]);
+      const key = documentTabDedupeKey(tab);
       if (ids.has(tab.id) || paths.has(key)) return false;
       ids.add(tab.id);
       paths.add(key);
@@ -209,20 +234,15 @@ export function normalizeDocumentSessionMap(raw: unknown): DocumentSessionMap {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const sessions: DocumentSessionMap = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || key.length > 512 || FORBIDDEN_DOC_MAP_KEYS.has(key)) continue;
     sessions[key] = normalizeDocumentSessionState(value);
   }
   return sessions;
 }
 
 export function findDocumentTab(tabs: readonly DocumentTabSession[], tab: DocumentTabSession): DocumentTabSession | undefined {
-  return tabs.find((candidate) => candidate.absPath === tab.absPath
-    && candidate.draftId === tab.draftId
-    && candidate.reference?.workspaceId === tab.reference?.workspaceId
-    && candidate.reference?.relativeTo === tab.reference?.relativeTo
-    && JSON.stringify(candidate.reference?.task) === JSON.stringify(tab.reference?.task)
-    && documentRevisionKey(candidate.reference?.revision) === documentRevisionKey(tab.reference?.revision)
-    && deliveryBindingKey(candidate.delivery) === deliveryBindingKey(tab.delivery)
-    && JSON.stringify(candidate.comparison) === JSON.stringify(tab.comparison));
+  const targetKey = documentTabDedupeKey(tab);
+  return tabs.find((candidate) => documentTabDedupeKey(candidate) === targetKey);
 }
 
 export function openDocumentTab(
@@ -230,16 +250,29 @@ export function openDocumentTab(
   tab: DocumentTabSession,
   options: { readonly replaceMode?: boolean } = {},
 ): DocumentSessionState {
+  const sanitizeMode = (target: DocumentTabSession, requestedMode: WorkbenchFileMode): WorkbenchFileMode => {
+    if (target.draftId) return 'source';
+    if (target.reference?.revision && requestedMode === 'diff') return 'preview';
+    return requestedMode;
+  };
   const current = findDocumentTab(session.tabs, tab);
-  if (!current) return { tabs: [...session.tabs, tab], activeTabId: tab.id };
-  const next = {
+  if (!current) {
+    const usedIds = new Set(session.tabs.map(candidate => candidate.id));
+    let uniqueId = tab.id;
+    while (usedIds.has(uniqueId)) uniqueId = createDocumentTabId();
+    const safeTab: DocumentTabSession = { ...tab, id: uniqueId, mode: sanitizeMode(tab, tab.mode) };
+    return { tabs: [...session.tabs, safeTab], activeTabId: safeTab.id };
+  }
+  const mergedRef = tab.reference ? { reference: tab.reference } : {};
+  const candidateNext: DocumentTabSession = {
     ...current,
-    ...(tab.reference ? { reference: tab.reference } : {}),
+    ...mergedRef,
     ...(tab.navigation ? { navigation: tab.navigation } : {}),
     ...(tab.workspaceRoot ? { workspaceRoot: tab.workspaceRoot } : {}),
     ...(tab.relPath ? { relPath: tab.relPath } : {}),
-    ...(options.replaceMode ? { mode: tab.mode } : {}),
+    ...(options.replaceMode ? { mode: sanitizeMode({ ...current, ...mergedRef }, tab.mode) } : {}),
   };
+  const next = candidateNext;
   const changed =
     next.workspaceRoot !== current.workspaceRoot ||
     next.relPath !== current.relPath ||

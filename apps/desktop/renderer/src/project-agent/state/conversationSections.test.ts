@@ -64,3 +64,14 @@ test('a current failure remains visible without attaching it to a delivered repl
   assert.deepEqual(visible[0].cards, []);
   assert.deepEqual(visible[1].cards[0].recoveryAction, { canContinue: true });
 });
+
+test('a recheck replaces only that task’s prior decision and never duplicates the other card', () => {
+  const make = (sessionId: string, version: number) => ({
+    cardId: `card:question:${sessionId}:handoff-${version}`, kind: 'question', refs: { sessionId },
+    handoff: { title: sessionId, actions: version === 1 ? ['recheck_target', 'defer'] : ['merge_now', 'defer'] },
+  });
+  const before = mergeConversationCards([], [make('one', 1), make('two', 1)]);
+  const after = mergeConversationCards(before, [make('one', 2), make('two', 1)]);
+  assert.deepEqual(after.flatMap(message => message.cards.map(card => card.cardId)),
+    ['card:question:one:handoff-2', 'card:question:two:handoff-1']);
+});

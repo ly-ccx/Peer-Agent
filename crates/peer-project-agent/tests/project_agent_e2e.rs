@@ -1,6 +1,9 @@
 #[path = "project_agent_e2e/adr145.rs"]
 mod adr145;
 
+#[path = "project_agent_e2e/full_local_revision.rs"]
+mod full_local_revision;
+
 #[path = "project_agent_e2e/quoted_scope.rs"]
 mod quoted_scope;
 
@@ -1158,10 +1161,15 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
         "expected TurnEndKind::Failed, got {:?}",
         tick1.last_turn.as_ref().map(|t| &t.end)
     );
-    assert!(
-        host.has_pending_work(&entry.workspace_id),
-        "failed user input must remain pending in InputQueue for retry"
-    );
+    let ws = &entry.workspace_id;
+    assert!(!host.has_pending_work(ws));
+    let saved = host.inputs().list(ws).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].input_id, input_id);
+    assert_eq!(saved[0].text, "Check project");
+    let turn = tick1.last_turn.unwrap();
+    assert_eq!(host.retry_turn(ws, &turn.turn_id).unwrap()["requeued"], 1);
+    assert!(host.has_pending_work(ws));
 
     let anchor_clone = anchor.clone();
     let server_ok = start_mock_server(vec![Box::new(move |_req| {
@@ -1185,6 +1193,8 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
         )
         .await
         .unwrap();
+    assert_ne!(tick2.last_turn.as_ref().unwrap().turn_id, turn.turn_id);
+    assert_eq!(host.inputs().list(ws).unwrap().len(), 1);
     assert_eq!(tick2.bot_turns_run, 1);
     assert!(
         !host.has_pending_work(&entry.workspace_id),
@@ -1863,7 +1873,10 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
     assert!(done.finished_at.is_some());
     assert_eq!(done.model_spans.len(), 2);
     for span in &done.model_spans {
-        assert!(span.ended_at_ms >= span.started_at_ms);
+        assert!(
+            span.ended_at_ms
+                .is_some_and(|end| end >= span.started_at_ms)
+        );
         assert!(span.text.is_none());
     }
     let detail = host.directory().read_conversation(
@@ -4376,8 +4389,7 @@ async fn coordination_v2_state_survives_host_restart_and_lease_handoff() {
 }
 
 #[tokio::test]
-async fn watchdog_detects_running_and_result_ready_stalls_and_stops_auto_retry_on_same_cause_limit()
-{
+async fn watchdog_stalls_during_verification_only_and_preserves_retry_limits() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
@@ -4443,8 +4455,8 @@ async fn watchdog_detects_running_and_result_ready_stalls_and_stops_auto_retry_o
     assert!(!running_wait_assess.stalled);
     assert!(running_wait_assess.waiting);
 
-    // 3. Watchdog still observes a stalled delivery without emitting a terminal report.
-    let plan_verify = json!({
+    // 3. A verified delivery is waiting for review, not stuck verifying.
+    let mut plan_verify = json!({
         "planId": "plan-wd-1",
         "status": "completed",
         "createdAt": "2026-11-20T10:00:00.000Z",
@@ -4454,18 +4466,33 @@ async fn watchdog_detects_running_and_result_ready_stalls_and_stops_auto_retry_o
         "delegationOrigin": {
             "workspaceId": entry.workspace_id,
             "sessionId": "sess-wd-1",
-            "phase": "result_ready",
+            "phase": "completed",
             "resultRevision": "rev-1",
-            "verdict": { "outcome": "pass", "evidenceRefs": ["ev-1"] }
-        }
+            "independentVerifier": "passed"
+        },
+        "verificationReport": { "passed": true, "evidenceRefs": ["ev-1"] }
     });
-    let ev_verify = publisher.publish(
+    let ev_ready = publisher.publish(
         &entry.workspace_id,
-        &[plan_verify],
+        std::slice::from_ref(&plan_verify),
         "2026-11-20T10:16:00.000Z",
         None,
     );
-    assert!(!ev_verify.iter().any(|e| e["kind"] == "result_ready"));
+    assert!(
+        !ev_ready
+            .iter()
+            .any(|e| e["kind"] == "result_ready" || e["kind"] == "stalled")
+    );
+    plan_verify["status"] = json!("executing");
+    plan_verify["delegationOrigin"]["phase"] = json!("verifying");
+    plan_verify["delegationOrigin"]["independentVerifier"] = Value::Null;
+    plan_verify["verificationReport"] = Value::Null;
+    let ev_verify = publisher.publish(
+        &entry.workspace_id,
+        &[plan_verify],
+        "2026-11-20T10:17:00.000Z",
+        None,
+    );
     assert!(ev_verify.iter().any(|e| {
         e["kind"] == "stalled"
             && e["payload"]["stallId"] == "stall:verify:sess-wd-1:2026-11-20T10:00:00.000Z"
@@ -6999,6 +7026,7 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             assert!(context.contains("- objectives:"));
             let tools = tool_names_from_request(req);
             adr145::assert_direct_tool_set(&tools);
+            assert!(context.contains("- legacy_matter:"));
             for name in [
                 "create_matter",
                 "update_matter",
@@ -7006,11 +7034,13 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
                 "dispatch_matter_run",
                 "list_matters",
                 "read_matter",
-                "create_page",
-                "update_page",
-                "read_page",
-                "list_pages",
             ] {
+                assert!(
+                    !tools.iter().any(|tool| tool == name),
+                    "legacy matter tool {name} stays out of the first projection"
+                );
+            }
+            for name in ["create_page", "update_page", "read_page", "list_pages"] {
                 assert!(
                     tools.iter().any(|tool| tool == name),
                     "missing projected workspace tool: {name}"
@@ -7031,14 +7061,17 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             sse_tool_call(
                 "prog-1",
                 "activate_skill_pack",
-                &json!({ "packs": ["memory", "objectives"] }),
+                &json!({ "packs": ["memory", "objectives", "legacy_matter"] }),
             )
         }),
         // Round 2: prefix stays byte-identical, unlocked tools append strictly at the tail.
         Box::new(move |req| {
             let activate_out = last_tool_result_json(req).expect("activate_skill_pack output");
             assert_eq!(activate_out["ok"], true);
-            assert_eq!(activate_out["activated"], json!(["memory", "objectives"]));
+            assert_eq!(
+                activate_out["activated"],
+                json!(["memory", "objectives", "legacy_matter"])
+            );
             assert!(activate_out["guides"]["memory"].as_str().is_some());
             assert!(activate_out["guides"]["objectives"].as_str().is_some());
 
@@ -7054,6 +7087,12 @@ async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_securit
             assert!(tail.iter().any(|t| t == "memory_list"));
             assert!(tail.iter().any(|t| t == "memory_forget"));
             assert!(tail.iter().any(|t| t == "create_objective"));
+            for name in ["create_matter", "dispatch_matter_run", "update_matter"] {
+                assert!(
+                    tail.iter().any(|tool| tool == name),
+                    "activated legacy matter tool missing from the tail: {name}"
+                );
+            }
             assert!(
                 !tools.iter().any(|t| t == "memory_write"),
                 "duplicate legacy memory_write stays hidden in Progressive mode"
@@ -10505,10 +10544,12 @@ fn research_repository(
 }
 
 /// Counts every real permission question and approves it.
+#[cfg(unix)]
 #[derive(Default)]
 struct CountingPermission {
     prompts: Arc<Mutex<Vec<Value>>>,
 }
+#[cfg(unix)]
 impl PermissionInput for CountingPermission {
     fn decide<'a>(
         &'a mut self,
@@ -10791,13 +10832,17 @@ async fn gemini_main_bot_uses_parameters_json_schema_thinking_level_and_coalesce
             );
         }
     }
-    let spawn_decl = decls
+    let matter_read_decl = decls
         .iter()
-        .find(|d| d["name"] == "spawn_session")
-        .expect("spawn_session declaration");
-    assert!(spawn_decl.get("parameters").is_none());
-    assert!(spawn_decl["parametersJsonSchema"].is_object());
-    assert!(spawn_decl["parametersJsonSchema"].get("anyOf").is_none());
+        .find(|d| d["name"] == "matter_read")
+        .expect("matter_read declaration");
+    assert!(matter_read_decl.get("parameters").is_none());
+    assert!(matter_read_decl["parametersJsonSchema"].is_object());
+    assert!(
+        matter_read_decl["parametersJsonSchema"]
+            .get("anyOf")
+            .is_none()
+    );
 
     let reply = host
         .find_reply_for_input(&entry.workspace_id, input_id)
@@ -10840,7 +10885,10 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
     let mut perm = AutoAllowPermission;
     let cancel = CancellationToken::new();
 
-    // First 5 ticks trip the circuit breaker (failures 1..=5).
+    // Deterministic 400s do not trip the provider circuit (#644, #661).
+    // Only explicit attempts may issue another request for a settled input.
+    let ws = &entry.workspace_id;
+    let mut attempts = std::collections::HashSet::new();
     for i in 1..=5 {
         let tick = host
             .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
@@ -10854,8 +10902,28 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
             "tick {i}: expected model_http_rejected, got {:?}",
             tick.last_turn.as_ref().map(|t| &t.end)
         );
+        let failed = tick.last_turn.unwrap();
+        assert!(attempts.insert(failed.turn_id.clone()));
+        assert!(!host.inputs().has_pending(ws));
+        let idle = host
+            .tick(ws, &model, json!({}), &mut perm, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(idle.bot_turns_run, 0);
+        assert!(idle.last_turn.is_none());
+        assert_eq!(server.requests.lock().unwrap().len(), i);
+        if i < 5 {
+            assert_eq!(host.retry_turn(ws, &failed.turn_id).unwrap()["requeued"], 1);
+        }
     }
-
+    let breaker = peer_project_agent::CircuitBreakerStore::new(home.path());
+    assert!(
+        breaker
+            .read(ws)
+            .provider_scopes
+            .values()
+            .all(|scope| scope.status == "closed" && scope.failures == 0)
+    );
     let msgs_before = host
         .conversations()
         .read_committed(&conv_id, None, 4 * 1024 * 1024)
@@ -10879,19 +10947,40 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
         .count();
     assert_eq!(cards_before, 5);
 
-    // 6th tick re-polling the SAME already-consumed failed input must be blocked by the open
-    // circuit breaker (0 HTTP calls, 0 extra cards), NOT bypassed as a manual trial.
+    assert!(
+        card_content.contains("additionalProperties"),
+        "{card_content}"
+    );
+    assert_eq!(host.inputs().list(ws).unwrap().len(), 1);
+    // Simulate independent transient provider failures opening the circuit.
+    // A heartbeat has no runnable item, and cannot take the half-open trial.
+    let now = peer_project_agent::parse_iso_ms(&peer_project_agent::now_iso()).unwrap();
+    for i in 0..peer_project_agent::circuit_breaker::CIRCUIT_FAILURE_LIMIT {
+        breaker
+            .record_failure(
+                ws,
+                &format!("transient-{i}"),
+                "HTTP 503",
+                Some("provider:openai"),
+                None,
+                now,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        breaker.read(ws).provider_scopes["provider:openai"].status,
+        "open"
+    );
     let blocked_tick = host
-        .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
+        .tick(ws, &model, json!({}), &mut perm, &cancel)
         .await
         .unwrap();
-    assert!(
-        matches!(
-            blocked_tick.last_turn.as_ref().map(|t| &t.end),
-            Some(TurnEndKind::CircuitOpen)
-        ),
-        "expected open circuit to block stale user input repoll, got {:?}",
-        blocked_tick.last_turn.as_ref().map(|t| &t.end)
+    assert_eq!(blocked_tick.bot_turns_run, 0);
+    assert!(blocked_tick.last_turn.is_none());
+    assert_eq!(server.requests.lock().unwrap().len(), 5);
+    assert_eq!(
+        breaker.read(ws).provider_scopes["provider:openai"].status,
+        "open"
     );
     let msgs_after = host
         .conversations()
@@ -10939,6 +11028,11 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
         "fresh user input must trigger manual half-open trial and recover, got {:?}",
         recovery_tick.last_turn.as_ref().map(|t| &t.end)
     );
+    assert_eq!(
+        breaker.read(ws).provider_scopes["provider:openai"].status,
+        "closed"
+    );
+    assert_eq!(recovery_server.requests.lock().unwrap().len(), 1);
     assert_eq!(recovery_tick.bot_turns_run, 1);
     assert!(
         host.find_reply_for_input(&entry.workspace_id, "in-400-1")
@@ -12914,7 +13008,7 @@ async fn adr143_three_questions_with_progress_and_guard_fallback_leave_technical
             sse_tool_call(
                 "immediate",
                 "request_parent_input",
-                &json!({"question":"One more clarification"}),
+                &json!({"question":"Which format?"}),
             )
         }),
     ]);

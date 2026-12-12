@@ -9,6 +9,7 @@ import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import type { BotGitRepository } from '@peer-agent/protocol';
 import type { WorkPanelGitStatus } from '../gitStatusTypes';
+import * as matterDisplayState from '../state/matterDisplayState.ts';
 import * as workPanelState from '../state/botWorkPanelState.ts';
 import { indexBotWork } from '../state/botWorkState.ts';
 import { readDrawerSession } from '../state/drawerState.ts';
@@ -106,7 +107,8 @@ test('work panel has two direct workbench entrances and opens history inline on 
     react: { useId: () => 'panel', useLayoutEffect: noop, useEffect: noop, useMemo: (read: () => unknown) => read(),
       useRef: (value: unknown) => ({ current: value }), useState: (value: unknown) => [typeof value === 'function' ? value() : value, noop] },
     'react-dom': { createPortal: (node: unknown) => node }, '../state/useBotSwitchView': { useBotSwitchSlot: () => null },
-    '../matter/MatterPrimitives': { MatterBadge: 'badge' }, '../matter/MatterWorkList': { WorkHistory: 'archive' },
+    '../matter/MatterPrimitives': { MatterBadge: 'badge' }, '../matter/MatterWorkList': { MatterWorkList: () => null, WorkHistory: 'archive' },
+    '../matter/collaboration': { matterQuickCancelRequest: () => ({}) },
     '../matter/MatterLedgerControls': { MatterLedgerControls: 'ledger' },
     '../matter/matterState': { useMatterList: () => ({ value: null }) }, './ArchivedWorkActions': {},
     '../../ui/resources/useResourceState': { useResourceRead: () => ({ value: null, error: null }) },
@@ -115,8 +117,11 @@ test('work panel has two direct workbench entrances and opens history inline on 
       displayShortcut: (value: string) => value },
     '../../ui/icons': icons, '../../chat/state/compositionGuard': {}, '../../app/components/interactionLayers': {},
     '../../app/hooks/useInteractionLayer': { useInteractionLayer: noop }, '../../app/state/visualMotion': {},
-    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => null },
+    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => null, useResourceWorkspaceOwner: () => null },
+    '../state/matterDisplayState': matterDisplayState,
     '../state/botWorkPanelState': workPanelState, '../styles/bot-work-panel.css': {},
+    '../../chat/components/markdown/inlineCanvasRelay': { closeInlineCanvasRelay: noop, useInlineCanvasRelay: () => null },
+    '../../chat/components/markdown/RichMediaBlocks': { InlineCanvasPopout: () => null },
   });
   const shortcuts: string[] = [];
   const all = elements(BotWorkPanel({

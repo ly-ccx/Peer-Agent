@@ -197,6 +197,198 @@ fn desktop_only_projection_requires_a_registration_for_this_data_home() {
     assert!(!projected(home.path()));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn matter_spec_is_readable_from_the_matter_directory_without_copying_into_the_worktree() {
+    let home = tempfile::tempdir().unwrap();
+    let home_path = std::fs::canonicalize(home.path()).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let work_path = std::fs::canonicalize(work.path()).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", work_path.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let files = peer_store::MatterFiles::new(&home_path);
+    let spec = "full specification body\n";
+    files.write_spec("matter_a", 1, spec).unwrap();
+    files.write_spec("matter_b", 1, "other matter\n").unwrap();
+    files
+        .write_run_report("matter_a", "run_1", 1, "historical report\n")
+        .unwrap();
+    let root = canonical_matter_root(&home_path, "matter_a").unwrap();
+    let mut registry = ProviderRegistry::default();
+    registry.mount_matter_reads(root);
+    let projection = registry.project().unwrap();
+    let absolute = files.managed_path("matter_a", "spec.md").unwrap();
+    for path in [
+        "spec.md".to_owned(),
+        absolute.display().to_string(),
+        "runs/run_1/report.md".to_owned(),
+    ] {
+        let mut effect = registry
+            .prepare(
+                &projection,
+                "read_file",
+                json!({"path": path}),
+                &work_path,
+                &home_path,
+            )
+            .unwrap_or_else(|error| panic!("read {path}: {error}"));
+        let token = CancellationToken::new();
+        let (port, mut receiver) = EffectAdmission::channel(&token);
+        effect.admission(port);
+        let future = effect
+            .start(ProviderCall::new("c", "call", NOW), token)
+            .unwrap();
+        let allow = async move {
+            while let Some(request) = receiver.recv().await {
+                match request {
+                    crate::effect_admission::AdmissionRequest::Check(reply) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    crate::effect_admission::AdmissionRequest::ReadScope { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => panic!("unexpected admission request"),
+                }
+            }
+        };
+        let (outcome, _) = tokio::join!(future, allow);
+        assert_eq!(
+            outcome.status,
+            "success",
+            "{path} {}",
+            outcome.error.unwrap_or("")
+        );
+        let content = outcome.output["content"].as_str().unwrap();
+        if path.contains("report.md") {
+            assert_eq!(content, "historical report\n");
+        } else {
+            assert_eq!(content, spec);
+        }
+    }
+    let other = files.managed_path("matter_b", "spec.md").unwrap();
+    assert!(
+        registry
+            .prepare(
+                &projection,
+                "read_file",
+                json!({"path": other}),
+                &work_path,
+                &home_path,
+            )
+            .is_err()
+    );
+    assert!(
+        registry
+            .prepare(
+                &projection,
+                "write_file",
+                json!({"path": absolute, "content": "overwrite"}),
+                &work_path,
+                &home_path,
+            )
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&other, work_path.join("spec.md")).unwrap();
+        assert!(
+            registry
+                .prepare(
+                    &projection,
+                    "read_file",
+                    json!({"path": "spec.md"}),
+                    &work_path,
+                    &home_path,
+                )
+                .is_err()
+        );
+        std::fs::remove_file(work_path.join("spec.md")).unwrap();
+    }
+    let status = std::process::Command::new("git")
+        .args(["-C", work_path.to_str().unwrap(), "status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert_eq!(status.stdout, b"");
+    assert_eq!(std::fs::read(&absolute).unwrap(), spec.as_bytes());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn matter_mount_reads_an_uncanonicalized_worktree_path_and_rejects_an_escaping_symlink() {
+    let home = tempfile::tempdir().unwrap();
+    let home_path = std::fs::canonicalize(home.path()).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let note = work.path().join("note.txt");
+    std::fs::write(&note, "worktree-note\n").unwrap();
+    let note = {
+        let text = note.to_string_lossy();
+        text.strip_prefix("/private/")
+            .map(|rest| PathBuf::from(format!("/{rest}")))
+            .filter(|alias| alias.exists())
+            .unwrap_or(note)
+    };
+    let files = peer_store::MatterFiles::new(&home_path);
+    files.write_spec("matter_a", 1, "spec body\n").unwrap();
+    let root = canonical_matter_root(&home_path, "matter_a").unwrap();
+    let mut registry = ProviderRegistry::default();
+    registry.mount_matter_reads(root.clone());
+    let projection = registry.project().unwrap();
+    let mut effect = registry
+        .prepare(
+            &projection,
+            "read_file",
+            json!({"path": note}),
+            work.path(),
+            &home_path,
+        )
+        .unwrap_or_else(|error| panic!("uncanonicalized worktree read: {error}"));
+    let scope = effect.confined_read_scope().unwrap().unwrap().to_path_buf();
+    assert_eq!(scope, std::fs::canonicalize(&note).unwrap());
+    let token = CancellationToken::new();
+    let (port, mut receiver) = EffectAdmission::channel(&token);
+    effect.admission(port);
+    let future = effect
+        .start(ProviderCall::new("c", "call", NOW), token)
+        .unwrap();
+    let allow = async move {
+        while let Some(request) = receiver.recv().await {
+            match request {
+                crate::effect_admission::AdmissionRequest::Check(reply)
+                | crate::effect_admission::AdmissionRequest::ReadScope { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    };
+    let (outcome, _) = tokio::join!(future, allow);
+    assert_eq!(outcome.status, "success", "{}", outcome.error.unwrap_or(""));
+    assert_eq!(outcome.output["content"], "worktree-note\n");
+
+    #[cfg(unix)]
+    {
+        let outside = work.path().join("secret.txt");
+        std::fs::write(&outside, "secret\n").unwrap();
+        let link = root.join("spec.md");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(
+            registry
+                .prepare(
+                    &projection,
+                    "read_file",
+                    json!({"path": link}),
+                    work.path(),
+                    &home_path,
+                )
+                .is_err()
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "launches a real temporary managed Chromium"]
 async fn classic_registry_awaits_browser_cleanup_and_owns_only_one_manager() {

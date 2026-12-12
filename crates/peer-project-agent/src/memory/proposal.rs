@@ -495,13 +495,37 @@ pub(super) fn commit(
             &governance,
         )
         .map_err(err)?;
+        let (topic_key, topic_value) = super::admission::topic(args).map_err(ProjectError::code)?;
+        // Serialize scan + CAS across writers, without taking a lock for reads.
+        let _topic_guard = topic_key
+            .as_ref()
+            .map(|key| {
+                let name = crate::sha256_json(&json!([scope.as_str(), key]));
+                peer_store::DirectoryLock::acquire(
+                    &home.join("project-runtime").join(name),
+                    std::time::Duration::from_secs(5),
+                    None,
+                )
+            })
+            .transpose()?;
         let now = parse_iso_ms(&at).unwrap_or_default();
+        let mut prior = Vec::new();
         for name in store.topic_filenames().map_err(err)? {
-            if let Ok(existing) = store.admit(&name, None, now)
-                && existing.metadata.kind == kind
-                && existing.metadata.details.applicability == applicability
-                && existing.body().eq_ignore_ascii_case(text)
-            {
+            let Ok(existing) = store.admit(&name, None, now) else {
+                continue;
+            };
+            let details = &existing.metadata.details;
+            let same_topic = topic_key.is_some() && topic_key == details.topic_key;
+            if details.applicability != applicability {
+                if same_topic
+                    && topic_value != details.topic_value
+                    && overlap(details.applicability.as_ref(), applicability.as_ref())
+                {
+                    prior.push((name, existing));
+                }
+                continue;
+            }
+            if existing.metadata.kind == kind && existing.body().eq_ignore_ascii_case(text) {
                 if !existing
                     .metadata
                     .details
@@ -515,15 +539,52 @@ pub(super) fn commit(
                 }
                 return Ok(json!({"ok":true,"noop":true,"reference":existing.reference}));
             }
+            if same_topic && topic_value != details.topic_value {
+                prior.push((name, existing));
+            }
         }
         let operation = crate::sha256_json(&json!([
             scope.as_str(),
             anchor,
             kind.as_str(),
             text,
-            applicability
+            applicability,
+            topic_key,
+            topic_value
         ]));
         let id = peer_protocol::memory::new_memory_id();
+        let conflict = prior.iter().any(|(_, old)| {
+            old.metadata.details.applicability != applicability
+                || !super::conflict::supersedes(
+                    "stated",
+                    &at,
+                    old.metadata
+                        .details
+                        .created_at
+                        .as_deref()
+                        .unwrap_or(&old.metadata.updated_at),
+                )
+        });
+        if conflict {
+            use peer_store::memory_governance::{
+                CandidateChannel, CandidateRecord, CandidateState,
+            };
+            // Never retire a wider rule for a narrower claim, or overwrite a
+            // newer fact with a late observation. Keep only the incumbent active.
+            let id = format!("topic-{operation}");
+            if let Some(record) = governance.candidate(&scope, &id).map_err(err)? {
+                return Ok(json!({"ok":true,"candidateId":id,"state":record.state}));
+            }
+            governance.save_candidate(&CandidateRecord {
+                scope, id:id.clone(),user_key:"local-user".into(),preference_key:None,
+                channel:CandidateChannel::Explicit,state:CandidateState::Pending,
+                revision:1,created_ms:now,updated_ms:now,
+                payload:Some(json!({"sourceKind":"topic_conflict","anchor":anchor,"text":text,
+                    "topicKey":topic_key,"topicValue":topic_value,"kind":kind.as_str(),"applicability":applicability})),
+                refs:prior.into_iter().map(|(_,old)|old.reference).collect()
+            },&||false).map_err(err)?;
+            return Ok(json!({"ok":true,"candidateId":id,"state":"pending"}));
+        }
         let metadata = MemoryFrontmatter {
             id: id.clone(),
             title: text.chars().take(80).collect(),
@@ -535,6 +596,12 @@ pub(super) fn commit(
             expires_at: expiry,
             anchors: Vec::new(),
             details: MemoryDetails {
+                topic_key,
+                topic_value,
+                supersedes: prior
+                    .iter()
+                    .map(|(_, old)| old.reference.id.clone())
+                    .collect(),
                 scope: Some(if global {
                     "global:user".to_owned()
                 } else {
@@ -557,6 +624,33 @@ pub(super) fn commit(
         let draft = MemoryMarkdown::encode(&metadata, text).map_err(err)?;
         let mut provenance = MemoryProvenance::derived(MemorySourceKind::UserMessageSpan, &[]);
         provenance.sources.insert(anchor.into());
+        // Archive before admitting the replacement, just like explicit
+        // SUPERSEDE. A stale file revision must never create a second fact.
+        for (index, (filename, old)) in prior.iter().enumerate() {
+            let mut retired = old.metadata.clone();
+            retired.status = MemoryStatus::Archived;
+            let bytes = MemoryMarkdown::encode(&retired, old.body()).map_err(err)?;
+            let receipt = store
+                .write(
+                    &MarkdownWrite {
+                        operation_id: &operation,
+                        step: index as u32 + 1,
+                        batch_id: None,
+                        actor_ref: anchor,
+                        filename,
+                        id: &retired.id,
+                        expected_sha256: Some(&old.reference.revision),
+                        approved_draft: &bytes,
+                        provenance: Some(&provenance),
+                        occurred_ms: now,
+                    },
+                    &|| false,
+                )
+                .map_err(err)?;
+            if receipt.status != MemoryMutationStatus::Committed {
+                return Err(ProjectError::code("revision_conflict"));
+            }
+        }
         let receipt = store
             .write(
                 &MarkdownWrite {
@@ -588,6 +682,25 @@ pub(super) fn commit(
     Ok(json!({"ok":true,"learned":reference}))
 }
 
+fn overlap(
+    a: Option<&peer_store::memory_markdown::Applicability>,
+    b: Option<&peer_store::memory_markdown::Applicability>,
+) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return true;
+    };
+    if a.condition.is_some() && b.condition.is_some() && a.condition != b.condition {
+        return false;
+    }
+    a.paths.is_empty()
+        || b.paths.is_empty()
+        || a.paths.iter().any(|x| {
+            b.paths
+                .iter()
+                .any(|y| Path::new(x).starts_with(y) || Path::new(y).starts_with(x))
+        })
+}
+
 /// Re-resolve the actual bytes and TTL at the physical-send boundary.
 pub(crate) fn refs_current(
     home: &Path,
@@ -616,7 +729,7 @@ pub(crate) fn refs_current(
             })
         }
         migration::MemoryRootStatus::Published => {
-            let Ok(db) = existing_governance(home) else {
+            let Ok(Some(db)) = migration::open_governance_for_read(home) else {
                 return false;
             };
             let Ok(owner) = crate::bot_memory_scope(home, workspace) else {

@@ -1,4 +1,4 @@
-import { MEMORY_TOOL_SPECS, projectToolDescription } from '@peer-agent/runtime-node';
+import { MEMORY_TOOL_SPECS, projectToolDescription } from '../host-runtime/index.mjs';
 
 const MEMORY_RUNTIME = Object.freeze({
   adapter: 'runtime-gateway.local-memory-provider',

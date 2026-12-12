@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
-import { collectFocusable, focusBoundary } from './focusScope';
+import { collectFocusable, focusBoundary, focusWithoutScroll } from './focusScope';
 import { interactionLayers } from '../components/interactionLayers';
 import { isImeKey } from '../../chat/state/compositionGuard';
 
@@ -36,7 +36,7 @@ export function useFocusScope(root: RefObject<HTMLElement | null>, active: boole
       document.removeEventListener('keydown', key);
       document.removeEventListener('focusin', focus);
       if (latest.current.restoreFocus !== false && previous?.isConnected && !previous.closest('[inert]')
-        && (node.contains(document.activeElement) || document.activeElement === document.body)) previous.focus({ preventScroll: true });
+        && (node.contains(document.activeElement) || document.activeElement === document.body)) focusWithoutScroll(previous);
     };
   }, [root, active]);
 }

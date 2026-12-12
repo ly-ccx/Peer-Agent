@@ -1,13 +1,19 @@
 .task-branch-lineage {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   min-width: 0;
-  padding-inline: 16px;
+  padding-inline: var(--space-4);
 }
 
 .task-branch-lineage-trigger {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  flex: 1 1 auto;
   max-width: 100%;
+  min-width: 0;
   min-height: var(--ui-control-height-compact);
   padding-inline: 6px;
   border: 0;
@@ -24,3 +30,29 @@
 .task-branch-lineage-ref { font-family: var(--font-mono); }
 .task-branch-lineage-isolation { flex: none; }
 .task-branch-lineage-isolation[data-separated='true']::before { content: '·'; margin-inline-end: 7px; }
+
+.task-origin-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-height: 22px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--ui-radius-control);
+  background: transparent;
+  color: var(--graphite-soft);
+  font-size: 11.5px;
+  line-height: 1;
+}
+
+.task-origin-jump:hover { background: var(--control-fill); }
+
+.task-origin-bar {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding-inline: var(--space-4);
+}
+
+.task-origin-bar .task-origin-jump { font-size: 12px; }

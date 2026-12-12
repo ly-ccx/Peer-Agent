@@ -90,24 +90,27 @@
 .pa-dropdown-up .pa-dropdown-caret {
   transform: rotate(180deg);
 }
-.pa-dropdown-item {
+.pa-dropdown-menu .pa-dropdown-item {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   width: 100%;
   min-height: 34px;
-  padding: var(--space-2) var(--space-2);
+  padding: 7px 10px;
   border: none;
-  border-radius: var(--ui-radius-row);
+  box-shadow: none;
+  border-radius: var(--ui-radius-chip);
   background: transparent;
   color: var(--graphite-base);
   text-align: left;
   font-size: 0.82rem;
   cursor: pointer;
 }
-.pa-dropdown-item:hover,
-.pa-dropdown-item.active {
-  background: var(--paper-hover);
+.pa-dropdown-menu .pa-dropdown-item:hover,
+.pa-dropdown-menu .pa-dropdown-item.active {
+  border: none;
+  box-shadow: none;
+  background: var(--menu-item-hover);
 }
 .pa-dropdown-item.selected {
   font-weight: 600;
@@ -124,9 +127,11 @@
 .pa-dropdown-item.danger {
   color: var(--state-danger);
 }
-.pa-dropdown-item.danger:hover,
-.pa-dropdown-item.danger.active {
-  background: var(--state-danger-soft);
+.pa-dropdown-menu .pa-dropdown-item.danger:hover,
+.pa-dropdown-menu .pa-dropdown-item.danger.active {
+  border: none;
+  box-shadow: none;
+  background: var(--menu-item-hover);
 }
 .pa-dropdown-item.danger .pa-dropdown-check {
   color: var(--state-danger);
@@ -179,14 +184,15 @@
   margin: 0 2px 6px;
   padding: 3px;
   border-radius: var(--ui-radius-control);
-  background: var(--chrome-sunken);
-  border: 1px solid transparent;
+  background: var(--segment-track);
+  border: none;
 }
 .pa-dropdown-tab {
   min-height: 24px;
   padding: 4px 8px;
-  border: 0;
-  border-radius: var(--ui-radius-control-compact);
+  border: none;
+  box-shadow: none;
+  border-radius: calc(var(--ui-radius-control) - 3px);
   background: transparent;
   color: var(--graphite-mute);
   font: inherit;
@@ -197,8 +203,10 @@
   color: var(--graphite-base);
 }
 .pa-dropdown-tab.is-active {
-  background: var(--paper-raised);
-  color: var(--graphite-base);
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
   font-weight: 600;
 }
 .pa-dropdown-list {

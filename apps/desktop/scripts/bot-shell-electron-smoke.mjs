@@ -28,11 +28,12 @@ import { checkBotCoordination } from './bot-coordination-checks.mjs';
 import { checkBotTaskWorkspace } from './bot-task-workspace-checks.mjs';
 import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
-import { openBotListSearch, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
+import { openBotListSearch, scrollToBotMessage, selectBotByName, wheelBotConversation } from './bot-reply-details-checks.mjs';
 import { auditReplyTrace, replyTraceHistory } from './bot-reply-trace-checks.mjs';
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
 import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
 import { checkFallbackVisionLayout } from './fallback-vision-layout-checks.mjs';
+import { checkConnectionCustomHeaders } from './connection-custom-headers-checks.mjs';
 import { checkBotComposerLayout } from './bot-composer-layout-checks.mjs';
 import { checkBotCompletionReview } from './bot-completion-review-checks.mjs';
 import { checkConversationTypography } from './bot-conversation-typography-checks.mjs';
@@ -57,7 +58,7 @@ import { CredentialHelperClient, createSubprocessCredentialTransport } from '@pe
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 import { seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
-import { metric } from './perf-project-agent.mjs';
+import { metric, observeNativeCatalog } from './bot-shell-metrics.mjs';
 import { createLlmConfigStore } from '../electron/main/llm-config-store.mjs';
 
 const source = fileURLToPath(new URL('../../..', import.meta.url));
@@ -333,10 +334,14 @@ let isolatedMain = readFileSync(main, 'utf8');
 // native capture geometry equal to that viewport in the isolated CI window;
 // the production window and the strict native-size assertion stay unchanged.
 const oversizedCiWindow = process.platform === 'darwin' && (process.env.CI === 'true' || workPanelAudit);
-if (oversizedCiWindow) {
+if (oversizedCiWindow || assertHidden) {
   const windowSeam = 'const mainWindow = new BrowserWindow({';
   assert.equal(isolatedMain.split(windowSeam).length, 2, 'exact production main window assembly seam required');
-  isolatedMain = isolatedMain.replace(windowSeam, `${windowSeam}\n    enableLargerThanScreen: true,`);
+  const windowOptions = [
+    ...(oversizedCiWindow ? ['enableLargerThanScreen: true,'] : []),
+    ...(assertHidden ? ['focusable: false,'] : []),
+  ];
+  isolatedMain = isolatedMain.replace(windowSeam, `${windowSeam}\n    ${windowOptions.join('\n    ')}`);
 }
 // Hidden Linux windows under Xvfb can receive compositor frames at 1 Hz
 // despite backgroundThrottling=false. Render L2 offscreen so the real wheel,
@@ -394,21 +399,7 @@ if (chatDetailsOnly && !replyDetailsOnly) {
   );
 }
 if (workSurfaces) observedService = instrumentHistoryReads(observedService);
-const timingSeams = [
-  ['function list(payload = {}) {', 'function list(payload = {}) { const rcListStart = performance.now();'],
-  ['return { ok: true, items: items.map(withAgentStatus) };', 'const result = { ok: true, items: items.map(withAgentStatus) }; globalThis.rcBotShellRecord(\'list\',{ count: result.items.length, durationMs: performance.now() - rcListStart }); return result;'],
-  ['return { ok: true, items: filtered.map(withAgentStatus) };', 'const result = { ok: true, items: filtered.map(withAgentStatus) }; globalThis.rcBotShellRecord(\'list\',{  count: result.items.length, durationMs: performance.now() - rcListStart }); return result;'],
-  ['function search(payload = {}) {', 'function search(payload = {}) { const rcStart = performance.now(); let rcStampMs = 0, rcIndexMs = 0;'],
-  ['res => ({ ok: true, items: Array.isArray(res?.items) ? res.items : [], hits: Array.isArray(res?.hits) ? res.hits : [] }),', 'res => { const result = { ok: true, items: Array.isArray(res?.items) ? res.items : [], hits: Array.isArray(res?.hits) ? res.hits : [] }; globalThis.rcBotShellRecord(\'search\', { totalMs: performance.now() - rcStart }); return result; },'],
-  ['let hits = [];', 'const rcProjectionMs = performance.now() - rcStart; let hits = [];'],
-  ["const token = typeof corpusStamp === 'function' ? String(corpusStamp(snapshot?.catalog) ?? '') : null;", "const rcStampStart = performance.now(); const token = typeof corpusStamp === 'function' ? String(corpusStamp(snapshot?.catalog) ?? '') : null; rcStampMs = performance.now() - rcStampStart; const rcIndexStart = performance.now();"],
-  ["hits = searchIndex.search(typeof payload?.query === 'string' ? payload.query : '');", "hits = searchIndex.search(typeof payload?.query === 'string' ? payload.query : ''); rcIndexMs = performance.now() - rcIndexStart;"],
-  ['return { ok: true, items, hits };', 'globalThis.rcBotShellRecord(\'search\',{  projectionMs: rcProjectionMs, stampMs: rcStampMs, indexMs: rcIndexMs, totalMs: performance.now() - rcStart }); return { ok: true, items, hits };'],
-];
-for (const [before, after] of timingSeams) {
-  assert.equal(observedService.split(before).length, 2, 'exact search observation seam required');
-  observedService = observedService.replace(before, after);
-}
+observedService = observeNativeCatalog(observedService);
 if (args.includes('--streaming')) {
   const submitSeam = 'async function submitInput(payload = {}) {';
   assert.equal(observedService.split(submitSeam).length, 2);
@@ -875,7 +866,9 @@ const fullSuites = [
   { id: 'archive-paging', run: async () => {
     if (!inspectNativeWindow) await page.bringToFront();
     await selectBotByName(page, path.basename(archiveBot.path));
-    await page.locator('.bot-thread').evaluate(node => { node.scrollTop = 0; });
+    // Wait for the archive's first page. Only a user gesture releases follow-latest.
+    await page.locator('.bot-thread[aria-busy="false"] #bot-msg-rc-message-9999').waitFor();
+    await wheelBotConversation(page, -30000);
     await scrollToBotMessage(page, page.locator('#bot-msg-rc-message-9900'));
     await page.locator('#bot-msg-rc-message-9900').waitFor();
     await page.locator('.bot-thread[aria-busy="false"]').waitFor();
@@ -905,7 +898,7 @@ const fullSuites = [
     assert.equal(await located.evaluate(node => getComputedStyle(node).outlineStyle), 'none');
     assert.equal(await located.evaluate(node => getComputedStyle(node).borderTopWidth), '0px');
     assert.equal(await located.evaluate(node => getComputedStyle(node).boxShadow), 'none');
-    await located.screenshot({ path: path.join(root, 'message-located-no-frame.png') });
+    await located.screenshot({ path: path.join(root, 'message-located-no-frame.png'), animations: 'disabled' });
     await page.locator('#bot-msg-rc-message-9500.is-anchored').waitFor({ state: 'detached' });
     await tracePaging('quoted old message located inside viewport with temporary fill and no outline');
     await page.getByRole('button', { name: '回到最新消息', exact: true }).click();
@@ -991,8 +984,14 @@ const fullSuites = [
     await page.locator(BOT_DETAIL_CLOSE).click();
     report.checks.push('Bot settings opens configuration directly');
     await page.locator('.bot-settings-button').click();
-    if (args.includes('--accessibility')) await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+    // The release packet (product-regression.mjs) captures through this mode: the connection
+    // header flow must run here too, or the release gate never sees it.
+    if (args.includes('--accessibility')) {
+      await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+      await checkConnectionCustomHeaders({ page, until, report, captureDirectory: root, providersFile: path.join(home, 'llm-providers.json') });
+    }
     assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '开发者', exact: true }).count(), 0);
+    assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '已归档与历史', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: '界面', exact: true }).count(), 0);
     await page.locator('.settings-nav').getByRole('button', { name: '设置', exact: true }).click();
     await page.locator('.bot-shell').waitFor();
@@ -1040,7 +1039,7 @@ async function runL1Smoke() {
   const streamBot = fixture.bots[2];
   await selectBotByName(page, path.basename(streamBot.path));
   const composer = page.locator('.bot-composer textarea');
-  await page.locator('.bot-composer button').filter({ hasText: 'Peer 内置引擎' }).first().waitFor();
+  await page.locator('.bot-composer button').filter({ hasText: 'Peer Core' }).first().waitFor();
   await composer.fill(STREAM_INPUT);
   await composer.press('Enter');
   await until(() => model.streaming(STREAM_INPUT), Boolean);
@@ -1090,8 +1089,8 @@ async function runL1Smoke() {
   const panel = page.locator('.bot-work-panel[data-work-panel-wide="false"][aria-hidden="false"]');
   await panel.locator(`[data-matter-row="${created.matterId}"]`).click();
   await page.locator('.matter-detail .matter-composer').waitFor();
-  await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'attached' });
-  await page.locator('.ws-matter').getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await page.locator('.bot-work-panel[data-matter-phase="detail"]').waitFor();
+  await page.locator('.bot-work-panel .matter-ledger-bar').getByRole('button', { name: '关闭面板', exact: true }).click();
   await composer.waitFor();
   report.checks.push('five seeded Bots and the built-in Global Bot, one incremental Rust reply, compact work panel opens the real Matter and restores the Bot composer');
 }
@@ -1099,7 +1098,15 @@ async function runL1Smoke() {
 try {
   app = await launchElectronTest({ args: [entry], env, cwd: isolation.launch.desktopDir, timeout: 30000 });
   child = app.process();
-  handle = owned.register({ process: child, close: () => app.close() });
+  handle = owned.register({ process: child, close: async () => {
+    // A dirty draft's beforeunload can leave Electron's close handshake pending.
+    // Bound it so the smoke still writes the failing assertion.
+    await Promise.race([
+      app.close(),
+      new Promise(resolve => setTimeout(resolve, 8000)),
+    ]);
+    if (child.exitCode == null && child.signalCode == null) child.kill('SIGTERM');
+  } });
   if (checkConsole) {
     const observeConsole = window => window.on('console', message => {
       if (message.type() === 'error') report.consoleErrors.push(message.text());
@@ -1116,6 +1123,13 @@ try {
   report.oversizedCiWindow = oversizedCiWindow;
   report.windowReadyMs = Date.now() - Date.parse(report.startedAt);
   page.setDefaultTimeout(15000);
+  // Dirty drafts arm beforeunload. Playwright's default accept rejects with
+  // "No dialog is showing" once Electron has already closed that dialog, and
+  // the rejection is uncaught. Owning the dialog keeps the smoke process alive.
+  page.on('dialog', dialog => {
+    const closing = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss();
+    void closing.catch(() => {});
+  });
   if (assertHidden || l1Smoke || replyDetailsAudit) {
     const observeErrors = window => window.on('pageerror', error => report.pageErrors.push(error.message));
     for (const window of app.windows()) observeErrors(window);
@@ -1291,6 +1305,7 @@ try {
   } else if (args.includes('--fallback-vision-only')) {
     await page.locator('.bot-settings-button').click();
     await checkFallbackVisionLayout({ page, until, report, captureDirectory: root });
+    await checkConnectionCustomHeaders({ page, until, report, captureDirectory: root, providersFile: path.join(home, 'llm-providers.json') });
   } else if (updaterOnly) {
     await checkBotShellUpdater({ page, app, emitUpdaterEvent, until, report, home,
       captureDirectory: artifactDirectory ?? root, visualAudit: updaterVisualAudit });
@@ -1313,7 +1328,6 @@ try {
   } else if (args.includes('--selection-quote-only')) {
     const unexpectedDialog = dialog => {
       report.pageErrors.push(`Unexpected ${dialog.type()} dialog during selection quote: ${dialog.message()}`);
-      void dialog.dismiss().catch(error => report.pageErrors.push(error.message));
     };
     page.on('dialog', unexpectedDialog);
     try {
@@ -1361,9 +1375,25 @@ try {
     if (args.includes('--diagnostics') && !diagnosticsOnly) await checkBotShellDiagnostics({ page, app, report, exportFile: diagnosticsFile, fixture, artifactDirectory });
   }
   if (inspectNativeWindow) {
-    report.finalNativeWindowState = await nativeWindow.evaluate(window => ({
-      visible: window.isVisible(), focused: window.isFocused(),
-    }));
+    // The startup handle can be collected during a long hidden scenario. Read the live window,
+    // and retry a collected evaluate so a long hidden run can still report visibility.
+    let lastError;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const currentWindow = await app.browserWindow(page);
+        report.finalNativeWindowState = await currentWindow.evaluate(window => ({
+          visible: window.isVisible(), focused: window.isFocused(),
+        }));
+        lastError = undefined;
+        break;
+      } catch (error) {
+        lastError = error;
+        const text = String(error?.message ?? error);
+        if (attempt === 2 || !text.includes('garbage collected')) throw error;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
+    if (lastError) throw lastError;
     assert.deepEqual(report.finalNativeWindowState, { visible: false, focused: false });
   }
   }

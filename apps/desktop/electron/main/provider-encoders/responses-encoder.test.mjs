@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { encodeOpenAIResponsesRequest } from './responses-encoder.mjs';
-import { DELEGATION_TOOL_SPECS, validateDelegationInput } from '../../../../../packages/runtime-node/src/project-agent/tool-specs.mjs';
+import { DELEGATION_TOOL_SPECS, validateDelegationInput } from '../host-runtime/project-agent/tool-specs.mjs';
 
 describe('OpenAI Responses request encoder (ADR 28)', () => {
   it('moves system messages into instructions and keeps the rest as input', () => {

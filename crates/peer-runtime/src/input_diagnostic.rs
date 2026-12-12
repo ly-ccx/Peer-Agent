@@ -6,12 +6,20 @@ use std::borrow::Cow;
 pub(crate) mod shell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Measure {
+    None,
+    Utf8Bytes { observed: usize, limit: usize },
+    Characters { observed: usize, limit: usize },
+    Items { observed: usize, limit: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputDiagnostic {
     pub code: &'static str,
     reason: &'static str,
-    field: &'static str,
+    field: Cow<'static, str>,
     message: &'static str,
-    bytes: Option<(usize, usize)>,
+    measure: Measure,
 }
 
 impl InputDiagnostic {
@@ -24,40 +32,76 @@ impl InputDiagnostic {
         Self {
             code,
             reason,
-            field,
+            field: Cow::Borrowed(field),
             message,
-            bytes: None,
+            measure: Measure::None,
         }
     }
 
-    pub(crate) fn with_bytes(mut self, observed: usize, limit: usize) -> Self {
-        self.bytes = Some((observed, limit));
+    pub(crate) fn with_field(mut self, field: impl Into<Cow<'static, str>>) -> Self {
+        self.field = field.into();
         self
     }
 
-    pub fn reason_code(self) -> &'static str {
+    pub(crate) fn with_bytes(mut self, observed: usize, limit: usize) -> Self {
+        self.measure = Measure::Utf8Bytes { observed, limit };
+        self
+    }
+
+    pub(crate) fn with_chars(mut self, observed: usize, limit: usize) -> Self {
+        self.measure = Measure::Characters { observed, limit };
+        self
+    }
+
+    pub(crate) fn with_items(mut self, observed: usize, limit: usize) -> Self {
+        self.measure = Measure::Items { observed, limit };
+        self
+    }
+
+    pub fn reason_code(&self) -> &'static str {
         self.reason
     }
 
-    pub fn message(self) -> Cow<'static, str> {
-        match self.bytes {
-            Some((observed, limit)) => Cow::Owned(format!(
+    pub fn message(&self) -> Cow<'static, str> {
+        match self.measure {
+            Measure::Utf8Bytes { observed, limit } => Cow::Owned(format!(
                 "`command` is {observed} trimmed UTF-8 bytes. The limit is {limit} bytes. {}",
                 self.message
             )),
-            None => Cow::Borrowed(self.message),
+            Measure::Characters { observed, limit } => Cow::Owned(format!(
+                "`{}` is {observed} characters after trimming. The limit is {limit} characters. {}",
+                self.field, self.message
+            )),
+            Measure::Items { observed, limit } => Cow::Owned(format!(
+                "`{}` has {observed} items. The limit is {limit}. {}",
+                self.field, self.message
+            )),
+            Measure::None => Cow::Borrowed(self.message),
         }
     }
 
-    pub fn tool_error(self) -> Value {
+    pub fn tool_error(&self) -> Value {
         let mut error = json!({
-            "code": self.code, "reasonCode": self.reason, "field": self.field,
+            "code": self.code, "reasonCode": self.reason, "field": self.field.as_ref(),
             "message": self.message(), "recoverable": true,
         });
-        if let Some((observed, limit)) = self.bytes {
-            error["observedBytes"] = json!(observed);
-            error["limitBytes"] = json!(limit);
-            error["unit"] = json!("trimmed UTF-8");
+        match self.measure {
+            Measure::None => {}
+            Measure::Utf8Bytes { observed, limit } => {
+                error["observedBytes"] = json!(observed);
+                error["limitBytes"] = json!(limit);
+                error["unit"] = json!("trimmed UTF-8");
+            }
+            Measure::Characters { observed, limit } => {
+                error["observedChars"] = json!(observed);
+                error["limitChars"] = json!(limit);
+                error["unit"] = json!("characters");
+            }
+            Measure::Items { observed, limit } => {
+                error["observedCount"] = json!(observed);
+                error["limitCount"] = json!(limit);
+                error["unit"] = json!("count");
+            }
         }
         error
     }
@@ -71,15 +115,15 @@ impl InputDiagnostic {
         shell::recorded(error).or_else(|| crate::providers::write_scope::recorded(error))
     }
 
-    pub(crate) fn matches_record(self, error: &Value) -> bool {
+    pub(crate) fn matches_record(&self, error: &Value) -> bool {
         error["code"] == self.code
             && error["reasonCode"] == self.reason
-            && error["field"] == self.field
+            && error["field"].as_str() == Some(self.field.as_ref())
     }
 
     /// Model-proposed invalid arguments are untrusted as a whole. The fixed
     /// preview retains the call pairing without keeping free-form input values.
-    pub(crate) fn arguments_preview(self) -> Value {
+    pub(crate) fn arguments_preview(&self) -> Value {
         json!({"inputOmitted": true})
     }
 }
@@ -93,7 +137,7 @@ const INVALID_ARGUMENTS: InputDiagnostic = InputDiagnostic::new(
 
 /// The regular Provider API preserves existing stable code matching. Hosts
 /// that can settle a pre-dispatch rejection also consume its typed diagnosis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrepareError {
     pub error: CapabilityError,
     pub input: Option<InputDiagnostic>,

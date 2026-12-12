@@ -1,5 +1,7 @@
-import type { ChannelLocalBudgetSnapshot } from "@peer-agent/protocol";
+import type { ChannelLocalBudgetSnapshot, LlmProviderConfigView, UnifiedUsageSnapshot, UsageQuotaChannel } from "@peer-agent/protocol";
 import type { LlmSubscriptionQuota, LlmSubscriptionQuotaWindow } from '@peer-agent/protocol';
+import { createI18n } from '@peer-agent/i18n';
+import { groupQuotaEntriesByChannel, presentQuotaChannel } from '../../project-agent/usage/groupQuotaEntriesByChannel.ts';
 
 const locale = (zh: boolean) => zh ? 'zh-CN' : 'en-US';
 export function usageNumber(value: number | undefined, zh: boolean, compact = false): string {
@@ -117,4 +119,21 @@ export function budgetSummary(snapshot: ChannelLocalBudgetSnapshot, zh: boolean)
 
 export function budgetReset(at: string, zone: string, zh: boolean): string {
   return new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en-US', { timeZone: zone, dateStyle: 'medium', timeStyle: 'short' }).format(new Date(at));
+}
+
+/** One provider tab reads the same quota channel card as the shortcut and the usage page. */
+export function describeQuotaChannel(channel: UsageQuotaChannel, zh: boolean, now = Date.now(), name?: string) {
+  const empty = { status: 'unavailable', freshness: 'unavailable' } as const;
+  const snapshot = {
+    schemaVersion: 1, observedAt: new Date(now).toISOString(), account: null,
+    l1: empty, l2: [], interruptions: [], l3: empty, l4: empty, quotaChannels: [channel],
+  } as UnifiedUsageSnapshot;
+  const card = groupQuotaEntriesByChannel([{
+    groupId: channel.channelId,
+    provider: { id: channel.channelId, name: name ?? channel.channelId, channelId: channel.channelId } as LlmProviderConfigView,
+    snapshot,
+  }], { now }).cards[0];
+  if (!card) return undefined;
+  const locale = zh ? 'zh-CN' : 'en';
+  return { card, view: presentQuotaChannel(card, createI18n(locale).t, locale, now, true) };
 }

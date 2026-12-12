@@ -79,6 +79,27 @@ struct LiveTestClient {
 }
 
 impl LiveTestClient {
+    async fn initialize(stream: DuplexStream) -> Self {
+        let (read, writer) = tokio::io::split(stream);
+        let mut client = Self {
+            reader: BufReader::new(read).lines(),
+            writer,
+            next_id: 1,
+            notifications: VecDeque::new(),
+        };
+        let init = client
+            .call(
+                "core.initialize",
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "client": { "name": "project-bot-live-test", "version": "0.1.0" },
+                }),
+            )
+            .await;
+        assert_eq!(init["protocolVersion"], PROTOCOL_VERSION);
+        client
+    }
+
     async fn send(&mut self, value: &Value) {
         let mut line = serde_json::to_vec(value).expect("serialize request");
         line.push(b'\n');
@@ -359,28 +380,12 @@ async fn spawn_live_server(
 ) -> (LiveTestClient, tokio::task::JoinHandle<std::io::Result<()>>) {
     let (client_stream, server_stream) = tokio::io::duplex(512 * 1024);
     let (server_read, server_write) = tokio::io::split(server_stream);
-    let (client_read, client_write) = tokio::io::split(client_stream);
     let shutdown = CancellationToken::new();
     let mut config = CoreServerConfig::new("0.1.0-test", data_home.to_path_buf());
     config.reverse_request_timeout = Duration::from_secs(5);
     config.model_loader = model_loader;
     let handle = tokio::spawn(serve_io(server_read, server_write, config, shutdown));
-    let mut client = LiveTestClient {
-        reader: BufReader::new(client_read).lines(),
-        writer: client_write,
-        next_id: 1,
-        notifications: VecDeque::new(),
-    };
-    let init = client
-        .call(
-            "core.initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "client": { "name": "project-bot-live-test", "version": "0.1.0" },
-            }),
-        )
-        .await;
-    assert_eq!(init["protocolVersion"], PROTOCOL_VERSION);
+    let client = LiveTestClient::initialize(client_stream).await;
     (client, handle)
 }
 
@@ -2311,6 +2316,14 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .unwrap();
     let claim = rstore.claims_for(&host_plan).unwrap().pop().unwrap();
     let claim_id = claim["claimId"].as_str().unwrap().to_owned();
+    // An open handle is a live writer. A dead reconciling row would be reaped.
+    rstore
+        .mark_handle(
+            &host_plan,
+            &json!({"handleId":"live-effect","toolCallId":"call-live","state":"active"}),
+            "2026-11-20T10:00:03.000Z",
+        )
+        .unwrap();
     let inspection = host
         .obligation_service()
         .inspect_async(&ws_id, Some(&conv_id), &[], std::slice::from_ref(&claim_id))
@@ -2327,10 +2340,8 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        foreign_parent["items"][0]["error"],
-        "host_reconciliation_required"
-    );
+    assert_eq!(foreign_parent["items"][0]["error"], "live_resource_holder");
+    assert_eq!(foreign_parent["items"][0]["claimId"], claim_id);
 
     struct ApproveWrite;
     impl PermissionInput for ApproveWrite {
@@ -2417,45 +2428,8 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         )
         .unwrap();
 
-    // 1. Request closure -> revoke
-    let req1 = client
-        .call(
-            "project.bot.requestClaimClosure",
-            json!({
-                "workspaceId": ws_id,
-                "sessionId": spawned.session_id,
-            }),
-        )
-        .await;
-    assert_eq!(req1["ok"], true, "requestClaimClosure failed: {req1}");
-    let grant1 = req1["grantId"].as_str().unwrap().to_owned();
-    client
-        .wait_for_notification(Duration::from_secs(3), "obligationGrants req1", |n| {
-            n["method"] == "project.bot.obligationGrants" && n["params"]["grantId"] == grant1
-        })
-        .await;
-
-    let rev = client
-        .call(
-            "project.bot.decideObligation",
-            json!({
-                "workspaceId": ws_id,
-                "grantId": grant1,
-                "decision": "revoke",
-            }),
-        )
-        .await;
-    assert_eq!(rev["ok"], true, "decideObligation revoke failed: {rev}");
-    client
-        .wait_for_notification(Duration::from_secs(3), "obligationGrants revoke", |n| {
-            n["method"] == "project.bot.obligationGrants"
-                && n["params"]["grantId"] == grant1
-                && n["params"]["decision"] == "revoke"
-        })
-        .await;
-
-    // 2. Review from the blocked reply -> confirm
-    let req2 = client
+    // Host issues closure for settled legacy claims without a user_panel card.
+    let req = client
         .call(
             "project.bot.requestClaimClosure",
             json!({
@@ -2464,39 +2438,16 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
             }),
         )
         .await;
-    assert_eq!(
-        req2["ok"], true,
-        "second requestClaimClosure failed: {req2}"
+    assert_eq!(req["ok"], true, "requestClaimClosure failed: {req}");
+    assert_eq!(req["status"], "released", "{req}");
+    assert!(
+        req["releasedCount"].as_u64().unwrap_or(0) >= 1,
+        "expected host-issued release: {req}"
     );
-    let grant2 = req2["grantId"].as_str().unwrap().to_owned();
-    assert_eq!(
-        rstore.claim(&claim_id).unwrap().unwrap()["state"],
-        "reconciling"
-    );
-
-    let conf = client
-        .call(
-            "project.bot.decideObligation",
-            json!({
-                "workspaceId": ws_id,
-                "grantId": grant2,
-                "decision": "confirm",
-            }),
-        )
-        .await;
-    assert_eq!(conf["ok"], true, "decideObligation confirm failed: {conf}");
-    assert_eq!(conf["items"][0]["result"], "applied", "{conf}");
     assert_eq!(
         rstore.claim(&claim_id).unwrap().unwrap()["state"],
         "released"
     );
-    client
-        .wait_for_notification(Duration::from_secs(3), "obligationGrants confirm", |n| {
-            n["method"] == "project.bot.obligationGrants"
-                && n["params"]["grantId"] == grant2
-                && n["params"]["decision"] == "confirm"
-        })
-        .await;
 
     client.shutdown(handle).await;
     let mut turn = runtime
@@ -2510,6 +2461,162 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         fs::read_to_string(ws_dir.join("verified-write.txt")).unwrap(),
         "recovered"
     );
+}
+
+#[tokio::test]
+async fn legacy_claim_closure_survives_missing_session_index() {
+    // Production still holds unproven reconciling claims after cancelled Plans
+    // drop out of the session index. Desktop review must open the Plan file.
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let ws_dir = temp.path().join("ws-legacy-index");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+    init_committed_task_repo(&ws_dir);
+
+    let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
+        .unwrap();
+    let (entry, prof) = host
+        .bind_workspace(&ws_dir, Some("Legacy Index Bot"))
+        .unwrap();
+    let ws_id = entry.workspace_id;
+    let conv_id = prof.agent_conversation_id.unwrap();
+    let policies = PolicyStore::new(&home);
+    let at = "2026-11-20T10:00:00.000Z";
+    policies
+        .initialize(LocalAccessLevel::AskBeforeLocal, at, None)
+        .unwrap();
+    policies.read_or_register(&ws_id, at).unwrap();
+    host.ensure_lease(&ws_id).unwrap();
+    host.submit_user_input(&ws_id, "in-index", "Recover missing index", None)
+        .unwrap();
+    host.inputs()
+        .consume(&ws_id, &conv_id, host.conversations(), true)
+        .unwrap();
+
+    let spawned = host
+        .supervisor()
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: ws_id.clone(),
+                workspace_path: ws_dir.clone(),
+                parent_conversation_id: conv_id.clone(),
+                anchor_message_ids: vec![input_message_id("in-index").unwrap()],
+                input_id: "in-index".into(),
+                surface: "desktop".into(),
+                title: "Missing Index Closure".into(),
+                brief: "Close after index drop".into(),
+                kind: "code".into(),
+                read_only: false,
+                resource_tags: Vec::new(),
+                required_capabilities: vec!["local.file.write".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: Some("c1".into()),
+                    kind: "file-exists".into(),
+                    description: "ok".into(),
+                    command: None,
+                    path: Some("Cargo.toml".into()),
+                    expect: None,
+                }],
+                priority: "normal".into(),
+                depends_on: vec![],
+                supersedes: None,
+                objective_id: None,
+                isolation: "none".into(),
+                target_repo: None,
+                base_ref: None,
+                runtime_spec: None,
+                worker_model_selection: json!({}),
+            },
+            true,
+        )
+        .unwrap();
+    host.supervisor()
+        .control_session(&ws_id, &spawned.session_id, "cancel", "stop", true)
+        .unwrap();
+    let plan = host
+        .supervisor()
+        .find_plan_by_session(&ws_id, &spawned.session_id)
+        .unwrap();
+    let host_plan = host_resource_plan_from_plan(&plan).unwrap();
+    let unproven = format!("unproven:{ws_id}");
+    let mut rstore = ExecutionResourceStore::initialize(&home, None).unwrap();
+    rstore
+        .reserve(
+            &host_plan,
+            ResourceReservation {
+                host_epoch: &unproven,
+                scopes: &[],
+                record_conflict: false,
+            },
+            "2026-11-20T10:00:00.000Z",
+        )
+        .unwrap();
+    rstore
+        .activate(&host_plan, &unproven, "2026-11-20T10:00:01.000Z")
+        .unwrap();
+    rstore
+        .protect(
+            &host_plan,
+            Some(&unproven),
+            None,
+            "reconciling",
+            &[],
+            "2026-11-20T10:00:02.000Z",
+        )
+        .unwrap();
+    let claim_id = rstore.claims_for(&host_plan).unwrap().pop().unwrap()["claimId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let plan_id = plan["planId"].as_str().unwrap().to_owned();
+    assert!(
+        host.supervisor()
+            .list_workspace_plans(&ws_id)
+            .iter()
+            .any(|row| row["planId"] == plan_id)
+    );
+    // Drop the session index entry while keeping the Plan file on disk.
+    fs::write(home.join("goal-plans/index.jsonl"), "{}\n").unwrap();
+    assert!(
+        !host
+            .supervisor()
+            .list_workspace_plans(&ws_id)
+            .iter()
+            .any(|row| row["planId"] == plan_id)
+    );
+    assert!(host.supervisor().read_plan(&plan_id).is_ok());
+
+    host.release_all_leases();
+    drop(host);
+
+    let (mut client, handle) = spawn_live_server(&home, None).await;
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({ "enabled": true, "heartbeatIntervalMs": 60 }),
+        )
+        .await;
+    let req = client
+        .call(
+            "project.bot.requestClaimClosure",
+            json!({ "workspaceId": ws_id, "claimId": claim_id }),
+        )
+        .await;
+    assert_eq!(
+        req["ok"], true,
+        "request without session index failed: {req}"
+    );
+    assert_eq!(req["status"], "released", "{req}");
+    assert_eq!(
+        ExecutionResourceStore::open_existing(&home)
+            .unwrap()
+            .claim(&claim_id)
+            .unwrap()
+            .unwrap()["state"],
+        "released"
+    );
+    client.shutdown(handle).await;
 }
 
 #[tokio::test]
@@ -4199,11 +4306,18 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
                 .unwrap()
         })
         .collect();
-    assert!(
-        systems
-            .iter()
-            .all(|system| system.as_bytes() == systems[0].as_bytes())
-    );
+    // ADR 145 shares the whole cache prefix. ADR 160 admits creation only
+    // on main chat, as the first command in the final control syntax source.
+    let syntax = "\n\nAvailable control syntax includes ";
+    let (base, direct) = systems[0].rsplit_once(syntax).unwrap();
+    let scoped = direct.strip_prefix("peer matter create --json, ").unwrap();
+    assert!(scoped.starts_with("peer matter ask --json, "));
+    assert!(!scoped.contains("peer matter create") && !scoped.contains("peer matter answer"));
+    for system in &systems[1..] {
+        let (prefix, commands) = system.rsplit_once(syntax).unwrap();
+        assert_eq!(prefix.as_bytes(), base.as_bytes());
+        assert_eq!(commands.as_bytes(), scoped.as_bytes());
+    }
     assert!(systems[0].contains("Shared handbook topic"));
     let requests: Vec<_> = rows.iter().map(Value::to_string).collect();
     assert!(requests.iter().all(|request| {
@@ -4406,16 +4520,22 @@ async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() 
 
 #[tokio::test]
 async fn adr145_direct_approval_waits_for_desktop_decision_and_stays_out_of_work_cards() {
-    check_adr145_desktop_direct_approval("approve", "approved", false).await;
+    check_adr145_desktop_direct_approval("approve", Some("once"), "approved", false).await;
+}
+
+#[tokio::test]
+async fn adr145_direct_approval_accepts_reject_with_null_duration_without_writing() {
+    check_adr145_desktop_direct_approval("reject", None, "denied", false).await;
 }
 
 #[tokio::test]
 async fn adr145_legacy_desktop_bot_denial_does_not_dispatch_the_write() {
-    check_adr145_desktop_direct_approval("deny", "denied", true).await;
+    check_adr145_desktop_direct_approval("deny", Some("once"), "denied", true).await;
 }
 
 async fn check_adr145_desktop_direct_approval(
     decision: &'static str,
+    duration: Option<&str>,
     expected_state: &str,
     legacy_bot: bool,
 ) {
@@ -4568,9 +4688,21 @@ async fn check_adr145_desktop_direct_approval(
         work["sessions"].as_array().is_some_and(Vec::is_empty),
         "{work}"
     );
+    for (invalid, code) in [
+        ("always", "INVALID_APPROVAL_DURATION"),
+        ("denied", "INVALID_APPROVAL_DURATION"),
+        ("task", "INVALID_INPUT"),
+    ] {
+        let refused = client.call("project.bot.decideApproval",json!({
+            "workspaceId":workspace,"approvalId":approval_id,"decision":"approve","duration":invalid
+        })).await;
+        assert_eq!(refused["code"], code, "{refused}");
+        assert!(!checkout.join("direct.txt").exists());
+    }
     let receipt = client.call("project.bot.decideApproval", json!({
-        "workspaceId":workspace,"approvalId":approval_id,"decision":decision,"duration":"once",
+        "workspaceId":workspace,"approvalId":approval_id,"decision":decision,"duration":duration,
     })).await;
+    assert_eq!(receipt["ok"], true, "{receipt}");
     assert_eq!(receipt["approval"]["state"], expected_state, "{receipt}");
     assert!(receipt["approval"]["planId"].is_null() && receipt["approval"]["sessionId"].is_null());
 
@@ -5144,6 +5276,8 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
 
 #[path = "project_bot_live/matter_dossier.rs"]
 mod matter_dossier;
+#[path = "project_bot_live/security.rs"]
+mod security;
 
 #[path = "project_bot_live/persistent_workspace.rs"]
 mod persistent_workspace;
@@ -5326,3 +5460,97 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
     .expect("next prompt must cold-start and load the persisted external session");
     client.shutdown(handle).await;
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let ws_dir = temp.path().join("ws-obligation");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+    init_committed_task_repo(&ws_dir);
+
+    let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
+        .unwrap();
+    let (entry, prof) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
+    let ws_id = entry.workspace_id;
+    let conv_id = prof.agent_conversation_id.unwrap();
+    let policies = PolicyStore::new(&home);
+    let at = "2026-11-20T10:00:00.000Z";
+    policies
+        .initialize(LocalAccessLevel::AskBeforeLocal, at, None)
+        .unwrap();
+    policies.read_or_register(&ws_id, at).unwrap();
+    host.ensure_lease(&ws_id).unwrap();
+    host.submit_user_input(&ws_id, "in-o1", "Run write task", None)
+        .unwrap();
+    host.inputs()
+        .consume(&ws_id, &conv_id, host.conversations(), true)
+        .unwrap();
+
+    let spawned = host
+        .supervisor()
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: ws_id.clone(),
+                workspace_path: ws_dir.clone(),
+                parent_conversation_id: conv_id.clone(),
+                anchor_message_ids: vec![input_message_id("in-o1").unwrap()],
+                input_id: "in-o1".into(),
+                surface: "desktop".into(),
+                title: "Obligation Test".into(),
+                brief: "Check close claim".into(),
+                kind: "code".into(),
+                read_only: false,
+                resource_tags: Vec::new(),
+                required_capabilities: vec!["local.file.write".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: Some("c1".into()),
+                    kind: "file-exists".into(),
+                    description: "ok".into(),
+                    command: None,
+                    path: Some("Cargo.toml".into()),
+                    expect: None,
+                }],
+                priority: "normal".into(),
+                depends_on: vec![],
+                supersedes: None,
+                objective_id: None,
+                isolation: "worktree".into(),
+                target_repo: None,
+                base_ref: None,
+                runtime_spec: None,
+                worker_model_selection: json!({}),
+            },
+            true,
+        )
+        .unwrap();
+
+    let plan = host.supervisor().read_plan(&spawned.plan_id).unwrap();
+    let receipt = host.supervisor().fixture_abandoned_worker(&plan).await;
+    assert_eq!(receipt["fenced"], true);
+    assert!(receipt["stopProofRef"].is_string());
+    host.release_all_leases();
+    drop(host);
+    let (mut client, handle) = spawn_live_server(&home, None).await;
+    client
+        .call("project.bot.hostConfigure", json!({"enabled":true}))
+        .await;
+    let result = client
+        .call(
+            "project.bot.requestClaimClosure",
+            json!({"workspaceId":ws_id,"sessionId":spawned.session_id}),
+        )
+        .await;
+    assert_eq!(result["ok"], true, "{result}");
+    let worker = &result["worker"];
+    assert_eq!(worker["fenced"], false);
+    assert_eq!(worker["disposition"], "abandoned");
+    assert_eq!(worker["stopProofRef"], receipt["stopProofRef"]);
+    assert_eq!(worker["generation"], receipt["generation"]);
+    client.shutdown(handle).await;
+}
+
+#[path = "project_bot_live/handoff_card.rs"]
+mod handoff_card;

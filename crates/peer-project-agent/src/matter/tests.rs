@@ -87,7 +87,19 @@ async fn incomplete_matter_run_wakes_replay_after_restart_without_a_false_receip
         };
         let turn = report.unwrap().last_turn.unwrap();
         assert!(receipts(&host).is_empty(), "{kind}: {:?}", turn.end);
-        assert_eq!(service.wake_events(scope).unwrap(), events);
+        if interrupted {
+            assert_eq!(service.wake_events(scope).unwrap(), events);
+        } else {
+            // Failed matter wakes enter 15s backoff instead of spinning immediately,
+            // while remaining pending (no false receipt) until due again.
+            assert!(service.wake_events(scope).unwrap().is_empty());
+            let now_ms = crate::parse_iso_ms(&crate::now_iso()).unwrap_or(0);
+            let due_later = service.wake_events_at(scope, now_ms + 20_000).unwrap();
+            assert_eq!(due_later.len(), 1);
+            assert_eq!(due_later[0]["eventId"], *event_id);
+            assert_eq!(due_later[0]["payload"]["wakeRetry"]["attempts"], 1);
+            assert_eq!(due_later[0]["payload"]["wakeRetry"]["status"], "backoff");
+        }
         assert!(turn.has_pending_matter_wake());
         assert_eq!(
             turn.end,
@@ -101,6 +113,26 @@ async fn incomplete_matter_run_wakes_replay_after_restart_without_a_false_receip
         );
         host.release_all_leases();
         drop(host);
+
+        if !interrupted {
+            // Fast-forward past the 15s backoff window so the restarted host can replay immediately.
+            let db_path = home.path().join(peer_store::matter::MATTER_DATABASE);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM matter_outbox WHERE kind='wake_matter_thread' AND state='pending'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut payload: Value = serde_json::from_str(&raw).unwrap();
+            payload["wakeRetry"]["nextAttemptMs"] = json!(1);
+            conn.execute(
+                "UPDATE matter_outbox SET payload_json=?1 WHERE kind='wake_matter_thread' AND state='pending'",
+                rusqlite::params![payload.to_string()],
+            )
+            .unwrap();
+        }
 
         let restarted = NativeProjectHost::new(home.path(), "after-restart", Some(1)).unwrap();
         let server = start_mock_server(vec![Box::new(move |request| {
@@ -648,6 +680,7 @@ fn project_worker_runtime_projection_excludes_all_matter_writes() {
         "update_matter",
         "comment_matter",
         "dispatch_matter_run",
+        "cancel_empty_draft_matter",
     ] {
         assert!(worker.capability(name).is_none());
         assert!(
@@ -657,4 +690,634 @@ fn project_worker_runtime_projection_excludes_all_matter_writes() {
         );
         assert!(bot.capability(name).is_some());
     }
+}
+
+fn bot_turn(scope: &str) -> crate::provider::TurnExecutionState {
+    crate::provider::TurnExecutionState {
+        workspace_id: scope.into(),
+        conversation_id: "conversation-1".into(),
+        turn_id: "turn-1".into(),
+        matter: tools::TurnMatterAuthorization {
+            source: Some("input-1".into()),
+            can_create: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn create_brief_args(title: &str, goal: &str) -> Value {
+    json!({"brief":{"title":title,"goal":goal,"doneMeans":[{"id":"old","text":"Old files remain readable"}]}})
+}
+
+#[test]
+fn main_bot_reuses_an_active_matter_with_the_same_title_and_goal() {
+    let home = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let supervisor = SessionSupervisor::new(home.path(), None);
+    let scope = "matter-dedup";
+    let mut state = bot_turn(scope);
+    let first = service
+        .execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.create_matter",
+            "create-1",
+            &create_brief_args("Preserve project settings", "Fix restart persistence"),
+        )
+        .unwrap();
+    let second = service
+        .execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.create_matter",
+            "create-2",
+            &create_brief_args(
+                "  Preserve   Project Settings ",
+                "fix   restart persistence",
+            ),
+        )
+        .unwrap();
+    assert_eq!(second["deduplicated"], true);
+    assert_eq!(second["matterId"], first["matterId"]);
+    assert_eq!(
+        service.list(scope, &ListPage::default()).unwrap()["active"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(matches!(
+        service.execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.create_matter",
+            "create-3",
+            &create_brief_args("A different dossier", "Another goal"),
+        ),
+        Err(MatterError::Rejected("MATTER_TARGET_FROZEN"))
+    ));
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    assert_eq!(listed["active"][0]["runCount"], 0);
+    assert!(listed["active"][0]["latestRunHostStatus"].is_null());
+    assert_eq!(listed["active"][0]["pendingDecision"], false);
+}
+
+#[test]
+fn main_bot_can_cancel_only_a_never_started_empty_draft() {
+    let home = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let supervisor = SessionSupervisor::new(home.path(), None);
+    let scope = "matter-empty-cancel";
+    let mut state = bot_turn(scope);
+    let created = service
+        .execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.create_matter",
+            "create",
+            &create_brief_args("Empty draft", "Nothing has started"),
+        )
+        .unwrap();
+    let id = created["matterId"].as_str().unwrap();
+    let user = Operation {
+        scope,
+        id: "user-cancel",
+        actor: Actor::User,
+        memory_refs: &[],
+    };
+    assert!(matches!(
+        service.cancel_empty_draft(&user, id, "users use cancel"),
+        Err(MatterError::Rejected("MATTER_CANCEL_REQUIRES_USER"))
+    ));
+    let cancelled = service
+        .execute_tool(
+            &supervisor,
+            &mut state,
+            "local.matter.cancel_empty_draft_matter",
+            "cleanup",
+            &json!({"matterId": id, "reason": "duplicate empty draft"}),
+        )
+        .unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["matterId"], id);
+    let matter = service.get(scope, id, &DetailPage::default()).unwrap();
+    assert_eq!(matter["matter"]["status"], "cancelled");
+    assert_eq!(matter["matter"]["cancelReason"], "duplicate empty draft");
+    assert!(
+        matter["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|activity| activity["kind"] == "cancelled"
+                && activity["body"] == "duplicate empty draft")
+    );
+
+    let mut started = bot_turn("matter-started-cancel");
+    let scope = "matter-started-cancel";
+    let created = service
+        .execute_tool(
+            &supervisor,
+            &mut started,
+            "local.matter.create_matter",
+            "create",
+            &create_brief_args("Started work", "A run already exists"),
+        )
+        .unwrap();
+    let started_id = created["matterId"].as_str().unwrap();
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                started_id,
+                "run-id",
+                0,
+                &json!({
+                    "sessionId":"run-id","followUpEpoch":0,"executionMode":"write","role":"worker",
+                    "state":"settled","hostStatus":"result_ready","briefRevision":1,
+                }),
+            )
+        })
+        .unwrap();
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    assert_eq!(listed["active"][0]["runCount"], 1);
+    assert_eq!(listed["active"][0]["latestRunHostStatus"], "result_ready");
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                started_id,
+                "run-claimed",
+                1,
+                &json!({
+                    "sessionId":"run-claimed","followUpEpoch":1,"executionMode":"write","role":"worker",
+                    "state":"settled","briefRevision":1,
+                }),
+            )
+        })
+        .unwrap();
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    assert_eq!(listed["active"][0]["runCount"], 2);
+    assert!(listed["active"][0]["latestRunHostStatus"].is_null());
+    assert!(matches!(
+        service.execute_tool(
+            &supervisor,
+            &mut started,
+            "local.matter.cancel_empty_draft_matter",
+            "cleanup",
+            &json!({"matterId": started_id, "reason": "should stay with the user"}),
+        ),
+        Err(MatterError::Rejected("MATTER_CANCEL_REQUIRES_USER"))
+    ));
+    assert_eq!(
+        service
+            .get(scope, started_id, &DetailPage::default())
+            .unwrap()["matter"]["status"],
+        "pending"
+    );
+}
+
+#[test]
+fn lifecycle_projection_and_long_report_page_without_loss() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let host = crate::NativeProjectHost::new(home.path(), "lifecycle", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    let created = service
+        .create_user(&entry.workspace_id, "create-life", brief())
+        .unwrap();
+    let id = created.receipt["matterId"].as_str().unwrap();
+    let listed = service
+        .list(&entry.workspace_id, &ListPage::default())
+        .unwrap();
+    assert_eq!(listed["active"][0]["lifecycleState"], "queued");
+    let detail = service
+        .get(&entry.workspace_id, id, &DetailPage::default())
+        .unwrap();
+    assert_eq!(detail["matter"]["lifecycleState"], "queued");
+    assert!(detail["matter"].get("waitingOn").is_none());
+
+    let text = "测".repeat(10_000);
+    assert!(super::spec_files::validate_artifact_text(&text, "instruction").is_ok());
+    let files = peer_store::MatterFiles::new(home.path());
+    let report = files.write_run_report(id, "run-1", 1, &text).unwrap();
+    assert_eq!(report.relative_path, "runs/run-1/report.md");
+    let mut rebuilt = String::new();
+    let mut offset = 0;
+    loop {
+        let (page, total, truncated) = super::page_report(&text, offset, 1_000);
+        rebuilt.push_str(&page);
+        offset += page.chars().count() as u64;
+        if !truncated {
+            assert_eq!(total, 10_000);
+            break;
+        }
+    }
+    assert_eq!(rebuilt, text);
+    let over = "a".repeat(peer_store::MAX_MATTER_ARTIFACT_BYTES as usize + 1);
+    assert!(matches!(
+        super::spec_files::validate_artifact_text(&over, "instruction"),
+        Err(MatterError::ArtifactTooLarge {
+            field: "instruction",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn record_worker_delivery_registers_report_and_diff_sha256() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let host = crate::NativeProjectHost::new(home.path(), "artifacts", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    let created = service
+        .create_user(&entry.workspace_id, "create-art", brief())
+        .unwrap();
+    let id = created.receipt["matterId"].as_str().unwrap();
+    let output = "Checks passed\n第二行\n";
+    let mut plan = json!({
+        "workspaceId": entry.workspace_id,
+        "delegationOrigin": {"matterId": id, "sessionId": "run-1"}
+    });
+    super::record_worker_delivery(home.path(), &mut plan, output);
+    assert!(plan["delegationOrigin"].get("reportError").is_none());
+    assert!(
+        plan["delegationOrigin"]
+            .get("reportRegisterError")
+            .is_none()
+    );
+    assert!(plan["delegationOrigin"].get("diffError").is_none());
+    assert!(plan["delegationOrigin"].get("diffRegisterError").is_none());
+    let artifacts = peer_store::matter::MatterStore::new(home.path())
+        .latest_matter_artifacts(&entry.workspace_id, id)
+        .unwrap();
+    let report = artifacts.iter().find(|row| row.kind == "report").unwrap();
+    let diff = artifacts.iter().find(|row| row.kind == "diff").unwrap();
+    let root = home.path().join("project-runtime").join("matters").join(id);
+    let report_bytes = std::fs::read(join_relative(&root, &report.relative_path)).unwrap();
+    let diff_bytes = std::fs::read(join_relative(&root, &diff.relative_path)).unwrap();
+    assert_eq!(report.sha256, crate::sha256_hex(&report_bytes));
+    assert_eq!(diff.sha256, crate::sha256_hex(&diff_bytes));
+    assert_eq!(report.run_id, "run-1");
+    assert_eq!(diff.run_id, "run-1");
+    assert_eq!(report.relative_path, "runs/run-1/report.md");
+    assert_eq!(diff.relative_path, "runs/run-1/diff.json");
+    assert_eq!(report.bytes, report_bytes.len() as i64);
+    assert_eq!(diff.bytes, diff_bytes.len() as i64);
+    assert_eq!(report_bytes, output.as_bytes());
+}
+
+#[test]
+fn blank_cancel_archives_drafts_failed_runs_and_active_work() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let host = crate::NativeProjectHost::new(home.path(), "cancel-blank", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    let scope = entry.workspace_id.as_str();
+    let open = |operation: &str| {
+        let created = service.create_user(scope, operation, brief()).unwrap();
+        (
+            created.receipt["matterId"].as_str().unwrap().to_owned(),
+            created.receipt["revision"].as_u64().unwrap(),
+            created.receipt["briefRevision"].as_u64().unwrap(),
+        )
+    };
+    let (draft_id, draft_revision, draft_brief) = open("create-draft");
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    assert_eq!(listed["active"][0]["lifecycleState"], "queued");
+    assert_eq!(listed["active"][0]["runCount"], 0);
+    let cancelled = service
+        .cancel(
+            scope,
+            "cancel-draft",
+            &draft_id,
+            versions(draft_revision, draft_brief),
+            "   ",
+        )
+        .unwrap();
+    assert_eq!(cancelled.receipt["status"], "cancelled");
+    assert_eq!(
+        service
+            .get(scope, &draft_id, &DetailPage::default())
+            .unwrap()["matter"]["cancelReason"],
+        "用户手动取消"
+    );
+
+    let (failed_id, failed_revision, failed_brief) = open("create-failed");
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                &failed_id,
+                "run-failed",
+                0,
+                &json!({
+                    "sessionId":"run-failed","followUpEpoch":0,"executionMode":"write","role":"worker",
+                    "state":"settled","hostStatus":"failed","briefRevision":1,
+                }),
+            )
+        })
+        .unwrap();
+    let failed = service
+        .get(scope, &failed_id, &DetailPage::default())
+        .unwrap();
+    assert_eq!(failed["matter"]["lifecycleState"], "waiting_input");
+    assert_ne!(failed["matter"]["lifecycleState"], "working");
+    assert!(failed["matter"].get("waitingOn").is_none());
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    let row = listed["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["matterId"] == failed_id)
+        .unwrap();
+    assert_eq!(row["lifecycleState"], "waiting_input");
+    assert_eq!(row["latestRunHostStatus"], "failed");
+    assert_eq!(row["runCount"], 1);
+    let cancelled = service
+        .cancel(
+            scope,
+            "cancel-failed",
+            &failed_id,
+            versions(failed_revision, failed_brief),
+            "",
+        )
+        .unwrap();
+    assert_eq!(cancelled.receipt["status"], "cancelled");
+
+    let (active_id, active_revision, active_brief) = open("create-active");
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                &active_id,
+                "run-live",
+                0,
+                &json!({
+                    "sessionId":"run-live","followUpEpoch":0,"executionMode":"write","role":"worker",
+                    "state":"running","hostStatus":"running","briefRevision":1,
+                }),
+            )
+        })
+        .unwrap();
+    let active = service
+        .get(scope, &active_id, &DetailPage::default())
+        .unwrap();
+    assert_eq!(active["matter"]["lifecycleState"], "working");
+    let cancelled = service
+        .cancel(
+            scope,
+            "cancel-active",
+            &active_id,
+            versions(active_revision, active_brief),
+            "Cancelled by user",
+        )
+        .unwrap();
+    assert_ne!(cancelled.receipt["status"], "cancelled");
+    let settling = service
+        .get(scope, &active_id, &DetailPage::default())
+        .unwrap();
+    assert_eq!(settling["matter"]["cancelReason"], "Cancelled by user");
+    assert_eq!(settling["matter"]["cancelSettling"], true);
+
+    let supervisor = SessionSupervisor::new(home.path(), None);
+    let (force_id, force_revision, force_brief) = open("create-force");
+    let forced = service
+        .close_user(
+            &supervisor,
+            scope,
+            "force-blank",
+            &force_id,
+            versions(force_revision, force_brief),
+            CloseInput {
+                summary: None,
+                force: true,
+                force_reason: Some("  ".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(forced.receipt["status"], "cancelled");
+    assert_eq!(
+        service
+            .get(scope, &force_id, &DetailPage::default())
+            .unwrap()["matter"]["cancelReason"],
+        "用户手动结案"
+    );
+}
+
+#[test]
+fn blank_worker_output_is_not_a_report_and_real_delivery_settles() {
+    let home = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let host = crate::NativeProjectHost::new(home.path(), "delivery-gap", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+    let created = service
+        .create_user(&entry.workspace_id, "create-gap", brief())
+        .unwrap();
+    let id = created.receipt["matterId"].as_str().unwrap();
+    let mut plan = json!({
+        "workspaceId": entry.workspace_id,
+        "delegationOrigin": {"matterId": id, "sessionId": "run-gap"}
+    });
+    super::record_worker_delivery(home.path(), &mut plan, " \n");
+    assert!(plan["delegationOrigin"].get("reportPath").is_none());
+    let missing = super::spec_files::ensure_matter_delivery(home.path(), &plan, " ").unwrap_err();
+    assert!(missing.contains("artifact_invalid: missing_delivery_report"));
+    let ready = super::spec_files::ensure_matter_delivery(home.path(), &plan, "Checks passed\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready, "Checks passed\n");
+    plan["delegationOrigin"]["diffSummary"] = json!({"filesChanged": 2});
+    assert!(super::spec_files::ensure_matter_delivery(home.path(), &plan, "").is_err());
+    let files = peer_store::MatterFiles::new(home.path());
+    files
+        .write_run_report(id, "run-gap", 1, "Already delivered.\n")
+        .unwrap();
+    plan["delegationOrigin"]["reportPath"] = json!("runs/run-gap/report.md");
+    let kept = super::spec_files::ensure_matter_delivery(home.path(), &plan, "")
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept, "Already delivered.\n");
+    let written = files.write_spec(id, 1, "full specification\n").unwrap();
+    let absolute = files.managed_path(id, "spec.md").unwrap();
+    let brief = super::spec_files::specification_brief(
+        "Do the work.",
+        &written.relative_path,
+        &written.sha256,
+        Some(&absolute),
+    );
+    assert!(brief.contains("Authoritative specification: spec.md"));
+    assert!(brief.contains(&absolute.display().to_string()));
+    assert!(brief.contains("does not copy it into the worktree"));
+    assert!(!checkout.path().join("spec.md").exists());
+}
+
+#[test]
+fn legacy_result_ready_run_projects_verification_failed_and_syncs_write_side() {
+    let home = tempfile::tempdir().unwrap();
+    let scope = "matter-vf-projection";
+    let service = MatterService::new(home.path());
+    let supervisor = crate::SessionSupervisor::new(home.path(), None);
+
+    let failed_matter = service
+        .create_user(scope, "create-vf-failed", brief())
+        .unwrap();
+    let failed_id = failed_matter.receipt["matterId"].as_str().unwrap();
+    let passed_matter = service
+        .create_user(scope, "create-vf-passed", brief())
+        .unwrap();
+    let passed_id = passed_matter.receipt["matterId"].as_str().unwrap();
+
+    // Seed on-disk goal plans matching real GoalStore snapshots.
+    let failed_plan = json!({
+        "planId": "plan-legacy-vf",
+        "title": "Run 5 verification failed",
+        "status": "completed",
+        "updatedAt": "2026-12-10T01:00:00Z",
+        "delegationOrigin": {
+            "workspaceId": scope,
+            "matterId": failed_id,
+            "sessionId": "sess-legacy-vf",
+            "followUpEpoch": 0,
+            "phase": "completed",
+            "independentVerifier": "failed"
+        },
+        "verificationReport": {
+            "passed": false,
+            "summary": "Independent verifier rejected the output"
+        }
+    });
+    let passed_plan = json!({
+        "planId": "plan-legacy-pass",
+        "title": "Normal review ready",
+        "status": "completed",
+        "updatedAt": "2026-12-10T01:05:00Z",
+        "delegationOrigin": {
+            "workspaceId": scope,
+            "matterId": passed_id,
+            "sessionId": "sess-legacy-pass",
+            "followUpEpoch": 0,
+            "phase": "completed",
+            "independentVerifier": "passed"
+        },
+        "verificationReport": {
+            "passed": true,
+            "summary": "All checks passed"
+        }
+    });
+    supervisor.save_plan_json(&failed_plan).unwrap();
+    supervisor.save_plan_json(&passed_plan).unwrap();
+
+    // Seed legacy SQLite matter_runs rows where hostStatus is still "result_ready".
+    service
+        .store
+        .write(scope, |tx| {
+            tx.link_run(
+                failed_id,
+                "sess-legacy-vf",
+                0,
+                &json!({
+                    "sessionId": "sess-legacy-vf",
+                    "planId": "plan-legacy-vf",
+                    "followUpEpoch": 0,
+                    "executionMode": "write",
+                    "role": "worker",
+                    "state": "settled",
+                    "hostStatus": "result_ready",
+                    "briefRevision": 1,
+                }),
+            )?;
+            tx.link_run(
+                passed_id,
+                "sess-legacy-pass",
+                0,
+                &json!({
+                    "sessionId": "sess-legacy-pass",
+                    "planId": "plan-legacy-pass",
+                    "followUpEpoch": 0,
+                    "executionMode": "write",
+                    "role": "worker",
+                    "state": "settled",
+                    "hostStatus": "result_ready",
+                    "briefRevision": 1,
+                }),
+            )
+        })
+        .unwrap();
+
+    // Read projection must immediately surface "verification_failed" for legacy rows without mutating SQLite.
+    let listed = service.list(scope, &ListPage::default()).unwrap();
+    let active = listed["active"].as_array().unwrap();
+    let failed_row = active
+        .iter()
+        .find(|row| row["matterId"] == failed_id)
+        .unwrap();
+    let passed_row = active
+        .iter()
+        .find(|row| row["matterId"] == passed_id)
+        .unwrap();
+    assert_eq!(failed_row["latestRunHostStatus"], "verification_failed");
+    assert_eq!(passed_row["latestRunHostStatus"], "result_ready");
+    assert_eq!(passed_row["lifecycleState"], "in_review");
+
+    let detail = service
+        .get(scope, failed_id, &DetailPage::default())
+        .unwrap();
+    assert_eq!(detail["runs"][0]["hostStatus"], "verification_failed");
+
+    // Verify SQLite row was NOT rewritten by read-only projection.
+    let raw_signal = service
+        .read(scope, |read| {
+            Ok(read.unwrap().run_summary_signal(failed_id)?)
+        })
+        .unwrap();
+    assert_eq!(raw_signal.1.as_deref(), Some("result_ready"));
+
+    // Write-side sync persists "verification_failed" on failure and restores "result_ready" on re-verify pass.
+    assert!(
+        service
+            .sync_run_verification_status(scope, &failed_plan)
+            .unwrap()
+    );
+    let synced_signal = service
+        .read(scope, |read| {
+            Ok(read.unwrap().run_summary_signal(failed_id)?)
+        })
+        .unwrap();
+    assert_eq!(synced_signal.1.as_deref(), Some("verification_failed"));
+
+    let mut recovered_plan = failed_plan.clone();
+    recovered_plan["delegationOrigin"]["independentVerifier"] = json!("passed");
+    recovered_plan["verificationReport"] = json!({"passed": true, "summary": "Re-verified"});
+    supervisor.save_plan_json(&recovered_plan).unwrap();
+    assert!(
+        service
+            .sync_run_verification_status(scope, &recovered_plan)
+            .unwrap()
+    );
+    let restored = service.list(scope, &ListPage::default()).unwrap();
+    let restored_row = restored["active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["matterId"] == failed_id)
+        .unwrap();
+    assert_eq!(restored_row["latestRunHostStatus"], "result_ready");
+    assert_eq!(restored_row["lifecycleState"], "in_review");
+
+    // run_fact also writes hostStatus = "verification_failed" directly.
+    let summary = supervisor.summarize(&failed_plan);
+    let fact = super::execution::run_fact(&failed_plan, &summary, "write", 1);
+    assert_eq!(fact["hostStatus"], "verification_failed");
+    assert_eq!(fact["state"], "settled");
+}
+
+fn join_relative(root: &std::path::Path, relative: &str) -> std::path::PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
 }

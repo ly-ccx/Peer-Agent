@@ -165,6 +165,8 @@ export interface UnifiedUsageQuery {
   readonly forceRefresh?: boolean;
   readonly refreshSubscription?: boolean;
   readonly refreshVendor?: boolean;
+  /** Read-only local execution-engine subscription cards. */
+  readonly refreshRuntime?: boolean;
 }
 
 export interface UsageObservationPage {
@@ -255,6 +257,62 @@ export interface UsageActivity {
   readonly unverifiedLocal: Readonly<Partial<Record<'codex' | 'claude_code', UsageActivityMetrics>>>;
 }
 
+export type UsageQuotaKind =
+  | 'rolling_5h'
+  | 'daily'
+  | 'weekly'
+  | 'monthly'
+  | 'session'
+  | 'model_pool'
+  | 'mcp'
+  | 'key_limit'
+  | 'balance';
+
+export interface UsageQuotaWindow {
+  readonly id: string;
+  readonly window?: string;
+  readonly kind?: UsageQuotaKind;
+  readonly label?: string;
+  readonly usedPercent?: number;
+  readonly remainingPercent?: number;
+  readonly resetsAt?: string;
+  readonly reset?: string;
+  readonly available?: boolean;
+  readonly unit?: string;
+  readonly used?: number;
+  readonly limit?: number;
+  readonly remaining?: number;
+}
+
+/** ChatGPT usage credits and banked rate-limit resets. This is not a cash balance. */
+export interface UsageQuotaCredits {
+  readonly hasCredits: boolean;
+  readonly unlimited: boolean;
+  readonly balance?: number;
+  readonly approxLocalMessages?: number;
+  readonly resetTokensRemaining?: number;
+  readonly applicableResetTokens?: number;
+  readonly nextResetTokenExpiresAt?: string;
+}
+
+export interface UsageQuotaChannel {
+  readonly channelId: string;
+  readonly sourceKind: 'provider' | 'runtime';
+  readonly planTier?: string;
+  readonly freshness: 'fresh' | 'stale' | 'unavailable';
+  readonly refreshFailure?: string;
+  readonly credits?: UsageQuotaCredits;
+  readonly windows: readonly UsageQuotaWindow[];
+  readonly balances?: readonly {
+    readonly currency?: string;
+    readonly total: string;
+    readonly paid?: string;
+    readonly granted?: string;
+    readonly currencyMissing?: boolean;
+  }[];
+  readonly spend?: readonly { readonly currency: string; readonly period: string; readonly amount: string }[];
+}
+
 export interface UnifiedUsageSnapshot {
   readonly schemaVersion: 1;
   readonly observedAt: string;
@@ -268,7 +326,11 @@ export interface UnifiedUsageSnapshot {
   readonly l3: {
     readonly status: 'observed' | 'unavailable';
     readonly source?: 'official_subscription' | 'official_api';
-    readonly freshness?: 'current' | 'stale' | 'unavailable';
+    readonly freshness?: 'current' | 'fresh' | 'stale' | 'unavailable';
+    readonly sourceKind?: 'provider' | 'runtime';
+    readonly channelId?: string;
+    readonly planTier?: string;
+    readonly credits?: UsageQuotaCredits;
     readonly refreshFailure?: string;
     readonly missingReason?: string;
     readonly observedAt?: number | string;
@@ -286,12 +348,16 @@ export interface UnifiedUsageSnapshot {
     readonly warning?: 'local_budget_warning' | null;
     readonly budget?: import('./spend-budget.ts').ChannelBudgetView;
     readonly vendor?: { readonly status: 'observed' | 'unavailable'; readonly missingReason?: string;
-      readonly freshness?: 'current' | 'stale' | 'unavailable';
+      readonly freshness?: 'current' | 'fresh' | 'stale' | 'unavailable';
+      readonly sourceKind?: 'provider' | 'runtime';
+      readonly channelId?: string;
+      readonly planTier?: string;
       readonly observedAt?: string;
       readonly refreshFailure?: string;
-      readonly balances?: readonly { currency: string | null; total: string }[];
+      readonly balances?: readonly { currency?: string | null; total: string; paid?: string; granted?: string; currencyMissing?: boolean }[];
       readonly spend?: readonly { currency: string; period: string; amount: string }[] };
   };
+  readonly quotaChannels?: readonly UsageQuotaChannel[];
   readonly interruptions: readonly { readonly kind: 'quota_exhausted' | 'usage_limit_unknown' | 'rate_limited';
     readonly observedAt: string; readonly retryAfterMs: number | null; readonly runtimeIdentity: import('./project.ts').RuntimeFrozenIdentity;
     readonly conversationId: string; readonly matterId: string | null; readonly resumePolicy: 'reconcile_attempt' }[];

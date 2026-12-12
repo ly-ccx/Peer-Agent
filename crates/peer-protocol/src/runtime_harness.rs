@@ -85,6 +85,8 @@ pub struct DelegatedTaskContract {
     pub turn_budget: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_spec: Option<WorkerRuntimeSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matter_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,26 +149,43 @@ pub struct RuntimeBinding {
     pub acp_product_id: Option<String>,
 }
 
+/// Factory ACP model ids may contain brackets and parameter lists.
+/// Shell metacharacters, quotes, whitespace, and controls stay rejected.
+pub fn is_runtime_model_id(value: &str) -> bool {
+    runtime_token(value, b"[]=,/:._-@+")
+}
+
+fn is_runtime_token(value: &str) -> bool {
+    runtime_token(value, b".:_-/")
+}
+
+fn runtime_token(value: &str, extra: &[u8]) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 256
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(byte))
+        && !value
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+}
+
 impl RuntimeBinding {
     pub fn validate(&self) -> Result<(), &'static str> {
-        for id in [
-            &self.model,
-            &self.effort,
-            &self.profile_override,
-            &self.acp_product_id,
-        ]
-        .into_iter()
-        .flatten()
+        if self
+            .model
+            .as_ref()
+            .is_some_and(|id| !is_runtime_model_id(id))
         {
-            if !(1..=256).contains(&id.len())
-                || !id.as_bytes()[0].is_ascii_alphanumeric()
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".:_-/".contains(&b))
-                || id
-                    .split('/')
-                    .any(|part| part.is_empty() || matches!(part, "." | ".."))
-            {
+            return Err("invalid_runtime_binding");
+        }
+        for id in [&self.effort, &self.profile_override, &self.acp_product_id]
+            .into_iter()
+            .flatten()
+        {
+            if !is_runtime_token(id) {
                 return Err("invalid_runtime_binding");
             }
         }
@@ -224,9 +243,34 @@ pub struct RuntimeCapabilities {
     pub supports_cancel: bool,
     pub supports_pre_dispatch_round_limit: bool,
     pub supports_process_tree_containment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_image_input: Option<bool>,
     pub quota_source: QuotaSource,
     pub models: Vec<String>,
     pub efforts: Vec<String>,
+}
+
+/// Three-state resolution of whether a runtime instance supports native image
+/// attachments without misclassifying unrefreshed legacy probe caches as `false`.
+///
+/// - `Some(true)` / `Some(false)`: authoritative capability or safe kind default.
+/// - `None`: ACP runtime whose legacy cache lacks `supportsImageInput` and has
+///   no vision-marked routing models yet; defer authoritative check to live handshake.
+pub fn resolve_image_input_support(
+    kind: RuntimeKind,
+    capabilities: Option<&RuntimeCapabilities>,
+    routing_models: &[crate::model_routing::RoutingRuntimeModel],
+) -> Option<bool> {
+    if let Some(supported) = capabilities.and_then(|caps| caps.supports_image_input) {
+        return Some(supported);
+    }
+    match kind {
+        RuntimeKind::Peer | RuntimeKind::Codex | RuntimeKind::ClaudeCode => Some(true),
+        RuntimeKind::Acp => routing_models
+            .iter()
+            .any(|model| model.supports_vision)
+            .then_some(true),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,5 +335,154 @@ impl RuntimeFrozenIdentity {
             target["accountScope"] = json!(scope);
             target["accountUsageRevision"] = json!(rev);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RuntimeBinding, is_runtime_model_id};
+
+    #[test]
+    fn binding_keeps_factory_efforts() {
+        for effort in [
+            "minimal", "none", "ultra", "extended", "x-high", "level_1", "gpt.5",
+        ] {
+            let binding = RuntimeBinding {
+                effort: Some(effort.into()),
+                ..RuntimeBinding::default()
+            };
+            assert!(binding.validate().is_ok(), "{effort}");
+        }
+        let spaced = RuntimeBinding {
+            effort: Some(" bad".into()),
+            ..RuntimeBinding::default()
+        };
+        assert!(spaced.validate().is_err());
+    }
+
+    #[test]
+    fn model_ids_accept_factory_parameter_lists_and_reject_shell_metacharacters() {
+        let cursor = "grok-4.7[context=256k,reasoning_effort=high,fast=true]";
+        for accepted in [
+            cursor,
+            "default[]",
+            "composer-2.5[fast=true]",
+            "vendor/model:tag",
+            "user@host+build",
+            "gemini-4-neon",
+        ] {
+            assert!(is_runtime_model_id(accepted), "{accepted}");
+            assert!(
+                RuntimeBinding {
+                    model: Some(accepted.into()),
+                    ..RuntimeBinding::default()
+                }
+                .validate()
+                .is_ok(),
+                "{accepted}"
+            );
+        }
+        for rejected in [
+            "", " bad", "a;b", "a$b", "a`b", "a\nb", "a\"b", "a'b", "a|b", "a&b", "a<b", "a>b",
+            "a\\b", "a b", "\0hidden",
+        ] {
+            assert!(!is_runtime_model_id(rejected), "{rejected:?}");
+        }
+        assert!(!is_runtime_model_id(&"a".repeat(257)));
+        assert!(
+            RuntimeBinding {
+                effort: Some("high[fast=true]".into()),
+                ..RuntimeBinding::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn runtime_capabilities_image_input_deserializes_backward_compatibly_and_resolves_three_states()
+    {
+        use super::{RuntimeCapabilities, RuntimeKind, resolve_image_input_support};
+        use crate::model_routing::RoutingRuntimeModel;
+
+        let legacy_json = serde_json::json!({
+            "supportsDirectChat": true,
+            "supportsPersistentThread": true,
+            "supportsMidTurnSteer": false,
+            "supportsApprovalBridge": "callback",
+            "supportsMcpPassthrough": false,
+            "supportsBrowserNative": false,
+            "supportsResume": true,
+            "supportsCancel": true,
+            "supportsPreDispatchRoundLimit": false,
+            "supportsProcessTreeContainment": true,
+            "quotaSource": "log",
+            "models": [],
+            "efforts": []
+        });
+        let legacy: RuntimeCapabilities = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(legacy.supports_image_input, None);
+        assert!(
+            !serde_json::to_value(&legacy)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("supportsImageInput")
+        );
+
+        let mut explicit_true = legacy_json.clone();
+        explicit_true["supportsImageInput"] = serde_json::json!(true);
+        let parsed_true: RuntimeCapabilities = serde_json::from_value(explicit_true).unwrap();
+        assert_eq!(parsed_true.supports_image_input, Some(true));
+
+        let mut explicit_false = legacy_json;
+        explicit_false["supportsImageInput"] = serde_json::json!(false);
+        let parsed_false: RuntimeCapabilities = serde_json::from_value(explicit_false).unwrap();
+        assert_eq!(parsed_false.supports_image_input, Some(false));
+
+        // Legacy cache (`None`) never falsely blocks Peer / Codex / Claude.
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Peer, Some(&legacy), &[]),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Codex, Some(&legacy), &[]),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::ClaudeCode, Some(&legacy), &[]),
+            Some(true)
+        );
+        // Legacy ACP cache with no vision models stays None (deferred to live handshake).
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Acp, Some(&legacy), &[]),
+            None
+        );
+        // Legacy ACP cache with a vision-capable model resolves to Some(true).
+        let vision_model = RoutingRuntimeModel {
+            id: "gemini-4-neon".into(),
+            label: "Gemini".into(),
+            family: String::new(),
+            supports_vision: true,
+            reasoning_effort_levels: vec![],
+            default_reasoning_effort: None,
+        };
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Acp, Some(&legacy), &[vision_model]),
+            Some(true)
+        );
+        // Explicit observed values always win.
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Codex, Some(&parsed_false), &[]),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Acp, Some(&parsed_false), &[]),
+            Some(false)
+        );
+        assert_eq!(
+            resolve_image_input_support(RuntimeKind::Acp, Some(&parsed_true), &[]),
+            Some(true)
+        );
     }
 }

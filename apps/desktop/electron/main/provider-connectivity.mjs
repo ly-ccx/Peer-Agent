@@ -153,6 +153,14 @@ export function classifyProviderError(error, context = {}) {
   ) {
     return 'protocol_mismatch';
   }
+  if (
+    text.includes('invalid_request_error')
+    || text.includes('unsupported parameter')
+    || /\bhttp\s*400\b/.test(text)
+    || /\bhttp\s*422\b/.test(text)
+  ) {
+    return 'request_incompatible';
+  }
   return 'unknown';
 }
 
@@ -173,6 +181,7 @@ export function connectionStateForErrorCategory(errorCategory) {
       return 'needs_attention';
     case 'model_not_found':
     case 'capability_mismatch':
+    case 'request_incompatible':
       return 'partial';
     case 'endpoint_unreachable':
     case 'timeout':
@@ -225,6 +234,8 @@ export function enrichTestResultWithDiagnostics(result, context = {}) {
     'timeout',
     'local_runtime_stopped',
   ].includes(errorCategory);
+  const serverReached = providerResponded(result?.error, errorCategory);
+  const parameterRejected = errorCategory === 'request_incompatible';
 
   const stages = [
     stage(
@@ -234,13 +245,13 @@ export function enrichTestResultWithDiagnostics(result, context = {}) {
     ),
     stage(
       'connectivity',
-      connectivityFailed ? 'failed' : authFailed ? 'passed' : 'failed',
-      connectivityFailed ? '无法连接服务' : '网络阶段未单独失败',
+      connectivityFailed ? 'failed' : (serverReached || authFailed) ? 'passed' : 'failed',
+      connectivityFailed ? '无法连接服务' : serverReached ? '网络连通正常' : '网络阶段未单独失败',
     ),
     stage(
       'auth',
-      authFailed ? 'failed' : connectivityFailed ? 'skipped' : 'failed',
-      authFailed ? '凭据或登录无效' : connectivityFailed ? '网络失败，未检查认证' : '请求被拒绝',
+      authFailed ? 'failed' : connectivityFailed ? 'skipped' : parameterRejected ? 'passed' : 'failed',
+      authFailed ? '凭据或登录无效' : connectivityFailed ? '网络失败，未检查认证' : parameterRejected ? '凭据已被服务接受' : '请求被拒绝',
     ),
     stage(
       'catalog',
@@ -266,6 +277,22 @@ export function enrichTestResultWithDiagnostics(result, context = {}) {
     configVersion: context.configVersion,
     trigger: context.trigger,
   });
+}
+
+function providerResponded(error, errorCategory) {
+  const text = String(error || '').toLowerCase();
+  if (/\bhttp\s*(?:400|401|403|404|422|429)\b/.test(text)) return true;
+  return [
+    'request_incompatible',
+    'model_not_found',
+    'credential_invalid',
+    'permission_denied',
+    'rate_limited',
+    'quota_exhausted',
+    'gemini_rate_limited',
+    'gemini_spend_or_quota_exhausted',
+    'gemini_usage_limit_unknown',
+  ].includes(errorCategory);
 }
 
 function stage(id, status, title, durationMs) {
@@ -302,6 +329,8 @@ function reasonForErrorCategory(errorCategory) {
       return '模型不存在';
     case 'protocol_mismatch':
       return '服务响应不兼容';
+    case 'request_incompatible':
+      return '请求参数或模型与当前接口协议不兼容';
     case 'local_runtime_stopped':
       return '本地服务未运行';
     case 'timeout':
@@ -361,6 +390,8 @@ function suggestedActionsFor(errorCategory, connectionState) {
       return ['选择其他模型', '检查账号权限'];
     case 'model_not_found':
       return ['同步模型', '手动添加模型 ID'];
+    case 'request_incompatible':
+      return ['请求参数或模型与当前接口协议不兼容，请检查所选模型或切换接口协议'];
     case 'local_runtime_stopped':
       return ['启动本地服务', '重新检测'];
     case 'timeout':

@@ -23,6 +23,16 @@ Usage:
   peer recover --session <conversation-id> | --plan <goal-id>
   peer mcp <auth|refresh> <server-id>
 
+Control commands (JSON v1, running local daemon except agent-context):
+  peer agent-context       Describe commands, arguments, permissions and exits offline
+  peer worker              List, inspect and manage supervised runs
+  peer worktree            Inspect managed trees, references and cleanup
+  peer wait                Inspect and manage one-shot waits
+  peer mail                Send, read and acknowledge Bot mail
+  peer search              Search authorized projects
+  Use peer [--json] <command> or peer <command> --json. Check availability with agent-context.
+  Top-level matter list, show and answer use v1. Use bots matter for legacy JSON and exits.
+
 Native workspace commands / 原生工作台命令 (device daemon):
   peer browser             Inspect sessions, select a profile or attach to a tab / 查看会话、选择配置或连接标签页
   peer matter              Read a Matter, send to its Bot, or answer a decision / 查阅任务手册、给主 Bot 发消息或拍板
@@ -31,7 +41,7 @@ Native workspace commands / 原生工作台命令 (device daemon):
   peer routine             Manage device schedules and inspect runs / 管理本机例行任务与运行记录
   peer vault               Review rules, templates and approvals / 查阅规则、模板与审批账本
   peer skills              Save a reviewed prompt from a conversation / 从受准对话消息保存 Skill
-  peer bots matter          Alias for peer matter in the native CLI
+  peer bots matter          Compatibility alias for legacy Matter actions
 
 Use `peer exec --help`, `peer update --help`, `peer sessions --help`, `peer doctor --help`,
 `peer completions --help`, or `peer export --help` for subcommand details.

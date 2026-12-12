@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
+import type { WorkSessionFailure } from '@peer-agent/protocol';
 import { createI18n } from '@peer-agent/i18n';
 import { readDrawerSession } from '../state/drawerState.ts';
 import { frozenTaskModel } from './frozenTaskModel.ts';
@@ -35,6 +36,7 @@ const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
   '../styles/bot-task-detail.css': {},
   './verdictStrip': { verdictStrip },
   './TaskBranchLineage': lineage,
+  './taskFailureReason': await import('./taskFailureReason.ts'),
 });
 const { TaskWorkingPlanStrip } = loadComponent('./TaskWorkingPlanStrip.tsx', {
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-working-plan-strip.css': {},
@@ -53,13 +55,13 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   '../conversation/ComposerTouchBar': { ComposerTouchBar: () => createElement('div', { className: 'bot-touchbar-strip' }) },
   '../drawer/ConversationScene': { ConversationSceneDrawer: nothing },
   './TaskEvidenceInspector': { TaskEvidenceInspector },
-  '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
-  '../coordination/CoordinationLog': { CoordinationLog: () => null },
+  '../coordination/CoordinationDecision': { CoordinationDecision: ({ card }: { card?: { question?: string } }) => card ? createElement('div', { className: 'bot-coordination-decision' }, card.question) : null },
   '../matter/MatterPrimitives': { MatterLineage: nothing },
   '../matter/matterState': { createMatterOperationIds: () => ({}) },
   './TaskBranchLineage': lineage,
   './TaskWorkingPlanStrip': { TaskWorkingPlanStrip },
   './frozenTaskModel': { frozenTaskModel },
+  './taskFailureReason': await import('./taskFailureReason.ts'),
   '../styles/bot-task-workspace.css': {}, '../styles/bot-touchbar.css': {},
 });
 
@@ -67,17 +69,32 @@ const plan = {
   epoch: 1, revision: 2, updatedAt: '2026-11-27T00:00:00Z', total: 1, completed: 0, blocked: 0,
   steps: [{ title: 'Verify', status: 'in_progress' }],
 };
-const models = [{ id: 'worker-option', model: 'opus-4-6', label: 'Claude Opus 4.6', defaultReasoningEffort: 'medium' }];
+const models = [
+  { id: 'worker-option', model: 'opus-4-6', label: 'Claude Opus 4.6', defaultReasoningEffort: 'medium' },
+  { id: 'uuid-glm', groupId: 'glm-coding-plan-cn', model: 'glm-5.4', label: 'GLM-5.4' },
+];
 function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', deliveryBinding?: object,
-  failure?: { code: string; message?: string }) {
+  failure?: WorkSessionFailure,
+  extra?: {
+    tab?: 'brief' | 'coordination' | 'verdict' | null;
+    status?: string;
+    followUp?: { owner: string; inCurrentList: boolean; reason: string };
+    taskBrief?: string;
+    coordinationDecision?: object;
+    context?: { question: { content: string; cardId: string } | null; messageId?: string; content?: string } | null;
+  }) {
   const session = readDrawerSession({
-    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch, status: failure ? 'failed' : 'running', workingPlan: plan, deliveryBinding,
-    origin: { modelSelection: { worker } }, report: { taskBrief: 'Verify the release', failure },
+    sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch,
+    status: extra?.status ?? (failure ? 'failed' : 'running'), workingPlan: plan, deliveryBinding,
+    ...(extra?.followUp ? { followUp: extra.followUp } : {}),
+    ...(extra?.coordinationDecision ? { coordinationDecision: extra.coordinationDecision } : {}),
+    origin: { modelSelection: { worker } }, report: { taskBrief: extra?.taskBrief ?? 'Verify the release', failure },
   });
   return renderToStaticMarkup(createElement(TaskWorkspaceView, {
     workspaceId: 'project', workspacePath: '/workspace', sessionId: 'task', session, title: 'Release task', titleId: 'task-title',
     taskReport: { detail: session, state: 'ready' }, profile: { displayName: 'Bot' }, models,
-    inspectorId: 'inspector', inspectorTab: failure ? 'brief' : 'coordination', i18n: createI18n(locale), isZh: locale === 'zh-CN',
+    context: extra?.context ?? null,
+    inspectorId: 'inspector', inspectorTab: extra?.tab ?? (failure ? 'brief' : 'coordination'), i18n: createI18n(locale), isZh: locale === 'zh-CN',
   }));
 }
 
@@ -97,14 +114,49 @@ test('localizes a historical Git path failure while keeping its diagnostic in De
     code: 'git_path_not_found',
     message: 'The delegated task ended before the host could confirm completion.',
   };
-  for (const [locale, label] of [
-    ['zh-CN', 'Git 查询路径不存在或无法读取'],
-    ['en-US', 'Git query path does not exist or cannot be read'],
-  ]) {
+  for (const [locale, label, diagnostics] of [
+    ['zh-CN', 'Git 查询路径不存在或无法读取', '诊断信息'],
+    ['en-US', 'Git query path does not exist or cannot be read', 'Diagnostics'],
+  ] as const) {
     const markup = render(1, undefined, locale, undefined, failure);
-    assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
-    assert.ok(markup.includes(`class="bot-inspector-brief-text">${failure.message}</p>`));
+    assert.match(markup, new RegExp(`class="bot-task-notice-text">[^<]*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^<]*</span>`));
+    assert.ok(markup.includes(`class="bot-inspector-brief-text">`) && markup.includes(label));
+    assert.ok(markup.includes(`<summary>${diagnostics}</summary>`));
     assert.ok(markup.includes(`class="bot-inspector-code">${failure.code}</code>`));
+    assert.ok(markup.includes(`class="bot-inspector-diagnostic">${failure.message}</p>`));
+    assert.equal(markup.includes(`class="bot-inspector-brief-text">${failure.message}</p>`), false);
+  }
+});
+
+test('artifact_invalid explains the missing delivery report', () => {
+  for (const [locale, label] of [
+    ['zh-CN', '子任务结束时未产出有效交付报告，可点击详情查看执行轨迹或重新派发。'],
+    ['en-US', 'The delegated task ended without a valid delivery report. Open Details for the trace, or dispatch it again.'],
+  ] as const) {
+    const markup = render(1, undefined, locale, undefined, {
+      code: 'artifact_invalid',
+      message: 'host detail',
+    });
+    assert.match(markup, new RegExp(`class="bot-task-notice-text">[^<]*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^<]*</span>`));
+    assert.ok(markup.includes('host detail'));
+    const notice = markup.match(/class="bot-task-notice-text">([^<]*)<\/span>/)?.[1];
+    assert.equal(notice?.match(/artifact_invalid/g)?.length, 1);
+  }
+});
+
+test('every localized failure reason prints its code once', async () => {
+  const { matterFailureCopy, matterFailureReasonKeys } = await import('../state/matterFailurePresentation.ts');
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const i18n = createI18n(locale);
+    for (const code of Object.keys(matterFailureReasonKeys)) {
+      assert.equal(matterFailureCopy(i18n, { failureCode: code }).reason.split(code).length, 2, `${locale}: ${code}`);
+    }
+    const denied = matterFailureCopy(i18n, {
+      failureCode: 'permission_denied',
+      workerDenial: { deniedTool: 'file_read', denialReasonCode: 'protected_tool_target_denied' },
+    });
+    assert.match(denied.reason, locale === 'zh-CN' ? /文件读取.*受保护/ : /file read.*protected/);
+    assert.equal(denied.reason.split('permission_denied').length, 2);
   }
 });
 
@@ -113,16 +165,54 @@ test('unknown failure codes get a localized banner and preserve the original dia
     ['legacy_worker_error', 'The delegated task ended before the host could confirm completion.'],
     ['constructor', 'Original diagnostic message'],
   ]) {
-    for (const [locale, label] of [
-      ['zh-CN', '子任务在完成确认前中断，请点击「详情」查看失败码与记录'],
-      ['en-US', 'The delegated task ended before completion could be confirmed. Open Details for the failure code and diagnostic message.'],
-    ]) {
+    for (const [locale, label, diagnostics] of [
+      ['zh-CN', '执行未能完成，请查看执行记录。', '诊断信息'],
+      ['en-US', 'Execution did not complete. Open the run for details.', 'Diagnostics'],
+    ] as const) {
       const markup = render(1, undefined, locale, undefined, { code, message });
-      assert.ok(markup.includes(`class="bot-task-notice-text">${label}</span>`));
-      assert.ok(markup.includes(`class="bot-inspector-brief-text">${message}</p>`));
+      assert.match(markup, new RegExp(`class="bot-task-notice-text">[^<]*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^<]*</span>`));
+      assert.ok(markup.includes(`class="bot-inspector-brief-text">`) && markup.includes(label));
+      assert.ok(markup.includes(`<summary>${diagnostics}</summary>`));
       assert.ok(markup.includes(`class="bot-inspector-code">${code}</code>`));
+      assert.ok(markup.includes(`class="bot-inspector-diagnostic">${message}</p>`));
+      assert.equal(markup.includes(`class="bot-inspector-brief-text">${message}</p>`), false);
     }
   }
+});
+
+test('the details drawer hides the repeated follow-up and keeps the dispatch brief collapsed', () => {
+  const brief = 'Matter goal: 核对发布 Constraints: ["不要改契约", "保留证据"]';
+  const zh = render(1, undefined, 'zh-CN', undefined, {
+    code: 'legacy_worker_error',
+    message: 'The delegated task ended before the host could confirm completion.',
+  }, { taskBrief: brief });
+  assert.match(zh, /<details><summary>原始委派说明<\/summary><p class="bot-inspector-brief-text">Matter goal: 核对发布/);
+  assert.doesNotMatch(zh, /<details open/);
+  assert.doesNotMatch(zh, /继续追问|向 Bot 追问|点击后准备消息|>Evidence</);
+  const en = render(1, undefined, 'en-US', undefined, undefined, { tab: 'brief', taskBrief: brief });
+  assert.match(en, /<details><summary>Original dispatch brief<\/summary>/);
+  assert.doesNotMatch(en, />Ask a follow-up<|Follow up with|Prepares a message|>Evidence</);
+  const asked = render(1, undefined, 'zh-CN', undefined, undefined, {
+    tab: 'brief',
+    status: 'waiting_user',
+    followUp: { owner: 'user', inCurrentList: true, reason: 'human_request' },
+    context: { question: { content: '要不要继续发布？', cardId: 'q1' }, messageId: 'm1', content: '进展说明' },
+    taskBrief: brief,
+  });
+  assert.match(asked, /待你回复的问题/);
+  assert.match(asked, /要不要继续发布？/);
+  assert.match(asked, /去回复/);
+  assert.doesNotMatch(asked, /继续追问|点击后准备消息/);
+});
+
+test('inspector disclosure summaries keep the chevron on the same line', () => {
+  const css = readFileSync(new URL('../styles/bot-task-detail.css', import.meta.url), 'utf8');
+  assert.match(css, /\.bot-inspector-section details > summary \{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;[^}]*gap:\s*4px;[^}]*list-style:\s*none;[^}]*cursor:\s*pointer;/);
+  assert.match(css, /\.bot-inspector-section details > summary::-webkit-details-marker \{ display: none; \}/);
+  assert.match(css, /\.bot-inspector-section details\[open\] > summary \.peer-icon \{ transform: rotate\(90deg\); \}/);
+  const inspector = readFileSync(new URL('./TaskEvidenceInspector.tsx', import.meta.url), 'utf8');
+  assert.match(inspector, /<summary><PeerIcon name="chevronRight" size=\{13\} \/>\{i18n\.t\('projectAgent\.matterFailure\.diagnostics'\)\}<\/summary>/);
+  assert.match(inspector, /<summary><PeerIcon name="chevronRight" size=\{13\} \/>\{isZh \? '原始委派说明' : 'Original dispatch brief'\}<\/summary>/);
 });
 
 test('the composer and inspector use the same frozen model name and localized effort', () => {
@@ -163,4 +253,91 @@ test('task failures report concurrent state changes and show the details action'
   assert.match(en, /State changed concurrently during execution.*>Details<\/button>/);
   const zh = render(1, undefined, 'zh-CN', undefined, failure);
   assert.match(zh, /执行期间状态发生并发变更.*>详情<\/button>/);
+});
+
+const originBinding = {
+  targetBranch: 'PeerAgent/rc-55-train', baseCommit: 'e81be11b1c86cce74fd1cd905b740b637e14dc4a',
+  taskBranch: 'PeerAgent/fix-item-311', executionIsolation: 'worktree',
+};
+
+test('a placeholder worker model is never shown as the word default', () => {
+  for (const worker of [
+    { modelId: 'default', modelProviderId: 'native' },
+    { modelId: 'Default', modelProviderId: 'native', reasoningEffort: 'default' },
+    { modelProviderId: 'native' },
+  ]) {
+    const markup = render(1, worker as Record<string, string>, 'zh-CN');
+    assert.doesNotMatch(markup, /bot-task-frozen-model/);
+    assert.doesNotMatch(markup, /bot-task-frozen-model-name">default/i);
+  }
+  const named = render(1, { modelId: 'glm-5.4', modelProviderId: 'glm-coding-plan-cn', reasoningEffort: 'default' }, 'zh-CN');
+  assert.match(named, /bot-task-frozen-model-name">GLM-5.4<\/span>/);
+  assert.doesNotMatch(named, /bot-task-frozen-model-effort|· 默认|· Default/);
+  const composite = render(1, { modelProviderId: 'glm-coding-plan-cn::glm-5.4' }, 'en-US');
+  assert.match(composite, /bot-task-frozen-model-name">GLM-5.4<\/span>/);
+  assert.doesNotMatch(composite, /default/i);
+});
+
+test('the origin jump sits in the lineage row and still targets the originating message', () => {
+  const binding = originBinding;
+  const zh = render(1, { modelId: 'glm-5.4', modelProviderId: 'glm-coding-plan-cn' }, 'zh-CN', binding, undefined, {
+    context: { question: null, messageId: 'msg-origin', content: '' },
+  });
+  assert.match(zh, /class="task-branch-lineage">.*class="task-origin-jump".*定位发起消息.*class="bot-task-conversation-stage"/s);
+  assert.doesNotMatch(zh, /bot-task-coordination-facts|bot-coordination-log/);
+  assert.doesNotMatch(zh, /回到发起消息|matter-text-button/);
+  const en = render(1, undefined, 'en-US', binding, undefined, {
+    context: { question: null, messageId: 'msg-origin', content: '' },
+  });
+  assert.match(en, /class="task-origin-jump"[^>]*>.*Jump to origin/);
+  const bare = render(1, undefined, 'zh-CN', undefined, undefined, {
+    context: { question: null, messageId: 'msg-origin', content: '' },
+  });
+  assert.match(bare, /class="task-origin-bar".*class="task-origin-jump".*定位发起消息/s);
+  assert.doesNotMatch(render(1, undefined, 'zh-CN', originBinding), /task-origin-jump|回到发起消息/);
+  const source = readFileSync(new URL('./TaskWorkspaceView.tsx', import.meta.url), 'utf8');
+  assert.match(source, /className="task-origin-jump"[\s\S]*onClick=\{handleBackFromScene\}/);
+  assert.match(source, /onBackToBot\(originMessageId\)/);
+});
+
+test('the same structured startup failure is shown in the banner and inspector', () => {
+  const markup = render(1, undefined, 'zh-CN', undefined, {
+    code:'runtime_checkout_unverified', failureStage:'preflight', failureReasonCode:'lease_changed',
+    failureSummary:'The host execution lease expired or changed.',
+  });
+  const fact = '执行启动失败 · 宿主执行租约已过期或发生变化。（runtime_checkout_unverified）';
+  assert.ok(markup.includes(`class="bot-task-notice-text">${fact}</span>`));
+  assert.match(markup, /<h3>执行启动失败<\/h3><p class="bot-inspector-brief-text">宿主执行租约已过期或发生变化。/);
+  assert.doesNotMatch(markup, /子任务在完成确认前中断/);
+});
+
+test('an interrupted episode preserves the unknown outcome presentation', () => {
+  const markup = render(1, undefined, 'en-US', undefined, undefined, {
+    status:'awaiting_outcome', tab:'brief',
+  });
+  assert.match(markup, /The last run stopped before completion.*The execution outcome is unconfirmed/);
+  assert.match(markup, /execution_outcome_unknown/);
+});
+
+test('TaskWorkspaceView omits coordination chrome without a pending decision and never mounts CoordinationLog at top', () => {
+  const source = readFileSync(new URL('./TaskWorkspaceView.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /CoordinationLog/);
+  const plain = render(1, undefined, 'zh-CN');
+  assert.doesNotMatch(plain, /bot-task-coordination-facts|bot-coordination-log/);
+  const withDecision = render(1, undefined, 'zh-CN', undefined, undefined, {
+    status: 'waiting_user',
+    coordinationDecision: {
+      kind: 'needs-you',
+      requestId: 'req-1',
+      revision: 1,
+      question: '继续修改现有分支吗？',
+      parentRationale: '需要确认分支策略',
+      freeText: true,
+      options: [
+        { actionKind: 'answer', id: 'yes', label: '继续', summary: '在当前分支继续修改', recommended: true },
+        { actionKind: 'cancel', label: '取消任务' },
+      ],
+    },
+  });
+  assert.match(withDecision, /class="bot-task-coordination-facts".*class="bot-coordination-decision">继续修改现有分支吗？/);
 });

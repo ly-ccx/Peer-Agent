@@ -3,7 +3,11 @@ import path from 'node:path';
 /** Bind document reads to the current Desktop registries and active Session reader. */
 export function createBotDocumentSources({ getSettings, getProjectAccess }) {
   return {
-    getWorkspace: workspaceId => getProjectAccess()?.directory?.get(workspaceId),
+    // Use O(1) readIdentity (profile + path only) instead of full directory.get() which projects messages/sessions/approvals.
+    getWorkspace: workspaceId => {
+      const dir = getProjectAccess()?.directory;
+      return dir?.readIdentity ? dir.readIdentity(workspaceId) : dir?.get(workspaceId);
+    },
     getTaskSession: sessionId => {
       const access = getProjectAccess();
       return access?.getSessionAsync?.(sessionId) ?? access?.getSession?.(sessionId);

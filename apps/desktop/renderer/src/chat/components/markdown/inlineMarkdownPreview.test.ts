@@ -9,17 +9,22 @@ import ts from 'typescript';
 import { DocumentPreviewContext, LocalDocumentRenderingContext } from './DocumentPreviewContext.ts';
 import * as references from './documentReference.ts';
 import * as links from './inlineMarkdownLinks.ts';
+import * as stabilizer from '../../state/streamingTailStabilizer.ts';
+import * as richMediaPolicy from './richMediaPolicy.ts';
 
 function load(overrides: Record<string, unknown> = {}) {
   const modules: Record<string, unknown> = {
     react: React, 'react/jsx-runtime': jsx,
     '../../../clientApi': { clientApi: {} },
     '../thread/ImageLightbox': { ImageLightbox: () => null },
-    '../../../workbench/WorkbenchContext': { useWorkbenchOptional: () => null },
+    '../../../workbench/WorkbenchContext': { useWorkbenchOptional: () => null, useWorkbenchFileActions: () => null },
     '../../state/localImagePreview': { isLocalImagePath: () => false },
     './inlineMarkdownLinks': links,
+    '../../state/streamingTailStabilizer.ts': stabilizer,
     './DocumentPreviewContext': { DocumentPreviewContext, LocalDocumentRenderingContext },
     './documentReference': references,
+    './RichMediaBlocks': { InlineMathView: () => null },
+    './richMediaPolicy.ts': richMediaPolicy,
     '../../../ui/icons': { PeerIcon: () => React.createElement('svg') },
   };
   Object.assign(modules, overrides);

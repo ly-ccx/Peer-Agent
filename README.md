@@ -9,7 +9,7 @@ Connect a model and start chatting with **Peer**, the built-in global Bot pinned
 
 Give a repository or working folder its own **Project Bot** to carry its rules, decisions and history forward. Ask the Bot to work within your permissions using files, the shell, the web or connected Skills and MCP tools. It can act directly or delegate to a background worker.
 
-> This guide follows the 0.1 preview. This branch prepares the beta channel **`0.1.0-rc.54`** release candidate. See available downloads and their notes on [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases).
+> This guide follows the 0.1 preview. This branch prepares the beta channel **`0.1.0-rc.55`** release candidate. See available downloads and their notes on [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases).
 
 <a id="-task-flow-handoff-continuity-follow-up"></a>
 
@@ -19,15 +19,15 @@ Open a Project Bot for work in one folder, or start a **group chat** with two to
 
 Bots on the same machine can ask questions, hand off work, reply and share status through an asynchronous mailbox. They can broadcast to eligible Bots by topic and queue for exclusive resources such as a heavy build. Review coordination and leases or mute inter-Bot traffic in Desktop and the native TUI. [Bot coordination guide](docs/docs.html#bot-coordination)
 
-On Desktop, open the **Work Panel** beside the conversation to follow numbered Matters. The panel also links to outputs, documents and automations. Pages collects Matter handbooks, Markdown documents and sandboxed HTML canvases. The local background service schedules Routines and displays read-only Watches. Ask a Bot to create, inspect, edit or trigger a one-off or recurring Routine. Manage standing approvals in **Settings → Permissions & Approvals** or in Bot Settings.
+On Desktop, open the **Work Panel** beside the conversation to follow numbered Matters. Active Matters, outputs and history live in that panel. When it is collapsed and work is still active, the header control shows a neutral count. The panel also links to outputs, documents and automations. Pages collects Matter handbooks, Markdown documents and sandboxed HTML canvases. The local background service schedules Routines and displays read-only Watches. Ask a Bot to create, inspect, edit or trigger a one-off or recurring Routine. Manage standing approvals in **Settings → Permissions & Approvals** or in Bot Settings.
 
 ### Follow a Matter from request to delivery
 
-Delegated work with a verifiable outcome normally starts a numbered **Matter**. A compact brief puts completion criteria, evidence, decisions and milestones together. Open a link to see the Run or the result behind an item. Desktop preserves the Matter draft when you switch between full-width and split views. Desktop and the native CLI/TUI read the same record.
+Delegated work with a verifiable outcome normally starts a numbered **Matter**. A compact brief puts completion criteria, evidence, decisions and milestones together. The list and the Matter show the same status. Asking again for the same goal reuses the active Matter, and a pending draft that never ran can be cleared. Open a link to see the Run or the result behind an item. Desktop preserves the Matter draft when you switch between full-width and split views. Desktop and the native CLI/TUI read the same record.
 
 Send a message to the main Bot from the dossier. Choose a numbered decision or enter a free answer when a decision needs you. A silent note records context without waking the Bot. Tool approvals have their own scope and revision.
 
-Peer runs delegated Git writes in a separate worktree by default, preserving uncommitted changes in your main working directory. For a folder with multiple repositories, select the repositories to change. Peer records their baselines and surfaces a retryable blocked state when isolation cannot be prepared. A Matter supports one active write Run. Read-only research and reviews pinned to a fixed commit can proceed alongside isolated writes. Review evidence and the recorded Git base and branch before integrating the changes.
+The composer’s **Worktrees & Baselines** menu lists live managed worktrees and one default start point per repository. Choosing a baseline records that start point and does not check out or create a branch in your main working directory. Peer runs delegated Git writes in a separate worktree by default, preserving uncommitted changes in your main working directory. For a folder with multiple repositories, select the repositories to change. Peer records their baselines and surfaces a retryable blocked state when isolation cannot be prepared. A Matter supports one active write Run. Read-only research and reviews pinned to a fixed commit can proceed alongside isolated writes. Review evidence and the recorded Git base and branch before integrating the changes.
 
 ### Choose a browser for a Project Bot
 
@@ -75,7 +75,7 @@ On Desktop, use `⌘N` for a new conversation, `⌘⇧N` for a new Bot, `⌘K` f
 
 Desktop builds are available for macOS, Windows and Linux x64. On Linux, choose `Peer-Agent-<ver>-x64.AppImage` or the `.deb`. AppImage checks `beta-linux.yml` for preview updates and `latest-linux.yml` when stable Linux updates are available.
 
-Change the theme in **Settings → General**. In Bot Settings, the avatar workshop lets you choose a coat, headwear and neckwear or randomize the combination. The theme color carries through to the avatar backdrop and chat bubbles. Open Markdown, source with line numbers or a diff beside the conversation. Eligible files outside the workspace require confirmation for a single read-only preview.
+Change the theme in **Settings → General**. In Bot Settings, the avatar workshop lets you choose a coat, headwear and neckwear or randomize the combination. The theme color carries through to the avatar backdrop and chat bubbles. Open Markdown, source with line numbers or a diff beside the conversation. Eligible files outside the workspace require confirmation for a single read-only preview. Closed HTML and SVG in a reply, and a `::peer-canvas` file reference, open an offline preview. You can switch back to source or open the same canvas at full width in the Work Panel. Math and closed diagrams render on your machine. Unfinished blocks and anything over 512 KB stay as source.
 
 ### Native terminal and CLI
 
@@ -124,13 +124,13 @@ Desktop and the native CLI/TUI share the same local Rust Core. The core builds f
 
 Files, project memory, credentials and permission records are managed on your machine. A cloud model receives the context Peer admits to its request. Shell input diagnostics identify rejected input so a worker can correct it, and recovery retains the record of interrupted work. Review the tool receipt when any outcome is uncertain.
 
-Connect a model to use the built-in Peer engine. **Settings → AI → Execution Engines** manages separate Codex CLI, Claude Code and ACP instances such as OpenCode. A Project Bot’s new chat locks its chosen engine on first send. To change engines, review and hand off up to 8 KB of context to a new chat, or open an empty chat. Global Peer uses the built-in engine. [Execution engines guide](docs/docs.html#execution-engines)
+Connect a model to use Peer Core. **Settings → AI → Execution Engines** manages separate Codex CLI, Claude Code and ACP instances such as OpenCode. A Project Bot’s new chat locks its chosen engine on first send. To change engines, review and hand off up to 8 KB of context to a new chat, or open an empty chat. Global Peer uses Peer Core. [Execution engines guide](docs/docs.html#execution-engines)
 
 A Project Bot can delegate to Workers using other engines. The **Work Panel** collects blockers, links, handoffs and closure decisions in the Matter. Managed workspaces apply execution checks. Computer Use is off by default while its helper awaits physical-machine acceptance. [Work Panel guide](docs/docs.html#working) · [Desktop security guide](docs/docs.html#desktop-security)
 
 The native **iOS and Android betas** connect to a desktop host through **Remote Access**. Enable access on Desktop, scan the pairing code and confirm the security code on both devices. Physical-device acceptance and production push delivery are pending. [Remote Access guide](docs/docs.html#remote-access)
 
-Open **Usage & Quotas** from the activity icon next to Settings in the Desktop sidebar. See quota windows, reset times, daily activity and channel budgets. Open **Settings → Usage** for trends, a heatmap and attribution breakdowns. The bundled offline price catalog supports separate USD and CNY totals. Opt in to local Codex or Claude Code logs to see separately labeled subscription usage estimates. [Usage and budgets guide](docs/docs.html#usage-quotas)
+Open **Usage & Quotas** from the activity icon next to Settings in the Desktop sidebar. Each channel is one card, availability follows the tightest window, and the same cards appear under Settings → Usage. See quota windows, reset times, daily activity and channel budgets. Open **Settings → Usage** for trends, a heatmap and attribution breakdowns. The bundled offline price catalog supports separate USD and CNY totals. Opt in to local Codex or Claude Code logs to see separately labeled subscription usage estimates. [Usage and budgets guide](docs/docs.html#usage-quotas)
 
 ## Develop and extend
 

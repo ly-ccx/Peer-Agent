@@ -50,6 +50,12 @@ pub struct InlineWakeItem {
     pub stall_anchor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initiated_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<Value>,
 }
 
 pub(crate) fn wake_event_session_id(event: &Value) -> Option<&str> {
@@ -242,6 +248,9 @@ fn inline_item(
             .or_else(|| field(payload, "pendingAgentQuestion", 1000)),
         stall_anchor: field(payload, "stallAnchor", 256).or_else(|| field(payload, "stallId", 256)),
         initiated_by: field(payload, "initiatedBy", 64),
+        report_path: report.and_then(|item| item.report_path.clone()),
+        diff_path: report.and_then(|item| item.diff_path.clone()),
+        diff_summary: report.and_then(|item| item.diff_summary.clone()),
     }
 }
 
@@ -337,7 +346,17 @@ fn render_item(mut item: InlineWakeItem, event: &Value, index: usize, budget: us
             &output[..end]
         );
         if truncated {
-            text.push_str("Read the full output with get_session(detail=\"report\") if needed.\n");
+            match item.report_path.as_deref() {
+                Some(path) => {
+                    let _ = writeln!(
+                        text,
+                        "This preview is not the complete worker output. The full report is `{path}`. Page it with get_session(detail=\"report\", offset, maxChars)."
+                    );
+                }
+                None => text.push_str(
+                    "This preview is not the complete worker output. Page it with get_session(detail=\"report\", offset, maxChars).\n",
+                ),
+            }
         }
     }
     text
@@ -357,6 +376,9 @@ fn build_with_reports(
     let count = events.len().min(MAX_ITEMS);
     let chars = MAX_INLINE_WORKER_OUTPUT_CHARS.min((MAX_WAKE_ENVELOPE_BYTES / 2) / count.max(1));
     let mut message = String::from(HEADER);
+    if let Some(guidance) = candidate_review_guidance(events.iter().copied()) {
+        message.push_str(&guidance);
+    }
     let mut omitted = events.len() > count;
     let mut reports = HashMap::new();
     let mut coordination_event_ids = Vec::new();
@@ -405,6 +427,23 @@ fn build_with_reports(
         reports,
         coordination_event_ids,
     }
+}
+
+pub(crate) fn candidate_review_guidance<'a>(
+    events: impl IntoIterator<Item = &'a Value>,
+) -> Option<String> {
+    let candidates: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| event["payload"]["candidateReview"].as_object())
+        .take(4)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\nHost candidate review facts: {}\nRead the recorded report and candidate evidence. In this wake, record a structured disposition: call matter_resolve(outcome=done) if the criteria are supported and no user decision is required; request a revision with matter_post(kind=revision_request) or matter_handoff_run for missing or failed evidence; call matter_post(kind=needs_you) with a question, options and recommendation if you need a user decision. An ordinary text question alone does not record a decision. Review approval does not authorize merging a branch.\n",
+        json!(candidates),
+    ))
 }
 
 pub fn build_inline_wake_message(

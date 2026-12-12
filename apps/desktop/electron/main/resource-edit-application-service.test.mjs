@@ -6,7 +6,7 @@ import { RESOURCE_FILE_REPLACE_PROVIDER } from '@peer-agent/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { createResourceEditStorage } from '../../../../packages/runtime-node/src/project-agent/resource-edit-storage.mjs';
+import { createResourceEditStorage } from './host-runtime/project-agent/resource-edit-storage.mjs';
 import { createResourceEditApplicationService } from './resource-edit-application-service.mjs';
 const hash = text => `sha256:${createHash('sha256').update(text).digest('hex')}`;
 const observed = { resourceId: hash('identity'), contentVersion: hash('base') };

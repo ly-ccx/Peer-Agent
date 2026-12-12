@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { devNull, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createWorkPanelGitRead } from '@peer-agent/runtime-node/git-read';
+import { createWorkPanelGitRead } from '../host-runtime/git-read.mjs';
 import { createWorkPanelGitStatus } from './work-panel-git-status.mjs';
 
 const home = mkdtempSync(join(tmpdir(), 'peer-work-panel-git-home-'));

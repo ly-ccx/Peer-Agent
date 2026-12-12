@@ -68,6 +68,43 @@ describe('provider channel registry', () => {
     assert.equal(resolved.endpoint, 'https://chatgpt.com/backend-api/codex/responses');
     assert.equal(resolved.headers.Authorization, 'Bearer access-token');
     assert.equal(resolved.headers['chatgpt-account-id'], 'acct_1');
+    assert.equal(resolved.headers['OpenAI-Beta'], 'responses=experimental');
+  });
+
+  it('routes official gpt-6 and codex models to Responses and leaves proxies on chat', () => {
+    for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-5.2-codex', 'o3-pro']) {
+      const resolved = resolveChannel({
+        channelId: CHANNEL_IDS.OPENAI,
+        authMethod: 'api_key',
+        apiKey: 'sk-test',
+        model,
+        baseUrl: 'https://api.openai.com/v1',
+      });
+      assert.equal(resolved.wire, 'openai-responses', model);
+      assert.equal(resolved.endpoint, 'https://api.openai.com/v1/responses', model);
+      assert.equal(resolved.testEndpoint, 'https://api.openai.com/v1/responses', model);
+      assert.equal(resolved.headers['OpenAI-Beta'], undefined, model);
+    }
+
+    const proxy = resolveChannel({
+      channelId: CHANNEL_IDS.OPENAI,
+      authMethod: 'api_key',
+      apiKey: 'sk-test',
+      model: 'gpt-6.2-sol',
+      baseUrl: 'https://proxy.example/v1',
+    });
+    assert.equal(proxy.wire, 'openai-chat');
+    assert.equal(proxy.endpoint, 'https://proxy.example/v1/chat/completions');
+
+    const compatible = resolveChannel({
+      channelId: CHANNEL_IDS.OPENAI_COMPATIBLE,
+      authMethod: 'api_key',
+      apiKey: 'sk-test',
+      model: 'gpt-6.2-sol',
+      baseUrl: 'https://api.openai.com/v1',
+    });
+    assert.equal(compatible.wire, 'openai-chat');
+    assert.equal(compatible.endpoint, 'https://api.openai.com/v1/chat/completions');
   });
 
   it('resolves Grok subscription through the Grok Build Responses API', () => {
@@ -95,6 +132,43 @@ describe('provider channel registry', () => {
     assert.equal(resolved.reasoningEffortMap?.xhigh, 'xhigh');
   });
 
+  it('lets an OpenAI API key use chat completions and responses', () => {
+    const chat = resolveChannel({
+      channelId: CHANNEL_IDS.OPENAI,
+      authMethod: 'api_key',
+      apiKey: 'sk-test',
+      model: 'gpt-6.2-sol',
+      wireOverride: 'openai-chat',
+    });
+    const responses = resolveChannel({
+      channelId: CHANNEL_IDS.OPENAI,
+      authMethod: 'api_key',
+      apiKey: 'sk-test',
+      model: 'gpt-6.2-sol',
+      wireOverride: 'openai-responses',
+    });
+    assert.equal(chat.wire, 'openai-chat');
+    assert.equal(chat.endpoint, 'https://api.openai.com/v1/chat/completions');
+    assert.equal(chat.headers.Authorization, 'Bearer sk-test');
+    assert.equal(chat.supportsReasoning, true);
+    assert.equal(responses.wire, 'openai-responses');
+    assert.equal(responses.endpoint, 'https://api.openai.com/v1/responses');
+    assert.equal(responses.headers.Authorization, 'Bearer sk-test');
+    assert.equal(responses.supportsReasoning, true);
+    assert.equal(responses.headers['OpenAI-Beta'], undefined);
+    for (const wireOverride of ['openai-chat', 'openai-responses']) {
+      const catalog = resolveModelCatalogRequestConfig({
+        channelId: CHANNEL_IDS.OPENAI,
+        authMethod: 'api_key',
+        apiKey: 'sk-test',
+        wireOverride,
+      });
+      assert.equal(catalog.baseUrl, 'https://api.openai.com/v1');
+      assert.equal(catalog.headers.Authorization, 'Bearer sk-test');
+      assert.equal(catalog.modelCatalogOverride, false);
+    }
+  });
+
   it('rejects OAuth wire override to chat completions', () => {
     assert.throws(
       () => resolveChannel({
@@ -118,6 +192,16 @@ describe('provider channel registry', () => {
 
     assert.equal(resolved.wire, 'openai-responses');
     assert.equal(resolved.endpoint, 'https://gateway.example/v1/responses');
+    assert.equal(resolved.headers['OpenAI-Beta'], 'responses=experimental');
+
+    const official = resolveChannel({
+      channelId: 'openai-compatible',
+      authMethod: 'api_key',
+      wireOverride: 'openai-responses',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-test',
+    });
+    assert.equal(official.headers['OpenAI-Beta'], undefined);
   });
 
   it('rejects custom headers that override auth or protocol-required headers', () => {
@@ -164,7 +248,7 @@ describe('provider channel registry', () => {
 
     assert.equal(resolved.reasoningParamStyle, 'openai-effort');
     assert.deepEqual(resolved.reasoningEffortMap, reasoningEffortMap);
-    assert.deepEqual(resolved.reasoningEffortLevels, ['low', 'medium', 'high', 'xhigh']);
+    assert.deepEqual(resolved.reasoningEffortLevels, ['minimal', 'low', 'medium', 'high', 'xhigh']);
   });
 
   it('resolves Gemini endpoints with API key query auth', () => {

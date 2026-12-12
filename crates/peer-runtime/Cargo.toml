@@ -1,6 +1,6 @@
 [package]
 name = "peer-runtime"
-version = "0.1.0-rc.54"
+version = "0.1.0-rc.55"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
@@ -26,9 +26,14 @@ zeroize = "1.8.2"
 time = { version = "=0.3.55", features = ["parsing", "formatting"] }
 uuid = { version = "=1.18.1", features = ["v4"] }
 reqwest = { version = "=0.12.24", default-features = false, features = ["rustls-tls", "json", "stream", "gzip", "brotli", "deflate"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+tar = "=0.4.44"
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+bzip2 = "=0.5.2"
 sha2.workspace = true
 subtle = "=2.6.1"
 sha1 = "=0.10.7"
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["std"] }
 base64 = "=0.22.1"
 percent-encoding = "=2.3.2"
@@ -52,10 +57,15 @@ webpki-roots = "=1.0.12"
 rustix = { version = "1.1.4", features = ["process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
-sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 winsafe = { version = "=0.0.25", features = ["kernel"] }
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+aes = "=0.8.4"
+cbc = "=0.1.2"
+cipher = { version = "=0.4.4", features = ["block-padding", "std"] }
 libproc = "=0.14.11"
 libc = "0.2.186"
 
@@ -63,6 +73,9 @@ libc = "0.2.186"
 nix = { version = "=0.29.0", default-features = false, features = ["fs"] }
 
 [dev-dependencies]
+aes = "=0.8.4"
+cbc = "=0.1.2"
+cipher = { version = "=0.4.4", features = ["block-padding", "std"] }
 peer-store = { path = "../peer-store", features = ["test-fixtures"] }
 proptest = { version = "=1.9.0", default-features = false, features = ["std"] }
 futures-util = "0.3"

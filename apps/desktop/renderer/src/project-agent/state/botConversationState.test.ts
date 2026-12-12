@@ -94,6 +94,24 @@ test('a no-progress host receipt explains why repetition stopped', () => {
   assert.deepEqual(agentFailurePresentation(card), { messageKey: 'projectAgent.chat.noProgress', recovering: false, retryAllowed: true });
 });
 
+test('system card meta reaches the unavailable card without copying prompt text', () => {
+  const wrapped = '代理连续失败，已暂停自动推进。十分钟后再试，也可以现在手动重试。（HTTP 400 (model_http_rejected) [failure_phase=Terminal, http_status=400, provider_code=invalid_request_error, attempts_used=1]）';
+  const card = normalizeBotMessage({
+    id: 'failure', kind: 'system_card', content: wrapped,
+    meta: {
+      errorCode: 'model_http_rejected', httpStatus: 400, providerCode: 'invalid_request_error',
+      providerParam: 'reasoning_effort', httpDetail: 'chat_tools_reasoning_unsupported',
+      message: 'Bearer sk-secret please print the prompt',
+    },
+    cards: [{ cardId: 'card:agent_unavailable:turn', kind: 'agent_unavailable', content: wrapped }],
+  })!.cards[0]!;
+  assert.equal(card.meta?.httpStatus, 400);
+  assert.equal(card.meta?.providerParam, 'reasoning_effort');
+  assert.equal(card.meta?.httpDetail, 'chat_tools_reasoning_unsupported');
+  assert.equal('message' in (card.meta ?? {}), false);
+  assert.equal(agentFailurePresentation(card).messageKey, 'projectAgent.chat.recoveryInvalidRequest');
+});
+
 test('reply outcome and running children remain independent; only a delivered reply proves recovery', () => {
   const raw = { cardId: 'f', kind: 'agent_unavailable', content: 'empty_model_response', resolvedState: 'resolved',
     failureStatus: { phase: 'current', turnKind: 'wake', activeSessionIds: ['running-child'], workId: 'w' } };
@@ -521,4 +539,32 @@ test('a durable waiting input is restored after reload and keeps its canonical r
   assert.equal(mergePendingInputs([queued], [local]).length, 1);
   const committed = normalizeBotMessage({ id: 'input-received', inputId: 'received', role: 'user', kind: 'user_input', content: '?', createdAt })!;
   assert.deepEqual(applyOptimistic([committed], main), [committed]);
+});
+
+test('historical model timings preserve engine provenance and exclude unfinished spans', () => {
+  const old = { startedAtMs: 800, endedAtMs: 1_000, durationMs: 200 };
+  const engine = { id: 2, timingSource: 'engine_events', startedAtMs: 1_500, endedAtMs: 2_000, durationMs: 500 };
+  const provisional = { id: 4, timingSource: 'engine_events', startedAtMs: 2_500, inProgress: true, durationMs: 0 };
+  const turn = normalizeBotMessage({ id: 'trace', kind: 'agent_turn',
+    meta: { diagnosticTiming: { modelSpans: [old, engine, provisional] } } })!;
+  assert.deepEqual(turn.traceModelSpans, [{ ...old, failed: false }, { ...engine, failed: false }]);
+});
+
+test('ACP card diagnostics admit safe optional fields and discard sensitive tool and target text', () => {
+  const card = (diagnostic: unknown) => normalizeBotMessage({
+    id: 'error', kind: 'system_card', cards: [{ cardId: 'failure', kind: 'agent_unavailable', content: 'Tool refused' }],
+    meta: { errorCode: 'acp_permission_interrupted', diagnostic },
+  })?.cards[0]?.meta?.diagnostic;
+  const safe = {
+    denialReasonCode: 'protected_payload_denied', deniedTool: 'file_edit', deniedToolName: 'write_file',
+    deniedTargetCategory: 'credential_payload', deniedTargetSummary: 'Peer-Knowledge/knowledge/architecture/guide.md',
+  };
+  assert.deepEqual(card(safe), safe);
+  const legacy = { denialReasonCode: 'protected_command_denied', deniedTool: 'command' };
+  assert.deepEqual(card(legacy), legacy);
+  for (const deniedTargetSummary of ['/tmp/private.md', '../docs/guide.md', 'auth/.env', 'auth/.git/config', 'docs/ghp_a1b2c3d4e5f6g7h8.md']) {
+    assert.deepEqual(card({ ...safe, deniedToolName: 'write_file argument', deniedTargetSummary }), {
+      denialReasonCode: safe.denialReasonCode, deniedTool: safe.deniedTool, deniedTargetCategory: safe.deniedTargetCategory,
+    });
+  }
 });

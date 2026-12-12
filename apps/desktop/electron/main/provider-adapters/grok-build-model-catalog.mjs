@@ -1,5 +1,5 @@
 import { fetchGrokWithConnectionRecovery } from '../provider-transports/grok-fetch.mjs';
-import { GROK_SUBSCRIPTION_BASE_URL, buildGrokSubscriptionHeaders } from '@peer-agent/runtime-node';
+import { GROK_SUBSCRIPTION_BASE_URL, buildGrokSubscriptionHeaders } from '../host-runtime/index.mjs';
 
 export const GROK_BUILD_BASE_URL = GROK_SUBSCRIPTION_BASE_URL;
 export const GROK_BUILD_DEFAULT_MODEL = 'grok-4.5';

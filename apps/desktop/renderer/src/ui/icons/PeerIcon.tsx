@@ -56,6 +56,7 @@ export type PeerIconName =
   | 'historyLog'
   | 'clock'
   | 'listPanel'
+  | 'lock'
   | 'gitBranch'
   | 'search'
   | 'shuffle'
@@ -88,7 +89,16 @@ export type PeerIconName =
   | 'arrowRightOff'
   | 'bolt'
   | 'sun'
-  | 'moon';
+  | 'moon'
+  | 'messageSquarePlus'
+  | 'pinOff'
+  | 'checkCheck'
+  | 'folderOpen'
+  | 'users'
+  | 'smartphone'
+  | 'qrCode'
+  | 'wifi'
+  | 'shieldCheck';
 
 const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   download: <><circle cx="12" cy="12" r="9" /><path d="M12 7v9" /><path d="m8.5 12.5 3.5 3.5 3.5-3.5" /></>,
@@ -145,7 +155,8 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   usageVendor: <><rect x="2.5" y="3.5" width="11" height="9" rx="2" /><path d="M2.5 6.8h11m-3.3 2.8h1.6" /></>,
   gitBranch: <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="6" r="2" /><path d="M6 7v10m12-9a7 7 0 0 1-7 7H6" /></>,
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
-  listPanel: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M8 9h8m-8 5h6" /></>,
+  listPanel: <><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M7.5 9.5h9m-9 5h6" /></>,
+  lock: <><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></>,
   history: <><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6M12 7v5l3 2" /></>,
   historyLog: <path d="M4 6h.5M4 12h.5M4 18h.5M10 6h10M10 12h10M10 18h10" />,
   search: <><circle cx="10.5" cy="10.5" r="7.5" /><path d="m16 16 5 5" /></>,
@@ -160,7 +171,7 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   agentPrism: <><path d="m12 2 10 10-10 10L2 12Zm0 0v20M2 12h20" /></>,
   agentWeave: <><rect x="3" y="7" width="18" height="10" rx="5" /><rect x="7" y="3" width="10" height="18" rx="5" /></>,
   agentSpark: <path d="m12 2 3 7 7 3-7 3-3 7-3-7-7-3 7-3Z" />,
-  agentFacet: <><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 10 9-5m-9 5L3 7m9 5v10" /></>,
+  agentFacet: <><path d="m12 2.5 8.5 4.75v9.5L12 21.5l-8.5-4.75v-9.5Zm0 9.5 8.5-4.75M12 12 3.5 7.25M12 12v9.5" /></>,
   agentLeaf: <><path d="M12 13C3 13 2 6 3 3c7-1 10 3 9 10Zm0 0c9 0 10-7 9-10-7-1-10 3-9 10Zm0 0v8m-5-4 5 4 5-4" /></>,
   agentKnot: <><rect x="3" y="3" width="12" height="12" rx="4" /><rect x="9" y="9" width="12" height="12" rx="4" /></>,
   check: <path d="m5 12 4 4L19 6" />,
@@ -204,6 +215,15 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
       <path d="m5 12 7 7 7-7" />
     </>
   ),
+  messageSquarePlus: <><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h7" /><path d="M16 5h6M19 2v6" /></>,
+  pinOff: <><path d="M12 17v5" /><path d="M15 9.34V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4H7.89" /><path d="m2 2 20 20" /><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h11" /></>,
+  checkCheck: <><path d="M18 6 7 17l-5-5" /><path d="m22 10-7.5 7.5L13 16" /></>,
+  folderOpen: <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />,
+  users: <><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></>,
+  smartphone: <><rect x="6" y="2.5" width="12" height="19" rx="2.6" /><path d="M10.5 18h3" /></>,
+  qrCode: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2" /></>,
+  wifi: <><path d="M5 12.55a11 11 0 0 1 14.08 0" /><path d="M8.53 16.11a6 6 0 0 1 6.95 0" /><circle cx="12" cy="19.5" r="1" fill="currentColor" stroke="none" /></>,
+  shieldCheck: <><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z" /><path d="m9.5 12 1.8 1.8 3.6-3.8" /></>,
 };
 
 export function PeerIcon({

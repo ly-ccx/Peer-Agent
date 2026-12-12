@@ -205,6 +205,7 @@ pub async fn logout(
     if after.secret.is_some() {
         return Err(ModelError::new("model_credential_changed"));
     }
+    crate::subscription_catalog::clear(home, id);
     crate::model_oauth::projection::persist(guard, id, &account.auth, None, cancel)
 }
 pub async fn reconcile(
@@ -382,6 +383,7 @@ impl Account {
         }) {
             return Err(ModelError::new("model_oauth_commit_unknown"));
         }
+        crate::subscription_catalog::clear(&self.home, &self.id);
         // The Vault readback already proved the credential update. A later config
         // incident cannot turn that fact into a claim that login did not commit.
         if self.validate().is_err() {

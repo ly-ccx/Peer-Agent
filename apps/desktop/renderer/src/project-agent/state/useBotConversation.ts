@@ -4,14 +4,16 @@ import { clientApi } from '../../clientApi';
 import { useInputRecoverySession, useInputRecoveryState } from './useInputRecovery';
 import { conversationInputKeys } from './inputRecoveryProjection';
 import { projectBotRecoveryStatus, projectInputWasReceived, type ProjectAgentSubmitInputResult } from '@peer-agent/protocol';
-import type { BotInputDeliveryRead, DirectConversationRuntime, ProjectAgentActivity } from '@peer-agent/protocol';
+import type { BotInputDeliveryRead, DirectConversationRuntime, ProjectAgentActivity, RuntimeBinding } from '@peer-agent/protocol';
 import { attachBotProcesses, isActivityRunning, mergeBotActivity, visibleBotActivity, activityFromConversationSnapshot } from './botActivityState';
 import { recoveryConversationRows } from './recoveryConversationRows.ts';
 import { awaitingInputAnswered, continuousReplyRows, type AwaitingBotInput } from './botReplyContinuity';
 import { questionForInput, hideAcknowledgedQuestions } from './botQuestionState';
 import { createConversationRefresh } from './conversationRefresh.ts';
 import { ConversationCatchUpRequired, conversationDisplaySnapshot, createConversationPager } from './conversationPager.ts';
+import { ConversationTransientError, createTransientRefresh, transientAvailability, transientPendingAvailability } from './conversationTransient.ts';
 import { conversationValuesEqual } from './conversationValueEquality';
+import { createBrowserFrameScheduler, createLeadingFrameBatch } from '../../chat/state/frameCoalescer.ts';
 import { mergeConversationCards, statusAfterRefreshFailure } from './conversationSections.ts';
 import { boundedConversationWindow, botSwitchViewCache, isBotDisplayInvalidation } from './botSwitchViewCache';
 import { conversationReadingMemory } from './conversationReadingMemory';
@@ -31,6 +33,52 @@ interface FamiliarizeOffer {
 }
 
 export type BotConversationStatus = 'loading' | 'ready' | 'error';
+
+export type SetConversationRuntimeResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: string };
+
+/** Only accept activity belonging to this workspace and this exact thread conversation ID. */
+export function shouldAcceptBotActivity(
+  event: { readonly workspaceId: string; readonly conversationId?: string },
+  workspaceId: string,
+  effectiveConversationId?: string,
+): boolean {
+  if (event.workspaceId !== workspaceId) return false;
+  if (!effectiveConversationId || !event.conversationId) return false;
+  return event.conversationId === effectiveConversationId;
+}
+
+/** Synchronously project a runtime switch onto threadRuntime so clearing draft.runtimeOverride on send never flickers. */
+export function applyOptimisticThreadRuntime(
+  previous: DirectConversationRuntime | undefined,
+  binding: RuntimeBinding,
+  conversationId?: string,
+): DirectConversationRuntime {
+  const prevLock = previous?.lockedRuntime;
+  const manifestId = binding.kind === 'acp'
+    ? (binding.acpProductId ?? (prevLock?.kind === 'acp' ? prevLock.manifestId : ''))
+    : binding.kind;
+  const hasLock = previous?.runtimeState === 'locked' || Boolean(prevLock);
+  const nextLock = hasLock
+    ? {
+      ...(prevLock ?? {
+        accountScopeFingerprint: '',
+        lockedAt: new Date().toISOString(),
+      }),
+      kind: binding.kind,
+      instanceId: binding.instanceId ?? prevLock?.instanceId ?? '',
+      manifestId,
+    }
+    : undefined;
+  return {
+    ...previous,
+    conversationId: previous?.conversationId ?? conversationId,
+    runtimeState: hasLock ? 'locked' : (previous?.runtimeState ?? 'empty'),
+    ...(nextLock ? { lockedRuntime: nextLock } : {}),
+    runtimeCandidate: binding,
+  };
+}
 
 function readFamiliarizeOffer(value: unknown): FamiliarizeOffer | null {
   if (!value || typeof value !== 'object') return null;
@@ -70,7 +118,13 @@ function familiarizeMessage(offer: FamiliarizeOffer, createdAt: string): BotChat
   };
 }
 
-export function useBotConversation(workspaceId: string, viewing = true, global = false, conversationId?: string) {
+export function useBotConversation(
+  workspaceId: string,
+  viewing = true,
+  global = false,
+  conversationId?: string,
+  mainConversationId?: string,
+) {
   const slot = useBotSwitchSlot(workspaceId);
   const generation = slot?.generation();
   const viewingRef = useRef(viewing);
@@ -89,6 +143,13 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
   const [familiarizeOffer, setFamiliarizeOffer] = useState<FamiliarizeOffer | null>(() => readFamiliarizeOffer(warm.timeline?.latest.familiarizeOffer));
   const session = useInputRecoverySession(workspaceId, 'desktop', conversationId);
   const [threadRuntime, setThreadRuntime] = useState<DirectConversationRuntime | undefined>(warm.threadRuntime);
+  const threadRuntimeRef = useRef<DirectConversationRuntime | undefined>(threadRuntime);
+  threadRuntimeRef.current = threadRuntime;
+  const effectiveConversationId = conversationId ?? threadRuntime?.conversationId ?? mainConversationId ?? slot?.conversationId;
+  const effectiveConversationIdRef = useRef<string | undefined>(effectiveConversationId);
+  effectiveConversationIdRef.current = effectiveConversationId;
+  const runtimeCommitSeqRef = useRef(0);
+  const pendingRuntimeSwitchRef = useRef(false);
   useLayoutEffect(() => {
     if (!viewing && session.hasUnsavedChanges()) void session.flush();
   }, [session, viewing]);
@@ -168,31 +229,53 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
         const revision = activityEventRef.current;
         const delivery = !params.before ? slot?.begin('delivery') : undefined;
         const result = await clientApi.projectAgentReadConversation({ workspaceId, conversationId, ...params, presentationOnly: true, view: 'interactions' });
-        if (!result.ok) delivery?.fail(result.code);
-        else if (delivery) delivery.commit({
-          deliveryBlocker: result.deliveryBlocker, pendingInputs: result.pendingInputs,
-          pendingInputsTotal: result.pendingInputsTotal, pendingInputsTruncated: result.pendingInputsTruncated,
-          pendingInputsErrorCode: result.pendingInputsErrorCode,
-        });
+        const windowTransient = Boolean(transientAvailability(result));
+        const queueTransient = !params.before && Boolean(transientPendingAvailability(result));
+        if (windowTransient || queueTransient) openDelivery = delivery;
+        else if (!result.ok) {
+          openDelivery = undefined;
+          delivery?.fail(result.code);
+        } else if (delivery) {
+          openDelivery = undefined;
+          delivery.commit({
+            deliveryBlocker: result.deliveryBlocker, pendingInputs: result.pendingInputs,
+            pendingInputsTotal: result.pendingInputsTotal, pendingInputsTruncated: result.pendingInputsTruncated,
+            pendingInputsErrorCode: result.pendingInputsErrorCode,
+          });
+        }
         // A cold view can be left while its first IPC is still in flight.
         // Prime only its own unfilled slot; a newer visit wins the ticket.
         if (result.ok && !result.availability && !params.before && !params.sourceVersion && !result.status && !active() && timeline?.current() && !slot?.read('timeline')?.value) {
           timeline.commit({ latest: conversationDisplaySnapshot(result) });
         }
         if (active() && !params.before) {
-          if (result.threadRuntime) {
+          if (result.threadRuntime && !pendingRuntimeSwitchRef.current) {
             const next = result.threadRuntime;
+            if (!conversationId && next.conversationId) {
+              effectiveConversationIdRef.current = next.conversationId;
+            }
             slot?.begin('threadRuntime').commit(next);
+            threadRuntimeRef.current = next;
             setThreadRuntime(previous => conversationValuesEqual(previous, next) ? previous : next);
           }
           setRuntimeRecovery(result.recovery ?? null);
           setRecoveryAttention(result.recoveryAttention === true);
-          // Blockers are independent of transcript availability. Queue errors retain the last receipt list.
+          // A rebuilding queue keeps the receipts already on screen. The mapped
+          // error code is not a failure until silent retries are exhausted.
+          if (queueTransient) {
+            heldQueueCode = result.pendingInputsErrorCode ?? transientPendingAvailability(result) ?? undefined;
+            queueNeedsRetry = true;
+          } else {
+            heldQueueCode = undefined;
+            queueNeedsRetry = false;
+          }
           setInputDelivery(previous => {
             const next = {
               ...previous,
               ...('deliveryBlocker' in result ? { deliveryBlocker: result.deliveryBlocker } : {}),
-              pendingInputsErrorCode: result.pendingInputsErrorCode ?? (!result.ok ? previous.pendingInputsErrorCode : undefined),
+              pendingInputsErrorCode: queueTransient
+                ? previous.pendingInputsErrorCode
+                : result.pendingInputsErrorCode ?? (!result.ok ? previous.pendingInputsErrorCode : undefined),
             };
             return conversationValuesEqual(previous, next) ? previous : next;
           });
@@ -237,7 +320,11 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     const cardRefresh = createConversationRefresh(async () => {
       const cardTicket = slot?.begin('cards');
       try {
-        const result = conversationId ? { ok: true, cards: [] } : await clientApi.projectAgentReadConversation({ workspaceId, view: 'cards' });
+        const result = await clientApi.projectAgentReadConversation({
+          workspaceId,
+          ...(conversationId ? { conversationId } : {}),
+          view: 'cards',
+        });
         if (result.ok) cardTicket?.commit(result.cards ?? []);
         else cardTicket?.fail(result.code);
         if (!active()) return;
@@ -252,6 +339,31 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
         if (active()) { setCardsVerified(false); setCardsError(true); }
       }
     }, { delayMs: 80 });
+    let queueNeedsRetry = false;
+    let heldQueueCode: string | undefined;
+    let openDelivery: { fail: (code?: string) => void } | undefined;
+    let refreshNow = () => {};
+    const transient = createTransientRefresh({
+      schedule: (ms, run) => {
+        const timer = setTimeout(run, ms);
+        return () => clearTimeout(timer);
+      },
+      onExhausted: (kind) => {
+        if (!active()) return;
+        if (kind === 'messages') {
+          setRefreshError(true);
+          setStatus(statusAfterRefreshFailure);
+        }
+        if (heldQueueCode) {
+          const code = heldQueueCode;
+          setInputDelivery(previous => {
+            const next = { ...previous, pendingInputsErrorCode: code };
+            return conversationValuesEqual(previous, next) ? previous : next;
+          });
+        }
+      },
+      onRetry: () => refreshNow(),
+    });
     let pausedCatchUp = false;
     const refresh = createConversationRefresh(async () => {
       if (pausedCatchUp) return;
@@ -270,7 +382,24 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
         previousTip = tip;
         initializedRead = true;
         activityTicket?.commit(pager.latestActivity());
+        if (queueNeedsRetry) {
+          if (transient.note('queue')) openDelivery?.fail(heldQueueCode);
+        } else {
+          transient.reset();
+          heldQueueCode = undefined;
+          openDelivery = undefined;
+        }
       } catch (error) {
+        if (error instanceof ConversationTransientError) {
+          const exhausted = active() && transient.note('messages');
+          if (exhausted) {
+            timeline?.fail(error.code);
+            activityTicket?.fail();
+            openDelivery?.fail(error.code);
+          }
+          if (active()) void cardRefresh.request();
+          return;
+        }
         const code = error instanceof Error ? error.message : undefined;
         timeline?.fail(code);
         activityTicket?.fail();
@@ -281,25 +410,47 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
       }
       if (active()) void cardRefresh.request();
     }, { delayMs: 80 });
+    refreshNow = () => { void refresh.start(); };
     const onChange = (event: { workspaceIds?: readonly string[] }) => {
       const ids = event?.workspaceIds ?? [];
       if (ids.length > 0 && !ids.includes(workspaceId)) return;
+      transient.reset();
       if (pausedCatchUp) void cardRefresh.request(); else void refresh.request();
     };
-    refreshRef.current = () => { pausedCatchUp = false; void refresh.start(); };
+    refreshRef.current = () => {
+      pausedCatchUp = false;
+      transient.reset();
+      queueNeedsRetry = false;
+      heldQueueCode = undefined;
+      void refresh.start();
+    };
     const offMessages = clientApi.onProjectAgentConversationChanged(onChange);
     const offFacts = clientApi.onProjectAgentChanged(onChange);
+    const immediateActivity = new Set(['awaiting_permission', 'settling', 'done', 'error', 'stopped', 'disposed']);
+    const activityBatch = createLeadingFrameBatch<ProjectAgentActivity>({
+      scheduler: createBrowserFrameScheduler(),
+      now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
+      isImmediate: (event) => immediateActivity.has(event.phase),
+      commit: (event) => {
+        if (!active()) return;
+        // Commit into the retained switch-view cache once per animation frame
+        // instead of synchronously JSON.stringify + TextEncoder on every raw token.
+        slot?.begin('activity').commit(event);
+        setActivity(current => mergeBotActivity(current, event, workspaceId));
+      },
+    });
     const offActivity = clientApi.onProjectAgentActivity(event => {
-      if (!active() || event.workspaceId !== workspaceId || (slot?.conversationId && event.conversationId !== slot.conversationId)) return;
+      if (!active() || !shouldAcceptBotActivity(event, workspaceId, effectiveConversationIdRef.current)) return;
       activityEventRef.current += 1;
-      slot?.begin('activity').commit(event);
-      setActivity(current => mergeBotActivity(current, event, workspaceId));
+      activityBatch.push(event);
       if (['awaiting_permission', 'done', 'error', 'stopped', 'disposed'].includes(event.phase)) onChange({ workspaceIds: [workspaceId] });
     });
     void refresh.start();
     return () => {
+      activityBatch.cancel();
       refresh.stop();
       cardRefresh.stop();
+      transient.stop();
       pager.stop();
       if (pagerRef.current === pager) pagerRef.current = null;
       refreshRef.current = null;
@@ -311,6 +462,11 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     };
   }, [dropEchoed, workspaceId, conversationId, slot, generation, readingIdentity, warm.timeline]);
 
+  const loadNewer = useCallback(async () => {
+    const pager = pagerRef.current;
+    try { await pager?.newer(); }
+    catch { if (pagerRef.current === pager) setRefreshError(true); }
+  }, []);
   const loadOlder = useCallback(async () => {
     const pager = pagerRef.current;
     setOlderError(false);
@@ -337,6 +493,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
         setThreadRuntime(previous => ({
           ...previous, conversationId: previous?.conversationId ?? conversationId,
           runtimeState: 'locked', lockedRuntime: locked,
+          ...(input.runtimeOverride ? { runtimeCandidate: input.runtimeOverride } : {}),
         }));
       }
       setAwaitingInputs(current => [...current.filter(item => item.inputId !== input.inputId), {
@@ -345,10 +502,63 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     }
     return result;
   }, [conversationId, workspaceId]);
+  const setConversationRuntime = useCallback(async (runtimeBinding: RuntimeBinding): Promise<SetConversationRuntimeResult> => {
+    const ticket = generationRef.current;
+    const seq = runtimeCommitSeqRef.current + 1;
+    runtimeCommitSeqRef.current = seq;
+    const previous = threadRuntimeRef.current;
+    const optimistic = applyOptimisticThreadRuntime(previous, runtimeBinding, conversationId ?? effectiveConversationIdRef.current);
+    pendingRuntimeSwitchRef.current = true;
+    threadRuntimeRef.current = optimistic;
+    slot?.begin('threadRuntime').commit(optimistic);
+    setThreadRuntime(current => conversationValuesEqual(current, optimistic) ? current : optimistic);
+    try {
+      const result = await clientApi.projectAgentSetConversationRuntime({
+        workspaceId,
+        ...(conversationId ? { conversationId } : {}),
+        runtimeBinding,
+      });
+      if (generationRef.current !== ticket || runtimeCommitSeqRef.current !== seq) {
+        return result?.ok ? { ok: true } : { ok: false, code: result?.code || 'RUNTIME_BINDING_REJECTED' };
+      }
+      pendingRuntimeSwitchRef.current = false;
+      if (result?.ok) {
+        if (result.threadRuntime) {
+          const next = result.threadRuntime;
+          slot?.begin('threadRuntime').commit(next);
+          threadRuntimeRef.current = next;
+          setThreadRuntime(current => conversationValuesEqual(current, next) ? current : next);
+        }
+        return { ok: true };
+      }
+      if (previous) slot?.begin('threadRuntime').commit(previous);
+      threadRuntimeRef.current = previous;
+      setThreadRuntime(previous);
+      return { ok: false, code: result?.code || 'RUNTIME_BINDING_REJECTED' };
+    } catch (error) {
+      const code = (error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string')
+        ? (error as { code: string }).code
+        : 'peer_core_not_ready';
+      if (generationRef.current === ticket && runtimeCommitSeqRef.current === seq) {
+        pendingRuntimeSwitchRef.current = false;
+        if (previous) slot?.begin('threadRuntime').commit(previous);
+        threadRuntimeRef.current = previous;
+        setThreadRuntime(previous);
+      }
+      return { ok: false, code };
+    }
+  }, [workspaceId, conversationId, slot]);
   const clearRestoredNotice = useCallback(() => setRestoredNotice(null), []);
   const send = useCallback(async (_text?: string, quoteRefs: readonly string[] = []) => {
     const ticket = generationRef.current;
     setRestoredNotice(null);
+    const pendingOverride = recovery.session.getSnapshot().draft.runtimeOverride;
+    if (pendingOverride) {
+      const optimistic = applyOptimisticThreadRuntime(threadRuntimeRef.current, pendingOverride, conversationId ?? effectiveConversationIdRef.current);
+      threadRuntimeRef.current = optimistic;
+      slot?.begin('threadRuntime').commit(optimistic);
+      setThreadRuntime(current => conversationValuesEqual(current, optimistic) ? current : optimistic);
+    }
     const answerTo = questionForInput(applyOptimistic(decorated, pending), quoteRefs);
     const result = await recovery.session.send({ quoteRefs, answerTo });
     if (generationRef.current === ticket && result.code === 'QUESTION_CLOSED') {
@@ -358,7 +568,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
       }
     }
     return received(result, ticket);
-  }, [recovery.session, decorated, pending, received]);
+  }, [recovery.session, decorated, pending, received, conversationId, slot]);
   const answer = useCallback(async (text: string, answerTo?: string) => {
     const ticket = generationRef.current;
     return received(await recovery.session.send({ text, answerTo, useDraft: false }), ticket);
@@ -416,6 +626,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
   return {
     status,
     threadRuntime,
+    setConversationRuntime,
     actionsReady: cardsVerified && verified,
     deliveryVerified: verified,
     readingIdentity, historyRevision,
@@ -433,7 +644,7 @@ export function useBotConversation(workspaceId: string, viewing = true, global =
     stopping, stopError, stop, followRequestId,
     hasOlder,
     olderError,
-    loadOlder,
+    loadOlder, loadNewer,
     locateMessage,
     send,
     answer,

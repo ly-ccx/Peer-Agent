@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import { accessLevelTitle } from '../../chat/state/preferences.ts';
-import { PROJECT_CREATION_CAPABILITY } from '../state/globalConcierge.ts';
+import { PROJECT_CREATION_CAPABILITY, isProjectCreationCapability } from '../state/globalConcierge.ts';
 import { approvalPresentation } from './approvalPresentation.ts';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt.ts';
 import * as recoveryPresentation from '../state/recoveryPresentation.ts';
@@ -25,7 +25,7 @@ const modules: Record<string, unknown> = {
   react: { useId: () => 'disclosure', useState: () => [states[hook++], () => {}], useRef: () => ({ current: false }), useContext: () => null },
   'react/jsx-runtime': jsx,
   '../ExecutorIcon': { FrozenExecutorBadge: 'frozen-executor' },
-  '../state/globalConcierge': { PROJECT_CREATION_CAPABILITY },
+  '../state/globalConcierge': { PROJECT_CREATION_CAPABILITY, isProjectCreationCapability },
   '../state/cardDecisionReceipt': { approvalCardReceipt, cardDecisionKey },
   '../state/recoveryPresentation': recoveryPresentation,
   '../../ui/resources/useResourceState': { useResourceRead: () => ({}) },
@@ -33,7 +33,8 @@ const modules: Record<string, unknown> = {
   '../state/useInputRecovery': {}, '../../clientApi': {},
   '../../chat/components/markdown/MarkdownMessage': { MarkdownMessage: 'markdown' },
   '../../ui/icons': { PeerIcon: 'icon' },
-  '../state/botConversationState': {}, '../state/replyRecoveryState': {}, '../state/cardActionError': {},
+  '../state/botConversationState': {}, '../state/replyRecoveryState': { budgetFailureDetail: () => null }, '../state/cardActionError': {},
+  './HandoffCardView': { HandoffCardView: 'handoff' },
   './CompletionReview': { CompletionReview: 'review' }, './BotInputContext': { BotInputContext: {} },
   './useQuestionDismissal': { useQuestionDismissal: () => ({ present: true }) },
   './useCardPresence': { useCardPresence: (cards: BotChatCard[]) => ({ visible: cards, close() {} }) },
@@ -112,6 +113,24 @@ test('project creation exposes only the single-use decisions and retains its rea
   assert.equal(buttons(settled), 0);
 });
 
+test('an external engine creation approval uses the same bind card and open review', () => {
+  assert.equal(isProjectCreationCapability('local.peer_control.global_bot_create'), true);
+  assert.equal(isProjectCreationCapability('local.shell.exec'), false);
+  const creation: BotChatCard = {
+    ...source, cardId: 'card:approval:external', content: 'local.peer_control.global_bot_create', approvalReview: '{}',
+    refs: { approvalId: 'external', capabilityId: 'local.peer_control.global_bot_create', turnId: 'turn', toolCallId: 'tool' },
+    actions: ['allow', 'allow_task', 'reject', 'cancel'].map(id => ({ id })),
+  };
+  const tree = render(creation);
+  const serialized = JSON.stringify(tree);
+  assert.equal(buttons(tree), 3);
+  assert.match(serialized, /bot-project-creation-approval/);
+  assert.match(serialized, /creation-review/);
+  assert.match(serialized, /仅此一次批准/);
+  assert.match(serialized, /拒绝/);
+  assert.doesNotMatch(serialized, /local\.peer_control\.global_bot_create/);
+});
+
 test('worker approval uses the legacy decision route with only the host-supported actions', () => {
   const review = JSON.stringify({ tool: 'bash', arguments: { command: 'pwd', cwd: '/task/worktree' },
     riskLevel: 'L1_local_read', reasonCode: 'approval_required_no_os_sandbox' });
@@ -154,4 +173,38 @@ test('worker approval uses the legacy decision route with only the host-supporte
 test('full access discloses the worktree and OS isolation boundary in both locales', () => {
   assert.match(accessLevelTitle('full_local', true), /符合规则.*工作目录.*重新签署后的复核.*没有操作系统级的文件隔离保护/);
   assert.match(accessLevelTitle('full_local', false), /admitted.*worktree.*reissue checks.*lack OS filesystem isolation/);
+});
+
+test('the managed-worktree card renders one reason and one next action without spilling host prose', () => {
+  const tree = render({
+    cardId: 'card:agent_unavailable:acp', kind: 'agent_unavailable', content: 'permission denied: /private/fixture',
+    meta: { errorCode: 'acp_permission_interrupted', diagnostic: { denialReasonCode: 'managed_worktree_write_denied' } },
+    actions: [{ id: 'retry' }],
+  });
+  const visible = JSON.stringify(tree);
+  assert.equal(visible.match(/受管工作树的直接写入已被阻止/g)?.length, 1);
+  assert.match(visible, /请通过任务书与其执行者继续协作/);
+  assert.match(visible, /继续尝试/);
+  assert.doesNotMatch(visible, /\/private\/fixture|主机器人本次回复未完成|代理暂时无法处理这条消息/);
+});
+
+test('ACP payload card shows the tool and verified relative target with no raw engine content', () => {
+  const tree = render({
+    cardId: 'payload', kind: 'agent_unavailable', content: 'engine details: /tmp/private.md',
+    meta: { errorCode: 'acp_permission_interrupted', diagnostic: {
+      denialReasonCode: 'protected_payload_denied', deniedTool: 'file_edit', deniedToolName: 'write_file',
+      deniedTargetCategory: 'credential_payload', deniedTargetSummary: 'docs/guide.md',
+    } },
+  });
+  const visible = JSON.stringify(tree);
+  assert.match(visible, /高置信凭据/);
+  assert.match(visible, /write_file/);
+  assert.match(visible, /docs\/guide\.md/);
+  assert.doesNotMatch(visible, /protected_payload_denied|\/tmp\/private\.md|engine details/);
+});
+
+test('session handoff cards cannot use the generic chat answer renderer, even with a legacy action', () => {
+  const card: BotChatCard = { kind: 'question', cardId: 'card:question:s:handoff_conflict-old', content: 'legacy',
+    actions: [{ id: 'answer', channel: 'project-agent:submit-input', payload: { text: '合回改动' } }] };
+  assert.equal(render(card).type, 'handoff');
 });

@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { readMemoryWriterGuard } from '@peer-agent/runtime-node/data-store';
+import { readMemoryWriterGuard } from './host-runtime/data-store.mjs';
 import {
   daemonConnectOptions,
   daemonHandoffError,

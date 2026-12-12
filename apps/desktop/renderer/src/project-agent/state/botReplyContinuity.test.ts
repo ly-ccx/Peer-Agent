@@ -24,6 +24,21 @@ const userRow = (rows: ReturnType<typeof continuousReplyRows>, id: string) => {
   return input;
 };
 const replies = (rows: ReturnType<typeof continuousReplyRows>) => rows.filter((r): r is BotReplyRow => r.type === 'reply');
+
+test('a folded host report leaves the real failure and later reply visible', () => {
+  const report = (id: string, extra: Record<string, unknown>) => message(id, 'system_card', {
+    turnId: id, replyTo: [user.id], cards: [{ cardId: id, kind: 'agent_unavailable' }], ...extra,
+  });
+  const realFailure = report('denial', { turnKind: 'user', meta: { errorCode: 'acp_permission_interrupted' } });
+  const hostReport = report('fallback-5652', { meta: {
+    errorCode: 'BACKGROUND_VERSION_CHANGED', collapsedDuplicates: { count: 5652, firstId: 'fallback-1' },
+  } });
+  const delivered = message('successful-reply', 'agent_reply', { replyTo: [user.id], content: 'Completed.' });
+  const messages = [user, realFailure, hostReport, delivered];
+  const visible = continuousReplyRows(conversationRows(messages), messages, [], []);
+  assert.deepEqual(replies(visible).map(reply => reply.message?.id), ['denial', 'successful-reply']);
+  assert.equal(userRow(visible, hostReport.id).message.meta.collapsedDuplicates?.count, 5652);
+});
 test('related details point to the same reply ID as the footer even when that reply has a different turn ID', () => {
   const stopped = message('stopped-message', 'system_card', { turnId: 'stopped-turn' });
   const turn = message('final-turn', 'agent_turn');
@@ -359,6 +374,20 @@ test('a restored input waits on its bubble before and after an earlier retry end
   const idleRows = continuousReplyRows([row(older), row(prevFailure), row(newer)], all, [], []);
   assert.deepEqual(replies(idleRows), []);
   assert.equal(userRow(idleRows, newer.id).replyWait, 'waiting');
+});
+
+test('an open failure card claims its input so the bubble does not say it is still waiting', () => {
+  const older = message('input-old', 'user_input', { inputId: 'old', content: '还在吗' });
+  const failure = message('turn-fail-card', 'system_card', {
+    turnId: 'turn-fail',
+    replyTo: [older.id],
+    card: 'agent_unavailable',
+    cards: [{ cardId: 'card:agent_unavailable:turn-fail', kind: 'agent_unavailable', content: '失败' }],
+  });
+  const rows = continuousReplyRows([row(older), row(failure)], [older, failure], [], []);
+  const bubble = userRow(rows, older.id);
+  assert.equal(bubble.replyWait, undefined);
+  assert.equal(userReceipt(bubble.message, false, bubble.replyWait).labelKey, 'projectAgent.chat.received');
 });
 
 

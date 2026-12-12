@@ -6,7 +6,7 @@ use crate::{
     input_diagnostic::{InputDiagnostic, PrepareError},
     providers::{EffectOutcome, interaction},
     sandbox_runtime::{HookPhase, LifecycleIdentity, RuntimeSandboxFacade},
-    tool_result_content::{ArchivePolicy, archive},
+    tool_result_content::{ArchivePolicy, publish_tool_output},
     turn_loop::ToolStep,
 };
 use peer_protocol::{ConversationDispatchPhase, ConversationPendingTool, ExecutionResourceScope};
@@ -31,14 +31,15 @@ impl UnpreparedRejection<'_> {
     }
 
     fn invalid_input(input: InputDiagnostic) -> Self {
+        let code = input.code;
         Self {
             input: Some(input),
-            ..Self::new(input.code)
+            ..Self::new(code)
         }
     }
 
     fn tool_error(&self) -> Value {
-        self.input.map_or_else(
+        self.input.as_ref().map_or_else(
             || json!({"code":self.code,"message":self.message.unwrap_or(self.code),"recoverable":true}),
             InputDiagnostic::tool_error,
         )
@@ -46,6 +47,7 @@ impl UnpreparedRejection<'_> {
 }
 
 pub(super) struct ToolSettlement {
+    retain_live_output: bool,
     name: String,
     capability: String,
     call_id: String,
@@ -54,7 +56,7 @@ pub(super) struct ToolSettlement {
     args: Value,
     write_scope: Option<Value>,
     scopes: Vec<peer_protocol::ExecutionResourceScope>,
-    approval_flags: (bool, bool, bool),
+    approval_flags: (bool, bool, bool, Option<&'static str>),
     grant: ToolGrant,
     hook: hooks::Hooks,
     evidence: Option<Value>,
@@ -92,7 +94,11 @@ impl Host<'_> {
         Ok(commit.snapshot)
     }
 
-    pub(super) async fn tool(&mut self, call: ModelToolCall) -> Result<ToolStep, HostError> {
+    pub(super) async fn tool(
+        &mut self,
+        call: ModelToolCall,
+        retain_live_output: bool,
+    ) -> Result<ToolStep, HostError> {
         self.check_delegated_action_gate()?;
         self.admit_worker_checkout()?;
         self.source_current()?;
@@ -127,6 +133,21 @@ impl Host<'_> {
             .worker
             .as_ref()
             .map_or(&self.projection, |worker| &worker.projection);
+        if let Some(capability) = projection.capability(&call.name)
+            && let Some(code) =
+                super::tool_security::denial(capability, &call.arguments, &self.workspace)
+        {
+            let capability = capability.to_owned();
+            let target = super::tool_security::target(&call.arguments, &self.workspace);
+            return self
+                .deny_unprepared_tool(
+                    &call.name,
+                    &capability,
+                    json!({"target":target}),
+                    UnpreparedRejection::new(code),
+                )
+                .await;
+        }
         let delegated_args = projection
             .has_capability(interaction::PARENT_QUESTION_CAPABILITY)
             .then(|| call.arguments.clone());
@@ -371,6 +392,7 @@ impl Host<'_> {
             requires_process_approval: effect.requires_process_approval(),
             requires_once_approval: effect.requires_once_approval(),
             requires_scoped_approval: effect.requires_scoped_approval(),
+            destructive_review: effect.destructive_review(),
             resource_scopes: &scopes,
         };
         let hook = if self.protected_hook_surface() && !is_user_input {
@@ -445,6 +467,7 @@ impl Host<'_> {
             operation.requires_process_approval,
             operation.requires_once_approval,
             operation.requires_scoped_approval,
+            operation.destructive_review,
         );
         let (outcome, interrupted, background) = if grant.facts["granted"] == true {
             self.dispatch_tool(effect, &mut grant, &dispatch, &scopes)
@@ -512,6 +535,7 @@ impl Host<'_> {
             )
         };
         let settlement = ToolSettlement {
+            retain_live_output,
             name: call.name,
             capability,
             call_id: call_id.clone(),
@@ -554,6 +578,7 @@ impl Host<'_> {
         background: bool,
     ) -> Result<ToolStep, HostError> {
         let ToolSettlement {
+            retain_live_output,
             name,
             capability,
             call_id,
@@ -582,6 +607,7 @@ impl Host<'_> {
             requires_process_approval: approval_flags.0,
             requires_once_approval: approval_flags.1,
             requires_scoped_approval: approval_flags.2,
+            destructive_review: approval_flags.3,
         };
         #[cfg(feature = "test-fixtures")]
         super::fixture_fault(&self.home, "after_effect");
@@ -673,7 +699,10 @@ impl Host<'_> {
         if let Some(error) = outcome.tool_error() {
             result["error"] = error;
         }
-        let current_observation =
+        if result["status"] == "denied" {
+            super::tool_security::diagnose(&mut result, &name, &args, &self.workspace);
+        }
+        let mut current_observation =
             (kind == crate::providers::ToolOutputKind::TurnObservation).then(|| {
                 let output = std::mem::take(&mut result["output"]);
                 let source_version = format!("{:x}", Sha256::digest(output.to_string().as_bytes()));
@@ -681,7 +710,7 @@ impl Host<'_> {
                     "sourceVersion": source_version,
                     "workspaceId": output["bot"]["workspaceId"],
                     "count": output["items"].as_array().map(Vec::len),
-                    "hasNextPage": output["nextCursor"].is_string(),
+                    "hasNextPage": output["nextCursor"].is_string() || output["hasOlderMessages"] == true,
                     "truncated": output["truncated"],
                 });
                 result["output"] = json!({
@@ -745,14 +774,29 @@ impl Host<'_> {
             result["evidence"]["hooks"] = json!(hook.records);
             result["evidence"]["hookFinalDecision"] = json!(hooks::decision_name(hook.decision));
         }
+        super::tool_security::redact(&mut result["output"]);
+        if let Some(error) = result.get_mut("error") {
+            super::tool_security::redact(error);
+        }
+        if let Some(value) = &mut current_observation {
+            super::tool_security::redact(value);
+        }
         let home = self.home.clone();
         let conversation = self.identity.conversation_id.clone();
+        let tool_name = name.clone();
+        let tool_capability = capability.clone();
+        // A scoped control caller has its own response budget and cannot use
+        // the native model's archive reader. The journal still receives the
+        // same archived result, including its immutable content reference.
+        let live_output =
+            (retain_live_output && hook_interrupted.is_none()).then(|| result["output"].clone());
         // Effect completion has already been observed. Content publication is a
         // separately owned task; caller cancellation cannot discard its result.
         let task = tokio::task::spawn_blocking(move || {
             let shell_start =
                 background.then(|| crate::providers::background_start_fields(&result));
-            let mut result = archive(
+            let mut result = publish_tool_output(
+                (&tool_name, &tool_capability),
                 &home,
                 &conversation,
                 result,
@@ -826,6 +870,7 @@ impl Host<'_> {
             return Ok(ToolStep::Continue(call_id));
         }
         if !outcome.ended || outcome.error == Some("execution_outcome_unknown") {
+            self.retain_uncontained_claim(&call_id);
             return Err(HostError("execution_outcome_unknown"));
         }
         let receipt =
@@ -838,6 +883,7 @@ impl Host<'_> {
         self.settle_tool_claim_after_effect(&call_id)?;
         let live_result = current_observation
             .filter(|_| hook_interrupted.is_none())
+            .or(live_output)
             .map(|output| {
                 let mut live = result.clone();
                 live["output"] = output;
@@ -1248,7 +1294,7 @@ impl Host<'_> {
         if let Some(risk_error) = rejection.risk_error {
             grant_facts["metadata"]["shellRiskError"] = json!(risk_error);
         }
-        let result = json!({
+        let mut result = json!({
             "toolCallId": call_id,
             "capabilityId": capability,
             "status": "denied",
@@ -1267,6 +1313,7 @@ impl Host<'_> {
                 "dispatchOutcome": "not_dispatched",
             },
         });
+        super::tool_security::diagnose(&mut result, tool_name, &args, &self.workspace);
         self.tool_facts(
             &message_id,
             &call_id,

@@ -18,12 +18,12 @@ use crate::{
     ProjectRecoveryBarrier, ProjectRegistry, ProjectRegistryEntry, QuestionState,
     RecoveryDiagnostic, SessionSupervisor, SpawnCriterion, SpawnSessionRequest, SubmitInputRequest,
     WatchHost, WatchPublisher, build_session_report, collect_conversation_search_documents,
-    get_session_projected, handoff_question_id,
+    get_session_projected,
     input_delivery::{
         AccountAdmissionHold, InputDeliveryBlocker, InputDeliveryStage, account_admission_code,
     },
     input_queue::ConsumeOutcome,
-    is_handoff_conflict, now_iso, parse_iso_ms, project_completion_review_for_plan,
+    now_iso, parse_iso_ms, project_completion_review_for_plan,
     runner::{
         FailureHoldSignal, IsolatedBotContext, ProjectAgentRunner, RunTurnOptions, TurnAdmission,
         TurnEndKind,
@@ -40,8 +40,8 @@ use peer_runtime::{
 };
 use peer_store::{
     AcquireLease, ApprovalStore, ContextBoundaryCommit, ConversationStore, DirectoryLock,
-    HostIdentity, HostLeaseRecord, HostLeaseStore, HostSurface, NewProjectConversation,
-    PolicyStore, StoreError, read_interactive_result,
+    ExecutionResourceStore, HostIdentity, HostLeaseRecord, HostLeaseStore, HostSurface,
+    NewProjectConversation, PolicyStore, StaleClaimQuery, StoreError, read_interactive_result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -252,13 +252,19 @@ impl PreparedInputDelivery {
                         .ok_or_else(|| {
                             peer_runtime::manifest::InstanceStoreError::new("WORKSPACE_NOT_FOUND")
                         })?;
-                    return DirectRuntimeSelection::for_locked(
+                    return conversation_runtime::adopt_locked_selection(
+                        &ConversationStore::new(home),
                         home,
                         &workspace_path,
+                        input.thread_target.conversation(parent),
                         locked,
                         input.runtime_override.as_ref(),
                     )
-                    .map_err(|error| peer_runtime::manifest::InstanceStoreError::new(error.code));
+                    .map_err(|error| {
+                        peer_runtime::manifest::InstanceStoreError::new(
+                            crate::runtime_binding::unavailable_static(&error),
+                        )
+                    });
                 }
                 DirectRuntimeSelection::resolve(
                     home,
@@ -267,7 +273,7 @@ impl PreparedInputDelivery {
                         .as_ref()
                         .or(profile.runtime_binding.as_ref()),
                     recovered,
-                    !profile.is_global() && input.thread_target.conversation(parent) == parent,
+                    input.thread_target.conversation(parent) == parent,
                 )
             })
             .as_ref()
@@ -352,6 +358,37 @@ pub struct NativeProjectHost {
     interactive_results: InteractiveResultStore,
     inputs_consumed_listener: Mutex<Option<InputsConsumedListener>>,
     matter_changed_listener: Mutex<Option<MatterChangedListener>>,
+}
+
+fn reap_stale_resource_claims(home: &Path, current_host_epoch: &str) -> Result<(), ProjectError> {
+    // A process starts once. Later host objects in that process share its live
+    // claims, so only the first open of this data home sweeps the previous
+    // process. A new OS process has a fresh set and sweeps again.
+    static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let key = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let mut swept = SWEPT.lock().unwrap_or_else(|poison| poison.into_inner());
+    if swept.iter().any(|path| path == &key) {
+        return Ok(());
+    }
+    if ExecutionResourceStore::open_existing(home).is_err() {
+        swept.push(key);
+        return Ok(());
+    }
+    let mut store = ExecutionResourceStore::open_existing_writable(home)
+        .map_err(|error| ProjectError::code(error.code()))?;
+    let now = now_iso();
+    store
+        .reap_stale_claims(&StaleClaimQuery {
+            current_host_epoch,
+            now: &now,
+            // This process just started. A recorder is kept only when its pid
+            // and start time are proven to be the same live process. Unproven
+            // recorders from the previous process are dead.
+            recorder_alive: &|_| false,
+        })
+        .map_err(|error| ProjectError::code(error.code()))?;
+    swept.push(key);
+    Ok(())
 }
 
 impl NativeProjectHost {
@@ -479,6 +516,7 @@ impl NativeProjectHost {
             std::process::id(),
             app_version,
         )?;
+        reap_stale_resource_claims(&home, host_identity.host_id())?;
         let coordination = Arc::new(CoordinationHub::new());
         let supervisor = Arc::new(
             SessionSupervisor::new_for_surface(&home, surface, concurrency)
@@ -652,6 +690,22 @@ impl NativeProjectHost {
             MatterService::new(&self.data_home).pump(&self.supervisor, workspace, main)
         {
             self.publish_matter_changes(workspace, &receipts);
+        }
+    }
+
+    pub fn settle_worker_matter(&self, workspace: &str) {
+        if !self.holds_lease(workspace) {
+            return;
+        }
+        let Some(profile) = self.profiles.read(workspace).filter(BotProfile::is_active) else {
+            return;
+        };
+        if let Some(main) =
+            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
+                self.conversations.read_metadata(id).ok()?.metadata
+            })
+        {
+            self.pump_matter(workspace, &main);
         }
     }
 
@@ -1153,13 +1207,7 @@ impl NativeProjectHost {
                     .filter(|input| input.thread_target.conversation(&conv_id) == thread)
                     .cloned()
                     .collect();
-                settled.extend(self.settled_user_inputs(
-                    workspace_id,
-                    thread,
-                    &inputs,
-                    None,
-                    false,
-                )?);
+                settled.extend(self.settled_user_inputs(workspace_id, thread, &inputs)?);
             }
             if !settled.is_empty() {
                 pending = self
@@ -1238,9 +1286,11 @@ impl NativeProjectHost {
                     .map_err(|error| ProjectError::code(error.code))?
             } else {
                 next_selection = if let Some(locked) = &input.locked_runtime {
-                    DirectRuntimeSelection::for_locked(
+                    conversation_runtime::adopt_locked_selection(
+                        &self.conversations,
                         &self.data_home,
                         &ws_path,
+                        input_conversation,
                         locked,
                         input.runtime_override.as_ref(),
                     )?
@@ -1252,7 +1302,7 @@ impl NativeProjectHost {
                             .as_ref()
                             .or(profile.runtime_binding.as_ref()),
                         None,
-                        !profile.is_global() && input_conversation == conv_id,
+                        input_conversation == conv_id,
                     )
                     .map_err(|error| ProjectError::code(error.code))?
                 };
@@ -1342,28 +1392,10 @@ impl NativeProjectHost {
                     | crate::runner::TurnEndKind::UserStopped
                     | crate::runner::TurnEndKind::Yielded
             );
-            let same_thread_successor = (!deferred.is_empty() && outcome.failure_hold.is_none())
-                || self
-                    .inputs
-                    .unread_inputs(workspace_id)
-                    .is_ok_and(|(inputs, through)| {
-                        inputs[through..]
-                            .iter()
-                            .any(|next| next.thread_target == input.thread_target)
-                    });
-            let settled_failure = stop_tick
-                && !should_mark_executed
-                && !matches!(outcome.end, TurnEndKind::Yielded)
-                && same_thread_successor
-                && !self
-                    .settled_user_inputs(
-                        workspace_id,
-                        input_conversation,
-                        std::slice::from_ref(input),
-                        Some(&outcome.turn_id),
-                        true,
-                    )?
-                    .is_empty();
+            let settled_failure = matches!(outcome.end, TurnEndKind::Failed { .. })
+                && outcome.has_in_thread_failure_card()
+                && outcome.failure_hold.is_none()
+                && !outcome.delivery_commit_failed;
             if should_mark_executed || settled_failure {
                 self.inputs.mark_executed(
                     workspace_id,
@@ -1372,11 +1404,18 @@ impl NativeProjectHost {
                     true,
                 )?;
             }
+            // A terminal rejection ends this tick, but the RPC host still
+            // needs a wake for already-delivered successors (ADR 138 D5).
             if (settled_failure || matches!(outcome.end, TurnEndKind::UserStopped))
                 && self.inputs.has_pending(workspace_id)
             {
                 self.clear_failure_hold(&hold_key);
                 report.continue_user_inputs = true;
+            }
+            if outcome.halt_foreground {
+                report.last_turn = Some(outcome);
+                drop(_conversation);
+                return Ok(Some((conv_id, ws_path, report, true)));
             }
             let ends_slice = matches!(outcome.end, TurnEndKind::Yielded | TurnEndKind::UserStopped);
             report.last_turn = Some(outcome);
@@ -1410,92 +1449,103 @@ impl NativeProjectHost {
         Ok(Some((conv_id, ws_path, report, false)))
     }
 
-    /// Use records scoped to user attempts. A stopped input is terminal even when
-    /// alone; a failed input remains retryable, and only yields its queue slot
-    /// when another input follows it. Explicit retries keep their own admission.
+    /// Recover the execution cursor from terminal user receipts after an interrupted tick.
+    /// Host setup cards keep the input pending. Explicit retries own a separate attempt.
     fn settled_user_inputs(
         &self,
         workspace_id: &str,
         conversation_id: &str,
         pending: &[ProjectInput],
-        current_turn: Option<&str>,
-        has_unconsumed_successor: bool,
     ) -> Result<Vec<String>, ProjectError> {
-        let pending_anchors: HashSet<_> = pending
-            .iter()
-            .map(|input| format!("input-{}", input.input_id))
-            .collect();
-        let ((latest, failures), _) = self.conversations.fold_committed(
+        let mut attempts = HashMap::new();
+        for input in pending {
+            let retry = self
+                .inputs
+                .explicit_retry_turn(workspace_id, &input.input_id)?;
+            attempts.insert(
+                format!("input-{}", input.input_id),
+                retry.as_deref().map(|token| {
+                    crate::runner::user_attempt_turn_id(
+                        conversation_id,
+                        &input.input_id,
+                        Some(token),
+                    )
+                }),
+            );
+        }
+        let ((mut settled, legacy_cards, failed_turns), _) = self.conversations.fold_committed(
             conversation_id,
-            || (HashMap::new(), HashSet::new()),
-            |(latest, failures), message, _| {
-                if message["kind"] == "system_card"
-                    && message["card"] == "agent_unavailable"
-                    && message["meta"]["errorCode"]
-                        .as_str()
-                        .and_then(account_admission_code)
-                        .is_none()
-                    && let Some(turn) = message["turnId"].as_str()
-                {
-                    failures.insert(turn.to_owned());
-                }
-                let Some(turn) = message["turnId"]
-                    .as_str()
-                    .or_else(|| message["id"].as_str())
-                else {
-                    return Ok(());
+            || (HashSet::new(), HashSet::new(), HashMap::new()),
+            |(settled, legacy_cards, failed_turns), message, _| {
+                let terminal = match (message["kind"].as_str(), message["card"].as_str()) {
+                    (Some("agent_turn"), _) => {
+                        message["turnKind"] == "user"
+                            && matches!(
+                                message["meta"]["diagnosticTiming"]["outcome"].as_str(),
+                                Some("stopped" | "done")
+                            )
+                    }
+                    (Some("system_card"), Some("agent_stopped")) => message["turnKind"] != "wake",
+                    (Some("system_card"), Some("agent_unavailable")) => {
+                        let eligible = message["meta"]["inputAdmissionHeld"] != true
+                            && message["meta"]["inputAutoRetryHeld"] != true
+                            && message["meta"]["httpStatus"] != 429
+                            && !message["meta"]["errorCode"].as_str().is_some_and(|code| {
+                                matches!(
+                                    code,
+                                    "model_auth_rejected"
+                                        | "codex_unauthorized"
+                                        | "claude_unauthorized"
+                                        | "runtime_acp_auth_required"
+                                        | "codex_usage_limit"
+                                        | "claude_usage_limit"
+                                ) || code.contains("rate_limit")
+                            })
+                            && message["meta"]["errorCode"]
+                                .as_str()
+                                .and_then(account_admission_code)
+                                .is_none();
+                        // Older failure cards had no replyTo. Only a matching
+                        // terminal user turn can supply their missing anchor.
+                        if eligible
+                            && message["turnKind"].is_null()
+                            && message["replyTo"].as_array().is_none_or(Vec::is_empty)
+                            && let Some(id) = message["turnId"].as_str().filter(|id| !id.is_empty())
+                        {
+                            legacy_cards.insert(id.to_owned());
+                        }
+                        eligible && message["turnKind"] == "user"
+                    }
+                    _ => false,
                 };
-                if current_turn.is_some_and(|id| id != turn) {
-                    return Ok(());
-                }
-                let status = if message["kind"] == "agent_turn" && message["turnKind"] == "user" {
-                    message["meta"]["diagnosticTiming"]["outcome"].as_str()
-                } else if message["kind"] == "system_card" && message["card"] == "agent_stopped" {
-                    Some("stopped")
-                } else if message["kind"] == "system_card"
-                    && message["turnKind"] == "user"
-                    && message["card"] == "agent_unavailable"
-                {
-                    Some("error")
-                } else {
-                    return Ok(());
-                };
-                // A host-level setup failure may refer to an entire batch.
-                // Only a single exact input anchor can establish settlement.
-                if let Some(anchors) = message["replyTo"].as_array()
-                    && let [anchor] = anchors.as_slice()
+                if let Some([anchor]) = message["replyTo"].as_array().map(Vec::as_slice)
                     && let Some(anchor) = anchor.as_str()
-                    && pending_anchors.contains(anchor)
+                    && let Some(attempt) = attempts.get(anchor)
+                    && attempt.as_deref().is_none_or(|id| message["turnId"] == id)
                 {
-                    latest.insert(
-                        anchor.to_owned(),
-                        (turn.to_owned(), status.map(str::to_owned)),
-                    );
+                    if terminal {
+                        settled.insert(anchor.to_owned());
+                    } else if message["kind"] == "agent_turn"
+                        && message["turnKind"] == "user"
+                        && message["meta"]["diagnosticTiming"]["outcome"] == "error"
+                        && let Some(id) = message["turnId"].as_str()
+                    {
+                        failed_turns.insert(id.to_owned(), anchor.to_owned());
+                    }
                 }
                 Ok(())
             },
         )?;
-        let mut settled = Vec::new();
-        for (idx, item) in pending.iter().enumerate() {
-            let anchor = format!("input-{}", item.input_id);
-            let Some((turn, status)) = latest.get(anchor.as_str()) else {
-                continue;
-            };
-            let has_successor = idx + 1 < pending.len() || has_unconsumed_successor;
-            if current_turn.is_none()
-                && self
-                    .inputs
-                    .explicit_retry_turn(workspace_id, &item.input_id)?
-                    .is_some()
-            {
-                continue;
-            }
-            if matches!(status.as_deref(), Some("stopped" | "done"))
-                || (status.as_deref() == Some("error") && has_successor && failures.contains(turn))
-            {
-                settled.push(item.input_id.clone());
-            }
-        }
+        settled.extend(
+            failed_turns
+                .into_iter()
+                .filter_map(|(id, anchor)| legacy_cards.contains(&id).then_some(anchor)),
+        );
+        let settled = pending
+            .iter()
+            .filter(|input| settled.contains(&format!("input-{}", input.input_id)))
+            .map(|input| input.input_id.clone())
+            .collect();
         Ok(settled)
     }
 
@@ -1545,13 +1595,35 @@ impl NativeProjectHost {
         let Some(first) = pending.first() else {
             return Ok(false);
         };
-        let anchors: Vec<String> = pending
+        let conv_id = first.thread_target.conversation(&conv_id);
+        let Some(_admission) = self.admit_conversation(workspace_id, conv_id, None)? else {
+            return Ok(false);
+        };
+        let (reported, _) =
+            self.conversations
+                .fold_committed(conv_id, HashSet::new, |reported, row, _| {
+                    if row["card"] == "agent_unavailable"
+                        && row["turnKind"].is_null()
+                        && row["meta"]["errorCode"] == code
+                        && let Some(anchors) = row["replyTo"].as_array()
+                    {
+                        reported
+                            .extend(anchors.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                    Ok(())
+                })?;
+        let anchors: Vec<_> = pending
             .iter()
             .filter(|input| input.thread_target == first.thread_target)
-            .map(|inp| format!("input-{}", inp.input_id))
+            .map(|input| format!("input-{}", input.input_id))
+            .filter(|anchor| !reported.contains(anchor))
             .collect();
-        let conv_id = first.thread_target.conversation(&conv_id).to_owned();
-        let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
+        let Some(first_anchor) = anchors.first() else {
+            return Ok(false);
+        };
+        let key = crate::sha256_json(&json!([conv_id, first_anchor, code]));
+        let turn_id = format!("turn-host-failure-{key}");
+        let card_id = format!("{turn_id}-card");
         // Host and loader details may contain provider response bodies or private endpoints.
         let content = if code == "MODEL_UNAVAILABLE" {
             "代理暂时无法加载模型，请检查模型配置后重试。"
@@ -1564,9 +1636,9 @@ impl NativeProjectHost {
             meta["runtimeAdmission"] = json!(denial);
         }
         self.conversations.append_message_idempotent(
-            &conv_id,
+            conv_id,
             &json!({
-                "id": format!("{turn_id}-card"),
+                "id": card_id,
                 "role": "assistant",
                 "kind": "system_card",
                 "card": "agent_unavailable",
@@ -1593,37 +1665,6 @@ impl NativeProjectHost {
             &at,
             None,
         )?;
-        if let Err(err) = self.conversations.append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": turn_id,
-                "role": "assistant",
-                "kind": "agent_turn",
-                "turnId": turn_id,
-                "turnKind": "user",
-                "userInputs": anchors,
-                "replyTo": anchors,
-                "content": "",
-                "createdAt": at,
-                "meta": {
-                    "diagnosticTiming": {
-                        "startedAt": at,
-                        "finishedAt": at,
-                        "durationMs": 0,
-                        "outcome": "error",
-                    }
-                },
-            }),
-            &at,
-            None,
-        ) {
-            // The card already carries the input anchors and retry action.
-            let err = ProjectError::from(err);
-            peer_runtime::diagnostics::stderr_line(format_args!(
-                "project-host failed to record failure timing for {turn_id}: {}",
-                err.code
-            ));
-        }
         self.runner.set_error_status(workspace_id);
         Ok(true)
     }
@@ -1904,12 +1945,132 @@ impl NativeProjectHost {
         })
     }
 
+    pub fn has_pending_wake_work(&self, workspace_id: &str) -> bool {
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        self.inbox.has_pending(workspace_id)
+            || self.has_due_delivery(workspace_id, now_ms)
+            || MatterService::new(&self.data_home).has_work(workspace_id)
+    }
+
+    /// Resolve the active runtime selection for an existing conversation (used by wake turns
+    /// and model preparation when no fresh `ProjectInput` carries a per-input override).
+    pub fn resolve_conversation_runtime_selection(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Result<DirectRuntimeSelection, ProjectError> {
+        let profile = self
+            .profiles
+            .read_strict(workspace_id)?
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let ws_path = self
+            .registry
+            .get(workspace_id)?
+            .map(|entry| PathBuf::from(entry.real_path))
+            .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
+        let main_conv = profile.agent_conversation_id.as_deref();
+        let meta = self.conversations.read_metadata(conversation_id)?.metadata;
+        let candidate: Option<peer_protocol::runtime_harness::RuntimeBinding> = meta
+            .as_ref()
+            .and_then(|m| m.get("runtimeCandidate"))
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let locked: Option<peer_protocol::runtime_harness::LockedConversationRuntime> = meta
+            .as_ref()
+            .and_then(|m| m.get("lockedRuntime"))
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        if let Some(lock) = locked {
+            return conversation_runtime::adopt_locked_selection(
+                &self.conversations,
+                &self.data_home,
+                &ws_path,
+                conversation_id,
+                &lock,
+                candidate.as_ref(),
+            );
+        }
+        if let Some(binding) = candidate.as_ref() {
+            return DirectRuntimeSelection::resolve(
+                &self.data_home,
+                Some(binding),
+                None,
+                main_conv == Some(conversation_id),
+            )
+            .map_err(|error| ProjectError::code(error.code));
+        }
+        if meta.as_ref().is_some_and(|meta| {
+            crate::runtime_binding::matter_conversation_owned(&profile, conversation_id, meta)
+        }) && let Some(parent) =
+            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
+                self.conversations.read_metadata(id).ok()?.metadata
+            })
+        {
+            return self.resolve_conversation_runtime_selection(workspace_id, &parent);
+        }
+        DirectRuntimeSelection::resolve(
+            &self.data_home,
+            profile.runtime_binding.as_ref(),
+            None,
+            main_conv == Some(conversation_id),
+        )
+        .map_err(|error| ProjectError::code(error.code))
+    }
+
+    /// Resolve the runtime selection for the next runnable wake conversation of a workspace,
+    /// so model preparation does not require a Peer Core model when the wake targets an
+    /// external engine (Codex / Claude Code / ACP).
+    pub fn resolve_pending_wake_runtime(
+        &self,
+        workspace_id: &str,
+        main_conversation: Option<&str>,
+    ) -> Option<DirectRuntimeSelection> {
+        let main_id = main_conversation.map(str::to_owned).or_else(|| {
+            self.profiles
+                .read(workspace_id)
+                .filter(BotProfile::is_active)
+                .and_then(|p| p.agent_conversation_id)
+        })?;
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let matter_service = MatterService::new(&self.data_home);
+        let mut pending = self
+            .supervisor
+            .coordination_wakes(workspace_id, None, now_ms)
+            .unwrap_or_default();
+        pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
+        let main_held = self.conversation_busy(&main_id) || self.is_wake_held(workspace_id, now_ms);
+        let main_work = pending
+            .iter()
+            .any(|event| event["targetConversationId"] == main_id)
+            || self.inbox.has_pending(workspace_id)
+            || self.has_due_delivery(workspace_id, now_ms);
+        let target = if (!main_work || main_held)
+            && let Some(thread) = pending
+                .iter()
+                .filter_map(|event| event["targetConversationId"].as_str())
+                .find(|target| {
+                    *target != main_id
+                        && !self.conversation_busy(target)
+                        && !self.is_wake_held(
+                            &Self::thread_hold_key(workspace_id, &main_id, target),
+                            now_ms,
+                        )
+                }) {
+            thread.to_owned()
+        } else {
+            main_id
+        };
+        self.resolve_conversation_runtime_selection(workspace_id, &target)
+            .ok()
+    }
+
     async fn maybe_run_wake_turn(
         &self,
         workspace_id: &str,
         ws_path: &Path,
         conv_id: &str,
-        models: (&NativeModel, Option<&NativeModel>),
+        models: (Option<&NativeModel>, Option<&NativeModel>),
         worker_model_selection: Value,
         cancel: &CancellationToken,
     ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
@@ -2185,6 +2346,12 @@ impl NativeProjectHost {
         if failed.is_none() {
             events.extend(coordination_events);
         }
+        crate::orchestration::services::event_waits::recovery::recheck(
+            &self.data_home,
+            workspace_id,
+            conv_id,
+            &mut events,
+        )?;
         if events.is_empty()
             || (!matter_thread && failed.is_none() && is_routine_host_wake_wait(&events, &sessions))
         {
@@ -2220,7 +2387,35 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let timed_trial = self.begin_timed_failure_trial(&hold_key);
-        let outcome = Box::pin(self.runner.run_turn_with_verifier(
+        let wake_selection = match self
+            .resolve_conversation_runtime_selection(workspace_id, conv_id)
+        {
+            Ok(selection) => selection,
+            Err(err) => {
+                self.supervisor.settle_coordination_wakes(
+                    workspace_id,
+                    conv_id,
+                    &events,
+                    false,
+                    false,
+                )?;
+                let _ = matter_service.record_wake_failure(workspace_id, &events, now_ms, err.code);
+                return Err(err);
+            }
+        };
+        let candidate_review = matter_service
+            .begin_candidate_review(&self.supervisor, workspace_id, &mut events)
+            .map_err(|err| err.project_error())?;
+        let review_changes: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                let facts = &event["payload"]["candidateReview"];
+                Some(json!({"matterId":facts["candidate"]["matterId"].as_str()?,
+                        "revision":facts["matterRevision"].as_u64()?}))
+            })
+            .collect();
+        self.publish_matter_changes(workspace_id, &review_changes);
+        let outcome = Box::pin(self.runner.run_foreground_wake_turn(
             &RunTurnOptions {
                 workspace_id,
                 workspace_path: ws_path,
@@ -2239,9 +2434,11 @@ impl NativeProjectHost {
                 preempted: Some(&preempted),
                 ..Default::default()
             },
+            &wake_selection,
             &wake_cancel,
         ))
         .await;
+        drop(candidate_review);
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -2252,6 +2449,12 @@ impl NativeProjectHost {
                     false,
                     false,
                 )?;
+                let _ = matter_service.record_wake_failure(
+                    workspace_id,
+                    &events,
+                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                    error.code,
+                );
                 return Err(error);
             }
         };
@@ -2296,12 +2499,54 @@ impl NativeProjectHost {
         self.publish_matter_changes(workspace_id, &outcome.matter_changes);
         if matter_thread {
             if observed && !wake_cancel.is_cancelled() && !rendered.is_empty() {
+                let mut delivered = rendered;
+                if quiet {
+                    let unresolved = matter_service
+                        .unresolved_review_wakes(workspace_id, conv_id, &delivered)
+                        .map_err(|error| error.project_error())?;
+                    delivered.retain(|event| !unresolved.contains(&event["eventId"]));
+                    let missing: Vec<_> = events
+                        .iter()
+                        .filter(|event| unresolved.contains(&event["eventId"]))
+                        .cloned()
+                        .collect();
+                    matter_service
+                        .record_wake_failure(
+                            workspace_id,
+                            &missing,
+                            parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                            "review_disposition_missing",
+                        )
+                        .map_err(|error| error.project_error())?;
+                }
                 matter_service
-                    .settle_wakes(workspace_id, &rendered)
+                    .settle_wakes(workspace_id, &delivered)
                     .map_err(|error| error.project_error())?;
+            } else if !wake_cancel.is_cancelled()
+                && !matches!(outcome.end, TurnEndKind::UserStopped)
+            {
+                let reason = match &outcome.end {
+                    TurnEndKind::Failed { code } => code.as_str(),
+                    TurnEndKind::CircuitOpen => "circuit_open",
+                    _ => "wake_not_observed",
+                };
+                let _ = matter_service.record_wake_failure(
+                    workspace_id,
+                    &events,
+                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                    reason,
+                );
             }
             self.pump_matter(workspace_id, parent_id);
             return Ok(Some(outcome));
+        }
+        if events.iter().any(|event| event["botWaitId"].is_string()) {
+            crate::orchestration::services::event_waits::recovery::recheck(
+                &self.data_home,
+                workspace_id,
+                conv_id,
+                &mut events,
+            )?;
         }
         let finished_ms = parse_iso_ms(&now_iso()).unwrap_or(now_ms);
         self.reconcile_deliveries(workspace_id, conv_id, finished_ms, false, &[])?;
@@ -2418,17 +2663,16 @@ impl NativeProjectHost {
         let promoted = self.supervisor.promote_queued(workspace_id, true)?;
         report.promoted_session_ids = promoted.start;
 
-        if let Some(model) = model
-            && let Some(outcome) = self
-                .maybe_run_wake_turn(
-                    workspace_id,
-                    &ws_path,
-                    &conv_id,
-                    (model, verifier_model),
-                    worker_model_selection,
-                    cancel,
-                )
-                .await?
+        if let Some(outcome) = self
+            .maybe_run_wake_turn(
+                workspace_id,
+                &ws_path,
+                &conv_id,
+                (model, verifier_model),
+                worker_model_selection,
+                cancel,
+            )
+            .await?
         {
             report.wake_turns_run += 1;
             report.last_turn = Some(outcome);
@@ -2661,7 +2905,7 @@ impl NativeProjectHost {
                 workspace_id,
                 &ws_path,
                 &conv_id,
-                (model, None),
+                (Some(model), None),
                 worker_model_selection,
                 cancel,
             )
@@ -3065,7 +3309,7 @@ impl NativeProjectHost {
                     "action": "merge",
                     "status": "nothing_to_merge",
                 }),
-                HandoffOutcome::Stopped { reason, detail } => json!({
+                HandoffOutcome::Stopped { reason, detail, .. } => json!({
                     "action": "merge",
                     "status": if reason == "handoff_reconciliation_required" { "reconciling" } else { "stopped" },
                     "reason": reason,
@@ -3178,7 +3422,7 @@ impl NativeProjectHost {
                                         cancel,
                                     )
                                     .await?;
-                                    // A standalone stopped input settles even when no
+                                    // A standalone terminal input settles even when no
                                     // model can load. The foreground phase reconciles a
                                     // backlog and grants its next input a fresh trial.
                                     if pending.len() == 1 {
@@ -3186,8 +3430,6 @@ impl NativeProjectHost {
                                             workspace_id,
                                             pending[0].thread_target.conversation(conv_id),
                                             &pending,
-                                            None,
-                                            false,
                                         )?;
                                         if !settled.is_empty() {
                                             self.inputs.mark_executed(
@@ -4233,10 +4475,18 @@ impl NativeProjectHost {
             .accepts_thread_input(req.workspace_id, matter_id)
             .map_err(|error| error.project_error())?;
         self.ensure_matter_thread(req.workspace_id, matter_id)?;
+        let inherited = if binding.is_none() {
+            let selection =
+                self.resolve_conversation_runtime_selection(req.workspace_id, matter_id)?;
+            (selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer)
+                .then_some(selection.binding)
+        } else {
+            None
+        };
         self.inputs.submit_with_runtime(
             req,
             ConversationThreadTarget::Matter(matter_id.to_owned()),
-            binding,
+            binding.or(inherited.as_ref()),
         )
     }
 
@@ -4257,188 +4507,28 @@ impl NativeProjectHost {
         MatterService::new(&self.data_home).ensure_thread(workspace, id, parent)
     }
 
-    /// Handle a user reply answering a worktree handoff / merge-conflict question card.
-    pub fn handle_handoff_answer(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        answer_to: &str,
-        text: &str,
-    ) -> Result<Value, ProjectError> {
-        let sid = session_id.trim();
-        if sid.is_empty() {
-            return Ok(json!({ "handled": false }));
-        }
-        let Some(mut plan) = self.supervisor.find_plan_by_session(workspace_id, sid) else {
-            return Ok(json!({ "handled": false }));
+    pub fn act_handoff_card(&self, request: &crate::acceptance::HandoffCardRequest) -> Value {
+        let ws = &request.workspace_id;
+        let reject =
+            |reason| json!({"ok":false,"handled":false,"status":"rejected","reason":reason});
+        let Some(epoch) = self.lease_epoch(ws) else {
+            return reject("LEASE_REQUIRED");
         };
-        if !self.holds_lease(workspace_id) {
-            return Ok(json!({ "handled": false }));
-        }
-        if plan["delegationOrigin"]["workspaceId"].as_str() != Some(workspace_id) {
-            return Ok(json!({ "handled": false }));
-        }
-        let accepted_at = plan["resultAcceptance"]["acceptedAt"].as_str();
-        let worktree_path = plan["deliveryBinding"]["worktreePath"].as_str();
-        if accepted_at.is_none()
-            || worktree_path.is_none()
-            || plan["status"] != "completed"
-            || plan["worktreeCleanup"]["status"] == "cleaned"
-            || !plan["worktreeOperation"].is_null()
+        if self
+            .profiles
+            .read(ws)
+            .filter(BotProfile::is_active)
+            .is_none()
         {
-            return Ok(json!({ "handled": false }));
+            return reject("BOT_NOT_BOUND");
         }
-        let handoff = plan
-            .get("deliveryHandoff")
-            .filter(|v| !v.is_null() && v.is_object());
-        let conflict = handoff.is_some_and(is_handoff_conflict);
-        let question_id = handoff_question_id(
-            accepted_at.unwrap_or(""),
-            conflict,
-            handoff.and_then(|h| h["updatedAt"].as_str()),
-            handoff.and_then(|h| h["commitSha"].as_str()),
-            handoff.and_then(|h| h["stoppedReason"].as_str()),
-        );
-        if answer_to != format!("card:question:{sid}:{question_id}") {
-            return Ok(json!({ "handled": false }));
+        match self
+            .supervisor
+            .act_handoff_card(request, || self.holds_lease_generation(ws, &epoch))
+        {
+            Ok(receipt) => receipt,
+            Err(err) => reject(err.code),
         }
-        let at = now_iso();
-        if !conflict && text == "合回改动" {
-            plan["delegationOrigin"]["handoffAuthorizedAt"] = json!(at);
-            if plan["handoffRepair"]["targetTip"].is_string() {
-                plan["delegationOrigin"]["handoffAuthorizedTargetTip"] =
-                    plan["deliveryBinding"]["expectedTargetTip"].clone();
-            }
-            plan["delegationOrigin"]["handoffDeferredAt"] = Value::Null;
-            plan["updatedAt"] = json!(at);
-            self.supervisor.save_plan_json(&plan)?;
-            let outcome = self.handoff_session_worktree(workspace_id, sid, true)?;
-            return Ok(json!({ "handled": true, "outcome": outcome }));
-        }
-        if conflict && text == "让任务自己解决" {
-            let stopped_reason = plan["deliveryHandoff"]["stoppedReason"]
-                .as_str()
-                .unwrap_or("merge_conflict");
-            let repair_tip = if stopped_reason == "target_tip_changed"
-                || plan["handoffRepair"]["targetTip"].is_string()
-            {
-                Some(self.supervisor.target_tip_for_handoff_repair(&plan)?)
-            } else {
-                None
-            };
-            let target_branch = plan["deliveryBinding"]["targetBranch"]
-                .as_str()
-                .unwrap_or("HEAD");
-            let target = repair_tip.as_deref().map_or_else(
-                || target_branch.into(),
-                |tip| format!("{target_branch}（提交 {tip}）"),
-            );
-            let instruction = format!(
-                "用户要求解决合回问题：{stopped_reason}。基于目标分支 {target} 处理合回问题，只修改自己的 worktree，提交并重新验证，再交回结果。"
-            );
-            let origin = &plan["delegationOrigin"];
-            let next = |key: &str| {
-                origin[key]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .filter(|value| *value <= 9_007_199_254_740_991)
-                    .ok_or_else(|| ProjectError::code("session_message_limit"))
-            };
-            let epoch = next("followUpEpoch")?;
-            let seq = next("pendingSteerSeq")?;
-            let child_conv = plan["conversationId"].as_str().unwrap_or(sid);
-            self.conversations.append_message_idempotent(
-                child_conv,
-                &json!({
-                    "id": format!("handoff-repair-{question_id}"),
-                    "role": "user",
-                    "kind": "user_input",
-                    "content": instruction,
-                    "createdAt": at,
-                    "followUpEpoch": epoch,
-                    "steerSeq": seq,
-                }),
-                &at,
-                None,
-            )?;
-            let mut tasks = plan["tasks"].as_array().cloned().unwrap_or_default();
-            tasks.push(json!({
-                "taskId": format!("repair-{}", uuid::Uuid::new_v4()),
-                "title": instruction,
-                "status": "pending",
-            }));
-            plan["status"] = json!("executing");
-            plan["resultAcceptance"] = Value::Null;
-            plan["qualityReview"] = Value::Null;
-            plan["handoffRepair"] = json!({
-                "requestedAt":at, "priorHandoff":std::mem::take(&mut plan["deliveryHandoff"]),
-                "targetTip": repair_tip,
-            });
-            for key in [
-                "deliveryReview",
-                "verificationReport",
-                "criterionResults",
-                "modelReviews",
-            ] {
-                plan[key] = Value::Null;
-            }
-            plan["tasks"] = Value::Array(tasks);
-            plan["delegationOrigin"]["phase"] = json!("queued");
-            // This answer authorizes work on the task branch. The next
-            // reviewed result has its own handoff card and authorization.
-            plan["delegationOrigin"]["handoffAuthorizedAt"] = Value::Null;
-            plan["delegationOrigin"]["handoffAuthorizedTargetTip"] = Value::Null;
-            plan["delegationOrigin"]["independentVerifier"] = Value::Null;
-            plan["delegationOrigin"]["followUpEpoch"] = json!(epoch);
-            plan["delegationOrigin"]["executionGeneration"] =
-                json!(uuid::Uuid::new_v4().to_string());
-            plan["delegationOrigin"]["continueWorkerConversation"] = Value::Null;
-            plan["delegationOrigin"]["followUpPrompt"] = Value::Null;
-            plan["delegationOrigin"]["pendingSteerEpoch"] = json!(epoch);
-            plan["delegationOrigin"]["pendingSteerSeq"] = json!(seq);
-            plan["delegationOrigin"]["workerTurnsUsed"] = json!(0);
-            plan["delegationOrigin"]["handoffDeferredAt"] = Value::Null;
-            plan["runner"] = json!({
-                "enabled": true,
-                "status": "running",
-                "phase": "orient",
-                "intent": "execute",
-                "turnCount": 0,
-            });
-            plan["updatedAt"] = json!(at);
-            self.supervisor.save_plan_json(&plan)?;
-            let _ = self.supervisor.promote_queued(workspace_id, true);
-            return Ok(json!({ "handled": true, "repairing": true }));
-        }
-        if (conflict && text == "我来处理") || (!conflict && text == "暂不合回") {
-            let deferred_at = plan["deliveryHandoff"]["updatedAt"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| at.clone());
-            plan["delegationOrigin"]["handoffDeferredAt"] = json!(deferred_at);
-            plan["updatedAt"] = json!(at);
-            self.supervisor.save_plan_json(&plan)?;
-            return Ok(json!({ "handled": true, "deferred": true }));
-        }
-        if conflict && text == "放弃这次改动" {
-            match self.supervisor.discard_worktree(workspace_id, sid, true) {
-                Ok(true) => {
-                    if let Some(mut refreshed) =
-                        self.supervisor.find_plan_by_session(workspace_id, sid)
-                    {
-                        refreshed["status"] = json!("cancelled");
-                        refreshed["delegationOrigin"]["phase"] = json!("cancelled");
-                        refreshed["updatedAt"] = json!(at);
-                        let _ = self.supervisor.save_plan_json(&refreshed);
-                    }
-                    return Ok(json!({ "handled": true, "discarded": true }));
-                }
-                Ok(false) => return Ok(json!({ "handled": true, "error": "cleanup_failed" })),
-                Err(err) => return Ok(json!({ "handled": true, "error": err.code })),
-            }
-        }
-        Ok(json!({ "handled": false }))
     }
 
     /// Explicit human confirmation of a `manual_dod_confirmation_required` completion review gate.
@@ -5005,6 +5095,29 @@ mod tests {
             host.record_host_input_failure(ws, "MODEL_UNAVAILABLE")
                 .unwrap()
         );
+        assert!(
+            !host
+                .record_host_input_failure(ws, "MODEL_UNAVAILABLE")
+                .unwrap()
+        );
+        let ((fallback_cards, fallback_turns), _) = host
+            .conversations
+            .fold_committed(
+                &id,
+                || (0, 0),
+                |(cards, turns), row, _| {
+                    *cards += usize::from(row["meta"]["errorCode"] == "MODEL_UNAVAILABLE");
+                    *turns += usize::from(
+                        row["kind"] == "agent_turn"
+                            && row["id"]
+                                .as_str()
+                                .is_some_and(|id| id.starts_with("turn-host-failure-")),
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!((fallback_cards, fallback_turns), (1, 0));
         let first_pending = first
             .pending_execution
             .iter()
@@ -5027,7 +5140,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            host.settled_user_inputs(ws, &id, &first.pending_execution, None, false)
+            host.settled_user_inputs(ws, &id, &first.pending_execution)
                 .unwrap(),
             [PENDING[0]]
         );
@@ -5529,6 +5642,169 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0]["sessionId"], "sess-2");
         assert_eq!(filtered[1]["kind"], "result_ready");
+    }
+
+    #[tokio::test]
+    async fn matter_thread_wake_failures_back_off_15s_60s_exhausted_via_maybe_run_wake_turn() {
+        use crate::matter::{Brief, MatterService};
+        use peer_store::matter::{MATTER_DATABASE, MatterStore, MatterStoreResult};
+
+        let home = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("MatterWakeBackoff"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main_conv = profile.agent_conversation_id.unwrap();
+        host.ensure_lease(scope).unwrap();
+
+        let service = MatterService::new(home.path());
+        let brief: Brief = serde_json::from_value(json!({
+            "title": "Matter wake backoff",
+            "goal": "Ensure failed matter wakes back off via maybe_run_wake_turn",
+            "constraints": [],
+            "doneMeans": "15s -> 60s -> exhausted"
+        }))
+        .unwrap();
+        let opened = service
+            .create_user(scope, "create-matter-wake-backoff", brief)
+            .unwrap();
+        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+        let at = "2026-12-10T02:00:00.000Z";
+        MatterStore::new(home.path())
+            .write(scope, |tx| -> MatterStoreResult<()> {
+                tx.activity(
+                    &matter_id,
+                    &mut peer_store::matter::Activity {
+                        activity_id: "act-host-wake-backoff".into(),
+                        seq: 0,
+                        kind: "status_changed".into(),
+                        actor_kind: "host".into(),
+                        body: String::new(),
+                        payload: json!({}),
+                        operation_id: "op-host-wake-backoff".into(),
+                        created_at: at.into(),
+                    },
+                )?;
+                tx.enqueue(
+                    &matter_id,
+                    "act-host-wake-backoff",
+                    "wake_matter_thread",
+                    &json!({"sessionId": "sess-1", "wakeKind": "session_ended"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let cancel = CancellationToken::new();
+        let db_path = home.path().join(MATTER_DATABASE);
+        let read_retry = || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM matter_outbox WHERE activity_id='act-host-wake-backoff'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()["wakeRetry"].clone()
+        };
+        let rewind_backoff_due = || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM matter_outbox WHERE activity_id='act-host-wake-backoff'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut payload: Value = serde_json::from_str(&raw).unwrap();
+            payload["wakeRetry"]["nextAttemptMs"] = json!(1);
+            conn.execute(
+                "UPDATE matter_outbox SET payload_json=?1 WHERE activity_id='act-host-wake-backoff'",
+                rusqlite::params![payload.to_string()],
+            )
+            .unwrap();
+        };
+
+        // Attempt 1: Peer Core without model -> Err(MODEL_UNAVAILABLE) -> 15s backoff
+        let err1 = host
+            .maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err1.code, "MODEL_UNAVAILABLE");
+        let r1 = read_retry();
+        assert_eq!(r1["attempts"], 1);
+        assert_eq!(r1["status"], "backoff");
+        assert_eq!(
+            r1["nextAttemptMs"].as_i64().unwrap() - r1["lastAttemptMs"].as_i64().unwrap(),
+            15_000
+        );
+        // Immediately re-calling must NOT spin-loop!
+        assert!(
+            host.maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "backed-off matter wake must not re-fire before 15s"
+        );
+
+        // Attempt 2 (after 15s backoff expires): Err(MODEL_UNAVAILABLE) -> 60s backoff
+        rewind_backoff_due();
+        let err2 = host
+            .maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code, "MODEL_UNAVAILABLE");
+        let r2 = read_retry();
+        assert_eq!(r2["attempts"], 2);
+        assert_eq!(r2["status"], "backoff");
+        assert_eq!(
+            r2["nextAttemptMs"].as_i64().unwrap() - r2["lastAttemptMs"].as_i64().unwrap(),
+            60_000
+        );
+
+        // Attempt 3 (after 60s backoff expires): Err(MODEL_UNAVAILABLE) -> exhausted
+        rewind_backoff_due();
+        let err3 = host
+            .maybe_run_wake_turn(
+                scope,
+                workspace.path(),
+                &main_conv,
+                (None, None),
+                Value::Null,
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err3.code, "MODEL_UNAVAILABLE");
+        let r3 = read_retry();
+        assert_eq!(r3["attempts"], 3);
+        assert_eq!(r3["exhausted"], true);
+        assert_eq!(r3["status"], "exhausted");
+        assert!(!service.has_work(scope));
     }
 }
 

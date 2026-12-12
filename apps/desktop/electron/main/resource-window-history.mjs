@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { normalizeResourceWindowOwner, normalizeResourceWindowRequest } from '@peer-agent/protocol';
-import { interactiveReadingSourceBinding } from '@peer-agent/runtime-node/interactive-results';
+import { interactiveReadingSourceBinding } from './host-runtime/interactive-results.mjs';
 
 const digest = value => `sha256:${createHash('sha256').update(JSON.stringify(value)).digest('hex')}`;
 export const resourceWindowSourceBinding = scope => scope.resource?.kind === 'interactive'

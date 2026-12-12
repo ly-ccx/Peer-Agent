@@ -14,11 +14,34 @@ pub struct WorkerTransport<'a> {
     pub instance: &'a FrozenRuntimeInstance,
     pub binding: &'a RuntimeBinding,
     pub permissions: RuntimePermissionTranslator,
+    pub resume: Option<String>,
+    pub unknown_outcome: bool,
+}
+
+pub(crate) fn codex_open_resume(
+    stored: Option<&str>,
+    unknown: bool,
+    reopen: bool,
+) -> Result<Option<String>, &'static str> {
+    if unknown {
+        return Err("unknown_outcome");
+    }
+    if reopen {
+        return Ok(None);
+    }
+    Ok(stored
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned))
 }
 
 pub enum WorkerObservation {
     Text(String),
     Thinking(String),
+    PermissionDenied {
+        id: Option<String>,
+        denial: super::AcpPermissionDenial,
+    },
+    ProtocolTerminal(&'static str),
     Tool {
         id: String,
         name: String,
@@ -35,7 +58,19 @@ pub enum WorkerBridge {
 impl WorkerBridge {
     pub fn new(kind: RuntimeKind) -> Result<Self, &'static str> {
         match kind {
-            RuntimeKind::Codex => Ok(Self::Codex(CodexApprovalBridge::default())),
+            RuntimeKind::Codex => Ok(Self::Codex(CodexApprovalBridge::for_worker(None))),
+            RuntimeKind::ClaudeCode => Ok(Self::Claude(ClaudeApprovalBridge::default())),
+            RuntimeKind::Acp => Ok(Self::Acp(AcpApprovalBridge::worker())),
+            RuntimeKind::Peer => Err("runtime_instance_manifest_mismatch"),
+        }
+    }
+
+    pub fn with_access(
+        kind: RuntimeKind,
+        level: peer_protocol::LocalAccessLevel,
+    ) -> Result<Self, &'static str> {
+        match kind {
+            RuntimeKind::Codex => Ok(Self::Codex(CodexApprovalBridge::for_worker(Some(level)))),
             RuntimeKind::ClaudeCode => Ok(Self::Claude(ClaudeApprovalBridge::default())),
             RuntimeKind::Acp => Ok(Self::Acp(AcpApprovalBridge::worker())),
             RuntimeKind::Peer => Err("runtime_instance_manifest_mismatch"),
@@ -57,14 +92,18 @@ impl WorkerBridge {
     }
 }
 
+type FreezeWorker<'a> =
+    dyn FnMut(&RuntimeFrozenIdentity, &str) -> Result<(), &'static str> + Send + 'a;
+
 pub struct WorkerEpisode<'a, 'host> {
     pub tools: &'a mut DirectTurnToolExecutor<'host>,
     pub identity: RuntimeFrozenIdentity,
     pub transcript: HarnessTranscript,
     pub prompt: &'a str,
+    pub prompt_without_control: Option<Result<&'a str, &'static str>>,
     pub cancel: &'a CancellationToken,
     pub authority: &'a (dyn Fn() -> bool + Send + Sync),
-    pub freeze: &'a mut (dyn FnMut(&RuntimeFrozenIdentity) -> Result<(), &'static str> + Send),
+    pub freeze: &'a mut FreezeWorker<'a>,
     pub observe: &'a mut (dyn FnMut(WorkerObservation) + Send),
 }
 
@@ -117,18 +156,30 @@ impl WorkerTransport<'_> {
         };
         let driver = lease.driver();
         let run = async {
-            let opened = driver
+            let resume = codex_open_resume(self.resume.as_deref(), self.unknown_outcome, false)?;
+            let opened = match driver
                 .drive(CodexOperation::Open {
                     model: self.binding.model.clone(),
-                    resume: None,
+                    resume: resume.clone(),
                 })
-                .await?;
-            let CodexObservation::Thread { model, effort, .. } = opened else {
+                .await
+            {
+                Err(_) if resume.is_some() => {
+                    driver
+                        .drive(CodexOperation::Open {
+                            model: self.binding.model.clone(),
+                            resume: codex_open_resume(self.resume.as_deref(), false, true)?,
+                        })
+                        .await?
+                }
+                other => other?,
+            };
+            let CodexObservation::Thread { id, model, effort, .. } = opened else {
                 return Err("runtime_invalid_frame");
             };
             episode.identity.model = Some(model);
             episode.identity.effort = episode.identity.effort.or(effort);
-            (episode.freeze)(&episode.identity)?;
+            (episode.freeze)(&episode.identity, &id)?;
             if episode.cancel.is_cancelled() {
                 return Ok(WorkerCompletion::Cancelled);
             }
@@ -137,6 +188,7 @@ impl WorkerTransport<'_> {
                     identity: Box::new(episode.identity),
                     transcript: Box::new(episode.transcript),
                     input: episode.prompt.to_owned(),
+                    images: Vec::new(),
                 })
                 .await?;
             loop {
@@ -175,7 +227,8 @@ impl WorkerTransport<'_> {
         }
         .await;
         revoke_managed_launch();
-        lease.finish(false).await?;
+        let reusable = codex_lease_reusable(&run);
+        lease.finish(reusable).await?;
         run
     }
 
@@ -195,15 +248,31 @@ impl WorkerTransport<'_> {
     async fn claude(
         &self,
         bridge: &ClaudeApprovalBridge,
-        episode: WorkerEpisode<'_, '_>,
+        mut episode: WorkerEpisode<'_, '_>,
     ) -> Result<WorkerCompletion, &'static str> {
         let mut driver = tokio::select! {
             _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
             result = async {
                 let launch = admit_claude_instance(self.instance, self.binding).await.map_err(|error| error.code)?;
-                ClaudeStreamJsonDriver::connect_worker(launch, self.instance, self.cwd, self.home, self.permissions).await
+                if self.unknown_outcome {
+                    return Err("unknown_outcome");
+                }
+                let resume = self
+                    .resume
+                    .as_deref()
+                    .and_then(|value| uuid::Uuid::parse_str(value).ok());
+                ClaudeStreamJsonDriver::connect_worker(
+                    launch,
+                    self.instance,
+                    self.cwd,
+                    self.home,
+                    self.permissions,
+                    resume,
+                )
+                .await
             } => result?,
         };
+        apply_claude_binding(&mut episode.identity, self.binding);
         let mut observe = |event| match event {
             ClaudeObservation::Text(text) => (episode.observe)(WorkerObservation::Text(text)),
             ClaudeObservation::Thinking { text, .. } => {
@@ -228,12 +297,12 @@ impl WorkerTransport<'_> {
             _ => {}
         };
         let run = async {
-            (episode.freeze)(&episode.identity)?;
+            (episode.freeze)(&episode.identity, driver.session_id())?;
             if episode.cancel.is_cancelled() {
                 return Ok(WorkerCompletion::Cancelled);
             }
             driver
-                .start(episode.identity, episode.transcript, episode.prompt)
+                .start(episode.identity, episode.transcript, episode.prompt, &[])
                 .await?;
             loop {
                 match drive_managed_engine(episode.tools, driver.next(episode.cancel)).await? {
@@ -280,14 +349,42 @@ impl WorkerTransport<'_> {
         };
         let driver = lease.driver();
         let run = async {
-            let opened = driver.open(None, episode.identity.model.as_deref()).await?;
+            if self.unknown_outcome {
+                return Err("unknown_outcome");
+            }
+            let prompt = if driver.has_managed_control() {
+                episode.prompt
+            } else {
+                episode
+                    .prompt_without_control
+                    .unwrap_or(Ok(episode.prompt))?
+            };
+            let opened = driver
+                .open(
+                    self.resume.as_deref(),
+                    self.binding
+                        .model
+                        .as_deref()
+                        .or(episode.identity.model.as_deref()),
+                    self.binding
+                        .effort
+                        .as_deref()
+                        .or(episode.identity.effort.as_deref()),
+                )
+                .await?;
             episode.identity.model = opened.model;
-            (episode.freeze)(&episode.identity)?;
+            if opened.effort.is_some() {
+                episode.identity.effort = opened.effort;
+            }
+            (episode.freeze)(
+                &episode.identity,
+                driver.session_id().ok_or("runtime_invalid_frame")?,
+            )?;
             if episode.cancel.is_cancelled() {
                 return Ok(WorkerCompletion::Cancelled);
             }
             driver
-                .start(episode.identity, episode.transcript, episode.prompt)
+                .start(episode.identity, episode.transcript, prompt, &[])
                 .await?;
             loop {
                 let event = tokio::select! {
@@ -299,7 +396,16 @@ impl WorkerTransport<'_> {
                 };
                 match event {
                     AcpEvent::Completed { reason } => {
-                        return Ok(match reason.as_str() {
+                        let reason = match reason.as_str() {
+                            "end_turn" => "end_turn",
+                            "cancelled" => "cancelled",
+                            "max_tokens" => "max_tokens",
+                            "max_turn_requests" => "max_turn_requests",
+                            "refusal" => "refusal",
+                            _ => "unknown",
+                        };
+                        (episode.observe)(WorkerObservation::ProtocolTerminal(reason));
+                        return Ok(match reason {
                             "end_turn" => WorkerCompletion::Completed,
                             "cancelled" => WorkerCompletion::Cancelled,
                             _ => WorkerCompletion::Failed,
@@ -325,7 +431,8 @@ impl WorkerTransport<'_> {
         }
         .await;
         revoke_managed_launch();
-        lease.finish(false).await?;
+        let reusable = codex_lease_reusable(&run);
+        lease.finish(reusable).await?;
         run
     }
 
@@ -333,12 +440,124 @@ impl WorkerTransport<'_> {
         match event {
             AcpEvent::Text(text) => observe(WorkerObservation::Text(text)),
             AcpEvent::Thought(text) => observe(WorkerObservation::Thinking(text)),
-            AcpEvent::Tool { id, update } => observe(WorkerObservation::Tool {
-                id,
-                name: "acp.tool".into(),
-                state: update["status"].as_str().unwrap_or("running").into(),
-            }),
+            AcpEvent::PermissionDenied { id, denial } => {
+                observe(WorkerObservation::PermissionDenied { id, denial });
+            }
+            AcpEvent::Tool { id, update } => {
+                let status = update["status"].as_str().unwrap_or("running");
+                let status = if matches!(status, "cancelled" | "canceled")
+                    || (status == "failed"
+                        && super::acp_tool_error(&update).is_some_and(|error| {
+                            error.eq_ignore_ascii_case("Step was canceled")
+                                || error.eq_ignore_ascii_case("Step was cancelled")
+                        })) {
+                    "cancelled"
+                } else {
+                    status
+                };
+                observe(WorkerObservation::Tool {
+                    id,
+                    name: acp_tool_name(&update),
+                    state: status.into(),
+                });
+            }
             _ => {}
         }
+    }
+}
+
+pub(crate) fn codex_lease_reusable(result: &Result<WorkerCompletion, &'static str>) -> bool {
+    matches!(result, Ok(WorkerCompletion::Completed))
+}
+
+pub(crate) fn apply_claude_binding(identity: &mut RuntimeFrozenIdentity, binding: &RuntimeBinding) {
+    if let Some(model) = binding
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        identity.model = Some(model.to_owned());
+    }
+    if let Some(effort) = binding
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        identity.effort = Some(effort.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::{
+        WorkerBridge, WorkerCompletion, apply_claude_binding, codex_lease_reusable,
+        codex_open_resume,
+    };
+    use peer_protocol::{
+        LocalAccessLevel,
+        runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind},
+    };
+
+    #[test]
+    fn external_session_resumes_until_it_is_dead_or_unknown() {
+        assert_eq!(
+            codex_open_resume(Some("thread-1"), false, false)
+                .unwrap()
+                .as_deref(),
+            Some("thread-1")
+        );
+        assert_eq!(
+            codex_open_resume(Some("thread-1"), false, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            codex_open_resume(Some("thread-1"), true, false),
+            Err("unknown_outcome")
+        );
+    }
+
+    #[test]
+    fn codex_lease_is_reusable_only_after_clean_completion() {
+        assert!(codex_lease_reusable(&Ok(WorkerCompletion::Completed)));
+        assert!(!codex_lease_reusable(&Ok(WorkerCompletion::Failed)));
+        assert!(!codex_lease_reusable(&Ok(WorkerCompletion::Cancelled)));
+        assert!(!codex_lease_reusable(&Err("runtime_disconnected")));
+    }
+
+    #[test]
+    fn claude_worker_binding_propagates_model_and_effort() {
+        let mut identity = RuntimeFrozenIdentity {
+            run_runtime_kind: RuntimeKind::ClaudeCode,
+            runtime_instance_id: "local:claude_code".into(),
+            manifest_id: None,
+            instance_config_fingerprint: None,
+            model_provider_id: None,
+            model: None,
+            effort: None,
+            profile_revision: None,
+            account_scope: None,
+            account_usage_revision: None,
+            worktree_id: None,
+            run_id: "run-1".into(),
+            turn_id: "turn-1".into(),
+            attempt_id: "att-1".into(),
+        };
+        let binding = RuntimeBinding {
+            kind: RuntimeKind::ClaudeCode,
+            model: Some("claude-sonnet-4-5".into()),
+            effort: Some("high".into()),
+            ..RuntimeBinding::default()
+        };
+        apply_claude_binding(&mut identity, &binding);
+        assert_eq!(identity.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(identity.effort.as_deref(), Some("high"));
+
+        let bridge =
+            WorkerBridge::with_access(RuntimeKind::Codex, LocalAccessLevel::FullLocal).unwrap();
+        let (caps, _) = bridge.projection();
+        assert!(caps.iter().any(|cap| cap == "local.shell.exec"));
+        assert!(caps.iter().any(|cap| cap == "local.file.edit"));
     }
 }

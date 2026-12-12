@@ -24,27 +24,29 @@ export function BotSidebarTools({ i18n, collapsed, toggleRef, searchRef, createR
   const toggle = i18n.t(collapsed ? 'shortcuts.expandSidebar' : 'shortcuts.collapseSidebar');
   const search = i18n.t('shortcuts.globalSearch');
   const newBot = i18n.t('projectAgent.list.newBot');
+  // One optical size for every sidebar tool, expanded and collapsed.
+  const iconSize = 15;
   return <>
     <button type="button" ref={toggleRef} className="bot-util-btn" aria-label={toggle}
       title={`${toggle} (${displayShortcut(bindings.toggleSidebar.accelerator)})`} onClick={onToggle}>
-      <PeerIcon name="panelLeft" size={15} />
+      <PeerIcon name="panelLeft" size={iconSize} />
     </button>
     <div className="bot-util-nav">
       <button type="button" ref={searchRef} className="bot-util-btn" aria-label={search}
         title={`${search} (${displayShortcut(bindings.globalSearch.accelerator)})`} aria-expanded={searchExpanded} onClick={onSearch}>
-        <PeerIcon name="search" size={14} />
+        <PeerIcon name="search" size={iconSize} />
       </button>
       <button type="button" className="bot-util-btn" disabled={!canGoBack} aria-label={i18n.t('shortcuts.back')}
         title={`${i18n.t('shortcuts.back')} (${displayShortcut(FIXED_SHORTCUTS.back)})`} onClick={onBack}>
-        <PeerIcon name="chevronLeft" size={14} />
+        <PeerIcon name="chevronLeft" size={iconSize} />
       </button>
       <button type="button" className="bot-util-btn" disabled={!canGoForward} aria-label={i18n.t('shortcuts.forward')}
         title={`${i18n.t('shortcuts.forward')} (${displayShortcut(FIXED_SHORTCUTS.forward)})`} onClick={onForward}>
-        <PeerIcon name="chevronRight" size={14} />
+        <PeerIcon name="chevronRight" size={iconSize} />
       </button>
       <button type="button" ref={createRef} className={collapsed ? 'bot-util-btn' : 'bot-util-btn bot-new'} aria-label={newBot}
         title={`${newBot} (${displayShortcut(bindings.newBot.accelerator)})`} onClick={onCreate}>
-        <PeerIcon name="plus" size={collapsed ? 14 : undefined} className="bot-new-icon" />
+        <PeerIcon name="plus" size={iconSize} />
       </button>
     </div>
   </>;

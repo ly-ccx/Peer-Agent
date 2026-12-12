@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { UnifiedUsageQuery, UnifiedUsageSnapshot } from '@peer-agent/protocol';
 import { clientApi } from '../clientApi';
+import { readSettledUsageSnapshot, waitForUsageRefresh } from './usageRefresh';
 
 export type LocalUsageLog = NonNullable<UnifiedUsageQuery['localLogs']>[number];
 export const LOCAL_USAGE_LOGS = ['codex', 'claude_code'] as const satisfies readonly LocalUsageLog[];
@@ -63,17 +64,26 @@ export function useUnifiedUsage(query: UnifiedUsageQuery, accountRevision = '', 
   const identity = JSON.stringify([query, accountRevision]);
   const [result, setResult] = useState<UsageRead & { identity: string }>({ identity });
   const sequence = useRef(0);
+  const flight = useRef<AbortController | undefined>(undefined);
   const lastSnapshot = useRef<{ identity: string; snapshot: UnifiedUsageSnapshot } | undefined>(undefined);
   const load = useCallback(async (official = false) => {
+    flight.current?.abort();
+    const controller = new AbortController();
+    flight.current = controller;
     const ticket = ++sequence.current;
     const [params] = JSON.parse(identity) as [UnifiedUsageQuery, string];
+    const current = () => sequence.current === ticket && !controller.signal.aborted;
     setResult(previous => ({ ...(previous.identity === identity ? previous : {}), identity, loading: true }));
     try {
-      const snapshot = await clientApi.usageGetSnapshot(official ? { ...params, refreshSubscription: true, refreshVendor: true } : params);
-      if (sequence.current === ticket) {
-        lastSnapshot.current = { identity, snapshot };
-        setResult({ identity, snapshot });
-      }
+      await readSettledUsageSnapshot(query => clientApi.usageGetSnapshot(query), params, official, {
+        isCurrent: current,
+        wait: ms => waitForUsageRefresh(ms, controller.signal),
+        publish: (snapshot, settled) => {
+          if (!current()) return;
+          lastSnapshot.current = { identity, snapshot };
+          setResult(settled ? { identity, snapshot } : { identity, snapshot, loading: true });
+        },
+      });
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       if (sequence.current !== ticket) return;
@@ -86,8 +96,11 @@ export function useUnifiedUsage(query: UnifiedUsageQuery, accountRevision = '', 
     }
   }, [identity]);
   useEffect(() => {
-    if (enabled) void load();
-    return () => { sequence.current++; };
+    if (enabled) void load(refreshSequence > 0);
+    return () => {
+      sequence.current += 1;
+      flight.current?.abort();
+    };
   }, [load, enabled, refreshSequence]);
   return { read: result.identity === identity ? result : {}, load };
 }

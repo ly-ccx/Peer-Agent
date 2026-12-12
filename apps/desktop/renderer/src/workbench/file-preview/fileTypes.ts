@@ -73,7 +73,7 @@ export function detectFileKind(path: string): WorkbenchFileKind {
 }
 
 export function defaultModeForKind(kind: WorkbenchFileKind): WorkbenchFileMode {
-  if (kind === 'markdown' || kind === 'json' || kind === 'image') return 'preview';
+  if (kind === 'markdown' || kind === 'json' || kind === 'image' || kind === 'html') return 'preview';
   return 'source';
 }
 

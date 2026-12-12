@@ -1,4 +1,5 @@
 import { preparePageCanvas } from '../page-canvas-host.mjs';
+import { readInlineCanvasForWorkspace } from '../inline-canvas-file.mjs';
 
 function assertFunction(value, label) {
   if (typeof value !== 'function') throw new TypeError(`${label} must be a function`);
@@ -21,6 +22,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
     updateProfile: assertFunction(projectAgent?.updateProfile, 'projectAgent.updateProfile'),
     rebindFolder: assertFunction(projectAgent?.rebindFolder, 'projectAgent.rebindFolder'),
     deleteBot: assertFunction(projectAgent?.deleteBot, 'projectAgent.deleteBot'),
+    actHandoffCard: assertFunction(projectAgent?.actHandoffCard, 'projectAgent.actHandoffCard'),
     submitInput: assertFunction(projectAgent?.submitInput, 'projectAgent.submitInput'),
     readInputDraft: assertFunction(projectAgent?.readInputDraft, 'projectAgent.readInputDraft'),
     writeInputDraft: assertFunction(projectAgent?.writeInputDraft, 'projectAgent.writeInputDraft'),
@@ -72,6 +74,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:read-avatar', (_event, payload) => ports.readAvatar(payload));
       if (typeof projectAgent.newConversation === 'function') {
         ipc.handle('project-agent:new-conversation', (_event, payload) => projectAgent.newConversation(payload));
+        ipc.handle('project-agent:set-conversation-runtime', (_event, payload) => projectAgent.setConversationRuntime(payload));
         ipc.handle('project-agent:conversation-handoff-preview', (_event, payload) => projectAgent.conversationHandoffPreview(payload));
         ipc.handle('project-agent:conversation-handoff-commit', (_event, payload) => projectAgent.conversationHandoffCommit(payload));
       }
@@ -89,10 +92,15 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
         ipc.handle('project-agent:bot-teams-get', () => projectAgent.botTeamsGet());
         ipc.handle('project-agent:bot-teams-update', (_event, payload) => projectAgent.botTeamsUpdate(payload));
       }
+      ipc.handle('project-agent:read-inline-canvas', (event, payload) => {
+        if (event.senderFrame !== event.sender.mainFrame) return { ok: false, code: 'SCOPE_DENIED' };
+        return readInlineCanvasForWorkspace(payload, (workspaceId) => ports.get({ workspaceId }));
+      });
       ipc.handle('project-agent:create', (event, payload) => ports.create(payload, event.sender));
       ipc.handle('project-agent:update-profile', (event, payload) => ports.updateProfile(payload, event.sender));
       ipc.handle('project-agent:rebind-folder', (event, payload) => invalidateGitAfter(payload, ports.rebindFolder(payload, event.sender)));
       ipc.handle('project-agent:delete', (_event, payload) => invalidateGitAfter(payload, ports.deleteBot(payload)));
+      ipc.handle('project-agent:act-handoff-card', (_event, payload) => ports.actHandoffCard(payload));
       ipc.handle('project-agent:submit-input', (_event, payload) => ports.submitInput(payload));
       ipc.handle('project-agent:read-input-draft', (_event, payload) => ports.readInputDraft(payload));
       ipc.handle('project-agent:write-input-draft', (_event, payload) => ports.writeInputDraft(payload));
@@ -107,6 +115,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
         ipc.handle('project-agent:git-branches', (_event, payload) => botGit.branches(payload));
         ipc.handle('project-agent:git-switch-branch', (_event, payload) => botGit.switchBranch(payload));
         ipc.handle('project-agent:git-create-branch', (_event, payload) => botGit.createBranch(payload));
+        ipc.handle('project-agent:git-set-default-base', (_event, payload) => botGit.setDefaultBase(payload));
       }
       ipc.handle('project-agent:list-sessions', (_event, payload) => ports.listSessions(payload));
       ipc.handle('project-agent:get-session', (_event, payload) => ports.getSession(payload));

@@ -1,7 +1,7 @@
-import { retiredModelConfigCode } from '@peer-agent/runtime-node/storage';
-import { startBrowserLogin, ensureFreshTokens } from './llm-oauth/openai-oauth.mjs';
+import { retiredModelConfigCode } from './host-runtime/storage.mjs';
+import { startBrowserLogin } from './llm-oauth/openai-oauth.mjs';
 import { startGrokOAuthLogin, ensureFreshGrokTokens } from './llm-oauth/grok-oauth.mjs';
-import { listSubscriptionModels, listModelCatalogForChannel } from './provider-adapters/openai-model-catalog.mjs';
+import { listModelCatalogForChannel } from './provider-adapters/openai-model-catalog.mjs';
 import { listGrokBuildModels } from './provider-adapters/grok-build-model-catalog.mjs';
 import { resolveChannel, resolveModelCatalogRequestConfig } from './provider-channels.mjs';
 
@@ -13,9 +13,7 @@ function assertFunction(value, label) {
 const DEFAULT_OPERATIONS = Object.freeze({
   startBrowserLogin,
   startGrokOAuthLogin,
-  ensureFreshTokens,
   ensureFreshGrokTokens,
-  listSubscriptionModels,
   listModelCatalogForChannel,
   listGrokBuildModels,
   resolveChannel,
@@ -24,6 +22,7 @@ const DEFAULT_OPERATIONS = Object.freeze({
 
 export function createProviderAccessApplicationService({
   fetchQuota,
+  listAccountModels,
   listProviders,
   addProvider,
   updateProvider,
@@ -129,6 +128,9 @@ export function createProviderAccessApplicationService({
           });
         }
       }
+      if (authMethod === 'oauth_chatgpt' && listAccountModels) {
+        void listModels(targetId);
+      }
       if (provider) ports.recordBaseline('oauth_login', provider);
       return { success: true, provider, models };
     } catch (error) {
@@ -156,11 +158,18 @@ export function createProviderAccessApplicationService({
     }
   }
 
-  async function listModels(id) {
+  async function listModels(id, force = false) {
     if (!id) throw new Error('provider id required');
     try {
-      const credential = ports.getCredential(id);
       const provider = providerById(id);
+      if (provider?.authMethod === 'oauth_chatgpt' && listAccountModels) {
+        try {
+          return await listAccountModels({ id: provider.groupId || id, force: force === true });
+        } catch {
+          return { success: false, models: [], error: 'subscription_catalog_unavailable' };
+        }
+      }
+      const credential = ports.getCredential(id);
       const authMethod = credential?.authMethod || provider?.authMethod || 'oauth_chatgpt';
       if (authMethod === 'api_key') {
         const requestConfig = ports.getApiKeyRequestConfig(id);
@@ -172,11 +181,9 @@ export function createProviderAccessApplicationService({
       }
       const tokens = credential?.tokens || null;
       if (!tokens?.access) return { success: false, models: [], error: 'oauth_not_logged_in' };
-      const ensureFresh = authMethod === 'oauth_grok' ? ops.ensureFreshGrokTokens : ops.ensureFreshTokens;
-      const { tokens: fresh } = await ports.refreshOAuthTokens(id, tokens, ensureFresh);
-      const { models, source, error } = authMethod === 'oauth_grok'
-          ? await ops.listGrokBuildModels(fresh.access, { baseUrl: provider?.baseUrl })
-          : await ops.listSubscriptionModels(fresh);
+      if (authMethod !== 'oauth_grok') return { success: false, models: [], error: 'subscription_catalog_unavailable' };
+      const { tokens: fresh } = await ports.refreshOAuthTokens(id, tokens, ops.ensureFreshGrokTokens);
+      const { models, source, error } = await ops.listGrokBuildModels(fresh.access, { baseUrl: provider?.baseUrl });
       return { success: true, models, source, error };
     } catch (error) {
       if (error?.message === 'model_config_lock_busy') {

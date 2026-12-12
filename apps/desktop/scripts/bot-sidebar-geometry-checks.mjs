@@ -85,6 +85,8 @@ export async function checkBotSidebarGeometry(page) {
   await collapse.click();
   await rail.waitFor();
   await page.waitForFunction(() => document.querySelector('.bot-column').getBoundingClientRect().width === 0);
+  // Column width can reach zero while the rail is still translating into place.
+  await rail.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
   const collapsed = await page.locator('.bot-shell').evaluate(shell => {
     const outer = shell.getBoundingClientRect();
     const rail = shell.querySelector('.bot-collapsed-chrome-bar');
@@ -102,7 +104,12 @@ export async function checkBotSidebarGeometry(page) {
   });
   assert.deepEqual(collapsed.rail, [0, 0, 0, 38]);
   assert.deepEqual(collapsed.panelInsets, [38, 8, 8, 8]);
-  assert.deepEqual(collapsed.buttons, Array.from({ length: 5 }, () => [26, 26, 20]));
+  const buttonCenter = process.platform === 'darwin' ? 22 : 19;
+  assert.equal(collapsed.buttons.length, 5);
+  for (const [width, height, center] of collapsed.buttons) {
+    assert.deepEqual([width, height], [28, 28]);
+    assert.ok(Math.abs(center - buttonCenter) <= 0.5, `collapsed tool center ${center}, expected ${buttonCenter}`);
+  }
   assert.equal(collapsed.columnInert, true);
 
   await expand.click();

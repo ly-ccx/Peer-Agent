@@ -488,10 +488,20 @@ async fn invalid_or_empty_quotes_keep_existing_task_control_closed() {
         .run(
             &[("independent", &[])],
             vec![
-                Box::new(|_| sse_tool_call("independent-matter", "create_matter", &json!({
-                    "brief":{"title":"Independent check","goal":"Inspect the README independently",
-                        "doneMeans":"Confirm that the README is readable"}
-                }))),
+                Box::new(|_| {
+                    sse_tool_call(
+                        "admit-legacy",
+                        "activate_skill_pack",
+                        &json!({"packs":["legacy_matter"]}),
+                    )
+                }),
+                Box::new(|req| {
+                    assert_eq!(last_tool_result_json(req).unwrap()["ok"], true);
+                    sse_tool_call("independent-matter", "create_matter", &json!({
+                        "brief":{"title":"Independent check","goal":"Inspect the README independently",
+                            "doneMeans":"Confirm that the README is readable"}
+                    }))
+                }),
                 Box::new(|req| {
                     let matter = last_tool_result_json(req).unwrap();
                     assert_eq!(matter["ok"], true, "{matter}");

@@ -80,6 +80,7 @@ impl Environment {
                 provider: ID.into(),
                 wire: Wire::Chat,
                 generation: GenerationOptions {
+                    supports_reasoning: true,
                     effort: effort.into(),
                     chat_dialect: ChatDialect::Environment,
                     ..Default::default()
@@ -90,6 +91,7 @@ impl Environment {
         )
     }
 }
+
 pub(crate) fn selected(selection: &Value) -> Result<Option<NativeModel>, ModelError> {
     if selection["providerId"] != ID
         || ["modelProviderId", "family"]
@@ -102,4 +104,25 @@ pub(crate) fn selected(selection: &Value) -> Result<Option<NativeModel>, ModelEr
         .ok_or(ModelError::new("model_environment_unconfigured"))?
         .into_model(selection)
         .map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn environment_model_preserves_the_declared_reasoning_effort() {
+        let environment = Environment::from_lookup(|name| match name {
+            "PEER_MODEL_API_KEY" => Some("synthetic-key".into()),
+            "PEER_MODEL_ID" => Some("test-model".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let model = environment
+            .into_model(&json!({"modelId": "test-model", "reasoningEffort": "high"}))
+            .unwrap();
+        assert_eq!(model.reasoning_effort(), Some("high"));
+    }
 }

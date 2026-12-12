@@ -1,4 +1,5 @@
 use crate::protocol::RpcError;
+use peer_protocol::model_routing::{RoutingRuntimeModel, sort_reasoning_efforts};
 use peer_protocol::runtime_harness::RuntimeKind;
 use peer_protocol::runtime_manifest::*;
 use peer_runtime::harness::{HarnessRole, RuntimeCatalog, RuntimePool};
@@ -30,13 +31,27 @@ pub(super) async fn probe(
 ) -> Result<Value, RpcError> {
     let query: Probe = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("invalid runtime probe"))?;
-    if query.kind == RuntimeKind::Codex {
-        let key = (
-            ctx.config.data_home.clone(),
-            "local:codex".into(),
-            "legacy".into(),
-        );
-        return PROBES.run(key, probe_kind(query.kind, None)).await;
+    if matches!(query.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode) {
+        let manifest = if query.kind == RuntimeKind::Codex {
+            "codex"
+        } else {
+            "claude_code"
+        };
+        let id = preset(ManifestCatalog::get(manifest).expect("native manifest"))
+            .settings
+            .instance_id;
+        let mut result = probe_instances(
+            ctx,
+            RuntimeInstancesProbeInput::Instance { instance_id: id },
+        )
+        .await?;
+        let mut observation = result["probes"][0].take();
+        observation["instanceId"] = json!(if query.kind == RuntimeKind::Codex {
+            "local:codex"
+        } else {
+            "local:claude"
+        });
+        return Ok(observation);
     }
     Ok(probe_kind(query.kind, Some(&ctx.config.data_home)).await)
 }
@@ -51,14 +66,14 @@ async fn probe_kind(kind: RuntimeKind, data_home: Option<&std::path::Path>) -> V
     {
         match peer_runtime::model_catalog::load(data_home) {
             Ok(entries) => {
-                let mut efforts = std::collections::BTreeSet::new();
+                let mut efforts = Vec::new();
                 for entry in entries.into_iter().filter(|e| e.available) {
                     capabilities
                         .models
                         .push(entry.entry_id.unwrap_or(entry.provider_id));
                     efforts.extend(entry.supported_reasoning_efforts);
                 }
-                capabilities.efforts = efforts.into_iter().collect();
+                capabilities.efforts = sort_reasoning_efforts(efforts);
             }
             Err(e) => probe.diagnostic = Some(e.code.into()),
         }
@@ -114,8 +129,86 @@ pub(super) async fn usage(
 
 pub(super) fn manifests(params: Value) -> Result<Value, RpcError> {
     no_params(params)?;
-    let manifests: Vec<_> = ManifestCatalog::list().collect();
+    let manifests: Vec<_> = ManifestCatalog::list()
+        .map(|manifest| {
+            let mut manifest = manifest.clone();
+            peer_runtime::manifest::attach_managed_install(&mut manifest);
+            manifest
+        })
+        .collect();
     Ok(json!({ "schemaVersion": 1, "manifests": manifests }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InstallInput {
+    manifest_id: String,
+    #[serde(default)]
+    operation_id: Option<String>,
+    #[serde(default)]
+    force_reinstall: bool,
+}
+
+pub(super) async fn install(
+    ctx: &crate::server::ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let input: InstallInput = serde_json::from_value(params)
+        .map_err(|_| RpcError::invalid_params("invalid runtime install"))?;
+    if input.manifest_id.trim().is_empty() {
+        return Err(RpcError::invalid_params("manifestId is required"));
+    }
+    let operation_id = input
+        .operation_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let peer = ctx.peer.clone();
+    let forward = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            let Ok(payload) = serde_json::to_value(&event) else {
+                continue;
+            };
+            let _ = peer.notify("runtime.install.progress", payload).await;
+        }
+    });
+    let receipt = peer_runtime::harness::install_managed_runtime(
+        peer_runtime::harness::ManagedInstallRequest {
+            data_home: ctx.config.data_home.clone(),
+            manifest_id: input.manifest_id,
+            operation_id,
+            force_reinstall: input.force_reinstall,
+            allow_loopback: std::env::var("PEER_RUNTIME_INSTALL_ALLOW_LOOPBACK")
+                .ok()
+                .as_deref()
+                == Some("1"),
+            archive_override: archive_override_from_env(),
+            tools: None,
+        },
+        move |event| {
+            let _ = tx.send(event);
+        },
+    )
+    .await;
+    let _ = forward.await;
+    serde_json::to_value(receipt)
+        .map_err(|_| RpcError::internal_error("runtime install serialization failed"))
+}
+
+fn archive_override_from_env() -> Option<peer_runtime::harness::ArchiveOverride> {
+    if std::env::var("PEER_RUNTIME_INSTALL_ALLOW_LOOPBACK")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return None;
+    }
+    let url = std::env::var("PEER_RUNTIME_INSTALL_OVERRIDE_URL").ok()?;
+    let sha256 = std::env::var("PEER_RUNTIME_INSTALL_OVERRIDE_SHA256").ok()?;
+    if url.is_empty() || sha256.is_empty() {
+        return None;
+    }
+    Some(peer_runtime::harness::ArchiveOverride { url, sha256 })
 }
 
 pub(super) async fn instances(
@@ -205,7 +298,7 @@ async fn set_default(
     })
     .await?;
     let revision = selection.revision;
-    let observation = probe_configured(&ctx.config.data_home, selection).await?;
+    let observation = probe_configured(&ctx.config.data_home, selection, true).await?;
     if observation["admitted"] != true {
         let mut data = json!({
             "admissionCode": observation["admissionCode"],
@@ -244,6 +337,7 @@ async fn probe_instances(
                     .iter()
                     .find(|row| row.settings.instance_id == instance_id)
                     .cloned();
+                let configured = persisted.is_some();
                 let found = persisted
                     .or_else(|| {
                         ManifestCatalog::list()
@@ -252,11 +346,16 @@ async fn probe_instances(
                             .find(|row| row.settings.instance_id == instance_id)
                     })
                     .ok_or(InstanceStoreError::new("RUNTIME_INSTANCE_NOT_FOUND"))?;
-                vec![found]
+                vec![(found, configured)]
             }
             RuntimeInstancesProbeInput::All { .. } => {
                 let discovered = discovered_instances(&snapshot);
-                snapshot.instances.into_iter().chain(discovered).collect()
+                snapshot
+                    .instances
+                    .into_iter()
+                    .map(|i| (i, true))
+                    .chain(discovered.into_iter().map(|i| (i, false)))
+                    .collect()
             }
         };
         Ok((revision, candidates))
@@ -268,13 +367,13 @@ async fn probe_instances(
     let mut completed = Vec::new();
     loop {
         while workers.len() < 4 {
-            let Some((index, instance)) = candidates.next() else {
+            let Some((index, (instance, configured))) = candidates.next() else {
                 break;
             };
             let home = ctx.config.data_home.clone();
             workers.spawn(async move {
                 let frozen = FrozenRuntimeInstance { revision, instance };
-                probe_configured(&home, frozen)
+                probe_configured(&home, frozen, configured)
                     .await
                     .map(|result| (index, result))
             });
@@ -300,14 +399,20 @@ async fn probe_instances(
 async fn probe_configured(
     home: &std::path::Path,
     frozen: FrozenRuntimeInstance,
+    configured: bool,
 ) -> Result<Value, RpcError> {
     let settings = &frozen.instance.settings;
-    let fingerprint = peer_protocol::javascript_json_digest(&json!(settings))
-        .map_err(|_| RpcError::internal_error("runtime probe identity failed"))?;
+    let fingerprint =
+        peer_protocol::javascript_json_digest(&json!([settings, configured, frozen.revision]))
+            .map_err(|_| RpcError::internal_error("runtime probe identity failed"))?;
     let key = (home.to_owned(), settings.instance_id.clone(), fingerprint);
     PROBES
         .run(key, async move {
-            let (mut observation, failure) = RuntimeCatalog::probe_configured(&frozen).await;
+            let (mut observation, failure) = if configured {
+                RuntimeCatalog::probe_configured(&frozen).await
+            } else {
+                RuntimeCatalog::probe_discovered(&frozen).await
+            };
             if failure.as_ref().is_some_and(|failure| {
                 matches!(
                     failure.code.as_str(),
@@ -331,6 +436,31 @@ async fn probe_configured(
             response
         })
         .await
+        .map(|mut response| {
+            if response["kind"] == "peer" && response["admitted"] == true {
+                match peer_runtime::model_catalog::load(Some(home)) {
+                    Ok(entries) => {
+                        let models: Vec<_> = entries
+                            .into_iter()
+                            .filter(|entry| entry.available)
+                            .map(|entry| RoutingRuntimeModel {
+                                id: entry.model_id,
+                                label: entry.display_name,
+                                family: entry.provider_id,
+                                supports_vision: false,
+                                reasoning_effort_levels: sort_reasoning_efforts(
+                                    entry.supported_reasoning_efforts,
+                                ),
+                                default_reasoning_effort: Some(entry.default_reasoning_effort),
+                            })
+                            .collect();
+                        response["routingModels"] = json!(models);
+                    }
+                    Err(error) => response["diagnostic"] = json!(error.code),
+                }
+            }
+            response
+        })
 }
 
 async fn read_store<T: Send + 'static>(

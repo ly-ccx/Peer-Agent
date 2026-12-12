@@ -1,8 +1,8 @@
-import { emptyForm, descriptorFor, defaultAuthMethod, parseCustomHeaders, FALLBACK_CHANNELS, type FormState } from './modelConnectionDraft';
+import { emptyForm, descriptorFor, isAdvancedFieldError, parseCustomHeaders, FALLBACK_CHANNELS, type FormState } from './modelConnectionDraft';
+import { ConnectionCustomHeadersField } from './ConnectionCustomHeadersField';
 import { ManualModelConnection } from './ManualModelConnection';
 import './settings-section-header.css';
 import '../../styles/llm-settings.css';
-import { MotionSurface } from './MotionSurface';
 import { useFallbackVisionSetting } from '../hooks/useFallbackVisionSetting';
 import { useProviderCollection } from '../hooks/useProviderCollection';
 import { useProviderFormGuard } from '../hooks/useProviderFormGuard';
@@ -16,17 +16,15 @@ import type {
   LlmModelInfo,
   LlmModelListResult,
   LlmProviderConfigView,
-  LlmProviderTestResult, LlmSubscriptionQuota,
+  LlmProviderTestResult,
   LlmProviderType,
   LlmWireProtocol,
 } from '@peer-agent/protocol';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
-import { Switch } from '../../ui/boolean-controls';
 import { PeerIcon } from '../../ui/icons';
 import { groupProviderModels, type SelectionProviderGroup } from '../../ui/model-picker/modelSelection';
 import { FallbackVisionSetting } from './FallbackVisionSetting';
-import { SettingsDisclosureContent } from './SettingsDisclosureContent';
 import './provider-settings.css';
 import { ConfiguredModelRow } from './ConfiguredModelRow';
 import { useConfirm } from './ConfirmProvider';
@@ -35,7 +33,7 @@ import { Dropdown } from './Dropdown';
 import { ModelCatalogDialog } from './ModelCatalogDialog';
 import { ModelSettingsDialog } from './ModelSettingsDialog';
 import { Overlay } from './Overlay';
-import { aggregateGroupConnectionState, connectionRepairField } from './llmConnectionStatus';
+import { connectionRepairField } from './llmConnectionStatus';
 import {
   buildModelImportPatches,
   calculateModelSelectionChanges,
@@ -44,23 +42,18 @@ import {
   modelMetadataPatch,
 } from './llmModelConfiguration';
 import {
-  availableOAuthMethods,
   shouldOpenOAuthModelCatalog,
   subscriptionLoginLabel,
 } from './llmSubscriptionAuth';
-import {
-  isOAuthMethod,
-  supportsSubscriptionQuotaMethod,
-} from './llmSubscriptionQuota';
-import { AccountUsageDetails } from './AccountUsageDetails';
-import { ChannelSpendBudget } from './ChannelSpendBudget';
+import { isOAuthMethod } from './llmSubscriptionQuota';
 import { useChannelSpendBudgets } from '../hooks/useChannelSpendBudgets';
 import { OverflowMenu } from './OverflowMenu';
-import { budgetOrigin, budgetSummary, usageSummaryChip } from './accountUsagePresentation';
-import { accountUsageRefreshFailed } from './accountUsageRefresh';
-import { observeAccountUsageRequest } from './accountUsageRequest';
-import { createAccountUsageRequestOrder } from './accountUsageRequestOrder';
-import { accountUsageViewIdentity, currentAccountUsage } from './accountUsageIdentity';
+import { accountUsageViewIdentity } from './accountUsageIdentity';
+import { ModelConnectionFeedback } from './ModelConnectionFeedback';
+import { ProviderDirectory, providerGroups, providerOAuthStatus } from './ProviderDirectory';
+import { ProviderUsagePanel, useProviderUsage } from './ProviderUsagePanel';
+import { selectionNavigation } from './selectionNavigation';
+import { isImeKey } from '../../chat/state/compositionGuard';
 
 interface PendingProviderDraft extends Record<string, unknown> {
   readonly channelId: string;
@@ -71,9 +64,6 @@ interface PendingProviderDraft extends Record<string, unknown> {
   readonly name: string;
   readonly authMethod: LlmAuthMethod;
 }
-
-/** 表单打开来源：template 表示从服务目录卡片进入，应锁定渠道与鉴权。 */
-type FormLockSource = 'manual' | 'template' | 'edit';
 
 function oauthLabel(method: LlmAuthMethod, locale: string): string {
   const zh = locale === 'zh-CN';
@@ -96,13 +86,6 @@ function wireLabel(wire: string | undefined, locale: string): string {
     default:
       return wire || (zh ? '未解析' : 'Unresolved');
   }
-}
-
-function formatModelTokenLimit(tokens: number): string {
-  if (tokens > 0 && tokens % 1024 === 0 && tokens % 1000 !== 0) {
-    return `${Math.floor(tokens / 1024)}K`;
-  }
-  return `${(tokens / 1000).toFixed(0)}K`;
 }
 
 function formatCustomHeaders(headers: Readonly<Record<string, string>> | undefined): string {
@@ -203,46 +186,11 @@ function supportTierLabel(tier: string, zh: boolean): string {
   }
 }
 
-function connectionStatusLabel(
-  provider: LlmProviderConfigView,
-  zh: boolean,
-): { text: string; tone: 'ok' | 'warn' | 'bad' | 'muted' } {
-  if (provider.connectionState === 'available') {
-    return { text: zh ? '已就绪' : 'Ready', tone: 'ok' };
-  }
-  if (provider.connectionState === 'partial') {
-    return { text: zh ? '部分可用' : 'Partial', tone: 'warn' };
-  }
-  if (provider.connectionState === 'needs_attention') {
-    return { text: zh ? '需要操作' : 'Needs attention', tone: 'warn' };
-  }
-  if (provider.connectionState === 'unavailable') {
-    return { text: zh ? '连接失败' : 'Connection failed', tone: 'bad' };
-  }
-  if (provider.connectionState === 'disabled') {
-    return { text: zh ? '已停用' : 'Disabled', tone: 'muted' };
-  }
-  if (provider.connectionState === 'checking') {
-    return { text: zh ? '检查中' : 'Checking', tone: 'muted' };
-  }
-  if (isOAuthMethod(provider.authMethod)) {
-    if (provider.oauthStatus?.status === 'connected') {
-      return { text: zh ? '已登录' : 'Signed in', tone: 'ok' };
-    }
-    if (provider.oauthStatus?.status === 'expired') {
-      return { text: zh ? '登录已过期' : 'Session expired', tone: 'warn' };
-    }
-    return { text: zh ? '未登录' : 'Not signed in', tone: 'warn' };
-  }
-  return { text: zh ? '需验证' : 'Needs verification', tone: 'warn' };
-}
+const providerTabs = ['models', 'usage', 'connection'] as const;
+type ProviderTab = (typeof providerTabs)[number];
 
-function accessMethodLabel(provider: LlmProviderConfigView, zh: boolean): string {
-  if (isOAuthMethod(provider.authMethod)) return zh ? '授权登录' : 'Sign-in';
-  if ((provider.channelId || '').includes('compatible')) {
-    return zh ? '自定义兼容' : 'Custom compatible';
-  }
-  return zh ? 'API Key' : 'API Key';
+function testIdentity(provider: LlmProviderConfigView) {
+  return JSON.stringify([accountUsageViewIdentity(provider), provider.model, provider.resolvedWire, provider.configVersion, provider.customHeaders]);
 }
 
 export function LlmSettingsPanel({
@@ -253,9 +201,14 @@ export function LlmSettingsPanel({
   readonly onBack?: () => void;
 }) {
   const confirm = useConfirm();
-  const { providers, setProviders, refresh, loading: providersLoading, error: providersError } = useProviderCollection(list => {
-    setTestResults(prev => Object.fromEntries(Object.entries(prev).filter(([id]) => !list.some(provider => provider.id === id && isOAuthMethod(provider.authMethod) && provider.oauthStatus?.status === 'connected'))));
-  });
+  const { providers, refresh, loading: providersLoading, error: providersError } = useProviderCollection();
+  const zh = i18n.locale === 'zh-CN';
+  const tabId = useId();
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [tab, setTab] = useState<ProviderTab>('models');
+  const groups = useMemo(() => providerGroups(providers), [providers]);
+  const group = groups.find(item => item.groupId === selectedGroupId) ?? groups[0];
+  const head = group?.head;
   const navigate = useGuardedNavigation();
   const fallbackVision = useFallbackVisionSetting();
   const fallbackVisionProviderId = fallbackVision.draft, fallbackVisionSaving = !fallbackVision.loaded || fallbackVision.saving;
@@ -266,21 +219,25 @@ export function LlmSettingsPanel({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [manual, setManual] = useState<LlmProviderConfigView | 'new' | null>(null);
   const [showForm, setShowForm] = useState(false);
-  /** 控制是否允许在表单内切换渠道/鉴权：template 来源锁定。 */
-  const [formLockSource, setFormLockSource] = useState<FormLockSource>('manual');
+  const [addTemplate, setAddTemplate] = useState<LlmServiceTemplateDescriptor>();
   const [showAdvancedFields, setShowAdvancedFields] = useState(false);
   const [form, setForm] = useState<FormState>(emptyForm());
   const [saving, setSaving] = useState(false);
   const saveLock = useRef(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<Record<string, LlmProviderTestResult>>({});
+  const [testResults, setTestResults] = useState<Record<string, { identity: string; result: LlmProviderTestResult }>>({});
+  const getTestResult = (model: LlmProviderConfigView) => {
+    const observation = testResults[model.id];
+    return observation?.identity === testIdentity(model) ? observation.result : undefined;
+  };
   const channelBudgets = useChannelSpendBudgets(providers);
-  const [quotaResults, setQuotaResults] = useState<Record<string, LlmSubscriptionQuota>>({});
-  const [quotaLoadingId, setQuotaLoadingId] = useState<string | null>(null);
-  const quotaRequestOrder = useRef(createAccountUsageRequestOrder());
-  const quotaProviders = useRef(providers);
-  quotaProviders.current = providers;
+  const usage = useProviderUsage(providers, tab === 'usage' ? head : undefined);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const testLock = useRef(false);
+  const [actionError, setActionError] = useState<{ groupId: string; message: string } | null>(null);
+  const [savedFormRevision, setSavedFormRevision] = useState(0);
+  const [connectionSaved, setConnectionSaved] = useState(false);
+  const repairInputRef = useRef<HTMLDivElement>(null);
   const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
   const [oauthPending, setOauthPending] = useState<{
     verificationUrl: string;
@@ -288,8 +245,6 @@ export function LlmSettingsPanel({
     expiresAt: string;
   } | null>(null);
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
-  const [budgetGroup, setBudgetGroup] = useState<string | null>(null);
-  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(new Set());
   const [removingGroupId, setRemovingGroupId] = useState<string | null>(null);
   // 远程模型目录只作为候选，不直接替换已配置模型。
   const [catalogTargetId, setCatalogTargetId] = useState<string | null>(null);
@@ -298,9 +253,6 @@ export function LlmSettingsPanel({
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [repairField, setRepairField] = useState<ReturnType<typeof connectionRepairField>>();
   const [modelSettingsId, setModelSettingsId] = useState<string | null>(null);
-  const [highlightGroupId, setHighlightGroupId] = useState<string | null>(null);
-  const highlightTimerRef = useRef<number | null>(null);
-
   const clearTestResult = useCallback((id: string) => {
     setTestResults((prev) => {
       if (!prev[id]) return prev;
@@ -349,19 +301,23 @@ export function LlmSettingsPanel({
   }, []);
 
   // 显式读取远程模型目录。目录结果只用于导入，不会自动替换或删除已配置模型。
-  const loadCatalog = useCallback(async (id: string) => {
+  const catalogGeneration = useRef(0);
+  const loadCatalog = useCallback(async (id: string, force = false) => {
+    const generation = ++catalogGeneration.current;
     setCatalogLoading(true);
     setCatalogResult({ success: true, models: [] });
     try {
-      setCatalogResult(await clientApi.llmListModels({ id }));
+      const next = await clientApi.llmListModels({ id, force });
+      if (generation === catalogGeneration.current) setCatalogResult(next);
     } catch (error: unknown) {
-      setCatalogResult({ success: false, models: [], error: error instanceof Error ? error.message : 'models_list_failed' });
+      if (generation === catalogGeneration.current) setCatalogResult({ success: false, models: [], error: error instanceof Error ? error.message : 'models_list_failed' });
     } finally {
-      setCatalogLoading(false);
+      if (generation === catalogGeneration.current) setCatalogLoading(false);
     }
   }, []);
 
   const loadPendingCatalog = useCallback(async (draft: PendingProviderDraft) => {
+    ++catalogGeneration.current;
     setCatalogLoading(true);
     setCatalogResult({ success: true, models: [] });
     try {
@@ -391,63 +347,19 @@ export function LlmSettingsPanel({
     void loadCatalog(headId);
   };
 
-  const handleChannelChange = (channelId: string) => {
-    const channel = descriptorFor(channelId, channels);
-    setForm((prev) => ({
-      ...prev,
-      channelId: channel.id,
-      provider: channel.legacyProvider,
-      wireOverride: '',
-      authMethod: channel.authMethods?.[prev.authMethod] ? prev.authMethod : defaultAuthMethod(channel),
-      baseUrl: channel.defaults.baseUrl,
-      model: channel.defaults.model,
-      supportsVision: channel.capabilities?.vision ?? false,
-      supportsReasoning: channel.capabilities?.reasoning?.supported ?? false,
-      supportsPromptCaching: channel.capabilities?.promptCache ?? true,
-      reasoningParamStyle: channel.capabilities?.reasoning?.paramStyle ?? '',
-      reasoningEffortMapText: '',
-      customHeadersText: '',
-    }));
-  };
-
-  const openAdd = () => { setCatalogQuery(''); setCatalogOpen(true); };
+  const openAdd = () => navigate(() => { closeProviderForm(); setTab('models'); setCatalogQuery(''); setCatalogOpen(true); });
   const closeCatalog = () => setCatalogOpen(false);
 
-  const focusConnectedGroup = useCallback((groupId: string) => {
-    setHighlightGroupId(groupId);
-    if (highlightTimerRef.current != null) {
-      window.clearTimeout(highlightTimerRef.current);
-    }
-    highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightGroupId((current) => (current === groupId ? null : current));
-      highlightTimerRef.current = null;
-    }, 3200);
-
-    // 服务目录关闭有 170ms 动画，列表 DOM 要稍后才挂载；重试滚动到新建项。
-    const tryScroll = (attempt: number) => {
-      const el = document.querySelector(`[data-llm-group-id="${groupId}"]`);
-      if (el instanceof HTMLElement) {
-        el.scrollIntoView({ behavior: 'auto', block: 'nearest' });
-        return;
-      }
-      if (attempt < 12) {
-        window.setTimeout(() => tryScroll(attempt + 1), 50);
-      }
-    };
-    window.requestAnimationFrame(() => tryScroll(0));
-  }, []);
-
-  useEffect(() => () => {
-    if (highlightTimerRef.current != null) {
-      window.clearTimeout(highlightTimerRef.current);
-    }
-  }, []);
+  const focusConnectedGroup = (groupId: string) => {
+    setSelectedGroupId(groupId);
+    setTab('models');
+  };
 
   const openAddFromTemplate = (template: LlmServiceTemplateDescriptor) => {
     setEditingId(null);
 
     // 保持服务目录在背景；仅打开配置 Modal，并锁定模板的渠道与鉴权。
-    setFormLockSource('template');
+    setAddTemplate(template);
     setShowAdvancedFields(false);
     const channel = descriptorFor(template.channelId, channels);
     const next = emptyForm(channels, template.channelId);
@@ -468,21 +380,15 @@ export function LlmSettingsPanel({
     setShowForm(true);
   };
 
-  const toggleGroup = (groupId: string) => {
-    setBudgetGroup(groupId);
-    setExpandedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(groupId)) next.delete(groupId);
-      else next.add(groupId);
-      return next;
-    });
-  };
-
   const openEdit = (p: LlmProviderConfigView, field?: ReturnType<typeof connectionRepairField>) => {
     setRepairField(field);
     setEditingId(p.id);
-
-    setFormLockSource('edit');
+    setFormError(null);
+    setConnectionSaved(false);
+    setSelectedGroupId(p.groupId ?? p.id);
+    setTab('connection');
+    setSavedFormRevision(value => value + 1);
+    setAddTemplate(undefined);
     setShowAdvancedFields(false);
     const channel = descriptorFor(p.channelId || (p.provider === 'anthropic' ? 'anthropic' : 'openai-compatible'), channels);
     setForm({
@@ -509,20 +415,44 @@ export function LlmSettingsPanel({
       supportsReasoning: p.supportsReasoning ?? false,
       supportsPromptCaching: p.supportsPromptCaching ?? true,
     });
-    setShowForm(true);
   };
 
   const closeProviderForm = () => {
-    setShowForm(false); setEditingId(null); setRepairField(undefined);
-    setFormLockSource('manual'); setShowAdvancedFields(false);
+    setShowForm(false); setEditingId(null); setRepairField(undefined); setFormError(null);
+    setAddTemplate(undefined); setShowAdvancedFields(false);
     setForm(emptyForm(channels));
   };
-  const guardProviderClose = useProviderFormGuard(form, showForm, saving || Boolean(oauthBusyId), closeProviderForm);
+  const inlineFormOpen = tab === 'connection' && !!group?.models.some(model => model.id === editingId);
+  const guardProviderClose = useProviderFormGuard(form, showForm || inlineFormOpen,
+    saving || Boolean(oauthBusyId), closeProviderForm, undefined, savedFormRevision);
+  const selectTab = (next: ProviderTab) => {
+    if (next === tab || !head) return;
+    navigate(() => {
+      closeProviderForm();
+      if (next === 'connection') openEdit(head);
+      else setTab(next);
+    });
+  };
+  const selectGroup = (id: string) => {
+    if (id === group?.groupId) return;
+    navigate(() => { closeProviderForm(); focusConnectedGroup(id); });
+  };
+  useEffect(() => {
+    if (!inlineFormOpen || (repairField !== 'baseUrl' && repairField !== 'apiKey')) return;
+    repairInputRef.current?.querySelector<HTMLElement>('[data-overlay-autofocus="true"]')?.focus({ preventScroll: true });
+  }, [inlineFormOpen, repairField]);
+
+  // 报错指向折叠在「高级设置」里的字段时先展开，否则用户看不到该改哪里。
+  const showFormError = (message: string) => {
+    setFormError(message);
+    if (collapseOfficialAdvanced && isAdvancedFieldError(message)) setShowAdvancedFields(true);
+  };
 
   const handleSave = async () => {
     if (saveLock.current) return;
     saveLock.current = true; setSaving(true);
     setFormError(null);
+    setConnectionSaved(false);
     try {
       const customHeaders = parseCustomHeaders(form.customHeadersText);
       if (editingId) {
@@ -544,6 +474,7 @@ export function LlmSettingsPanel({
             ...connectionPatch,
             ...(index === 0 && form.apiKey ? { apiKey: form.apiKey } : {}),
           });
+          clearTestResult(model.id);
         }
       } else {
         const draft = {
@@ -572,22 +503,29 @@ export function LlmSettingsPanel({
           return;
         }
       }
-      setShowForm(false);
-      setEditingId(null);
-
-      await refresh();
+      const latest = await refresh();
+      const saved = latest.find(provider => provider.id === editingId);
+      setForm(previous => ({ ...previous, name: saved?.name ?? previous.name, apiKey: '' }));
+      setRepairField(undefined);
+      setSavedFormRevision(value => value + 1);
+      setConnectionSaved(true);
     } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : 'Save failed');
+      if (editingId) await refresh();
+      showFormError(err instanceof Error ? err.message : 'Save failed');
     } finally {
       saveLock.current = false; setSaving(false);
     }
   };
 
   const handleDelete = async (id: string) => {
-    await clientApi.llmRemoveProvider({ id });
-    if (editingId === id) { setShowForm(false); setEditingId(null); }
-    if (modelSettingsId === id) setModelSettingsId(null);
-    await refresh();
+    setActionError(null);
+    try {
+      await clientApi.llmRemoveProvider({ id });
+      if (modelSettingsId === id) setModelSettingsId(null);
+      await refresh();
+    } catch {
+      setActionError({ groupId: group?.groupId ?? id, message: zh ? '未能删除模型，请重试。' : 'Could not delete the model. Try again.' });
+    }
   };
 
   // B-2 删除整个 provider 组(该 provider 及其下全部模型)。
@@ -606,47 +544,45 @@ export function LlmSettingsPanel({
     if (!ok) return;
 
     setRemovingGroupId(groupId);
+    setActionError(null);
     try {
       await clientApi.llmRemoveGroup({ groupId });
-      if (showForm) { setShowForm(false); setEditingId(null); }
+      closeProviderForm();
+      setTab('models');
       await refresh();
+    } catch (error) {
+      setActionError({ groupId, message: friendlyTestError(String(error), i18n.locale) });
     } finally {
       setRemovingGroupId(null);
-    }
-  };
-
-  // 复制一个非订阅 provider，副本由 main 进程生成（新 id、名称追加「副本」/「(Copy)」、密钥一并复制）。
-  const handleDuplicate = async (id: string) => {
-    setDuplicatingId(id);
-    try {
-      await clientApi.llmDuplicateProvider({ id });
-      await refresh();
-    } catch (err: unknown) {
-      setTestResults((prev) => ({ ...prev, [id]: { success: false, error: err instanceof Error ? err.message : 'Duplicate failed' } }));
-    } finally {
-      setDuplicatingId(null);
     }
   };
 
   // 同渠道复制一条模型：立刻落库，刷新后打开新副本的设置弹窗。
   const handleDuplicateModel = async (id: string) => {
     setDuplicatingId(id);
+    setActionError(null);
+    const sourceGroup = providers.find(provider => provider.id === id)?.groupId ?? id;
     try {
       const beforeIds = new Set(providers.map((p) => p.id));
       await clientApi.llmDuplicateModel({ id });
       const latest = await refresh();
-      const created = (latest ?? []).find((p) => !beforeIds.has(p.id));
+      const created = latest.find(provider => provider.groupId === sourceGroup && !beforeIds.has(provider.id));
       if (created) setModelSettingsId(created.id);
     } catch (err: unknown) {
-      setTestResults((prev) => ({ ...prev, [id]: { success: false, error: err instanceof Error ? err.message : 'Duplicate failed' } }));
+      setActionError({ groupId: sourceGroup, message: err instanceof Error ? err.message : 'Duplicate failed' });
     } finally {
       setDuplicatingId(null);
     }
   };
 
   const handleSetDefault = async (id: string) => {
-    await clientApi.llmSetDefault({ id });
-    await refresh();
+    setActionError(null);
+    try {
+      await clientApi.llmSetDefault({ id });
+      await refresh();
+    } catch {
+      setActionError({ groupId: group?.groupId ?? id, message: zh ? '未能设置默认模型，请重试。' : 'Could not set the default model. Try again.' });
+    }
   };
 
   const handleImportModels = async (
@@ -725,66 +661,26 @@ export function LlmSettingsPanel({
     await refresh();
   };
 
-  const handleTest = async (id: string) => {
-    setTestingId(id);
+  const handleTest = async (model: LlmProviderConfigView) => {
+    if (testLock.current) return;
+    testLock.current = true;
+    setTestingId(model.id);
+    setActionError(null);
     try {
-      const result = await clientApi.llmTestConnection({ id });
-      setTestResults((prev) => ({ ...prev, [id]: result }));
-      // 诊断结果会写回 connectionState / lastDiagnostic，刷新列表以更新服务卡片状态。
-      await refresh();
-    } catch (err: unknown) {
-      setTestResults((prev) => ({ ...prev, [id]: { success: false, error: err instanceof Error ? err.message : 'Test failed' } }));
+      const result = await clientApi.llmTestConnection({ id: model.id });
+      const updated = (await refresh()).find(item => item.id === model.id);
+      // The main process only persists a diagnostic against the configuration it tested.
+      if (updated && (testIdentity(updated) === testIdentity(model)
+        || (result.diagnostic && updated.lastDiagnostic?.startedAt === result.diagnostic.startedAt))) {
+        setTestResults(previous => ({ ...previous, [model.id]: { identity: testIdentity(updated), result } }));
+      }
+    } catch {
+      setActionError({ groupId: model.groupId ?? model.id, message: zh ? '测试未能完成，请重试。' : 'The test did not complete. Try again.' });
     } finally {
+      testLock.current = false;
       setTestingId(null);
     }
   };
-
-  const handleRefreshQuota = async (id: string, force = true, active = () => true) => {
-    if (!active()) return;
-    const ticket = quotaRequestOrder.current.begin(id);
-    const provider = quotaProviders.current.find((item) => item.id === id);
-    if (!provider) return;
-    const identity = accountUsageViewIdentity(provider);
-    const current = () => active() && ticket.current() && identity === accountUsageViewIdentity(quotaProviders.current.find((item) => item.id === id));
-    setQuotaLoadingId(id);
-    await observeAccountUsageRequest(
-      () => clientApi.llmGetSubscriptionQuota({ id, force }),
-      current,
-      (result) => setQuotaResults((prev) => current() ? { ...prev, [id]: result } : prev),
-      () => setQuotaResults((prev) => current() ? { ...prev, [id]: accountUsageRefreshFailed(prev[id], provider.accountUsageRevision) } : prev),
-    );
-    if (ticket.finish()) setQuotaLoadingId((loading) => (loading === id ? null : loading));
-  };
-
-  // 进入设置页：先 force=false 立刻拿到主进程上次成功/TTL 缓存，再 force=true 静默刷新。
-  // 渠道维度：每个 OAuth 分组只刷 head，避免同凭证重复请求。
-  useEffect(() => {
-    let cancelled = false;
-    const headIds: string[] = [];
-    const seenGroup = new Set<string>();
-    for (const provider of providers) {
-      if (!supportsSubscriptionQuotaMethod(provider.authMethod)) continue;
-      if (isOAuthMethod(provider.authMethod) && provider.oauthStatus?.status !== 'connected') continue;
-      const groupId = provider.groupId || provider.id;
-      if (seenGroup.has(groupId)) continue;
-      seenGroup.add(groupId);
-      const head = providers.find((p) => p.id === groupId) ?? provider;
-      headIds.push(head.id);
-    }
-    void (async () => {
-      for (const id of headIds) {
-        if (cancelled) return;
-        // Cache observations use the same ordering guard as manual refreshes.
-        await handleRefreshQuota(id, false, () => !cancelled);
-        if (cancelled) return;
-        // 再后台静默拉最新
-        await handleRefreshQuota(id, true, () => !cancelled);
-      }
-    })();
-    return () => { cancelled = true; };
-    // 仅在 providers 列表身份变化时触发
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providers.map(accountUsageViewIdentity).join('|')]);
 
   // ADR 28: 拉起 ChatGPT 订阅 OAuth 登录(browser 模式)。token 由 main 进程写入。
   // 链路契约:"先登录、成功后才落盘"。
@@ -798,11 +694,12 @@ export function LlmSettingsPanel({
     setOauthBusyId(busyKey);
     setOauthPending(null);
     setFormError(null);
+    setActionError(null);
     try {
       const result = await clientApi.llmOAuthStart(target);
       if (!result.success) {
         setFormError(result.error);
-        setTestResults((prev) => ({ ...prev, [busyKey]: { success: false, error: result.error } }));
+        if (target.id) setActionError({ groupId: group?.groupId ?? target.id, message: friendlyTestError(result.error, i18n.locale) });
         // 登录失败:保持表单打开,让用户可重试或取消。
         return;
       }
@@ -813,7 +710,7 @@ export function LlmSettingsPanel({
       }
       setShowForm(false);
       setEditingId(null);
-        setFormLockSource('manual');
+        setAddTemplate(undefined);
       setShowAdvancedFields(false);
       await refresh();
       // 从服务目录进入的订阅登录成功后，回到已连接列表
@@ -822,7 +719,7 @@ export function LlmSettingsPanel({
     } catch (err: unknown) {
       const error = err instanceof Error ? err.message : 'Login failed';
       setFormError(error);
-      setTestResults((prev) => ({ ...prev, [busyKey]: { success: false, error } }));
+      if (target.id) setActionError({ groupId: group?.groupId ?? target.id, message: friendlyTestError(error, i18n.locale) });
     } finally {
       setOauthPending(null);
       setOauthBusyId(null);
@@ -830,20 +727,10 @@ export function LlmSettingsPanel({
   };
 
   const selectedChannel = descriptorFor(form.channelId, channels);
-  const oauthMethods = availableOAuthMethods(selectedChannel);
-  const canUseOAuth = oauthMethods.length > 0;
-  const canChooseWire = !isOAuthMethod(form.authMethod) && selectedChannel.allowedWires.length > 1;
-  /** 从服务目录卡片进入：锁定渠道与鉴权，不允许在 Modal 内二次选择。 */
-  const templateLocked = formLockSource === 'template';
-  const hideChannelPicker = templateLocked || formLockSource === 'edit';
-  const hideAuthPicker = templateLocked || formLockSource === 'edit' || Boolean(editingId);
-  const activeTemplate = templateLocked
-    ? serviceTemplates.find((item) => item.channelId === form.channelId && item.authMethod === form.authMethod)
-    : undefined;
-  const hideBaseUrlByDefault = Boolean(
-    (activeTemplate?.defaults as { hideBaseUrlByDefault?: boolean } | undefined)?.hideBaseUrlByDefault,
-  );
-  const collapseOfficialAdvanced = templateLocked && !isOAuthMethod(form.authMethod);
+  const oauthForm = isOAuthMethod(form.authMethod);
+  const canChooseWire = !oauthForm && selectedChannel.allowedWires.length > 1;
+  const collapseOfficialAdvanced = Boolean(addTemplate) && !oauthForm;
+  const hideBaseUrlByDefault = Boolean(addTemplate?.defaults.hideBaseUrlByDefault);
   const editingProvider = editingId ? providers.find((provider) => provider.id === editingId) : undefined;
   const formValidationError = validateForm(
     form,
@@ -851,21 +738,106 @@ export function LlmSettingsPanel({
     editingProvider?.authMethod === 'api_key' && editingProvider.apiKeyConfigured,
   );
   const canSubmit = !saving && !oauthBusyId;
-  // B-2 手风琴：把打平的 provider×model 列表按 groupId 归组，保持原有顺序。
-  // 每组的首条记录承载 provider 级展示信息(名称/凭证/协议)，其 models 为该组全部记录。
-  const groups: { groupId: string; head: LlmProviderConfigView; models: readonly LlmProviderConfigView[] }[] = (() => {
-    const order: string[] = [];
-    const byGroup = new Map<string, LlmProviderConfigView[]>();
-    for (const p of providers) {
-      const gid = p.groupId ?? p.id;
-      if (!byGroup.has(gid)) { byGroup.set(gid, []); order.push(gid); }
-      byGroup.get(gid)!.push(p);
+  const submitForm = () => {
+    if (formValidationError) showFormError(formValidationError);
+    else void handleSave();
+  };
+  const nameField = <label>
+    <span>{zh ? '显示名称' : 'Display name'}</span>
+    <input value={form.name} placeholder={selectedChannel.label || form.provider}
+      onChange={event => setForm(previous => ({ ...previous, name: event.target.value }))} />
+  </label>;
+  const protocolField = canChooseWire && <label>
+    <span>{zh ? '接口协议' : 'API protocol'}</span>
+    <Dropdown value={form.wireOverride || selectedChannel.defaultWire}
+      ariaLabel={zh ? '选择 Wire 协议' : 'Select wire protocol'}
+      options={selectedChannel.allowedWires.map(wire => ({ value: wire, label: wireLabel(wire, i18n.locale) }))}
+      onChange={wire => {
+        setConnectionSaved(false);
+        setForm(previous => ({ ...previous, wireOverride: wire === selectedChannel.defaultWire ? '' : wire as LlmWireProtocol }));
+      }} />
+  </label>;
+  const urlField = <label>
+    <span>Base URL</span>
+    <input data-overlay-autofocus={repairField === 'baseUrl' || undefined} aria-invalid={repairField === 'baseUrl'}
+      value={form.baseUrl} onChange={event => {
+        setRepairField(undefined);
+        setForm(previous => ({ ...previous, baseUrl: event.target.value }));
+      }} />
+    {hideBaseUrlByDefault && <small className="llm-field-hint">
+      {zh ? '官方默认端点，通常无需修改。' : 'Official default endpoint; usually no need to change.'}
+    </small>}
+  </label>;
+  const keyField = <label>
+    <span>API Key</span>
+    <input type="password" data-overlay-autofocus={repairField === 'apiKey' || undefined}
+      aria-invalid={repairField === 'apiKey' && !form.apiKey} value={form.apiKey}
+      placeholder={editingProvider?.apiKeyMasked || (editingId ? (zh ? '留空则不修改' : 'Leave empty to keep') : '')}
+      onChange={event => setForm(previous => ({ ...previous, apiKey: event.target.value }))} />
+  </label>;
+  const headersField = <ConnectionCustomHeadersField form={form} setForm={setForm} i18n={i18n} />;
+  const connectTitle = zh ? `连接 ${addTemplate?.title || selectedChannel.label || form.name}`
+    : `Connect ${addTemplate?.title || selectedChannel.label || form.name}`;
+  const oauthHint = editingId
+    ? (zh ? '当前为订阅登录连接。' : 'This connection uses a subscription.')
+    : form.authMethod === 'oauth_grok'
+      ? (zh ? '登录会打开 Grok 的设备授权页。确认一次性验证码后，Peer 会保存登录信息并读取 Grok Build 模型列表。'
+        : 'Sign in on the Grok device authorization page. Confirm the one-time code to save your session and load Grok Build models.')
+      : (zh ? '在浏览器完成 ChatGPT 登录后，Peer 会保存此连接并读取可用模型。'
+        : 'After you sign in to ChatGPT in your browser, Peer saves the connection and loads available models.');
+  const providerFields = <>
+    {oauthForm ? <>
+      {editingId && nameField}
+      <div className="provider-static-field">
+        <span>{zh ? '订阅登录' : 'Subscription login'}</span>
+        {editingProvider && <span>{providerOAuthStatus(editingProvider, zh)}</span>}
+        <p className="llm-oauth-hint">{oauthHint}</p>
+      </div>
+    </> : collapseOfficialAdvanced ? <>
+      {keyField}
+      <div className="llm-advanced-block">
+        <button type="button" className="llm-advanced-toggle" aria-expanded={showAdvancedFields}
+          onClick={() => setShowAdvancedFields(previous => !previous)}>
+          {showAdvancedFields ? (zh ? '收起高级设置' : 'Hide advanced settings') : (zh ? '高级设置' : 'Advanced settings')}
+        </button>
+        <div className={`llm-advanced-panel${showAdvancedFields ? ' is-open' : ''}`}
+          inert={!showAdvancedFields} aria-hidden={!showAdvancedFields}>
+          <div className="llm-advanced-panel-inner">
+            <div className="llm-advanced-fields">{nameField}{protocolField}{urlField}{headersField}</div>
+          </div>
+        </div>
+      </div>
+    </> : <>
+      {protocolField}{urlField}{keyField}{headersField}{nameField}
+    </>}
+    {formError && <p className="llm-form-error" role="alert">{friendlyTestError(formError, i18n.locale)}</p>}
+  </>;
+  const addLabel = zh ? '添加提供商' : 'Add provider';
+  const addButton = <button type="button" className="provider-primary-button" onClick={openAdd}>
+    <PeerIcon name="plus" size={14} />{addLabel}
+  </button>;
+  const login = (id: string) => navigate(() => void handleOAuthLogin({ id }));
+  const testDisabled = Boolean(testingId) || saving || Boolean(oauthBusyId);
+  const loginNeeded = head && isOAuthMethod(head.authMethod) && head.oauthStatus?.status !== 'connected';
+  const providerName = head && (head.name || head.provider);
+  const wire = head && wireLabel(head.resolvedWire || descriptorFor(head.channelId || head.provider, channels).defaultWire, i18n.locale);
+  const connectionAction = saving ? (zh ? '保存中…' : 'Saving…') : (zh ? '保存' : 'Save');
+  const oauthAccountAction = editingProvider && isOAuthMethod(editingProvider.authMethod) && !loginNeeded
+    ? <button type="button" className="provider-quiet-button" disabled={!!oauthBusyId} onClick={() => login(editingProvider.id)}>
+        {oauthBusyId ? (zh ? '登录中…' : 'Signing in…') : (zh ? '重新登录' : 'Sign in again')}
+      </button>
+    : null;
+  const repairModel = (model: LlmProviderConfigView) => {
+    const field = connectionRepairField(getTestResult(model)?.errorCategory ?? model.lastErrorCategory ?? model.lastDiagnostic?.errorCategory);
+    if (field === 'model') {
+      setRepairField(field);
+      setModelSettingsId(model.id);
+    } else if (field === 'apiKey' && isOAuthMethod(model.authMethod)) {
+      login(model.id);
+    } else {
+      navigate(() => openEdit(group?.head ?? model, field));
     }
-    return order.map((gid) => {
-      const models = byGroup.get(gid)!;
-      return { groupId: gid, head: models[0], models };
-    });
-  })();
+  };
 
   return (
     <div className="llm-settings-panel">
@@ -882,257 +854,239 @@ export function LlmSettingsPanel({
       <header className="frost-page-heading llm-page-heading">
         <div>
           <h1>{i18n.t('settings.providers')}</h1>
-          <p>{i18n.locale === 'zh-CN' ? '管理 Peer 内置引擎使用的模型服务与凭据。' : 'Manage model services and credentials used by the built-in Peer engine.'}</p>
+          <p>{zh
+            ? '管理 Peer Core 使用的模型服务与 API Key。配好即可直接对话，无需逐个手动点测试。'
+            : 'Manage the model services and API keys used by Peer Core. Start chatting after setup; run tests when troubleshooting.'}</p>
         </div>
-        <div className="settings-actions">
-          <button type="button" className="ui-button" onClick={() => setManual('new')}>{i18n.locale.startsWith('zh') ? '手动添加模型' : 'Add model manually'}</button>
-        {!catalogOpen ? <button type="button" className="ui-button is-primary" onClick={openAdd}>
-          <PeerIcon name="plus" size={16} />
-          {i18n.locale === 'zh-CN' ? '添加服务' : 'Add service'}
-        </button> : null}</div>
+        {addButton}
       </header>
 
-            <MotionSurface kind="fade">{catalogOpen ? (
-
-        <div className="llm-service-catalog" role="dialog" aria-label={i18n.locale === 'zh-CN' ? '添加服务' : 'Add service'}>
+      {catalogOpen && <Overlay ariaLabel={addLabel} onClose={closeCatalog} panelClassName="pa-overlay-panel provider-catalog-modal">
+        {({ requestClose }) => <div className="llm-service-catalog">
           <div className="llm-service-catalog-header">
             <div>
-              <strong>{i18n.locale === 'zh-CN' ? '添加服务' : 'Add service'}</strong>
+              <strong>{addLabel}</strong>
               <p>
                 {i18n.locale === 'zh-CN'
                   ? '通过订阅、API Key、第三方中转或本地模型接入新服务'
                   : 'Connect via subscription, API key, third-party gateway, or local models'}
               </p>
             </div>
-            <button type="button" className="llm-catalog-back-btn" onClick={closeCatalog}>
-              <PeerIcon name="back" size={14} />
-              {i18n.locale === 'zh-CN' ? '返回' : 'Back'}
+            <button type="button" className="provider-quiet-button provider-icon-button" onClick={requestClose} aria-label={zh ? '关闭' : 'Close'}>
+              <PeerIcon name="close" size={14} />
             </button>
-            {/* Decorative back control is a linear <svg> via PeerIcon, not a character arrow. */}
           </div>
           <label className="llm-service-catalog-search">
             <span className="sr-only">{i18n.locale === 'zh-CN' ? '搜索服务' : 'Search services'}</span>
             <input
+              data-overlay-autofocus
               value={catalogQuery}
               onChange={(e) => setCatalogQuery(e.target.value)}
               placeholder={i18n.locale === 'zh-CN' ? '搜索服务、平台或接入方式' : 'Search services, platforms, or access methods'}
             />
           </label>
-          {(() => {
-            const zh = i18n.locale === 'zh-CN';
-            const q = catalogQuery.trim().toLowerCase();
-            const filtered = (serviceTemplates.length ? serviceTemplates : []).filter((template) => {
-              if (!q) return true;
-              const hay = [
-                template.title,
-                template.brand,
-                template.description,
-                template.accessCategory,
-                template.supportTier,
-                ...(template.searchAliases || []),
-                ...(template.tags || []),
-              ].join(' ').toLowerCase();
-              return hay.includes(q);
-            });
-            if (!filtered.length) {
-              return (
-                <div className="llm-empty">
-                  <p>{zh ? '没有匹配的服务模板' : 'No matching service templates'}</p>
-                  <button
-                    type="button"
-                    className="llm-add-channel-btn"
-                    onClick={() => openAddFromTemplate({
-                      id: 'openai-compatible',
-                      brand: 'OpenAI Compatible',
-                      title: zh ? 'OpenAI 兼容' : 'OpenAI Compatible',
-                      description: '',
-                      accessCategory: 'custom_compatible',
-                      supportTier: 'custom',
-                      channelId: 'openai-compatible',
-                      authMethod: 'api_key',
-                      legacyProvider: 'openai',
-                      defaultWire: 'openai-chat',
-                      defaults: { baseUrl: '', model: 'gpt-4o' },
-                    })}
-                  >
-                    {zh ? '添加自定义兼容服务' : 'Add custom compatible service'}
-                  </button>
-                </div>
-              );
-            }
-            const groups = ACCESS_CATEGORY_ORDER
-              .map((category) => ({
-                category,
-                items: filtered.filter((item) => item.accessCategory === category),
-              }))
-              .filter((group) => group.items.length > 0);
-            return groups.map((group) => (
-              <section key={group.category} className="llm-service-catalog-group">
-                <h4>{accessCategoryLabel(group.category, zh)}</h4>
-                <div className="llm-service-catalog-grid">
-                  {group.items.map((template) => (
+          <div className="provider-catalog-results">
+            {(() => {
+              const zh = i18n.locale === 'zh-CN';
+              const q = catalogQuery.trim().toLowerCase();
+              const filtered = (serviceTemplates.length ? serviceTemplates : []).filter((template) => {
+                if (!q) return true;
+                const hay = [
+                  template.title,
+                  template.brand,
+                  template.description,
+                  template.accessCategory,
+                  template.supportTier,
+                  ...(template.searchAliases || []),
+                  ...(template.tags || []),
+                ].join(' ').toLowerCase();
+                return hay.includes(q);
+              });
+              if (!filtered.length) {
+                return (
+                  <div className="llm-empty">
+                    <p>{zh ? '没有匹配的服务模板' : 'No matching service templates'}</p>
                     <button
-                      key={template.id}
                       type="button"
-                      className="llm-service-template-card"
-                      onClick={() => openAddFromTemplate(template)}
+                      className="llm-add-channel-btn"
+                      onClick={() => openAddFromTemplate({
+                        id: 'openai-compatible',
+                        brand: 'OpenAI Compatible',
+                        title: zh ? 'OpenAI 兼容' : 'OpenAI Compatible',
+                        description: '',
+                        accessCategory: 'custom_compatible',
+                        supportTier: 'custom',
+                        channelId: 'openai-compatible',
+                        authMethod: 'api_key',
+                        legacyProvider: 'openai',
+                        defaultWire: 'openai-chat',
+                        defaults: { baseUrl: '', model: 'gpt-4o' },
+                      })}
                     >
-                      <div className="llm-service-template-card-title">
-                        <LlmBrandIcon brand={template.brand} channelId={template.channelId} serviceTemplateId={template.id} />
-                        <strong>{template.title}</strong>
-                        <span className="llm-service-tier">{supportTierLabel(template.supportTier, zh)}</span>
-                      </div>
-                      <p>{template.description}</p>
-                      <span className="llm-service-template-meta">
-                        {(template.tags && template.tags[0]) || accessCategoryLabel(template.accessCategory, zh)}
-                      </span>
+                      {zh ? '添加自定义兼容服务' : 'Add custom compatible service'}
                     </button>
-                  ))}
-                </div>
-              </section>
-            ));
-          })()}
-        </div>
-      ) : (
-        <>
-        <section className="llm-connected-group" aria-label={i18n.locale === 'zh-CN' ? '已连接服务' : 'Connected services'}>
-          <header className="llm-connected-band">
-            <h2>{i18n.locale === 'zh-CN' ? '已连接服务' : 'Connected services'}</h2>
-            <span className="llm-connected-meta">{groups.length} {i18n.locale === 'zh-CN' ? '个服务' : 'services'} · {groups.reduce((sum, group) => sum + group.models.length, 0)} {i18n.locale === 'zh-CN' ? '个模型' : 'models'}</span>
-          </header>
-          <div className="llm-provider-list">
-{providers.length === 0 ? (
-          <div className="llm-empty">
-            <p>{i18n.locale === 'zh-CN' ? '还没有连接 AI 服务。' : 'No AI services connected yet.'}</p>
-            <button type="button" onClick={openAdd}>
-              <PeerIcon name="plus" size={14} />
-              {i18n.locale === 'zh-CN' ? '添加服务' : 'Add service'}
-            </button>
-          </div>
-        ) : groups.map((g) => {
-          const head = g.head;
-          const collapsed = !expandedGroups.has(g.groupId);
-          const groupChannel = descriptorFor(head.channelId || (head.provider === 'anthropic' ? 'anthropic' : 'openai-compatible'), channels);
-          const zh = i18n.locale === 'zh-CN';
-          const budgetView = channelBudgets.views[g.groupId];
-          const budget = budgetView?.localBudget;
-          const geminiBudget = head.channelId === 'google-ai' && head.authMethod === 'api_key';
-          const quotaSummary = usageSummaryChip(currentAccountUsage(quotaResults[head.id], head), zh);
-          const groupState = aggregateGroupConnectionState(g.models);
-          const status = connectionStatusLabel(groupState ? { ...head, connectionState: groupState } : head, zh);
-          const defaultModel = g.models.find((model) => model.isDefault);
-          return (
-          <div key={g.groupId} data-llm-group-id={g.groupId} className={`llm-provider-group${highlightGroupId === g.groupId ? ' is-highlight' : ''}`}>
-            <div className="llm-group-header">
-              <button type="button" className="llm-group-toggle" onClick={() => toggleGroup(g.groupId)}
-                aria-expanded={!collapsed} aria-controls={`llm-models-${g.groupId}`}>
-                <LlmBrandIcon channelId={head.channelId} providerName={head.name} serviceTemplateId={head.serviceTemplateId} />
-                <span className="llm-service-copy">
-                  <strong>{head.name || head.provider}</strong>
-                  <span className="llm-group-count">{`${accessMethodLabel(head, zh)} · ${g.models.length} ${zh ? '个模型' : 'models'}${defaultModel ? ` · ${zh ? '默认' : 'default'} ${defaultModel.modelLabel || defaultModel.model}` : ''}`}</span>
-                  {budget && <span className="llm-group-budget" data-alert={budget.alertLevel}>
-                    {budgetSummary(budget, zh)} · {budgetOrigin(budget, zh)}{budget.coverage !== 'complete' ? (zh ? ' · 覆盖不完整' : ' · Incomplete coverage') : ''}
-                  </span>}
-                </span>
-                <PeerIcon name="chevronDown" size={14} className={`llm-group-caret ${collapsed ? 'is-collapsed' : ''}`} />
-              </button>
-              <span className={`llm-connection-status tone-${status.tone}`} title={head.connectionStateReason || head.lastErrorCategory || ''}>
-                <PeerIcon name="circle" size={8} className="llm-service-status-dot" />{status.text}
-              </span>
-              <div className="llm-group-actions">
-                <OverflowMenu zh={zh} label={zh ? `管理 ${head.name || head.provider}` : `Manage ${head.name || head.provider}`}
-                  items={[
-                    { key: 'edit-group', label: zh ? '编辑连接' : 'Edit connection', onSelect: () => openEdit(head) },
-                    ...(isOAuthMethod(head.authMethod) && head.oauthStatus?.status !== 'connected' ? [{
-                      key: 'login-group', label: zh ? '重新登录' : 'Re-login', disabled: oauthBusyId === head.id,
-                      onSelect: () => void handleOAuthLogin({ id: head.id }),
-                    }] : []),
-                    { key: 'remove-group', label: zh ? '删除服务' : 'Remove service', danger: true,
-                      disabled: removingGroupId === g.groupId,
-                      onSelect: () => void handleRemoveGroup(g.groupId, head.name || head.provider) },
-                  ]} />
-              </div>
-            </div>
-            <SettingsDisclosureContent expanded={!collapsed} id={`llm-models-${g.groupId}`}>
-              <div className="llm-group-body">
-                <div className="llm-service-connection-details">
-                  <span>{wireLabel(head.resolvedWire || groupChannel.defaultWire, i18n.locale)}</span>
-                  {head.apiKeyConfigured && head.apiKeyMasked ? <span>{head.apiKeyMasked}</span> : null}
-                  {isOAuthMethod(head.authMethod) && head.oauthStatus?.accountId ? <span>{head.oauthStatus.accountId}</span> : null}
-                  {quotaSummary ? <span>{quotaSummary}</span> : null}
-                </div>
-                <div className="llm-group-section">
-                  <div className="llm-group-section-head">
-                    <span className="llm-group-section-title">{i18n.locale === 'zh-CN' ? '模型' : 'Models'}</span>
-                    <div className="llm-group-section-actions">
-                      <button type="button" onClick={() => openCatalog(head.id, g.groupId)}>
-                        {i18n.locale === 'zh-CN' ? '获取模型列表' : 'Get models'}
-                      </button>
-                      {!isOAuthMethod(head.authMethod) ? (
-                        <button type="button" onClick={() => setManual(head)}>
-                          {i18n.locale === 'zh-CN' ? '手动新增' : 'Add manually'}
-                        </button>
-                      ) : null}
-                    </div>
                   </div>
-                  <div className="llm-group-models">
-                    {g.models.map((p) => (
-                      <ConfiguredModelRow
-                        key={p.id}
-                        i18n={i18n}
-                        model={p}
-                        result={testResults[p.id]}
-                        testing={testingId === p.id}
-                        duplicating={duplicatingId === p.id}
-                        onSetDefault={() => void handleSetDefault(p.id)}
-                        onTest={() => void handleTest(p.id)}
-                        onDuplicate={() => void handleDuplicateModel(p.id)}
-                        onRepair={connectionRepairField(testResults[p.id]?.errorCategory) ? () => {
-                          const field = connectionRepairField(testResults[p.id]?.errorCategory);
-                          if (field === 'model') { setRepairField(field); setModelSettingsId(p.id); }
-                          else if (isOAuthMethod(p.authMethod) && field === 'apiKey') void handleOAuthLogin({id:p.id});
-                          else openEdit(p, field);
-                        } : undefined}
-                        onEdit={() => { setRepairField(undefined); setModelSettingsId(p.id); }}
-                        onDelete={() => void handleDelete(p.id)}
-                      />
+                );
+              }
+              const groups = ACCESS_CATEGORY_ORDER
+                .map((category) => ({
+                  category,
+                  items: filtered.filter((item) => item.accessCategory === category),
+                }))
+                .filter((group) => group.items.length > 0);
+              return groups.map((group) => (
+                <section key={group.category} className="llm-service-catalog-group">
+                  <h4>{accessCategoryLabel(group.category, zh)}</h4>
+                  <div className="llm-service-catalog-grid">
+                    {group.items.map((template) => (
+                      <button
+                        key={template.id}
+                        type="button"
+                        className="llm-service-template-card"
+                        onClick={() => openAddFromTemplate(template)}
+                      >
+                        <div className="llm-service-template-card-title">
+                          <LlmBrandIcon brand={template.brand} channelId={template.channelId} serviceTemplateId={template.id} />
+                          <strong>{template.title}</strong>
+                          <span className="llm-service-tier">{supportTierLabel(template.supportTier, zh)}</span>
+                        </div>
+                        <p>{template.description}</p>
+                        <span className="llm-service-template-meta">
+                          {(template.tags && template.tags[0]) || accessCategoryLabel(template.accessCategory, zh)}
+                        </span>
+                      </button>
                     ))}
                   </div>
+                </section>
+              ));
+            })()}
+            <button type="button" className="provider-quiet-button" onClick={() => setManual('new')}>
+              <PeerIcon name="plus" size={14} />{zh ? '手动添加模型' : 'Add model manually'}
+            </button>
+          </div>
+        </div>}
+      </Overlay>}
+
+      {group && head ? (
+        <div className="provider-master-detail">
+          <ProviderDirectory groups={groups} selected={group.groupId} zh={zh}
+            authLabel={model => oauthLabel(model.authMethod, i18n.locale)} testResult={getTestResult} onSelect={selectGroup} />
+          <section className="provider-detail" aria-label={providerName}>
+            <header className="provider-detail-header">
+              <div className="provider-detail-identity">
+                <LlmBrandIcon tile channelId={head.channelId} providerName={head.name} serviceTemplateId={head.serviceTemplateId} />
+                <div>
+                  <h2>{providerName}</h2>
+                  <p className="provider-detail-meta">
+                    {wire}
+                    {isOAuthMethod(head.authMethod)
+                      ? ` · ${providerOAuthStatus(head, zh)}${head.oauthStatus?.accountId ? ` · ${head.oauthStatus.accountId}` : ''}`
+                      : head.apiKeyConfigured && head.apiKeyMasked ? <> · <code>{head.apiKeyMasked}</code></> : null}
+                  </p>
                 </div>
-                <AccountUsageDetails groupId={g.groupId} accountIdentity={accountUsageViewIdentity(head)}
-                  quota={currentAccountUsage(quotaResults[head.id], head)}
-                  loading={quotaLoadingId === head.id}
-                  zh={i18n.locale === 'zh-CN'}
-                  onRefresh={() => void handleRefreshQuota(head.id)}
-                  budget={!collapsed && (geminiBudget || head.spendBudget || budget) ? <ChannelSpendBudget
-                    groupId={g.groupId} selectedGroup={budgetGroup} onSelectGroup={setBudgetGroup} gemini={geminiBudget} view={budgetView} zh={zh} reload={channelBudgets.reload} /> : null}
-                />
               </div>
-            </SettingsDisclosureContent>
-          </div>
-          );
-        })}
-          </div>
-        </section>
-        </>
-      )}</MotionSurface>
+              <div className="provider-actions">
+                {loginNeeded && <button type="button" className="provider-quiet-button" disabled={!!oauthBusyId} onClick={() => login(head.id)}>
+                  {oauthBusyId ? (zh ? '登录中…' : 'Signing in…') : (zh ? '去登录' : 'Sign in')}
+                </button>}
+                <OverflowMenu zh={zh} label={zh ? `管理 ${providerName}` : `Manage ${providerName}`} items={[
+                  { key: 'test', label: zh ? '测试连通性' : 'Test connectivity', disabled: testDisabled || !!loginNeeded,
+                    onSelect: () => {
+                      if (tab === 'usage') setTab('models');
+                      void handleTest(head);
+                    } },
+                  { key: 'edit', label: zh ? '编辑连接设置' : 'Edit connection settings', onSelect: () => selectTab('connection') },
+                  { key: 'remove', label: zh ? '删除提供商' : 'Delete provider', danger: true, disabled: removingGroupId === group.groupId,
+                    onSelect: () => navigate(() => void handleRemoveGroup(group.groupId, providerName)) },
+                ]} />
+              </div>
+            </header>
 
-      {!catalogOpen ? <FormFeedback i18n={i18n} {...fallbackVision} onReload={fallbackVision.reload} onRetry={fallbackVision.save} /> : null}
-      {!catalogOpen ? <FallbackVisionSetting i18n={i18n} value={fallbackVisionProviderId}
-        groups={fallbackVisionMenuGroups} saving={fallbackVisionSaving}
-        onChange={nextId => { void fallbackVision.change(nextId); }} /> : null}
+            {actionError?.groupId === group.groupId && <p className="provider-action-error" role="alert">{actionError.message}</p>}
+            <div className="provider-tabs" role="tablist" aria-label={zh ? '提供商详情' : 'Provider details'}>
+              {providerTabs.map((key, index) => <button key={key} id={`${tabId}-${key}`} type="button" role="tab"
+                aria-controls={`${tabId}-panel`} aria-selected={tab === key} tabIndex={tab === key ? 0 : -1}
+                onClick={() => selectTab(key)} onKeyDown={event => {
+                  if (isImeKey(event.nativeEvent)) return;
+                  const next = selectionNavigation(providerTabs.map(() => ({})), index, event.key);
+                  if (next === null) return;
+                  event.preventDefault();
+                  event.currentTarget.parentElement?.querySelectorAll('button')[next]?.focus();
+                }}>
+                {key === 'models' ? (zh ? `模型（${group.models.length}）` : `Models (${group.models.length})`)
+                  : key === 'usage' ? (zh ? '额度与用量' : 'Quota & usage') : (zh ? '连接设置' : 'Connection settings')}
+              </button>)}
+            </div>
+            <div id={`${tabId}-panel`} role="tabpanel" tabIndex={0} aria-labelledby={`${tabId}-${tab}`}>
+              {tab === 'models' && <>
+                <div className="provider-model-toolbar">
+                  <h3>{zh ? `已配置模型（${group.models.length}）` : `Configured models (${group.models.length})`}</h3>
+                  <div className="provider-actions">
+                    <button type="button" className="provider-quiet-button" disabled={!!loginNeeded} onClick={() => openCatalog(head.id, group.groupId)}>
+                      <PeerIcon name="refresh" size={14} />{zh ? '同步模型列表' : 'Sync models'}
+                    </button>
+                    {!isOAuthMethod(head.authMethod) && <button type="button" className="provider-quiet-button" onClick={() => setManual(head)}>
+                      <PeerIcon name="plus" size={14} />{zh ? '手动添加' : 'Add manually'}
+                    </button>}
+                  </div>
+                </div>
+                <div className="provider-model-list">
+                  {group.models.map(model => <ConfiguredModelRow key={model.id} i18n={i18n} model={model}
+                    result={getTestResult(model)} testing={testingId === model.id} testDisabled={testDisabled || !!loginNeeded}
+                    duplicating={duplicatingId === model.id}
+                    onSetDefault={() => void handleSetDefault(model.id)} onTest={() => void handleTest(model)}
+                    onDuplicate={() => void handleDuplicateModel(model.id)} onRepair={() => repairModel(model)}
+                    onEdit={() => { setRepairField(undefined); setModelSettingsId(model.id); }} onDelete={() => void handleDelete(model.id)} />)}
+                </div>
+              </>}
+              {tab === 'usage' && <ProviderUsagePanel key={group.groupId} provider={head} groupId={group.groupId} zh={zh} budgets={channelBudgets} usage={usage} />}
+              {tab === 'connection' && inlineFormOpen && (
+                <div className="provider-connection-editor" ref={repairInputRef}>
+                  <fieldset className="llm-form provider-connection-fields" disabled={saving || Boolean(oauthBusyId)}
+                    onChange={() => setConnectionSaved(false)}>
+                    {!canChooseWire && <div className="provider-static-field">
+                      <span>{zh ? '接口协议' : 'API protocol'}</span>
+                      <span className="provider-static-value">{wire}</span>
+                    </div>}
+                    {providerFields}
+                  </fieldset>
+                  <div className="provider-connection-footer">
+                    {oauthAccountAction}
+                    <button type="button" className="provider-quiet-button" disabled={testDisabled || !!loginNeeded}
+                      title={zh ? '测试已保存的连接' : 'Test the saved connection'} onClick={() => void handleTest(head)}>
+                      {zh ? '测试连接' : 'Test connection'}
+                    </button>
+                    <span className="provider-saved" role="status">{connectionSaved ? (zh ? '已保存' : 'Saved') : null}</span>
+                    <button type="button" className="provider-primary-button" disabled={!canSubmit} onClick={submitForm}>{connectionAction}</button>
+                  </div>
+                  <ModelConnectionFeedback zh={zh} model={head} result={getTestResult(head)} testing={testingId === head.id}
+                    testDisabled={testDisabled || !!loginNeeded} onTest={() => void handleTest(head)} />
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      ) : !providersLoading && !providersError ? (
+        <div className="provider-empty">
+          <p>{zh ? '添加一个提供商以配置模型并开始对话。' : 'Add a provider to configure models and start chatting.'}</p>
+          {addButton}
+        </div>
+      ) : null}
 
-{showForm ? (
+      {providers.length > 0 && <>
+        <FormFeedback i18n={i18n} {...fallbackVision} onReload={fallbackVision.reload} onRetry={fallbackVision.save} />
+        <FallbackVisionSetting i18n={i18n} value={fallbackVisionProviderId}
+          groups={fallbackVisionMenuGroups} saving={fallbackVisionSaving}
+          onChange={nextId => { void fallbackVision.change(nextId); }} />
+      </>}
+
+      {showForm ? (
         <Overlay
           onClose={closeProviderForm}
           onRequestClose={guardProviderClose}
           onEscape={() => saving || Boolean(oauthBusyId)}
           closeOnBackdrop={!saving && !oauthBusyId}
-          ariaLabel={editingId
-            ? (i18n.locale === 'zh-CN' ? '编辑连接' : 'Edit Connection')
-            : (i18n.locale === 'zh-CN'
-                ? `连接 ${activeTemplate?.title || selectedChannel.label || form.name || '服务'}`
-                : `Connect ${activeTemplate?.title || selectedChannel.label || form.name || 'service'}`)}
+          ariaLabel={connectTitle}
           panelClassName="pa-overlay-panel llm-provider-modal"
         >
           {({ requestClose }) => (
@@ -1140,24 +1094,14 @@ export function LlmSettingsPanel({
             <header className="llm-modal-header">
               <div className="llm-provider-modal-title">
                 <LlmBrandIcon
-                  brand={activeTemplate?.brand || selectedChannel.label || form.name || form.provider}
+                  brand={addTemplate?.brand || selectedChannel.label || form.name || form.provider}
                   channelId={form.channelId}
-                  serviceTemplateId={activeTemplate?.id}
+                  serviceTemplateId={addTemplate?.id}
                   providerName={form.name || selectedChannel.label}
                 />
                 <div>
-                  <h3>{editingId
-                    ? (i18n.locale === 'zh-CN' ? '编辑连接' : 'Edit Connection')
-                    : (i18n.locale === 'zh-CN'
-                        ? `连接 ${activeTemplate?.title || selectedChannel.label || form.name || '服务'}`
-                        : `Connect ${activeTemplate?.title || selectedChannel.label || form.name || 'service'}`)}</h3>
-                  {templateLocked && activeTemplate ? (
-                    <p className="llm-provider-modal-subtitle">
-                      {activeTemplate.description || (isOAuthMethod(form.authMethod)
-                        ? (i18n.locale === 'zh-CN' ? '授权登录' : 'Sign-in')
-                        : (i18n.locale === 'zh-CN' ? 'API Key' : 'API Key'))}
-                    </p>
-                  ) : null}
+                  <h3>{connectTitle}</h3>
+                  {addTemplate?.description && <p className="llm-provider-modal-subtitle">{addTemplate.description}</p>}
                 </div>
               </div>
               <button
@@ -1169,167 +1113,13 @@ export function LlmSettingsPanel({
                 <PeerIcon name="close" size={14} />
               </button>
             </header>
-            <fieldset className="llm-form llm-modal-body ui-form-fields" disabled={saving || Boolean(oauthBusyId)}>
+            {/* 滚动由这层 div 承担：Chromium 里 fieldset 设了 overflow 也不会滚动，表单长过面板时末尾字段够不到。 */}
+            <div className="llm-modal-body">
+            <fieldset className="llm-form ui-form-fields llm-form-in-modal" disabled={saving || Boolean(oauthBusyId)}>
 
-          <>
-          {!hideChannelPicker ? (
-          <label>
-            <span>{i18n.locale === 'zh-CN' ? '渠道' : 'Channel'}</span>
-            <Dropdown
-              value={form.channelId}
-              ariaLabel={i18n.locale === 'zh-CN' ? '选择渠道' : 'Select channel'}
-              options={channels.map((channel) => ({
-                value: channel.id,
-                label: channel.label || channel.id,
-              }))}
-              onChange={handleChannelChange}
-            />
-          </label>
-          ) : null}
-
-          {canUseOAuth && !hideAuthPicker ? (
-            <label>
-              <span>{i18n.locale === 'zh-CN' ? '验证方式' : 'Auth Method'}</span>
-              <div className="llm-radio-group">
-                <label>
-                  <input type="radio" checked={form.authMethod === 'api_key'} onChange={() => setForm((prev) => ({ ...prev, authMethod: 'api_key' }))} />
-                  API Key
-                </label>
-                {oauthMethods.map((method) => (
-                  <label key={method}>
-                    <input
-                      type="radio"
-                      checked={form.authMethod === method}
-                      onChange={() => setForm((prev) => ({ ...prev, authMethod: method, wireOverride: '' }))}
-                    />
-                    {oauthLabel(method, i18n.locale)}
-                  </label>
-                ))}
-              </div>
-            </label>
-          ) : null}
-
-          {canChooseWire && !collapseOfficialAdvanced ? (
-            <label>
-              <span>{i18n.locale === 'zh-CN' ? 'Wire 协议' : 'Wire Protocol'}</span>
-              <Dropdown
-                value={form.wireOverride || selectedChannel.defaultWire}
-                ariaLabel={i18n.locale === 'zh-CN' ? '选择 Wire 协议' : 'Select wire protocol'}
-                options={selectedChannel.allowedWires.map((wire) => ({ value: wire, label: wireLabel(wire, i18n.locale) }))}
-                onChange={(wire) => setForm((prev) => ({
-                  ...prev,
-                  wireOverride: wire === selectedChannel.defaultWire ? '' : wire as LlmWireProtocol,
-                }))}
-              />
-            </label>
-          ) : null}
-
-          {/* 订阅(OAuth)模式下直接登录，成功后才落盘。 */}
-          {isOAuthMethod(form.authMethod) ? (
-            <>
-              {editingId ? (
-                <label>
-                  <span>{i18n.locale === 'zh-CN' ? '显示名称' : 'Display Name'}</span>
-                  <input
-                    value={form.name}
-                    placeholder={selectedChannel.label || form.provider}
-                    onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
-                  />
-                </label>
-              ) : null}
-              <label>
-                <span>{i18n.locale === 'zh-CN' ? '订阅登录' : 'Subscription Login'}</span>
-                <p className="llm-oauth-hint">
-                  {editingId
-                    ? (i18n.locale === 'zh-CN'
-                      ? '当前为订阅登录连接。可直接修改显示名称并保存；无需填写 Base URL 或 API Key。'
-                      : 'This is a subscription login connection. You can update the display name and save without Base URL or API Key.')
-                    : form.authMethod === 'oauth_grok'
-                      ? (i18n.locale === 'zh-CN'
-                        ? '登录会打开 Grok 的设备授权页。确认一次性验证码后，Peer 会保存登录信息并读取 Grok Build 模型列表。'
-                        : 'Click login to open the official Grok device authorization page. Confirm the one-time code to save your Grok Official session and load Grok Build models.')
-                        : (i18n.locale === 'zh-CN'
-                          ? '点击登录将打开浏览器完成 ChatGPT 订阅账号登录;登录成功后才会保存,登录失败或取消不会保存任何配置。登录后自动拉取可用模型(默认使用最新模型)。'
-                          : 'Clicking login opens your browser to sign in with your ChatGPT subscription. The provider is saved only after a successful login — nothing is saved if login fails or is cancelled. Available models are fetched after login (latest selected by default).')}
-                </p>
-              </label>
-            </>
-          ) : (
-            <>
-              {!collapseOfficialAdvanced ? (
-                <label>
-                  <span>{i18n.locale === 'zh-CN' ? '显示名称' : 'Display Name'}</span>
-                  <input value={form.name} placeholder={selectedChannel.label || form.provider} onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))} />
-                </label>
-              ) : null}
-
-              <label>
-                <span>API Key</span>
-                <input type="password" data-overlay-autofocus={repairField === 'apiKey' || undefined} aria-invalid={repairField === 'apiKey' && !form.apiKey} value={form.apiKey} placeholder={editingId ? (i18n.locale === 'zh-CN' ? '留空则不修改' : 'Leave empty to keep') : ''} onChange={(e) => setForm((prev) => ({ ...prev, apiKey: e.target.value }))} />
-              </label>
-
-              {collapseOfficialAdvanced ? (
-                <div className="llm-advanced-block">
-                  <button
-                    type="button"
-                    className="llm-advanced-toggle"
-                    aria-expanded={showAdvancedFields}
-                    onClick={() => setShowAdvancedFields((prev) => !prev)}
-                  >
-                    {showAdvancedFields
-                      ? (i18n.locale === 'zh-CN' ? '收起高级设置' : 'Hide advanced settings')
-                      : (i18n.locale === 'zh-CN' ? '高级设置' : 'Advanced settings')}
-                  </button>
-                  <div
-                    className={`llm-advanced-panel${showAdvancedFields ? ' is-open' : ''}`}
-                    inert={!showAdvancedFields}
-                    aria-hidden={!showAdvancedFields}
-                  >
-                    <div className="llm-advanced-panel-inner">
-                      <div className="llm-advanced-fields">
-                        <label>
-                          <span>{i18n.locale === 'zh-CN' ? '显示名称' : 'Display Name'}</span>
-                          <input value={form.name} placeholder={selectedChannel.label || form.provider} onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))} />
-                        </label>
-                        {canChooseWire ? (
-                          <label>
-                            <span>{i18n.locale === 'zh-CN' ? 'Wire 协议' : 'Wire Protocol'}</span>
-                            <Dropdown
-                              value={form.wireOverride || selectedChannel.defaultWire}
-                              ariaLabel={i18n.locale === 'zh-CN' ? '选择 Wire 协议' : 'Select wire protocol'}
-                              options={selectedChannel.allowedWires.map((wire) => ({ value: wire, label: wireLabel(wire, i18n.locale) }))}
-                              onChange={(wire) => setForm((prev) => ({
-                                ...prev,
-                                wireOverride: wire === selectedChannel.defaultWire ? '' : wire as LlmWireProtocol,
-                              }))}
-                            />
-                          </label>
-                        ) : null}
-                        <label>
-                          <span>Base URL</span>
-                          <input data-overlay-autofocus={repairField === 'baseUrl' || undefined} aria-invalid={repairField === 'baseUrl'} value={form.baseUrl} onChange={(e) => { setRepairField(undefined); setForm((prev) => ({ ...prev, baseUrl: e.target.value })); }} />
-                          {hideBaseUrlByDefault ? (
-                            <small className="llm-field-hint">
-                              {i18n.locale === 'zh-CN' ? '官方默认端点，通常无需修改。' : 'Official default endpoint; usually no need to change.'}
-                            </small>
-                          ) : null}
-                        </label>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <label>
-                  <span>Base URL</span>
-                  <input data-overlay-autofocus={repairField === 'baseUrl' || undefined} aria-invalid={repairField === 'baseUrl'} value={form.baseUrl} onChange={(e) => { setRepairField(undefined); setForm((prev) => ({ ...prev, baseUrl: e.target.value })); }} />
-                </label>
-              )}
-            </>
-          )}
-          </>
-
-          {formError ? <p className="llm-form-error" role="alert">{friendlyTestError(formError, i18n.locale)}</p> : null}
+              {providerFields}
             </fieldset>
+            </div>
             <div className="llm-modal-footer">
             <button type="button" className="llm-modal-cancel ui-button" onClick={requestClose}>
               {i18n.locale === 'zh-CN' ? '取消' : 'Cancel'}
@@ -1337,22 +1127,13 @@ export function LlmSettingsPanel({
             <button
               type="button"
               className="primary ui-button is-primary"
-              onClick={() => {
-                if (formValidationError) {
-                  setFormError(formValidationError);
-                  return;
-                }
-                void handleSave();
-              }}
+              onClick={submitForm}
               disabled={!canSubmit}
             >
-              {saving || oauthBusyId ? <PeerIcon name="ellipsis" size={14} className="inline-icon" /> : null}{saving || oauthBusyId
-                ? (i18n.locale === 'zh-CN' ? '处理中…' : 'Working…')
-                : (isOAuthMethod(form.authMethod) && !editingId
-                    ? subscriptionLoginLabel(form.authMethod, i18n.locale === 'zh-CN')
-                    : (!editingId && form.authMethod === 'api_key'
-                      ? (i18n.locale === 'zh-CN' ? '下一步：选择模型' : 'Next: choose models')
-                      : (i18n.locale === 'zh-CN' ? '保存' : 'Save')))}
+              {saving || oauthBusyId
+                ? <><PeerIcon name="ellipsis" size={14} />{zh ? '处理中…' : 'Working…'}</>
+                : oauthForm ? subscriptionLoginLabel(form.authMethod, zh)
+                  : (zh ? '下一步：选择模型' : 'Next: choose models')}
             </button>
             </div>
           </>
@@ -1367,7 +1148,13 @@ export function LlmSettingsPanel({
           if (template) openAddFromTemplate(template);
           else openAdd();
         }}
-        onClose={() => setManual(null)} onSaved={async () => { setManual(null); closeCatalog(); await refresh(); }} />}
+        onClose={() => setManual(null)} onSaved={async () => {
+        const before = new Set(providers.map(provider => provider.id));
+        setManual(null);
+        closeCatalog();
+        const created = (await refresh()).find(provider => !before.has(provider.id));
+        if (created) focusConnectedGroup(created.groupId ?? created.id);
+      }} />}
       {pendingProviderDraft ? (
         <ModelCatalogDialog
           pendingCreation
@@ -1408,7 +1195,10 @@ export function LlmSettingsPanel({
             loading={catalogLoading}
             error={catalogResult.error}
             selectionMode="multiple"
-            onRefresh={() => void loadCatalog(target.id)}
+            allowManualModel={target.authMethod === 'oauth_chatgpt'}
+            fetchedAt={catalogResult.fetchedAt}
+            stale={catalogResult.stale}
+            onRefresh={() => void loadCatalog(target.id, true)}
             onImport={handleImportModels}
             onClose={() => setCatalogTargetId(null)}
             onAppliedClose={() => setCatalogTargetId(null)}

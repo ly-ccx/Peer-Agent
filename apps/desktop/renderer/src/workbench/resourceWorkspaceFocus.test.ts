@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { restoreResourceWorkspaceFocus } from './resourceWorkspaceFocus.ts';
 
-function fixture({ threadAvailable = true, composerAvailable = true } = {}) {
-  const document = { activeElement: null as Element | null };
+function fixture({ threadAvailable = true, composerAvailable = true, replacementReplyId = '' } = {}) {
+  const document = {
+    activeElement: null as Element | null,
+    getElementById(_id: string): Element | null { return null; },
+  };
   class Element {
     readonly ownerDocument = document;
     readonly focusCalls: FocusOptions[] = [];
@@ -45,6 +48,14 @@ function fixture({ threadAvailable = true, composerAvailable = true } = {}) {
     ...(composerAvailable ? [composer] : []),
     fileLink,
   ]);
+  const replacement = replacementReplyId
+    ? new Element('.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button')
+    : null;
+  if (replacement && replacementReplyId) {
+    const host = new Element(`#bot-msg-${replacementReplyId}`, [replacement]);
+    thread.children.push(host);
+    document.getElementById = (id: string) => id === `bot-msg-${replacementReplyId}` ? host : null;
+  }
   const primary = new Element('.bot-resource-primary', [main]);
   const close = () => {
     document.activeElement = new Element('button'); // Close button in the resource pane.
@@ -57,7 +68,7 @@ function fixture({ threadAvailable = true, composerAvailable = true } = {}) {
     thread.children.splice(thread.children.indexOf(opener), 1);
     opener.isConnected = false;
   };
-  return { document, toolbarButton, opener, fileLink, thread, composer, main, close, returnFocus, unmountOpener };
+  return { document, toolbarButton, opener, fileLink, thread, composer, main, primary, replacement, close, returnFocus, unmountOpener };
 }
 
 test('resource close restores the exact mounted reply opener without scrolling', () => {
@@ -95,6 +106,17 @@ test('resource close skips the hidden conversation and uses the Bot main region 
   assert.deepEqual(main.focusCalls, [{ preventScroll: true }]);
   assert.deepEqual(thread.focusCalls, []);
   assert.deepEqual(toolbarButton.focusCalls, []);
+});
+
+test('resource close focuses the replacement details button when the saved opener was rebuilt', () => {
+  const { document, opener, thread, primary, replacement, unmountOpener } = fixture({ replacementReplyId: 'reply' });
+  unmountOpener();
+  document.activeElement = new (opener.constructor as new (selector: string) => typeof opener)('button');
+  restoreResourceWorkspaceFocus(primary as unknown as HTMLElement, opener as unknown as HTMLElement, 'reply');
+  assert.equal(document.activeElement, replacement);
+  assert.deepEqual(replacement?.focusCalls, [{ preventScroll: true }]);
+  assert.deepEqual(thread.focusCalls, []);
+  assert.deepEqual(opener.focusCalls, []);
 });
 
 test('resource close keeps an explicit task destination and restores a mounted file link otherwise', () => {

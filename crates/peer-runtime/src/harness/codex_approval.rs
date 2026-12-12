@@ -12,7 +12,7 @@ use crate::{
         ProviderCall,
     },
 };
-use peer_protocol::ExecutionResourceScope;
+use peer_protocol::{ExecutionResourceScope, LocalAccessLevel};
 use serde_json::{Value, json};
 use std::{
     path::{Component, Path},
@@ -25,9 +25,15 @@ const FILE: &str = "local.file.edit";
 const COMMAND_ALIAS: &str = "codex_review_command";
 const FILE_ALIAS: &str = "codex_review_file_change";
 pub(super) const ACP_FILE_ALIAS: &str = "acp_review_file_change";
+pub(super) const ACP_ACCESS_ALIAS: &str = "acp_review_access";
 
 #[derive(Clone, Default)]
-pub struct CodexApprovalBridge(Arc<Mutex<Option<Call>>>, bool, bool);
+pub struct CodexApprovalBridge(
+    Arc<Mutex<Option<Call>>>,
+    bool,
+    bool,
+    Option<LocalAccessLevel>,
+);
 
 type ApprovalChannels = (oneshot::Receiver<()>, oneshot::Sender<EffectOutcome>);
 
@@ -42,12 +48,20 @@ impl CodexApprovalBridge {
         [COMMAND.into(), FILE.into()]
     }
 
+    pub fn with_access(level: LocalAccessLevel) -> Self {
+        Self(Arc::default(), false, false, Some(level))
+    }
+
+    pub(super) fn for_worker(level: Option<LocalAccessLevel>) -> Self {
+        Self(Arc::default(), false, true, level)
+    }
+
     pub(super) fn for_acp() -> Self {
-        Self(Arc::default(), true, false)
+        Self(Arc::default(), true, false, None)
     }
 
     pub(super) fn for_acp_worker() -> Self {
-        Self(Arc::default(), true, true)
+        Self(Arc::default(), true, true, None)
     }
 
     pub(super) fn stage(&self, item: Value) -> Result<ApprovalChannels, &'static str> {
@@ -78,6 +92,20 @@ impl CodexApprovalBridge {
         ticket: uuid::Uuid,
         item: Value,
         cancel: &CancellationToken,
+    ) -> Result<Option<CodexObservation>, &'static str> {
+        self.review_observed(harness, host, ticket, item, cancel, &mut |_| {})
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn review_observed(
+        &self,
+        harness: &mut CodexAppServerHarness,
+        host: &mut DirectTurnToolExecutor<'_>,
+        ticket: uuid::Uuid,
+        item: Value,
+        cancel: &CancellationToken,
+        observe: &mut (dyn FnMut(CodexObservation) + Send),
     ) -> Result<Option<CodexObservation>, &'static str> {
         let alias = if item["type"] == "fileChange" {
             FILE_ALIAS
@@ -150,7 +178,7 @@ impl CodexApprovalBridge {
                     CodexObservation::Approval { ticket, .. } => {
                         harness.resolve_direct_ticket(*ticket, false).await?;
                     }
-                    _ => {}
+                    _ => observe(observation),
                 }
             };
             let CodexObservation::Item { item, .. } = &settled else { unreachable!() };
@@ -196,7 +224,10 @@ impl CodexApprovalBridge {
 impl CapabilityProvider for CodexApprovalBridge {
     fn manifests(&self) -> Vec<(String, Value)> {
         let entries: &[_] = if self.1 {
-            &[(ACP_FILE_ALIAS, FILE, "Review ACP file change")]
+            &[
+                (ACP_FILE_ALIAS, FILE, "Review ACP file change"),
+                (ACP_ACCESS_ALIAS, FILE, "Review ACP tool access"),
+            ]
         } else {
             &[
                 (COMMAND_ALIAS, COMMAND, "Review Codex command"),
@@ -226,24 +257,51 @@ impl CapabilityProvider for CodexApprovalBridge {
         let home = home
             .canonicalize()
             .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+        let managed = self.2 && workspace.starts_with(home.join("goal-plans/worktrees"));
         let (permission, scopes) = match capability {
             COMMAND => {
                 command_cwd(workspace, &args)
-                    .filter(|cwd| !cwd.starts_with(&home))
+                    .filter(|cwd| !cwd.starts_with(&home) || managed)
                     .ok_or(CapabilityError("runtime_scope_mismatch"))?;
+                if args["command"]
+                    .as_str()
+                    .is_some_and(super::permissions::command_accesses_protected_resource)
+                {
+                    return Err(CapabilityError("runtime_scope_mismatch"));
+                }
                 (ProviderPermission::Shell, Vec::new())
             }
             FILE => {
-                let managed = self.2 && workspace.starts_with(home.join("goal-plans/worktrees"));
-                let scopes = file_scopes(workspace, &args)
-                    .filter(|scopes| {
-                        !scopes.iter().any(|scope| {
-                            matches!(scope, ExecutionResourceScope::File { path }
-                            if Path::new(path).starts_with(&home) && !managed)
+                if args["type"] == "acpCommand" {
+                    command_cwd(workspace, &args)
+                        .filter(|cwd| !cwd.starts_with(&home) || managed)
+                        .ok_or(CapabilityError("runtime_scope_mismatch"))?;
+                    if args["command"]
+                        .as_str()
+                        .is_some_and(super::permissions::command_accesses_protected_resource)
+                    {
+                        return Err(CapabilityError("runtime_scope_mismatch"));
+                    }
+                    (ProviderPermission::Shell, Vec::new())
+                } else if args["type"] == "acpAccess" {
+                    let permission = match args["permission"].as_str() {
+                        Some("read") => ProviderPermission::Read,
+                        Some("mcp") => ProviderPermission::Mcp,
+                        Some("fetch") | Some("external") => ProviderPermission::External,
+                        _ => return Err(CapabilityError("tool_not_projected")),
+                    };
+                    (permission, Vec::new())
+                } else {
+                    let scopes = file_scopes(workspace, &args)
+                        .filter(|scopes| {
+                            !scopes.iter().any(|scope| {
+                                matches!(scope, ExecutionResourceScope::File { path }
+                                if Path::new(path).starts_with(&home) && !managed)
+                            })
                         })
-                    })
-                    .ok_or(CapabilityError("runtime_scope_mismatch"))?;
-                (ProviderPermission::FileWrite, scopes)
+                        .ok_or(CapabilityError("runtime_scope_mismatch"))?;
+                    (ProviderPermission::FileWrite, scopes)
+                }
             }
             _ => return Err(CapabilityError("tool_not_projected")),
         };
@@ -252,6 +310,8 @@ impl CapabilityProvider for CodexApprovalBridge {
             permission,
             scopes,
             admission: None,
+            acp: self.1,
+            policy: self.3,
         }))
     }
 }
@@ -261,6 +321,8 @@ struct CodexEffect {
     permission: ProviderPermission,
     scopes: Vec<ExecutionResourceScope>,
     admission: Option<EffectAdmission>,
+    acp: bool,
+    policy: Option<LocalAccessLevel>,
 }
 
 impl PreparedEffect for CodexEffect {
@@ -274,7 +336,20 @@ impl PreparedEffect for CodexEffect {
         self.permission
     }
     fn requires_once_approval(&self) -> bool {
-        true
+        if self.acp {
+            return true;
+        }
+        match self.policy {
+            Some(LocalAccessLevel::FullLocal) => false,
+            Some(LocalAccessLevel::SessionLocal) => {
+                self.permission != ProviderPermission::FileWrite
+            }
+            Some(LocalAccessLevel::AskBeforeLocal | LocalAccessLevel::RestrictedLocal) => true,
+            // Defer to the conversation host's live LocalAccessLevel policy evaluation:
+            // FullLocal auto-approves legal non-protected FileWrite & Shell, SessionLocal
+            // auto-approves workspace FileWrite and asks for Shell, AskBeforeLocal prompts.
+            None => false,
+        }
     }
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, CapabilityError> {
         Ok(self.scopes.clone())
@@ -318,10 +393,11 @@ pub(super) fn command_cwd<'a>(workspace: &Path, item: &'a Value) -> Option<&'a P
 
 fn workspace_relative<'a>(workspace: &Path, path: &'a Path) -> Option<&'a Path> {
     let relative = path.strip_prefix(workspace).ok()?;
-    relative
+    (relative
         .components()
-        .all(|c| matches!(c, Component::Normal(name) if !name.eq_ignore_ascii_case(".git")))
-        .then_some(relative)
+        .all(|c| matches!(c, Component::Normal(_)))
+        && !super::permissions::protected_runtime_path(relative))
+    .then_some(relative)
 }
 
 pub(super) fn file_scopes(workspace: &Path, item: &Value) -> Option<Vec<ExecutionResourceScope>> {
@@ -371,5 +447,135 @@ fn regular_file(meta: &std::fs::Metadata) -> bool {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace_and_home() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let home = root.join("peer-home");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        (dir, workspace, home)
+    }
+
+    #[test]
+    fn codex_requires_once_approval_tracks_access_level_and_blocks_protected_resources() {
+        let (_dir, workspace, home) = workspace_and_home();
+        let file_item = json!({
+            "id": "fc-1",
+            "type": "fileChange",
+            "changes": [{"path": "notes.txt", "kind": {"type": "add"}}],
+        });
+        let cmd_item = json!({
+            "id": "cmd-1",
+            "type": "commandExecution",
+            "cwd": workspace,
+            "command": "cargo test",
+        });
+
+        for (level, file_once, cmd_once) in [
+            (LocalAccessLevel::FullLocal, false, false),
+            (LocalAccessLevel::SessionLocal, false, true),
+            (LocalAccessLevel::AskBeforeLocal, true, true),
+            (LocalAccessLevel::RestrictedLocal, true, true),
+        ] {
+            let mut bridge = CodexApprovalBridge::with_access(level);
+            let _channels = bridge.stage(file_item.clone()).unwrap();
+            let file_effect = bridge
+                .prepare(FILE, file_item.clone(), &workspace, &home)
+                .unwrap();
+            assert_eq!(
+                file_effect.requires_once_approval(),
+                file_once,
+                "{level:?} fileChange"
+            );
+
+            let _channels = bridge.stage(cmd_item.clone()).unwrap();
+            let cmd_effect = bridge
+                .prepare(COMMAND, cmd_item.clone(), &workspace, &home)
+                .unwrap();
+            assert_eq!(
+                cmd_effect.requires_once_approval(),
+                cmd_once,
+                "{level:?} commandExecution"
+            );
+        }
+
+        // Protected files and commands remain denied even in FullLocal.
+        for protected_path in [
+            ".env",
+            ".ssh/id_rsa",
+            ".aws/credentials",
+            ".peer-agent/vault.json",
+            "credentials.json",
+        ] {
+            if let Some(parent) = workspace.join(protected_path).parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let item = json!({
+                "id": "fc-prot",
+                "type": "fileChange",
+                "changes": [{"path": protected_path, "kind": {"type": "add"}}],
+            });
+            let mut bridge = CodexApprovalBridge::with_access(LocalAccessLevel::FullLocal);
+            let _channels = bridge.stage(item.clone()).unwrap();
+            assert!(
+                bridge.prepare(FILE, item, &workspace, &home).is_err(),
+                "protected path must be rejected: {protected_path}"
+            );
+        }
+
+        for protected_cmd in [
+            "cat .env",
+            "cat ~/.ssh/id_rsa",
+            "cat ~/.aws/credentials",
+            "cat ~/.peer-agent/credentials.json",
+            "echo sk-1234567890abcdefghijklmnop",
+        ] {
+            let item = json!({
+                "id": "cmd-prot",
+                "type": "commandExecution",
+                "cwd": workspace,
+                "command": protected_cmd,
+            });
+            let mut bridge = CodexApprovalBridge::with_access(LocalAccessLevel::FullLocal);
+            let _channels = bridge.stage(item.clone()).unwrap();
+            assert!(
+                bridge.prepare(COMMAND, item, &workspace, &home).is_err(),
+                "protected command must be rejected: {protected_cmd}"
+            );
+        }
+
+        // Managed Codex workers inside home/goal-plans/worktrees keep both FileWrite and Shell.
+        let worktree = home.join("goal-plans/worktrees/plan-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let wt_cmd = json!({
+            "id": "wt-cmd",
+            "type": "commandExecution",
+            "cwd": worktree,
+            "command": "git status --short",
+        });
+        let wt_file = json!({
+            "id": "wt-file",
+            "type": "fileChange",
+            "changes": [{"path": "report.md", "kind": {"type": "add"}}],
+        });
+        let mut worker_bridge = CodexApprovalBridge::for_worker(Some(LocalAccessLevel::FullLocal));
+        let _channels = worker_bridge.stage(wt_cmd.clone()).unwrap();
+        let effect = worker_bridge
+            .prepare(COMMAND, wt_cmd, &worktree, &home)
+            .unwrap();
+        assert!(!effect.requires_once_approval());
+        let _channels = worker_bridge.stage(wt_file.clone()).unwrap();
+        let effect = worker_bridge
+            .prepare(FILE, wt_file, &worktree, &home)
+            .unwrap();
+        assert!(!effect.requires_once_approval());
     }
 }

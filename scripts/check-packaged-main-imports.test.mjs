@@ -32,19 +32,20 @@ test('builder file patterns exclude runtime-node source and keep the re-included
   assert.equal(isPackaged('node_modules/@peer-agent/interactive-content/src/state.mjs'), true);
   assert.equal(isPackaged('node_modules/@peer-agent/interactive-content/src/state.test.mjs'), false);
   assert.equal(isPackaged('node_modules/@peer-agent/interactive-content/src/index.d.ts'), false);
+  assert.equal(isPackaged('node_modules/@peer-agent/protocol/contracts/native-cli/work-coordination.json'), false);
+  assert.equal(isPackaged('node_modules/@peer-agent/protocol/test-fixtures/sample.json'), false);
   assert.equal(isPackaged('build/icon.icns'), false);
 });
 
-test('runtime-node subpaths used by the main process target packaged dist files', () => {
-  const manifest = JSON.parse(readFileSync(path.join(repoRoot, 'packages/runtime-node/package.json'), 'utf8'));
-  for (const name of ['obligation-log', 'execution-obligation', 'work-budget', 'diagnostic-phase', 'goal-plan-files']) {
-    const target = manifest.exports[`./${name}`];
-    assert.equal(typeof target, 'string', name);
-    assert.equal(target.startsWith('./dist/'), true, target);
-    const asarPath = `node_modules/@peer-agent/runtime-node/${target.slice(2)}`;
-    assert.equal(isPackaged(asarPath), true, asarPath);
+test('host-runtime modules used by the main process are packaged inside electron/main', () => {
+  for (const rel of [
+    'electron/main/host-runtime/index.mjs',
+    'electron/main/host-runtime/project-agent/obligation-log.mjs',
+    'electron/main/host-runtime/diagnostic-phase.mjs',
+    'electron/main/host-runtime/goal-plan-files.mjs',
+  ]) {
+    assert.equal(isPackaged(rel), true, rel);
   }
-  assert.equal(isPackaged('node_modules/@peer-agent/runtime-node/src/project-agent/obligation-log.mjs'), false);
 });
 
 test('specifier scan ignores comments, strings, and import.meta', () => {

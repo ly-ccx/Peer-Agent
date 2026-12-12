@@ -1,1 +1,1 @@
-export { presentEvidence, evidenceRefAllowed, evidenceBodyFromRecord } from '@peer-agent/runtime-node';
+export { presentEvidence, evidenceRefAllowed, evidenceBodyFromRecord } from '../host-runtime/index.mjs';

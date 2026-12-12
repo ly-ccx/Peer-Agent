@@ -1,1 +1,1 @@
-export { inspectSourceCheckout, commitSourceCheckout, stashSourceCheckout, resolveHandoffConflicts, previewHandoffMerge, cleanupHandoffPreview, triageTaskLine, createGoalDeliveryHandoff } from '@peer-agent/runtime-node';
+export { inspectSourceCheckout, commitSourceCheckout, stashSourceCheckout, resolveHandoffConflicts, previewHandoffMerge, cleanupHandoffPreview, triageTaskLine, createGoalDeliveryHandoff } from './host-runtime/index.mjs';

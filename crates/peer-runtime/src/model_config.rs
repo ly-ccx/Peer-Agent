@@ -74,6 +74,13 @@ pub(crate) fn read(path: &Path) -> Result<Value, ModelError> {
         return Err(ModelError::new("model_config_limit"));
     }
     let after = std::fs::metadata(path).map_err(|_| ModelError::new("model_config_changed"))?;
+    if !after.is_file()
+        || before.len() != after.len()
+        || after.len() != bytes.len() as u64
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err(ModelError::new("model_config_changed"));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -81,7 +88,6 @@ pub(crate) fn read(path: &Path) -> Result<Value, ModelError> {
             || before.dev() != after.dev()
             || before.mtime() != after.mtime()
             || before.mtime_nsec() != after.mtime_nsec()
-            || before.len() != after.len()
         {
             return Err(ModelError::new("model_config_changed"));
         }
@@ -293,6 +299,19 @@ pub async fn load_session_model(
                 .unwrap(),
         )?
         .0;
+        if resolved.auth_method == "oauth_chatgpt"
+            && let Some(entry) =
+                crate::subscription_catalog::cached_model(home, &oauth, &resolved.model).await
+        {
+            resolved.context_window = entry.context_window.or(resolved.context_window);
+            resolved.generation.supports_vision = entry.supports_vision;
+            resolved.generation.supports_reasoning = entry.supports_reasoning;
+            if resolved.generation.effort == "default"
+                && let Some(default) = entry.reasoning_default_effort
+            {
+                resolved.generation.effort = default;
+            }
+        }
         resolved.endpoint = format!("{base}/responses");
         Some(oauth)
     } else {

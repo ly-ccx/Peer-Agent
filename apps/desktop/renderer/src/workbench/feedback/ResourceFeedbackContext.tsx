@@ -1,4 +1,4 @@
-import { createContext, useContext, type ReactNode } from 'react';
+import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import type { ResourceFeedback, ResourceFeedbackRecipient } from '@peer-agent/protocol';
 import { prepareResourceFeedbackDraft } from './feedbackDraft';
 export interface ResourceFeedbackPort {
@@ -10,5 +10,11 @@ export const useResourceFeedback = () => useContext(Context);
 export function ResourceFeedbackProvider({ recipient, prepare = prepareResourceFeedbackDraft, children }: {
   readonly recipient: ResourceFeedbackRecipient | null; readonly prepare?: ResourceFeedbackPort['prepare']; readonly children: ReactNode;
 }) {
-  return <Context.Provider value={recipient ? { recipient, prepare } : null}>{children}</Context.Provider>;
+  const workspaceId = recipient?.workspaceId;
+  const conversationId = recipient?.conversationId;
+  const value = useMemo<ResourceFeedbackPort | null>(
+    () => (workspaceId && conversationId ? { recipient: { workspaceId, conversationId }, prepare } : null),
+    [workspaceId, conversationId, prepare],
+  );
+  return <Context.Provider value={value}>{children}</Context.Provider>;
 }

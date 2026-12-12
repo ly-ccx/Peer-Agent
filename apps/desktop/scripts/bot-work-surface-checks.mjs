@@ -1,7 +1,6 @@
 import { checkWorkPanelLayout, checkParallelPanelTasks, workPanelSessionEntry, openWorkPanel, closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selectors.mjs';
 import { openReplyDetails, closeReplyDetails, hoverBotReply, scrollToBotMessage, wheelBotConversation } from './bot-reply-details-checks.mjs';
-import { checkBotEvidence } from './bot-evidence-checks.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
@@ -119,7 +118,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   for (const [width, theme] of [[1280, 'dark'], [760, 'light']]) {
     await page.setViewportSize({ width, height: 860 });
     await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-    await work.scrollIntoViewIfNeeded();
+    await work.evaluate(node => node.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
     const statusUsesPrimaryText = await work.locator('.bot-work-status').evaluate(node => {
       const color = getComputedStyle(node).color;
       const reference = document.createElement('span');
@@ -170,7 +169,7 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   for (const appearance of ['dark', 'light']) {
     await page.setViewportSize({ width: 760, height: 860 });
     await page.evaluate(value => { document.documentElement.dataset.theme = value; }, appearance);
-    await work.scrollIntoViewIfNeeded();
+    await work.evaluate(node => node.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
     const readability = await work.locator('.bot-work-hint').evaluate(node => {
       const luminance = rgb => {
         const values = rgb.match(/[\d.]+/g).slice(0, 3).map(Number).map(value => {
@@ -253,19 +252,10 @@ export async function checkBotWorkSurfaces({ page, until, report, captureDirecto
   await work.locator(':scope > summary').click();
 
   await openReplyDetails(page, reply);
-  assert.equal(await context.locator('.bot-evidence-list li').count(), 20);
+  assert.equal(await context.locator('.bot-evidence-list, .bot-evidence-section').count(), 0);
   const replyOpener = await reply.getByRole('button', { name: '回复详情', exact: true }).elementHandle();
-  await checkBotEvidence({page,until,report,captureDirectory,context});
-  await context.locator('.bot-evidence-list button').first().click();
-  await page.locator('.bot-inspect').waitFor();
-  assert.equal(await page.locator('.bot-drawer-body [role=tablist]').count(), 0);
-  assert.equal(await page.locator('.bot-drawer-pane').count(), 0);
-  assert.equal(await page.locator('.bot-inspect details[open]').count(), 0);
-  await page.getByRole('button', { name: '返回回复详情', exact: true }).click();
-  await context.waitFor({ state: 'visible' });
-  await until(() => context.evaluate(node => node.contains(document.activeElement)), Boolean);
-  report.replyEvidenceReturn = { sameReply: true, focusInDetails: true };
-  assert.equal(await context.locator('.bot-evidence-list li').count(), 20);
+  report.replyDetailsEvidenceList = { absent: true };
+  assert.equal(await context.locator('.bot-trace-overview-card').count(), 1);
   const thread = page.locator('.bot-thread');
   const viewportHeight = await thread.evaluate(node => node.clientHeight);
   // Read upward one viewport at a time so history prepends can settle between gestures.

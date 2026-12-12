@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createBotProfileStore } from '@peer-agent/runtime-node';
+import { createBotProfileStore } from '../host-runtime/index.mjs';
 
 import { createProjectMemoryService } from '../project-agent/project-memory-service.mjs';
 import { createProjectMemoryIpcRegistrations } from './register-project-memory-ipc.mjs';

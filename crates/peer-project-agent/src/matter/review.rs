@@ -139,6 +139,7 @@ impl CandidateFacts {
 
 #[path = "browser_evidence.rs"]
 mod browser_evidence;
+mod closure;
 
 impl MatterService {
     pub(super) fn save_review(
@@ -257,15 +258,6 @@ impl MatterService {
                 let git_version = execution::candidate_git_version(&plan)?;
                 let refs = result_evidence(&plan);
                 let mut rows = self.plan_tool_rows(&plan, &refs)?;
-                rows.retain(|row| {
-                    (row["planId"].is_string() && row["planId"] == plan["planId"]
-                        || row["planId"].is_null()
-                            && origin["workerConversationId"].is_string()
-                            && row["conversationId"] == origin["workerConversationId"])
-                        && !row["evidenceRef"]
-                            .as_str()
-                            .is_some_and(|r| r.starts_with("tool-attempt://"))
-                });
                 self.retain_positive_run_evidence(&plan, version, &mut rows)?;
                 if git_version["clean"] == true {
                     rows.extend(self.frozen_review_evidence(
@@ -365,12 +357,6 @@ impl MatterService {
                 result_revision: revision.to_owned(),
             };
             let mut indexed = self.plan_tool_rows(&plan, &result_evidence(&plan))?;
-            indexed.retain(|row| {
-                row["planId"].is_string() && row["planId"] == plan["planId"]
-                    || row["planId"].is_null()
-                        && origin["workerConversationId"].is_string()
-                        && row["conversationId"] == origin["workerConversationId"]
-            });
             self.retain_positive_run_evidence(&plan, &version, &mut indexed)?;
             rows.extend(indexed);
         }
@@ -388,10 +374,11 @@ impl MatterService {
             "task":{"sessionId":version.session_id,"planId":plan["planId"],"followUpEpoch":version.follow_up_epoch}});
         rows.retain_mut(|row| self.project_browser_row(row, &scope));
         let worker = origin["workerConversationId"].as_str();
-        let mut host_refs = HashSet::new();
+        let verifier = origin["verifierConversationId"].as_str();
+        let mut verifier_refs = HashSet::new();
         if plan["verificationReport"]["passed"] == true && origin["independentVerifier"] == "passed"
         {
-            host_refs.extend(
+            verifier_refs.extend(
                 plan["verificationReport"]["evidenceRefs"]
                     .as_array()
                     .into_iter()
@@ -399,6 +386,7 @@ impl MatterService {
                     .filter_map(Value::as_str),
             );
         }
+        let mut host_refs = verifier_refs.clone();
         if let Some(reference) = plan["deliveryReview"]["diffEvidenceRef"].as_str() {
             host_refs.insert(reference);
         }
@@ -452,9 +440,21 @@ impl MatterService {
             positive = refs;
         }
         rows.retain(|row| {
-            row["evidenceRef"].as_str().is_some_and(|reference| {
-                positive.contains(reference) || host_refs.contains(reference)
-            })
+            let Some(reference) = row["evidenceRef"]
+                .as_str()
+                .filter(|reference| !reference.starts_with("tool-attempt://"))
+            else {
+                return false;
+            };
+            let conversation = row["conversationId"].as_str();
+            let is_worker = worker.is_some() && conversation == worker;
+            // The native verifier's direct tools have no planId. Their index
+            // belongs to the pinned verifier conversation and the passing report.
+            let is_verifier =
+                verifier.is_some() && conversation == verifier && verifier_refs.contains(reference);
+            let owned = row["planId"].is_string() && row["planId"] == plan["planId"]
+                || row["planId"].is_null() && (is_worker || is_verifier);
+            owned && (positive.contains(reference) || host_refs.contains(reference))
         });
         Ok(())
     }
@@ -671,6 +671,17 @@ impl MatterService {
         doc: &mut Value,
         request: &DeliveryRequest,
     ) -> Result<Value> {
+        self.review_delivery_with_plan(supervisor, tx, doc, request, None)
+    }
+
+    fn review_delivery_with_plan(
+        &self,
+        supervisor: &SessionSupervisor,
+        tx: &MatterRead<'_>,
+        doc: &mut Value,
+        request: &DeliveryRequest,
+        plan_override: Option<&Value>,
+    ) -> Result<Value> {
         validate_text(&request.summary, MAX_TEXT)?;
         if request.session_id.is_some() || request.follow_up_epoch.is_some() {
             return Err(invalid());
@@ -679,7 +690,7 @@ impl MatterService {
         if request.review_id.as_deref() != review["reviewId"].as_str() {
             return Err(stale());
         }
-        let (facts, checks) = self.complete_review(supervisor, tx, doc, None)?;
+        let (facts, checks) = self.complete_review(supervisor, tx, doc, plan_override)?;
         let plan = facts.plan.as_ref().unwrap_or(&Value::Null);
         if facts.plan.is_some() && !plan["resultAcceptance"]["acceptedAt"].is_string() {
             return Err(MatterError::Rejected("SESSION_ACCEPTANCE_REQUIRED"));
@@ -823,3 +834,32 @@ pub(crate) fn result_evidence(plan: &Value) -> Vec<String> {
 
 #[cfg(test)]
 mod property_criteria;
+
+#[cfg(test)]
+#[test]
+fn retains_only_report_bound_native_verifier_evidence() {
+    let home = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    let version = MatterResultVersion {
+        session_id: "candidate".into(),
+        follow_up_epoch: 0,
+        result_revision: "revision".into(),
+    };
+    let plan = json!({
+        "planId":"plan",
+        "delegationOrigin":{"verifierConversationId":"verifier","independentVerifier":"passed"},
+        "verificationReport":{"passed":true,"evidenceRefs":["tool-result://valid","tool-attempt://invalid"]},
+    });
+    let valid = json!({"conversationId":"verifier","evidenceRef":"tool-result://valid"});
+    let mut rows = vec![
+        valid.clone(),
+        json!({"conversationId":"another","evidenceRef":"tool-result://valid"}),
+        json!({"conversationId":"verifier","planId":"another","evidenceRef":"tool-result://valid"}),
+        json!({"conversationId":"verifier","evidenceRef":"tool-result://outside-verdict"}),
+        json!({"conversationId":"verifier","evidenceRef":"tool-attempt://invalid"}),
+    ];
+    service
+        .retain_positive_run_evidence(&plan, &version, &mut rows)
+        .unwrap();
+    assert_eq!(rows, vec![valid]);
+}

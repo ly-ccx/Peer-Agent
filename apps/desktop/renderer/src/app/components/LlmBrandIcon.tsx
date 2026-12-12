@@ -1,10 +1,14 @@
 import anthropicIcon from '../../assets/llm-providers/anthropic.png';
 import bailianIcon from '../../assets/llm-providers/bailian.png';
 import deepseekIcon from '../../assets/llm-providers/deepseek.png';
+import deepseekMark from '../../assets/llm-providers/deepseek.svg';
+import openaiMark from '../../assets/runtime-icons/codex-acp.svg';
+import zhipuMark from '../../assets/runtime-icons/glm-acp-agent.svg';
 import geminiIcon from '../../assets/llm-providers/gemini.jpg';
 import kimiIcon from '../../assets/llm-providers/kimi.png';
 import metaIcon from '../../assets/llm-providers/meta.png';
 import minimaxIcon from '../../assets/llm-providers/minimax.png';
+import minimaxMark from '../../assets/llm-providers/minimax.svg';
 import mistralIcon from '../../assets/llm-providers/mistral.png';
 import moonshotIcon from '../../assets/llm-providers/moonshot.png';
 import openaiIcon from '../../assets/llm-providers/openai.png';
@@ -42,13 +46,19 @@ export function llmBrandAsset(brand: LlmBrandId): string | null {
   return OFFICIAL_ASSETS[brand] ?? null;
 }
 
-export function LlmBrandIcon({ className = '', ...hints }: LlmBrandHints & { readonly className?: string }) {
+export function LlmBrandIcon({ className = '', tile = false, ...hints }: LlmBrandHints & {
+  readonly className?: string;
+  readonly tile?: boolean;
+}) {
   const brand = resolveLlmBrand(hints);
   const label = llmBrandLabel(brand);
-  const asset = llmBrandAsset(brand);
+  const asset = (tile && (brand === 'deepseek' ? deepseekMark : brand === 'minimax' ? minimaxMark : undefined)) || llmBrandAsset(brand);
+  const mask = tile && (brand === 'openai' ? openaiMark : brand === 'zhipu' ? zhipuMark : undefined);
   return (
     <span className={`llm-brand-icon is-${brand} ${className}`.trim()} title={label} aria-label={label}>
-      {asset ? (
+      {mask ? (
+        <span className="provider-brand-vector" aria-hidden="true" style={{ maskImage: `url("${mask}")` }} />
+      ) : asset ? (
         <img src={asset} alt="" aria-hidden="true" draggable={false} />
       ) : (
         <svg className="llm-brand-icon-signal" viewBox="0 0 24 24" aria-hidden="true" focusable="false">

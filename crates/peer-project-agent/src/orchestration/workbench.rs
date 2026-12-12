@@ -1,0 +1,512 @@
+use super::*;
+use crate::{
+    ProjectError, SessionSupervisor,
+    provider::TurnExecutionState,
+    worktree::workbench::{Tree, binding_key, ports, store_error},
+};
+use peer_protocol::orchestration::{
+    CONTROL, MAX_SAFE, failure, page_cursor, page_offset, valid_operation,
+};
+use peer_store::matter::{MatterStore, MatterStoreError, control_ops::Admission};
+use serde_json::json;
+use std::path::Path;
+
+pub(super) fn before_terminal(
+    _tx: &MatterWrite<'_>,
+    _id: &str,
+    _doc: &Value,
+) -> MatterStoreResult<()> {
+    Ok(())
+}
+pub(super) fn after_revision(
+    _tx: &MatterWrite<'_>,
+    _id: &str,
+    _doc: &Value,
+) -> MatterStoreResult<()> {
+    Ok(())
+}
+pub(super) fn project_detail(
+    tx: &MatterRead<'_>,
+    id: &str,
+    doc: &mut Value,
+) -> MatterStoreResult<()> {
+    if tx.has_unreconciled_fence(id)? {
+        doc["worktreeFenced"] = true.into();
+    }
+    Ok(())
+}
+pub(crate) fn guard_matter(
+    tx: &MatterRead<'_>,
+    id: &str,
+) -> Result<(), crate::matter::MatterError> {
+    if tx.has_unreconciled_fence(id)? {
+        return Err(crate::matter::MatterError::Rejected("WORKTREE_FENCED"));
+    }
+    Ok(())
+}
+pub(crate) fn admit_execution(
+    supervisor: &SessionSupervisor,
+    workspace: &str,
+    session: &str,
+) -> Result<(), ProjectError> {
+    if let Some(plan) = supervisor.find_plan_by_session(workspace, session) {
+        supervisor.authorize_plan(&plan)?;
+    }
+    Ok(())
+}
+pub(crate) fn check_plan(read: &MatterRead<'_>, id: &str, plan: &Value) -> MatterStoreResult<()> {
+    let session = plan["delegationOrigin"]["sessionId"]
+        .as_str()
+        .unwrap_or_default();
+    if (!id.is_empty() && read.has_unreconciled_fence(id)?)
+        || read.has_unreconciled_fence(session)?
+        || crate::worktree::workbench::execution_root_key(plan)
+            .map(|key| read.binding_fenced(&key))
+            .transpose()?
+            .unwrap_or(false)
+        || binding_key(plan)
+            .map(|key| read.binding_fenced(&key))
+            .transpose()?
+            .unwrap_or(false)
+    {
+        return Err(MatterStoreError::SessionOwned);
+    }
+    Ok(())
+}
+fn invalid() -> ProjectError {
+    ProjectError::code("INVALID_INPUT")
+}
+fn missing() -> ProjectError {
+    ProjectError::code("NOT_FOUND")
+}
+fn number(p: &Value, key: &str) -> Result<u64, ProjectError> {
+    p[key]
+        .as_u64()
+        .filter(|n| (1..=MAX_SAFE).contains(n))
+        .ok_or_else(invalid)
+}
+fn text<'a>(p: &'a Value, key: &str) -> Result<&'a str, ProjectError> {
+    p[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 2048)
+        .ok_or_else(invalid)
+}
+fn page(p: &Value, binding: &Value) -> Result<(usize, usize), ProjectError> {
+    let limit = p
+        .get("limit")
+        .map_or(Some(50), Value::as_u64)
+        .filter(|n| (1..=100).contains(n))
+        .ok_or_else(invalid)?;
+    let cursor = p.get("cursor").map(|_| text(p, "cursor")).transpose()?;
+    let offset = page_offset(binding, cursor)
+        .filter(|n| *n <= 100_000)
+        .ok_or_else(invalid)?;
+    Ok((offset as usize, limit as usize))
+}
+fn paged(
+    binding: &Value,
+    offset: usize,
+    limit: usize,
+    rows: impl Iterator<Item = Result<Value, ProjectError>>,
+) -> Result<Value, ProjectError> {
+    let mut reply = json!({"items":[]});
+    let mut bytes = 0;
+    for (index, row) in rows.enumerate() {
+        let row = row?;
+        bytes += row.to_string().len();
+        if index == limit || bytes > 44 * 1024 {
+            if index == 0 {
+                return Err(ProjectError::code("SOURCE_UNAVAILABLE"));
+            }
+            reply["nextCursor"] = page_cursor(binding, (offset + index) as u64).into();
+            break;
+        }
+        reply["items"].as_array_mut().unwrap().push(row);
+    }
+    Ok(reply)
+}
+fn read_events(
+    store: &MatterStore,
+    ws: &str,
+    view: Value,
+    p: &Value,
+) -> Result<Value, ProjectError> {
+    let (.., limit) = page(p, &Value::Null)?;
+    let after = p
+        .get("afterSeq")
+        .map_or(Some(0), Value::as_u64)
+        .filter(|n| *n <= MAX_SAFE)
+        .ok_or_else(invalid)? as i64;
+    let Some(id) = view["matterId"].as_str() else {
+        return Ok(json!({"worker":view,"items":[]}));
+    };
+    let session = text(&view, "sessionId")?;
+    store.read(ws,|read|{
+        let tx=read.ok_or(MatterStoreError::NotFound)?;
+        if tx.session_owner(session)?.as_deref()!=Some(id){return Err(MatterStoreError::NotFound)}
+        let mut out=json!({"worker":view,"items":[]});
+        let mut seq=after;
+        let mut bytes=0;
+        for row in tx.list_matter_events(id,after,100)?{
+            if row.run_id.as_deref()==Some(session){
+                let summary=crate::redact_shell_output(&row.body).chars().take(1024).collect::<String>();
+                let event=json!({"seq":row.seq,"kind":row.kind,"summary":summary,"createdAt":row.created_at,"artifactPath":row.artifact_path,"sha256":row.artifact_sha256});
+                bytes+=event.to_string().len();
+                if bytes>40*1024 || out["items"].as_array().unwrap().len()>=limit{break}
+                out["items"].as_array_mut().unwrap().push(event);
+            }
+            seq=row.seq;
+        }
+        if seq<tx.latest_matter_event_seq(id)?{out["nextAfterSeq"]=seq.into();}
+        if let Some(report)=tx.latest_matter_artifacts(id)?.into_iter().find(|r|r.run_id==session&&r.kind=="report"){
+            out["report"]=json!({"relativePath":report.relative_path,"sha256":report.sha256,"bytes":report.bytes});
+        }
+        Ok(out)
+    }).map_err(store_error)
+}
+
+struct Request<'a> {
+    home: &'a Path,
+    supervisor: &'a SessionSupervisor,
+    principal: &'a str,
+    revision: u64,
+    method: &'a str,
+    params: &'a Value,
+}
+impl Request<'_> {
+    fn run(&self, state: &mut TurnExecutionState, op: &str) -> Result<Value, ProjectError> {
+        let supervisor = self.supervisor;
+        let ws = state.workspace_id.clone();
+        let p = self.params;
+        let principal = self.principal;
+        let method = self.method;
+        let owner = principal == "owner";
+        let service = crate::matter::MatterService::new(self.home);
+        let matter = p
+            .get("matterId")
+            .map(|_| {
+                service
+                    .resolve_matter_id(&ws, text(p, "matterId")?)
+                    .map_err(|e| match e {
+                        crate::matter::MatterError::Store(MatterStoreError::NotFound) => missing(),
+                        _ => e.project_error(),
+                    })
+            })
+            .transpose()?;
+        if method == "project.worker.start" {
+            let mut args = p.clone();
+            args["matterId"] = json!(matter.ok_or_else(invalid)?);
+            args["operationId"] = op.into();
+            let result = service
+                .start_existing_worker(supervisor, state, &args, owner)
+                .map_err(|e| match e {
+                    crate::matter::MatterError::Store(err) => store_error(err),
+                    crate::matter::MatterError::Rejected("MATTER_CLOSED") => {
+                        ProjectError::code("ALREADY_TERMINAL")
+                    }
+                    _ => e.project_error(),
+                })?;
+            let session = text(&result["run"], "sessionId")
+                .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?;
+            let plan = supervisor
+                .find_plan_by_session(&ws, session)
+                .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
+            return Ok(
+                json!({"worker":supervisor.worker_view(&plan).map_err(|_|ProjectError::code("OUTCOME_UNKNOWN"))?,"matterId":args["matterId"],"revision":result["revision"]}),
+            );
+        }
+        if method == "project.worktree.cleanup_run" {
+            if p.get("force").is_some_and(|v| !v.is_boolean()) || p.get("policy").is_some() {
+                return Err(invalid());
+            }
+            return supervisor.clean_tree(&ws, principal, self.revision, p, op);
+        }
+        let _transition = supervisor
+            .transition_lock_for_matter()
+            .map_err(|e| e.project_error())?;
+        let mut plans = supervisor.list_workspace_plans(&ws);
+        plans.retain(|plan| {
+            plan["delegationOrigin"]["workspaceId"] == ws
+                && matter
+                    .as_ref()
+                    .is_none_or(|id| plan["delegationOrigin"]["matterId"] == *id)
+        });
+        plans.sort_by(|a, b| a["planId"].as_str().cmp(&b["planId"].as_str()));
+        let binding = json!([method, ws, principal, matter]);
+        let (offset, limit) = page(p, &binding)?;
+        if method.starts_with("project.worker.") {
+            let mut views = plans
+                .iter()
+                .filter(|p| p["delegationOrigin"]["executionGeneration"].is_string())
+                .map(|p| supervisor.worker_view(p));
+            if method == "project.worker.list" {
+                return paged(&binding, offset, limit, views.skip(offset));
+            }
+            let run = text(p, "runId")?;
+            let view = views
+                .find(|v| v.as_ref().map_or(true, |v| v["runId"] == run))
+                .transpose()?
+                .ok_or_else(missing)?;
+            drop(_transition);
+            return match method {
+                "project.worker.get" => Ok(json!({"worker":view})),
+                "project.worker.read" => read_events(&MatterStore::new(self.home), &ws, view, p),
+                "project.worker.stop" | "project.worker.abandon" => {
+                    let reason = text(p, "reason")?;
+                    if crate::memory_secret_reason(reason).is_some()
+                        || crate::redact_shell_output(reason) != reason
+                    {
+                        return Err(invalid());
+                    }
+                    let worker = supervisor.stop_worker(
+                        &ws,
+                        &view,
+                        number(p, "expectedVersion")?,
+                        reason,
+                        method.ends_with("abandon"),
+                    )?;
+                    let mut reply = json!({"worker":worker});
+                    if let Some(id) = worker["matterId"].as_str() {
+                        let doc = MatterStore::new(self.home)
+                            .read(&ws, |r| r.ok_or(MatterStoreError::NotFound)?.get(id))
+                            .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?;
+                        reply["matterId"] = id.into();
+                        reply["revision"] = doc["revision"].clone();
+                    }
+                    Ok(reply)
+                }
+                _ => Err(invalid()),
+            };
+        }
+        let mut trees = vec![];
+        for plan in plans {
+            if plan["worktreeCleanup"]["status"] != "cleaned"
+                && let Some(binding) = supervisor.index_binding(&plan)?
+            {
+                trees.push(Tree { binding, plan })
+            }
+        }
+        if matches!(method, "project.worktree.list" | "project.worktree.ps") {
+            let rows: Vec<_> = trees.iter().skip(offset).take(limit + 1).collect();
+            drop(_transition);
+            let ports = ports::snapshot(
+                rows.iter()
+                    .map(|tree| supervisor.process_group(&tree.plan))
+                    .collect(),
+            );
+            return paged(
+                &binding,
+                offset,
+                limit,
+                rows.into_iter()
+                    .zip(ports)
+                    .map(|(tree, probe)| tree.view(self.home, supervisor, probe)),
+            );
+        }
+        if p.get("policy").is_some() {
+            return Err(ProjectError::code("PERMISSION_DENIED"));
+        }
+        let id = text(p, "worktreeId")?;
+        let tree = trees
+            .iter()
+            .find(|t| t.binding.id == id)
+            .ok_or_else(missing)?;
+        match method {
+            "project.worktree.get" | "project.worktree.ports" => {
+                drop(_transition);
+                let probe = ports::snapshot(vec![supervisor.process_group(&tree.plan)]).remove(0);
+                if method.ends_with("ports") {
+                    Ok(probe)
+                } else {
+                    Ok(json!({"worktree":tree.view(self.home,supervisor,probe)?}))
+                }
+            }
+            "project.worktree.ref_add" | "project.worktree.ref_rm" => {
+                tree.edit_ref(self.home, &ws, p, method.ends_with("add"))
+            }
+            "project.worktree.cleanup_preview" => {
+                supervisor.preview_tree(&ws, principal, self.revision, tree)
+            }
+            _ => Err(invalid()),
+        }
+    }
+    fn respond(
+        &self,
+        state: &mut TurnExecutionState,
+        mutating: bool,
+    ) -> Result<Value, ProjectError> {
+        let store = MatterStore::new(self.home);
+        let ws = state.workspace_id.clone();
+        let p = self.params;
+        let op = if mutating {
+            text(p, "operationId")?
+        } else {
+            ""
+        };
+        let internal = format!(
+            "workbench-{}",
+            crate::sha256_json(&json!([&ws, self.principal, op]))
+        );
+        let ticket = if mutating {
+            if !state.holds_lease {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            if !valid_operation(op) {
+                return Err(invalid());
+            }
+            let subject = ["matterId", "runId", "worktreeId"]
+                .iter()
+                .find_map(|key| p[*key].as_str());
+            match store
+                .admit_control(&ws, self.principal, op, self.method, subject, p)
+                .map_err(store_error)?
+            {
+                Admission::Replay(mut data) => {
+                    data["replayed"] = true.into();
+                    return Ok(data);
+                }
+                Admission::Unknown if self.method == "project.worktree.cleanup_run" => {
+                    let mut result = self.supervisor.recover_tree_result(
+                        &ws,
+                        &internal,
+                        text(p, "worktreeId")?,
+                    )?;
+                    result["ok"] = true.into();
+                    result["version"] = 1.into();
+                    result["operationId"] = op.into();
+                    result["replayed"] = true.into();
+                    return Ok(result);
+                }
+                Admission::Unknown => return Err(ProjectError::code("OUTCOME_UNKNOWN")),
+                Admission::Execute(ticket) => Some(ticket),
+            }
+        } else {
+            None
+        };
+        let mut result = match self.run(state, &internal) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(ticket) = ticket {
+                    let reserved = self.method == "project.worker.start"
+                        && store
+                            .read(&ws, |r| {
+                                r.ok_or(MatterStoreError::Unavailable)?
+                                    .worker_dispatch_reserved(&internal)
+                            })
+                            .unwrap_or(true);
+                    if reserved
+                        || (self.method != "project.worker.start" && e.code == "OUTCOME_UNKNOWN")
+                    {
+                        store.settle_control(ticket, None).map_err(store_error)?;
+                        return Err(ProjectError::code("OUTCOME_UNKNOWN"));
+                    }
+                    store.abort_control(ticket).map_err(store_error)?;
+                }
+                return Err(e);
+            }
+        };
+        result["ok"] = true.into();
+        result["version"] = 1.into();
+        if let Some(ticket) = ticket {
+            result["operationId"] = op.into();
+            result["replayed"] = false.into();
+            if self.method == "project.worktree.cleanup_run"
+                && result["targets"][0]["status"] == "blocked"
+            {
+                store.abort_control(ticket).map_err(store_error)?;
+            } else {
+                store
+                    .settle_control(ticket, Some(&result))
+                    .map_err(store_error)?;
+            }
+        }
+        if result.to_string().len() > 48 * 1024 {
+            return Err(ProjectError::code("SOURCE_UNAVAILABLE"));
+        }
+        Ok(result)
+    }
+}
+impl SessionSupervisor {
+    pub fn owner_workbench(
+        &self,
+        home: &Path,
+        ws: &str,
+        revision: u64,
+        method: &str,
+        p: &Value,
+    ) -> Result<Value, Value> {
+        let d = CONTROL
+            .iter()
+            .find(|d| {
+                d.rpc == Some(method)
+                    && d.availability == peer_protocol::orchestration::Availability::Available
+            })
+            .ok_or_else(|| failure("UNSUPPORTED_METHOD"))?;
+        let entry = crate::ProjectRegistry::new(home)
+            .get(ws)
+            .ok()
+            .flatten()
+            .ok_or_else(|| failure("PERMISSION_DENIED"))?;
+        let mut state = TurnExecutionState {
+            workspace_id: ws.into(),
+            workspace_path: entry.real_path.into(),
+            holds_lease: true,
+            ..Default::default()
+        };
+        if method == "project.worker.start" {
+            let op = text(p, "operationId").map_err(|e| failure(e.code))?;
+            state.conversation_id = p["matterId"].as_str().unwrap_or_default().into();
+            state.current_input_id = format!("worker-start-{op}");
+            state.current_input_anchors = vec![state.current_input_id.clone()];
+        }
+        Request {
+            home,
+            supervisor: self,
+            principal: "owner",
+            revision,
+            method,
+            params: p,
+        }
+        .respond(&mut state, d.mutating)
+        .map_err(|e| failure(e.code))
+    }
+}
+
+pub(super) fn execute(
+    home: &Path,
+    supervisor: &SessionSupervisor,
+    state: &mut TurnExecutionState,
+    tool: peer_runtime::control_mcp::ControlTool,
+    args: &Value,
+) -> Result<Value, ProjectError> {
+    let d = CONTROL
+        .iter()
+        .find(|d| d.mcp == Some(tool.wire_name()))
+        .ok_or_else(invalid)?;
+    let policy = peer_store::PolicyStore::new(home)
+        .read_existing(&state.workspace_id)
+        .map_err(|_| ProjectError::code("PERMISSION_DENIED"))?;
+    let mut p = json!({});
+    for (k, v) in args.as_object().ok_or_else(invalid)? {
+        let mut fields = k.split('_');
+        let mut key = fields.next().unwrap_or_default().to_owned();
+        for word in fields {
+            let mut chars = word.chars();
+            key.extend(chars.next().ok_or_else(invalid)?.to_uppercase());
+            key.push_str(chars.as_str());
+        }
+        p[key] = v.clone();
+    }
+    let principal = format!("bot:{}:{}", state.workspace_id, state.conversation_id);
+    let request = Request {
+        home,
+        supervisor,
+        principal: &principal,
+        revision: policy.revision,
+        method: d.rpc.ok_or_else(invalid)?,
+        params: &p,
+    };
+    Ok(request
+        .respond(state, d.mutating)
+        .unwrap_or_else(|e| failure(e.code)))
+}

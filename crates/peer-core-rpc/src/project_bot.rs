@@ -35,7 +35,16 @@ const MODEL_POLICY_ROLES: [&str; 8] = [
     "compactor",
 ];
 const MODEL_POLICY_TIERS: [&str; 4] = ["strong", "fast", "economy", "vision"];
-const REASONING_EFFORTS: [&str; 7] = ["off", "low", "medium", "default", "high", "xhigh", "max"];
+fn accepts_reasoning_effort(effort: &str) -> bool {
+    (1..=64).contains(&effort.len())
+        && effort
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && effort
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
 const ACTIVE_PLAN_STATUSES: [&str; 8] = [
     "drafting",
     "awaiting_approval",
@@ -176,7 +185,7 @@ fn validate_model_policy_shape(policy: &Value) -> Result<(), &'static str> {
                 let Some(effort) = effort_val.as_str() else {
                     return Err("INVALID_REASONING_EFFORT");
                 };
-                if !REASONING_EFFORTS.contains(&effort) {
+                if !accepts_reasoning_effort(effort) {
                     return Err("INVALID_REASONING_EFFORT");
                 }
             }
@@ -388,6 +397,15 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
         }
     };
 
+    // A rejected binding must fail inside set_runtime_binding before any other
+    // profile field is written. External engines are already freeze+admit gated
+    // in the server; this covers Peer bindings whose instance id cannot freeze.
+    if let Some(patch) = binding
+        && let Err(error) = store.set_runtime_binding(ws, patch)
+    {
+        return Ok(ok_fail(error.code));
+    }
+
     if let Some(name) = display_name {
         let mut cur = store.read(ws).ok_or_else(|| {
             RpcError::internal_error("profile vanished during displayName update")
@@ -467,11 +485,6 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
         }
     }
 
-    if let Some(patch) = binding
-        && let Err(error) = store.set_runtime_binding(ws, patch)
-    {
-        return Ok(ok_fail(error.code));
-    }
     if model_changed {
         let host = ctx.project_host.host();
         host.clear_workspace_failure_holds(ws);

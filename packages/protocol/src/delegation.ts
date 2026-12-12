@@ -5,6 +5,7 @@
 
 import { controlPhasesForOrigin } from './session-control.ts';
 import type { GoalDeliveryBinding } from './goal.ts';
+import type { MatterRunFailure } from './project-matter.ts';
 import type { ModelSelectionSnapshot } from './model-routing.ts';
 import {
   decideLifecycle,
@@ -12,6 +13,12 @@ import {
   type GoalPlanProjectionSnapshot,
   type TaskOverviewItem,
 } from './task-overview.ts';
+
+export type WorkSessionFailure = Pick<MatterRunFailure, 'failureStage' | 'failureReasonCode' | 'deliveryReasonCode' | 'deliveryReportBytes' | 'failureSummary' | 'workerDenial'> & {
+  readonly code: string;
+  readonly message?: string;
+  readonly at?: string;
+};
 
 export type WorkSessionStatus =
   | 'paused'
@@ -212,7 +219,7 @@ export interface SessionReport {
   readonly keyFindings: readonly string[];
   readonly changedFiles: readonly { readonly path: string; readonly summary: string }[];
   readonly evidenceRefs: readonly string[];
-  readonly failure?: { readonly code: string; readonly message?: string; readonly at?: string };
+  readonly failure?: WorkSessionFailure;
   /** Persisted worker output is a claim; verification still comes from host Evidence. */
   readonly contentSource?: {
     readonly kind: 'worker_message' | 'task_results';

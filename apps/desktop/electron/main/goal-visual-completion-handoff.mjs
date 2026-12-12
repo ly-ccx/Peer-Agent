@@ -1,4 +1,4 @@
-import { goalPlanWaitsOnPreviewReview, isPreviewReviewPendingLeaf, serializeAcceptedGoalRunnerHandoff } from '@peer-agent/runtime-node';
+import { goalPlanWaitsOnPreviewReview, isPreviewReviewPendingLeaf, serializeAcceptedGoalRunnerHandoff } from './host-runtime/index.mjs';
 
 const STOPPED = new Set(['paused', 'waiting_user', 'waiting_permission', 'blocked', 'budget_exhausted', 'failed', 'cancelled', 'interrupted']);
 

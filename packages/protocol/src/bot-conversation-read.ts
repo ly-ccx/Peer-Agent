@@ -75,5 +75,7 @@ export interface BotInputDeliveryRead {
   readonly pendingInputsTotal?: number;
   readonly pendingInputsTruncated?: boolean;
   readonly pendingInputsErrorCode?: string;
+  /** Set while the delivery index is catching up. The mapped error code stays for older clients. */
+  readonly pendingInputsAvailability?: 'rebuilding' | 'version_changed';
   readonly deliveryBlocker?: BotInputDeliveryBlocker | null;
 }

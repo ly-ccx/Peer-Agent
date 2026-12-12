@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createProjectRegistry } from '@peer-agent/runtime-node';
+import { createProjectRegistry } from './host-runtime/index.mjs';
 import { createWorkspaceApplicationService } from './workspace-application-service.mjs';
 
 function idFor(n) {

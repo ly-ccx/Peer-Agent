@@ -9,7 +9,7 @@ import * as react from 'react';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
 import { canCancelTask, indexBotWork, replyTaskReferences, replyWork, workProgress } from './state/botWorkState.ts';
-import { recencyBucketOf, sidebarActiveSessionsOf, summarizeActiveSessions } from './state/botNavigationState.ts';
+import { sidebarActiveSessionsOf, summarizeActiveSessions } from './state/botNavigationState.ts';
 import type { BotListItem, BotProfile } from '@peer-agent/protocol';
 import { conversationRuntimeKind } from './state/frozenRuntime.ts';
 import { normalizeBotMessage } from './state/botConversationState.ts';
@@ -18,6 +18,8 @@ import * as status from './state/workerStatus.ts';
 import { formatBotListTime } from './state/botListState.ts';
 import { sidebarSubtaskOwner } from './state/sidebarSubtasks.ts';
 import * as drawerState from './state/drawerState.ts';
+import * as matterDisplayState from './state/matterDisplayState.ts';
+import { canQuickCancelMatter } from './matter/collaboration.ts';
 import * as workPanelState from './state/botWorkPanelState.ts';
 import * as agentActivityState from './state/agentActivityState.ts';
 import * as protocol from '@peer-agent/protocol';
@@ -44,7 +46,10 @@ function loadComponent<T>(file: string, imports: Record<string, unknown> = {}): 
   return exports as T;
 }
 
-const executors = loadComponent<typeof import('./ExecutorIcon')>('./ExecutorIcon.tsx');
+const executors = loadComponent<typeof import('./ExecutorIcon')>('./ExecutorIcon.tsx', {
+  './runtimeBrandCatalog': await import('./runtimeBrandCatalog.ts'),
+  './styles/runtime-brand-icon.css': {},
+});
 const ExecutorIcon: typeof Executor = executors.ExecutorIcon;
 const icons = {
   PeerIcon: ({ name, className }: { name: string; className?: string }) => createElement('svg', { 'data-icon': name, className }),
@@ -79,6 +84,8 @@ const { BotWorkSessionRow } = loadComponent<{ BotWorkSessionRow: typeof WorkPane
   '../ExecutorIcon': executors,
   '../state/drawerState': drawerState,
   '../state/botWorkPanelState': workPanelState,
+  '../state/matterDisplayState': matterDisplayState,
+  '../matter/collaboration': { canQuickCancelMatter },
 });
 const composerImports = {
   '../../ui/icons': icons,
@@ -88,15 +95,6 @@ const composerImports = {
   '../state/botNavigationState': { summarizeActiveSessions },
 };
 const { ComposerTouchBar } = loadComponent<typeof import('./conversation/ComposerTouchBar')>('./conversation/ComposerTouchBar.tsx', composerImports);
-const { TouchBarTray } = loadComponent<typeof import('./conversation/TouchBarTray')>('./conversation/TouchBarTray.tsx', {
-  '../../clientApi': { clientApi: {} },
-  '../ExecutorIcon': executors,
-  '../../ui/icons': icons,
-  '../../app/hooks/useInteractionLayer': { useInteractionLayer() {} },
-  '../state/drawerState': drawerState,
-  '../state/botNavigationState': { recencyBucketOf },
-  '../state/workerStatus': status,
-});
 const workingPlanStrip = loadComponent<typeof import('./task-workspace/TaskWorkingPlanStrip')>('./task-workspace/TaskWorkingPlanStrip.tsx', {
   '../../app/hooks/useMotionAllowed': { useMotionAllowed: () => true },
   '../../ui/icons': icons,
@@ -116,13 +114,13 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
   '../conversation/ComposerTouchBar': { ComposerTouchBar },
   '../drawer/ConversationScene': { ConversationSceneDrawer: () => null },
   '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
-  '../coordination/CoordinationLog': { CoordinationLog: () => null },
   '../matter/MatterPrimitives': { MatterLineage: () => null },
   '../matter/matterState': { createMatterOperationIds: () => ({}) },
   './TaskBranchLineage': { TaskBranchLineage: () => null },
   './TaskEvidenceInspector': { TaskEvidenceInspector: () => null },
   './TaskWorkingPlanStrip': workingPlanStrip,
   './frozenTaskModel': { frozenTaskModel: () => null },
+  './taskFailureReason': await import('./task-workspace/taskFailureReason.ts'),
   '../styles/bot-task-workspace.css': {},
   '../styles/bot-touchbar.css': {},
 });
@@ -160,6 +158,7 @@ test('sidebar renders one semantic status dot and exposes the full worker status
     { status: 'failed', tone: 'danger', label: '执行失败' },
     { status: 'result_ready', owner: 'bot', reason: 'verification_failed', tone: 'danger', label: '结果未通过检查' },
     { status: 'result_ready', owner: 'bot', reason: 'awaiting_acceptance_technical', tone: 'waiting', label: '等待主机器人汇报结果' },
+    { status: 'result_ready', tone: 'waiting' },
     { status: 'queued', tone: 'queued' },
     { status: 'paused', tone: 'muted' },
     { status: 'accepted', tone: 'good', label: '已完成' },
@@ -312,45 +311,15 @@ test('a compact row preserves the host reason for a human decision gate', () => 
   }
 });
 
-test('Bot Touch Bar keeps the compact history log and a separate disclosure glyph', () => {
-  const historyIcons = loadComponent<typeof import('../ui/icons/PeerIcon')>('../ui/icons/PeerIcon.tsx', {
-    './LUCIDE-LICENSE?raw': { default: '' },
-  });
-  const { ComposerTouchBar: HistoryTouchBar } = loadComponent<typeof import('./conversation/ComposerTouchBar')>('./conversation/ComposerTouchBar.tsx', {
-    ...composerImports,
-    '../../ui/icons': historyIcons,
-  });
-  type TouchBarProps = import('./conversation/ComposerTouchBar').ComposerTouchBarProps;
-  const render = (HistoryTouchBar as react.MemoExoticComponent<(props: TouchBarProps) => react.ReactElement<
-    { children: react.ReactNode }
-  >>).type;
-  let trayMode: null | 'history' = null;
-  const toggles: string[] = [];
-  const props = {
-    kind: 'bot', activeTasks: [], historyTotal: 158, i18n,
-    activeTriggerRef: { current: null }, historyTriggerRef: { current: null },
-    onToggleTray(mode: 'active' | 'history') {
-      toggles.push(mode);
-      trayMode = trayMode === 'history' ? null : 'history';
-    },
-  } satisfies Omit<import('./conversation/ComposerTouchBar').BotChatTouchBarProps, 'trayMode'>;
-  assert.equal(render({ ...props, trayMode }), null, 'the idle composer leaves history to the header');
-  const activeTasks = [{ sessionId: 'run', title: 'Review', status: 'running', updatedAt: '2026-01-01' }];
-  const markupFor = (props: Parameters<typeof historyIcons.PeerIcon>[0]) => renderToStaticMarkup(createElement(historyIcons.PeerIcon, props));
-  const log = markupFor({ name: 'historyLog', size: 13 });
-  assert.ok(log.includes('d="M4 6h.5M4 12h.5M4 18h.5M10 6h10M10 12h10M10 18h10"'));
-  assert.notEqual(log, markupFor({ name: 'history', size: 13 }));
-  for (const [expanded, chevron] of [[false, 'chevronUp'], [true, 'chevronDown']] as const) {
-    const [, right] = react.Children.toArray(render({ ...props, activeTasks, trayMode }).props.children);
-    assert.ok(react.isValidElement<{ children: react.ReactNode }>(right));
-    const button = right.props.children;
-    assert.ok(react.isValidElement<{ onClick: () => void }>(button));
-    const contents = `${log}<span>历史任务</span><span class="bot-tb-count">158</span>${markupFor({ name: chevron, size: 12 })}`;
-    assert.ok(renderToStaticMarkup(button).includes(`aria-expanded="${expanded}">${contents}</button>`));
-    button.props.onClick();
-  }
-  assert.deepEqual(toggles, ['history', 'history']);
-  assert.equal(trayMode, null);
+test('the archived ledger uses the catalog total instead of the loaded page', () => {
+  assert.equal(workPanelState.workArchiveCount(49, 178, true), '178');
+  assert.equal(workPanelState.workArchiveCount(178, 178, false), '178');
+  assert.equal(workPanelState.workArchiveCount(49, 0, true), '49+');
+  assert.equal(workPanelState.workPanelBadgeText(3), '3');
+  assert.equal(workPanelState.workPanelBadgeText(120), '99+');
+  assert.equal(workPanelState.workPanelBadgeCount(3, 1), 3);
+  assert.equal(workPanelState.workPanelBadgeCount(0, 2), 2);
+  assert.equal(workPanelState.workPanelBadgeCount(0, 0), 0);
 });
 
 test('task workspace Touch Bar animates only real execution or verification and uses the matching action', () => {
@@ -392,9 +361,26 @@ test('task workspace Touch Bar animates only real execution or verification and 
   assert.match(failed, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">结果未通过检查/);
   assert.match(failed, /重新核验/);
   assert.doesNotMatch(failed, /motion-spin|待汇报/);
+
+  const silentRunningZh = renderWorkspace({
+    status: 'running',
+    statusLabel: '推进中断',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
+  }, 'zh-CN');
+  assert.match(silentRunningZh, /bot-tb-status-text">仍在执行，暂无新输出<\/span>/);
+  assert.match(silentRunningZh, /data-icon="stop"><\/svg><span>停止<\/span>/);
+  assert.doesNotMatch(silentRunningZh, /推进中断/);
+
+  const silentRunningEn = renderWorkspace({
+    status: 'running',
+    statusLabel: '推进中断',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
+  }, 'en-US');
+  assert.match(silentRunningEn, /bot-tb-status-text">Still running · awaiting output<\/span>/);
+  assert.doesNotMatch(silentRunningEn, /推进中断/);
 });
 
-test('the work panel, sidebar and Touch Bar tray distinguish an awaiting report from a live verifier', () => {
+test('the work panel and sidebar distinguish an awaiting report from a live verifier', () => {
   const followUp = { owner: 'bot', inCurrentList: true, reason: 'awaiting_acceptance_technical' };
   const awaiting = readDrawerSession({
     sessionId: 'awaiting', status: 'result_ready', statusLabel: '结果待确认', report: { summary: '已生成结果' },
@@ -421,15 +407,6 @@ test('the work panel, sidebar and Touch Bar tray distinguish an awaiting report 
   assert.match(awaitingRow, /data-task-tone="waiting" title="[^"]*等待主机器人汇报结果"/);
   assert.doesNotMatch(awaitingRow, /motion-iridescent-flow/);
   assert.match(markup, /data-session-id="verifying" data-task-tone="active" title="[^"]*正在核对结果"[^>]*><span class="bot-subtask-glyph"/);
-
-  const tray = renderToStaticMarkup(createElement(TouchBarTray, {
-    mode: 'active', workspaceId: 'ws', botName: 'Peer', activeTasks: projection.items, historyTotalHint: 0,
-    i18n, triggerRef: { current: null }, onClose() {}, onOpenTask() {}, onCiteTask() {},
-  }));
-  assert.match(tray, /bot-tray-row-sub">等待主机器人汇报结果</);
-  assert.match(tray, /bot-tray-row-sub">正在核对结果</);
-  assert.doesNotMatch(tray, /结果待确认/);
-  assert.equal((tray.match(/class="motion-iridescent-flow"/g) ?? []).length, 1);
 });
 
 test('withdrawal uses the shared confirmation before invoking cancel and leaves live stop immediate', async () => {
@@ -555,5 +532,46 @@ test('task list, task detail, approvals and Matter history keep their frozen eng
       assert.equal(markup.includes(engine), external);
       assert.doesNotMatch(markup, /data-executor-kind="peer"/);
     }
+  }
+});
+
+test('a cat badge paints the official engine svg and stays blank for Peer Core', async () => {
+  const { botAvatarRuntimeProps, resolveBotChannelBadge } = await import('./botChannelBadge.ts');
+  const cases = [
+    [{ kind: 'codex' as const }, 'codex-acp'],
+    [{ kind: 'claude_code' as const }, 'claude-acp'],
+    [{ kind: 'acp' as const, acpProductId: 'opencode' }, 'opencode'],
+    [{ kind: 'acp' as const, acpProductId: 'cursor' }, 'cursor'],
+    [{ kind: 'acp' as const, acpProductId: 'github-copilot-cli' }, 'github-copilot-cli'],
+    [{ kind: 'acp' as const, acpProductId: 'antigravity-acp' }, 'antigravity-acp'],
+  ] as const;
+  for (const [binding, brand] of cases) {
+    const props = botAvatarRuntimeProps({ runtimeBinding: binding });
+    assert.equal(resolveBotChannelBadge(props)?.kind, 'engine');
+    const markup = renderToStaticMarkup(createElement(ExecutorIcon, {
+      kind: props.executorKind,
+      manifestId: props.runtimeManifestId,
+      brandTone: 'brand',
+      size: 16,
+    }));
+    assert.match(markup, /<svg/);
+    assert.match(markup, new RegExp(`data-runtime-brand="${brand}"`));
+    assert.doesNotMatch(markup, /llm-brand/);
+  }
+  const configured = {
+    kind: 'project' as const,
+    runtimeBinding: { kind: 'peer' as const },
+    modelPolicy: { mode: 'fixed', channelId: 'minimax' },
+  };
+  const peer = botAvatarRuntimeProps(configured);
+  assert.equal(resolveBotChannelBadge(peer), null);
+});
+
+test('workerStatus renders interrupted and awaiting_outcome tasks honestly as Interrupted with waiting tone', () => {
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  for (const state of ['interrupted', 'awaiting_outcome']) {
+    assert.deepEqual(status.workerStatus({ status: state }, zh), { text: '已中断', tone: 'waiting' });
+    assert.deepEqual(status.workerStatus({ status: state }, en), { text: 'Interrupted', tone: 'waiting' });
   }
 });

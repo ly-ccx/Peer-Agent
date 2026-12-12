@@ -1,5 +1,6 @@
-import { retiredModelConfigCode } from '@peer-agent/runtime-node/storage';
-import { resolveOpenCodeGoWire, resolveOpenCodeGoBaseUrl, GROK_SUBSCRIPTION_BASE_URL, GROK_SUBSCRIPTION_HEADERS } from '@peer-agent/runtime-node';
+import { isModelReasoningEffort, sortReasoningEfforts } from '@peer-agent/protocol';
+import { retiredModelConfigCode } from './host-runtime/storage.mjs';
+import { resolveOpenCodeGoWire, resolveOpenCodeGoBaseUrl, GROK_SUBSCRIPTION_BASE_URL, GROK_SUBSCRIPTION_HEADERS } from './host-runtime/index.mjs';
 import { randomUUID } from 'node:crypto';
 
 import { buildClaudeCliIdentityHeaders } from './provider-adapters/anthropic-cli-identity.mjs';
@@ -1376,7 +1377,30 @@ function endpointForWire(baseUrl, wire, { model, apiKey, stream = true } = {}) {
   return `${root}/chat/completions`;
 }
 
-function requiredHeadersFor({ wire, apiKey, accountId }) {
+/**
+ * Official Chat Completions rejects function tools plus reasoning effort for these
+ * families. The same Responses wire stays stable for every turn of the session.
+ * Keep this predicate aligned with `openai_official_requires_responses` in
+ * `crates/peer-runtime/src/model_config/channel.rs`.
+ */
+export function openaiOfficialRequiresResponses(model) {
+  const id = String(model || '').trim().toLowerCase().split('/').pop().trim();
+  if (!id) return false;
+  if (id.startsWith('gpt-6') || id.startsWith('codex-')) return true;
+  if (id.startsWith('o3-pro') || id.startsWith('o1-pro')) return true;
+  if (!id.startsWith('gpt-5')) return false;
+  return id.split('-').some((part) => part.startsWith('codex') || part.startsWith('pro'));
+}
+
+export function isOfficialOpenAiApi(baseUrl) {
+  try {
+    return new URL(String(baseUrl || '')).hostname.toLowerCase() === 'api.openai.com';
+  } catch {
+    return false;
+  }
+}
+
+function requiredHeadersFor({ wire, apiKey, accountId, baseUrl }) {
   if (wire === 'anthropic-messages') {
     return {
       'Content-Type': 'application/json',
@@ -1389,7 +1413,10 @@ function requiredHeadersFor({ wire, apiKey, accountId }) {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${apiKey}`,
   };
-  if (wire === 'openai-responses') headers['OpenAI-Beta'] = 'responses=experimental';
+  // Official /v1/responses is GA. The beta header stays on Codex and other gateways.
+  if (wire === 'openai-responses' && !isOfficialOpenAiApi(baseUrl)) {
+    headers['OpenAI-Beta'] = 'responses=experimental';
+  }
   if (accountId) headers['chatgpt-account-id'] = accountId;
   return headers;
 }
@@ -1407,11 +1434,25 @@ export function resolveChannel(config = {}) {
   if (!authRule) throw new Error(`unsupported_auth_method:${channelId}:${authMethod}`);
 
   const wireOverride = config.wireOverride || config.wire;
+  const configuredBase = authMethod === 'oauth_chatgpt'
+    ? CHATGPT_SUBSCRIPTION_BASE_URL
+    : authMethod === 'oauth_grok'
+      ? GROK_SUBSCRIPTION_BASE_URL
+      : (config.baseUrl || descriptor.defaults.baseUrl);
+  const modelId = config.model || descriptor.defaults.model;
   let wire;
   if (authMethod === 'oauth_chatgpt' || authMethod === 'oauth_grok') {
     wire = authRule.wire;
   } else if (isOpenCodeGo && !wireOverride) {
-    wire = resolveOpenCodeGoWire(config.model || descriptor.defaults.model);
+    wire = resolveOpenCodeGoWire(modelId);
+  } else if (
+    !wireOverride
+    && channelId === CHANNEL_IDS.OPENAI
+    && authMethod === 'api_key'
+    && isOfficialOpenAiApi(configuredBase)
+    && openaiOfficialRequiresResponses(modelId)
+  ) {
+    wire = 'openai-responses';
   } else {
     wire = wireOverride ?? authRule.wire ?? descriptor.defaultWire;
   }
@@ -1446,6 +1487,7 @@ export function resolveChannel(config = {}) {
       wire,
       apiKey,
       accountId,
+      baseUrl,
     }),
     descriptor.headers,
     isOpenCodeGo && wire === 'anthropic-messages' ? buildClaudeCliIdentityHeaders() : {},
@@ -1492,8 +1534,9 @@ export function resolveChannel(config = {}) {
       effortMap: reasoningEffortMap,
     };
     if (!fixedReasoningContractChannel) {
-      const mapLevels = ['off', 'low', 'medium', 'default', 'high', 'xhigh', 'max']
-        .filter((level) => Object.hasOwn(reasoningEffortMap, level));
+      const mapLevels = sortReasoningEfforts(
+        Object.keys(reasoningEffortMap).filter((level) => isModelReasoningEffort(level)),
+      );
       if (mapLevels.length > 0) {
         capabilities.reasoning.effortLevels = mapLevels;
         if (!mapLevels.includes(capabilities.reasoning.defaultEffort)) {

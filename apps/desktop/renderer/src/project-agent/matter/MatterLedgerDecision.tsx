@@ -5,6 +5,7 @@ import { PeerIcon } from '../../ui/icons';
 export function matterLedgerDecisions(activities: readonly MatterActivity[], pending?: MatterDecision | null) {
   const cards = new Map<string, { pending?: MatterDecision; asked?: MatterActivity; answered?: MatterActivity }>();
   for (const activity of activities) {
+    if (typeof activity.payload.gateId === 'string') continue;
     const id = activity.payload.requestId;
     if (typeof id !== 'string') continue;
     const card = cards.get(id) ?? {};

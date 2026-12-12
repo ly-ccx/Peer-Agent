@@ -1,5 +1,32 @@
+import type { MatterWaitLink } from './event-wait.ts';
+import type { DecisionGate, GateAnswer, GateQuestion, MatterAttention } from './decision-gate.ts';
 /** Rust Core project.matter.* v1, used by the trusted Desktop bridge. */
 export type MatterStatus = 'pending' | 'in_progress' | 'waiting' | 'delivered' | 'cancelled';
+export type MatterLifecycleState =
+  | 'queued'
+  | 'working'
+  | 'waiting_input'
+  | 'in_review'
+  | 'done'
+  | 'cancelled';
+export type MatterWaitingOn = 'parent_bot' | 'owner' | 'external';
+export type MatterArtifactPointer = {
+  kind: string;
+  relativePath: string;
+  sha256: string;
+  bytes: number;
+  version: number;
+  runId?: string;
+  createdAt: string;
+};
+export type MatterDiffSummary = {
+  diffStatus: string;
+  filesChanged: number;
+  insertions: number;
+  deletions: number;
+  truncated: boolean;
+  diffPath?: string;
+};
 export type MatterWaitInput = { reason: string; wakeSource?: string | null; externalRef?: string | null };
 export type MatterWaitState = MatterWaitInput & { since: string };
 export type MatterExternalLinkInput = {
@@ -58,7 +85,35 @@ export type MatterDeliverable = {
   reasonCode?: string | null;
 };
 export type MatterActions = Readonly<Record<'send' | 'comment' | 'answer' | 'export' | 'cancel' | 'reopen', boolean>>;
+export type MatterReviewPhase = 'submitting' | 'verifying' | 'awaiting_review' | 'reviewing'
+  | 'awaiting_confirmation' | 'needs_owner_decision' | 'revision_requested' | 'delivered' | 'review_failed';
+export type MatterCandidateReview = {
+  phase: MatterReviewPhase;
+  verification?: string | null;
+  leadSummary?: string;
+  reasonCode?: string | null;
+  replyMessageId?: string;
+  activitySeq?: number | null;
+};
+export type MatterCandidateReviewReceipt = {
+  matterId: string;
+  number: number;
+  title: string;
+  disposition: 'awaiting_confirmation' | 'needs_owner_decision' | 'review_failed';
+  verification?: string;
+  changedFileCount?: number;
+  reportBytes?: number;
+  leadSummary?: string;
+  reasonCode?: string;
+  decisionOptions?: readonly string[];
+  mainTreeDirty?: boolean;
+};
+
 export type MatterSummary = {
+  waitLinks?: readonly MatterWaitLink[];
+  openGate?: DecisionGate;
+  lastGate?: DecisionGate;
+  attention?: MatterAttention;
   matterId: string;
   number: number;
   title: string;
@@ -70,6 +125,85 @@ export type MatterSummary = {
   cancelReason: string | null;
   cancelSettling: boolean;
   lastEffectiveChangeAt: string;
+  /** Unresolved decision on the list row. Absent on older projections. */
+  pendingDecision?: boolean;
+  /** Runs recorded for this Matter. Absent means the row did not carry a count, which displays as not started. */
+  runCount?: number;
+  /** Newest run host status. Runs are listed newest first when the full run list is present. */
+  latestRunHostStatus?: string | null;
+  candidateReview?: MatterCandidateReview | null;
+  /** Derived by the host from the dossier, runs, and open collaboration events. */
+  lifecycleState?: MatterLifecycleState;
+  waitingOn?: MatterWaitingOn;
+  artifacts?: readonly MatterArtifactPointer[];
+  specArtifact?: MatterArtifactPointer;
+  latestReportArtifact?: MatterArtifactPointer;
+  latestDiffArtifact?: MatterArtifactPointer;
+  diffSummary?: MatterDiffSummary;
+  latestSeq?: number;
+};
+export type MatterReadArtifactParams = {
+  workspaceId: string;
+  matterId: string;
+  relativePath: string;
+  offset?: number;
+  maxBytes?: number;
+  version?: 1;
+};
+export type MatterEventsParams = {
+  workspaceId: string;
+  matterId: string;
+  afterSeq?: number;
+  limit?: number;
+  version?: 1;
+};
+export type MatterRequestRevisionParams = {
+  workspaceId: string;
+  matterId: string;
+  expectedRevision: number;
+  body: string;
+  mustFix?: readonly string[];
+  operationId: string;
+  version?: 1;
+};
+export type MatterArtifactRead = {
+  matterId: string;
+  relativePath: string;
+  offset: number;
+  totalBytes: number;
+  sha256?: string | null;
+  text?: string | null;
+  truncated: boolean;
+};
+export type MatterCollaborationEvent = {
+  seq: number;
+  eventId: string;
+  kind: string;
+  authorRole: string;
+  authorId?: string | null;
+  runId?: string | null;
+  replyTo?: string | null;
+  blocking?: boolean;
+  body: string;
+  payload?: Record<string, unknown>;
+  artifactPath?: string | null;
+  artifactSha256?: string | null;
+  createdAt: string;
+};
+export type MatterEventsRead = {
+  matterId: string;
+  latestSeq: number;
+  lifecycleState?: MatterLifecycleState | null;
+  events: readonly MatterCollaborationEvent[];
+};
+export type MatterRevisionReceipt = {
+  deduped: boolean;
+  matterId: string;
+  eventId?: string;
+  seq?: number;
+  lifecycleState?: MatterLifecycleState | null;
+  waitingOn?: MatterWaitingOn | null;
+  revision: number;
 };
 export type MatterDecisionDraft = {
   context: string;
@@ -117,7 +251,32 @@ export type WorkerEvent =
   | { readonly kind: 'text'; readonly preview: string }
   | { readonly kind: 'tool'; readonly stepId: string; readonly name: string; readonly state: 'running' | 'completed' | 'failed' }
   | { readonly kind: 'approval'; readonly approvalId: string };
-export type MatterRun = {
+export type MatterFailureStage = 'preflight' | 'launch' | 'execution' | 'verification' | 'cancelled' | 'outcome_unknown';
+export type MatterWorkerDenial = {
+  readonly denialReasonCode: string;
+  readonly deniedTool: string;
+};
+export type MatterRunFailure = {
+  readonly workerDenial?: MatterWorkerDenial;
+  readonly failureStage?: MatterFailureStage;
+  readonly failureCode?: string | null;
+  readonly failureReasonCode?: string;
+  readonly deliveryReasonCode?: string;
+  readonly deliveryReportBytes?: number;
+  readonly failureSummary?: string;
+  readonly failureDetail?: string;
+};
+export type MatterRunFailureReceipt = MatterRunFailure & {
+  readonly matterId: string;
+  readonly number: number;
+  readonly title: string;
+  readonly transition: 'failed' | 'blocked' | 'outcome_unknown';
+};
+
+export type MatterRun = MatterRunFailure & {
+  readonly engine?: string;
+  readonly model?: string;
+  readonly effort?: string;
   readonly runtimeIdentity?: import('./project.ts').RuntimeFrozenIdentity;
   readonly attemptId?: string;
   readonly workerEvents?: readonly WorkerEvent[];
@@ -187,6 +346,8 @@ interface MatterRequests {
   create: Write & { brief: MatterBrief };
   update: Write & Target & CAS & { patch: Patch };
   comment: Write & Target & { body: string };
+  ask_gate: Write & Target & { version: 1; revision: number; contextMd: string; questions: readonly GateQuestion[] };
+  answer_gate: Write & Target & { version: 1; gateId: string; expectedVersion: number; expectedMatterVersion: number; answers: readonly GateAnswer[] };
   answer_decision: Write & Target & CAS & { answer: Answer };
   reopen: Write & Target & CAS & { reason: string };
   cancel: Write & Target & CAS & { reason: string };
@@ -205,12 +366,21 @@ interface MatterRequests {
   claim_session: Write & { claim: { sessionId: string } & ({ brief: MatterBrief } | (Target & Pick<CAS, 'revision'>)) };
   export_markdown: Scope & Target;
   resolve_deliverable: Scope & Target & { deliverableId: string };
+  read_artifact: MatterReadArtifactParams;
+  events: MatterEventsParams;
+  request_revision: MatterRequestRevisionParams;
 }
+type GateReceipt = Receipt & { gate: DecisionGate; operationId: string; replayed: boolean };
 type ReadResults = {
+  ask_gate: GateReceipt;
+  answer_gate: GateReceipt;
   list: MatterList;
   get: MatterDetail;
   export_markdown: Target & { markdown: string };
   resolve_deliverable: { deliverable: MatterDeliverable; path?: string; text?: string; dataUrl?: string; url?: string };
+  read_artifact: MatterArtifactRead;
+  events: MatterEventsRead;
+  request_revision: MatterRevisionReceipt;
   close_preview: Target & CAS & { closingBlockers: readonly MatterClosingBlocker[] };
   handoff_runtime_preview: Target & Pick<CAS, 'revision'> & {
     previewToken: string;
@@ -219,7 +389,7 @@ type ReadResults = {
   };
   handoff_runtime: Receipt & { runId: string; attemptId: string; handoffPackBytes: number; run: MatterRun };
 };
-type MatterFailure = { ok: false; code: string; revision?: number; briefRevision?: number; closingBlockers?: readonly MatterClosingBlocker[] };
+type MatterFailure = { ok: false; details?: { gateId?: string; currentVersion?: number; currentMatterVersion?: number; status?: string }; code: string; revision?: number; briefRevision?: number; closingBlockers?: readonly MatterClosingBlocker[] };
 export type MatterResult<K extends keyof MatterRequests> = MatterFailure
   | ({ ok: true; version: 1 } & (K extends keyof ReadResults ? ReadResults[K] : Receipt));
 export type ProjectMatterRpc = <K extends keyof MatterRequests>(

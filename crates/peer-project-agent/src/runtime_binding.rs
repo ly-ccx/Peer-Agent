@@ -1,14 +1,16 @@
 //! Direct-turn snapshots are written before cognition and recovered by the
 //! original turn identity. The profile only selects future attempts.
 use crate::{BotProfile, ProjectError};
-use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
+use peer_protocol::runtime_harness::{
+    LockedConversationRuntime, RuntimeFrozenIdentity, RuntimeKind,
+};
 use peer_runtime::model::NativeModel;
 use peer_store::{
     StoreError,
     usage_accounts::{AccountGeneration, UsageAccounts},
 };
-use serde_json::json;
-use std::path::Path;
+use serde_json::{Value, json};
+use std::{collections::HashSet, path::Path};
 
 use peer_protocol::runtime_harness::RuntimeBinding;
 use peer_runtime::manifest::{FrozenRuntimeInstance, InstanceStoreError, RuntimeInstanceStore};
@@ -238,10 +240,105 @@ pub(crate) fn direct_conversation_owned(
             })
 }
 
-pub(crate) fn check_conversation_override(
+pub(crate) fn matter_conversation_owned(profile: &BotProfile, id: &str, metadata: &Value) -> bool {
+    metadata["id"] == id
+        && metadata["role"] == "matter_thread"
+        && metadata["mode"] == "project_agent"
+        && metadata["workspaceId"] == profile.workspace_id
+        && profile
+            .agent_conversation_id
+            .as_deref()
+            .is_some_and(|root| metadata["parentConversationId"] == root)
+}
+
+pub(crate) fn external_conversation_owned(
+    profile: &BotProfile,
+    id: &str,
+    metadata: &Value,
+) -> bool {
+    direct_conversation_owned(profile, id, metadata)
+        || matter_conversation_owned(profile, id, metadata)
+}
+
+const ACTIVE_DIRECT_HANDOFF_LIMIT: usize = 32;
+
+/// The Bot's current direct thread. Prefer a stored active id when that
+/// conversation is still owned, otherwise the immutable root, then follow
+/// `handoffDestinationId` to the newest live tail.
+pub(crate) fn resolve_active_direct_conversation_id(
+    profile: &BotProfile,
+    mut read_metadata: impl FnMut(&str) -> Option<Value>,
+) -> Option<String> {
+    let owned = |id: &str, meta: &Value| {
+        crate::is_valid_workspace_id(id) && direct_conversation_owned(profile, id, meta)
+    };
+    let mut current = None;
+    if let Some(id) = profile
+        .active_conversation_id
+        .as_deref()
+        .filter(|id| crate::is_valid_workspace_id(id))
+        && let Some(meta) = read_metadata(id)
+        && owned(id, &meta)
+    {
+        current = Some(id.to_owned());
+    }
+    if current.is_none() {
+        let id = profile.agent_conversation_id.as_deref()?;
+        let meta = read_metadata(id)?;
+        if !owned(id, &meta) {
+            return None;
+        }
+        current = Some(id.to_owned());
+    }
+    let mut current = current?;
+    let mut visited = HashSet::from([current.clone()]);
+    for _ in 0..ACTIVE_DIRECT_HANDOFF_LIMIT {
+        let Some(meta) = read_metadata(&current) else {
+            break;
+        };
+        let Some(next) = meta["handoffDestinationId"]
+            .as_str()
+            .filter(|id| crate::is_valid_workspace_id(id))
+        else {
+            break;
+        };
+        if !visited.insert(next.to_owned()) {
+            break;
+        }
+        let Some(next_meta) = read_metadata(next) else {
+            break;
+        };
+        if !owned(next, &next_meta) {
+            break;
+        }
+        current = next.to_owned();
+    }
+    Some(current)
+}
+
+/// Fill the projected active id when the resolved thread is not the root, or
+/// when a stored pointer no longer matches the resolved tail.
+pub(crate) fn assign_resolved_active_conversation(
+    profile: &mut BotProfile,
+    resolved: Option<&str>,
+) {
+    let Some(resolved) = resolved.filter(|id| crate::is_valid_workspace_id(id)) else {
+        return;
+    };
+    let differs_from_root = profile.agent_conversation_id.as_deref() != Some(resolved);
+    let stored_differs = profile
+        .active_conversation_id
+        .as_deref()
+        .is_some_and(|id| id != resolved);
+    if differs_from_root || stored_differs {
+        profile.active_conversation_id = Some(resolved.to_owned());
+    }
+}
+
+pub(crate) fn same_runtime_target(
     locked: &peer_protocol::runtime_harness::LockedConversationRuntime,
     requested: &RuntimeBinding,
-) -> Result<(), ProjectError> {
+) -> bool {
     let requested_id = requested
         .instance_id
         .as_deref()
@@ -251,24 +348,12 @@ pub(crate) fn check_conversation_override(
             RuntimeKind::ClaudeCode => "claude-code-default",
             _ => "",
         });
-    if requested.kind == locked.kind
+    requested.kind == locked.kind
         && requested_id == locked.instance_id
         && requested
             .acp_product_id
             .as_ref()
             .is_none_or(|id| id == &locked.manifest_id)
-    {
-        return Ok(());
-    }
-    Err(ProjectError::new(
-        "CONVERSATION_RUNTIME_LOCKED",
-        json!({
-            "lockedInstanceId": locked.instance_id,
-            "lockedKind": locked.kind,
-            "recovery": "project.conversation.handoff.preview",
-        })
-        .to_string(),
-    ))
 }
 
 impl DirectRuntimeSelection {
@@ -298,7 +383,7 @@ impl DirectRuntimeSelection {
     }
 
     pub(crate) fn persist_discovered(self, home: &Path) -> Result<Self, ProjectError> {
-        if self.instance.kind() == RuntimeKind::Peer || self.binding.instance_id.is_some() {
+        if self.instance.kind() == RuntimeKind::Peer {
             return Ok(self);
         }
         let store = RuntimeInstanceStore::new(home);
@@ -391,6 +476,211 @@ impl DirectRuntimeSelection {
         }
         Ok(current)
     }
+
+    pub(crate) fn resolve_or_discovered(
+        home: &Path,
+        requested: &RuntimeBinding,
+    ) -> Result<Self, ProjectError> {
+        match Self::resolve(home, Some(requested), None, true) {
+            Ok(selection) => Ok(selection),
+            Err(error) if error.code == "RUNTIME_INSTANCE_NOT_FOUND" => {
+                let store = RuntimeInstanceStore::new(home);
+                let snapshot = store.list().map_err(|err| ProjectError::code(err.code))?;
+                let target_manifest = match requested.kind {
+                    RuntimeKind::Peer => Some("peer"),
+                    RuntimeKind::Codex => Some("codex"),
+                    RuntimeKind::ClaudeCode => Some("claude_code"),
+                    RuntimeKind::Acp => requested.acp_product_id.as_deref(),
+                };
+                let Some(instance) = peer_runtime::harness::discovered_instances(&snapshot)
+                    .into_iter()
+                    .find(|row| {
+                        row.settings.enabled
+                            && requested
+                                .instance_id
+                                .as_deref()
+                                .is_none_or(|id| row.settings.instance_id == id)
+                            && target_manifest.is_none_or(|id| row.settings.manifest_id == id)
+                    })
+                else {
+                    return Err(ProjectError::code(error.code));
+                };
+                let frozen = FrozenRuntimeInstance {
+                    revision: snapshot.revision,
+                    instance,
+                };
+                if frozen.kind() != requested.kind {
+                    return Err(ProjectError::code("runtime_instance_manifest_mismatch"));
+                }
+                let binding = RuntimeBinding {
+                    kind: frozen.kind(),
+                    instance_id: Some(frozen.instance.settings.instance_id.clone()),
+                    acp_product_id: (frozen.kind() == RuntimeKind::Acp)
+                        .then(|| frozen.manifest().id.clone()),
+                    model: requested.model.clone(),
+                    effort: requested.effort.clone(),
+                    ..Default::default()
+                };
+                binding.validate().map_err(ProjectError::code)?;
+                Ok(Self {
+                    binding,
+                    instance: frozen,
+                })
+            }
+            Err(error) => Err(ProjectError::code(error.code)),
+        }
+    }
+
+    /// Resolve a remembered conversation runtime, adopting fingerprint updates
+    /// or discovered presets seamlessly. Native session isolation handles fresh
+    /// sessions when the fingerprint changes.
+    pub(crate) fn resolve_locked_turn(
+        home: &Path,
+        workspace_path: &Path,
+        locked: &LockedConversationRuntime,
+        preference: Option<&RuntimeBinding>,
+    ) -> Result<ResolvedLockedTurn, ProjectError> {
+        match Self::for_locked(home, workspace_path, locked, preference) {
+            Ok(selection) => Ok(ResolvedLockedTurn {
+                selection,
+                refreshed: None,
+            }),
+            Err(error) if adoptable_lock_detail(&error) => {
+                let Some(selection) = Self::load_replacement(home, locked, preference)? else {
+                    return Err(error);
+                };
+                let selection = selection.persist_discovered(home)?;
+                let refreshed = selection.refreshed_lock(locked, workspace_path);
+                Ok(ResolvedLockedTurn {
+                    selection,
+                    refreshed: Some(refreshed),
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn project_locked(
+        home: &Path,
+        workspace_path: &Path,
+        locked: &LockedConversationRuntime,
+    ) -> Result<LockProjection, ProjectError> {
+        match Self::for_locked(home, workspace_path, locked, None) {
+            Ok(_) => Ok(LockProjection::Ready),
+            Err(error)
+                if adoptable_lock_detail(&error)
+                    && Self::load_replacement(home, locked, None)?.is_some() =>
+            {
+                Ok(LockProjection::Ready)
+            }
+            Err(error) => Ok(LockProjection::Unavailable {
+                detail: error.detail,
+            }),
+        }
+    }
+
+    fn refreshed_lock(
+        &self,
+        locked: &LockedConversationRuntime,
+        workspace_path: &Path,
+    ) -> LockedConversationRuntime {
+        let mut next = self.conversation_lock(workspace_path, locked.locked_at.clone());
+        next.handoff_origin = locked.handoff_origin.clone();
+        next
+    }
+
+    fn load_replacement(
+        home: &Path,
+        locked: &LockedConversationRuntime,
+        preference: Option<&RuntimeBinding>,
+    ) -> Result<Option<Self>, ProjectError> {
+        let model = preference.and_then(|binding| binding.model.clone());
+        let effort = preference.and_then(|binding| binding.effort.clone());
+        match Self::explicit(home, &locked.instance_id, model.clone(), effort.clone()) {
+            Ok(selection) => Ok(same_lock_target(&selection, locked).then_some(selection)),
+            Err(error) if error.code == "RUNTIME_INSTANCE_NOT_FOUND" => {
+                Self::from_discovered(home, locked, model, effort)
+            }
+            Err(error) if error.code == "RUNTIME_INSTANCE_DISABLED" => Ok(None),
+            Err(error) => Err(ProjectError::code(error.code)),
+        }
+    }
+
+    fn from_discovered(
+        home: &Path,
+        locked: &LockedConversationRuntime,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<Option<Self>, ProjectError> {
+        let store = RuntimeInstanceStore::new(home);
+        let snapshot = store
+            .list()
+            .map_err(|error| ProjectError::code(error.code))?;
+        let Some(instance) = peer_runtime::harness::discovered_instances(&snapshot)
+            .into_iter()
+            .find(|row| {
+                row.settings.enabled
+                    && row.settings.instance_id == locked.instance_id
+                    && row.settings.manifest_id == locked.manifest_id
+            })
+        else {
+            return Ok(None);
+        };
+        let frozen = FrozenRuntimeInstance {
+            revision: snapshot.revision,
+            instance,
+        };
+        if frozen.kind() != locked.kind {
+            return Ok(None);
+        }
+        let binding = RuntimeBinding {
+            kind: frozen.kind(),
+            instance_id: Some(locked.instance_id.clone()),
+            acp_product_id: (frozen.kind() == RuntimeKind::Acp).then(|| locked.manifest_id.clone()),
+            model,
+            effort,
+            ..Default::default()
+        };
+        binding.validate().map_err(ProjectError::code)?;
+        Ok(Some(Self {
+            binding,
+            instance: frozen,
+        }))
+    }
+}
+
+pub(crate) struct ResolvedLockedTurn {
+    pub selection: DirectRuntimeSelection,
+    pub refreshed: Option<LockedConversationRuntime>,
+}
+
+pub(crate) enum LockProjection {
+    Ready,
+    Unavailable { detail: String },
+}
+
+pub(crate) fn unavailable_static(error: &ProjectError) -> &'static str {
+    match error.detail.as_str() {
+        "RUNTIME_INSTANCE_NOT_FOUND" => "RUNTIME_INSTANCE_NOT_FOUND",
+        "RUNTIME_INSTANCE_DISABLED" => "RUNTIME_INSTANCE_DISABLED",
+        "runtime_account_generation_changed" => "runtime_account_generation_changed",
+        _ => error.code,
+    }
+}
+
+fn adoptable_lock_detail(error: &ProjectError) -> bool {
+    matches!(
+        error.detail.as_str(),
+        "RUNTIME_INSTANCE_NOT_FOUND" | "runtime_account_generation_changed"
+    )
+}
+
+fn same_lock_target(
+    selection: &DirectRuntimeSelection,
+    locked: &LockedConversationRuntime,
+) -> bool {
+    selection.instance.kind() == locked.kind
+        && selection.instance.manifest().id == locked.manifest_id
 }
 
 pub(crate) fn instance_account_fingerprint(
@@ -451,15 +741,437 @@ pub(crate) fn first_handoff_context(
         .map_err(ProjectError::code)
 }
 
-pub(crate) fn external_direct_prompt(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalResumeMode {
+    DispatchSession,
+    CompletedUuidSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalDirectTurnContext {
+    pub resume_session_id: Option<String>,
+    pub prompt: String,
+    pub fallback_bridge_prompt: Option<String>,
+}
+
+fn sanitize_bridge_field(text: &str) -> String {
+    text.replace("[/Previous conversation context]", "[/Previous context]")
+}
+
+pub(crate) fn format_silent_context_bridge(
+    pack: &peer_protocol::runtime_harness::ContextHandoffPack,
+) -> String {
+    const HEADER: &str = "[Previous conversation context in this thread — read-only summary, no credentials or prior approvals carried]";
+    const FOOTER: &str = "[/Previous conversation context]";
+    let mut sections = Vec::new();
+    let goal = sanitize_bridge_field(pack.current_goal.trim());
+    if !goal.is_empty() {
+        sections.push(format!("Current goal: {goal}"));
+    }
+    if !pack.decisions.is_empty() {
+        let items = pack
+            .decisions
+            .iter()
+            .map(|item| format!("- {}", sanitize_bridge_field(item.trim())))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("Decisions:\n{items}"));
+    }
+    if !pack.touched_files.is_empty() {
+        let items = pack
+            .touched_files
+            .iter()
+            .map(|file| format!("- {}", sanitize_bridge_field(file.trim())))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("Files:\n{items}"));
+    }
+    if !pack.open_questions.is_empty() {
+        let items = pack
+            .open_questions
+            .iter()
+            .map(|item| format!("- {}", sanitize_bridge_field(item.trim())))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("Open questions:\n{items}"));
+    }
+    let recent = sanitize_bridge_field(pack.recent_turns_summary.trim());
+    if !recent.is_empty() {
+        sections.push(format!("Recent turns:\n{recent}"));
+    }
+    let body = sections.join("\n");
+    let max_body = peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES
+        .saturating_sub(HEADER.len() + FOOTER.len() + 2);
+    let clipped_body = if body.len() <= max_body {
+        body
+    } else {
+        let mut end = max_body;
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        body[..end].trim_end().to_owned()
+    };
+    format!("{HEADER}\n{clipped_body}\n{FOOTER}")
+}
+
+/// Resolve strict native session continuity and build a silent sanitized context
+/// bridge whenever an external engine opens a fresh native session in a thread
+/// that already has readable prior history.
+pub(crate) fn prepare_external_direct_turn(
     store: &peer_store::ConversationStore,
+    workspace_path: &Path,
     conversation: &str,
     input: &crate::ProjectInput,
-) -> Result<String, ProjectError> {
-    Ok(
-        match first_handoff_context(store, conversation, Some(input))? {
-            Some(context) => format!("{context}\n\n{}", input.text),
-            None => input.text.clone(),
+    target_manifest_id: &str,
+    same_instance: impl Fn(&RuntimeFrozenIdentity) -> bool,
+    mode: ExternalResumeMode,
+) -> Result<ExternalDirectTurnContext, ProjectError> {
+    let current_anchor = format!("input-{}", input.input_id);
+    let current_digest =
+        crate::sha256_json(&json!({"kind":"user","anchors":[current_anchor],"events":[]}));
+    let target_lock_fp = input
+        .locked_runtime
+        .as_ref()
+        .map(|lock| lock.account_scope_fingerprint.as_str());
+
+    #[derive(Default)]
+    struct FoldState {
+        resume_session_id: Option<String>,
+        facts: crate::host::conversation_runtime::HandoffFacts,
+        last_source: Option<(String, Option<RuntimeKind>)>,
+        turn_lock_matches: bool,
+    }
+
+    let (state, _) = store.fold_committed(
+        conversation,
+        || FoldState {
+            turn_lock_matches: true,
+            ..FoldState::default()
         },
-    )
+        |state, row, _| {
+            if row["kind"] == peer_protocol::CONTEXT_BOUNDARY_KIND {
+                state.resume_session_id = None;
+                state.facts = Default::default();
+                state.last_source = None;
+                state.turn_lock_matches = true;
+                return Ok(());
+            }
+            if row["inputId"].as_str() == Some(input.input_id.as_str())
+                || row["id"].as_str() == Some(current_anchor.as_str())
+                || row["directIntakeDigest"].as_str() == Some(current_digest.as_str())
+                || row["replyTo"].as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str() == Some(current_anchor.as_str()))
+                })
+            {
+                return Ok(());
+            }
+
+            state.facts.observe(&row);
+
+            if let Some(locked) = row
+                .get("lockedRuntime")
+                .and_then(|v| serde_json::from_value::<LockedConversationRuntime>(v.clone()).ok())
+            {
+                state.last_source = Some((locked.instance_id.clone(), Some(locked.kind)));
+                if row["kind"] == "user_input"
+                    && let Some(target_fp) = target_lock_fp
+                {
+                    state.turn_lock_matches = locked.account_scope_fingerprint == target_fp;
+                    if !state.turn_lock_matches {
+                        state.resume_session_id = None;
+                    }
+                }
+            }
+
+            let identity = row
+                .get("runtimeIdentity")
+                .or_else(|| row["meta"].get("runtimeIdentity"))
+                .and_then(|v| serde_json::from_value::<RuntimeFrozenIdentity>(v.clone()).ok());
+            if let Some(ref id) = identity {
+                let source_id = match id.runtime_instance_id.as_str() {
+                    "local:peer" => "peer-builtin",
+                    "local:codex" => "codex-default",
+                    "local:claude" => "claude-code-default",
+                    other => other,
+                };
+                state.last_source = Some((source_id.to_owned(), Some(id.run_runtime_kind)));
+            }
+
+            let matches_target = |id: &RuntimeFrozenIdentity| {
+                same_instance(id)
+                    && id
+                        .manifest_id
+                        .as_deref()
+                        .is_none_or(|manifest| manifest == target_manifest_id)
+            };
+
+            let phase = row["runtimeProtocol"]["phase"].as_str();
+            if matches!(phase, Some("dispatch" | "terminal")) {
+                if state.turn_lock_matches && identity.as_ref().is_some_and(matches_target) {
+                    match mode {
+                        ExternalResumeMode::DispatchSession => {
+                            if phase == Some("dispatch")
+                                && let Some(session) = row["runtimeProtocol"]["sessionId"]
+                                    .as_str()
+                                    .or_else(|| row["runtimeProtocol"]["threadId"].as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                            {
+                                state.resume_session_id = Some(session.to_owned());
+                            }
+                        }
+                        ExternalResumeMode::CompletedUuidSession => {
+                            if phase == Some("dispatch") {
+                                state.resume_session_id = None;
+                            } else if phase == Some("terminal") {
+                                state.resume_session_id =
+                                    if row["runtimeProtocol"]["status"] == "completed" {
+                                        row["runtimeProtocol"]["sessionId"]
+                                            .as_str()
+                                            .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+                                            .map(str::to_owned)
+                                    } else {
+                                        None
+                                    };
+                            }
+                        }
+                    }
+                } else {
+                    state.resume_session_id = None;
+                }
+            } else if (row["kind"] == "agent_reply"
+                || row["kind"] == "agent_turn"
+                || row["directIntakeDigest"].is_string())
+                && (!state.turn_lock_matches || !identity.as_ref().is_some_and(matches_target))
+            {
+                state.resume_session_id = None;
+            }
+            Ok(())
+        },
+    )?;
+
+    if let Some(context) = first_handoff_context(store, conversation, Some(input))? {
+        return Ok(ExternalDirectTurnContext {
+            resume_session_id: state.resume_session_id,
+            prompt: format!("{context}\n\n{}", input.text),
+            fallback_bridge_prompt: None,
+        });
+    }
+
+    let bridged_prompt =
+        build_silent_bridge_prompt(workspace_path, state.facts, state.last_source, &input.text);
+
+    if state.resume_session_id.is_some() {
+        return Ok(ExternalDirectTurnContext {
+            resume_session_id: state.resume_session_id,
+            prompt: input.text.clone(),
+            fallback_bridge_prompt: bridged_prompt,
+        });
+    }
+
+    Ok(ExternalDirectTurnContext {
+        resume_session_id: None,
+        prompt: bridged_prompt.unwrap_or_else(|| input.text.clone()),
+        fallback_bridge_prompt: None,
+    })
+}
+
+pub(crate) fn build_silent_bridge_prompt(
+    workspace_path: &Path,
+    facts: crate::host::conversation_runtime::HandoffFacts,
+    last_source: Option<(String, Option<RuntimeKind>)>,
+    user_text: &str,
+) -> Option<String> {
+    let goal = if !facts.goal.trim().is_empty() {
+        facts.goal
+    } else if !facts.recent.is_empty() {
+        "[prior goal unavailable]".to_owned()
+    } else {
+        String::new()
+    };
+    if goal.is_empty() {
+        return None;
+    }
+
+    let (source_instance_id, source_kind) =
+        last_source.unwrap_or_else(|| ("peer-builtin".into(), Some(RuntimeKind::Peer)));
+    let file_revisions =
+        crate::host::conversation_runtime::handoff_file_revisions(workspace_path, &facts.files);
+    let draft_pack = peer_protocol::runtime_harness::ContextHandoffPack {
+        pack_version: peer_runtime::context_handoff::PACK_VERSION,
+        source_runtime_instance_id: source_instance_id,
+        source_runtime_kind: source_kind,
+        source_attempt_id: None,
+        matter_id: None,
+        current_goal: goal,
+        decisions: facts.decisions,
+        touched_files: file_revisions.keys().cloned().collect(),
+        file_revisions,
+        recent_turns_summary: facts.recent.into_iter().collect::<Vec<_>>().join("\n"),
+        open_questions: facts.questions,
+        source_links: Vec::new(),
+    };
+    peer_runtime::context_handoff::build_context_handoff(draft_pack)
+        .ok()
+        .map(|pack| {
+            let mut bridge = format_silent_context_bridge(&pack);
+            if !user_text.is_empty() {
+                bridge.push_str("\n\n");
+                bridge.push_str(user_text);
+            }
+            bridge
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ProjectInput;
+
+    #[test]
+    fn prepare_external_direct_turn_builds_sanitized_fallback_bridge_even_when_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let store = peer_store::ConversationStore::new(dir.path());
+        let conv = "conv-resume-fallback";
+        let at = "2026-12-10T00:00:00.000Z";
+        store
+            .create_project_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some(conv),
+                    title: "Resume Fallback",
+                    workspace_id: "ws-resume-fallback",
+                    workspace_path: None,
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "chat",
+                    created_at: at,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let identity = RuntimeFrozenIdentity {
+            run_runtime_kind: RuntimeKind::ClaudeCode,
+            runtime_instance_id: "local:claude".into(),
+            manifest_id: Some("claude_code".into()),
+            instance_config_fingerprint: Some("fp-1".into()),
+            model: Some("claude-sonnet-4-5".into()),
+            effort: None,
+            profile_revision: None,
+            model_provider_id: None,
+            account_scope: None,
+            account_usage_revision: None,
+            worktree_id: None,
+            run_id: "turn-prev".into(),
+            turn_id: "turn-prev".into(),
+            attempt_id: "turn-prev".into(),
+        };
+        store
+            .append_message_idempotent(
+                conv,
+                &json!({
+                    "id": "input-prev",
+                    "role": "user",
+                    "kind": "user_input",
+                    "inputId": "prev",
+                    "content": "Check auth config with token sk-proj-secret1234567890abcdef1234567890",
+                    "createdAt": at,
+                }),
+                at,
+                None,
+            )
+            .unwrap();
+        store
+            .append_message_idempotent(
+                conv,
+                &json!({
+                    "id": "reply-prev",
+                    "role": "assistant",
+                    "kind": "agent_reply",
+                    "content": "Decision: keep workspace config local and never commit secrets.",
+                    "runtimeIdentity": identity,
+                    "createdAt": at,
+                }),
+                at,
+                None,
+            )
+            .unwrap();
+        store
+            .append_message_idempotent(
+                conv,
+                &json!({
+                    "id": "dispatch-prev",
+                    "role": "assistant",
+                    "kind": "direct_tool_step",
+                    "content": "",
+                    "turnId": "turn-prev",
+                    "runtimeIdentity": identity,
+                    "runtimeProtocol": {
+                        "phase": "dispatch",
+                        "status": "dispatched",
+                        "sessionId": "claude-sess-prev",
+                    },
+                    "createdAt": at,
+                }),
+                at,
+                None,
+            )
+            .unwrap();
+
+        let input = ProjectInput {
+            input_id: "next-1".into(),
+            runtime_override: None,
+            locked_runtime: None,
+            workspace_id: "ws-resume-fallback".into(),
+            thread_target: crate::matter::ConversationThreadTarget::MainChat,
+            memory_proposal_epoch: None,
+            memory_source_origin: Default::default(),
+            surface: "test".into(),
+            text: "Continue from where we left off.".into(),
+            anchor_refs: Vec::new(),
+            quote_refs: Vec::new(),
+            task_refs: Vec::new(),
+            attachment_refs: Vec::new(),
+            attachments: None,
+            resource_feedback: None,
+            created_at: at.into(),
+            memory_source_admission: None,
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        };
+        let prepared = prepare_external_direct_turn(
+            &store,
+            ws.path(),
+            conv,
+            &input,
+            "claude_code",
+            |id| id.runtime_instance_id == "local:claude",
+            ExternalResumeMode::DispatchSession,
+        )
+        .unwrap();
+
+        assert_eq!(
+            prepared.resume_session_id.as_deref(),
+            Some("claude-sess-prev")
+        );
+        assert_eq!(prepared.prompt, input.text);
+        let fallback = prepared
+            .fallback_bridge_prompt
+            .as_deref()
+            .expect("fallback silent context bridge should be built when resuming");
+        assert!(fallback.contains("[Previous conversation context"));
+        assert!(fallback.contains("[/Previous conversation context]"));
+        assert!(fallback.contains(&input.text));
+        assert!(
+            !fallback.contains("sk-proj-secret1234567890abcdef1234567890"),
+            "fallback bridge must not leak API secrets: {fallback}"
+        );
+        assert!(
+            fallback.len()
+                <= peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES + input.text.len() + 64
+        );
+    }
 }

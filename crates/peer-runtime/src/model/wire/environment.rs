@@ -19,7 +19,7 @@ pub(super) fn encode(input: &WireInput<'_>) -> Result<Value, ModelError> {
         body["reasoning_effort"] = json!(input.options.effort);
     }
     if let Some(limit) = token_limit(input.options.max_output_tokens) {
-        body["max_tokens"] = token_json(limit);
+        assign_chat_token_limit(&mut body, input.model, limit);
     }
     check_limit(&body)?;
     Ok(body)

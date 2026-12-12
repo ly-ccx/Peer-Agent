@@ -1,5 +1,5 @@
-import { executorKindFromRuntime } from './ExecutorIcon';
 import { memo, type ReactNode } from 'react';
+import { useBotAvatarRuntime } from './botChannelCatalog';
 import { isGlobalBotProfile, type BotListItem } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { BotAvatar } from './BotAvatar';
@@ -7,6 +7,8 @@ import { BotAttentionBadge } from './BotAttentionBadge';
 import { PeerIcon } from '../ui/icons';
 import { SidebarSubtaskDisclosure, type SidebarSubtaskActivity } from './SidebarSubtaskDisclosure';
 import { botAvatarMood, type BotAvatarMood } from './state/botAvatarState';
+import { matterFailureCopy } from './state/matterFailurePresentation';
+import { stripPreviewMarkdown } from './workspace/rosterPreviewFormat';
 
 interface BotRowProps {
   readonly item: BotListItem;
@@ -40,13 +42,22 @@ export const BotRow = memo(function BotRow({
   onToggleExpand,
 }: BotRowProps) {
   const global = isGlobalBotProfile(item.profile);
+  const runtime = useBotAvatarRuntime(item.profile, item.activeRuntimeBinding);
   const name = item.profile.displayName;
   const activeCount = item.state.running;
   const isZh = i18n.locale.startsWith('zh');
   const hasDisclosure = Boolean(subtasks && onToggleExpand);
+  const card = item.lastPreviewCard;
+  const cardPreview = card?.kind === 'matter_run_failure'
+    ? i18n.t('projectAgent.matterFailure.sidebarRun', {
+        title: matterFailureCopy(i18n, card, card.transition).title,
+        number: card.number,
+        matterTitle: card.title,
+      }).trim()
+    : card?.kind === 'matter_delivery' ? i18n.t('projectAgent.matterFailure.sidebarDelivery') : '';
   const preview = activeCount > 0
     ? (isZh ? `${activeCount} 个工作中` : `${activeCount} working`)
-    : item.preview.trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
+    : cardPreview || stripPreviewMarkdown(item.preview).trim() || i18n.t(global ? 'globalBot.identity' : 'projectAgent.list.noPreview');
 
   return (
     <div
@@ -59,7 +70,7 @@ export const BotRow = memo(function BotRow({
       onClick={() => onOpen(item.workspaceId)}
     >
       <span className="bot-row-avatar-wrap">
-        <BotAvatar executorKind={executorKindFromRuntime(item.profile.runtimeBinding?.kind, item.profile.runtimeBinding?.acpProductId)} avatar={item.profile.avatar} label={name} workspaceId={item.workspaceId} animate mood={avatarMood ?? botAvatarMood(item.state)} />
+        <BotAvatar {...runtime} avatar={item.profile.avatar} label={name} workspaceId={item.workspaceId} animate mood={avatarMood ?? botAvatarMood(item.state)} />
         {presence}
       </span>
       <span className="bot-row-copy">

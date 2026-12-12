@@ -141,9 +141,16 @@ test('legacy Bot tabs map to the matching four-tab destination', () => {
 });
 
 test('宽窗口推开对话，窄窗口覆盖', () => {
-  assert.equal(drawerLayout(960), 'push');
-  assert.equal(drawerLayout(1200), 'push');
-  assert.equal(drawerLayout(959), 'cover');
+  for (const sidebar of [240, 360]) {
+    for (const viewport of [960, 1040]) {
+      assert.equal(drawerLayout(viewport, sidebar, 412), 'cover');
+      assert.equal(drawerLayout(viewport, sidebar), 'cover');
+    }
+    assert.equal(drawerLayout(1280, sidebar), 'push');
+  }
+  assert.equal(drawerLayout(960, 0), 'push');
+  assert.equal(drawerLayout(1280, 360, 461), 'cover');
+  assert.equal(drawerLayout(1280, 360, 460), 'push');
 });
 
 test('任务按需要你、进行中、排队、已完成分组', () => {
@@ -410,10 +417,47 @@ test('frozen worker selection carries only the recorded and recognized effort', 
   assert.equal(recorded.modelProviderId, 'worker-id');
   assert.equal(recorded.modelEffort, 'xhigh');
   assert.equal(read({ ...worker, reasoningEffort: 'off' }).modelEffort, 'off');
-  for (const legacy of [worker, { ...worker, reasoningEffort: 'unknown' }, { ...worker, reasoningEffort: null }]) {
+  assert.equal(read({ ...worker, reasoningEffort: 'ultra' }).modelEffort, 'ultra');
+  assert.equal(read({ ...worker, reasoningEffort: 'minimal' }).modelEffort, 'minimal');
+  for (const legacy of [worker, { ...worker, reasoningEffort: 'bad effort' }, { ...worker, reasoningEffort: null }]) {
     assert.equal(read(legacy).modelLabel, 'worker-model');
     assert.equal('modelEffort' in read(legacy), false);
   }
   assert.equal(read('legacy-model').modelLabel, 'legacy-model');
   assert.equal(read('legacy-model').modelEffort, undefined);
+  assert.equal(read('default').modelLabel, '');
+  assert.equal(read('Default').modelId, undefined);
+  const placeholder = read({ modelId: 'default', modelProviderId: 'native', reasoningEffort: 'default' });
+  assert.equal(placeholder.modelLabel, '');
+  assert.equal(placeholder.modelId, undefined);
+  assert.equal(placeholder.modelProviderId, undefined);
+  assert.equal(placeholder.modelEffort, 'default');
+  const glm = read({ modelId: 'glm-5.4', modelProviderId: 'glm-coding-plan-cn', reasoningEffort: 'high' });
+  assert.equal(glm.modelLabel, 'glm-5.4');
+  assert.equal(glm.modelId, 'glm-5.4');
+  assert.equal(glm.modelProviderId, 'glm-coding-plan-cn');
+});
+
+test('active running session never displays misleading stalled interruption copy from legacy projection', () => {
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  const running = readDrawerSession({
+    sessionId: 'run-stalled-label',
+    status: 'running',
+    statusLabel: '推进中断',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'live_execution' },
+  })!;
+  assert.equal(formatDrawerSessionStatus(running, zh), '仍在执行，暂无新输出');
+  assert.equal(formatDrawerSessionStatus(running, en), 'Still running · awaiting output');
+  assert.equal(formatDrawerSessionStatus(running, zh, '推进中断'), '仍在执行，暂无新输出');
+  assert.equal(formatDrawerSessionStatus(running, en, '推进中断'), 'Still running · awaiting output');
+
+  const starting = readDrawerSession({ sessionId: 'start-stalled-label', status: 'starting', statusLabel: '推进中断' })!;
+  assert.equal(formatDrawerSessionStatus(starting, zh), '仍在执行，暂无新输出');
+
+  // True paused or failed states keep their actual stopped/interrupted labels.
+  const paused = readDrawerSession({ sessionId: 'paused-real', status: 'paused', statusLabel: '推进中断' })!;
+  assert.equal(formatDrawerSessionStatus(paused, zh), '推进中断');
+  const failed = readDrawerSession({ sessionId: 'failed-real', status: 'failed', statusLabel: '已失败' })!;
+  assert.equal(formatDrawerSessionStatus(failed, zh), '已失败');
 });

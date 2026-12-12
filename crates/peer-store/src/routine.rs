@@ -42,13 +42,24 @@ impl RoutineStore {
         }
     }
 
-    fn open(&self) -> Result<(BoundDirectory, Connection)> {
-        let root = BoundDirectory::open(&self.home)
-            .map_err(|_| StoreError::ReadFailed)?
-            .child("routines", true)
+    fn open(&self, write: bool) -> Result<Option<(BoundDirectory, Connection)>> {
+        let home = BoundDirectory::open(&self.home).map_err(|_| StoreError::ReadFailed)?;
+        if !write
+            && fs::symlink_metadata(home.path().join("routines"))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(None);
+        }
+        let root = home
+            .child("routines", write)
             .map_err(|_| StoreError::ReadFailed)?;
         let path = root.path().join(DATABASE);
-        platform::create_new_private_file(&path).map_err(|_| StoreError::ReadFailed)?;
+        let access = if write {
+            platform::create_new_private_file(&path).map_err(|_| StoreError::ReadFailed)?;
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        };
         for name in [
             "routines.sqlite-journal",
             "routines.sqlite-wal",
@@ -60,12 +71,12 @@ impl RoutineStore {
                 _ => return Err(StoreError::OutOfScope),
             }
         }
-        let identity = files::identity(&path)?.ok_or(StoreError::ReadFailed)?;
+        let Some(identity) = files::identity(&path)? else {
+            return Ok(None);
+        };
         let connection = Connection::open_with_flags(
             &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            access | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(store_error)?;
         connection
@@ -79,14 +90,40 @@ impl RoutineStore {
         if (identity.dev, identity.ino) != (current.dev, current.ino) {
             return Err(StoreError::VersionChanged);
         }
-        Ok((root, connection))
+        Ok(Some((root, connection)))
+    }
+
+    /// Snapshot for model-visible Routine observations. Opening a missing
+    /// store as a reader does not bootstrap or migrate the scheduler database.
+    pub fn read<T, E: From<StoreError>>(
+        &self,
+        action: impl FnOnce(&RoutineTransaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<T>, E> {
+        let Some((root, mut connection)) = self.open(false)? else {
+            return Ok(None);
+        };
+        let transaction = connection.transaction().map_err(store_error)?;
+        let floor: i64 = transaction
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(store_error)?;
+        if floor == 0 {
+            return Ok(None);
+        }
+        if floor > WRITER_FLOOR {
+            return Err(StoreError::VersionChanged.into());
+        }
+        let value = action(&RoutineTransaction {
+            connection: &transaction,
+        })?;
+        root.check_current().map_err(|_| StoreError::OutOfScope)?;
+        Ok(Some(value))
     }
 
     pub fn transaction<T, E: From<StoreError>>(
         &self,
         action: impl FnOnce(&RoutineTransaction<'_>) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E> {
-        let (root, mut connection) = self.open()?;
+        let (root, mut connection) = self.open(true)?.ok_or(StoreError::ReadFailed)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(store_error)?;

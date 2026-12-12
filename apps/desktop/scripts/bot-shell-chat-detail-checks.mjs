@@ -22,7 +22,7 @@ async function evaluateElectronMain(app, pageFunction, arg) {
 // deterministic display samples to the persisted rounds when the fixture reads
 // details. The calls, outcomes, conversation and answer receipts stay native.
 export function withChatDetailClocks(messages) {
-  const elapsed = { list_sessions: 240, read_file: 2250, get_session: null };
+  const elapsed = { list_files: 240, read_file: 2250, search_files: null };
   return messages.map(message => {
     if (!message.rounds?.some(round => round.toolCalls?.some(call =>
       call.name === 'post_reply' && call.input?.text === '你希望统计哪类记录？'))) return message;
@@ -97,7 +97,7 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
     await composer.focus(); await page.mouse.move(1, 1);
     const button = firstReply.getByRole('button', { name: '回复详情', exact: true });
     const bar = firstReply.locator('.bot-message-actions');
-    const idleOpacity = await bar.getAttribute('data-latest') === 'true' ? '0.78' : '0';
+    const idleOpacity = await bar.getAttribute('data-latest') === 'true' ? '1' : '0';
     await page.waitForFunction(({ node, expected }) => getComputedStyle(node).opacity === expected,
       { node: await bar.elementHandle(), expected: idleOpacity });
     assert.equal(await firstReply.getByRole('button', { name: '引用回复', exact: true }).count(), 1);
@@ -150,7 +150,7 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   const durations = steps.locator('summary .bot-trace-duration');
   await durations.first().waitFor();
   const times = await durations.allTextContents();
-  assert.deepEqual(await steps.locator('.bot-trace-verb').allTextContents(), ['list_sessions', 'read', 'get_session']);
+  assert.deepEqual(await steps.locator('.bot-trace-verb').allTextContents(), ['list_files', 'read', 'grep']);
   if (traceOnly) {
     assert.ok(times.every(time => /^(<0\.1|\d+(\.\d+)?)s$/.test(time)), JSON.stringify(times));
     for (const lane of ['model', 'tool']) {
@@ -163,8 +163,7 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   assert.doesNotMatch(await timed.innerText(), /(?:^|\s)0 秒/);
   assert.equal(await details.getByText(/^(完整调用记录|Full call record)$/i).count(), 0);
   assert.equal(await details.locator('.bot-reply-rounds, .bot-process').count(), 0);
-  const evidence = details.locator('.bot-evidence-list').getByRole('button', { name: /读取文件/ });
-  await evidence.waitFor();
+  assert.equal(await details.locator('.bot-evidence-list, .bot-evidence-section').count(), 0, 'reply details no longer repeat tool steps as evidence records');
   assert.equal(await details.locator('.bot-reply-delivery').textContent(), '通知方式：出现在对话里');
   const timingViewport = page.viewportSize();
   const timingTheme = await page.evaluate(() => document.documentElement.dataset.theme);
@@ -201,16 +200,12 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
   await read.locator('.bot-trace-step-detail').waitFor({ state: 'hidden' });
   assert.doesNotMatch(await timed.innerText(), /post_reply|replyTo|RC scripted reply/);
   assert.deepEqual(await steps.evaluateAll(nodes => nodes.map(node => node.dataset.failed)), ['false', 'false', 'true']);
-  await evidence.click();
-  await page.locator('.bot-inspect').waitFor();
-  await page.getByRole('button', { name: '返回回复详情', exact: true }).click();
-  await timed.waitFor();
   assert.equal(await details.getAttribute('data-reply-id'), first.replyId);
   report.replyDetailsEntry.collapsedHeight = true;
   report.processTiming = {
     ...(traceOnly ? { nativeDurations: times } : { subsecond: true, seconds: true, unknownHidden: true }),
     persisted: true, narrowFits: true,
-    timelineVisible: true, stepKeyboard: true, redundantCallRecordAbsent: true, evidenceReturn: true, deliveryVisible: true,
+    timelineVisible: true, stepKeyboard: true, redundantCallRecordAbsent: true, evidenceListAbsent: true, deliveryVisible: true,
   };
   await closeReplyDetails(page);
   checks.push('the current-turn trace shows timing, expands real tool arguments and output by keyboard, and renders no duplicate call record');

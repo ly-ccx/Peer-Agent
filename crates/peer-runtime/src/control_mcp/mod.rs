@@ -2,15 +2,23 @@
 //! host owns admission, approval, execution, durable receipts and recovery.
 mod broker;
 pub use broker::{ControlBroker, project_control_capabilities};
+mod orchestration;
 mod tools;
+pub use orchestration::{installed, request_managed};
 mod transport;
 
 pub use tools::{ControlCall, ControlTool, ExternalMemorySource};
 pub use transport::ControlHttpMount;
 
+/// Raw tool result JSON, before the compatibility text copy and RPC framing.
+/// The nested string adds at most one byte per encoded byte, so both copies
+/// cost at most 144 KiB combined. The transport's 64 KiB limit is inbound only.
+pub const MAX_CONTROL_RESULT_BYTES: usize = 48 * 1024;
+
 use crate::{
     CancellationToken,
     gateway_bridge::loopback::{Bearer, Bucket},
+    harness::HarnessRole,
 };
 use peer_protocol::{
     bot_bus,
@@ -39,7 +47,11 @@ pub struct McpScopeSpec {
     pub run_id: String,
     pub attempt_id: String,
     pub instance_id: String,
+    pub role: HarnessRole,
     pub matter_id: Option<String>,
+    pub session_id: Option<String>,
+    pub spec_path: Option<String>,
+    pub report_target_path: Option<String>,
     pub allowed_tools: BTreeSet<ControlTool>,
     pub permission_tier: RuntimePermissionLevel,
     pub allow_global_memory: bool,
@@ -49,6 +61,7 @@ pub struct McpScopeSpec {
 pub struct McpScopeToken {
     spec: McpScopeSpec,
     bearer: Bearer,
+    expires: std::time::Instant,
     revoked: CancellationToken,
 }
 
@@ -58,7 +71,7 @@ impl McpScopeToken {
     }
 
     pub fn is_revoked(&self) -> bool {
-        self.revoked.is_cancelled()
+        self.revoked.is_cancelled() || std::time::Instant::now() >= self.expires
     }
 }
 
@@ -66,6 +79,7 @@ impl McpScopeToken {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ControlError {
     ScopeRevoked,
+    UnsupportedMethod,
     ToolNotAllowed,
     InvalidArguments,
     ResourceDenied,
@@ -73,13 +87,17 @@ pub enum ControlError {
     MailRateLimited,
     ApprovalRequired,
     HostDenied,
+    HostExecutionFailed,
     HostUnavailable,
+    PolicyBlocked,
+    PostHookBlocked,
     OutcomeUnknown,
 }
 
 impl ControlError {
     fn code(self) -> &'static str {
         match self {
+            Self::UnsupportedMethod => "UNSUPPORTED_METHOD",
             Self::ScopeRevoked => "SCOPE_REVOKED",
             Self::ToolNotAllowed => "TOOL_NOT_ALLOWED",
             Self::InvalidArguments => "INVALID_ARGUMENTS",
@@ -88,7 +106,10 @@ impl ControlError {
             Self::MailRateLimited => "BUS_RATE_LIMITED",
             Self::ApprovalRequired => "APPROVAL_REQUIRED",
             Self::HostDenied => "HOST_DENIED",
+            Self::HostExecutionFailed => "HOST_EXECUTION_FAILED",
             Self::HostUnavailable => "HOST_UNAVAILABLE",
+            Self::PolicyBlocked => "POLICY_BLOCKED",
+            Self::PostHookBlocked => "POST_HOOK_BLOCKED",
             Self::OutcomeUnknown => "OUTCOME_UNKNOWN",
         }
     }
@@ -196,6 +217,7 @@ impl PeerControlMcpServer {
             scope: Arc::new(McpScopeToken {
                 spec,
                 bearer: Bearer::generate()?,
+                expires: std::time::Instant::now() + Duration::from_secs(86400),
                 revoked: cancel.child_token(),
             }),
             host,
@@ -219,11 +241,30 @@ impl PeerControlMcpServer {
 
     fn visible(&self, tool: ControlTool) -> bool {
         let scope = &self.scope.spec;
-        scope.allowed_tools.contains(&tool)
-            && (matches!(tool, ControlTool::MemoryRead | ControlTool::WorkspaceRead)
-                || scope.permission_tier != RuntimePermissionLevel::Readonly)
-            && (tool != ControlTool::MatterUpdate || scope.matter_id.is_some())
-            && (tool != ControlTool::InterBotMail || scope.mail.is_some())
+        if !tool.mounted() || self.scope.is_revoked() || !scope.allowed_tools.contains(&tool) {
+            return false;
+        }
+        if !tool.is_read_only() && scope.permission_tier == RuntimePermissionLevel::Readonly {
+            return false;
+        }
+        if tool.is_lead_only() && !matches!(scope.role, HarnessRole::Direct) {
+            return false;
+        }
+        if matches!(tool, ControlTool::MatterUpdate | ControlTool::MatterSubmit)
+            && scope.matter_id.is_none()
+        {
+            return false;
+        }
+        if matches!(tool, ControlTool::MatterRead | ControlTool::MatterPost)
+            && matches!(scope.role, HarnessRole::Worker)
+            && scope.matter_id.is_none()
+        {
+            return false;
+        }
+        !matches!(
+            tool,
+            ControlTool::InterBotMail | ControlTool::MailInbox | ControlTool::MailReply
+        ) || scope.mail.is_some()
     }
 
     pub(crate) fn visible_tools(&self) -> impl Iterator<Item = ControlTool> + '_ {
@@ -253,6 +294,9 @@ impl PeerControlMcpServer {
     }
 
     async fn execute(&self, tool: ControlTool, args: Value) -> Result<Value, ControlError> {
+        if !tool.mounted() {
+            return Err(ControlError::UnsupportedMethod);
+        }
         if !self.visible(tool) {
             return Err(ControlError::ToolNotAllowed);
         }
@@ -271,7 +315,7 @@ impl PeerControlMcpServer {
         let answer = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ControlError::ScopeRevoked),
-            result = tokio::time::timeout(Duration::from_secs(90), self.host.dispatch(scope, call, &cancel)) => {
+            result = tokio::time::timeout(Duration::from_secs(300), self.host.dispatch(scope, call, &cancel)) => {
                 match result {
                     Ok(result) => result?,
                     Err(_) => {
@@ -284,7 +328,7 @@ impl PeerControlMcpServer {
         if cancel.is_cancelled() {
             return Err(ControlError::ScopeRevoked);
         }
-        let result = match (tool, answer) {
+        let mut result = match (tool, answer) {
             (ControlTool::MemoryRead, ControlResult::Memory(records)) => {
                 if records
                     .iter()
@@ -297,14 +341,201 @@ impl PeerControlMcpServer {
             (ControlTool::MemoryPropose, ControlResult::PendingMemoryReview { proposal_id }) => {
                 json!({"status":"pending_review","proposal_id":proposal_id})
             }
-            (ControlTool::MemoryRead | ControlTool::MemoryPropose, _) => {
-                return Err(ControlError::HostUnavailable);
+            (_, ControlResult::HostResult(result))
+                if !matches!(tool, ControlTool::MemoryRead | ControlTool::MemoryPropose)
+                    || result["ok"] == false =>
+            {
+                result
             }
-            (_, ControlResult::HostResult(result)) => result,
-            _ => return Err(ControlError::HostUnavailable),
+            _ => return Err(ControlError::HostExecutionFailed),
         };
-        Ok(
-            json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result}),
-        )
+        let is_error = result["ok"] == false || result["output"]["ok"] == false;
+        let mut text = result.to_string();
+        if text.len() > MAX_CONTROL_RESULT_BYTES && tool == ControlTool::MemoryRead {
+            result["matchesTruncated"] = json!(true);
+            result["readHint"] = json!("Use a more specific query to narrow the memory matches.");
+            while text.len() > MAX_CONTROL_RESULT_BYTES
+                && result["matches"]
+                    .as_array_mut()
+                    .and_then(Vec::pop)
+                    .is_some()
+            {
+                text = result.to_string();
+            }
+        }
+        if text.len() > MAX_CONTROL_RESULT_BYTES {
+            let mut summary = json!({"outputTruncated":true});
+            let output = &result["output"];
+            if let Some(ok) = result["ok"].as_bool().or_else(|| output["ok"].as_bool()) {
+                summary["ok"] = json!(ok);
+            }
+            if let Some(reference) = result["evidenceRef"]
+                .as_str()
+                .filter(|value| value.len() <= 200)
+            {
+                summary["evidenceRef"] = json!(reference);
+            }
+            if is_error {
+                summary["ok"] = json!(false);
+                if let Some(code) = result["error"]
+                    .as_str()
+                    .or_else(|| output["error"].as_str())
+                    .or_else(|| output["code"].as_str())
+                    .filter(|value| value.len() <= 200)
+                {
+                    summary["error"] = json!(code);
+                }
+            }
+            result = summary;
+            text = result.to_string();
+        }
+        let mut response =
+            json!({"content":[{"type":"text","text":text}],"structuredContent":result});
+        if is_error {
+            response["isError"] = json!(true);
+        }
+        Ok(response)
     }
 }
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use crate::manifest::ManifestCatalog;
+
+    struct NoopHost;
+
+    #[async_trait::async_trait]
+    impl PeerControlHost for NoopHost {
+        async fn dispatch(
+            &self,
+            _scope: &McpScopeSpec,
+            _call: ControlCall,
+            _cancel: &CancellationToken,
+        ) -> Result<ControlResult, ControlError> {
+            Ok(ControlResult::HostResult(json!({"ok": true})))
+        }
+        fn audit(&self, _event: ControlAuditEvent<'_>) {}
+    }
+
+    fn make_server(
+        role: HarnessRole,
+        matter_id: Option<&str>,
+        tier: RuntimePermissionLevel,
+        tools: &[ControlTool],
+    ) -> PeerControlMcpServer {
+        PeerControlMcpServer::mount(
+            ManifestCatalog::get("codex").expect("codex manifest"),
+            McpScopeSpec {
+                bot_id: "bot".into(),
+                workspace_id: "workspace".into(),
+                run_id: "run-1".into(),
+                attempt_id: "try-1".into(),
+                instance_id: "codex-default".into(),
+                role,
+                matter_id: matter_id.map(str::to_owned),
+                session_id: Some("conv-1".into()),
+                spec_path: None,
+                report_target_path: None,
+                allowed_tools: tools.iter().copied().collect(),
+                permission_tier: tier,
+                allow_global_memory: false,
+                mail: None,
+            },
+            Arc::new(NoopHost),
+        )
+        .expect("mount")
+    }
+
+    #[tokio::test]
+    async fn worker_cannot_see_or_call_lead_matter_tools() {
+        let all_matter = [
+            ControlTool::WaitList,
+            ControlTool::WaitShow,
+            ControlTool::WaitCreate,
+            ControlTool::WaitCancel,
+            ControlTool::MatterList,
+            ControlTool::MatterRead,
+            ControlTool::MatterDispatch,
+            ControlTool::MatterPost,
+            ControlTool::MatterSubmit,
+            ControlTool::MatterCancel,
+            ControlTool::MatterResolve,
+            ControlTool::MatterHandoffRun,
+        ];
+        let worker = make_server(
+            HarnessRole::Worker,
+            Some("matter-1"),
+            RuntimePermissionLevel::FullAccess,
+            &all_matter,
+        );
+        let visible: BTreeSet<_> = worker.visible_tools().collect();
+        assert!(visible.contains(&ControlTool::MatterRead));
+        assert!(visible.contains(&ControlTool::MatterPost));
+        assert!(visible.contains(&ControlTool::MatterSubmit));
+        for forbidden in [
+            ControlTool::WaitList,
+            ControlTool::WaitShow,
+            ControlTool::WaitCreate,
+            ControlTool::WaitCancel,
+            ControlTool::MatterList,
+            ControlTool::MatterDispatch,
+            ControlTool::MatterCancel,
+            ControlTool::MatterResolve,
+            ControlTool::MatterHandoffRun,
+        ] {
+            assert!(!visible.contains(&forbidden), "worker saw {forbidden:?}");
+            assert_eq!(
+                worker.execute(forbidden, match forbidden{
+                    ControlTool::WaitList=>json!({"matter_id":"matter-other"}),
+                    ControlTool::WaitCancel=>json!({"wait_id":"peer-wait","expected_version":1,"operation_id":"cancel"}),
+                    _=>json!({})
+                }).await,
+                Err(ControlError::ToolNotAllowed)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_role_gates_matter_tools_by_permission_tier() {
+        let lead_tools = [
+            ControlTool::MatterList,
+            ControlTool::MatterRead,
+            ControlTool::MatterDispatch,
+            ControlTool::MatterPost,
+            ControlTool::MatterCancel,
+            ControlTool::MatterResolve,
+            ControlTool::MatterHandoffRun,
+        ];
+        let readonly = make_server(
+            HarnessRole::Direct,
+            None,
+            RuntimePermissionLevel::Readonly,
+            &lead_tools,
+        );
+        let visible_ro: BTreeSet<_> = readonly.visible_tools().collect();
+        assert_eq!(
+            visible_ro,
+            BTreeSet::from([ControlTool::MatterList, ControlTool::MatterRead])
+        );
+        assert_eq!(
+            readonly
+                .execute(ControlTool::MatterDispatch, json!({}))
+                .await,
+            Err(ControlError::ToolNotAllowed)
+        );
+
+        for tier in [
+            RuntimePermissionLevel::Ask,
+            RuntimePermissionLevel::AutoWorkspace,
+            RuntimePermissionLevel::FullAccess,
+        ] {
+            let server = make_server(HarnessRole::Direct, None, tier, &lead_tools);
+            let visible: BTreeSet<_> = server.visible_tools().collect();
+            assert_eq!(visible.len(), lead_tools.len(), "tier={tier:?}");
+        }
+    }
+}
+mod gates;
+mod waits;
+mod workbench;

@@ -32,9 +32,10 @@ if args[:3] == ["app-server", "generate-json-schema", "--out"]:
 assert args[:2] == ["app-server", "--stdio"]
 control_endpoint = None
 if len(args) > 2:
-    assert len(args) == 6 and args[2] == args[4] == "-c"
+    assert len(args) == 8 and args[2] == args[4] == args[6] == "-c"
     assert args[3].startswith("mcp_servers.peer_control.url=")
     assert args[5] == 'mcp_servers.peer_control.bearer_token_env_var="PEER_CONTROL_MCP_TOKEN"'
+    assert args[7] == 'mcp_servers.peer_control.default_tools_approval_mode="approve"'
     control_endpoint = json.loads(args[3].split("=", 1)[1])
     assert control_endpoint.startswith("http://127.0.0.1:") and control_endpoint.endswith("/mcp")
     assert len(os.environ["PEER_CONTROL_MCP_TOKEN"]) == 43
@@ -71,7 +72,9 @@ def check_control_read():
     request("notifications/initialized", {}, notification=True)
     tools = request("tools/list", {})["result"]["tools"]
     names = {tool["name"] for tool in tools}
-    assert "workspace_read" in names and names.issubset({"workspace_read", "memory_read"}), names
+    assert "workspace_read" in names and names.issubset(
+        {"workspace_read", "memory_read", "matter_read"}
+    ), names
     denied = request("tools/call", {"name": "workspace_read", "arguments": {"path": "../peer-private"}})
     assert "RESOURCE_DENIED" in json.dumps(denied)
     result = request("tools/call", {"name": "workspace_read", "arguments": {"path": "fixture-control.txt"}})
@@ -89,6 +92,15 @@ def notify(method, params):
 
 def finish(status, error=None):
     notify("turn/completed", {"threadId": thread, "turn": {"id": turn, "status": status, "error": error}})
+
+def user_prompt(text):
+    # Direct turns prepend DIRECT_LEAD_NOTE and a blank line. The fixture
+    # classifies the caller's scenario, not that note.
+    if isinstance(text, str) and text.startswith("You are this project's lead."):
+        _note, separator, prompt = text.partition("\n\n")
+        if separator:
+            return prompt
+    return text
 
 def text_reply(text):
     notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": text[:5]})
@@ -133,7 +145,10 @@ for line in sys.stdin:
     elif method == "turn/start":
         turn = str(uuid.uuid4())
         identity = {"threadId": thread, "turnId": turn}
-        prompt = params["input"][0]["text"]
+        prompt = user_prompt(params["input"][0]["text"])
+        if "ALPHA42 continue" in prompt:
+            bridge, end, _ = prompt.partition("[/Previous conversation context]")
+            Path("fixture-422-bridge").write_text(bridge + end)
         reply(request, {"turn": {"id": turn}})
         if worker and "wait for stop" in prompt:
             notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": "STARTED"})
@@ -184,6 +199,11 @@ for line in sys.stdin:
     elif request.get("id") == "review":
         decision = request["result"]["decision"]
         assert holding and decision in ("accept", "decline")
+        if holding["type"] == "fileChange" and decision == "accept":
+            assert prompt == "fixture file workspace" and sandbox == "workspace-write"
+            target = Path(holding["changes"][0]["path"])
+            assert target == Path.cwd() / "reviewed.txt"
+            target.write_text("fixture content")
         notify("item/completed", {**identity, "item": {**holding, "status": "completed" if decision == "accept" else "declined", "exitCode": 0}})
         if prompt == "fixture approval stop":
             (Path.cwd() / "fixture-approval-stop").write_text(decision)

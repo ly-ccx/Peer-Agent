@@ -1,5 +1,5 @@
 import { projectModelRoutingMenuOption } from '@peer-agent/protocol';
-import { resolveRoleRoute } from '@peer-agent/runtime-node';
+import { resolveRoleRoute } from '../host-runtime/index.mjs';
 
 const ROLES = ['project_agent', 'session_worker', 'verifier', 'explorer', 'visual_verifier', 'memory_curator', 'objective_probe', 'compactor'];
 

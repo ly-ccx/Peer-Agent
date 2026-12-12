@@ -85,4 +85,3 @@ export type {
   RuntimeGoalTaskSnapshot,
   RuntimeGoalTaskStatus,
 } from './goal-contracts.ts';
-export { createRuntimeGoalController } from './goal-controller.ts';

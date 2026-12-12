@@ -5,8 +5,8 @@ import { WebSocket } from 'ws';
 import { createDeviceStore } from './device-store.mjs';
 import { createGatewayHttpServer } from './http-server.mjs';
 import { createAccountHttp } from './account-http.mjs';
-import { createRemoteBindingStore } from '../../../packages/runtime-node/src/remote-binding-store.mjs';
-import { connectRemoteDevice } from '../../../packages/runtime-node/src/remote-device-connection.mjs';
+import { createRemoteBindingStore } from '../../desktop/electron/main/host-runtime/remote-binding-store.mjs';
+import { connectRemoteDevice } from '../../desktop/electron/main/host-runtime/remote-device-connection.mjs';
 
 /** Read-only routing over real sockets: submit → Gateway relay → device handler →
  * answer → caller. The identity provider is a key pair and the local runtime is a

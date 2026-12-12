@@ -231,23 +231,23 @@ impl MatterService {
         operation_id: &str,
         id: &str,
         versions: MatterVersions,
-        input: CloseInput,
+        mut input: CloseInput,
     ) -> Result<MatterCommit> {
+        if input.force {
+            let provided = input
+                .force_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty());
+            input.force_reason = Some(provided.unwrap_or("用户手动结案").to_owned());
+        } else if input.force_reason.is_some() {
+            return Err(invalid());
+        }
         let CloseInput {
             summary,
             force,
             force_reason,
         } = &input;
-        if *force
-            && force_reason
-                .as_ref()
-                .is_none_or(|reason| reason.trim().chars().count() < 6)
-        {
-            return Err(MatterError::Rejected("FORCE_CLOSE_REASON_REQUIRED"));
-        }
-        if !*force && force_reason.is_some() {
-            return Err(invalid());
-        }
         if let Some(summary) = summary {
             validate_text(summary, MAX_TEXT)?;
         }
@@ -335,7 +335,7 @@ impl MatterService {
                 for run in runs {
                     blockers.push(MatterClosingBlocker::ActiveRun {
                         session_id: run["sessionId"].as_str().ok_or_else(invalid)?.to_owned(),
-                        follow_up_epoch: run["followUpEpoch"].as_u64().ok_or_else(invalid)?,
+                        follow_up_epoch: run["followUpEpoch"].as_u64().unwrap_or_default(),
                         state: run["state"].as_str().ok_or_else(invalid)?.to_owned(),
                     });
                 }

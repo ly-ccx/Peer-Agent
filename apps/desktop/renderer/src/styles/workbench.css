@@ -18,31 +18,6 @@
   pointer-events: none !important;
 }
 
-/* Goal portal 滚动必须在 @layer 外：goal-panel.css 的 .goal-panel-body 是未分层规则，
-   层内 min-height:0 / overflow-y:auto 压不过它。父槽 overflow:hidden 会把任务裁掉，
-   内层却长成内容高度，滚轮没有可滚动端口。 */
-.workbench-view--goal {
-  inset-block-start: 0;
-  padding: 0;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-
-.workbench-view--goal[data-active='false'] {
-  display: none;
-}
-
-.workbench-view--goal > .goal-panel-body {
-  position: static;
-  flex: 1 1 auto;
-  min-height: 0;
-  max-height: none;
-  border-top: none;
-  overflow-y: auto;
-  overflow-x: hidden;
-}
-
 /* Electron <webview> 不继承祖先 pointer-events:none。非 Browser tab 时必须把 guest
    自己打成 none，否则保活页会叠在 Goal/Files 上截走滚轮。 */
 .workbench-view.workbench-view--browser[data-active='false'] .browser-webview,
@@ -132,32 +107,6 @@
     border-bottom: 1px solid var(--chrome-hairline);
   }
 
-  .workbench-maximize-button {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    margin-left: auto;
-    padding: 0;
-    border: none;
-    border-radius: var(--ui-radius-control);
-    background: transparent;
-    color: var(--graphite-mute);
-    cursor: pointer;
-  }
-
-  .workbench-maximize-button:hover,
-  .workbench-maximize-button[aria-pressed='true'] {
-    background: var(--ui-surface-hover, var(--chrome-hover));
-    color: var(--graphite-base);
-  }
-
-  .workbench-maximize-button:focus-visible {
-    outline: var(--ui-focus-width) solid var(--ui-focus-color);
-    outline-offset: 1px;
-  }
-
   .workbench-tab {
     display: inline-flex;
     align-items: center;
@@ -171,27 +120,6 @@
     color: var(--graphite-mute);
     cursor: pointer;
     transition: background var(--za-motion-fast), color var(--za-motion-fast);
-  }
-
-  .workbench-tab:hover:not(.workbench-tab--disabled) {
-    background: var(--ui-surface-hover, var(--chrome-hover));
-    color: var(--graphite-base);
-  }
-
-  .workbench-tab--active {
-    background: var(--ui-surface-selected, var(--paper-active));
-    color: var(--graphite-base);
-  }
-
-  .workbench-tab--disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-
-  .workbench-tab-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
   }
 
   /* ViewSlot：tab 下方的内容区。多个视图同时挂载，靠 data-active 显隐。 */
@@ -252,6 +180,18 @@
     pointer-events: auto;
   }
 
+  .workbench-view:focus,
+  .workbench-view:focus-visible,
+  .document-page:focus,
+  .document-page:focus-visible,
+  .browser-webview:focus,
+  .browser-webview:focus-visible,
+  .resource-tab-strip:focus,
+  .resource-tab-strip:focus-visible {
+    outline: none;
+    box-shadow: none;
+  }
+
   /* GoalView slot 的 overflow / flex 滚动契约在 @layer 外（见文件顶部）。 */
 
   /* 子视图占位骨架样式 */
@@ -277,17 +217,6 @@
     font-size: var(--ui-font-meta, 12px);
     line-height: 1.6;
     color: var(--graphite-mute);
-  }
-  .workbench-empty-meta {
-    max-width: 280px;
-    padding: 4px 8px;
-    font-family: var(--font-mono);
-    font-size: var(--ui-font-caption, 11px);
-    color: var(--graphite-fade);
-    background: var(--control-fill);
-    border: 1px solid var(--ui-border-subtle, var(--chrome-hairline));
-    border-radius: var(--ui-radius-control);
-    word-break: break-all;
   }
 
   /* Diff 视图：文件 git diff 展示 */
@@ -641,10 +570,10 @@
   .workbench-diff-segmented {
     display: inline-flex;
     align-items: center;
-    padding: 2px;
+    padding: 3px;
     gap: 2px;
-    background: var(--control-fill);
-    border: 1px solid var(--ui-border-subtle, var(--chrome-hairline));
+    background: var(--segment-track);
+    border: none;
     border-radius: var(--ui-radius-control);
     -webkit-app-region: no-drag;
   }
@@ -653,8 +582,9 @@
     font-size: var(--ui-font-meta, 12px);
     color: var(--graphite-mute);
     background: transparent;
-    border: 1px solid transparent;
-    border-radius: var(--ui-radius-chip);
+    border: none;
+    box-shadow: none;
+    border-radius: calc(var(--ui-radius-control) - 3px);
     cursor: pointer;
     white-space: nowrap;
     transition: background var(--za-motion-fast), color var(--za-motion-fast);
@@ -663,10 +593,10 @@
     color: var(--graphite-base);
   }
   .workbench-diff-segment.is-active {
-    color: var(--graphite-base);
-    background: var(--ui-surface-raised, var(--paper-raised));
-    border-color: var(--ui-border-subtle, var(--chrome-hairline));
-    box-shadow: none;
+    color: var(--segment-active-fg);
+    background: var(--segment-active-bg);
+    border: none;
+    box-shadow: var(--segment-active-shadow);
   }
   .workbench-diff-segment:focus-visible {
     outline: var(--ui-focus-width) solid var(--ui-focus-color);
@@ -674,8 +604,7 @@
   }
 
   /* 源码视图：带行号槽的只读等宽代码视图（复用 diff 的排版语汇） */
-  .workbench-source-pre,
-  .workbench-content-pre {
+  .workbench-source-pre {
     margin: 0;
     padding: 8px 0;
     font-family: var(--font-mono);
@@ -683,23 +612,19 @@
     line-height: 1.55;
     tab-size: 2;
   }
-  .workbench-source-pre code,
-  .workbench-content-pre code {
+  .workbench-source-pre code {
     display: block;
     min-width: max-content;
   }
-  .source-line,
-  .content-line {
+  .source-line {
     display: flex;
     align-items: stretch;
     white-space: pre;
   }
-  .source-line:hover,
-  .content-line:hover {
+  .source-line:hover {
     background: var(--chrome-hover);
   }
-  .source-gutter,
-  .content-gutter {
+  .source-gutter {
     flex: 0 0 auto;
     box-sizing: content-box;
     min-width: 2.5em;
@@ -711,8 +636,7 @@
     user-select: none;
     -webkit-user-select: none;
   }
-  .source-line-text,
-  .content-line-text {
+  .source-line-text {
     flex: 1 1 auto;
     padding: 0 12px;
     color: var(--graphite-base);
@@ -742,16 +666,6 @@
     object-fit: contain;
     border-radius: var(--ui-radius-control);
     background: var(--chrome-surface, transparent);
-  }
-
-  .workbench-html-preview {
-    display: block;
-    box-sizing: border-box;
-    width: 100%;
-    min-height: 100%;
-    height: 100%;
-    border: 0;
-    background: rgb(255 255 255);
   }
 
   .workbench-document {
@@ -924,65 +838,6 @@
   }
 }
 
-@layer components {
-  /* WorkbenchToggle：与 ChatHeader 内 Find 按钮同规格 */
-  .workbench-toggle {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    border: none;
-    border-radius: var(--ui-radius-control);
-    background: transparent;
-    color: var(--graphite-mute);
-    cursor: pointer;
-    -webkit-app-region: no-drag;
-    transition: background var(--za-motion-fast), color var(--za-motion-fast);
-  }
-  .workbench-toggle:hover {
-    background: var(--ui-surface-hover, var(--chrome-hover));
-    color: var(--graphite-base);
-  }
-  .workbench-toggle--active {
-    background: var(--ui-surface-selected, var(--paper-active));
-    color: var(--graphite-base);
-  }
-  .workbench-toggle:focus-visible {
-    outline: var(--ui-focus-width) solid var(--ui-focus-color);
-    outline-offset: var(--ui-focus-offset);
-  }
-
-  /* SidebarToggle：与右侧 WorkbenchToggle 对称、同规格，挂在 ChatHeader 左侧最前。 */
-  .sidebar-toggle {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 28px;
-    height: 28px;
-    margin-right: var(--space-1, 4px);
-    flex: 0 0 auto;
-    border: none;
-    border-radius: var(--ui-radius-control);
-    background: transparent;
-    color: var(--graphite-mute);
-    cursor: pointer;
-    -webkit-app-region: no-drag;
-    transition: background var(--za-motion-fast), color var(--za-motion-fast);
-  }
-  .sidebar-toggle:hover {
-    background: var(--ui-surface-hover, var(--chrome-hover));
-    color: var(--graphite-base);
-  }
-  .sidebar-toggle--active {
-    color: var(--graphite-base);
-  }
-  .sidebar-toggle:focus-visible {
-    outline: var(--ui-focus-width) solid var(--ui-focus-color);
-    outline-offset: var(--ui-focus-offset);
-  }
-}
-
 /* BrowserView · 内嵌可见浏览器（webview 载体）
  * 结构：toolbar（导航按钮 + 地址栏）/ progress / stage（webview + 错误/空白态）/ statusbar
  */
@@ -1058,22 +913,28 @@
     position: relative;
     min-width: 88px;
     max-width: 190px;
-    height: 30px;
-    border: 1px solid transparent;
-    border-radius: var(--ui-radius-row);
-    color: var(--graphite-mute);
+    height: 28px;
+    border: 0;
+    border-radius: var(--ui-radius-control-compact);
+    background: transparent;
+    color: var(--graphite-soft);
     user-select: none;
     -webkit-app-region: no-drag;
-    transition: background var(--za-motion-fast), color var(--za-motion-fast), border-color var(--za-motion-fast);
+    transition: background var(--za-motion-fast), color var(--za-motion-fast);
   }
   .resource-tab:hover {
-    background: var(--ui-surface-hover, var(--chrome-hover));
+    background: var(--control-fill-hover);
     color: var(--graphite-base);
   }
   .resource-tab--active {
-    border-color: var(--ui-border-subtle, var(--chrome-hairline));
-    background: var(--control-fill);
+    border: 0;
+    background: var(--segment-active-bg, var(--paper-raised));
+    box-shadow: var(--segment-active-shadow, var(--shadow-row));
     color: var(--graphite-base);
+  }
+  [data-theme='dark'] .resource-tab--active {
+    background: var(--control-fill);
+    box-shadow: none;
   }
   .resource-tab-select {
     display: flex;
@@ -1252,23 +1113,26 @@
     background: var(--paper-raised);
     box-shadow: var(--ui-shadow-menu, 0 8px 28px rgba(0, 0, 0, 0.12));
   }
-  .browser-overflow-item {
+  .browser-overflow-menu .browser-overflow-item {
     display: flex;
     width: 100%;
     align-items: center;
     gap: 8px;
     min-height: 32px;
-    padding: 6px 10px;
+    padding: 7px 10px;
     border: none;
-    border-radius: var(--ui-radius-control);
+    box-shadow: none;
+    border-radius: var(--ui-radius-chip);
     background: transparent;
     color: var(--graphite-base);
     font-size: var(--ui-font-control, 13px);
     text-align: left;
     cursor: pointer;
   }
-  .browser-overflow-item:hover:not(:disabled) {
-    background: var(--ui-surface-hover, var(--chrome-hover));
+  .browser-overflow-menu .browser-overflow-item:hover:not(:disabled) {
+    border: none;
+    box-shadow: none;
+    background: var(--menu-item-hover);
   }
   .browser-overflow-item:disabled {
     opacity: 0.45;
@@ -1413,12 +1277,10 @@
     color: var(--state-success);
     background: var(--state-success-soft);
   }
-  .session-import-preflight-item.is-blocked .session-import-preflight-status,
-  .session-import-preflight-item.is-unsupported .session-import-preflight-status {
+  .session-import-preflight-item.is-blocked .session-import-preflight-status {
     color: var(--state-danger);
     background: var(--state-danger-soft);
   }
-  .session-import-preflight-item.is-missing .session-import-preflight-status,
   .session-import-preflight-item.is-warn .session-import-preflight-status {
     color: var(--bot-tone-amber);
     background: color-mix(in srgb, var(--bot-tone-amber) 16%, transparent);
@@ -1798,72 +1660,108 @@
 
   /* 文件树（「文件」视图）：跟随会话工作目录、懒加载、可点目录展开/文件查看 diff。 */
   .workbench-files {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
     min-height: 0;
-    gap: 8px;
-    padding: 8px 8px 0;
+    gap: 0;
+    padding: 0;
   }
   .workbench-files-toolbar {
     display: flex;
-    flex: 0 0 auto;
+    flex: none;
     align-items: center;
+    box-sizing: border-box;
+    height: 40px;
     gap: 2px;
-    padding: 0 2px;
+    padding: 0 10px;
   }
-  .workbench-files-toolbar-btn {
-    display: inline-flex;
-    width: 28px;
-    height: 28px;
+  .workbench-files-toolbar-btn,
+  .resource-source-icon {
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    min-width: 26px;
+    min-height: 0;
     padding: 0;
-    align-items: center;
-    justify-content: center;
     border: 0;
-    border-radius: var(--ui-radius-control);
+    border-radius: calc(var(--ui-radius-control-compact) - 2px);
     background: transparent;
-    color: var(--graphite-mute);
+    color: var(--graphite-soft);
     cursor: pointer;
+    box-shadow: none;
     transition: background var(--za-motion-fast), color var(--za-motion-fast);
   }
-  .workbench-files-toolbar-btn svg {
-    width: 16px;
-    height: 16px;
+  .workbench-files-toolbar-btn svg,
+  .resource-source-icon svg {
+    width: 14px;
+    height: 14px;
   }
-  .workbench-files-toolbar-btn:hover {
-    background: var(--ui-surface-hover, var(--chrome-hover));
+  .workbench-files-toolbar-btn:hover,
+  .resource-source-icon:hover {
+    background: var(--control-fill-hover);
     color: var(--graphite-base);
   }
-  .workbench-files-toolbar-btn:focus-visible {
+  .workbench-files-toolbar-btn[aria-pressed='true'],
+  .resource-source-icon[aria-pressed='true'] {
+    color: var(--graphite-base);
+  }
+  .workbench-files-toolbar-btn:focus-visible,
+  .resource-source-icon:focus-visible {
     outline: var(--ui-focus-width) solid var(--ui-focus-color);
     outline-offset: var(--ui-focus-offset);
   }
-  .workbench-files-toolbar-btn:disabled {
+  .workbench-files-toolbar-btn:disabled,
+  .resource-source-icon:disabled {
     cursor: not-allowed;
     opacity: 0.45;
   }
+  .workbench-files-auto-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: var(--ui-radius-circle);
+    background: var(--state-success);
+    pointer-events: none;
+  }
   /* 旋转与进度光标只表达真实刷新中的按钮；只读禁用（如 Bot 工作区）不是执行态。 */
-  .workbench-files-toolbar-btn[aria-busy='true'] {
+  .workbench-files-toolbar-btn[aria-busy='true'],
+  .resource-source-icon[aria-busy='true'] {
     cursor: progress;
   }
-  .workbench-files-toolbar-btn[aria-busy='true'] svg {
+  .workbench-files-toolbar-btn[aria-busy='true'] svg,
+  .resource-source-icon[aria-busy='true'] svg {
     animation: motion-spin 0.8s linear infinite;
   }
   @media (prefers-reduced-motion: reduce) {
-    .workbench-files-toolbar-btn[aria-busy='true'] svg {
+    .workbench-files-toolbar-btn[aria-busy='true'] svg,
+    .resource-source-icon[aria-busy='true'] svg {
       animation: none;
     }
   }
   .workbench-files-filter {
     position: relative;
     display: flex;
-    flex: 0 0 auto;
+    flex: none;
     align-items: center;
-    min-height: 32px;
+    box-sizing: border-box;
+    height: 30px;
+    min-height: 30px;
+    margin: 4px 12px 2px;
     padding: 0 10px 0 30px;
-    border-radius: var(--ui-radius-pill);
-    background: var(--ui-surface-muted, rgba(120, 124, 136, 0.12));
-    color: var(--graphite-mute);
+    border: 0;
+    border-radius: var(--ui-radius-control-compact);
+    background: var(--control-fill);
+    color: var(--graphite-muted);
+  }
+  .workbench-files-filter:focus-within {
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: var(--ui-focus-offset);
   }
   .workbench-files-filter-icon {
     position: absolute;
@@ -1875,7 +1773,7 @@
   .workbench-files-filter-input {
     width: 100%;
     min-width: 0;
-    height: 32px;
+    height: 30px;
     border: 0;
     outline: none;
     background: transparent;
@@ -1939,91 +1837,71 @@
   .workbench-tree-row {
     display: flex;
     align-items: center;
-    gap: 5px;
-    min-height: 30px;
+    gap: 6px;
+    min-height: 29px;
     margin: 1px 0;
-    padding-right: 6px;
-    border: 1px solid transparent;
-    border-radius: var(--ui-radius-row);
+    padding-right: 8px;
+    padding-left: calc(8px + (var(--tree-depth, 0) * 14px));
+    border: 0;
+    border-radius: calc(var(--ui-radius-control-compact) - 1px);
     color: var(--graphite-base);
     cursor: pointer;
     white-space: nowrap;
-    transition:
-      background var(--za-motion-fast),
-      border-color var(--za-motion-fast),
-      box-shadow var(--za-motion-fast),
-      color var(--za-motion-fast);
+    transition: background var(--za-motion-fast), color var(--za-motion-fast);
   }
   .workbench-tree-row:hover {
-    background: var(--ui-surface-hover, var(--chrome-hover));
+    background: var(--control-fill-hover);
   }
   .workbench-tree-row:focus-visible {
-    outline: none;
-    background: var(--ui-surface-hover, var(--chrome-hover));
-    border-color: var(--ui-focus-color);
-    box-shadow: 0 0 0 2px var(--ui-focus-ring, var(--ui-focus-glow));
+    outline: var(--ui-focus-width) solid var(--ui-focus-color);
+    outline-offset: 1px;
+    border: 0;
   }
   .workbench-tree-row[data-selected='true'] {
-    background: var(--ui-surface-selected, var(--paper-active));
-    border-color: var(--ui-selected-border, var(--azure-seal));
+    background: var(--control-fill-hover);
+    font-weight: 550;
+    border: 0;
   }
   .workbench-tree-twisty {
-    flex: 0 0 auto;
-    width: 16px;
-    height: 20px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    text-align: center;
-    font-size: 18px;
-    line-height: 1;
-    color: var(--graphite-mute);
+    flex: none;
+    width: 14px;
+    height: 14px;
+    display: inline-grid;
+    place-items: center;
+    color: var(--graphite-muted);
     transform-origin: 50% 50%;
     transition: transform var(--za-motion-fast), color var(--za-motion-fast);
+  }
+  .workbench-tree-twisty svg {
+    width: 12px;
+    height: 12px;
   }
   .workbench-tree-twisty--dir[data-open='true'] {
     transform: rotate(90deg);
   }
   .workbench-tree-row:hover .workbench-tree-twisty,
   .workbench-tree-row[data-selected='true'] .workbench-tree-twisty {
-    color: var(--graphite-mute);
+    color: var(--graphite-soft);
   }
   .workbench-tree-icon {
     display: inline-flex;
-    flex: 0 0 auto;
-    width: 19px;
-    height: 19px;
+    flex: none;
+    width: 15px;
+    height: 15px;
     align-items: center;
     justify-content: center;
-    color: var(--graphite-mute);
+    color: var(--graphite-muted);
   }
   .workbench-tree-file-icon {
-    width: 18px;
-    height: 18px;
+    width: 15px;
+    height: 15px;
   }
   .workbench-tree-icon[data-kind='folder'] {
-    color: var(--azure-seal);
+    color: var(--graphite-soft);
   }
-  .workbench-tree-icon[data-kind='markdown'] {
-    color: var(--azure-soft);
-  }
-  .workbench-tree-icon[data-kind='code'] {
-    color: var(--bot-tone-violet);
-  }
-  .workbench-tree-icon[data-kind='style'] {
-    color: var(--bot-tone-rose);
-  }
-  .workbench-tree-icon[data-kind='config'] {
-    color: var(--bot-tone-amber);
-  }
-  .workbench-tree-icon[data-kind='image'] {
-    color: var(--state-success);
-  }
-  .workbench-tree-icon[data-kind='archive'] {
-    color: var(--bot-tone-cyan);
-  }
-  .workbench-tree-icon[data-kind='git'] {
-    color: var(--state-danger);
+  .workbench-tree-row:hover .workbench-tree-icon[data-kind='folder'],
+  .workbench-tree-row[data-selected='true'] .workbench-tree-icon[data-kind='folder'] {
+    color: var(--graphite-base);
   }
   .workbench-tree-name {
     flex: 1 1 auto;
@@ -2032,190 +1910,19 @@
     text-overflow: ellipsis;
   }
   .workbench-tree-hint {
-    min-height: 22px;
+    min-height: 28px;
+    margin: 1px 0;
+    padding: 0 8px 0 calc(28px + (var(--tree-depth, 0) * 14px));
     display: flex;
     align-items: center;
-    color: var(--graphite-mute);
+    color: var(--graphite-muted);
     font-size: var(--ui-font-meta, 12px);
-    font-style: italic;
+    font-style: normal;
+    line-height: 1.4;
+    user-select: none;
   }
-
-  .background-runtime-panel { padding: 12px; color: var(--graphite-base); font-size: var(--ui-font-body); }
-  .background-runtime-panel > * { position: relative; z-index: 1; }
   .background-runtime-header { display: flex; align-items: center; gap: 8px; padding-bottom: 8px; }
   .background-runtime-header h2 { margin: 0; font-size: var(--ui-font-heading-sm); font-weight: 600; }
-  .background-runtime-header > .background-run-meta { margin-left: auto; }
-  .background-runtime-panel button { min-height: 32px; border: 0; border-radius: var(--ui-radius-control); background: transparent; color: inherit; font: inherit; cursor: pointer; padding: 5px 8px; }
-  .background-runtime-panel button:hover { background: var(--ui-surface-hover); }
-  .background-runtime-panel button:disabled { opacity: .5; cursor: default; }
-  .background-runtime-panel button:focus-visible, .background-runtime-trigger:focus-visible, .background-runtime-panel summary:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
-  .background-runtime-list { display: flex; flex-direction: column; gap: 4px; }
-  .background-runtime-list .background-run-row { width: 100%; min-height: 52px; padding: 8px; text-align: left; border-radius: var(--ui-radius-row); }
-  .background-run-row-heading { display: flex; align-items: baseline; gap: 12px; }
-  .background-run-row-heading > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .background-run-row-heading small { flex-shrink: 0; font-size: var(--ui-font-meta); }
-  .background-run-meta { color: var(--graphite-mute); font-size: var(--ui-font-meta); overflow-wrap: anywhere; }
-  .background-run-row > .background-run-meta { display: block; margin-top: 4px; }
-  .background-run-detail { overflow-wrap: anywhere; }
-  .background-run-detail h3 { margin: 8px 0; font-size: var(--ui-font-heading-sm); }
-  .background-run-detail p { margin: 8px 0; }
-  .background-run-detail details { border-top: 1px solid var(--ui-border-subtle); padding: 8px 0; }
-  .background-run-detail summary { display: flex; align-items: center; gap: 8px; cursor: pointer; min-height: 36px; padding: 6px 0; list-style: none; font-weight: 500; }
-  .background-run-detail summary::-webkit-details-marker { display: none; }
-  .background-run-detail summary::marker { content: ''; }
-  .background-run-detail summary svg, .background-run-stop svg { width: 16px; height: 16px; flex-shrink: 0; }
-  .background-run-chevron { margin-left: auto; color: var(--graphite-mute); }
-  .background-run-disclosure[open] > summary .background-run-chevron { transform: rotate(90deg); }
-  .background-run-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-  .background-run-heading h3 { flex: 1; min-width: 0; }
-  .background-run-status { font-size: var(--ui-font-meta); padding: 3px 8px; border-radius: var(--ui-radius-control-compact); background: var(--paper-sunken); }
-  .background-run-command { margin: 12px 0; padding: 10px; border: 1px solid var(--ui-border-subtle); border-radius: var(--ui-radius-control); background: var(--paper-sunken); }
-  .background-run-command pre { margin: 6px 0 0; max-height: 120px; overflow: auto; }
-  .background-run-detail .background-run-output { padding: 10px; border-radius: var(--ui-radius-control); background: var(--paper-sunken); }
-  .background-run-detail dt { color: var(--graphite-mute); font-size: var(--ui-font-meta); }
-  .background-run-detail dd pre { margin: 0; }
-  .background-run-actions { border-top: 1px solid var(--ui-border-subtle); padding-top: 10px; margin-top: 4px; }
-  .background-run-actions:empty { display: none; }
-  .background-run-detail .background-run-stop { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 6px 10px; border: 1px solid var(--ui-border-subtle); border-radius: var(--ui-radius-control-compact); }
-  .background-run-detail .background-run-stop:disabled { opacity: .5; cursor: not-allowed; }
-  .background-run-detail .background-run-destructive { color: var(--state-danger); }
-  .background-run-detail .background-run-confirm { border: 0; margin: 0; padding: 0; }
-  .background-run-confirm > button + button { margin-left: 8px; }
-  .background-run-detail summary:focus-visible, .background-run-detail button:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 2px; }
-  .background-run-detail dd { margin: 4px 0 12px; }
-  .background-run-detail pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--ui-font-meta); }
-  .background-run-output { max-height: 180px; overflow: auto; }
-  .background-run-confirm { border-top: 1px solid var(--ui-border-subtle); margin-top: 12px; padding-top: 8px; }
-  .background-runtime-panel .background-run-destructive { color: var(--state-danger); }
-
-  /* 全局后台任务及工作台关联入口共用同一视图。 */
-  .workbench-view--threads {
-    padding: 12px 12px 16px;
-  }
-  .bg-threads-view {
-    display: grid;
-    grid-template-columns: minmax(140px, 38%) 1fr;
-    gap: 12px;
-    height: 100%;
-    min-height: 0;
-  }
-  .bg-threads-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-height: 0;
-    overflow: auto;
-    padding-right: 2px;
-  }
-  .bg-threads-item {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
-    width: 100%;
-    padding: 8px 10px;
-    border: 1px solid var(--ui-border-subtle, var(--chrome-hairline));
-    border-radius: var(--ui-radius-control);
-    background: transparent;
-    color: var(--graphite-base);
-    text-align: left;
-    cursor: pointer;
-  }
-  .bg-threads-item.is-active,
-  .bg-threads-item:hover {
-    background: var(--ui-surface-hover, var(--chrome-hover));
-  }
-  .bg-threads-item.is-running {
-    border-color: color-mix(in srgb, var(--azure-seal) 45%, transparent);
-  }
-  .bg-threads-item-status {
-    font-size: 11px;
-    color: var(--graphite-mute);
-  }
-  .bg-threads-item-command {
-    width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-family: var(--ui-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: 12px;
-  }
-  .bg-threads-item-meta {
-    font-size: 11px;
-    color: var(--graphite-mute);
-  }
-  .bg-threads-detail {
-    min-width: 0;
-    min-height: 0;
-    overflow: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 4px 2px 8px 4px;
-  }
-  .bg-threads-detail-header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .bg-threads-detail-status {
-    font-size: 13px;
-    font-weight: 600;
-  }
-  .bg-threads-detail-id {
-    margin-top: 2px;
-    font-size: 11px;
-    color: var(--graphite-mute);
-    word-break: break-all;
-  }
-  .bg-threads-stop {
-    flex: 0 0 auto;
-    padding: 6px 10px;
-    border: 0;
-    border-radius: var(--ui-radius-control);
-    background: var(--state-danger-soft);
-    color: var(--state-danger);
-    cursor: pointer;
-  }
-  .bg-threads-stop:disabled {
-    opacity: 0.6;
-    cursor: progress;
-  }
-  .bg-threads-field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 12px;
-    color: var(--graphite-mute);
-  }
-  .bg-threads-field pre {
-    margin: 0;
-    padding: 8px 10px;
-    border-radius: var(--ui-radius-control);
-    background: color-mix(in srgb, var(--graphite-base) 4%, transparent);
-    color: var(--graphite-base);
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-family: var(--ui-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: 12px;
-  }
-  .bg-threads-output {
-    max-height: 220px;
-    overflow: auto;
-  }
-  .bg-threads-meta-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px 14px;
-    font-size: 11px;
-    color: var(--graphite-mute);
-  }
-  .bg-threads-error {
-    margin: 0;
-    color: var(--state-danger);
-    font-size: 12px;
-  }
 
   @media (prefers-reduced-motion: reduce) {
     .browser-progress--active::before {
@@ -2476,18 +2183,6 @@
     height: 100%;
     border-radius: inherit;
     background: var(--ui-accent, var(--azure-seal));
-  }
-
-  /* 内联后台任务详情：嵌在对应小卡内的圆角子块。 */
-  /* 内联后台任务详情：展开时才出现的极轻块（唯一有底色的地方，因为含日志文本需要可读底）。 */
-  .task-monitor-run-details .background-run-detail {
-    font-size: var(--ui-font-control);
-    line-height: var(--ui-line-control);
-  }
-  .task-monitor-run-details .background-run-detail h3,
-  .task-monitor-run-details .background-run-detail button {
-    font-size: var(--ui-font-control);
-    line-height: inherit;
   }
   .task-monitor-run-details {
     margin: 6px 0 4px;

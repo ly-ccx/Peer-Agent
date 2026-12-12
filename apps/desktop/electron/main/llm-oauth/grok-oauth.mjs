@@ -6,7 +6,7 @@ import {
   ensureFreshGrokTokens as ensureFreshSharedGrokTokens,
   refreshGrokTokens as refreshSharedGrokTokens,
   startGrokOAuthLogin as startSharedGrokOAuthLogin,
-} from '@peer-agent/runtime-node';
+} from '../host-runtime/index.mjs';
 import { fetchGrokWithConnectionRecovery } from '../provider-transports/grok-fetch.mjs';
 import { createOAuthRefreshFetch } from '../provider-transports/oauth-refresh-fetch.mjs';
 

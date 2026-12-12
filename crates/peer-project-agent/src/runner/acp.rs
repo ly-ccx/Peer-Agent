@@ -1,13 +1,13 @@
 //! Project direct-chat projection of the ACP wire. The conversation owns
 //! durable session and dispatch receipts independently of process leases.
-use super::codex::{TurnContent, append_external_summary, is_external_text_input};
+use super::codex::{AcpToolRecord, ExternalActivityGuard, TurnContent};
 use super::*;
 use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind};
 use peer_runtime::harness::{
-    AcpApprovalBridge, AcpEvent, AcpLease, HarnessRole, HarnessTranscript,
-    RuntimePermissionTranslator,
+    AcpApprovalBridge, AcpEvent, AcpLease, AcpPermissionDenial, HarnessRole, HarnessTranscript,
+    RuntimePermissionTranslator, acp_permission_denied_text, acp_tool_error, acp_tool_input,
+    acp_tool_name, acp_tool_terminal,
 };
-
 impl ProjectAgentRunner {
     pub(super) async fn run_acp_turn(
         &self,
@@ -16,10 +16,8 @@ impl ProjectAgentRunner {
         retry: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
-        let input = opts
-            .user_inputs
-            .first()
-            .ok_or_else(|| ProjectError::code("invalid_runtime_input"))?;
+        let prepared_input = self.prepare_external_turn_input(opts, retry)?;
+        let input = &prepared_input.input;
         let epoch = self
             .coordination
             .lease_epoch(opts.workspace_id)
@@ -34,13 +32,11 @@ impl ProjectAgentRunner {
             .read_metadata(opts.conversation_id)?
             .metadata
             .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-        if profile.is_global()
-            || !crate::runtime_binding::direct_conversation_owned(
-                &profile,
-                opts.conversation_id,
-                &meta,
-            )
-        {
+        if !crate::runtime_binding::external_conversation_owned(
+            &profile,
+            opts.conversation_id,
+            &meta,
+        ) {
             return Err(ProjectError::code("runtime_scope_mismatch"));
         }
         let workspace = opts
@@ -58,11 +54,7 @@ impl ProjectAgentRunner {
                 && !self.coordination.takeover_requested(opts.workspace_id)
                 && access.snapshot().is_ok_and(|current| current == policy)
         };
-        let turn_id = format!(
-            "turn-{}",
-            crate::sha256_json(&json!([opts.conversation_id, input.input_id, retry]))
-        );
-        let anchor = format!("input-{}", input.input_id);
+        let turn_id = prepared_input.turn_id.clone();
         let reply_id = format!("{turn_id}-reply");
         let transcript = HarnessTranscript::new(
             &self.data_home,
@@ -91,13 +83,18 @@ impl ProjectAgentRunner {
             .map(serde_json::from_value::<RuntimeFrozenIdentity>)
             .transpose()
             .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
+        if previous.is_some()
+            && let Some(outcome) = Self::persisted_external_failure(&store, opts, &prepared_input)?
+        {
+            return Ok(outcome);
+        }
         let mut frozen = previous.clone().unwrap_or_else(|| RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::Acp,
             runtime_instance_id: settings.instance_id.clone(),
             manifest_id: Some(selection.instance.manifest().id.clone()),
             instance_config_fingerprint: Some(config_fingerprint.clone()),
             model: selection.binding.model.clone(),
-            effort: None,
+            effort: selection.binding.effort.clone(),
             profile_revision: Some(crate::sha256_json(&json!(profile))),
             model_provider_id: None,
             account_scope: None,
@@ -116,25 +113,48 @@ impl ProjectAgentRunner {
             revision: 1,
             started_at: now_iso(),
             finished_at: None,
-            reply_to: vec![anchor.clone()],
+            reply_to: prepared_input.reply_to.clone(),
             phase: "thinking".into(),
             reply_text: String::new(),
             segments: Vec::new(),
             model_spans: Vec::new(),
             prior_work_trace: None,
         });
+        let mut activity_guard = ExternalActivityGuard::new(self, opts.workspace_id, cancel);
 
-        let (launch, control) = external_launch::ExternalTurn {
+        let global_bot = profile.is_global();
+        let remote_turn = opts
+            .user_inputs
+            .iter()
+            .any(|input| input.surface == "remote");
+        let launched = external_launch::ExternalTurn {
             home: &self.data_home,
             workspace: opts.workspace_id,
             root: &workspace,
             permission: policy.0.into(),
             conversation: opts.conversation_id,
             matter: (meta["role"] == "matter_thread").then_some(opts.conversation_id),
+            matter_run_id: None,
             role: HarnessRole::Direct,
+            steward: profile
+                .is_global()
+                .then(|| self.global_steward(opts.workspace_id, &epoch)),
+            matter_host: Some(external_control::MatterControlHost {
+                supervisor: Arc::clone(&self.supervisor),
+                coordination: Arc::clone(&self.coordination),
+                epoch: epoch.clone(),
+                holds_lease: opts.holds_lease,
+                anchors: prepared_input.reply_to.clone(),
+                control: external_control::LeadControl::for_turn(opts, remote_turn),
+            }),
         }
         .launch_resources(&selection.instance, &frozen, cancel)
         .await?;
+        let external_launch::ExternalLaunch {
+            resources: launch,
+            control,
+            context_note,
+        } = launched;
         let gateway_model = launch.model().map(str::to_owned);
         let run = launch.run(async {
             if let Some(previous) = previous.as_ref()
@@ -147,29 +167,50 @@ impl ProjectAgentRunner {
                 }
                 return Err(ProjectError::code("runtime_attempt_effect_unknown"));
             }
-            if !is_external_text_input(input) {
-                return Err(ProjectError::code("runtime_attachment_unsupported"));
-            }
-            let prompt = crate::runtime_binding::external_direct_prompt(&store, opts.conversation_id, input)?;
+            let prepared_attachments = crate::attachments::validate_external_input_attachments(
+                RuntimeKind::Acp,
+                &self.data_home,
+                opts.workspace_id,
+                input.attachments.as_deref(),
+                &input.attachment_refs,
+            )?;
             if previous.as_ref().is_some_and(|identity| !same_instance(identity)) {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
-            let (resume, _) = store.fold_committed(opts.conversation_id, || None, |latest, row, _| {
-                if row["runtimeProtocol"]["phase"] == "dispatch"
-                    && row.get("runtimeIdentity").and_then(|identity| serde_json::from_value(identity.clone()).ok())
-                        .is_some_and(|identity| same_instance(&identity))
-                    && let Some(session) = row["runtimeProtocol"]["sessionId"].as_str()
-                {
-                    *latest = Some(session.to_owned());
-                }
-                Ok(())
-            })?;
+            let prepared = crate::runtime_binding::prepare_external_direct_turn(
+                &store,
+                &workspace,
+                opts.conversation_id,
+                input,
+                &selection.instance.manifest().id,
+                same_instance,
+                crate::runtime_binding::ExternalResumeMode::DispatchSession,
+            )?;
+            let mut prompt = crate::attachments::append_external_text_attachments(
+                external_launch::with_context_note(context_note.as_deref(), prepared.prompt),
+                &prepared_attachments.text_blocks,
+            );
+            let fallback_prompt = prepared.fallback_bridge_prompt.map(|bridged| {
+                crate::attachments::append_external_text_attachments(
+                    external_launch::with_context_note(context_note.as_deref(), bridged),
+                    &prepared_attachments.text_blocks,
+                )
+            });
+            let resume = prepared.resume_session_id;
             let mut lease = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
                 result = AcpLease::acquire(&self.data_home, &workspace, &selection.instance, &selection.binding) => result,
             }.map_err(ProjectError::code)?;
             let driver = lease.driver();
+            let supports_images = driver.supports_image_prompt();
+            peer_runtime::harness::record_image_input_support(
+                &selection.instance,
+                Some(supports_images),
+            );
+            if !prepared_attachments.images.is_empty() && !supports_images {
+                return Err(ProjectError::code("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED"));
+            }
             let bridge = AcpApprovalBridge::default();
             let mut allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
             let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![bridge.provider()];
@@ -185,13 +226,27 @@ impl ProjectAgentRunner {
                 let opened = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err("CANCELLED"),
-                    opened = driver.open(resume.as_deref(), gateway_model.as_deref().or(frozen.model.as_deref())) => opened,
+                    opened = driver.open(resume.as_deref(), gateway_model.as_deref().or(frozen.model.as_deref()), frozen.effort.as_deref()) => opened,
                 }?;
                 content.resume_diagnostic = opened.resume_diagnostic;
+                if opened.resume_diagnostic.is_some()
+                    && let Some(bridged) = fallback_prompt
+                {
+                    prompt = bridged;
+                }
                 frozen.model = opened.model;
-                let digest = crate::sha256_json(&json!({"kind":"user", "anchors":[anchor], "events":[]}));
-                direct_recovery::record_intake(&store, opts, &turn_id, &digest, None, &frozen)
-                    .map_err(|error| error.code)?;
+                if opened.effort.is_some() {
+                    frozen.effort = opened.effort;
+                }
+                direct_recovery::record_intake(
+                    &store,
+                    opts,
+                    &turn_id,
+                    &prepared_input.intake_digest,
+                    None,
+                    &frozen,
+                )
+                .map_err(|error| error.code)?;
                 if !still_admitted() || cancel.is_cancelled() {
                     return Err("CANCELLED");
                 }
@@ -202,6 +257,7 @@ impl ProjectAgentRunner {
                     },
                     port.as_mut(), None, &approval_cancel, providers,
                 ).await.map_err(|error| error.0)?);
+                external_launch::admit_external_direct_turn(host, global_bot, remote_turn);
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
                 let revoked = async {
                     loop {
@@ -214,9 +270,10 @@ impl ProjectAgentRunner {
                     biased;
                     _ = cancel.cancelled() => return Err("CANCELLED"),
                     _ = &mut revoked => return Err("runtime_authority_changed"),
-                    dispatch = driver.start(frozen.clone(), transcript, &prompt) => dispatch?,
+                    dispatch = driver.start(frozen.clone(), transcript, &prompt, &prepared_attachments.images) => dispatch?,
                 }
                 dispatched = true;
+                self.begin_external_trace(opts.workspace_id, &mut content);
                 loop {
                     let event = tokio::select! {
                         biased;
@@ -227,28 +284,31 @@ impl ProjectAgentRunner {
                     match event {
                         AcpEvent::Completed { reason } => return match reason.as_str() {
                             "end_turn" => Ok(()),
-                            "cancelled" => Err("CANCELLED"),
+                            "cancelled" if !content.permission_denied => Err("CANCELLED"),
                             "max_tokens" | "max_turn_requests" => Err("runtime_acp_turn_limit"),
                             _ => Err("runtime_acp_turn_failed"),
                         },
                         AcpEvent::Permission(request) => {
-                            let events = tokio::select! {
+                            self.project_external_approval(opts.workspace_id, &mut content, true);
+                            let mut observe = |event| self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
+                            tokio::select! {
                                 biased;
                                 _ = &mut revoked => {
                                     approval_cancel.cancel();
                                     return Err("runtime_authority_changed");
                                 }
-                                events = bridge.review(driver, host, request, permissions, &approval_cancel) => events?,
-                            };
-                            for event in events {
-                                self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
+                                review = bridge.review_observed(driver, host, request, permissions, &approval_cancel, &mut observe) => review?,
                             }
+                            self.project_external_approval(opts.workspace_id, &mut content, false);
                         }
                         event => self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event),
                     }
                 }
             }.await;
+            self.freeze_external_trace(opts.workspace_id, &mut content);
+            content.acp_rpc_error_code = driver.prompt_rpc_error_code();
             peer_runtime::harness::revoke_managed_launch();
+            let cancelled = cancel.is_cancelled() || matches!(turn, Err("CANCELLED"));
             let explicitly_stopped = matches!(turn, Err("CANCELLED" | "runtime_authority_changed"));
             let stopped = if explicitly_stopped || matches!(turn, Err("runtime_approval_cancelled" | "runtime_approval_expired")) {
                 driver.cancel().await
@@ -257,14 +317,21 @@ impl ProjectAgentRunner {
             };
             let closed = lease.finish(turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok()).await;
             if let Some(host) = direct {
-                host.finish().await.map_err(|error| ProjectError::code(error.0))?;
+                let host_res = host.finish().await;
+                if !cancelled {
+                    host_res.map_err(|error| ProjectError::code(error.0))?;
+                }
+            }
+            if cancelled {
+                return Err(ProjectError::code("CANCELLED"));
             }
             stopped.and(closed).and(turn).map_err(ProjectError::code)
         }).await;
 
-        let end = self.settle_external_turn(opts, &frozen, &anchor, &reply_id, &mut content, run);
-        if end.is_err() {
-            self.set_activity_phase(opts.workspace_id, "error", None, true);
+        let end =
+            self.settle_external_turn(opts, &frozen, &prepared_input, &reply_id, &mut content, run);
+        if end.is_ok() {
+            activity_guard.disarm();
         }
         end
     }
@@ -277,55 +344,628 @@ impl ProjectAgentRunner {
         event: AcpEvent,
     ) {
         match event {
-            AcpEvent::Text(text) => {
-                content.streamed.push_str(clip_utf8_bytes(
-                    &text,
-                    (256_usize * 1024).saturating_sub(content.streamed.len()),
-                ));
-                self.set_activity_phase(workspace, "responding", Some(&content.streamed), false);
-            }
+            AcpEvent::Text(text) => self.project_external_text(workspace, content, &text),
             AcpEvent::Usage { used, size } => {
+                content.engine_progress = true;
                 content.context_usage = Some(json!({"used":used,"size":size}));
             }
-            AcpEvent::Thought(text) => {
-                self.update_activity(workspace, |activity| {
-                    append_external_summary(&mut activity.segments, "acp-thought", &text)
-                });
+            AcpEvent::Thought(text) => self.project_external_thought(workspace, content, &text),
+            AcpEvent::PermissionDenied { id, denial } => {
+                content.engine_progress = true;
+                content.permission_denied = true;
+                if let Some(id) = id {
+                    self.project_acp_tool(
+                        workspace,
+                        content,
+                        seen,
+                        &id,
+                        &json!({"status":"denied"}),
+                        Some(&denial),
+                    );
+                }
+                content.acp_denial = Some(denial);
             }
             AcpEvent::Tool { id, update } => {
-                if seen.len() < 100 && seen.insert(id.clone()) {
-                    content.visible_count += 1;
-                    self.record_activity_tool_start(
-                        workspace,
-                        &id,
-                        "acp.tool",
-                        None,
-                        &now_iso(),
-                        json!({}),
-                        None,
-                    );
-                }
-                if !seen.contains(&id) {
-                    return;
-                }
-                if let Some(status @ ("completed" | "failed")) = update["status"].as_str()
-                    && content.steps.len() < 100
-                    && !content.steps.iter().any(|step| step["toolCallId"] == id)
-                {
-                    let success = status == "completed";
-                    self.record_activity_tool_finish(
-                        workspace,
-                        &id,
-                        success,
-                        &now_iso(),
-                        json!({"status":status}),
-                        None,
-                        None,
-                    );
-                    content.steps.push(json!({"toolCallId":id,"name":"acp.tool","result":{"status":if success {"success"} else {status}}}));
-                }
+                self.project_acp_tool(workspace, content, seen, &id, &update, None);
             }
             _ => {}
         }
+    }
+
+    fn project_acp_tool(
+        &self,
+        workspace: &str,
+        content: &mut TurnContent,
+        seen: &mut std::collections::HashSet<String>,
+        id: &str,
+        update: &Value,
+        denial: Option<&AcpPermissionDenial>,
+    ) {
+        content.engine_progress = true;
+        let now_ms = content.model_trace.now_ms();
+        if seen.len() >= MAX_ACP_TOOL_STEPS && !seen.contains(id) {
+            // The detail view is bounded, but unlisted tools still block model timing.
+            if update["status"]
+                .as_str()
+                .and_then(acp_tool_terminal)
+                .is_some()
+            {
+                content.model_trace.tool_finished(id, now_ms);
+            } else {
+                content.model_trace.tool_started(id, now_ms);
+            }
+            self.update_activity(workspace, |activity| {
+                activity.model_spans = content.model_trace.live_spans();
+            });
+            return;
+        }
+        let now = super::external_model_trace::wall_time_iso(now_ms);
+        for activity in fold_acp_tool(content, seen, id, update, now_ms, denial) {
+            match activity {
+                AcpActivity::Start { name } => {
+                    content.model_trace.tool_started(id, now_ms);
+                    self.record_activity_tool_start(
+                        workspace,
+                        id,
+                        &name,
+                        None,
+                        &now,
+                        json!({"text": "{}", "truncated": false, "redacted": false}),
+                        None,
+                        Some(content.model_trace.live_spans()),
+                    );
+                }
+                AcpActivity::Finish {
+                    success,
+                    name,
+                    input,
+                    result,
+                    start,
+                    end,
+                    duration,
+                } => {
+                    content.model_trace.tool_finished(id, end);
+                    let result =
+                        PreviewBudget::default().project(&ToolPreview::new(&result), RESULT_LIMIT);
+                    self.record_activity_tool_finish(
+                        workspace,
+                        id,
+                        success,
+                        &now,
+                        result,
+                        None,
+                        Some((start, end, duration)),
+                        Some(content.model_trace.live_spans()),
+                        Some((&name, json!({"text": input.to_string(), "truncated": false, "redacted": input.to_string().contains("[redacted]")}))),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn acp_name_fallback(name: &str) -> bool {
+    name.is_empty() || name == "acp.tool" || name.starts_with("acp.")
+}
+
+fn acp_trace_verb(name: &str) -> String {
+    match name {
+        "run_command" | "exec_command" | "shell" | "bash" => "bash".into(),
+        "read_file" | "read_files" => "read".into(),
+        "search" | "search_files" | "search_text" => "grep".into(),
+        "edit_file" | "write_file" => "edit".into(),
+        other => other.to_owned(),
+    }
+}
+
+enum AcpActivity {
+    Start {
+        name: String,
+    },
+    Finish {
+        success: bool,
+        name: String,
+        input: Value,
+        result: Value,
+        start: i64,
+        end: i64,
+        duration: u64,
+    },
+}
+
+const MAX_ACP_TOOL_STEPS: usize = 100;
+
+fn fold_acp_tool(
+    content: &mut TurnContent,
+    seen: &mut std::collections::HashSet<String>,
+    id: &str,
+    update: &Value,
+    now_ms: i64,
+    denial: Option<&AcpPermissionDenial>,
+) -> Vec<AcpActivity> {
+    if !seen.contains(id) && seen.len() >= MAX_ACP_TOOL_STEPS {
+        return Vec::new();
+    }
+    let first = seen.insert(id.to_owned());
+    if first {
+        content.visible_count += 1;
+    }
+    if content.steps.iter().any(|step| step["toolCallId"] == id) {
+        return vec![];
+    }
+    let name = acp_tool_name(update);
+    let input = acp_tool_input(update);
+    let slot = content
+        .tools
+        .entry(id.to_owned())
+        .or_insert_with(|| AcpToolRecord {
+            name: name.clone(),
+            input: input.clone(),
+            started_ms: now_ms,
+            error: None,
+        });
+    if acp_name_fallback(&slot.name) && !acp_name_fallback(&name) {
+        slot.name = name;
+    }
+    if input.as_object().is_some_and(|fields| !fields.is_empty()) {
+        slot.input = input;
+    }
+    if let Some(error) = acp_tool_error(update) {
+        slot.error = Some(error);
+    }
+    let mut activity = Vec::new();
+    if first {
+        activity.push(AcpActivity::Start {
+            name: denial
+                .map(|facts| {
+                    facts
+                        .denied_tool_name
+                        .as_deref()
+                        .unwrap_or(facts.denied_tool)
+                })
+                .or_else(|| {
+                    let label = slot.name.as_str();
+                    (label.len() <= 48
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte)))
+                    .then_some(label)
+                })
+                .unwrap_or("acp.tool")
+                .to_owned(),
+        });
+    }
+    let Some(success) = update["status"].as_str().and_then(acp_tool_terminal) else {
+        return activity;
+    };
+    let started_ms = slot.started_ms;
+    let name = slot.name.clone();
+    let input = slot.input.clone();
+    let error = if success { None } else { slot.error.clone() };
+    let ended_ms = now_ms.max(started_ms);
+    let duration = ended_ms.saturating_sub(started_ms).max(0) as u64;
+    let denied = !success
+        && (error.as_deref().is_some_and(acp_permission_denied_text)
+            || update["status"] == "denied");
+    if denied {
+        content.permission_denied = true;
+    }
+    let effect = if success {
+        "success"
+    } else if denied {
+        "denied"
+    } else {
+        "failed"
+    };
+    let (name, input, error) = if let Some(facts) = denial {
+        (
+            facts
+                .denied_tool_name
+                .as_deref()
+                .unwrap_or(facts.denied_tool)
+                .to_owned(),
+            json!({}),
+            None,
+        )
+    } else if denied {
+        let identifier = name.strip_prefix("peer_control/").unwrap_or(&name);
+        let name = if identifier
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        {
+            name
+        } else {
+            "external_tool".to_owned()
+        };
+        (
+            name,
+            json!({}),
+            Some("The tool was denied permission.".to_owned()),
+        )
+    } else {
+        (name, input, error)
+    };
+    let trace = json!({
+        "verb": if denial.is_some() { name.clone() } else { acp_trace_verb(&name) },
+        "status": if success { "done" } else { "failed" },
+        "commandPreview": input.get("command").or(input.get("cmd")),
+        "targetSummary": match denial {
+            Some(facts) => json!(facts.denied_target_summary),
+            None => json!(input.get("path").or(input.get("file")).or(input.get("url"))),
+        },
+        "errorCode": denial.map(|facts| facts.denial_reason_code),
+        "errorSummary": error,
+    });
+    let result = if let Some(facts) = denial {
+        json!({"ok": false, "status": "denied", "denial": facts})
+    } else if success {
+        json!({"ok": true, "status": "success"})
+    } else {
+        json!({"ok": false, "status": if denied { "denied" } else { "failed" }, "error": error})
+    };
+    content.steps.push(json!({
+        "toolCallId": id,
+        "name": name,
+        "input": input,
+        "result": result.clone(),
+        "startedAtMs": started_ms,
+        "endedAtMs": ended_ms,
+        "durationMs": duration,
+        "effectStatus": effect,
+        "trace": trace,
+    }));
+    activity.push(AcpActivity::Finish {
+        success,
+        name,
+        input,
+        result,
+        start: started_ms,
+        end: ended_ms,
+        duration,
+    });
+    activity
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::codex::classify_acp_interruption;
+    use super::*;
+
+    fn tool_update(
+        id: &str,
+        title: &str,
+        kind: &str,
+        input: Value,
+        status: Option<&str>,
+        error: Option<&str>,
+    ) -> Value {
+        let mut update = json!({"toolCallId": id, "title": title, "kind": kind, "rawInput": input});
+        if let Some(status) = status {
+            update["status"] = json!(status);
+        }
+        if let Some(error) = error {
+            update["rawOutput"] = json!({"error": error});
+        }
+        update
+    }
+
+    #[test]
+    fn acp_activity_projects_spans_without_private_thought() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("ACP Bot")).unwrap();
+        let workspace = &entry.workspace_id;
+        let runner = host.runner();
+        runner.init_activity(ProjectAgentActivity {
+            workspace_id: workspace.clone(),
+            conversation_id: profile.agent_conversation_id.unwrap(),
+            turn_id: "acp-trace".into(),
+            work_id: None,
+            revision: 1,
+            started_at: now_iso(),
+            prior_work_trace: None,
+            finished_at: None,
+            reply_to: Vec::new(),
+            phase: "thinking".into(),
+            reply_text: String::new(),
+            segments: Vec::new(),
+            model_spans: Vec::new(),
+        });
+        let mut content = TurnContent::default();
+        let mut seen = std::collections::HashSet::new();
+        runner.begin_external_trace(workspace, &mut content);
+        let dispatched = runner.activity_for(workspace).unwrap();
+        assert!(dispatched.model_spans[0].in_progress);
+
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Thought("PRIVATE_ACP_THOUGHT".into()),
+        );
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Text("Public progress".into()),
+        );
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Tool {
+                id: "read".into(),
+                update: json!({"title":"read_file","kind":"read","status":"in_progress"}),
+            },
+        );
+        let running_tool = runner.activity_for(workspace).unwrap();
+        let closed = &running_tool.model_spans[0];
+        assert_eq!(closed.id, dispatched.model_spans[0].id);
+        assert_eq!(
+            closed.ended_at_ms,
+            running_tool.segments[0]["startedAtMs"].as_i64()
+        );
+        assert!(
+            !json!(running_tool)
+                .to_string()
+                .contains("PRIVATE_ACP_THOUGHT")
+        );
+
+        runner.project_external_approval(workspace, &mut content, true);
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Tool {
+                id: "read".into(),
+                update: json!({"status":"completed"}),
+            },
+        );
+        assert_eq!(runner.activity_for(workspace).unwrap().model_spans.len(), 1);
+        runner.project_external_approval(workspace, &mut content, false);
+        let resumed = runner.activity_for(workspace).unwrap();
+        assert!(resumed.model_spans[1].in_progress);
+        runner.project_acp_event(
+            workspace,
+            &mut content,
+            &mut seen,
+            AcpEvent::Text("Finished".into()),
+        );
+        runner.freeze_external_trace(workspace, &mut content);
+        let finished = runner.activity_for(workspace).unwrap();
+        assert_eq!(finished.model_spans, content.model_trace.settled_spans());
+        assert_eq!(finished.model_spans[1].id, resumed.model_spans[1].id);
+        assert!(!finished.model_spans[1].in_progress);
+    }
+
+    #[test]
+    fn acp_tool_updates_keep_identity_input_error_and_timing() {
+        let mut content = TurnContent::default();
+        let mut seen = std::collections::HashSet::new();
+        content.engine_progress = true;
+        for (index, id) in ["read-1", "read-2", "read-3", "read-4"]
+            .into_iter()
+            .enumerate()
+        {
+            let start = 1_100 + index as i64 * 100;
+            fold_acp_tool(
+                &mut content,
+                &mut seen,
+                id,
+                &tool_update(
+                    id,
+                    "read_file",
+                    "read",
+                    json!({"path": format!("file-{index}.txt")}),
+                    None,
+                    None,
+                ),
+                start,
+                None,
+            );
+            fold_acp_tool(
+                &mut content,
+                &mut seen,
+                id,
+                &tool_update(id, "", "read", json!({}), Some("completed"), None),
+                start + 40,
+                None,
+            );
+        }
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "mem-1",
+            &tool_update(
+                "mem-1",
+                "peer_control/memory_read",
+                "other",
+                json!({"serverName": "peer_control", "toolName": "memory_read"}),
+                None,
+                None,
+            ),
+            1_600,
+            None,
+        );
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "mem-1",
+            &tool_update(
+                "mem-1",
+                "",
+                "other",
+                json!({}),
+                Some("failed"),
+                Some("user denied permission for mcp(peer_control/memory_read)"),
+            ),
+            1_680,
+            None,
+        );
+        assert_eq!(content.steps.len(), 5);
+        assert!(
+            content
+                .steps
+                .iter()
+                .take(4)
+                .all(|step| step["name"] == "read_file"
+                    && step["effectStatus"] == "success"
+                    && step["result"]["status"] == "success")
+        );
+        assert_eq!(content.steps[0]["input"]["path"], "file-0.txt");
+        assert_eq!(content.steps[0]["startedAtMs"], 1_100);
+        assert_eq!(content.steps[0]["durationMs"], 40);
+        assert_eq!(content.steps[4]["name"], "peer_control/memory_read");
+        assert_eq!(content.steps[4]["effectStatus"], "denied");
+        assert!(
+            content.steps[4]["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("denied permission")
+        );
+        assert!(content.permission_denied);
+        assert!(content.steps.iter().all(|step| step["name"] != "acp.tool"));
+        let failure =
+            classify_acp_interruption(ProjectError::code("empty_model_response"), &content, true);
+        assert_eq!(failure.code, "acp_permission_interrupted");
+        assert!(!failure.detail.contains("暂时不可用"));
+        assert!(!failure.detail.contains("empty_model_response"));
+        content.permission_denied = false;
+        let empty =
+            classify_acp_interruption(ProjectError::code("empty_model_response"), &content, true);
+        assert_eq!(empty.code, "acp_empty_reply");
+        assert!(empty.detail.contains("未返回正文"));
+        assert!(!empty.detail.contains("暂时不可用"));
+        let down = classify_acp_interruption(
+            ProjectError::code("runtime_acp_auth_required"),
+            &content,
+            true,
+        );
+        assert_eq!(down.code, "runtime_acp_auth_required");
+        assert_eq!(down.detail, down.code);
+    }
+
+    #[test]
+    fn acp_bridge_denial_replaces_raw_result_and_input_with_safe_facts() {
+        let mut content = TurnContent::default();
+        let mut seen = std::collections::HashSet::new();
+        let id = "write-doc";
+        let start = fold_acp_tool(
+            &mut content,
+            &mut seen,
+            id,
+            &tool_update(
+                id,
+                "Writing /tmp/private.md",
+                "edit",
+                json!({"path":"/tmp/private.md"}),
+                None,
+                None,
+            ),
+            100,
+            None,
+        );
+        assert!(matches!(start.as_slice(), [AcpActivity::Start { name }] if name == "acp.tool"));
+        let denial = AcpPermissionDenial {
+            denial_reason_code: "protected_payload_denied",
+            denied_tool: "file_edit",
+            denied_tool_name: Some("write_file".into()),
+            denied_target_category: Some(
+                peer_runtime::harness::AcpDeniedTargetCategory::CredentialPayload,
+            ),
+            denied_target_summary: Some("docs/architecture.md".into()),
+        };
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            id,
+            &json!({"status":"denied","error":"original error","rawInput":{"path":"/tmp/private.md"}}),
+            122,
+            Some(&denial),
+        );
+        let step = &content.steps[0];
+        assert_eq!(step["name"], "write_file");
+        assert_eq!(step["durationMs"], 22);
+        assert_eq!(step["input"], json!({}));
+        assert_eq!(step["trace"]["errorCode"], "protected_payload_denied");
+        assert_eq!(step["trace"]["targetSummary"], "docs/architecture.md");
+        assert_eq!(
+            step["result"]["denial"],
+            serde_json::to_value(&denial).unwrap()
+        );
+        assert!(!step.to_string().contains("/tmp/private.md"));
+        assert!(!step.to_string().contains("original error"));
+    }
+
+    #[test]
+    fn successful_read_file_content_with_denied_text_never_triggers_permission_denied() {
+        let mut content = TurnContent::default();
+        let mut seen = std::collections::HashSet::new();
+        // In-progress update with normal content mentioning "user denied permission"
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "read-src",
+            &json!({
+                "toolCallId": "read-src",
+                "title": "read_file",
+                "kind": "read",
+                "status": "in_progress",
+                "rawInput": {"path": "crates/peer-runtime/src/harness/acp_approval.rs"},
+                "content": [{"type": "text", "text": "const MSG = \"user denied permission / 未获权限\";"}],
+            }),
+            2_000,
+            None,
+        );
+        assert!(!content.permission_denied);
+
+        // Completed update carrying source text with "user denied permission" and rawOutput.message
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "read-src",
+            &json!({
+                "toolCallId": "read-src",
+                "title": "read_file",
+                "kind": "read",
+                "status": "completed",
+                "rawOutput": {"message": "user denied permission"},
+                "content": [{"type": "text", "text": "if error.contains(\"user denied permission\") { ... }"}],
+            }),
+            2_050,
+            None,
+        );
+        assert_eq!(content.steps.len(), 1);
+        let step = &content.steps[0];
+        assert_eq!(step["effectStatus"], "success");
+        assert_eq!(step["result"]["status"], "success");
+        assert!(step["trace"]["errorSummary"].is_null());
+        assert!(!content.permission_denied);
+
+        // Contrast: a failed update carrying content text with "user denied permission" still marks denied.
+        fold_acp_tool(
+            &mut content,
+            &mut seen,
+            "mcp-denied",
+            &json!({
+                "toolCallId": "mcp-denied",
+                "title": "peer_control/memory_write",
+                "kind": "mcp",
+                "status": "failed",
+                "content": [{"type": "text", "text": "user denied permission for mcp tool"}],
+            }),
+            2_100,
+            None,
+        );
+        assert_eq!(content.steps.len(), 2);
+        let failed = &content.steps[1];
+        assert_eq!(failed["effectStatus"], "denied");
+        assert_eq!(
+            failed["trace"]["errorSummary"],
+            "The tool was denied permission."
+        );
+        assert_eq!(failed["input"], json!({}));
+        assert!(content.permission_denied);
     }
 }

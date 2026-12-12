@@ -198,7 +198,7 @@ jobs:
         timeout-minutes: 12
         run: bash scripts/ci-install-linux-deps.sh
       - name: Build JavaScript reference packages
-        run: pnpm --filter '@peer-agent/runtime-node...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
+        run: pnpm --filter '@peer-agent/protocol...' --filter '@peer-agent/runtime-core...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
       - name: Run Rust L0 properties
         run: python3 .github/workflows/run-properties.py fixed
       - uses: actions/upload-artifact@v7
@@ -290,7 +290,7 @@ jobs:
         run: cargo test --locked -p peer-project-agent --lib --features peer-project-agent/test-fixtures --no-run
       - name: Build JavaScript reference packages
         if: matrix.phase != 'rust-unit'
-        run: pnpm --filter '@peer-agent/runtime-node...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
+        run: pnpm --filter '@peer-agent/protocol...' --filter '@peer-agent/runtime-core...' --filter '@peer-agent/conversation-store...' --filter '@peer-agent/credential-helper...' build
       - name: Run the Rust shard
         env:
           CARGO_BUILD_JOBS: '4'

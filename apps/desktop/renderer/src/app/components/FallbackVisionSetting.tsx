@@ -23,10 +23,7 @@ export function FallbackVisionSetting({ i18n, value, groups, saving, onChange }:
     ? model?.label ?? (i18n.locale === 'zh-CN' ? '模型不可用' : 'Model unavailable')
     : i18n.t('settings.fallbackVision.none');
   return (
-    <section className="llm-connected-group llm-fallback-vision" aria-label={title}>
-      <header className="llm-connected-band">
-        <h2>{title}</h2>
-      </header>
+    <section className="llm-fallback-vision" aria-label={title}>
       <button type="button" className="llm-fallback-vision-toggle" aria-expanded={expanded} aria-controls={contentId}
         onClick={() => setExpanded(open => !open)}>
         <span className="llm-fallback-vision-copy">

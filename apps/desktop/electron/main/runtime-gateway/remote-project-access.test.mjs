@@ -4,7 +4,7 @@ import {mkdtempSync,mkdirSync,rmSync,readFileSync} from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {createConversationStore} from '@peer-agent/conversation-store';
-import {createBotDirectory,createBotLifecycle,createInputQueue,createProjectRegistry,createRemoteReceiptStore} from '@peer-agent/runtime-node';
+import {createBotDirectory,createBotLifecycle,createInputQueue,createProjectRegistry,createRemoteReceiptStore} from '../host-runtime/index.mjs';
 import {createRemoteProjectAccess} from './remote-project-access.mjs';
 
 function fixture(t) {

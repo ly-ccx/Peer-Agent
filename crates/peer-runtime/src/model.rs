@@ -569,44 +569,67 @@ impl PreparedRequest<'_> {
         let mut request_identity = None;
         let mut phase = Connect;
         let mut response_metadata = None;
+        // Set only when a single HTTP 400 names the other token-limit field.
+        let mut adapted_body: Option<Value> = None;
         let read = async {
-            let send_request = async {
-                match &model.compatibility {
-                    Some(adapter) => adapter.send(model, &self.bytes, cancel, &admit).await,
-                    None => {
-                        let request = model
-                            .request_builder(model.endpoint.clone(), "text/event-stream", cancel)
-                            .await?
-                            .body(self.bytes.clone());
-                        send_admitted(request, &admit).await
-                    }
-                }
-            };
+            let mut outbound = self.bytes.clone();
+            let mut param_retried = false;
             request_identity = model.pricing.group_id.as_ref().and_then(|_| {
                 let at = time::OffsetDateTime::now_utc()
                     .format(&time::format_description::well_known::Rfc3339)
                     .ok()?;
                 Some((uuid::Uuid::new_v4().to_string(), at))
             });
-            let mut response = tokio::time::timeout(model.deadline, send_request)
-                .await
-                .map_err(|_| ModelError::new("model_timeout").at(Headers))??;
-            let status = response.status().as_u16();
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|header| header.to_str().ok())
-                .and_then(|raw| retry::retry_after_ms(raw, time::OffsetDateTime::now_utc()));
-            response_metadata = Some((status, retry_after));
-            phase = Headers;
-            if let Some(error) = ModelError::http_access_rejection(status) {
-                return Err(error);
-            }
-            if status == 407 {
-                return Err(ModelError::new("model_http_rejected"));
-            }
-            phase = FirstByte;
-            if !response.status().is_success() {
+            let mut response = loop {
+                phase = Connect;
+                let send_request = async {
+                    match &model.compatibility {
+                        Some(adapter) => adapter.send(model, &outbound, cancel, &admit).await,
+                        None => {
+                            let request = model
+                                .request_builder(
+                                    model.endpoint.clone(),
+                                    "text/event-stream",
+                                    cancel,
+                                )
+                                .await?
+                                .body(outbound.clone());
+                            send_admitted(request, &admit).await
+                        }
+                    }
+                };
+                // Replay budget covers connecting and receiving headers only.
+                // It must not stay armed after a 2xx stream has started.
+                let budget = phase_budget(model.deadline, retry_deadline)
+                    .map_err(|error| error.at(phase))?;
+                let mut response = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
+                    _ = tokio::time::sleep(budget) => {
+                        Err(ModelError::new("model_timeout").at(Headers))
+                    }
+                    result = send_request => result,
+                }?;
+                let status = response.status().as_u16();
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|header| header.to_str().ok())
+                    .and_then(|raw| retry::retry_after_ms(raw, time::OffsetDateTime::now_utc()));
+                response_metadata = Some((status, retry_after));
+                phase = Headers;
+                if let Some(error) = ModelError::http_access_rejection(status) {
+                    return Err(error);
+                }
+                if status == 407 {
+                    return Err(ModelError::new("model_http_rejected"));
+                }
+                phase = FirstByte;
+                if response.status().is_success() {
+                    break response;
+                }
+                let budget = phase_budget(model.deadline, retry_deadline)
+                    .map_err(|error| error.at(phase))?;
                 let read_error = async {
                     let mut body = Vec::new();
                     while let Some(chunk) = response_chunk(&mut response, model.deadline).await? {
@@ -618,18 +641,40 @@ impl PreparedRequest<'_> {
                     }
                     Ok(body)
                 };
-                let body = tokio::time::timeout(model.deadline, read_error)
-                    .await
-                    .map_err(|_| ModelError::new("model_timeout"))??;
+                let body = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
+                    _ = tokio::time::sleep(budget) => Err(ModelError::new("model_timeout")),
+                    result = read_error => result,
+                }?;
+                if !param_retried
+                    && model.wire == wire::Wire::Chat
+                    && let Some(next) = wire::adapt_chat_completion_rejection(
+                        adapted_body.as_ref().unwrap_or(&self.body),
+                        status,
+                        &String::from_utf8_lossy(&body),
+                    )
+                {
+                    outbound = bytes::Bytes::from(
+                        serde_json::to_vec(&next)
+                            .map_err(|_| ModelError::new("model_request_invalid"))?,
+                    );
+                    adapted_body = Some(next);
+                    param_retried = true;
+                    continue;
+                }
                 return Err(if model.is_official_gemini() && status == 429 {
                     ModelError::gemini_429(&body)
                 } else {
                     ModelError::http(status, &body)
                 });
-            }
+            };
             if !sse_content_type_allowed(response.headers()) {
                 return Err(ModelError::new("model_content_type_invalid").at(Headers));
             }
+            // A validated 2xx event stream is paced by cancellation and the
+            // per-chunk idle deadline. The 60s replay window stops here, so a
+            // healthy long generation is not cut off mid-thought.
             let decoder = stream.as_mut().expect("one request decoder");
             let mut shown = 0;
             let mut shown_thinking = 0;
@@ -665,7 +710,7 @@ impl PreparedRequest<'_> {
                 }
             }
             final_observation = decoder.observed_usage();
-            spend_facts = decoder.spend_facts(&self.body);
+            spend_facts = decoder.spend_facts(adapted_body.as_ref().unwrap_or(&self.body));
             let mut turn = stream
                 .take()
                 .expect("one request decoder")
@@ -676,16 +721,9 @@ impl PreparedRequest<'_> {
             }
             Ok(turn)
         };
-        let retry_timeout = async {
-            match retry_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
-            _ = retry_timeout => Err(ModelError::new("model_timeout")),
             // Keep the streaming reader off the enclosing conversation future's stack.
             result = Box::pin(read) => result,
         };
@@ -699,7 +737,7 @@ impl PreparedRequest<'_> {
         let observation =
             final_observation.or_else(|| stream.as_ref().and_then(stream::Stream::observed_usage));
         if let Some(decoder) = &stream {
-            spend_facts = decoder.spend_facts(&self.body);
+            spend_facts = decoder.spend_facts(adapted_body.as_ref().unwrap_or(&self.body));
         }
         let request_spend =
             request_identity
@@ -754,6 +792,22 @@ impl PreparedRequest<'_> {
             })
     }
 }
+/// Remaining time for connect, response headers, or a non-2xx error body.
+/// An already elapsed replay deadline fails immediately instead of starting I/O.
+fn phase_budget(
+    deadline: Duration,
+    retry_deadline: Option<tokio::time::Instant>,
+) -> Result<Duration, ModelError> {
+    let Some(limit) = retry_deadline else {
+        return Ok(deadline);
+    };
+    let now = tokio::time::Instant::now();
+    if now >= limit {
+        return Err(ModelError::new("model_timeout"));
+    }
+    Ok(deadline.min(limit.saturating_duration_since(now)))
+}
+
 async fn response_chunk(
     response: &mut reqwest::Response,
     timeout: Duration,

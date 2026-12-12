@@ -202,6 +202,10 @@ fn adr144_cleanup_gates_active_dirty_and_unknown_and_supports_explicit_discard()
     reviewed(&f, &mut plan);
     let worktree = tree(&plan["deliveryBinding"]).to_owned();
     fs::write(worktree.join("unsaved"), "retain").unwrap();
+    assert_eq!(
+        supervisor.cleanup_snapshot(&plan).unwrap()["decision"],
+        "requires_confirmation"
+    );
     assert_eq!(cleanup().unwrap_err().code, "worktree_cleanup_dirty");
     assert_eq!(fs::read(worktree.join("unsaved")).unwrap(), b"retain");
     fs::remove_file(worktree.join("unsaved")).unwrap();
@@ -1014,7 +1018,7 @@ async fn adr144_repaired_merge_conflict_enters_a_fresh_handoff_card_and_approval
 }
 
 #[tokio::test]
-async fn adr144_repaired_target_tip_requires_review_and_a_fresh_handoff_approval() {
+async fn adr144_target_tip_change_cannot_start_conflict_repair() {
     repaired_handoff(true).await;
 }
 
@@ -1061,18 +1065,40 @@ async fn repaired_handoff(tip_changed: bool) {
         );
         format!("card:question:{}:{question}", summary.session_id)
     };
-    let answer = |id: &str, text: &str| {
-        f.host
-            .handle_handoff_answer(&f.scope, &summary.session_id, id, text)
-            .unwrap()
+    let answer = |id: &str, action: &str| {
+        let request = serde_json::from_value(json!({
+            "workspaceId":f.scope,"sessionId":summary.session_id,
+            "questionId":id.rsplit(':').next().unwrap(),"cardId":id,
+            "action":action,"operationId":uuid::Uuid::new_v4().to_string(),
+        }))
+        .unwrap();
+        f.host.act_handoff_card(&request)
     };
-    let first = answer(&answer_id(&plan, false), "合回改动");
-    assert_eq!(first["outcome"]["reason"], stopped_reason);
+    let first = answer(&answer_id(&plan, false), "merge_now");
+    assert_eq!(first["reason"], stopped_reason, "{first}");
     let stopped = supervisor.read_plan(&summary.plan_id).unwrap();
     assert_eq!(stopped["deliveryBinding"]["expectedTargetTip"], bound_tip);
     assert!(stopped["delegationOrigin"]["handoffAuthorizedAt"].is_string());
-    let stale = answer_id(&stopped, true);
-    assert_eq!(answer(&stale, "让任务自己解决")["repairing"], true);
+    let stale = answer_id(&stopped, !tip_changed);
+    if tip_changed {
+        assert_eq!(
+            answer(&stale, "resolve_conflict_in_task")["reason"],
+            "HANDOFF_ACTION_NOT_ALLOWED"
+        );
+        assert_eq!(
+            answer(&stale, "recheck_target")["reason"],
+            "target_tip_changed"
+        );
+        assert_eq!(git(repo, &["rev-parse", "HEAD"]), target);
+        return;
+    }
+    assert_eq!(first["conflictFiles"], json!(["file"]));
+    assert_eq!(first["conflictFilesTotal"], 1);
+    assert_eq!(first["conflictFilesTruncated"], false);
+    assert_eq!(
+        answer(&stale, "resolve_conflict_in_task")["status"],
+        "repairing"
+    );
     let repairing = supervisor.read_plan(&summary.plan_id).unwrap();
     assert!(repairing["delegationOrigin"]["handoffAuthorizedAt"].is_null());
     assert!(repairing["deliveryReview"].is_null());
@@ -1085,21 +1111,17 @@ async fn repaired_handoff(tip_changed: bool) {
 
     let root = tree(&repairing["deliveryBinding"]);
     let mut responses: Vec<ScriptHandler> = Vec::new();
-    if tip_changed {
-        assert_eq!(repairing["handoffRepair"]["targetTip"], target);
-        let target_commit = target.clone();
-        responses.push(Box::new(move |req| {
-            assert!(req.to_string().contains(&target_commit));
-            sse_tool_call(
-                "repair-files",
-                "write_file",
-                &json!({"path":"delivered", "content":"resolution"}),
-            )
-        }));
-    } else {
-        fs::write(root.join("file"), "worker target").unwrap();
-        fs::write(root.join("delivered"), "resolution").unwrap();
-    }
+    assert_eq!(repairing["handoffRepair"]["targetTip"], target);
+    let target_commit = target.clone();
+    fs::write(root.join("file"), "worker target").unwrap();
+    responses.push(Box::new(move |req| {
+        assert!(req.to_string().contains(&target_commit));
+        sse_tool_call(
+            "repair-files",
+            "write_file",
+            &json!({"path":"delivered","content":"resolution"}),
+        )
+    }));
     responses.push(Box::new(|req| {
         assert!(req.to_string().contains("用户要求解决合回问题"));
         sse_tool_call(
@@ -1136,10 +1158,8 @@ async fn repaired_handoff(tip_changed: bool) {
         .unwrap_or_else(|| panic!("delivery review missing after repair: {repaired}"));
     assert_ne!(new_head, original);
     assert_eq!(git(repo, &["rev-parse", "HEAD"]), target);
-    if tip_changed {
-        assert_eq!(repaired["deliveryReview"]["snapshot"]["targetTip"], target);
-        assert_eq!(repaired["deliveryBinding"]["expectedTargetTip"], target);
-    }
+    assert_eq!(repaired["deliveryReview"]["snapshot"]["targetTip"], target);
+    assert_eq!(repaired["deliveryBinding"]["expectedTargetTip"], target);
 
     let decision = f
         .host
@@ -1149,21 +1169,16 @@ async fn repaired_handoff(tip_changed: bool) {
     let awaiting = supervisor.read_plan(&summary.plan_id).unwrap();
     assert!(awaiting["delegationOrigin"]["handoffAuthorizedAt"].is_null());
     assert_eq!(git(repo, &["rev-parse", "HEAD"]), target);
-    assert_eq!(answer(&stale, "让任务自己解决")["handled"], false);
-    let handed_off = answer(&answer_id(&awaiting, false), "合回改动");
-    assert_eq!(handed_off["outcome"]["status"], "delivered");
+    assert_eq!(answer(&stale, "resolve_conflict_in_task")["handled"], false);
+    let handed_off = answer(&answer_id(&awaiting, false), "merge_now");
+    assert_eq!(handed_off["status"], "delivered");
     assert_eq!(fs::read(repo.join("delivered")).unwrap(), b"resolution");
-    if tip_changed {
-        let delivered = supervisor.read_plan(&summary.plan_id).unwrap();
-        assert_eq!(
-            delivered["delegationOrigin"]["handoffAuthorizedTargetTip"],
-            target
-        );
-        assert_eq!(
-            fs::read(repo.join("target-only")).unwrap(),
-            b"new target content"
-        );
-    }
+    let delivered = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(
+        delivered["delegationOrigin"]["handoffAuthorizedTargetTip"],
+        target
+    );
+    assert_eq!(delivered["deliveryHandoff"]["targetTip"], target);
 }
 
 #[tokio::test]
@@ -1314,4 +1329,181 @@ async fn adr156_post_tool_blocks_output_and_preserves_observed_result() {
         })
     });
     assert!(contains_settlement);
+}
+
+#[test]
+fn adr160_multi_repo_preview_protects_main_dirty_drift_and_binding() {
+    use crate::worktree::workbench::Tree;
+    let f = Fixture::new();
+    for name in ["app", "lib"] {
+        let repo = f.workspace.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        init(&repo);
+    }
+    let supervisor = f.host.supervisor();
+    let (summary, mut plan) = f.spawn("worktree", Some("app"), None);
+    let path = tree(&plan["deliveryBinding"]).to_path_buf();
+    let live = supervisor.cleanup_snapshot(&plan).unwrap();
+    assert_eq!(live["decision"], "blocked");
+    supervisor
+        .control_session(&f.scope, &summary.session_id, "cancel", "fixture", true)
+        .unwrap();
+    plan = supervisor.read_plan(&summary.plan_id).unwrap();
+    let clean = supervisor.cleanup_snapshot(&plan).unwrap();
+    assert_eq!(clean["decision"], "remove", "{clean}");
+    let managed = Tree {
+        plan: plan.clone(),
+        binding: supervisor.index_binding(&plan).unwrap().unwrap(),
+    };
+    let preview = supervisor
+        .preview_tree(&f.scope, "owner", 1, &managed)
+        .unwrap();
+    let request = json!({"worktreeId":managed.binding.id,"previewId":preview["previewId"],"expectedVersion":managed.binding.version});
+    let snapshots = supervisor.cleanup_previews.lock().unwrap();
+    assert!(snapshots.get(&f.scope, "other", 1, &request).is_err());
+    assert!(snapshots.get(&f.scope, "owner", 2, &request).is_err());
+    assert_eq!(
+        snapshots
+            .get(&f.scope, "owner", 1, &request)
+            .unwrap()
+            .snapshot,
+        clean
+    );
+    drop(snapshots);
+    fs::write(path.join("file"), "uncommitted").unwrap();
+    let dirty = supervisor.cleanup_snapshot(&plan).unwrap();
+    assert_eq!(dirty["decision"], "requires_confirmation");
+    fs::write(path.join("file"), "changed again").unwrap();
+    assert_ne!(dirty, supervisor.cleanup_snapshot(&plan).unwrap());
+    let mut protected = plan.clone();
+    protected["deliveryBinding"]["targetBranch"] = plan["deliveryBinding"]["branch"].clone();
+    assert_eq!(
+        supervisor.cleanup_snapshot(&protected).unwrap()["decision"],
+        "blocked"
+    );
+    let mut main = plan.clone();
+    main["deliveryBinding"]["worktreePath"] = plan["deliveryBinding"]["repoRoot"].clone();
+    assert_eq!(
+        supervisor.cleanup_snapshot(&main).unwrap()["decision"],
+        "blocked"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.workspace.path(), path.join("unexpected")).unwrap();
+        assert_eq!(
+            supervisor.cleanup_snapshot(&plan).unwrap()["decision"],
+            "blocked"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(f.workspace.path().join("app/file")).unwrap(),
+        "initial"
+    );
+}
+
+#[test]
+fn adr160_cleanup_revalidates_under_claim_and_recovers_by_operation_id() {
+    use crate::worktree::workbench::Tree;
+    for force in [false, true] {
+        let f = Fixture::new();
+        init(f.workspace.path());
+        let sup = f.host.supervisor();
+        let ws = &f.scope;
+        crate::verifier::delegated_access(&sup.data_home, ws).unwrap();
+        let revision = PolicyStore::new(&sup.data_home)
+            .read_existing(ws)
+            .unwrap()
+            .revision;
+        let (summary, plan) = f.spawn("worktree", None, None);
+        let path = tree(&plan["deliveryBinding"]).to_owned();
+        let branch = plan["deliveryBinding"]["branch"].as_str().unwrap();
+        sup.control_session(ws, &summary.session_id, "cancel", "fixture", true)
+            .unwrap();
+        let mut managed = Tree {
+            plan: sup.read_plan(&summary.plan_id).unwrap(),
+            binding: sup.index_binding(&plan).unwrap().unwrap(),
+        };
+        let preview = |t: &Tree| {
+            let preview = sup.preview_tree(ws, "owner", revision, t).unwrap();
+            json!({"worktreeId":t.binding.id,"previewId":preview["previewId"],"expectedVersion":t.binding.version,"force":force})
+        };
+        let clean = |p: &Value, op: &str| sup.clean_tree(ws, "owner", revision, p, op);
+        let original = preview(&managed);
+        fs::write(path.join("file"), "worker").unwrap();
+        assert_eq!(
+            clean(&original, "workbench-stale").unwrap_err().code,
+            "VERSION_CONFLICT"
+        );
+        assert!(path.exists());
+        if !force {
+            let blocked = clean(&preview(&managed), "workbench-dirty").unwrap();
+            assert_eq!(blocked["targets"][0]["status"], "blocked");
+            git(&path, &["add", "file"]);
+            commit(&path, "work");
+        }
+        let request = preview(&managed);
+        managed.edit_ref(&sup.data_home,ws,&json!({"expectedVersion":managed.binding.version,"kind":"url","url":"https://example.org"}),true).unwrap();
+        managed.binding = sup.index_binding(&plan).unwrap().unwrap();
+        assert_eq!(
+            clean(&request, "workbench-version").unwrap_err().code,
+            "VERSION_CONFLICT"
+        );
+        let op = "workbench-replay";
+        let result = clean(&preview(&managed), op).unwrap();
+        assert_eq!(result["targets"][0]["status"], "removed");
+        assert_eq!(result["targets"][0]["branchDeleted"], false);
+        assert!(!path.exists());
+        assert!(git(f.workspace.path(), &["branch", "--list", branch]).contains(branch));
+        assert_eq!(
+            fs::read_to_string(f.workspace.path().join("file")).unwrap(),
+            "initial"
+        );
+        let mut interrupted = sup.read_plan(&summary.plan_id).unwrap();
+        interrupted["worktreeOperation"] = interrupted["worktreeOperationHistory"]
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+        sup.write_plan(&interrupted).unwrap();
+        assert_eq!(
+            sup.recover_tree_result(ws, op, &managed.binding.id)
+                .unwrap()["targets"][0]["status"],
+            "removed"
+        );
+        assert!(
+            sup.recover_tree_result(ws, "workbench-other", &managed.binding.id)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn handoff_dirty_recheck_is_read_only_and_requires_fresh_confirmation() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    let original = init(repo);
+    let (summary, mut plan) = f.spawn("auto", None, None);
+    let candidate = worker_commit(&plan);
+    reviewed(&f, &mut plan);
+    let act = |action: &str, id: &str| {
+        let plan = f.host.supervisor().read_plan(&summary.plan_id).unwrap();
+        let fact = crate::acceptance::build_handoff_fact(&plan, &summary.session_id).unwrap();
+        let request=serde_json::from_value(json!({"workspaceId":f.scope,"sessionId":summary.session_id,
+           "questionId":fact.question_id,"cardId":format!("card:question:{}:{}",summary.session_id,fact.question_id),"action":action,"operationId":id})).unwrap();
+        f.host.act_handoff_card(&request)
+    };
+    fs::write(repo.join("new"), "local").unwrap();
+    let stopped = act("merge_now", "first");
+    assert_eq!(stopped["dirtySummary"]["untrackedCount"], 1);
+    assert!(stopped["repoId"].is_string());
+    assert_eq!(stopped["targetTip"], original);
+    assert_eq!(stopped["baseCommit"], original);
+    fs::remove_file(repo.join("new")).unwrap();
+    let ready = act("recheck_target", "check");
+    assert_eq!(ready["status"], "ready", "{ready}");
+    let refreshed = f.host.supervisor().read_plan(&summary.plan_id).unwrap();
+    assert!(refreshed["delegationOrigin"]["handoffAuthorizedAt"].is_null());
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), original);
+    assert_eq!(act("merge_now", "approved")["status"], "delivered");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), candidate);
 }

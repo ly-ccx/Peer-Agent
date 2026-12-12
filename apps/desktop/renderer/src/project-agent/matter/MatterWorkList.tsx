@@ -1,10 +1,10 @@
 import { useEffect, useState, type Ref, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { BotWorkSessionRow } from '../conversation/BotWorkSessionRow';
-import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
-import { workHistoryChains, type WorkPanelRow } from '../state/botWorkPanelState';
+import { BotWorkSessionRow, workPanelStatusKey } from '../conversation/BotWorkSessionRow';
+import { PeerIcon } from '../../ui/icons';
+import { workArchiveCount, workHistoryChains, type WorkPanelRow } from '../state/botWorkPanelState';
 
-export function MatterWorkList({ matters, count, current, loading, available, active, selectedId, unread, i18n, more, onOpen }: {
+export function MatterWorkList({ matters, count, current, loading, available, active, selectedId, unread, i18n, more, onOpen, onQuickCancel }: {
   matters: readonly WorkPanelRow[];
   count: number;
   current: readonly WorkPanelRow[];
@@ -16,6 +16,7 @@ export function MatterWorkList({ matters, count, current, loading, available, ac
   i18n: I18nRuntime;
   more?: () => void;
   onOpen: (row: WorkPanelRow) => void;
+  onQuickCancel?: (row: WorkPanelRow) => Promise<boolean>;
 }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -24,33 +25,35 @@ export function MatterWorkList({ matters, count, current, loading, available, ac
     const timer = window.setInterval(() => setNow(Date.now()), 30_000);
     return () => window.clearInterval(timer);
   }, [active]);
-  const row = (item: WorkPanelRow) => <BotWorkSessionRow key={item.id} row={item} now={now} i18n={i18n}
-    selected={item.id === selectedId} unread={unread.has(item.id)} onOpen={onOpen} />;
+  const row = (item: WorkPanelRow, quick = false) => <BotWorkSessionRow key={item.id} row={item} now={now} i18n={i18n}
+    selected={item.id === selectedId} unread={unread.has(item.id)} onOpen={onOpen} onQuickCancel={quick ? onQuickCancel : undefined} />;
+  const emptyLead = i18n.t('projectAgent.workPanel.noActiveMatters');
+  const emptyJoiner = i18n.locale.startsWith('zh') && !/[。！？；]$/.test(emptyLead) ? '；' : ' ';
   return <>
     <section className="bot-work-panel-section" data-work-matters>
       <header className="bot-work-panel-section-head"><h3>{i18n.t('projectAgent.workPanel.matters')}</h3>
         {available && <span>{i18n.t('projectAgent.workPanel.activeMatters', { count })}</span>}
       </header>
-      <div className="bot-work-panel-rows">{matters.map(row)}</div>
-      {available && !matters.length && <div className="bot-work-panel-empty">
-        <strong><CraftedObjectIcon kind="matter" size={18} />{i18n.t('projectAgent.workPanel.noActiveMatters')}</strong>
-        <p>{i18n.t('projectAgent.workPanel.matterHint')}</p>
-      </div>}
+      <div className="bot-work-panel-rows">{matters.map(item => row(item, true))}</div>
+      {available && !matters.length && <p className="bot-work-panel-empty">
+        <span>{emptyLead}</span>{emptyJoiner}{i18n.t('projectAgent.workPanel.matterHint')}
+      </p>}
       {more && <button type="button" className="bot-work-panel-more" disabled={loading} onClick={more}>{i18n.t('projectAgent.workPanel.loadMore')}</button>}
     </section>
     {(['needsYou', 'doing'] as const).map(lane => {
       const visible = current.filter(item => item.lane === lane);
       return visible.length > 0 && <section className="bot-work-panel-section" key={lane} data-group={lane}>
         <header className="bot-work-panel-section-head"><h3>{i18n.t(`projectAgent.workPanel.${lane}`)}</h3></header>
-        <div className="bot-work-panel-rows">{visible.map(row)}</div>
+        <div className="bot-work-panel-rows">{visible.map(item => row(item))}</div>
       </section>;
     })}
   </>;
 }
 
-export function WorkHistory({ i18n, rows, loading, open, headingRef, searchRef, unavailable, onMore, onToggle, onChoose, renderActions, renderClassic }: {
+export function WorkHistory({ i18n, rows, knownTotal = 0, loading, open, headingRef, searchRef, unavailable, onMore, onToggle, onChoose, renderActions, renderClassic }: {
   i18n: I18nRuntime;
   rows: readonly WorkPanelRow[];
+  knownTotal?: number;
   loading: boolean;
   open: boolean;
   headingRef: Ref<HTMLElement>;
@@ -75,9 +78,10 @@ export function WorkHistory({ i18n, rows, loading, open, headingRef, searchRef, 
   return <details className="bot-work-panel-archive" open={open}
     onToggle={event => { if (event.target === event.currentTarget) onToggle(event.currentTarget.open); }}>
     <summary ref={headingRef} className="bot-work-panel-group-heading">
-      <PeerIcon name="chevronDown" size={13} />{i18n.t('projectAgent.workPanel.archive')}
-      {!open && <span>{i18n.locale.startsWith('zh') ? '（已折叠）' : '(collapsed)'}</span>}
-      <span className="bot-work-panel-group-count">{rows.length}{onMore ? '+' : ''}</span>
+      <PeerIcon className="bot-work-archive-chevron" name="chevronRight" size={13} />
+      <span className="bot-work-panel-archive-title">{i18n.t('projectAgent.workPanel.archive')}</span>
+      <span className="bot-work-panel-archive-state">{i18n.t(open ? 'projectAgent.workPanel.archiveExpanded' : 'projectAgent.workPanel.archiveCollapsed')}</span>
+      <span className="bot-work-panel-group-count">{workArchiveCount(rows.length, knownTotal, Boolean(onMore))}</span>
     </summary>
     {open && <div className="bot-work-panel-rows">
       <input ref={searchRef} className="ui-input" type="search" aria-label={search} placeholder={search} value={query}
@@ -88,7 +92,7 @@ export function WorkHistory({ i18n, rows, loading, open, headingRef, searchRef, 
             <span className="bot-work-history-chain-title">{row.title}</span>
             <span className="bot-work-history-chain-meta">
               <span className="bot-work-status-dot" data-status={row.status} aria-hidden="true" />
-              {i18n.t(`projectAgent.workPanel.row.${row.status}`)} · {i18n.t('projectAgent.workPanel.attempts', { count: attempts.length })}
+              {i18n.t(workPanelStatusKey(row))} · {i18n.t('projectAgent.workPanel.attempts', { count: attempts.length })}
               <PeerIcon name="chevronDown" size={12} />
             </span>
           </summary>
@@ -99,7 +103,8 @@ export function WorkHistory({ i18n, rows, loading, open, headingRef, searchRef, 
       {unavailable && <p className="bot-work-panel-note" role="status">{i18n.t('projectAgent.workPanel.unavailable')}</p>}
       {!matches.length && !loading && !unavailable && <p className="bot-work-panel-note">{i18n.t('projectAgent.workPanel.noHistory')}</p>}
       {onMore && <button type="button" className="bot-work-panel-more" disabled={loading} onClick={onMore}>
-        {i18n.t('projectAgent.workPanel.loadMore')}</button>}
+        {i18n.t('projectAgent.workPanel.viewAllHistory')}<PeerIcon name="chevronRight" size={12} />
+      </button>}
       {renderClassic(normalized)}
     </div>}
   </details>;

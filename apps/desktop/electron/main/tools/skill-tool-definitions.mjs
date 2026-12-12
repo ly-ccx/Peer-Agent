@@ -3,4 +3,4 @@ export {
   createSkillToolDefinition,
   createSkillToolDefinitionsFromStore,
   SKILL_PREFIX,
-} from '@peer-agent/runtime-node';
+} from '../host-runtime/index.mjs';

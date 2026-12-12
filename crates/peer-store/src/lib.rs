@@ -54,11 +54,11 @@ pub use interactive_result::{
 };
 pub use resources::{
     ExecutionResourceStore, HostClaimClosure, HostDispatchScopes, HostFileMaterialization,
-    HostResourcePlan, OwnedResourceClaim, ResourceAcquire, ResourceBlocker, ResourceError,
-    ResourceIdentity, ResourceReservation, StoppedWorktreeClaim, WorktreeOperationIntent,
-    WorktreeReconciliation, checkout_write_scope, directory_resource, file_metadata_identity,
-    file_resource, git_common_dir, provider_execution_scopes, provider_file_scopes,
-    resource_conflicts,
+    HostResourcePlan, OwnedResourceClaim, OwnerStatus, ReapReport, ReapedClaim, RecordedProcess,
+    ResourceAcquire, ResourceBlocker, ResourceError, ResourceIdentity, ResourceReservation,
+    StaleClaimQuery, StoppedWorktreeClaim, WorktreeOperationIntent, WorktreeReconciliation,
+    checkout_write_scope, directory_resource, file_metadata_identity, file_resource,
+    git_common_dir, provider_execution_scopes, provider_file_scopes, resource_conflicts,
 };
 pub use shell_artifacts::ShellArtifacts;
 mod context_accounting;
@@ -104,7 +104,9 @@ pub use goal::{
 mod history;
 mod interaction_model;
 pub use interaction_model::{
-    InteractionChange, InteractionQuery, InteractionReader, InteractionRecord, InteractionWindow,
+    DirectoryInteractionFacts, InteractionChange, InteractionModelSubscription, InteractionQuery,
+    InteractionReader, InteractionRecord, InteractionWindow, interaction_model_epoch,
+    subscribe_interaction_model_published, wait_for_interaction_model,
 };
 mod hook_config;
 pub use hook_config::{HookConfig, HookDefinition, HookPhase};
@@ -129,7 +131,13 @@ mod skill_manifest;
 pub use skill_manifest::SkillManifest;
 mod transcript;
 pub use transcript::{TranscriptError, TranscriptLimit, TranscriptLimits, TranscriptReader};
+mod atomic_publish;
 pub mod channel_budget;
+mod matter_files;
+pub use atomic_publish::{PublishedFile, publish_private_file};
+pub use matter_files::{
+    ArtifactSlice, MAX_MATTER_ARTIFACT_BYTES, MatterFileError, MatterFiles, WrittenArtifact,
+};
 pub mod matter;
 pub mod usage_accounts;
 pub mod usage_index;

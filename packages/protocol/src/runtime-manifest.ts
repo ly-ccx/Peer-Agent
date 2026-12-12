@@ -1,3 +1,4 @@
+import type { RoutingRuntimeModel } from './model-routing.ts';
 import type { RuntimePoolReleaseInput, RuntimePoolReleaseResult, RuntimePoolStatus, RuntimeProbeResult } from './project.ts';
 
 export type RuntimeCategory = 'builtin' | 'native_cli' | 'acp' | 'custom_acp';
@@ -18,7 +19,9 @@ export interface RuntimeDiscoverySpec {
   readonly minVersion?: string;
   readonly installHint?: string;
   readonly loginHint?: string;
-  readonly defaultAcpArgs: readonly RuntimeAcpMode[];
+  readonly defaultAcpArgs: readonly string[];
+  /** Arguments used only when the resolved executable name matches a key. */
+  readonly binaryAcpArgs?: Readonly<Record<string, readonly string[]>>;
   readonly windowsNpmEntry?: string;
 }
 
@@ -80,6 +83,20 @@ export interface RuntimeManifest {
   readonly permissionMapping: RuntimePermissionProjection;
   readonly capabilities: RuntimeDeclaredCapabilities;
   readonly settingsSchema: readonly RuntimeSettingFieldSpec[];
+  readonly managedInstall?: ManagedInstallSummary;
+}
+
+export type ManagedInstallKind = 'binary' | 'npm' | 'uvx';
+
+/** Desktop copy for a managed install. Core keeps download URLs. */
+export interface ManagedInstallSummary {
+  readonly supported: boolean;
+  readonly kind: ManagedInstallKind;
+  readonly version?: string;
+  readonly label?: string;
+  readonly website?: string;
+  readonly loginHint?: string;
+  readonly manualCommand?: string;
 }
 
 export interface RuntimeInstanceSettings {
@@ -144,6 +161,10 @@ export interface RuntimeInstanceProbeResult extends Omit<RuntimeProbeResult, 'ad
   readonly elapsedMs?: number;
   readonly admitted: boolean;
   readonly admissionCode: string | null;
+  readonly routingModels?: readonly (Omit<RoutingRuntimeModel, 'reasoningEffortLevels' | 'defaultReasoningEffort'> & {
+    readonly reasoningEffortLevels: readonly string[];
+    readonly defaultReasoningEffort?: string;
+  })[];
 }
 
 export interface RuntimeInstancesProbeResult {
@@ -189,4 +210,53 @@ export interface RuntimeManifestRpc {
     params: RuntimeInstancesProbeInput;
     result: RuntimeInstancesProbeResult;
   };
+  'runtime.install': {
+    params: RuntimeInstallInput;
+    result: RuntimeInstallResult;
+  };
 }
+
+export interface RuntimeInstallInput {
+  readonly manifestId: string;
+  readonly operationId?: string;
+  readonly forceReinstall?: boolean;
+}
+
+export type RuntimeInstallPhase =
+  | 'preparing'
+  | 'downloading'
+  | 'verifying'
+  | 'extracting'
+  | 'installing_package'
+  | 'done'
+  | 'failed';
+
+export interface RuntimeInstallProgress {
+  readonly operationId: string;
+  readonly manifestId: string;
+  readonly phase: RuntimeInstallPhase;
+  readonly downloadedBytes?: number;
+  readonly totalBytes?: number;
+  readonly percent?: number;
+  readonly detail?: string;
+}
+
+export type RuntimeInstallResult =
+  | {
+    readonly ok: true;
+    readonly manifestId: string;
+    readonly installKind: ManagedInstallKind;
+    readonly installedVersion: string;
+    readonly binaryPath: string;
+    readonly launchArgs: readonly string[];
+    readonly env?: Readonly<Record<string, string>>;
+    readonly managedDir: string;
+    readonly alreadyInstalled: boolean;
+  }
+  | {
+    readonly ok: false;
+    readonly code: string;
+    readonly message: string;
+    readonly missingTool?: 'npm' | 'uv';
+    readonly detail?: string;
+  };

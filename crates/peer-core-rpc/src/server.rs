@@ -44,25 +44,7 @@ const MAX_INBOUND_STRING_BYTES: usize = MAX_FRAME_BYTES;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const MULTI_CLIENT_NOTIFY_TIMEOUT: Duration = Duration::from_millis(250);
 
-fn external_binding_targets_global(ctx: &ServerContext, params: &Value) -> bool {
-    let binding = &params["runtimeBinding"];
-    let external = binding["kind"].as_str().is_some_and(|kind| {
-        kind != "peer"
-            || binding["instanceId"].as_str().is_some_and(|id| {
-                id != peer_protocol::runtime_manifest::BUILTIN_RUNTIME_INSTANCE_ID
-            })
-    });
-    external
-        && params["workspaceId"]
-            .as_str()
-            .is_some_and(|workspace| ctx.project_host.host().is_protected_global_bot(workspace))
-}
-
 fn handle_profile_update(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
-    // Recheck host identity at the write entrance, after async admission.
-    if external_binding_targets_global(ctx, &params) {
-        return Ok(json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
-    }
     crate::project_bot::handle_profile_update(ctx, params)
 }
 
@@ -887,12 +869,14 @@ impl CoreEngine {
                 shared_peer,
                 spawner,
                 config.model_loader.clone(),
+                daemon_meta.is_some(),
             )
             .map_err(|err| io::Error::other(err.detail))?,
         );
         if let Ok(mut runtime) = hub.presence_runtime.lock() {
             *runtime = Arc::downgrade(&project_host);
         }
+        project_host.watch_published_interaction_models();
         project_host.start_presence();
         let routine_wake = Arc::new(Notify::new());
         if let Some(clock) = config.routine_clock.clone() {
@@ -946,6 +930,11 @@ impl CoreEngine {
         method: &'static str,
         params: Value,
     ) -> Result<Value, RpcError> {
+        if crate::control::local_only(method)
+            || method == "project.bot.search" && params.get("version").is_some()
+        {
+            return Err(RpcError::method_not_found(method));
+        }
         let (lane, handler) = project_io::operation(method, &params)
             .ok_or_else(|| RpcError::method_not_found(method))?;
         self.project_io
@@ -1065,6 +1054,15 @@ pub struct ServerContext {
 }
 
 impl ServerContext {
+    /// Select response formatting only. Client labels confer no authority.
+    pub(crate) fn control_format(&self) -> bool {
+        self.engine.hub.clients.lock().ok().is_some_and(|slots| {
+            slots
+                .get(&self.client_id)
+                .and_then(|s| s.client_info.as_ref())
+                .is_some_and(|c| c.name == "peer-control-cli")
+        })
+    }
     pub(crate) fn daemon_runtime(&self) -> bool {
         self.engine.daemon_meta.is_some()
     }
@@ -1486,6 +1484,15 @@ impl ServerContext {
             ));
         }
         let external_capabilities = self.snapshot_external_capabilities()?;
+        if matches!(method, "bus.send" | "bus.inbox" | "bus.reply") {
+            let (lane, handler) = project_io::operation(method, &params)
+                .ok_or_else(|| RpcError::method_not_found(method))?;
+            return self
+                .engine
+                .project_io
+                .run(Arc::clone(self), method.into(), lane, params, handler)
+                .await;
+        }
         if method.starts_with("bus.") || method.starts_with("lease.") {
             let ctx = self.clone();
             let method = method.to_owned();
@@ -1534,9 +1541,6 @@ impl ServerContext {
             let Ok(binding) = serde_json::from_value::<RuntimeBinding>(binding.clone()) else {
                 return Ok(json!({"ok":false,"code":"invalid_runtime_binding"}));
             };
-            if external_binding_targets_global(self, &params) {
-                return Ok(json!({"ok":false,"code":"GLOBAL_BOT_BUILTIN_ONLY"}));
-            }
             if matches!(
                 binding.kind,
                 RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
@@ -1676,6 +1680,7 @@ impl ServerContext {
             }
             "usage.snapshot" => crate::runtime_rpc::usage(self, params).await,
             "runtime.manifests.list" => crate::runtime_rpc::manifests(params),
+            "runtime.install" => crate::runtime_rpc::install(self, params).await,
             "runtime.list" => crate::runtime_rpc::list(params),
             "runtime.probe" => crate::runtime_rpc::probe(self, params).await,
             "classic.usage.stats" => classic_usage::handle_stats(self, params).await,
@@ -1709,6 +1714,9 @@ impl ServerContext {
             "classic.mcp.setEnabled" => classic_mcp::handle_set_enabled(self, params),
             "classic.mcp.setToolVisibility" => {
                 classic_mcp::handle_set_tool_visibility(self, params)
+            }
+            "classic.llm.subscriptionModels" => {
+                classic_llm::handle_subscription_models(self, params).await
             }
             "classic.llm.catalog" => classic_llm::handle_catalog(self),
             "classic.llm.complete" => classic_llm::handle_complete(self, params).await,

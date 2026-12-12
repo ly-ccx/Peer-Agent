@@ -13,6 +13,47 @@ pub const MAX_NOTE_CHARS: usize = 200;
 pub const MAX_INVARIANT_CHARS: usize = 160;
 pub const MAX_ARCHIVED_EPOCHS: usize = 8;
 
+/// A model-supplied working plan that failed validation before any write.
+/// `code` stays stable. `field` is a path such as `summary` or `steps[0].note`.
+/// `observed` and `limit` count Unicode scalars for [`WorkingPlanMeasure::Characters`]
+/// and entries for [`WorkingPlanMeasure::Items`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkingPlanViolation {
+    pub code: &'static str,
+    pub field: String,
+    pub observed: usize,
+    pub limit: usize,
+    pub unit: WorkingPlanMeasure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkingPlanMeasure {
+    Characters,
+    Items,
+}
+
+impl WorkingPlanViolation {
+    pub fn characters(code: &'static str, field: &str, observed: usize, limit: usize) -> Self {
+        Self {
+            code,
+            field: field.to_owned(),
+            observed,
+            limit,
+            unit: WorkingPlanMeasure::Characters,
+        }
+    }
+
+    pub fn items(code: &'static str, field: &str, observed: usize, limit: usize) -> Self {
+        Self {
+            code,
+            field: field.to_owned(),
+            observed,
+            limit,
+            unit: WorkingPlanMeasure::Items,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkingPlanStepStatus {
@@ -76,40 +117,83 @@ pub struct WorkingPlanSnapshot {
 
 pub fn validate_and_normalize_working_plan(
     mut input: WorkingPlanInput,
-) -> Result<WorkingPlanInput, &'static str> {
-    normalize_optional(&mut input.summary, MAX_SUMMARY_CHARS)?;
+) -> Result<WorkingPlanInput, WorkingPlanViolation> {
+    normalize_optional(&mut input.summary, "summary", MAX_SUMMARY_CHARS)?;
     if input.invariants.len() > MAX_WORKING_PLAN_INVARIANTS {
-        return Err("working_plan_invariants_invalid");
+        return Err(WorkingPlanViolation::items(
+            "working_plan_invariants_invalid",
+            "invariants",
+            input.invariants.len(),
+            MAX_WORKING_PLAN_INVARIANTS,
+        ));
     }
-    for invariant in &mut input.invariants {
-        normalize(invariant, MAX_INVARIANT_CHARS)?;
+    for (index, invariant) in input.invariants.iter_mut().enumerate() {
+        let field = format!("invariants[{index}]");
+        normalize(invariant, &field, MAX_INVARIANT_CHARS)?;
         if invariant.is_empty() {
-            return Err("working_plan_invariants_invalid");
+            return Err(WorkingPlanViolation::characters(
+                "working_plan_invariants_invalid",
+                &field,
+                0,
+                MAX_INVARIANT_CHARS,
+            ));
         }
     }
     if input.steps.is_empty() || input.steps.len() > MAX_WORKING_PLAN_STEPS {
-        return Err("working_plan_steps_invalid");
+        return Err(WorkingPlanViolation::items(
+            "working_plan_steps_invalid",
+            "steps",
+            input.steps.len(),
+            MAX_WORKING_PLAN_STEPS,
+        ));
     }
-    let mut in_progress = 0;
-    for step in &mut input.steps {
-        normalize(&mut step.title, MAX_TITLE_CHARS)?;
+    let mut in_progress = Vec::new();
+    for (index, step) in input.steps.iter_mut().enumerate() {
+        let title = format!("steps[{index}].title");
+        normalize(&mut step.title, &title, MAX_TITLE_CHARS)?;
         if step.title.is_empty() {
-            return Err("working_plan_steps_invalid");
+            return Err(WorkingPlanViolation::characters(
+                "working_plan_steps_invalid",
+                &title,
+                0,
+                MAX_TITLE_CHARS,
+            ));
         }
-        normalize_optional(&mut step.check, MAX_CHECK_CHARS)?;
-        normalize_optional(&mut step.note, MAX_NOTE_CHARS)?;
-        in_progress += usize::from(step.status == WorkingPlanStepStatus::InProgress);
+        normalize_optional(
+            &mut step.check,
+            &format!("steps[{index}].check"),
+            MAX_CHECK_CHARS,
+        )?;
+        normalize_optional(
+            &mut step.note,
+            &format!("steps[{index}].note"),
+            MAX_NOTE_CHARS,
+        )?;
+        if step.status == WorkingPlanStepStatus::InProgress {
+            in_progress.push(index);
+        }
     }
-    if in_progress > 1 {
-        return Err("working_plan_multiple_in_progress");
+    if in_progress.len() > 1 {
+        return Err(WorkingPlanViolation::items(
+            "working_plan_multiple_in_progress",
+            "steps",
+            in_progress.len(),
+            1,
+        ));
     }
     Ok(input)
 }
 
-fn normalize(value: &mut String, max: usize) -> Result<(), &'static str> {
+fn normalize(value: &mut String, field: &str, max: usize) -> Result<(), WorkingPlanViolation> {
     let trimmed = value.trim();
-    if trimmed.chars().count() > max {
-        return Err("working_plan_field_limit");
+    let observed = trimmed.chars().count();
+    if observed > max {
+        return Err(WorkingPlanViolation::characters(
+            "working_plan_field_limit",
+            field,
+            observed,
+            max,
+        ));
     }
     if trimmed.len() != value.len() {
         *value = trimmed.to_owned();
@@ -117,9 +201,13 @@ fn normalize(value: &mut String, max: usize) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn normalize_optional(value: &mut Option<String>, max: usize) -> Result<(), &'static str> {
+fn normalize_optional(
+    value: &mut Option<String>,
+    field: &str,
+    max: usize,
+) -> Result<(), WorkingPlanViolation> {
     if let Some(text) = value {
-        normalize(text, max)?;
+        normalize(text, field, max)?;
         if text.is_empty() {
             *value = None;
         }
@@ -267,28 +355,143 @@ mod tests {
         assert_eq!(normalized.steps[0].check, None);
         assert_eq!(normalized.steps[0].note, None);
         assert_eq!(
-            validate_and_normalize_working_plan(input(vec![])),
-            Err("working_plan_steps_invalid")
+            validate_and_normalize_working_plan(input(vec![]))
+                .unwrap_err()
+                .code,
+            "working_plan_steps_invalid"
         );
         assert_eq!(
-            validate_and_normalize_working_plan(input(vec![step.clone(); 13])),
-            Err("working_plan_steps_invalid")
+            validate_and_normalize_working_plan(input(vec![step.clone(); 13]))
+                .unwrap_err()
+                .code,
+            "working_plan_steps_invalid"
         );
         assert_eq!(
-            validate_and_normalize_working_plan(input(vec![step.clone(); 2])),
-            Err("working_plan_multiple_in_progress")
+            validate_and_normalize_working_plan(input(vec![step.clone(); 2]))
+                .unwrap_err()
+                .code,
+            "working_plan_multiple_in_progress"
         );
         let mut candidate = input(vec![step.clone()]);
-        candidate.steps[0].title.push('验');
+        candidate.steps[0].title = format!("{}验", "查".repeat(MAX_TITLE_CHARS));
         assert_eq!(
-            validate_and_normalize_working_plan(candidate),
-            Err("working_plan_field_limit")
+            validate_and_normalize_working_plan(candidate).unwrap_err(),
+            WorkingPlanViolation::characters(
+                "working_plan_field_limit",
+                "steps[0].title",
+                MAX_TITLE_CHARS + 1,
+                MAX_TITLE_CHARS,
+            )
         );
         let mut candidate = input(vec![step]);
         candidate.invariants = vec!["边界".into(); 7];
         assert_eq!(
-            validate_and_normalize_working_plan(candidate),
-            Err("working_plan_invariants_invalid")
+            validate_and_normalize_working_plan(candidate).unwrap_err(),
+            WorkingPlanViolation::items(
+                "working_plan_invariants_invalid",
+                "invariants",
+                7,
+                MAX_WORKING_PLAN_INVARIANTS,
+            )
+        );
+    }
+
+    #[test]
+    fn working_plan_validation_reports_character_and_count_bounds() {
+        let step = |title: String, status| WorkingPlanStep {
+            title,
+            status,
+            check: None,
+            note: None,
+        };
+        let plan = |summary, invariants, steps| WorkingPlanInput {
+            summary,
+            invariants,
+            steps,
+        };
+        let summary = format!("  {}  ", "诊".repeat(MAX_SUMMARY_CHARS + 1));
+        assert_eq!(summary.len(), (MAX_SUMMARY_CHARS + 1) * "诊".len() + 4);
+        assert_eq!(
+            validate_and_normalize_working_plan(plan(
+                Some(summary),
+                vec![],
+                vec![step("查".into(), WorkingPlanStepStatus::Pending)],
+            ))
+            .unwrap_err(),
+            WorkingPlanViolation::characters(
+                "working_plan_field_limit",
+                "summary",
+                MAX_SUMMARY_CHARS + 1,
+                MAX_SUMMARY_CHARS,
+            )
+        );
+        let mut note = step("查".into(), WorkingPlanStepStatus::Pending);
+        note.note = Some("诊".repeat(MAX_NOTE_CHARS + 1));
+        note.check = Some("验".repeat(MAX_CHECK_CHARS + 1));
+        assert_eq!(
+            validate_and_normalize_working_plan(plan(None, vec![], vec![note.clone()]))
+                .unwrap_err()
+                .field,
+            "steps[0].check"
+        );
+        note.check = None;
+        assert_eq!(
+            validate_and_normalize_working_plan(plan(None, vec![], vec![note])).unwrap_err(),
+            WorkingPlanViolation::characters(
+                "working_plan_field_limit",
+                "steps[0].note",
+                MAX_NOTE_CHARS + 1,
+                MAX_NOTE_CHARS,
+            )
+        );
+        assert_eq!(
+            validate_and_normalize_working_plan(plan(
+                None,
+                vec![" ".into()],
+                vec![step("查".into(), WorkingPlanStepStatus::Pending)],
+            ))
+            .unwrap_err(),
+            WorkingPlanViolation::characters(
+                "working_plan_invariants_invalid",
+                "invariants[0]",
+                0,
+                MAX_INVARIANT_CHARS,
+            )
+        );
+        assert_eq!(
+            validate_and_normalize_working_plan(plan(None, vec![], vec![])).unwrap_err(),
+            WorkingPlanViolation::items(
+                "working_plan_steps_invalid",
+                "steps",
+                0,
+                MAX_WORKING_PLAN_STEPS
+            )
+        );
+        assert_eq!(
+            validate_and_normalize_working_plan(plan(
+                None,
+                vec![],
+                vec![step(" ".into(), WorkingPlanStepStatus::Pending)],
+            ))
+            .unwrap_err(),
+            WorkingPlanViolation::characters(
+                "working_plan_steps_invalid",
+                "steps[0].title",
+                0,
+                MAX_TITLE_CHARS,
+            )
+        );
+        assert_eq!(
+            validate_and_normalize_working_plan(plan(
+                None,
+                vec!["边界".into()],
+                vec![
+                    step("查".into(), WorkingPlanStepStatus::InProgress),
+                    step("改".into(), WorkingPlanStepStatus::InProgress),
+                ],
+            ))
+            .unwrap_err(),
+            WorkingPlanViolation::items("working_plan_multiple_in_progress", "steps", 2, 1)
         );
     }
 }

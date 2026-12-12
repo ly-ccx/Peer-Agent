@@ -1,49 +1,27 @@
-import { createWorkingContextProvider } from '@peer-agent/runtime-node/project-agent';
-import {
-  createNodeRuntimeHostAdapter,
-  createLocalGitProvider
-} from "@peer-agent/runtime-node/providers";
+import { createNodeRuntimeHostAdapter } from '../host-runtime/providers.mjs';
 import { createRuntimeSdk } from '@peer-agent/runtime-sdk';
 import { createCapabilityProviderRegistry } from './capability-provider-registry.mjs';
 import { createLocalAutomationProposalProvider } from './local-automation-proposal-provider.mjs';
-import { createLocalFileProvider } from './local-file-provider.mjs';
 import { createDesktopLocalImageProvider } from './local-image-provider.mjs';
-import { createLocalDelegationProvider } from './local-delegation-provider.mjs';
-import { liveDelegationSupervisor, liveObjectiveService, delegationStoreDir } from '../project-agent/delegation-port.mjs';
-import { liveDeliveryFacts } from '../project-agent/delivery-facts-port.mjs';
-import { createDesktopReplyComposer } from '../project-agent/reply-composer-port.mjs';
-import { liveSessionVerification } from '../project-agent/session-verification.mjs';
-import { liveProjectProactivity } from '../project-agent/proactivity-port.mjs';
-import { createLocalMemoryProvider } from './local-memory-provider.mjs';
-import { createLocalGoalProvider } from './local-goal-provider.mjs';
-import { createLocalInteractionProvider } from './local-interaction-provider.mjs';
-import { createLocalMcpProvider } from './local-mcp-provider.mjs';
-import { createLocalSearchAggregateProvider } from './local-search-aggregate-provider.mjs';
-import { createLocalShellProvider } from './local-shell-provider.mjs';
-import { getApplicationShellTasks } from './application-shell-tasks.mjs';
-import { getApplicationShellSessions } from './application-shell-sessions.mjs';
 import { createLocalWebProvider } from './local-web-provider.mjs';
 import { createConfiguredHookRunner } from './hook-config.mjs';
 import { appendHookEvidence } from './hook-evidence.mjs';
 import { createFailedClientToolResult, createPermissionGrant } from './tool-result-factory.mjs';
 import { createDesktopInteractiveProvider } from '../interactive-results/runtime-port.mjs';
 
+/**
+ * Desktop Host Capability Gateway (ADR 133):
+ * Hosts ONLY Electron-native reverse capabilities invoked by Rust Peer Core
+ * (`local.web.control.*`, `local.desktop_preview.*`, `local.image.*`, `local.automation.propose`,
+ * and desktop interactive results). File, shell, search, goal, delegation, memory, MCP and skill
+ * execution are owned by Rust `crates/peer-runtime`.
+ */
 export function createLocalToolHost({
   workspaceRoot,
   userDataPath,
   sessionStore,
-  mcpRegistry,
-  mcpCredentialResolver = null,
-  fileProvider = createLocalFileProvider({ workspaceRoot }),
   imageProvider = createDesktopLocalImageProvider({ workspaceRoot }),
-  gitProvider = createLocalGitProvider({ workspaceRoot, artifactBaseDir: userDataPath ? `${userDataPath}/artifacts` : undefined }),
-  shellProvider = null,
-  goalProvider = createLocalGoalProvider(),
-  delegationProvider = null,
-  memoryProvider = null,
-  interactionProvider = createLocalInteractionProvider(),
   webProvider = createLocalWebProvider({ userDataPath }),
-  searchAggregateProvider = createLocalSearchAggregateProvider({ workspaceRoot }),
   automationProposalService = null,
   automationProposalProvider = createLocalAutomationProposalProvider({
     proposalService: automationProposalService,
@@ -54,48 +32,13 @@ export function createLocalToolHost({
   onRuntimeEvent = null,
   executionGate = null,
 }) {
-  const activeMemoryProvider = memoryProvider ?? createLocalMemoryProvider({
-    // Native Core owns policy admission and the ordinary memory index.
-    enabled: () => false,
-  });
-  const activeDelegationProvider = delegationProvider ?? createLocalDelegationProvider({
-    supervisor: liveDelegationSupervisor(),
-    objectives: liveObjectiveService(),
-    storeDir: delegationStoreDir,
-    verification: liveSessionVerification(),
-    proactivity: liveProjectProactivity(),
-    replyComposer: createDesktopReplyComposer({
-      readDelivery: (view) => liveDeliveryFacts().read(view),
-      readResultReferences: input => liveDeliveryFacts().readResultReferences(input),
-    }),
-  });
   const activeHookRunner = hookRunner ?? createConfiguredHookRunner({ userDataPath, workspaceRoot });
-  const activeShellProvider = shellProvider ?? createLocalShellProvider({
-    workspaceRoot,
-    userDataPath,
-    ...(userDataPath ? {
-      taskManager: getApplicationShellTasks(userDataPath),
-      sessionManager: getApplicationShellSessions(userDataPath, workspaceRoot),
-    } : {}),
-    hookRunner: activeHookRunner,
-  });
-  const mcpProvider = mcpRegistry ? createLocalMcpProvider({ mcpRegistry, credentialResolver: mcpCredentialResolver }) : null;
   const providerRegistry = createCapabilityProviderRegistry({
     providers: providers ?? [
-      fileProvider,
       imageProvider,
-      gitProvider,
-      activeShellProvider,
-      goalProvider,
-      activeDelegationProvider,
       createDesktopInteractiveProvider(),
-      activeMemoryProvider,
-      createWorkingContextProvider({ supervisor: liveDelegationSupervisor() }),
-      interactionProvider,
       automationProposalProvider,
       webProvider,
-      searchAggregateProvider,
-      ...(mcpProvider ? [mcpProvider] : []),
       ...extraProviders,
     ],
   });
@@ -129,9 +72,8 @@ export function createLocalToolHost({
     runtime,
     unsubscribeRuntimeEvents,
     providerRegistry,
-    listShellTasks: activeShellProvider.listTasks,
-    stopShellTask: activeShellProvider.stopTask,
-    stopActiveShellTask: activeShellProvider.stopActiveTask,
-    permissionReview: activeShellProvider.permissionReview,
+    listShellTasks: () => [],
+    stopShellTask: () => ({ ok: false, code: 'OWNED_BY_RUST_CORE' }),
+    stopActiveShellTask: () => ({ ok: false, code: 'OWNED_BY_RUST_CORE' }),
   };
 }

@@ -1,119 +1,27 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { LlmProviderConfigView } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { Overlay } from '../../app/components/Overlay';
 import { PeerIcon, type PeerIconName } from '../../ui/icons/PeerIcon';
 import { readLocalUsageLogsOptIn, useLocalUsageLogsOptIn, writeLocalUsageLogsOptIn } from '../../settings/unifiedUsage';
 import { UsageActivityChart, type UsageMetric } from './UsageActivityChart';
+import { QuotaChannelGrid, QuotaOfflinePanel } from './QuotaChannelCard';
+import { QuotaChannelBrandIcon } from './QuotaChannelBrandIcon';
+import { groupQuotaEntriesByChannel, presentQuotaChannel } from './groupQuotaEntriesByChannel';
 import {
-  activeDays, activitySources, activityTotals, balanceTotals, currencyAmounts, formatCurrencyTotals, formatMoney,
-  formatTokens, hasQuotaAlert, localLogOff, needsBudgetSetup, quotaItems, quotaTone, timestamp,
-  type QuotaItem, type QuotaTone, type UsagePeriod, type UsageScope,
+  activeDays, activitySources, activityTotals, currencyAmounts, formatCurrencyTotals, formatTokens,
+  hasQuotaAlert, localLogOff, needsBudgetSetup, quotaItems, timestamp,
+  type ActivitySource, type UsagePeriod,
 } from './usageQuotaModel';
-import { QuotaCardMeta } from './quotaCardMeta';
 import { channelFailed, useUsageQuotaRead } from './useUsageQuotaRead';
 import './usage-quota-modal.css';
 
 const noProviders: readonly LlmProviderConfigView[] = [];
 const periods = ['30d', '7d', 'daily'] as const;
 const periodKeys = { '30d': 'projectAgent.usageQuota.days30', '7d': 'projectAgent.usageQuota.days7', daily: 'projectAgent.usageQuota.today' } as const;
-const sourceIcons: Record<UsageScope, PeerIconName> = {
-  overview: 'blocks', peer: 'usagePeer', codex: 'usageCodex', claude_code: 'usageClaude', vendor: 'usageVendor',
+const sourceIcons: Record<ActivitySource | 'overview', PeerIconName> = {
+  overview: 'blocks', peer: 'usagePeer', codex: 'usageCodex', claude_code: 'usageClaude',
 };
-
-function resetLabel(reset: string | undefined, now: number): string {
-  const remaining = Math.ceil((timestamp(reset) - now) / 60_000);
-  if (!Number.isFinite(remaining) || remaining <= 0) return '';
-  const days = Math.floor(remaining / 1440);
-  const hours = Math.floor(remaining / 60) % 24;
-  return days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${remaining % 60}m` : `${remaining}m`;
-}
-
-function windowKey(name: string | undefined) {
-  switch (name?.toLowerCase()) {
-    case 'primary_window':
-    case '5h': return 'fiveHours';
-    case 'secondary_window':
-    case 'weekly': return 'weekly';
-    case 'monthly': return 'monthly';
-    case 'session': return 'session';
-    default: return 'window';
-  }
-}
-
-function Gauge({ title, percent, tone = 'muted', detail, description }: {
-  title: string;
-  percent?: number;
-  tone?: QuotaTone;
-  detail: ReactNode;
-  description?: string;
-}) {
-  return <div className="usage-quota-item" data-tone={tone} title={description ?? title}>
-    <div className="usage-quota-ring">
-      <svg viewBox="0 0 44 44" aria-hidden="true">
-        <circle className="usage-quota-ring-track" cx="22" cy="22" r="17.5" />
-        {percent !== undefined && percent > 0 && <circle className="usage-quota-ring-arc" cx="22" cy="22" r="17.5"
-          pathLength="100" strokeDasharray="100" strokeDashoffset={100 - percent} />}
-      </svg>
-      <span>{percent === undefined ? '—' : `${Math.round(percent)}%`}</span>
-    </div>
-    <div className="usage-quota-item-info">
-      <strong className="usage-quota-item-title">{title}</strong>
-      <div className="usage-quota-item-status">{detail}</div>
-    </div>
-  </div>;
-}
-
-function AccountGauge({ item, t, locale, name, now }: {
-  item: QuotaItem;
-  t: I18nRuntime['t'];
-  locale: string;
-  name: string;
-  now: number;
-}) {
-  const tone = item.fast && quotaTone(item.remaining) === 'ok' ? 'warn' : quotaTone(item.remaining);
-  const money = (amount: number) => formatMoney(amount, item.currency, locale);
-  const observed = timestamp(item.observedAt);
-  const actuallyObserved = Number.isFinite(observed) ? new Date(observed).toLocaleString(locale) : '';
-
-  const staleLabel = item.stale && actuallyObserved
-    ? <small title={actuallyObserved}>{t('projectAgent.usageQuota.observedEarlier', { at: new Date(observed).toLocaleTimeString(locale) })}</small>
-    : null;
-  if (item.kind === 'window') {
-    const key = windowKey(item.name);
-    const title = `${name} · ${key === 'window' && item.name ? item.name : t(`projectAgent.usageQuota.${key}`)}`;
-    const status = t(item.remaining === undefined ? 'projectAgent.usageQuota.quotaPending'
-      : tone === 'danger' ? 'projectAgent.usageQuota.low' : item.fast ? 'projectAgent.usageQuota.fast'
-        : tone === 'warn' ? 'projectAgent.usageQuota.limited'
-          : item.remaining >= 85 ? 'projectAgent.usageQuota.available' : 'projectAgent.usageQuota.steady');
-    const reset = resetLabel(item.reset, now);
-    return <Gauge title={title} percent={item.remaining} tone={tone}
-      description={[title, item.channel !== name ? item.channel : '', item.metadata, actuallyObserved].filter(Boolean).join(' · ')}
-      detail={<QuotaCardMeta
-        status={status}
-        reset={reset && !staleLabel ? reset : undefined}
-        resetTitle={t('projectAgent.usageQuota.resetRemaining')}
-        trailing={staleLabel}
-      />} />;
-  }
-
-  if (item.kind === 'budget') {
-    const title = `${item.channel} · ${t('projectAgent.usageQuota.budget')}`;
-    if (item.unavailable) return <Gauge title={title} detail={t('projectAgent.usageQuota.quotaPending')} />;
-    const status = t(item.partial ? 'projectAgent.usageQuota.partial' : 'projectAgent.usageQuota.budgetEstimate');
-    const detail = item.limit != null && item.amount != null && item.remaining !== undefined
-      ? t('projectAgent.usageQuota.budgetRemaining', { amount: money(item.limit - item.amount), limit: money(item.limit) })
-      : item.amount !== undefined ? t('projectAgent.usageQuota.budgetSpend', { amount: money(item.amount) })
-        : t('projectAgent.usageQuota.quotaPending');
-    return <Gauge title={title} percent={item.remaining} tone={tone}
-      description={`${title} · ${status} · ${detail}`}
-      detail={<QuotaCardMeta status={status} trailing={<span>{detail}</span>} />} />;
-  }
-
-  const title = `${item.channel} · ${t(item.kind === 'balance' ? 'projectAgent.usageQuota.balance' : 'projectAgent.usageQuota.spend')}`;
-  const amount = item.amount === undefined ? '—' : money(item.amount);
-  return <Gauge title={title} detail={<><strong>{amount}</strong>{staleLabel}</>} description={`${title} · ${amount}`} />;
-}
 
 export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, onOpenUsageSettings, providers = noProviders }: {
   readonly providers?: readonly LlmProviderConfigView[];
@@ -125,7 +33,7 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
   readonly onOpenUsageSettings: (trigger?: HTMLButtonElement) => void;
 }) {
   const [period, setPeriod] = useState<UsagePeriod>('30d');
-  const [scope, setScope] = useState<UsageScope>('overview');
+  const [selection, setSelection] = useState('overview');
   const [metric, setMetric] = useState<UsageMetric>('cost');
   const [saveFailed, setSaveFailed] = useState(false);
   const [clock, setClock] = useState(() => Date.now());
@@ -134,71 +42,70 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
   const { read, accounts, refresh, retry, invalidate } = useUsageQuotaRead(period, logs, providers);
   const t = i18n.t;
   const locale = isZh ? 'zh-CN' : 'en-US';
-  const names = { overview: t('projectAgent.usageQuota.overview'), peer: t('projectAgent.usageQuota.peer'),
-    codex: 'Codex', claude_code: 'Claude Code', vendor: t('projectAgent.usageQuota.vendor') };
-  const titles = { overview: t('projectAgent.usageQuota.overviewTitle'), peer: t('projectAgent.usageQuota.peerTitle'), vendor: t('projectAgent.usageQuota.vendorTitle'),
-    codex: t('projectAgent.usageQuota.cliTitle', { name: 'Codex CLI' }), claude_code: t('projectAgent.usageQuota.cliTitle', { name: names.claude_code }) };
+  const names = {
+    overview: t('projectAgent.usageQuota.overview'), peer: t('projectAgent.usageQuota.peer'),
+    codex: 'Codex', claude_code: 'Claude Code',
+  };
+  const titles = {
+    peer: t('projectAgent.usageQuota.peerTitle'),
+    codex: t('projectAgent.usageQuota.cliTitle', { name: 'Codex CLI' }),
+    claude_code: t('projectAgent.usageQuota.cliTitle', { name: names.claude_code }),
+  };
   const rangeLabel = t(periodKeys[period]);
   const snapshot = read.snapshot;
   const daily = activeDays(snapshot?.daily, period);
   const all = activityTotals(daily);
-  const sources = scope === 'overview' ? activitySources.filter(source => source === 'peer' || logs.includes(source) || daily.some(day => day.bySource[source]))
-    : scope === 'vendor' ? [] : [scope];
-  const totals = scope === 'overview' ? all : activityTotals(scope === 'vendor' ? [] : daily, sources[0]);
   const now = Math.max(clock, Date.now());
   const items = quotaItems(accounts.channels, now);
-  const hasUpcomingReset = items.some(item => item.kind === 'window' && timestamp(item.reset) > now);
+  const projection = groupQuotaEntriesByChannel(accounts.channels, {
+    now,
+    loading: Boolean((read.loading || accounts.loading) && accounts.channels.length === 0 && !snapshot),
+    refreshFailed: Boolean(read.error && !snapshot && accounts.channels.length === 0),
+    runtimeSnapshot: snapshot,
+    suppressRuntimeCodex: providers.some(provider => provider.authMethod === 'oauth_chatgpt'),
+  });
+  const cards = projection.cards;
+  const activeCards = cards.filter(card => card.freshness !== 'unavailable');
+  const offlineCards = cards.filter(card => card.freshness === 'unavailable');
+  const runtimeCount = activeCards.filter(card => card.sourceKind === 'runtime').length;
+  const selectedCard = selection.startsWith('channel:')
+    ? cards.find(card => selection === `channel:${card.id}`) : undefined;
+  const selectedEngine = activitySources.find(source => selection === `engine:${source}`);
   useEffect(() => {
-    if (!hasUpcomingReset) return;
+    if (!selection.startsWith('channel:')) return;
+    if (!cards.some(card => selection === `channel:${card.id}`)) setSelection('overview');
+  }, [cards, selection]);
+  const hasUpcomingReset = items.some(item => item.kind === 'window' && timestamp(item.reset) > now)
+    || cards.some(card => card.subItems.some(item => item.kind === 'window' && timestamp(item.resetAt) > now));
+  useEffect(() => {
+    if (!hasUpcomingReset) return undefined;
     const timer = window.setInterval(() => setClock(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, [hasUpcomingReset]);
-  const visibleItems = items.filter(item => scope === 'overview' || scope === item.scope
-    || (scope === 'peer' && (item.kind === 'balance' || item.kind === 'spend'))
-    || (scope === 'vendor' && item.kind === 'budget'));
-  const vendorItems = items.filter(item => item.scope === 'vendor');
-  const balances = [...balanceTotals(vendorItems)].map(([currency, value]) => formatMoney(value, currency, locale)).join(' · ');
+  const overviewSources = activitySources.filter(source => source === 'peer' || logs.includes(source) || daily.some(day => day.bySource[source]));
+  const sources = selectedCard?.activitySource
+    ? [selectedCard.activitySource]
+    : selectedEngine
+      ? [selectedEngine]
+      : selectedCard
+        ? []
+        : overviewSources;
+  const totals = sources.length === 0 ? activityTotals([]) : sources.length === 1 ? activityTotals(daily, sources[0]) : all;
   const failures = accounts.outcomes.filter(channelFailed);
-  const alert = hasQuotaAlert(snapshot, accounts.channels, items);
+  const alert = hasQuotaAlert(snapshot, accounts.channels, items)
+    || activeCards.some(card => card.tone === 'danger' || card.tone === 'warn');
   const loading = Boolean(read.loading || accounts.loading);
-  const apiScope = scope === 'overview' || scope === 'peer' || scope === 'vendor';
-  const showBudgetSetup = apiScope && (scope === 'peer' || !visibleItems.length) && needsBudgetSetup(items, accounts.loading, accounts.directoryFailed === true || failures.length > 0);
-  const showCache = scope !== 'vendor' && (apiScope || totals.cacheHitRate !== undefined);
-  const pendingWindows = !apiScope && !visibleItems.some(item => item.kind === 'window' && item.remaining !== undefined)
-    ? ([scope === 'claude_code' ? 'session' : 'fiveHours', 'weekly'] as const).filter(key =>
-      !visibleItems.some(item => windowKey(item.name) === key))
-    : [];
-  const logDisabled = localLogOff(scope, logs);
+  const budgetNeeded = activeCards.length === 0
+    && needsBudgetSetup(items, accounts.loading, accounts.directoryFailed === true || failures.length > 0);
+  const covered = new Set<ActivitySource>(cards.flatMap(card => card.activitySource ? [card.activitySource] : []));
+  const extraEngines = activitySources.filter(source => !covered.has(source) && (source !== 'peer' || budgetNeeded));
+  const showBudgetSetup = budgetNeeded && (selection === 'overview' || selectedEngine === 'peer');
+  const showCacheLine = selectedEngine === 'peer' && totals.cacheHitRate !== undefined;
+  const logScope = selectedEngine ?? selectedCard?.activitySource;
+  const logDisabled = logScope === 'codex' || logScope === 'claude_code' ? localLogOff(logScope, logs) : false;
   useEffect(() => {
     if (alert || !loading) onAlertChange(alert);
   }, [alert, loading, onAlertChange]);
-
-  const navRow = (key: UsageScope) => {
-    const overview = key === 'overview';
-    const cli = key === 'codex' || key === 'claude_code';
-    const rowTotals = activityTotals(daily, cli || key === 'peer' ? key : undefined);
-    const matching = items.filter(item => item.scope === key && item.remaining !== undefined);
-    const lowest = matching.reduce<QuotaItem | undefined>((lowest, item) =>
-      !lowest || item.remaining! < lowest.remaining! ? item : lowest, undefined);
-    const remaining = lowest?.remaining;
-    const api = formatCurrencyTotals(rowTotals.apiActual, locale);
-    const equivalent = formatCurrencyTotals(rowTotals.subscriptionEquivalent, locale);
-    const detail = key === 'vendor' ? balances || (accounts.loading ? t('projectAgent.usageQuota.refreshing') : '—') : [
-      api, equivalent && t('projectAgent.usageQuota.subscriptionTotal', { amount: equivalent }),
-    ].filter(Boolean).join(' · ') || (rowTotals.observations ? `${formatTokens(rowTotals.tokens, 'en-US')} Tokens`
-      : localLogOff(key, logs) ? t('projectAgent.usageQuota.logsOff') : '—');
-    const summary = remaining === undefined ? '' : `${Math.round(remaining)}%`;
-    const tone = lowest?.fast && quotaTone(remaining) === 'ok' ? 'warn' : quotaTone(remaining);
-    return <button key={key} className="usage-quota-nav-row" type="button" aria-pressed={scope === key}
-      onClick={() => setScope(key)} title={overview ? names[key] : [names[key], detail, summary].filter(Boolean).join(' · ')}>
-      <span className="usage-quota-nav-icon" data-series={key}><PeerIcon name={sourceIcons[key]} size={16} /></span>
-      <span className="usage-quota-nav-meta">
-        <strong>{names[key]}</strong>
-        {!overview && detail && <small>{detail}</small>}
-      </span>
-      {summary && <span className="usage-quota-nav-value" data-tone={tone}>{summary}</span>}
-    </button>;
-  };
 
   const [primaryCost, ...extraCosts] = currencyAmounts(all.apiActual, locale);
   const subscriptionTotal = formatCurrencyTotals(all.subscriptionEquivalent, locale);
@@ -219,7 +126,6 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
     partial && t('projectAgent.usageQuota.partial'),
     t('projectAgent.usageQuota.diagnosticsHint'),
   ].filter(Boolean).join(' · ');
-  const grid = useRef<HTMLDivElement>(null);
   const refreshControl = useRef<HTMLButtonElement>(null);
   const failureSummary = useRef<HTMLElement>(null);
   const retryFocus = useRef<string | null>(null);
@@ -229,31 +135,33 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
       if (document.activeElement === document.body) (failureSummary.current ?? refreshControl.current)?.focus();
     }
   });
-  const [scrollable, setScrollable] = useState(false);
-  const [canScroll, setCanScroll] = useState(false);
-  const updateScrollHint = () => {
-    const node = grid.current;
-    if (node) {
-      setScrollable(node.scrollHeight - node.clientHeight > 2);
-      setCanScroll(node.scrollHeight - node.clientHeight - node.scrollTop > 2);
-    }
-  };
-  useLayoutEffect(updateScrollHint);
-  useEffect(() => {
-    if (!grid.current || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(updateScrollHint);
-    observer.observe(grid.current);
-    return () => observer.disconnect();
-  }, []);
-  const localLoading = scope !== 'vendor' && Boolean(read.loading && !snapshot);
-  const relevantLocal = observations.filter(observation => sources.includes(observation.source ?? 'peer'));
-  const localUnavailable = scope !== 'vendor' && !read.loading && Boolean(
+  const chartSources: ActivitySource[] = selectedCard && !selectedCard.activitySource ? [] : sources;
+  const localLoading = chartSources.length > 0 && Boolean(read.loading && !snapshot);
+  const relevantLocal = observations.filter(observation => chartSources.includes(observation.source ?? 'peer'));
+  const localUnavailable = chartSources.length > 0 && !read.loading && Boolean(
     read.error && !snapshot || snapshot && (!snapshot.daily
       || relevantLocal.length > 0 && relevantLocal.every(layer => layer.status === 'unavailable')),
   );
   const enableLog = () => {
-    if (logDisabled) setSaveFailed(!writeLocalUsageLogsOptIn([...readLocalUsageLogsOptIn(), scope]));
+    if (logDisabled && (logScope === 'codex' || logScope === 'claude_code')) {
+      setSaveFailed(!writeLocalUsageLogsOptIn([...readLocalUsageLogsOptIn(), logScope]));
+    }
   };
+  const title = selectedCard
+    ? selectedCard.name
+    : selectedEngine
+      ? titles[selectedEngine]
+      : t('projectAgent.usageQuota.channelOverview');
+  const hint = selectedCard
+    ? t('projectAgent.usageQuota.drillHint')
+    : selectedEngine
+      ? undefined
+      : t('projectAgent.usageQuota.channelHint', {
+        count: activeCards.length,
+        engines: runtimeCount > 0
+          ? (isZh ? `（含 ${runtimeCount} 个本机引擎）` : ` (${runtimeCount} local engines)`)
+          : (isZh ? ' ' : ''),
+      });
 
   return <Overlay
     ariaLabel={t('projectAgent.usageQuota.title')}
@@ -274,30 +182,65 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
       const refreshButton = <button ref={refreshControl} className="usage-quota-refresh" type="button" aria-disabled={loading} onClick={() => {
         if (!loading) refresh();
       }}><span className={loading ? 'motion-spin' : undefined}><PeerIcon name="refresh" size={12} /></span>{t('projectAgent.usageQuota.refresh')}</button>;
-      const accountGauge = (item: QuotaItem) => <AccountGauge key={item.id} item={item} t={t} locale={locale}
-        name={item.scope === 'vendor' ? item.channel : names[item.scope]} now={now} />;
-
       return <>
         <aside className="usage-quota-nav">
-          <h2 tabIndex={-1} data-overlay-autofocus>{t('projectAgent.usageQuota.title')}</h2>
-          <div className="usage-quota-period">
-            <select aria-label={t('projectAgent.usageQuota.period')} value={period} onChange={event => {
-              const next = periods.find(value => value === event.currentTarget.value);
-              if (next) setPeriod(next);
-            }}>{periods.map(value => <option key={value} value={value}>{t(periodKeys[value])}</option>)}</select>
-            <PeerIcon name="chevronDown" size={12} />
+          <div className="usage-quota-nav-head">
+            <h2 tabIndex={-1} data-overlay-autofocus>{t('projectAgent.usageQuota.title')}</h2>
+            <div className="usage-quota-period">
+              <select aria-label={t('projectAgent.usageQuota.period')} value={period} onChange={event => {
+                const next = periods.find(value => value === event.currentTarget.value);
+                if (next) setPeriod(next);
+              }}>{periods.map(value => <option key={value} value={value}>{t(periodKeys[value])}</option>)}</select>
+              <PeerIcon name="chevronDown" size={12} />
+            </div>
+            <button className="usage-quota-nav-row" type="button" aria-pressed={selection === 'overview'} onClick={() => setSelection('overview')}>
+              <span className="usage-quota-nav-icon" data-series="overview"><PeerIcon name={sourceIcons.overview} size={16} /></span>
+              <span className="usage-quota-nav-meta"><strong>{names.overview}</strong></span>
+            </button>
           </div>
-          <nav className="usage-quota-nav-list" aria-label={t('projectAgent.usageQuota.engines')}>
-            {navRow('overview')}
-            <p>{t('projectAgent.usageQuota.engines')}</p>
-            {activitySources.map(navRow)}
-            {(accounts.hasApi || vendorItems.length > 0 || scope === 'vendor') && navRow('vendor')}
+          <nav className="usage-quota-nav-list" aria-label={t('projectAgent.usageQuota.channelSection')}>
+            <p>{t('projectAgent.usageQuota.channelSection')}</p>
+            {activeCards.map(card => {
+              const view = presentQuotaChannel(card, t, locale, now, false);
+              return <button key={card.id} className="usage-quota-nav-row" type="button" data-tone={card.tone}
+                data-channel-id={card.channelId} data-source-kind={card.sourceKind}
+                aria-pressed={selection === `channel:${card.id}`} onClick={() => setSelection(`channel:${card.id}`)}
+                title={[card.name, view.navSummary, view.metricText].filter(Boolean).join(' · ')}>
+                <QuotaChannelBrandIcon channelId={card.channelId} providerName={card.name} size="nav" />
+                <span className="usage-quota-nav-meta">
+                  <strong>{card.name}{card.planTier ? <span className="quota-plan-tier"> · {card.planTier}</span> : null}</strong>
+                  <small>{view.navSummary}</small>
+                </span>
+                <span className="usage-quota-nav-value" data-tone={card.tone}>{view.metricText}</span>
+              </button>;
+            })}
+            {offlineCards.length > 0 && <p>{t('projectAgent.usageQuota.localEngines')}</p>}
+            {offlineCards.map(card => {
+              const view = presentQuotaChannel(card, t, locale, now, false);
+              return <button key={card.id} className="usage-quota-nav-row" type="button" data-tone={card.tone}
+                data-channel-id={card.channelId} data-freshness={card.freshness}
+                aria-pressed={selection === `channel:${card.id}`} onClick={() => setSelection(`channel:${card.id}`)}
+                title={[card.name, view.navSummary].filter(Boolean).join(' · ')}>
+                <QuotaChannelBrandIcon channelId={card.channelId} providerName={card.name} size="nav" />
+                <span className="usage-quota-nav-meta">
+                  <strong>{card.name}</strong>
+                  <small>{view.navSummary}</small>
+                </span>
+              </button>;
+            })}
+            {extraEngines.map(source => <button key={source} className="usage-quota-nav-row" type="button"
+              aria-pressed={selection === `engine:${source}`} onClick={() => setSelection(`engine:${source}`)}>
+              <span className="usage-quota-nav-icon" data-series={source}><PeerIcon name={sourceIcons[source]} size={16} /></span>
+              <span className="usage-quota-nav-meta"><strong>{names[source]}</strong>
+                {localLogOff(source, logs) && <small>{t('projectAgent.usageQuota.logsOff')}</small>}
+              </span>
+            </button>)}
           </nav>
           <div className="usage-quota-total">
-            <span>{t('projectAgent.usageQuota.total', { period: rangeLabel })}</span>
-            <strong>{primaryCost ?? '—'}</strong>
-            {secondaryCost && <span>{secondaryCost}</span>}
-            {snapshot?.daily && <span>{t('projectAgent.usageQuota.totalsNote', {
+            <span className="usage-quota-total-label">{t('projectAgent.usageQuota.total', { period: rangeLabel })}</span>
+            <strong className="usage-quota-total-primary">{primaryCost ?? '—'}</strong>
+            {secondaryCost && <span className="usage-quota-total-sub">{secondaryCost}</span>}
+            {snapshot?.daily && <span className="usage-quota-total-meta">{t('projectAgent.usageQuota.totalsNote', {
               tokens: formatTokens(all.tokens, 'en-US'), sessions: all.sessions.toLocaleString(locale),
             })}</span>}
             <button className="usage-quota-settings" type="button" onClick={openSettings}>
@@ -307,36 +250,36 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
         </aside>
         <main className="usage-quota-content">
           <header className="usage-quota-header">
-            <h3>{titles[scope]}</h3>
+            <div className="usage-quota-heading">
+              <h3>{title}</h3>
+              {hint && <p className="usage-quota-head-hint">{hint}</p>}
+            </div>
+            {selection !== 'overview' && <button className="usage-quota-refresh" type="button" onClick={() => setSelection('overview')}>
+              <PeerIcon name="chevronLeft" size={12} />{t('projectAgent.usageQuota.backOverview')}
+            </button>}
             {refreshButton}
             <button className="pa-overlay-close" type="button" aria-label={t('projectAgent.usageQuota.close')} title={t('projectAgent.usageQuota.close')} onClick={requestClose}>
               <PeerIcon name="close" size={14} />
             </button>
           </header>
           <div className="usage-quota-upper">
-            <div className="usage-quota-grid-wrap" data-more={canScroll || undefined}>
-              <div ref={grid} className="usage-quota-grid" tabIndex={scrollable ? 0 : undefined}
-                aria-label={t('projectAgent.usageQuota.title')} onScroll={updateScrollHint}>
-                {visibleItems.filter(item => item.kind === 'window' || item.kind === 'budget').map(accountGauge)}
-                {pendingWindows.map(key => <Gauge key={key} title={t(`projectAgent.usageQuota.${key}`)}
-                  detail={t(accounts.loading ? 'projectAgent.usageQuota.refreshing' : 'projectAgent.usageQuota.quotaPending')} />)}
-                {showCache && <Gauge title={t('projectAgent.usageQuota.cacheRate')}
-                  percent={totals.cacheHitRate} tone={totals.cacheHitRate === undefined ? 'muted' : 'ok'}
-                  detail={totals.cacheHitRate === undefined ? t(localLoading ? 'projectAgent.usageQuota.refreshing' : localUnavailable
-                    ? 'projectAgent.usageQuota.unavailable' : 'projectAgent.usageQuota.noCacheData') : rangeLabel} />}
-                {showBudgetSetup && <Gauge title={t('projectAgent.usageQuota.noBudget')} detail={
-                  <button className="usage-quota-settings" type="button" onClick={openSettings}>
-                    {t('projectAgent.usageQuota.setBudget')}<PeerIcon name="arrowRight" size={12} />
-                  </button>
-                } />}
-                {apiScope && !visibleItems.length && !showBudgetSetup && <Gauge title={t('projectAgent.usageQuota.budget')}
-                  detail={t(accounts.loading ? 'projectAgent.usageQuota.refreshing' : 'projectAgent.usageQuota.quotaPending')} />}
-                {visibleItems.filter(item => item.kind === 'balance' || item.kind === 'spend').map(accountGauge)}
-              </div>
-              {canScroll && <span className="usage-quota-scroll-hint" aria-hidden="true">
-                <PeerIcon name="chevronDown" size={12} />
-              </span>}
-            </div>
+            {activeCards.length > 0 && (selection === 'overview' || (selectedCard && selectedCard.freshness !== 'unavailable')) && <QuotaChannelGrid
+              cards={activeCards} expandedId={selectedCard?.freshness === 'unavailable' ? undefined : selectedCard?.id}
+              onSelect={id => setSelection(`channel:${id}`)} t={t} locale={locale} />}
+            {selectedCard?.freshness === 'unavailable' && <QuotaOfflinePanel
+              card={selectedCard}
+              summary={presentQuotaChannel(selectedCard, t, locale, now, true).summary}
+              loading={loading}
+              onRetry={refresh}
+              t={t}
+            />}
+            {projection.state === 'loading' && cards.length === 0 && <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.loadingQuotas')}</p>}
+            {projection.state === 'empty' && !loading && failures.length === 0 && <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.emptyQuotas')}</p>}
+            {projection.state === 'refresh_failed' && cards.length === 0 && <p className="usage-quota-notice" role="status">{t('projectAgent.usageQuota.stale')}</p>}
+            {showCacheLine && <p className="usage-quota-notice"><span>{t('projectAgent.usageQuota.cacheRate')}</span> <strong>{Math.round(totals.cacheHitRate!)}%</strong></p>}
+            {showBudgetSetup && <button className="usage-quota-settings" type="button" onClick={openSettings}>
+              {t('projectAgent.usageQuota.setBudget')}<PeerIcon name="arrowRight" size={12} />
+            </button>}
             {failures.length > 0 && <details className="usage-quota-errors">
               <summary ref={failureSummary}><PeerIcon name="chevronDown" size={12} />{t('projectAgent.usageQuota.channelFailures', { count: failures.length })}</summary>
               <ul>{failures.map(outcome => <li key={outcome.groupId}>
@@ -353,9 +296,9 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
                 </button>
               </li>)}</ul>
             </details>}
-            {logDisabled && <div className="usage-quota-opt-in">
-              <div><strong>{t('projectAgent.usageQuota.logsTitle', { name: names[scope] })}</strong>
-                <p>{t('projectAgent.usageQuota.logsBeforePath')} <code>{scope === 'codex' ? '~/.codex/sessions' : '~/.claude/projects'}</code>{t('projectAgent.usageQuota.logsAfterPath')}</p>
+            {logDisabled && logScope && <div className="usage-quota-opt-in">
+              <div><strong>{t('projectAgent.usageQuota.logsTitle', { name: names[logScope] })}</strong>
+                <p>{t('projectAgent.usageQuota.logsBeforePath')} <code>{logScope === 'codex' ? '~/.codex/sessions' : '~/.claude/projects'}</code>{t('projectAgent.usageQuota.logsAfterPath')}</p>
                 {saveFailed && <p role="status">{t('projectAgent.usageQuota.saveFailed')}</p>}
               </div>
               <button type="button" onClick={enableLog}>{t('projectAgent.usageQuota.enableLogs')}</button>
@@ -366,9 +309,15 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
               interruptions.size > 0 && t('projectAgent.usageQuota.interruptions', { count: interruptions.size }),
             ].filter(Boolean).join(' · ')}</p>}
           </div>
-          <UsageActivityChart key={`${scope}/${period}/${logs.join(',')}`} i18n={i18n} locale={locale} metric={metric} onMetricChange={setMetric} days={daily}
-            totals={totals} sources={sources} names={names} methodology={methodology}
-            loading={localLoading} unavailable={localUnavailable} periodLabel={rangeLabel} />
+          {selectedCard && !selectedCard.activitySource
+            ? <div className="usage-quota-ledger-empty" role="status">
+              <PeerIcon name="usageChart" size={16} />
+              <strong>{t('projectAgent.usageQuota.noChannelLedger')}</strong>
+              <p>{t('projectAgent.usageQuota.noChannelLedgerHint')}</p>
+            </div>
+            : <UsageActivityChart key={`${selection}/${period}/${logs.join(',')}`} i18n={i18n} locale={locale} metric={metric} onMetricChange={setMetric} days={daily}
+              totals={totals} sources={chartSources} names={names} methodology={methodology}
+              loading={localLoading} unavailable={localUnavailable} periodLabel={rangeLabel} />}
         </main>
       </>;
     }}

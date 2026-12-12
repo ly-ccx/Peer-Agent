@@ -1,9 +1,9 @@
 import { createPendingPermissionWait } from './pending-permission-wait.mjs';
-import { createOneTimeApprovalBook } from '@peer-agent/runtime-node';
-export { createOneTimeApprovalBook } from '@peer-agent/runtime-node';
+import { createOneTimeApprovalBook } from '../host-runtime/index.mjs';
+export { createOneTimeApprovalBook } from '../host-runtime/index.mjs';
 import { evaluateObjectiveProbeCall } from './objective-probe-gate.mjs';
 import { randomUUID } from 'node:crypto';
-import { digestApprovalArgs, createImageReadAuthority, permissionOperationKey } from '@peer-agent/runtime-node';
+import { digestApprovalArgs, createImageReadAuthority, permissionOperationKey } from '../host-runtime/index.mjs';
 import { SHARED_LOCAL_TOOL_CONTRACTS } from '@peer-agent/runtime-core';
 
 export const sharedOneTimeApprovals = createOneTimeApprovalBook();

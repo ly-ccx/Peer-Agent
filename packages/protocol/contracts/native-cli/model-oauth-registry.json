@@ -58,6 +58,46 @@
   ],
   "subscriptionCatalog": [
     {
+      "id": "gpt-6.3-astra",
+      "label": "GPT-6.3 Astra",
+      "contextWindow": 272000,
+      "supportsVision": true,
+      "supportsReasoning": true,
+      "reasoningDefaultEffort": "medium",
+      "reasoningEffortLevels": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent"
+      ]
+    },
+    {
+      "contextWindow": 400000,
+      "modelOptions": [
+        {
+          "id": "contextTier",
+          "label": "上下文",
+          "kind": "select",
+          "defaultValue": 400000,
+          "choices": [
+            {
+              "value": 400000,
+              "label": "400K",
+              "contextWindow": 400000,
+              "inputTokenLimit": 400000
+            },
+            {
+              "value": 1000000,
+              "label": "1M",
+              "contextWindow": 1000000,
+              "inputTokenLimit": 1000000
+            }
+          ]
+        }
+      ],
       "id": "gpt-6.2-astra",
       "label": "GPT-6.2 Astra",
       "maxOutputTokens": 128000,
@@ -77,7 +117,9 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
       "contextWindow": 400000,
       "modelOptions": [
         {
@@ -100,9 +142,7 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-6.2-sol",
       "label": "GPT-6.2 Sol",
       "maxOutputTokens": 128000,
@@ -122,7 +162,9 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
       "contextWindow": 400000,
       "modelOptions": [
         {
@@ -145,12 +187,9 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-6-astra",
       "label": "GPT-6 Astra",
-      "contextWindow": 400000,
       "maxOutputTokens": 128000,
       "inputPrice": 10,
       "outputPrice": 50,
@@ -164,7 +203,10 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
+      "contextWindow": 400000,
       "modelOptions": [
         {
           "id": "contextTier",
@@ -186,9 +228,7 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-6.1-sol",
       "label": "GPT-6.1 Sol",
       "maxOutputTokens": 128000,
@@ -208,7 +248,9 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
       "contextWindow": 400000,
       "modelOptions": [
         {
@@ -231,9 +273,7 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-6.1-terra",
       "label": "GPT-6.1 Terra",
       "maxOutputTokens": 128000,
@@ -253,7 +293,9 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
       "contextWindow": 400000,
       "modelOptions": [
         {
@@ -276,12 +318,9 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-6-sol",
       "label": "GPT-6 Sol",
-      "contextWindow": 400000,
       "maxOutputTokens": 128000,
       "inputPrice": 2,
       "outputPrice": 10,
@@ -295,7 +334,10 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
+      "contextWindow": 400000,
       "modelOptions": [
         {
           "id": "contextTier",
@@ -317,12 +359,9 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-6-luna",
       "label": "GPT-6 Luna",
-      "contextWindow": 400000,
       "maxOutputTokens": 128000,
       "inputPrice": 0.1,
       "outputPrice": 0.5,
@@ -336,7 +375,10 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
+      "contextWindow": 400000,
       "modelOptions": [
         {
           "id": "contextTier",
@@ -358,12 +400,9 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-5.6-sol",
       "label": "GPT-5.6 Sol",
-      "contextWindow": 400000,
       "maxOutputTokens": 128000,
       "inputPrice": 5,
       "outputPrice": 30,
@@ -377,7 +416,10 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
+      "contextWindow": 400000,
       "modelOptions": [
         {
           "id": "contextTier",
@@ -399,12 +441,9 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-5.6-terra",
       "label": "GPT-5.6 Terra",
-      "contextWindow": 400000,
       "maxOutputTokens": 128000,
       "inputPrice": 2.5,
       "outputPrice": 15,
@@ -418,7 +457,10 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
+      "contextWindow": 400000,
       "modelOptions": [
         {
           "id": "contextTier",
@@ -440,12 +482,9 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-5.6-luna",
       "label": "GPT-5.6 Luna",
-      "contextWindow": 400000,
       "maxOutputTokens": 128000,
       "inputPrice": 1,
       "outputPrice": 6,
@@ -459,7 +498,10 @@
         "high",
         "xhigh",
         "max"
-      ],
+      ]
+    },
+    {
+      "contextWindow": 400000,
       "modelOptions": [
         {
           "id": "contextTier",
@@ -481,12 +523,9 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-5.4",
       "label": "GPT-5.4",
-      "contextWindow": 400000,
       "maxOutputTokens": 128000,
       "inputPrice": 2.5,
       "outputPrice": 15,
@@ -507,7 +546,10 @@
           "outputPrice": 22.5
         },
         "longContextInputThreshold": 272000
-      },
+      }
+    },
+    {
+      "contextWindow": 400000,
       "modelOptions": [
         {
           "id": "contextTier",
@@ -529,42 +571,15 @@
             }
           ]
         }
-      ]
-    },
-    {
+      ],
       "id": "gpt-5.4-mini",
       "label": "GPT-5.4-Mini",
-      "contextWindow": 400000,
       "maxOutputTokens": 128000,
       "inputPrice": 0.75,
       "outputPrice": 4.5,
-      "cacheReadPrice": 0.075,
-      "modelOptions": [
-        {
-          "id": "contextTier",
-          "label": "上下文",
-          "kind": "select",
-          "defaultValue": 400000,
-          "choices": [
-            {
-              "value": 400000,
-              "label": "400K",
-              "contextWindow": 400000,
-              "inputTokenLimit": 400000
-            },
-            {
-              "value": 1000000,
-              "label": "1M",
-              "contextWindow": 1000000,
-              "inputTokenLimit": 1000000
-            }
-          ]
-        }
-      ]
+      "cacheReadPrice": 0.075
     },
     {
-      "id": "gpt-5.3-codex-spark",
-      "label": "GPT-5.3-Codex-Spark",
       "contextWindow": 400000,
       "modelOptions": [
         {
@@ -587,7 +602,10 @@
             }
           ]
         }
-      ]
+      ],
+      "id": "gpt-5.3-codex-spark",
+      "label": "GPT-5.3-Codex-Spark"
     }
-  ]
+  ],
+  "defaultSubscriptionModel": "gpt-6.2-astra"
 }

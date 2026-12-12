@@ -213,8 +213,12 @@ pub struct BotProfile {
     pub avatar_salt: Option<String>,
     #[serde(default)]
     pub managed: bool,
+    /// Immutable root used for direct-conversation ownership and Matter parentage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_conversation_id: Option<String>,
+    /// Current direct thread. Absent means the root is still the active thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proactivity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,6 +601,7 @@ impl BotProfileStore {
             avatar_salt,
             managed: input.managed,
             agent_conversation_id: Some(conv.to_owned()),
+            active_conversation_id: None,
             proactivity: Some("inherit".to_owned()),
             communication_style: None,
             memory_enabled: None,

@@ -2,7 +2,7 @@ import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE, BOT_DETAIL_TITLE } from './bot-de
 import { closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 import assert from 'node:assert/strict';
 
-const REPLY_DETAILS_BUTTON = '.bot-message-action-details, .bot-reply-context > button';
+const REPLY_DETAILS_BUTTON = '.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button';
 
 /** Search results can retain the previous snapshot while the new query loads. */
 export async function selectBotByName(page, name) {
@@ -60,7 +60,16 @@ export async function scrollToBotMessage(page, message) {
       const moved = await thread.evaluate((node, before) => node.scrollTop !== before, state.top);
       if (!moved) {
         const older = page.locator('.bot-thread-older');
-        if (direction < 0 && await older.count() && await older.isEnabled()) { await older.click(); continue; }
+        if (direction < 0 && await older.count()) {
+          // The compositor can still be applying the wheel or restoring the
+          // reading anchor. Don't auto-scroll an offscreen paging control past it.
+          if (await older.isEnabled() && await older.evaluate(button => {
+            const rect = button.getBoundingClientRect();
+            return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          })) await older.click();
+          else await thread.press('PageUp');
+          continue;
+        }
         break;
       }
     }
@@ -92,6 +101,17 @@ export async function openReplyDetails(page, message) {
     await details.waitFor({ state: 'visible' });
     return details;
   }
+  const traceInline = await button.evaluate(node => node.classList.contains('bot-trace-inline'));
+  if (traceInline) {
+    await button.focus();
+    await button.press('Enter');
+    await details.waitFor({ state: 'visible' });
+    await settleBotLayout(page);
+    assert.equal(await details.evaluate(node => Boolean(node.closest('.bot-drawer-body'))), true);
+    assert.equal(await message.locator('.bot-turn-process, .bot-evidence-list, .bot-context-error').count(), 0);
+    assert.equal(await page.locator(BOT_DETAIL_TITLE).innerText(), '回复详情');
+    return details;
+  }
   assert.equal(await message.locator(':is(.bot-message-actions, .bot-reply-context) :is(details, summary)').count(), 0);
   await page.locator('.bot-composer textarea').focus();
   await page.mouse.move(1, 1);
@@ -99,7 +119,7 @@ export async function openReplyDetails(page, message) {
   // A new reply can take over as latest while the previous action bar fades.
   await page.waitForFunction(node => {
     const running = node.closest('.bot-reply-context')?.dataset.running === 'true';
-    const expected = running ? '1' : node.dataset.latest === 'true' ? '0.78' : '0';
+    const expected = running || node.dataset.latest === 'true' ? '1' : '0';
     return node.isConnected && getComputedStyle(node).opacity === expected;
   }, await (completed ? bar : button).elementHandle());
   // A pushed drawer's body can disappear before its width transition finishes.
@@ -150,11 +170,16 @@ export async function closeReplyDetails(page) {
   await settleBotLayout(page);
   // Cancelling work in the scrolled tail can unmount the original reply. The
   // existing drawer contract then returns focus to the thread with preventScroll.
-  assert.equal(await page.evaluate(({ mounted, selector }) => {
+  const restored = await page.evaluate(({ mounted, selector }) => {
     const focused = document.activeElement;
-    return focused?.matches(`${selector}, .bot-recovery-history-body > button`)
-      || !mounted && focused?.matches('.bot-thread');
-  }, { mounted: mountedTrigger, selector: REPLY_DETAILS_BUTTON }), true, 'close restores the current details button, or the thread when its original reply was virtualized away');
+    const ok = Boolean(focused?.matches(`${selector}, .bot-recovery-history-body > button`)
+      || !mounted && focused?.matches('.bot-thread'));
+    const description = focused instanceof Element
+      ? `${focused.tagName}.${focused.className}#${focused.id}`
+      : String(focused);
+    return { ok, description, mounted };
+  }, { mounted: mountedTrigger, selector: REPLY_DETAILS_BUTTON });
+  assert.equal(restored.ok, true, `close restores the current details button, or the thread when its original reply was virtualized away (mounted=${restored.mounted} active=${restored.description})`);
 }
 
 /** Reveal through real pointer movement after virtual-row and footer measurement. */

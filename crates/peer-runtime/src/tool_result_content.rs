@@ -20,6 +20,35 @@ pub(crate) enum ArchivePolicy {
 }
 const INLINE: usize = 6000;
 const PREVIEW: usize = 1200;
+
+/// `read_tool_result` returns an already archived snapshot. Publishing it again
+/// wraps that snapshot in another `local_tool_result_ref` and the model can
+/// never read the original bytes back.
+pub(crate) fn skips_archive(tool: &str, capability: &str) -> bool {
+    matches!(
+        tool,
+        "read_tool_result" | "local.tool-result.read" | "local.tool_result.read"
+    ) || matches!(
+        capability,
+        "read_tool_result" | "local.tool-result.read" | "local.tool_result.read"
+    )
+}
+
+pub(crate) fn publish_tool_output(
+    tool: (&str, &str),
+    home: &Path,
+    conversation: &str,
+    result: Value,
+    kind: ToolOutputKind,
+    policy: ArchivePolicy,
+    cancel: &CancellationToken,
+) -> Result<Value, &'static str> {
+    if skips_archive(tool.0, tool.1) {
+        return Ok(result);
+    }
+    archive(home, conversation, result, kind, policy, cancel)
+}
+
 pub(crate) fn preview(text: &str) -> String {
     let mut units = 0;
     text.chars()

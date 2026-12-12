@@ -1,3 +1,5 @@
+import { parseFenceOpening } from './markdownFenceOpening.ts';
+
 /**
  * Lightweight pre-parse cleanup for model-authored Markdown fences.
  *
@@ -41,7 +43,7 @@ export function looksLikeProseNotCode(body: string): boolean {
 }
 
 function isFenceOpenLine(line: string): boolean {
-  return Boolean(line.trim().match(/^```([A-Za-z0-9_-]+)?\s*$/));
+  return parseFenceOpening(line) !== null;
 }
 
 function isFenceCloseLine(line: string): boolean {
@@ -100,9 +102,11 @@ export function sanitizeMarkdownFences(markdown: string): string {
     const openLine = line;
     index += 1;
     const bodyLines: string[] = [];
+    let closed = false;
 
     while (index < lines.length) {
       if (isFenceCloseLine(lines[index])) {
+        closed = true;
         index += 1;
         break;
       }
@@ -111,8 +115,10 @@ export function sanitizeMarkdownFences(markdown: string): string {
     }
 
     const body = bodyLines.join('\n');
+    const language = parseFenceOpening(openLine)?.language?.toLowerCase() ?? '';
+    const proseFence = language === '' || language === 'text' || language === 'txt' || language === 'markdown' || language === 'md' || language === 'plaintext' || language === 'plain';
 
-    if (looksLikeProseNotCode(body)) {
+    if (proseFence && looksLikeProseNotCode(body)) {
       // Drop the mistaken fence markers; keep body as normal text.
       for (const bodyLine of bodyLines) {
         out.push(fixUnbalancedPathBacktick(bodyLine));
@@ -120,11 +126,11 @@ export function sanitizeMarkdownFences(markdown: string): string {
       continue;
     }
 
-    // Real code fence. Always emit a closing ``` so an unclosed open fence
-    // from the model still forms a complete region for the block parser.
+    // 只有原文真的写了闭合行才补回闭合。流式未闭合围栏必须保持未闭合，
+    // 这样解析器不会把它当成已经可以预览的画布。
     out.push(openLine);
     out.push(...bodyLines);
-    out.push('```');
+    if (closed) out.push('```');
   }
 
   return out.join('\n');

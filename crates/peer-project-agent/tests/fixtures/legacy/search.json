@@ -1,0 +1,226 @@
+{
+  "docIds": [
+    "bot:ws-alpha",
+    "bot:ws-beta",
+    "message:ws-alpha:m-vis-1",
+    "message:ws-beta:m-vis-2",
+    "task:ws-alpha:sess-1",
+    "memory:mem-active-1"
+  ],
+  "initialHits": {
+    "Alpha": [
+      {
+        "id": "bot:ws-alpha",
+        "kind": "bot",
+        "workspaceId": "ws-alpha",
+        "title": "Alpha",
+        "text": "Primary service bot",
+        "updatedAt": "2026-11-20T10:00:00.000Z"
+      },
+      {
+        "id": "bot:ws-beta",
+        "kind": "bot",
+        "workspaceId": "ws-beta",
+        "title": "AlphaOps",
+        "text": "Secondary staging ops",
+        "updatedAt": "2026-11-20T10:05:00.000Z"
+      },
+      {
+        "id": "task:ws-alpha:sess-1",
+        "kind": "task",
+        "workspaceId": "ws-alpha",
+        "title": "Audit Alpha deployment pipeline",
+        "text": "Audit Alpha deployment pipeline",
+        "sessionId": "sess-1",
+        "updatedAt": "2026-11-20T09:55:00.000Z"
+      },
+      {
+        "id": "message:ws-alpha:m-vis-1",
+        "kind": "message",
+        "workspaceId": "ws-alpha",
+        "title": "检查部署日志以及 Alpha 配置",
+        "text": "检查部署日志以及 Alpha 配置",
+        "messageId": "m-vis-1",
+        "updatedAt": "2026-11-20T09:30:00.000Z"
+      }
+    ],
+    "alp": [
+      {
+        "id": "bot:ws-beta",
+        "kind": "bot",
+        "workspaceId": "ws-beta",
+        "title": "AlphaOps",
+        "text": "Secondary staging ops",
+        "updatedAt": "2026-11-20T10:05:00.000Z"
+      },
+      {
+        "id": "bot:ws-alpha",
+        "kind": "bot",
+        "workspaceId": "ws-alpha",
+        "title": "Alpha",
+        "text": "Primary service bot",
+        "updatedAt": "2026-11-20T10:00:00.000Z"
+      },
+      {
+        "id": "task:ws-alpha:sess-1",
+        "kind": "task",
+        "workspaceId": "ws-alpha",
+        "title": "Audit Alpha deployment pipeline",
+        "text": "Audit Alpha deployment pipeline",
+        "sessionId": "sess-1",
+        "updatedAt": "2026-11-20T09:55:00.000Z"
+      },
+      {
+        "id": "message:ws-alpha:m-vis-1",
+        "kind": "message",
+        "workspaceId": "ws-alpha",
+        "title": "检查部署日志以及 Alpha 配置",
+        "text": "检查部署日志以及 Alpha 配置",
+        "messageId": "m-vis-1",
+        "updatedAt": "2026-11-20T09:30:00.000Z"
+      }
+    ],
+    "日志": [
+      {
+        "id": "message:ws-beta:m-vis-2",
+        "kind": "message",
+        "workspaceId": "ws-beta",
+        "title": "Confirmed staging rollout日志一切正常",
+        "text": "Confirmed staging rollout日志一切正常",
+        "messageId": "m-vis-2",
+        "updatedAt": "2026-11-20T09:40:00.000Z"
+      },
+      {
+        "id": "message:ws-alpha:m-vis-1",
+        "kind": "message",
+        "workspaceId": "ws-alpha",
+        "title": "检查部署日志以及 Alpha 配置",
+        "text": "检查部署日志以及 Alpha 配置",
+        "messageId": "m-vis-1",
+        "updatedAt": "2026-11-20T09:30:00.000Z"
+      }
+    ],
+    "部署日志": [
+      {
+        "id": "message:ws-alpha:m-vis-1",
+        "kind": "message",
+        "workspaceId": "ws-alpha",
+        "title": "检查部署日志以及 Alpha 配置",
+        "text": "检查部署日志以及 Alpha 配置",
+        "messageId": "m-vis-1",
+        "updatedAt": "2026-11-20T09:30:00.000Z"
+      }
+    ],
+    "staging": [
+      {
+        "id": "message:ws-beta:m-vis-2",
+        "kind": "message",
+        "workspaceId": "ws-beta",
+        "title": "Confirmed staging rollout日志一切正常",
+        "text": "Confirmed staging rollout日志一切正常",
+        "messageId": "m-vis-2",
+        "updatedAt": "2026-11-20T09:40:00.000Z"
+      },
+      {
+        "id": "memory:mem-active-1",
+        "kind": "memory",
+        "workspaceId": "ws-alpha",
+        "title": "Use staging endpoint before production",
+        "text": "Use staging endpoint before production",
+        "memoryId": "mem-active-1",
+        "updatedAt": "2026-11-20T09:10:00.000Z"
+      },
+      {
+        "id": "bot:ws-beta",
+        "kind": "bot",
+        "workspaceId": "ws-beta",
+        "title": "AlphaOps",
+        "text": "Secondary staging ops",
+        "updatedAt": "2026-11-20T10:05:00.000Z"
+      }
+    ],
+    "": [
+      {
+        "id": "bot:ws-beta",
+        "kind": "bot",
+        "workspaceId": "ws-beta",
+        "title": "AlphaOps",
+        "text": "Secondary staging ops",
+        "updatedAt": "2026-11-20T10:05:00.000Z"
+      },
+      {
+        "id": "bot:ws-alpha",
+        "kind": "bot",
+        "workspaceId": "ws-alpha",
+        "title": "Alpha",
+        "text": "Primary service bot",
+        "updatedAt": "2026-11-20T10:00:00.000Z"
+      },
+      {
+        "id": "task:ws-alpha:sess-1",
+        "kind": "task",
+        "workspaceId": "ws-alpha",
+        "title": "Audit Alpha deployment pipeline",
+        "text": "Audit Alpha deployment pipeline",
+        "sessionId": "sess-1",
+        "updatedAt": "2026-11-20T09:55:00.000Z"
+      },
+      {
+        "id": "message:ws-beta:m-vis-2",
+        "kind": "message",
+        "workspaceId": "ws-beta",
+        "title": "Confirmed staging rollout日志一切正常",
+        "text": "Confirmed staging rollout日志一切正常",
+        "messageId": "m-vis-2",
+        "updatedAt": "2026-11-20T09:40:00.000Z"
+      },
+      {
+        "id": "message:ws-alpha:m-vis-1",
+        "kind": "message",
+        "workspaceId": "ws-alpha",
+        "title": "检查部署日志以及 Alpha 配置",
+        "text": "检查部署日志以及 Alpha 配置",
+        "messageId": "m-vis-1",
+        "updatedAt": "2026-11-20T09:30:00.000Z"
+      },
+      {
+        "id": "memory:mem-active-1",
+        "kind": "memory",
+        "workspaceId": "ws-alpha",
+        "title": "Use staging endpoint before production",
+        "text": "Use staging endpoint before production",
+        "memoryId": "mem-active-1",
+        "updatedAt": "2026-11-20T09:10:00.000Z"
+      }
+    ]
+  },
+  "afterSync": [
+    {
+      "id": "task:ws-beta:sess-sync",
+      "kind": "task",
+      "workspaceId": "ws-beta",
+      "title": "Sync staging probe",
+      "text": "Sync staging probe",
+      "sessionId": "sess-sync",
+      "updatedAt": "2026-11-20T11:00:00.000Z"
+    },
+    {
+      "id": "message:ws-beta:m-vis-2",
+      "kind": "message",
+      "workspaceId": "ws-beta",
+      "title": "Confirmed staging rollout日志一切正常",
+      "text": "Confirmed staging rollout日志一切正常",
+      "messageId": "m-vis-2",
+      "updatedAt": "2026-11-20T09:40:00.000Z"
+    },
+    {
+      "id": "bot:ws-beta",
+      "kind": "bot",
+      "workspaceId": "ws-beta",
+      "title": "AlphaOps",
+      "text": "Secondary staging ops",
+      "updatedAt": "2026-11-20T10:05:00.000Z"
+    }
+  ],
+  "size": 6
+}

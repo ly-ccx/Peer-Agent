@@ -124,27 +124,7 @@ pub fn validate_curator_candidate(raw: &Value) -> Result<CuratorCandidate, &'sta
         .filter(|s| !s.is_empty() && s.chars().count() <= TEXT_MAX)
         .ok_or("invalid")?;
 
-    let mut topic_key = None;
-    let mut topic_value = None;
-    if obj.contains_key("topicKey") || obj.contains_key("topicValue") {
-        let tk = obj
-            .get("topicKey")
-            .and_then(Value::as_str)
-            .filter(|s| topic_key_re().is_match(s))
-            .ok_or("invalid")?;
-        let tv = obj
-            .get("topicValue")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.chars().count() <= 200)
-            .ok_or("invalid")?;
-        if memory_secret_reason(tv).is_some() || memory_secret_reason(tk).is_some() {
-            return Err("sensitive");
-        }
-        topic_key = Some(tk.to_lowercase());
-        topic_value = Some(tv.to_lowercase());
-    }
-
+    let (topic_key, topic_value) = topic(raw)?;
     let expires_at = if let Some(exp) = obj.get("expiresAt").filter(|v| !v.is_null()) {
         let s = exp
             .as_str()
@@ -410,6 +390,31 @@ pub fn decide_memory_admission(raw: &Value, ctx: &AdmissionContext) -> Admission
         return cand_res("stated_needs_user_anchor", None);
     }
     cand_res("not_activated", None)
+}
+
+pub(super) fn topic(obj: &Value) -> Result<(Option<String>, Option<String>), &'static str> {
+    let mut topic_key = None;
+    let mut topic_value = None;
+    if obj.get("topicKey").is_some() || obj.get("topicValue").is_some() {
+        let tk = obj
+            .get("topicKey")
+            .and_then(Value::as_str)
+            .filter(|s| topic_key_re().is_match(s))
+            .ok_or("invalid")?;
+        let tv = obj
+            .get("topicValue")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 200)
+            .ok_or("invalid")?;
+        if memory_secret_reason(tv).is_some() || memory_secret_reason(tk).is_some() {
+            return Err("sensitive");
+        }
+        topic_key = Some(tk.to_lowercase());
+        topic_value = Some(tv.to_lowercase());
+    }
+
+    Ok((topic_key, topic_value))
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 import { updateComputerUsePolicy } from './computer-use-hotkey.mjs';
 import { PARENT_COORDINATION_VERSION } from '@peer-agent/protocol';
 import { randomUUID } from 'node:crypto';
-import { runInteractiveValidation } from '@peer-agent/runtime-node/interactive-results';
+import { runInteractiveValidation } from './host-runtime/interactive-results.mjs';
 import {
   createRuntimeProjectionFromToolRegistry,
   createRuntimeToolRegistry,
@@ -440,6 +440,11 @@ export function createClassicCoreBridge({
       if (activity) {
         broadcast?.('project-agent:activity', activity);
       }
+      return;
+    }
+
+    if (method === 'runtime.install.progress') {
+      broadcast?.('runtime:install-progress', params ?? {});
       return;
     }
 
@@ -1408,7 +1413,8 @@ export function createClassicCoreBridge({
     const { method, ...params } = payload;
     switch (method) {
       case 'list': case 'get': case 'create': case 'update': case 'comment':
-      case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
+      case 'read_artifact': case 'events': case 'request_revision':
+      case 'ask_gate': case 'answer_gate': case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
       case 'resolve_deliverable': case 'set_waiting': case 'link_external':
       case 'close_preview': case 'close': case 'force_close':
       case 'handoff_runtime_preview': case 'handoff_runtime':
@@ -1489,6 +1495,10 @@ export function createClassicCoreBridge({
     const res = await requireClient().request('project.bot.hostStatus', params || {});
     applyProjectBotHostStatus(res, typeof params?.workspaceId === 'string' ? params.workspaceId : null, requestSeq, generation);
     return res;
+  }
+
+  async function projectConversationSetRuntime(params) {
+    return requireClient().request('project.conversation.setRuntime', params, { timeoutMs: 30_000 });
   }
 
   async function projectConversationHandoffPreview(params) {
@@ -1577,6 +1587,10 @@ export function createClassicCoreBridge({
 
   async function projectBotRebindFolder(params = {}) {
     return requireClient().request('project.bot.rebindFolder', params || {}, { timeoutMs: 60_000 });
+  }
+
+  async function projectBotActHandoffCard(params) {
+    return requireClient().request('project.bot.actHandoffCard', params, { timeoutMs: 60_000 });
   }
 
   async function projectBotSubmitInput(params = {}) {
@@ -1735,7 +1749,9 @@ export function createClassicCoreBridge({
     runtimeInstancesUpsert: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.upsert', params),
     runtimeInstancesDelete: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.delete', params),
     runtimeInstancesSetDefault: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.setDefault', params),
+    subscriptionModels: params => requireClient().request('classic.llm.subscriptionModels', params, { timeoutMs: 60_000 }),
     runtimeInstancesProbe: async params => requireClient().request('runtime.instances.probe', params),
+    runtimeInstall: async params => requireClient().request('runtime.install', params),
     runtimeProbe: async params => requireClient().request('runtime.probe', params),
     computerUsePolicyGet: async () => requireClient().request('computerUse.policy.get', { version: 1 }),
     computerUseHotkeyStatus,
@@ -1827,6 +1843,7 @@ export function createClassicCoreBridge({
     projectBotCreate,
     projectBotEnsureGlobal,
     projectBotNewConversation,
+    projectConversationSetRuntime,
     projectConversationHandoffPreview,
     projectConversationHandoffCommit,
     projectBotGlobalPreferencesGet,
@@ -1839,6 +1856,7 @@ export function createClassicCoreBridge({
     attestAutomationCutover,
     projectBotDelete,
     projectBotRebindFolder,
+    projectBotActHandoffCard,
     projectBotSubmitInput,
     projectBotStopResponse,
     projectBotCancelSession,

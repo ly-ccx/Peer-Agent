@@ -22,6 +22,9 @@ const hooks = registerHooks({
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
+    if (url.endsWith('.css')) {
+      return { format: 'module', shortCircuit: true, source: '' };
+    }
     if (url.startsWith(sourceRoot) && url.endsWith('.tsx')) {
       const input = readFileSync(new URL(url), 'utf8');
       return { format: 'module', shortCircuit: true, source: ts.transpileModule(input, {

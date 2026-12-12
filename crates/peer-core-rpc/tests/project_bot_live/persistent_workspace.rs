@@ -1,13 +1,13 @@
 use super::*;
 use peer_core_rpc::{DaemonClient, DaemonOptions, serve_daemon};
 
-struct WorkspaceDaemon {
+pub(super) struct WorkspaceDaemon {
     client: DaemonClient,
     handle: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 impl WorkspaceDaemon {
-    async fn start(home: &Path, model_loader: Option<ModelLoader>) -> Self {
+    pub(super) async fn start(home: &Path, model_loader: Option<ModelLoader>) -> Self {
         let mut config = CoreServerConfig::new("0.1.0-test", home.to_owned());
         config.model_loader = model_loader;
         Self::start_config(config).await
@@ -35,7 +35,7 @@ impl WorkspaceDaemon {
         Self { client, handle }
     }
 
-    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.client
             .request(method, params)
             .await
@@ -77,7 +77,7 @@ impl WorkspaceDaemon {
         panic!("missing notification {method} after {seen:?}");
     }
 
-    async fn shutdown(self) {
+    pub(super) async fn shutdown(self) {
         assert_eq!(
             self.client.shutdown_daemon().await.unwrap()["daemonShutdown"],
             true
@@ -89,7 +89,7 @@ impl WorkspaceDaemon {
             .unwrap();
     }
 
-    async fn create_bot(&mut self, path: &Path, name: &str) -> String {
+    pub(super) async fn create_bot(&mut self, path: &Path, name: &str) -> String {
         let response = self
             .rpc(
                 "project.bot.create",
@@ -103,7 +103,7 @@ impl WorkspaceDaemon {
             .to_owned()
     }
 
-    async fn start_host(&mut self) {
+    pub(super) async fn start_host(&mut self) {
         assert_eq!(
             self.rpc(
                 "project.bot.hostConfigure",
@@ -780,7 +780,15 @@ async fn phase1a_daemon_private_memory_with_global_rules() {
         WorkspaceDaemon::start(home.path(), Some(make_test_loader(model.endpoint.clone()))).await;
     let written = daemon.rpc("vault.global_rules.set",json!({"expectedRevision":"missing","operationId":"isolated-rules","content":"Use HYACINTH-SHARED-PREFERENCE for reports."})).await;
     assert_eq!(written["ok"], true, "{written}");
+    // A concurrent initializer may hold the project-runtime directory lock.
+    // Reading an already published index must not require that write lock.
+    #[cfg(unix)]
+    let initializer = fs::File::open(home.path().join("project-runtime")).unwrap();
+    #[cfg(unix)]
+    fs2::FileExt::try_lock_exclusive(&initializer).unwrap();
     let summary = daemon.rpc("vault.summary", json!({})).await;
+    #[cfg(unix)]
+    drop(initializer);
     assert!(
         summary["memoryIndexes"]
             .as_array()

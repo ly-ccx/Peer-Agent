@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn g12_bilingual_recall_at_eight_and_p95_on_500_memories() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::new(dir.path());
     let file = store.project_file("lab").unwrap();
@@ -351,6 +354,24 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
     let result=proposal::propose(home.path(),path.path(),&p,"anchor",text,&json!({"kind":"procedure","text":text,"tags":["maintainer"],"applicability":{"paths":["crates/worker"]}})).unwrap();
     let reference: MemoryRef = serde_json::from_value(result["learned"].clone()).unwrap();
     let search = |q: &str| search::published(home.path(), path.path(), &p, q, 8, false).unwrap();
+    let current = || {
+        proposal::refs_current(
+            home.path(),
+            "ws",
+            path.path(),
+            std::slice::from_ref(&reference),
+        )
+    };
+    {
+        #[cfg(unix)]
+        let initializer = fs::File::open(home.path().join("project-runtime")).unwrap();
+        #[cfg(unix)]
+        fs2::FileExt::try_lock_exclusive(&initializer).unwrap();
+        assert!(
+            current(),
+            "a published reference must survive initializer contention"
+        );
+    }
     assert_eq!(search("maintainer")[0]["reference"], json!(reference));
     assert_eq!(search("crates/worker/task.rs")[0]["id"], reference.id);
     let root = home.path().join("projects/ws/memory");
@@ -369,6 +390,10 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
         .set_modified(previous_mtime)
         .unwrap();
     assert!(search("rotation").is_empty());
+    assert!(
+        !current(),
+        "same-tick edits must still revoke the old reference"
+    );
     assert_ne!(
         search("revision")[0]["revision"],
         reference.revision.as_str()
@@ -418,6 +443,9 @@ fn memory_management_reads_share_the_policy_generation_without_admitting_stale_s
 
 #[test]
 fn published_500_topics_cold_rebuild_and_hot_lookup() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     use peer_protocol::memory::{MemoryKind, MemoryStatus, MemoryTrust};
     use peer_store::memory_markdown::{MemoryFrontmatter, MemoryMarkdown};
     let home = tempfile::tempdir().unwrap();
@@ -636,6 +664,9 @@ fn purge_matches_typed_identity_and_preserves_unrelated_active_rows() {
 
 #[test]
 fn legacy_drawer_reads_ten_thousand_rows_with_governance_already_initialized() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let home = tempfile::tempdir().unwrap();
     let db = migration::open_memory_governance(home.path()).unwrap();
     let rows = (0..10_000).map(|n| serde_json::from_value::<MemoryItem>(json!({
@@ -689,6 +720,9 @@ fn candidate_listing_does_not_initialize_a_legacy_governance_store() {
 
 #[test]
 fn health_count_includes_reviewable_candidates_beyond_the_first_page() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
     let home = tempfile::tempdir().unwrap();
     let db = migration::open_memory_governance(home.path()).unwrap();
@@ -717,4 +751,50 @@ fn health_count_includes_reviewable_candidates_beyond_the_first_page() {
     let result = review::list(home.path(), &policy).unwrap();
     assert_eq!(result["pendingCount"], 130);
     assert_eq!(result["candidates"].as_array().unwrap().len(), 128);
+}
+
+#[test]
+fn published_proposals_supersede_only_the_matching_topic() {
+    let home = tempfile::tempdir().unwrap();
+    let path = tempfile::tempdir().unwrap();
+    migration::migrate_rc46(home.path(), &|_| Ok(())).unwrap();
+    let policy = policy::effective_memory_policy(home.path(), "lab");
+    let add = |key: &str, value: &str, text: &str| {
+        proposal::propose(
+            home.path(),
+            path.path(),
+            &policy,
+            &format!("input-{value}"),
+            text,
+            &json!({"kind":"fact","text":text,"topicKey":key,"topicValue":value}),
+        )
+        .unwrap()
+    };
+    let first = add("qa-build", "arm64", "QA build target is arm64.");
+    let color = add("qa-color", "blue", "QA color is blue.");
+    let next = add("qa-build", "x86", "QA build target is x86.");
+    assert_eq!(
+        add("qa-build", "x86", "QA build target is x86.")["noop"],
+        true
+    );
+    let active = |result: &Value| {
+        proposal::refs_current(
+            home.path(),
+            "lab",
+            path.path(),
+            &[serde_json::from_value(result["learned"].clone()).unwrap()],
+        )
+    };
+    assert!(!active(&first));
+    assert!(active(&color));
+    assert!(active(&next));
+    let narrow = "QA build target is s390.";
+    let pending = proposal::propose(home.path(),path.path(),&policy,"input-s390",narrow,
+        &json!({"kind":"fact","text":narrow,"topicKey":"qa-build","topicValue":"s390","applicability":{"paths":["src"]}})).unwrap();
+    assert_eq!(pending["state"], "pending", "{pending}");
+    assert_eq!(
+        review::list(home.path(), &policy).unwrap()["candidates"][0]["id"],
+        pending["candidateId"]
+    );
+    assert!(active(&next));
 }

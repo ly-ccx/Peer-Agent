@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createExecutionScheduler } from '@peer-agent/runtime-node/project-agent';
+import { createExecutionScheduler } from '../host-runtime/project-agent.mjs';
 import { createBotGitService } from './bot-git-service.mjs';
 
 function fixture(t) {
@@ -40,7 +40,8 @@ exec ${quote(binary)} "$@"
   }
   const scheduler = createExecutionScheduler({ rootDir: join(folder, 'project-runtime') });
   t.after(() => scheduler.close());
-  const service = createBotGitService({ resolveWorkspaceRoot: id => id === 'bot' ? root : null,
+  const dataHome = join(folder, 'data');
+  const service = createBotGitService({ dataHome, resolveWorkspaceRoot: id => id === 'bot' ? root : null,
     withUserDirectoryMutation: scheduler.withUserDirectoryMutation });
   const request = { workspaceId: 'bot' };
   function repository(dir, initial = 'main') {
@@ -60,7 +61,7 @@ exec ${quote(binary)} "$@"
     const base = commit();
     return { git, put, commit, base };
   }
-  return { folder, root, service, request, repository, scheduler, commands };
+  return { folder, root, service, request, repository, scheduler, commands, dataHome };
 }
 
 test('single repository reports local divergence, dirty counts and detached HEAD', async t => {
@@ -126,10 +127,12 @@ test('switch, remote tracking and explicit creation retain conflicting local edi
   git('update-ref', 'refs/remotes/origin/main', base);
   git('update-ref', 'refs/remotes/origin/feature', target);
   git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
-  assert.deepEqual(await service.branches(payload), {
-    ok: true, current: 'main', defaultRef: 'origin/main', localBranches: ['destination', 'main'],
-    remoteBranches: ['origin/feature', 'origin/main'],
-  });
+  const listed = await service.branches(payload);
+  assert.deepEqual([listed.ok, listed.current, listed.defaultRef, listed.localBranches, listed.remoteBranches],
+    [true, 'main', 'origin/main', ['destination', 'main'], ['origin/feature', 'origin/main']]);
+  assert.deepEqual(listed.candidates.map(row => [row.kind, row.name]), [
+    ['local', 'destination'], ['local', 'main'], ['remote', 'origin/feature'], ['remote', 'origin/main'],
+  ]);
   for (const invalid of ['-rf', '../evil', '@{-1}', 'bad..ref', 'bad\nref']) {
     assert.deepEqual(await service.switchBranch({ ...payload, branch: invalid }), { ok: false, code: 'invalid_branch' });
     assert.deepEqual(await service.createBranch({ ...payload, name: invalid, startPoint: 'origin/main' }), { ok: false, code: 'invalid_branch' });
@@ -256,6 +259,25 @@ test('overlapping seven-worktree reads launch one status per canonical index', {
   const statusRuns = readFileSync(commands, 'utf8').split('\n').filter(row => row.includes('status --porcelain=v2'));
   assert.equal(statusRuns.length, 7);
   assert.equal(new Set(statusRuns.map(row => row.split('\t')[0])).size, 7);
+});
+
+test('saving a default baseline persists the ref and leaves the main checkout untouched', async t => {
+  const { root, request, service, repository, commands, dataHome } = fixture(t);
+  const { git } = repository(root);
+  git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'));
+  git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  const head = git('rev-parse', 'HEAD');
+  const before = existsSync(commands) ? readFileSync(commands, 'utf8').length : 0;
+  assert.deepEqual(await service.setDefaultBase({ ...request, repoKey: '.', baseRef: 'origin/main' }),
+    { ok: true, baseRef: 'origin/main' });
+  assert.equal(git('rev-parse', 'HEAD'), head);
+  assert.equal(git('branch', '--show-current'), 'main');
+  assert.equal((await service.overview(request)).defaultBases['.'], 'origin/main');
+  assert.deepEqual(JSON.parse(readFileSync(join(dataHome, 'projects', 'bot', 'git-default-bases.json'), 'utf8')),
+    { schemaVersion: 1, bases: { '.': 'origin/main' } });
+  if (existsSync(commands)) {
+    assert.doesNotMatch(readFileSync(commands, 'utf8').slice(before), /\b(checkout|switch)\b/);
+  }
 });
 
 test('configured filters remain unknown when the scan cannot confirm a clean worktree', async t => {

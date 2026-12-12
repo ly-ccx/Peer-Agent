@@ -9,7 +9,7 @@ import { resolveThreadFollowAfterScroll } from '../../chat/state/threadScrollPol
 import { createStreamingScrollScheduler } from '../../chat/state/streamingScrollScheduler.ts';
 import { isImeKey } from '../../chat/state/compositionGuard.ts';
 
-function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
+function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot, geometry?: { skipped?: boolean; rowHeight?: number; onLoadNewer?: () => Promise<void> }) {
   const effects: (() => void | (() => void))[] = [];
   const layoutEffects: (() => void | (() => void))[] = [];
   const frames = new Map<number, () => void>();
@@ -27,8 +27,10 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
   };
   const memory = createConversationReadingMemory();
   if (snapshot) memory.save('clicked-bot', snapshot);
-  const resizeCallbacks = new Set<() => void>();
-  let rowHeight = 72, paragraphOffset = 40;
+  const resizeCallbacks = new Set<(entries?: unknown) => void>();
+  const observed = new Set<{ dataset?: { conversationRow?: string } }>();
+  let rowRectReads = 0;
+  let rowHeight = geometry?.rowHeight ?? 72, paragraphOffset = 40;
   const states: unknown[] = [];
   const modules: Record<string, unknown> = {
     react: {
@@ -57,15 +59,15 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
     exports, window: browser, requestAnimationFrame: browser.requestAnimationFrame,
     cancelAnimationFrame: browser.cancelAnimationFrame, setTimeout, clearTimeout,
     ResizeObserver: class {
-      readonly callback: () => void;
-      constructor(callback: () => void) { this.callback = callback; resizeCallbacks.add(callback); }
-      observe() {}
+      readonly callback: (entries?: unknown) => void;
+      constructor(callback: (entries?: unknown) => void) { this.callback = callback; resizeCallbacks.add(callback); }
+      observe(target: { dataset?: { conversationRow?: string } }) { observed.add(target); }
       disconnect() { resizeCallbacks.delete(this.callback); }
     },
     require(id: string) { if (id in modules) return modules[id]; throw Error('Unexpected dependency: ' + id); },
   });
   const view = exports.useConversationWindow(rows, null, 0, 0,
-    { identity: 'clicked-bot', ready: true, hasOlder: false, locateMessage: async () => false });
+    { identity: 'clicked-bot', ready: true, hasOlder: false, detached: Boolean(geometry?.onLoadNewer), onLoadNewer: geometry?.onLoadNewer, locateMessage: async () => false });
   let scrollTop = 0;
   const nativeScroll = new Set<() => void>();
   const scroller = {
@@ -74,7 +76,11 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
     scrollHeight: rows.length ? rows.length * 72 : 1040, clientHeight: 320, clientWidth: 800,
     getBoundingClientRect: () => ({ top: 0 }),
     querySelectorAll: () => rows.map((_row, index) => ({ dataset: { conversationRow: `m${index}` },
-      getBoundingClientRect: () => ({ top: index * rowHeight - scrollTop, bottom: (index + 1) * rowHeight - scrollTop, height: rowHeight }),
+      ...(geometry?.skipped === undefined ? {} : { checkVisibility: () => geometry.skipped === false }),
+      getBoundingClientRect: () => {
+        rowRectReads += 1;
+        return { top: index * rowHeight - scrollTop, bottom: (index + 1) * rowHeight - scrollTop, height: rowHeight };
+      },
       querySelectorAll: () => [{ getBoundingClientRect: () => ({ top: index * rowHeight + paragraphOffset - scrollTop,
         bottom: index * rowHeight + paragraphOffset + 32 - scrollTop, height: 32 }) }] })),
     addEventListener(type: string, listener: () => void, options?: { capture?: boolean }) {
@@ -86,7 +92,8 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
   const cleanups = [...layoutEffects, ...effects].map(effect => effect());
   return { view, scroller, memory, frames, layoutEffects, cleanups, nativeScroll,
     get top() { return states[1] as number; },
-    get following() { return states[3] as boolean; },
+    // canScrollDown precedes following since the history paging change (#364).
+    get following() { return states[4] as boolean; },
     resize(width: number, nextRowHeight: number, nextParagraphOffset: number) {
       scroller.clientWidth = width; rowHeight = nextRowHeight; paragraphOffset = nextParagraphOffset;
       scroller.scrollHeight = rows.length * rowHeight;
@@ -104,6 +111,15 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot) {
       resizeCallbacks.forEach(measure => measure());
     },
     get requested() { return requested; }, get cancelled() { return cancelled; },
+    get rowRectReads() { return rowRectReads; },
+    emitEntries(blockSize: number) {
+      const entries = [...observed].filter(target => target.dataset?.conversationRow).map(target => ({
+        target,
+        borderBoxSize: [{ blockSize }],
+        contentRect: { height: blockSize },
+      }));
+      resizeCallbacks.forEach(measure => measure(entries));
+    },
     flush() { const pending = [...frames.values()]; frames.clear(); pending.forEach(frame => frame()); },
     dispose() { cleanups.reverse().forEach(cleanup => { if (typeof cleanup === 'function') cleanup(); }); },
   };
@@ -144,6 +160,17 @@ test('mounting and leaving a conversation invoke frame APIs with their browser r
   mounted.dispose();
   assert.equal(mounted.cancelled, 2);
   assert.equal(mounted.frames.size, 0, 'leaving the conversation releases the pending native frame');
+});
+
+test('ResizeObserver size entries do not read every visible row', () => {
+  const rows = Array.from({ length: 8 }, (_, index) => ({ type: 'message', message: { id: `m${index}`, kind: 'user_input' } }));
+  const mounted = mountConversation(rows);
+  mounted.flush();
+  const before = mounted.rowRectReads;
+  mounted.emitEntries(96);
+  mounted.flush();
+  assert.equal(mounted.rowRectReads, before, 'entry path skips getBoundingClientRect on conversation rows');
+  mounted.dispose();
 });
 
 test('ResizeObserver coalesces notifications into one geometry pass and cancels it on leave', () => {
@@ -277,4 +304,43 @@ test('hiding while reading history preserves the reading anchor and restores it 
   mounted.dispose();
   assert.equal(mounted.memory.read('clicked-bot')?.top, 2904, 'leaving while hidden keeps last visible top');
   assert.equal(mounted.memory.read('clicked-bot')?.anchor?.key, 'm40');
+});
+
+test('content-visibility skipped rows keep the last rendered height out of the placeholder', () => {
+  const rows = Array.from({ length: 4 }, (_, index) => ({ type: 'message', message: { id: `m${index}`, kind: 'user_input' } }));
+  const mounted = mountConversation(rows, undefined, { skipped: true, rowHeight: 240 });
+  assert.equal(mounted.view.rowBlockSize('m0'), 72);
+  mounted.emitEntries(320);
+  mounted.flush();
+  assert.equal(mounted.view.rowBlockSize('m0'), 72, 'a skipped resize entry stays out of the virtual window');
+  mounted.dispose();
+});
+
+test('a rendered conversation row publishes its border-box height', () => {
+  const rows = Array.from({ length: 4 }, (_, index) => ({ type: 'message', message: { id: `m${index}`, kind: 'user_input' } }));
+  const mounted = mountConversation(rows, undefined, { skipped: false, rowHeight: 240 });
+  assert.equal(mounted.view.rowBlockSize('m0'), 240);
+  mounted.dispose();
+});
+
+test('only downward intent near a detached edge requests newer rows, even when wheel cannot move', async () => {
+  let calls = 0;
+  const mounted = mountConversation([], undefined, { onLoadNewer: async () => { calls++; } });
+  const { view, scroller } = mounted;
+  scroller.scrollTop = 720;
+  view.onScroll();
+  view.onWheel({ deltaY: -100 });
+  view.onScroll();
+  scroller.scrollTop = 100;
+  view.onWheel({ deltaY: 1200 });
+  assert.equal(calls, 0);
+  scroller.scrollTop = 720;
+  view.onScroll();
+  view.onWheel({ deltaY: 1200 });
+  assert.equal(calls, 1);
+  assert.equal(mounted.following, false);
+  await Promise.resolve();
+  view.onWheel({ deltaY: 1200 });
+  assert.equal(calls, 2);
+  mounted.dispose();
 });

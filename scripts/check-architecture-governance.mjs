@@ -121,14 +121,22 @@ function assertRendererHasNoHighPrivilegeImports() {
 
 function assertConversationStreamRouterIsAppSingleton() {
   const app = readText('apps/desktop/renderer/src/App.tsx');
-  const chatSurface = readText('apps/desktop/renderer/src/chat/components/ChatSurface.tsx');
+  const readOnlyView = readText('apps/desktop/renderer/src/project-agent/drawer/ReadOnlyConversationView.tsx');
   const router = readText('apps/desktop/renderer/src/chat/hooks/useConversationStreamRouter.ts');
 
   if (!app.includes('useConversationStreamRouter(')) {
     fail('App.tsx must mount useConversationStreamRouter exactly once at the application root.');
   }
-  if (chatSurface.includes('useConversationStreamRouter(')) {
-    fail('ChatSurface.tsx must not subscribe to chatStream events; the App-level router is the only subscriber.');
+  if (readOnlyView.includes('useConversationStreamRouter(')) {
+    fail('ReadOnlyConversationView.tsx must not subscribe to chatStream events; the App-level router is the only subscriber.');
+  }
+  for (const retiredPath of [
+    'apps/desktop/renderer/src/chat/components/ChatSurface.tsx',
+    'apps/desktop/renderer/src/chat/components/GoalPlanPanel.tsx',
+  ]) {
+    if (existsSync(path.join(repoRoot, retiredPath))) {
+      fail(`Retired legacy Classic UI surface must stay deleted: ${retiredPath}`);
+    }
   }
   if (!router.includes('acquireStreamRouterLease') || !router.includes('releaseStreamRouterLease')) {
     fail('useConversationStreamRouter must keep the module-level singleton lease so a second instance cannot subscribe.');
@@ -182,11 +190,6 @@ function assertSystemContextProtocolContracts() {
   const main = readText('apps/desktop/electron/main/main.mjs');
   if (!main.includes('configInstructions') || !main.includes('contextExtensions')) {
     fail('main.mjs chat:send must pass protocol configInstructions/contextExtensions into classicCoreBridge.');
-  }
-
-  const chatSurface = readText('apps/desktop/renderer/src/chat/components/ChatSurface.tsx');
-  if (!chatSurface.includes('buildConfigInstructionContext') || !chatSurface.includes('configInstructions')) {
-    fail('ChatSurface must lower persisted configured instructions into protocol configInstructions.');
   }
 
   const projectInstructionsSource = readText('packages/system-context/src/sources/project-instructions-source.mjs');
@@ -250,73 +253,6 @@ function assertProviderAdaptersOwnProviderStreaming() {
     if (!existsSync(path.join(repoRoot, filePath))) {
       fail(`Provider streaming adapter is missing: ${filePath}`);
     }
-  }
-}
-
-function assertLocalFileProviderOwnsFileRuntime() {
-  const fileProviderPath = 'apps/desktop/electron/main/runtime-gateway/local-file-provider.mjs';
-  if (!existsSync(path.join(repoRoot, fileProviderPath))) {
-    fail(`Local file Capability Provider is missing: ${fileProviderPath}`);
-    return;
-  }
-  const fileProvider = readText(fileProviderPath);
-  for (const capabilityId of ['local.file.read', 'local.file.edit', 'local.file.write']) {
-    if (!fileProvider.includes(capabilityId)) {
-      fail(`${fileProviderPath} must declare ${capabilityId}.`);
-    }
-  }
-
-  const host = readText('apps/desktop/electron/main/runtime-gateway/local-tool-host.mjs');
-  if (!host.includes('createLocalFileProvider')) {
-    fail('local-tool-host.mjs must register createLocalFileProvider so file capabilities flow through Local Tool Host.');
-  }
-
-  const legacyProvider = readText('apps/desktop/electron/main/runtime-gateway/legacy-llm-local-tool-provider.mjs');
-  for (const forbidden of [
-    "from 'node:fs'",
-    'from "node:fs"',
-    "from 'node:path'",
-    'from "node:path"',
-    'readFileSync',
-    'writeFileSync',
-    'statSync',
-    'mkdirSync',
-  ]) {
-    if (legacyProvider.includes(forbidden)) {
-      fail(`legacy-llm-local-tool-provider.mjs must not own file runtime primitive ${forbidden}; delegate to local-file-provider.`);
-    }
-  }
-  if (!legacyProvider.includes('createLocalFileProvider')) {
-    fail('legacy-llm-local-tool-provider.mjs must delegate legacy file tools to createLocalFileProvider.');
-  }
-}
-
-function assertLocalShellProviderOwnsShellRuntime() {
-  const shellProviderPath = 'apps/desktop/electron/main/runtime-gateway/local-shell-provider.mjs';
-  if (!existsSync(path.join(repoRoot, shellProviderPath))) {
-    fail(`Local shell Capability Provider is missing: ${shellProviderPath}`);
-    return;
-  }
-  const shellProvider = readText(shellProviderPath);
-  for (const capabilityId of ['local.shell.exec', 'local.shell.stop']) {
-    if (!shellProvider.includes(capabilityId)) {
-      fail(`${shellProviderPath} must declare ${capabilityId}.`);
-    }
-  }
-
-  const legacyProvider = readText('apps/desktop/electron/main/runtime-gateway/legacy-llm-local-tool-provider.mjs');
-  for (const forbidden of [
-    "from 'node:child_process'",
-    'from "node:child_process"',
-    'execSync',
-    'spawnSync',
-  ]) {
-    if (legacyProvider.includes(forbidden)) {
-      fail(`legacy-llm-local-tool-provider.mjs must not own shell runtime primitive ${forbidden}; delegate to local-shell-provider.`);
-    }
-  }
-  if (!legacyProvider.includes('createLocalShellProvider')) {
-    fail('legacy-llm-local-tool-provider.mjs must delegate legacy bash to createLocalShellProvider.');
   }
 }
 
@@ -386,6 +322,11 @@ function assertDesktopConvergedOnRustCore() {
     'apps/desktop/electron/main/llm-chat-service.mjs',
     'apps/desktop/electron/main/goal-runner.mjs',
     'apps/desktop/electron/main/context-compactor.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-file-provider.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-shell-provider.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-goal-provider.mjs',
+    'apps/desktop/electron/main/runtime-gateway/local-search-aggregate-provider.mjs',
+    'apps/desktop/electron/main/runtime-gateway/legacy-llm-local-tool-provider.mjs',
   ]) {
     if (existsSync(path.join(repoRoot, retiredPath))) {
       fail(`Retired Desktop TS agent engine artifact must stay deleted: ${retiredPath}`);
@@ -522,15 +463,10 @@ function assertContextAccountingPolicyIsCentralized() {
   const classicHost = readText('crates/peer-cli/src/terminal/classic.rs');
   const nativeCognition = readText('crates/peer-runtime/src/cognition.rs');
   const rendererRouter = readText('apps/desktop/renderer/src/chat/hooks/useConversationStreamRouter.ts');
-  const composerTokenUsage = readText(
-    'apps/desktop/renderer/src/chat/components/ComposerTokenUsageDisplay.tsx',
-  );
   const desktopMain = readText('apps/desktop/electron/main/main.mjs');
   const conversationStore = readText('packages/conversation-store/src/index.mjs');
   const nativeCapacity = readText('crates/peer-runtime/src/context_accounting.rs');
   const classicView = readText('crates/peer-tui/src/classic_view.rs');
-  const contextRestore = readText('apps/desktop/renderer/src/chat/state/contextRestore.ts');
-  const tokenUsageDisplay = readText('apps/desktop/renderer/src/chat/components/thread/TokenUsageDisplay.tsx');
   const preload = readText('apps/desktop/electron/preload/preload.cjs');
   const preloadContract = readText('apps/desktop/renderer/src/preload/contracts/bootstrapPreloadApi.ts');
 
@@ -572,22 +508,6 @@ function assertContextAccountingPolicyIsCentralized() {
     if (preloadContract.includes(legacy)) {
       fail(`Compaction IPC must not publish a parallel context-capacity field (${legacy}).`);
     }
-  }
-  // 2026-09-14（v0.0.13）决定：Runtime 内部计量状态不向用户暴露。
-  // 旧断言要求 TokenUsageDisplay 展示「Exact count drifted from provider usage」降级说明，
-  // 该内部说明已从面板移除；这里改为反向断言，防止内部计数状态被重新加回界面。
-  if (
-    /counterStatus === 'degraded'|Exact count drifted from provider usage|已降级采用 provider usage/.test(
-      tokenUsageDisplay,
-    )
-  ) {
-    fail(
-      'Desktop context display must not re-expose Runtime-internal counter state '
-      + '(counterStatus / pendingUncountedChanges); keep user-facing context copy in contextUsagePanelModel.',
-    );
-  }
-  if (/contextPending\s*\?\s*'\+'\s*:/.test(tokenUsageDisplay)) {
-    fail('Desktop context percentage must not expose pending accounting through a custom + suffix.');
   }
   const doneHandler = rendererRouter.match(
     /const offDone = clientApi\.onChatStreamDone\(([\s\S]*?)const offUsage =/,
@@ -638,14 +558,8 @@ function assertContextAccountingPolicyIsCentralized() {
   ) {
     fail('Desktop/TUI must share the scoped runtime-turn persistence seam.');
   }
-  if (!contextRestore.includes("snapshot.pressureSource === 'unknown'")) {
-    fail('Desktop must restore every unknown snapshot instead of treating restored unknown as usable.');
-  }
-  if (
-    !composerTokenUsage.includes('emptyContext={conversationId == null}')
-    || !/None if view\.messages\.is_empty\(\)[\s\S]{0,180}Some\(0\)[\s\S]{0,60}None => None/.test(classicView)
-  ) {
-    fail('A brand-new empty Desktop/TUI conversation must display 0%, while restored unknown stays unknown.');
+  if (!/None if view\.messages\.is_empty\(\)[\s\S]{0,180}Some\(0\)[\s\S]{0,60}None => None/.test(classicView)) {
+    fail('A brand-new empty TUI conversation must display 0%, while restored unknown stays unknown.');
   }
 }
 
@@ -817,8 +731,11 @@ function assertDesktopMainCompositionRootIsGoverned() {
     }
   }
 
-  const runtimeNodeFiles = collectFiles('packages/runtime-node/src', ['.ts', '.js', '.mjs']);
-  for (const filePath of runtimeNodeFiles) {
+  if (existsSync(path.join(repoRoot, 'packages/runtime-node'))) {
+    fail('packages/runtime-node is retired per ADR 133 and must not be recreated.');
+  }
+  const hostRuntimeFiles = collectFiles('apps/desktop/electron/main/host-runtime', ['.ts', '.js', '.mjs']);
+  for (const filePath of hostRuntimeFiles) {
     const content = readFileSync(filePath, 'utf8');
     if (/from\s+['"]electron['"]|require\(\s*['"]electron['"]\s*\)/.test(content)) {
       fail(`${relative(filePath)} must stay host-neutral and must not import Electron.`);
@@ -839,8 +756,6 @@ assertNoStreamReplaceChannel();
 assertConversationStreamRouterIsAppSingleton();
 assertSystemContextProtocolContracts();
 assertProviderAdaptersOwnProviderStreaming();
-assertLocalFileProviderOwnsFileRuntime();
-assertLocalShellProviderOwnsShellRuntime();
 assertToolSchemasMaterializeFromRuntimeProjection();
 assertToolPromptsAreAssetBacked();
 assertDesktopConvergedOnRustCore();

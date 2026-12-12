@@ -3,7 +3,10 @@ use crate::BotProfile;
 use peer_protocol::runtime_harness::{
     ContextHandoffPack, RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind, WorkerRuntimeSpec,
 };
-use peer_runtime::manifest::RuntimeInstanceStore;
+use peer_runtime::{
+    manifest::RuntimeInstanceStore,
+    model_catalog::{RoutedRoleTarget, resolve_worker_role_target},
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -29,10 +32,52 @@ impl WorkerSelection {
         requested: Option<&WorkerRuntimeSpec>,
         profile: Option<&BotProfile>,
         read_only: bool,
+        worktree: bool,
     ) -> Result<Self, ProjectError> {
-        let (binding, instance) = RuntimeInstanceStore::new(home)
-            .freeze_worker(requested, profile.and_then(|p| p.runtime_binding.as_ref()))
-            .map_err(|error| ProjectError::code(error.code))?;
+        let bot_default = profile.and_then(|profile| profile.runtime_binding.as_ref());
+        let routed = if requested.is_none() && bot_default.is_none() {
+            resolve_worker_role_target(
+                home,
+                if read_only {
+                    "explorer"
+                } else {
+                    "session_worker"
+                },
+                profile.and_then(|profile| profile.model_policy.as_ref()),
+                read_only,
+                worktree,
+            )
+            .map_err(|error| ProjectError::new(error.code, error.detail))?
+        } else {
+            None
+        };
+        let mut routed_selection = None;
+        let (binding, instance) = match routed {
+            Some(RoutedRoleTarget::External {
+                binding,
+                instance,
+                family,
+            }) => {
+                let selected = crate::runtime_binding::DirectRuntimeSelection { binding, instance }
+                    .persist_discovered(home)?;
+                routed_selection = Some(json!({
+                    "runtimeId": selected.binding.instance_id,
+                    "providerId": selected.binding.instance_id,
+                    "modelId": selected.binding.model.as_deref().unwrap_or("default"),
+                    "family": family,
+                    "reasoningEffort": selected.binding.effort,
+                }));
+                (selected.binding, selected.instance)
+            }
+            routed => {
+                if let Some(RoutedRoleTarget::Peer(selection)) = routed {
+                    routed_selection = Some(selection.selection);
+                }
+                RuntimeInstanceStore::new(home)
+                    .freeze_worker(requested, bot_default)
+                    .map_err(|error| ProjectError::code(error.code))?
+            }
+        };
         if binding.kind != RuntimeKind::Peer {
             let (level, _) =
                 peer_runtime::conversation_host::ConversationAccess::for_bot(home, workspace)
@@ -81,7 +126,7 @@ impl WorkerSelection {
             binding,
             manifest_id: instance.manifest().id.clone(),
             fingerprint: crate::sha256_json(&json!(instance.instance.settings)),
-            model_selection,
+            model_selection: routed_selection.or(model_selection),
         })
     }
 }
@@ -161,6 +206,7 @@ impl SessionSupervisor {
     }
 
     pub(crate) fn guard_handoff_plan(&self, plan: &Value) -> Result<(), ProjectError> {
+        self.authorize_plan(plan)?;
         let status = super::derive_session_status(plan);
         let origin = &plan["delegationOrigin"];
         if matches!(status.as_str(), "awaiting_outcome" | "interrupted")
@@ -218,6 +264,16 @@ impl SessionSupervisor {
         requested: Option<&WorkerRuntimeSpec>,
         read_only: bool,
     ) -> Result<WorkerSelection, ProjectError> {
+        self.resolve_worker_selection_for_isolation(workspace, requested, read_only, true)
+    }
+
+    pub(super) fn resolve_worker_selection_for_isolation(
+        &self,
+        workspace: &str,
+        requested: Option<&WorkerRuntimeSpec>,
+        read_only: bool,
+        worktree: bool,
+    ) -> Result<WorkerSelection, ProjectError> {
         let profile = self.profiles.read_strict(workspace)?;
         WorkerSelection::resolve(
             &self.data_home,
@@ -225,6 +281,7 @@ impl SessionSupervisor {
             requested,
             profile.as_ref(),
             read_only,
+            worktree,
         )
     }
 
@@ -288,12 +345,10 @@ impl SessionSupervisor {
             frozen.instance_config_fingerprint = Some(selection.fingerprint);
             frozen.manifest_id = Some(selection.manifest_id);
         }
-        frozen.attempt_id = if epoch == 0 {
-            origin["initialAttemptId"].as_str().map(str::to_owned)
-        } else {
-            None
-        }
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        frozen.attempt_id = origin["initialAttemptId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         frozen.turn_id = frozen.attempt_id.clone();
         let isolation = &plan["deliveryBinding"];
         if isolation["executionIsolation"] == "worktree" {
@@ -306,6 +361,7 @@ impl SessionSupervisor {
         }
         let _guard = self.transition_lock()?;
         let mut latest = self.read_plan(plan_id)?;
+        self.authorize_plan(&latest)?;
         if !owns()
             || latest["delegationOrigin"]["executionGeneration"] != origin["executionGeneration"]
             || latest["delegationOrigin"]["followUpEpoch"] != origin["followUpEpoch"]

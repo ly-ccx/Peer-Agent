@@ -3,6 +3,7 @@ const TRUSTED_WINDOW_ROLES = new Set([
   'resource',
   'browser-resource',
   'permission-drag-float',
+  'tray-popover',
 ]);
 const EXTERNAL_PROTOCOLS = new Set(['http:', 'https:']);
 

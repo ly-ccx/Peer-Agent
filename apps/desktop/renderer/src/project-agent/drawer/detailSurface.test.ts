@@ -18,7 +18,7 @@ function find(node: any, type: string): any {
 }
 
 test('explicit embedded task scene keeps the child conversation and has no nested modal or visible Workbench', async () => {
-  const effects: (() => any)[] = [], calls: string[] = [];
+  const effects: (() => any)[] = [];
   const scene = moduleFrom('./ConversationScene.tsx', {
     react: {
       memo: (component: unknown) => component,
@@ -28,33 +28,27 @@ test('explicit embedded task scene keeps the child conversation and has no neste
       useEffect: (effect: () => any) => effects.push(effect),
     },
     'react/jsx-runtime': jsx, '../../app/components/Drawer': { Drawer: 'drawer' },
-    '../../app/components/deferredPanels': { ChatSurface: 'chat', WorkbenchPanel: 'workbench' }, '../../clientApi': { clientApi: {
-      llmListProviders: async () => { calls.push('read-providers'); return []; }, getSettings: async () => { calls.push('read-settings'); return {}; },
-    } },  '../../workbench/WorkbenchContext': { WorkbenchProvider: 'workbench-provider' },
+    '../../app/components/deferredPanels': { ReadOnlyConversationView: 'readonly-chat', WorkbenchPanel: 'workbench' },
     '../conversation/BotDocumentPreview': { BotDocumentPreview: 'document-preview' }, '../../ui/icons': { PeerIcon: 'icon' },
   });
   const task = { sessionId: 'work', planId: 'plan' };
   const tree = scene.ConversationSceneDrawer({ embedded: true, active: false, workspaceId: 'A', workspacePath: '/synthetic/project', conversationId: 'child',
     title: 'Task', i18n: { t: (key: string) => key }, isZh: false, task, onClose() {} });
   assert.equal(find(tree, 'drawer'), undefined); assert.equal(find(tree, 'workbench'), undefined);
-  assert.equal(find(tree, 'chat').props.conversationId, 'child');
-  assert.equal(find(tree, 'workbench-provider').props.layoutHost, 'local');
-  assert.equal(find(tree, 'workbench-provider').props.isPageActive, false);
-  assert.equal(find(tree, 'chat').props.isPageActive, false);
-  assert.equal(find(tree, 'chat').props.showComposer, false);
-  assert.equal(find(tree, 'chat').props.showHeader, true);
+  assert.equal(find(tree, 'readonly-chat').props.conversationId, 'child');
+  assert.equal(find(tree, 'readonly-chat').props.isActive, false);
+  assert.equal(find(tree, 'readonly-chat').props.showHeader, true);
   assert.deepEqual(find(tree, 'document-preview').props.task, task);
 
   const cleanups = effects.map(effect => effect()); await Promise.resolve();
-  assert.deepEqual(calls.sort(), ['read-providers', 'read-settings']); cleanups.forEach(fn => fn?.());
+  cleanups.forEach(fn => fn?.());
 
   const seamlessTree = scene.ConversationSceneDrawer({ embedded: true, seamless: true, active: true, isLive: true, workspaceId: 'A', workspacePath: '/synthetic/project', conversationId: 'child',
     conversationRevision: 'running:1', title: 'Task', i18n: { t: (key: string) => key }, isZh: false, task, onClose() {} });
   assert.equal(find(seamlessTree, 'header'), undefined);
-  assert.equal(find(seamlessTree, 'chat').props.showHeader, false);
-  assert.equal(find(seamlessTree, 'chat').props.showComposer, false);
-  assert.equal(find(seamlessTree, 'chat').props.externalStreaming, true);
-  assert.equal(find(seamlessTree, 'chat').props.conversationRevision, 'running:1');
+  assert.equal(find(seamlessTree, 'readonly-chat').props.showHeader, false);
+  assert.equal(find(seamlessTree, 'readonly-chat').props.externalStreaming, true);
+  assert.equal(find(seamlessTree, 'readonly-chat').props.conversationRevision, 'running:1');
 });
 
 test('task Evidence stays in the same reading surface and only selects the original EvidenceRef', () => {
@@ -72,14 +66,16 @@ test('task Evidence stays in the same reading surface and only selects the origi
 test('task file navigation carries exact structured provenance and does not turn missing hints into a global search', () => {
   const opened: any[] = [], searched: any[] = [];
   const preview = moduleFrom('../conversation/BotDocumentPreview.tsx', {
-    react: { useMemo: (factory: () => any) => factory() }, 'react/jsx-runtime': jsx,
+    react: { useMemo: (factory: () => any) => factory(), useRef: (value: unknown) => ({ current: value }) }, 'react/jsx-runtime': jsx,
     '../../chat/components/markdown/DocumentPreviewContext': { DocumentPreviewContext: { Provider: 'provider' } },
     '../state/botResourceReference': { resolveBotResourceDisplay: (value: string) => value },
-    '../../workbench/ResourceWorkspaceContext': { useResourceWorkspace: () => ({
-      documentPreviewAccess: {},
-      openReference: (reference: unknown, options: unknown) => opened.push({ reference, options }),
-      locate: (value: unknown) => searched.push(value),
-    }) },
+    '../../workbench/ResourceWorkspaceContext': {
+      useResourceWorkspaceActions: () => ({
+        openReference: (reference: unknown, options: unknown) => opened.push({ reference, options }),
+        locate: (value: unknown) => searched.push(value),
+      }),
+      useResourcePreviewAccess: () => true,
+    },
   });
   const task = { sessionId: 'work', planId: 'plan' };
   const fromDetail = { workspaceId: 'A', kind: 'reply', replyId: 'reply-id' };

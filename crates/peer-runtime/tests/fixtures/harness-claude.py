@@ -13,6 +13,17 @@ def receive():
     return json.loads(sys.stdin.readline())
 
 
+def scenario_text(content):
+    # Direct turns may include the lead note and a silent context bridge.
+    if isinstance(content, str) and content.startswith("You are this project's lead."):
+        _note, separator, content = content.partition("\n\n")
+        assert separator, "missing direct prompt"
+    if isinstance(content, str) and content.startswith("[Previous conversation context"):
+        _bridge, separator, content = content.partition("\n[/Previous conversation context]\n\n")
+        assert separator, "malformed context bridge"
+    return content
+
+
 def send(event_type, **data):
     print(json.dumps({"type": event_type, "session_id": session, **data}), flush=True)
 
@@ -44,7 +55,10 @@ import uuid
 
 message = json.loads(line)
 assert message["type"] == "user" and message["session_id"] == session
-scenario = message["message"]["content"]
+scenario = scenario_text(message["message"]["content"])
+if scenario == "after-stop":
+    assert mode == "new"
+    assert "\n[/Previous conversation context]\n\n" in message["message"]["content"]
 worker = "worktrees" in Path.cwd().parts and "goal-plans" in Path.cwd().parts
 if worker:
     scenario = "worker"

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 
-import { DATA_STORE_ENTRIES, exportBundle, importBundle, readMemoryWriterGuard } from '@peer-agent/runtime-node/data-store';
+import { DATA_STORE_ENTRIES, exportBundle, importBundle, readMemoryWriterGuard } from './host-runtime/data-store.mjs';
 import { createPeerCoreClient, isPeerCoreClassicEnabled } from './peer-core-client.mjs';
 
 function fixture(t, phase = 'published', writerFloor = 16) {

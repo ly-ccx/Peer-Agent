@@ -12,7 +12,7 @@
 // - 语义终态（response.completed / failed / [DONE]）后立即结束读循环，
 //   并提供 idle timeout，避免 Grok/代理在 completed 后挂连接导致 UI 永不解锁。
 
-import { hasLiteralToolCallSyntax, formatGrokSubscriptionHttpError } from '@peer-agent/runtime-node';
+import { hasLiteralToolCallSyntax, formatGrokSubscriptionHttpError } from '../host-runtime/index.mjs';
 import { encodeOpenAIResponsesRequest } from '../provider-encoders/index.mjs';
 import { createProviderStreamTrace } from '../provider-diagnostics/provider-trace-recorder.mjs';
 import { fetchWithConnectionRecovery } from '../provider-transports/recovering-fetch.mjs';

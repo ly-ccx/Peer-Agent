@@ -2,6 +2,7 @@ import { GlobalConciergeTurn } from './GlobalConciergeTurn';
 import { ReplyResourceContext } from './ReplyResourceContext';
 import { referencesForReplyParagraph } from '../state/botResourceReference';
 import { useRef } from 'react';
+import { useStreamingMarkdownSlot } from '../../chat/state/useStreamingMarkdownSlot';
 import { parseQuietReply } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
@@ -19,10 +20,31 @@ import { ReplyTaskReferences } from './ReplyTaskReferences';
 import { traceFooter, traceDuration } from '../state/replyTraceState';
 import { PeerIcon } from '../../ui/icons';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
+import { PageArtifactCards, pageArtifactsFrom } from './PageArtifactCards';
 import type { BotWorkIndex, BotWorkRow } from '../state/botWorkState';
+import type { BotChatMessage } from '../state/botConversationState';
+
+/** The inline trace row is already the details control. An empty failure card must not add a second info icon. */
+function actionDetails(
+  content: string,
+  trace: ReturnType<typeof traceFooter>,
+  openDetails: (() => void) | undefined,
+  message: BotChatMessage,
+  locale: string,
+  expanded: boolean,
+) {
+  const hasText = Boolean(content.trim());
+  if (!openDetails || (!hasText && trace)) return undefined;
+  return {
+    summary: trace ? '' : replyDetailsSummary(message, locale),
+    compact: Boolean(trace),
+    expanded,
+    onToggle: openDetails,
+  };
+}
 
 /** One DOM carrier from receipt to delivery, including yields, recovery and terminal cards. */
-export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, detailsExpanded = false, latest = false, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
+export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, onOpenPage, detailsExpanded = false, latest = false, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
   readonly actionsReady?: boolean;
   readonly latest?: boolean;
   readonly detailsExpanded?: boolean;
@@ -31,6 +53,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
   readonly anchors: ReadonlyMap<string, ReplyAnchor>; readonly highlighted: boolean; readonly i18n: I18nRuntime;
   readonly onJump: (id: string) => void; readonly onQuote?: (id: string, excerpt: string) => void;
   readonly onReload: () => void; readonly onOpenDetails?: (id: string) => void;
+  readonly onOpenPage?: (pageId: string) => void;
   readonly workIndex: BotWorkIndex; readonly taskRows: readonly BotWorkRow[]; readonly onOpenWork: (sessionId: string) => void;
 }) {
   const body = useRef<HTMLDivElement>(null);
@@ -53,6 +76,8 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
     }
     return [];
   });
+  const liveParagraph = running ? cleanParagraphs.at(-1) : undefined;
+  const liveSlot = useStreamingMarkdownSlot(liveParagraph?.id ?? '', liveParagraph?.text ?? '', Boolean(liveParagraph));
   const detailsId = running ? reply.activity?.turnId : message?.id ?? reply.activity?.turnId ?? reply.aliases.at(-1);
   const openDetails = detailsId && onOpenDetails ? () => onOpenDetails(detailsId) : undefined;
   const trace = running ? undefined : traceFooter(reply);
@@ -73,11 +98,12 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
       {index === 0 ? <ReplyAnchors ids={referenceIds} anchors={anchors} i18n={i18n} onJump={onJump} /> : null}
       <div className="bot-reply-text" ref={isAgentReply && index === cleanParagraphs.length - 1 ? body : undefined}>
         <ReplyResourceContext references={referencesForReplyParagraph(paragraph.id, reply.messages, reply.activity)}>
-          <MarkdownMessage content={paragraph.text} />
+          <MarkdownMessage content={paragraph.text} openSlot={paragraph.id === liveParagraph?.id ? liveSlot : null} />
         </ReplyResourceContext>
       </div>
     </div>)}
     </div>
+    {!running && isAgentReply ? <PageArtifactCards artifacts={pageArtifactsFrom(reply.messages)} i18n={i18n} onOpen={onOpenPage} /> : null}
     <GlobalConciergeTurn reply={reply} workspaceId={workspaceId} i18n={i18n}
       beforeToggle={beforeProcessToggle} />
     <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={inlineEvidenceRefs} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
@@ -88,12 +114,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
     {running || !message ? <ReplyPresence reply={reply} i18n={i18n} onReload={onReload} onOpenDetails={openDetails} />
       : <MessageActionBar i18n={i18n} content={cleanMessageContent} latest={latest}
         onQuote={onQuote && isAgentReply && cleanMessageContent.trim() ? () => onQuote(message.id, cleanMessageContent) : undefined}
-        details={openDetails ? {
-          summary: trace ? '' : replyDetailsSummary(message, i18n.locale),
-          compact: Boolean(trace),
-          expanded: detailsExpanded,
-          onToggle: openDetails,
-        } : undefined} />}
+        details={actionDetails(cleanMessageContent, trace, openDetails, message, i18n.locale, detailsExpanded)} />}
     {trace && openDetails ? <button type="button" className="bot-trace-inline"
       aria-expanded={detailsExpanded} onClick={event => {
         event.currentTarget.focus({ preventScroll: true });

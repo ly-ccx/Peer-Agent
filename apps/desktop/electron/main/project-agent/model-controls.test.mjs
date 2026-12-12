@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { createBotProfileStore } from '@peer-agent/runtime-node';
+import { createBotProfileStore } from '../host-runtime/index.mjs';
 import { createBotModelDirectory, projectBotModelViews } from './model-controls.mjs';
 import { profilePolicyPatch } from './profile-policy.mjs';
 

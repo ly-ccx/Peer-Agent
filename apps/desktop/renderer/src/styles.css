@@ -9,10 +9,10 @@
 @import "./styles/card.css";
 @import "./styles/composer.css";
 @import "./appearance/appearance.css";
-@import "./chat/styles/thread.css";
 @import "./chat/styles/message.css";
 @import "./chat/styles/timeline.css";
 @import "./chat/styles/markdown.css";
+@import "./chat/styles/rich-media.css";
 @import "./chat/styles/code-highlight.css";
 @import "./chat/styles/chat-composer.css";
 @import "./chat/styles/permission-gate-strip.css";

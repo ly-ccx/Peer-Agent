@@ -13,11 +13,14 @@ import {
   mergeBotSearch,
   readBotListWidth,
   retainSelectedId,
+  activeBotConversationId,
   retainProfileReceipts,
   visibleBotList,
 } from './botListState';
 
 const LAST_BOT_KEY = 'peer.projectAgent.lastOpenedBot';
+// Reserve half of the 150 ms input-to-visible budget for Core search and rendering.
+const BOT_SEARCH_DEBOUNCE_MS = 75;
 
 function storedBotSelection(): string | null {
   try { return localStorage.getItem(LAST_BOT_KEY); } catch { return null; }
@@ -78,7 +81,8 @@ export function useBotList(active = true, startupFocus = true) {
     for (const slot of botSwitchViewCache.retained()) {
       const current = sorted.find(row => row.workspaceId === slot.workspaceId);
       const previous = catalogRef.current.find(row => row.workspaceId === slot.workspaceId);
-      if (!current || current.profile.agentConversationId !== slot.conversationId || (previous?.preview && !current.preview)) {
+      const liveConversationId = activeBotConversationId(current?.profile);
+      if (!current || (slot.conversationId !== current.profile.agentConversationId && slot.conversationId !== liveConversationId) || (previous?.preview && !current.preview)) {
         botSwitchViewCache.evict(slot.workspaceId);
         readBotDetails.invalidate(slot.workspaceId);
       }
@@ -119,7 +123,11 @@ export function useBotList(active = true, startupFocus = true) {
 
   const updateProfile = useCallback((profile: BotProfile) => {
     readBotDetails.invalidate(profile.workspaceId);
-    replaceCatalog(catalogRef.current.map(item => item.workspaceId === profile.workspaceId ? { ...item, profile } : item));
+    replaceCatalog(catalogRef.current.map(item => {
+      if (item.workspaceId !== profile.workspaceId) return item;
+      const activeConversationId = profile.activeConversationId || item.profile.activeConversationId;
+      return { ...item, profile: activeConversationId ? { ...profile, activeConversationId } : profile };
+    }));
   }, [replaceCatalog]);
 
   const refreshIds = useCallback(async (workspaceIds: readonly string[]) => {
@@ -128,10 +136,13 @@ export function useBotList(active = true, startupFocus = true) {
       if (openedRef.current) await readBotDetails(openedRef.current);
       return;
     }
-    const updates = [];
     const beforeRead = catalogRef.current;
-    for (const workspaceId of workspaceIds) {
-      const result = await readBotDetails(workspaceId);
+    // Fetch updated bot details concurrently in bounded batches instead of serial N+1 awaits.
+    const results = await Promise.all(
+      workspaceIds.map(async (workspaceId) => ({ workspaceId, result: await readBotDetails(workspaceId) })),
+    );
+    const updates = [];
+    for (const { workspaceId, result } of results) {
       if (result?.ok && result.item) updates.push({ workspaceId, item: result.item });
       else if (result?.code === 'ARCHIVED' || result?.code === 'NOT_FOUND') updates.push({ workspaceId, item: null });
     }
@@ -178,7 +189,7 @@ export function useBotList(active = true, startupFocus = true) {
     });
     const offDeletion = clientApi.onConversationsChanged?.(event => {
       if (event.changeType !== 'deleted') return;
-      const item = catalogRef.current.find(row => row.profile.agentConversationId === event.conversationId);
+      const item = catalogRef.current.find(row => row.profile.agentConversationId === event.conversationId || row.profile.activeConversationId === event.conversationId);
       if (!item) return;
       botSwitchViewCache.evict(item.workspaceId);
       readBotDetails.invalidate(item.workspaceId);
@@ -234,13 +245,17 @@ export function useBotList(active = true, startupFocus = true) {
       return undefined;
     }
     let cancelled = false;
-    void clientApi.projectAgentSearch({ query: text }).then((result) => {
-      if (cancelled) return;
-      if (!result?.ok) return;
-      setSearchHits({ query: text, items: mergeBotSearch(catalogRef.current, result.items ?? [], result.hits ?? []) });
-    }).catch(() => {});
+    // Debounce remote Rust search so rapid typing filters the local catalog immediately without saturating the RPC lane.
+    const timer = setTimeout(() => {
+      void clientApi.projectAgentSearch({ query: text }).then((result) => {
+        if (cancelled) return;
+        if (!result?.ok) return;
+        setSearchHits({ query: text, items: mergeBotSearch(catalogRef.current, result.items ?? [], result.hits ?? []) });
+      }).catch(() => {});
+    }, BOT_SEARCH_DEBOUNCE_MS);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
   }, [query, catalog, active]);
 

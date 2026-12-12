@@ -24,10 +24,28 @@ pub(crate) struct DeliverySnapshot {
 pub(crate) struct CleanupIntent {
     pub task_head: String,
     pub discard: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_target: Option<CleanupTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matter_target: Option<CleanupTarget>,
+}
+
+impl CleanupIntent {
+    pub(crate) fn has_task_commits(&self, handle: &WorktreeHandle) -> bool {
+        self.task_head != handle.baseline_commit
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CleanupTarget {
+    pub plan_id: String,
+    directory_identity: Option<String>,
 }
 
 fn status(path: &Path, include_ignored: bool) -> Result<bool, ProjectError> {
     let mut args = vec![
+        "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "--untracked-files=all",
@@ -51,7 +69,7 @@ fn absent(path: &Path) -> Result<bool, ProjectError> {
     }
 }
 
-pub(super) fn metadata_idle(path: &Path) -> Result<bool, ProjectError> {
+fn unfinished_operation(path: &Path) -> Result<Option<&'static str>, ProjectError> {
     let git_dir = git_path(path, "--absolute-git-dir")
         .ok_or_else(|| ProjectError::code("worktree_state_unavailable"))?;
     for marker in [
@@ -66,10 +84,84 @@ pub(super) fn metadata_idle(path: &Path) -> Result<bool, ProjectError> {
         "index.lock",
     ] {
         if !absent(&git_dir.join(marker))? {
-            return Ok(false);
+            return Ok(Some(marker));
         }
     }
-    Ok(true)
+    Ok(None)
+}
+
+pub(super) fn metadata_idle(path: &Path) -> Result<bool, ProjectError> {
+    Ok(unfinished_operation(path)?.is_none())
+}
+
+fn dirty_summary(path: &Path) -> Result<Option<Value>, ProjectError> {
+    let operation = unfinished_operation(path)?;
+    let raw = safe_git(
+        path,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if raw.is_empty() && operation.is_none() {
+        return Ok(None);
+    }
+    let mut modified = 0;
+    let mut untracked = 0;
+    let mut rows = raw.split_terminator('\0');
+    while let Some(row) = rows.next() {
+        if row.starts_with("?? ") {
+            untracked += 1;
+        } else {
+            modified += 1;
+            // A rename/copy has an extra NUL-delimited source path.
+            if row
+                .as_bytes()
+                .iter()
+                .take(2)
+                .any(|b| matches!(b, b'R' | b'C'))
+            {
+                rows.next();
+            }
+        }
+    }
+    Ok(Some(
+        json!({"modifiedCount":modified,"untrackedCount":untracked,"unfinishedGitOp":operation}),
+    ))
+}
+
+fn conflict_paths(path: &Path) -> Value {
+    let paths = safe_git(
+        path,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--diff-filter=U",
+            "-z",
+            "--",
+        ],
+    );
+    summarize_conflicts(paths)
+}
+
+fn summarize_conflicts(paths: Result<String, ProjectError>) -> Value {
+    match paths {
+        Ok(raw) => {
+            let paths = raw
+                .split_terminator('\0')
+                .collect::<std::collections::BTreeSet<_>>();
+            json!({"conflictFiles":paths.iter().take(20).collect::<Vec<_>>(),"conflictFilesTotal":paths.len(),"conflictFilesTruncated":paths.len()>20})
+        }
+        Err(_) => {
+            json!({"conflictFiles":null,"conflictFilesTotal":null,"conflictFilesTruncated":null,"conflictFilesUnknown":true})
+        }
+    }
 }
 
 fn clean(path: &Path, include_ignored: bool) -> Result<bool, ProjectError> {
@@ -95,6 +187,7 @@ fn stopped(reason: &'static str, detail: &str) -> HandoffOutcome {
     HandoffOutcome::Stopped {
         reason,
         detail: detail.to_owned(),
+        diagnostics: Value::Null,
     }
 }
 
@@ -112,7 +205,7 @@ fn clean_target(handle: &WorktreeHandle, tip: &str) -> Result<bool, ProjectError
         && safe_git(&handle.repository_root, &["ls-files", "--unmerged"])?.is_empty())
 }
 
-fn registered_tree(handle: &WorktreeHandle) -> Result<bool, ProjectError> {
+fn registered_tree(handle: &WorktreeHandle, require_exclusive: bool) -> Result<bool, ProjectError> {
     let list = safe_git(
         &handle.repository_root,
         &["worktree", "list", "--porcelain", "-z"],
@@ -135,7 +228,10 @@ fn registered_tree(handle: &WorktreeHandle) -> Result<bool, ProjectError> {
         let same_branch = fields.any(|value| value == wanted);
         match (same_path, same_branch) {
             (true, true) if !exact => exact = true,
-            (true, _) | (_, true) => return Err(ProjectError::code("worktree_identity_mismatch")),
+            (true, _) => return Err(ProjectError::code("worktree_identity_mismatch")),
+            (false, true) if require_exclusive => {
+                return Err(ProjectError::code("worktree_identity_mismatch"));
+            }
             _ => (),
         }
     }
@@ -201,11 +297,13 @@ impl GoalWorktreeAdapter {
                 "The target branch tip changed after binding.",
             )));
         }
-        if !clean(&handle.repository_root, false)? {
-            return Ok(Some(stopped(
-                "target_workspace_dirty",
-                "The target checkout has local changes or an unfinished Git operation.",
-            )));
+        if let Some(summary) = dirty_summary(&handle.repository_root)? {
+            return Ok(Some(HandoffOutcome::Stopped {
+                reason: "target_workspace_dirty",
+                detail: "The target checkout has local changes or an unfinished Git operation."
+                    .into(),
+                diagnostics: json!({"dirtySummary":summary}),
+            }));
         }
         Ok(None)
     }
@@ -214,13 +312,21 @@ impl GoalWorktreeAdapter {
         clean(&handle.worktree_path, false)
     }
 
+    pub(crate) fn target_has_unfinished_git_operation(
+        &self,
+        handle: &WorktreeHandle,
+    ) -> Result<bool, ProjectError> {
+        let target = &handle.repository_root;
+        Ok(!metadata_idle(target)? || !safe_git(target, &["ls-files", "--unmerged"])?.is_empty())
+    }
+
     pub(crate) fn target_tip_for_repair(
         &self,
         handle: &WorktreeHandle,
     ) -> Result<String, ProjectError> {
         let tip = resolve_commit(&handle.repository_root, "HEAD")
             .ok_or_else(|| ProjectError::code("target_tip_changed"))?;
-        if let Some(HandoffOutcome::Stopped { reason, detail }) =
+        if let Some(HandoffOutcome::Stopped { reason, detail, .. }) =
             self.verify_target_tip(handle, &tip)?
         {
             return Err(ProjectError::new(reason, detail));
@@ -386,16 +492,25 @@ impl GoalWorktreeAdapter {
         {
             return uncertain();
         }
+        let diagnostics = conflict_paths(&handle.repository_root);
         before_abort();
         if safe_git(&handle.repository_root, &["merge", "--abort"]).is_err()
             || clean_target(handle, &intent.before) != Ok(true)
         {
-            return uncertain();
+            return HandoffOutcome::Stopped {
+                reason: "handoff_reconciliation_required",
+                detail: "The host could not verify restoration after abort.".into(),
+                diagnostics,
+            };
         }
-        stopped(
-            "merge_conflict",
-            "Git reported a conflict and the host verified that the target checkout was restored.",
-        )
+        if diagnostics["conflictFilesTotal"] == 0 {
+            return stopped("git_merge_failed", "Git did not report any unmerged files.");
+        }
+        HandoffOutcome::Stopped {
+            reason:"merge_conflict",
+            detail:"Git reported a conflict and the host verified that the target checkout was restored.".into(),
+            diagnostics,
+        }
     }
 
     pub(crate) fn observed_merge(
@@ -430,7 +545,180 @@ impl GoalWorktreeAdapter {
         if !clean(&handle.worktree_path, true)? {
             return Ok(None);
         }
-        Ok(branch_tip(handle).map(|task_head| CleanupIntent { task_head, discard }))
+        Ok(branch_tip(handle).map(|task_head| CleanupIntent {
+            task_head,
+            discard,
+            force_target: None,
+            matter_target: None,
+        }))
+    }
+
+    pub(crate) fn check_matter_cleanup_path(
+        &self,
+        handle: &WorktreeHandle,
+        plan_id: &str,
+    ) -> Result<(), ProjectError> {
+        let rejected = || ProjectError::code("UNSAFE_WORKTREE_PATH");
+        let home = self.data_home.canonicalize().map_err(|_| rejected())?;
+        let expected = self.worktree_dir(plan_id);
+        let relative = expected
+            .strip_prefix(&self.data_home)
+            .map_err(|_| rejected())?;
+        let tree = home.join(relative);
+        let repository = handle
+            .repository_root
+            .canonicalize()
+            .map_err(|_| rejected())?;
+        let workspace = handle
+            .workspace_path
+            .canonicalize()
+            .map_err(|_| rejected())?;
+        if tree != handle.worktree_path
+            || repository.starts_with(&tree)
+            || workspace.starts_with(&tree)
+            || !handle
+                .branch
+                .starts_with(&format!("{}/task/", self.branch_prefix))
+            || handle.branch == handle.target_branch
+        {
+            return Err(rejected());
+        }
+        let mut path = home;
+        for component in relative.components() {
+            path.push(component);
+            if absent(&path)? {
+                return Ok(());
+            }
+            if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+                || path.canonicalize().ok().as_ref() != Some(&path)
+            {
+                return Err(rejected());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn plan_matter_cleanup(
+        &self,
+        handle: &WorktreeHandle,
+        plan_id: &str,
+        retire_branch: Option<bool>,
+        recorded_identity: Option<&str>,
+        previous_tip: Option<&str>,
+    ) -> Result<CleanupIntent, ProjectError> {
+        let force = retire_branch == Some(true);
+        self.check_matter_cleanup_path(handle, plan_id)?;
+        let missing = absent(&handle.worktree_path)?;
+        let common = Self::canonical_common(handle)?;
+        let directory_identity =
+            peer_store::matter::matter_directory_identity(&handle.worktree_path);
+        if !missing {
+            if registered_tree(handle, true)? {
+                if !verify_handle_for_cleanup(handle, &common) {
+                    return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+                }
+            } else if force
+                && recorded_identity.is_some()
+                && directory_identity.as_deref() == recorded_identity
+            {
+                check_orphaned_worktree(handle, &common)?;
+            } else {
+                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+            }
+            if !force && !clean(&handle.worktree_path, true)? {
+                return Err(ProjectError::code("worktree_cleanup_dirty"));
+            }
+        }
+        let current_tip = recovery::branch_tip(&handle.repository_root, &handle.branch)?;
+        let task_head = if let Some(tip) = previous_tip {
+            if !missing || !valid_oid(tip) {
+                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+            }
+            tip.to_owned()
+        } else if let Some(tip) = current_tip {
+            tip
+        } else if missing {
+            handle.baseline_commit.clone()
+        } else {
+            return Err(ProjectError::code("worktree_identity_mismatch"));
+        };
+        let target = CleanupTarget {
+            plan_id: plan_id.to_owned(),
+            directory_identity,
+        };
+        Ok(CleanupIntent {
+            task_head,
+            discard: true,
+            force_target: force.then(|| target.clone()),
+            matter_target: retire_branch.map(|_| target),
+        })
+    }
+
+    pub(crate) fn cleanup_matter_branch(
+        &self,
+        handle: &WorktreeHandle,
+        binding: &Value,
+        intent: &CleanupIntent,
+        plan_id: &str,
+    ) -> Result<Option<&'static str>, ProjectError> {
+        let branch = &handle.branch;
+        let reference = format!("refs/heads/{branch}");
+        let prefix = format!("{}/task/", self.branch_prefix);
+        let suffix = task_branch_suffix(plan_id);
+        let owned = branch
+            .strip_prefix(&prefix)
+            .and_then(|name| name.rsplit_once('-'))
+            .is_some_and(|(slug, id)| {
+                id == suffix
+                    && !slug.is_empty()
+                    && slug.len() <= 48
+                    && !slug.starts_with('-')
+                    && slug
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+            })
+            && binding["taskBranch"] == branch.as_str()
+            && binding["baseSha"] == handle.baseline_commit.as_str()
+            && binding["repoKey"].is_string()
+            && binding["repoRoot"] == binding["targetWorkspacePath"]
+            && branch != &handle.target_branch
+            && safe_git(&handle.repository_root, &["check-ref-format", &reference]).is_ok();
+        if !owned {
+            return Ok(Some("not_managed_branch"));
+        }
+        self.check_matter_cleanup_path(handle, plan_id)?;
+        if !absent(&handle.worktree_path)? || registered_tree(handle, false)? {
+            return Err(ProjectError::code("worktree_identity_mismatch"));
+        }
+        let repo = &handle.repository_root;
+        let Some(tip) = recovery::branch_tip(repo, branch)? else {
+            return Ok(Some("branch_already_absent"));
+        };
+        let list = safe_git(repo, &["worktree", "list", "--porcelain", "-z"])?;
+        let branch_line = format!("branch {reference}");
+        if list.split('\0').any(|line| line == branch_line) {
+            return Ok(Some("branch_checked_out"));
+        }
+        if tip != intent.task_head
+            || safe_git(repo, &["rev-parse", "--symbolic-full-name", &reference]).as_ref()
+                != Ok(&reference)
+            || !valid_oid(&handle.baseline_commit)
+            || safe_git(
+                repo,
+                &["merge-base", "--is-ancestor", &handle.baseline_commit, &tip],
+            )
+            .is_err()
+        {
+            return Ok(Some("branch_identity_mismatch"));
+        }
+        if intent.has_task_commits(handle) && intent.force_target.is_none() {
+            return Ok(Some("branch_has_commits"));
+        }
+        // Git rechecks all checkouts, including those with a rebase in progress.
+        // The task's frozen baseline, not the current target HEAD, defines
+        // whether deleting the ref would discard any task commits.
+        safe_git(repo, &["branch", "-D", "--", branch])?;
+        Ok(None)
     }
 
     pub(crate) fn cleanup(
@@ -438,44 +726,119 @@ impl GoalWorktreeAdapter {
         handle: &WorktreeHandle,
         intent: &CleanupIntent,
     ) -> Result<bool, ProjectError> {
-        if branch_tip(handle).as_ref() != Some(&intent.task_head) {
-            return Err(ProjectError::code("worktree_identity_mismatch"));
-        }
         let missing = absent(&handle.worktree_path)?;
-        let registered = registered_tree(handle)?;
+        if let Some(target) = intent
+            .matter_target
+            .as_ref()
+            .or(intent.force_target.as_ref())
+        {
+            self.check_matter_cleanup_path(handle, &target.plan_id)?;
+            if !missing
+                && (target.directory_identity.is_none()
+                    || peer_store::matter::matter_directory_identity(&handle.worktree_path)
+                        != target.directory_identity)
+            {
+                return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+            }
+        }
+        let require_exclusive = !missing || intent.matter_target.is_none();
+        let registered = registered_tree(handle, require_exclusive)?;
         if missing && !registered {
             return Ok(true);
         }
-        if !registered {
-            return Err(ProjectError::code(
-                "worktree_cleanup_reconciliation_required",
-            ));
+        if !(missing && intent.matter_target.is_some())
+            && branch_tip(handle).as_ref() != Some(&intent.task_head)
+        {
+            return Err(ProjectError::code("worktree_identity_mismatch"));
         }
-        if !missing {
-            let common = Self::canonical_common(handle)?;
-            if !verify_worktree(
-                &handle.worktree_path,
-                &handle.repository_root,
-                &common,
-                &handle.branch,
-                &handle.baseline_commit,
-            ) || !clean(&handle.worktree_path, true)?
-            {
-                return Ok(false);
+        let force = intent.force_target.is_some();
+        let common = Self::canonical_common(handle)?;
+        if !registered {
+            if !force || intent.matter_target.is_none() {
+                return Err(ProjectError::code(
+                    "worktree_cleanup_reconciliation_required",
+                ));
             }
+            check_orphaned_worktree(handle, &common)?;
+            fs::remove_dir_all(&handle.worktree_path)
+                .map_err(|_| ProjectError::code("worktree_remove_failed"))?;
+            // A successful return verifies removal before any branch cleanup.
+            return Ok(absent(&handle.worktree_path)? && !registered_tree(handle, false)?);
+        }
+        if !missing
+            && (!verify_handle_for_cleanup(handle, &common)
+                || !force && !clean(&handle.worktree_path, true)?)
+        {
+            return Ok(false);
         }
         let path = git_path_arg(&handle.worktree_path)
             .ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;
         // Targeted remove also handles a missing checkout with intact Git
         // registration. Repository-wide prune could remove unrelated entries.
-        safe_git(&handle.repository_root, &["worktree", "remove", &path])?;
-        Ok(absent(&handle.worktree_path)? && !registered_tree(handle)?)
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.extend(["--", &path]);
+        safe_git(&handle.repository_root, &args)?;
+        Ok(absent(&handle.worktree_path)? && !registered_tree(handle, require_exclusive)?)
     }
+}
+
+fn verify_handle_for_cleanup(handle: &WorktreeHandle, common: &Path) -> bool {
+    verify_worktree(
+        &handle.worktree_path,
+        &handle.repository_root,
+        common,
+        &handle.branch,
+        &handle.baseline_commit,
+    )
+}
+
+fn check_orphaned_worktree(handle: &WorktreeHandle, common: &Path) -> Result<(), ProjectError> {
+    let rejected = || ProjectError::code("UNSAFE_WORKTREE_PATH");
+    let marker = handle.worktree_path.join(".git");
+    if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() <= 8192) {
+        return Err(rejected());
+    }
+    let content = fs::read_to_string(&marker).map_err(|_| rejected())?;
+    let gitdir = content
+        .trim()
+        .strip_prefix("gitdir: ")
+        .map(Path::new)
+        .ok_or_else(rejected)?;
+    let registrations = common.join("worktrees");
+    // Git writes ordinary drive paths while our canonical roots use the
+    // verbatim Windows prefix. Compare the same lexical spelling as Git,
+    // without following a symlink or accepting an unrelated registration.
+    let expected = git_path_arg(&registrations).ok_or_else(rejected)?;
+    if gitdir.parent() != Some(Path::new(expected.as_ref())) || !absent(gitdir)? {
+        return Err(rejected());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_paths_are_sorted_unique_bounded_and_unavailable_is_not_empty() {
+        let raw = (0..24)
+            .rev()
+            .chain([0, 4])
+            .map(|n| format!("src/file {n:02}\0"))
+            .collect::<String>();
+        let summary = summarize_conflicts(Ok(raw));
+        assert_eq!(summary["conflictFilesTotal"], 24);
+        assert_eq!(summary["conflictFilesTruncated"], true);
+        assert_eq!(summary["conflictFiles"].as_array().unwrap().len(), 20);
+        assert_eq!(summary["conflictFiles"][0], "src/file 00");
+        assert_eq!(summary["conflictFiles"][19], "src/file 19");
+        let unknown = summarize_conflicts(Err(ProjectError::code("GIT_ERROR")));
+        assert!(unknown["conflictFiles"].is_null());
+        assert_eq!(unknown["conflictFilesUnknown"], true);
+    }
 
     #[test]
     fn adr144_abort_failure_preserves_a_real_conflict_and_task_branch() {

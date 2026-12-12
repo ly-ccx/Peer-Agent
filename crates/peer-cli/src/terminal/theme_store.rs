@@ -218,7 +218,12 @@ mod tests {
                         },
                     ) {
                         Ok(_) => return,
-                        Err(error) if error.code == "SETTINGS_CONFLICT" => continue,
+                        Err(error)
+                            if error.code == "SETTINGS_CONFLICT"
+                                || error.code == "STORE_LOCK_BUSY" =>
+                        {
+                            continue;
+                        }
                         Err(error) => panic!("{error}"),
                     }
                 }

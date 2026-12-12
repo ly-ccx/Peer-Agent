@@ -1,0 +1,284 @@
+//! Shared scoped mail and search projections. Principals are host bindings,
+//! never fields decoded from a tool call.
+use crate::{
+    bot_bus::{BotBus, BotMailHub, MailRequest, now},
+    bot_search::BotSearch,
+};
+use peer_protocol::{bot_bus::BotBusAckAndReply, orchestration::*};
+use peer_store::matter::{MatterStore, MatterStoreError, control_ops::Admission};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::Path;
+
+type Reply = Result<Value, Value>;
+fn invalid() -> Value {
+    failure("INVALID_INPUT")
+}
+fn pagination(p: &Value, binding: &Value) -> Result<(u64, u64), Value> {
+    let limit = p
+        .get("limit")
+        .map_or(Some(50), Value::as_u64)
+        .filter(|n| (1..=100).contains(n))
+        .ok_or_else(invalid)?;
+    let cursor = p
+        .get("cursor")
+        .map(|c| c.as_str().ok_or_else(invalid))
+        .transpose()?;
+    let offset = page_offset(binding, cursor)
+        .filter(|n| *n <= 100_000)
+        .ok_or_else(invalid)?;
+    Ok((offset, limit))
+}
+
+fn page(
+    rows: impl Iterator<Item = (&'static str, Value)>,
+    binding: &Value,
+    offset: u64,
+    limit: u64,
+    search: bool,
+) -> Reply {
+    let mut out = json!({"ok":true,"version":1,"items":[]});
+    if search {
+        out["hits"] = json!([]);
+    }
+    let mut bytes = 0;
+    for (i, (key, row)) in rows.enumerate() {
+        bytes += row.to_string().len();
+        if i as u64 == limit || bytes > 44 * 1024 {
+            if i == 0 {
+                return Err(failure("SOURCE_UNAVAILABLE"));
+            }
+            out["nextCursor"] = page_cursor(binding, offset + i as u64).into();
+            break;
+        }
+        out[key].as_array_mut().unwrap().push(row);
+    }
+    Ok(out)
+}
+pub fn search(engine: &mut BotSearch, allowed: &[String], principal: &str, p: &Value) -> Reply {
+    let query = p["query"]
+        .as_str()
+        .filter(|q| !q.trim().is_empty() && q.len() <= 2048)
+        .ok_or_else(invalid)?;
+    let binding = json!(["search", principal, allowed, query]);
+    let (offset, limit) = pagination(p, &binding)?;
+    let mut rows = Vec::new();
+    let count = (offset + limit + 1) as usize;
+    for ws in allowed {
+        let (items, hits) = engine.search(query, Some(ws), count);
+        for item in items.into_iter().filter(|r| r.workspace_id == *ws) {
+            rows.push(("items", json!(item)));
+        }
+        for mut hit in hits.into_iter().filter(|r| r.workspace_id == *ws) {
+            if hit.text.len() > 8192 {
+                let mut end = 8192;
+                while !hit.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                hit.text.truncate(end);
+            }
+            rows.push(("hits", json!(hit)));
+            if rows.len() >= count {
+                break;
+            }
+        }
+        if rows.len() >= count {
+            break;
+        }
+    }
+    page(
+        rows.into_iter().skip(offset as usize),
+        &binding,
+        offset,
+        limit,
+        true,
+    )
+}
+
+pub fn inbox(bus: &BotBus, ws: &str, principal: &str, p: &Value) -> Reply {
+    let binding = json!(["bus.inbox", ws, principal]);
+    let (offset, limit) = pagination(p, &binding)?;
+    let rows = bus
+        .store
+        .transaction(|tx| tx.control_inbox(ws, now(), offset, limit + 1))
+        .map_err(|e| failure(e.code()))?;
+    page(
+        rows.into_iter().map(|row| ("items", row)),
+        &binding,
+        offset,
+        limit,
+        false,
+    )
+}
+
+pub fn mail(
+    home: &Path,
+    bus: &BotBus,
+    ws: &str,
+    principal: &str,
+    run: &str,
+    method: &str,
+    p: &Value,
+) -> Reply {
+    let op = p["operationId"]
+        .as_str()
+        .filter(|s| valid_operation(s))
+        .ok_or_else(invalid)?;
+    let mut body = p.clone();
+    let obj = body.as_object_mut().ok_or_else(invalid)?;
+    for key in ["operationId", "version", "workspaceId"] {
+        obj.remove(key);
+    }
+    enum Mail {
+        Send(MailRequest),
+        Reply(BotBusAckAndReply),
+    }
+    // Keep the original wire fingerprint, but validate before reserving a key.
+    let request = match method {
+        "bus.send" => {
+            let kind = obj.remove("kind").ok_or_else(invalid)?;
+            obj.insert("mailKind".into(), kind);
+            obj.insert(
+                "idempotencyKey".into(),
+                crate::sha256_json(&json!(["control", ws, principal, op])).into(),
+            );
+            let mut send = MailRequest::deserialize(&body).map_err(|_| invalid())?;
+            send.validate(ws).map_err(|_| invalid())?;
+            Mail::Send(send)
+        }
+        "bus.reply" => {
+            let ack = BotBusAckAndReply::deserialize(&body).map_err(|_| invalid())?;
+            ack.validate().map_err(|_| invalid())?;
+            Mail::Reply(ack)
+        }
+        _ => return Err(invalid()),
+    };
+    let id = match &request {
+        Mail::Send(send) => &send.recipient_bot_id,
+        Mail::Reply(ack) => &ack.delivery_id,
+    };
+    let store = MatterStore::new(home);
+    let ticket = match store.admit_control(ws, principal, op, method, Some(id), &body) {
+        Ok(Admission::Execute(t)) => t,
+        Ok(Admission::Replay(mut data)) => {
+            if data["ok"] == false {
+                return Err(data);
+            }
+            data["replayed"] = true.into();
+            return Ok(data);
+        }
+        Ok(Admission::Unknown) => return Err(failure("OUTCOME_UNKNOWN")),
+        Err(MatterStoreError::OperationConflict) => return Err(failure("IDEMPOTENCY_CONFLICT")),
+        Err(MatterStoreError::Schema { .. }) => return Err(failure("UNSUPPORTED_VERSION")),
+        Err(_) => return Err(failure("SOURCE_UNAVAILABLE")),
+    };
+    let hub = BotMailHub(bus);
+    let effect = match request {
+        Mail::Send(send) => hub.send(ws, run, None, send),
+        Mail::Reply(ack) => hub.reply(ws, run, ack),
+    };
+    let receipt = match effect {
+        Ok(mut result) => {
+            result["ok"] = true.into();
+            result["version"] = 1.into();
+            result["operationId"] = op.into();
+            if result["replayed"].is_null() {
+                result["replayed"] = false.into();
+            }
+            result
+        }
+        Err(error) => {
+            // These rejections roll back the bus transaction, including any reply
+            // disposition. A rejection audit is not a delivered message.
+            let code = normalize(error.code);
+            if matches!(
+                code,
+                "RATE_LIMITED" | "INVALID_INPUT" | "PERMISSION_DENIED" | "NOT_FOUND"
+            ) || error.code == "BUS_REPLY_CLOSED"
+            {
+                store
+                    .abort_control(ticket)
+                    .map_err(|_| failure("OUTCOME_UNKNOWN"))?;
+                let mut rejected = failure(error.code);
+                if code == "RATE_LIMITED" {
+                    rejected["details"]["retryAfterMs"] = 3000.into();
+                }
+                return Err(rejected);
+            }
+            let _ = store.settle_control(ticket, None);
+            return Err(failure("OUTCOME_UNKNOWN"));
+        }
+    };
+    store
+        .settle_control(ticket, Some(&receipt))
+        .map_err(|_| failure("OUTCOME_UNKNOWN"))?;
+    Ok(receipt)
+}
+
+use peer_runtime::control_mcp::{ControlTool, installed};
+pub(crate) fn manifests() -> impl Iterator<Item = (String, Value)> {
+    installed().map(|tool| {
+        let name = tool.wire_name();
+        let description = match tool {
+            ControlTool::WaitList => "List one-shot waits in this project.",
+            ControlTool::WaitShow => "Read a wait and its current version.",
+            ControlTool::WaitCancel => "Cancel an armed wait by ID and version.",
+            ControlTool::WaitCreate => "Create a one-shot wait. Supply revision for a Matter, and a future RFC 3339 deadline_at for timer_once.",
+            ControlTool::MatterCreate => "Create a Matter from this user request.",
+            ControlTool::MailInbox => "Read this Bot's inbox without acknowledging deliveries.",
+            ControlTool::MailReply => "Acknowledge an open delivery using this recipient's authority.",
+            _ => tool.description(),
+        };
+        let manifest=json!({
+            "capabilityId":tool.orchestration_capability(),"displayName":name,
+            "description":description,"sideEffectLevel":if tool.is_read_only(){"L1"}else{"L2"},
+            "modeScopes":["project_agent"],"inputSchema":tool.orchestration_schema()
+        });
+        (name.into(),manifest)
+    })
+}
+pub(crate) fn tool_for(cap: &str) -> Option<ControlTool> {
+    installed().find(|t| t.orchestration_capability() == Some(cap))
+}
+pub(crate) fn execute(
+    home: &Path,
+    supervisor: &crate::SessionSupervisor,
+    state: &mut crate::provider::TurnExecutionState,
+    tool: ControlTool,
+    args: &Value,
+) -> Result<Value, crate::ProjectError> {
+    use crate::ProjectError;
+    let ws = &state.workspace_id;
+    tool.validate_orchestration(args)
+        .map_err(|_| ProjectError::code("INVALID_INPUT"))?;
+    let principal = format!("bot:{ws}");
+    let result = match tool {
+        ControlTool::MatterCreate => {
+            return crate::matter::MatterService::new(home)
+                .control_create(supervisor, state, args)
+                .map_err(|e| e.project_error());
+        }
+        ControlTool::ProjectSearch => search(
+            &mut BotSearch::new(home),
+            std::slice::from_ref(ws),
+            &principal,
+            args,
+        ),
+        ControlTool::MailInbox | ControlTool::MailReply => {
+            crate::bot_bus::tools::control_mail(supervisor.scheduler().bus()?, state, tool, args)
+        }
+        ControlTool::MatterAsk => {
+            return super::gates::execute(home, supervisor, state, tool, args);
+        }
+        _ if tool.wire_name().starts_with("wait_") => {
+            return super::waits::execute(home, supervisor, state, tool, args);
+        }
+        _ if tool.wire_name().starts_with("work") => {
+            return super::workbench::execute(home, supervisor, state, tool, args);
+        }
+        _ => return Err(ProjectError::code("UNSUPPORTED_METHOD")),
+    };
+    Ok(result.unwrap_or_else(|e| e))
+}
+
+pub use super::waits::event_waits;

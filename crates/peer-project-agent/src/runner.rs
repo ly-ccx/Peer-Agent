@@ -14,7 +14,10 @@ mod codex;
 mod direct_projection;
 mod direct_recovery;
 mod external_control;
+#[cfg(test)]
+mod external_failure_tests;
 pub(crate) mod external_launch;
+mod external_model_trace;
 mod global_tools;
 mod history;
 mod provider_checkpoint;
@@ -139,12 +142,19 @@ pub struct AgentTurnOutcome {
     pub evidenced_results: Vec<String>,
     pub question: Option<Value>,
     pub(crate) failure_hold: Option<FailureHoldSignal>,
+    pub(crate) failure_card_in_thread: bool,
     pub(crate) delivery_commit_failed: bool,
+    /// A deterministic rejection must not start another model call in this tick.
+    pub(crate) halt_foreground: bool,
 }
 
 impl AgentTurnOutcome {
     pub fn has_thread_failure_hold(&self) -> bool {
         self.failure_hold.is_some()
+    }
+
+    pub fn has_in_thread_failure_card(&self) -> bool {
+        self.failure_card_in_thread
     }
 
     pub fn has_pending_matter_wake(&self) -> bool {
@@ -177,6 +187,14 @@ pub struct RunTurnOptions<'a> {
     pub manual_trial: bool,
 }
 
+/// Stable for one admitted attempt, including recovery after a host restart.
+pub(crate) fn user_attempt_turn_id(conversation: &str, input: &str, retry: Option<&str>) -> String {
+    format!(
+        "turn-{}",
+        crate::sha256_json(&json!([conversation, input, retry]))
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct TurnAdmission<'a> {
     pub retry_turn: Option<&'a str>,
@@ -199,9 +217,13 @@ pub struct IsolatedBotContext {
 struct ForegroundCost {
     first_admission: Option<Instant>,
     steps: usize,
-    hinted: bool,
-    step_threshold: usize,
-    time_threshold: Duration,
+    hint_count: usize,
+    next_step: usize,
+    next_elapsed: Duration,
+    strong_step: usize,
+    strong_elapsed: Duration,
+    repeat_steps: usize,
+    repeat_elapsed: Duration,
 }
 
 impl ForegroundCost {
@@ -213,14 +235,24 @@ impl ForegroundCost {
                 .filter(|&value| value > 0)
                 .unwrap_or(default)
         };
+        let soft_steps = threshold("PEER_DIRECT_TOOL_SOFT_STEPS", 5) as usize;
+        let strong_steps =
+            (threshold("PEER_DIRECT_TOOL_STRONG_STEPS", 10) as usize).max(soft_steps);
         Self {
             first_admission: None,
             steps: 0,
-            hinted: false,
-            step_threshold: threshold("PEER_DIRECT_TOOL_SOFT_STEPS", 4) as usize,
-            time_threshold: Duration::from_millis(threshold(
-                "PEER_DIRECT_TOOL_SOFT_MILLIS",
-                15_000,
+            hint_count: 0,
+            next_step: soft_steps,
+            next_elapsed: Duration::from_millis(threshold("PEER_DIRECT_TOOL_SOFT_MILLIS", 20_000)),
+            strong_step: strong_steps,
+            strong_elapsed: Duration::from_millis(threshold(
+                "PEER_DIRECT_TOOL_STRONG_MILLIS",
+                60_000,
+            )),
+            repeat_steps: threshold("PEER_DIRECT_TOOL_REPEAT_STEPS", 8) as usize,
+            repeat_elapsed: Duration::from_millis(threshold(
+                "PEER_DIRECT_TOOL_REPEAT_MILLIS",
+                60_000,
             )),
         }
     }
@@ -240,13 +272,22 @@ impl ForegroundCost {
         let elapsed = self
             .first_admission
             .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
-        if self.hinted || (self.steps < self.step_threshold && elapsed < self.time_threshold) {
+        if self.steps < self.next_step && elapsed < self.next_elapsed {
             return None;
         }
-        self.hinted = true;
+        let strong = self.hint_count > 0;
+        self.hint_count += 1;
+        if self.hint_count == 1 {
+            self.next_step = self.strong_step;
+            self.next_elapsed = self.strong_elapsed;
+        } else {
+            self.next_step = self.steps.saturating_add(self.repeat_steps);
+            self.next_elapsed = elapsed.saturating_add(self.repeat_elapsed);
+        }
         Some(ForegroundCostHint {
             steps: self.steps,
             elapsed,
+            strong,
         })
     }
 }
@@ -296,7 +337,7 @@ tokio::task_local! {
 }
 
 #[derive(Default)]
-struct Activities {
+pub(crate) struct Activities {
     by_conversation: HashMap<(String, String), ProjectAgentActivity>,
     latest: HashMap<String, String>,
 }
@@ -357,6 +398,38 @@ impl ProjectAgentRunner {
                 clock,
                 changed: Some(changed),
             };
+        }
+    }
+
+    pub(super) fn global_steward(
+        &self,
+        workspace: &str,
+        epoch: &str,
+    ) -> external_control::GlobalSteward {
+        let review_available = self
+            .direct_permission_factory
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .is_some_and(|factory| factory(workspace).supports_project_creation_review());
+        let main_conversation_id = BotProfileStore::new(&self.data_home)
+            .read(workspace)
+            .and_then(|profile| profile.agent_conversation_id)
+            .unwrap_or_default();
+        let routine_hooks = self
+            .routine_hooks
+            .lock()
+            .map(|hooks| hooks.clone())
+            .unwrap_or_default();
+        external_control::GlobalSteward {
+            supervisor: Arc::clone(&self.supervisor),
+            activities: Arc::clone(&self.activities),
+            statuses: Arc::clone(&self.statuses),
+            coordination: Arc::clone(&self.coordination),
+            epoch: epoch.to_owned(),
+            review_available,
+            routine_hooks,
+            main_conversation_id,
         }
     }
 
@@ -566,9 +639,13 @@ impl ProjectAgentRunner {
         started_at: &str,
         input: Value,
         trace: Option<&ReplyTraceTool>,
+        model_spans: Option<Vec<ReplyTraceModelSpan>>,
     ) {
         const MAX_ACTIVITY_SEGMENTS: usize = 100;
         self.update_activity(workspace_id, |act| {
+            if let Some(spans) = model_spans {
+                act.model_spans = spans;
+            }
             act.phase = "tool".to_owned();
             if act.segments.len() < MAX_ACTIVITY_SEGMENTS {
                 let mut seg = json!({
@@ -603,9 +680,14 @@ impl ProjectAgentRunner {
         result: Value,
         trace: Option<&ReplyTraceTool>,
         timing: Option<(i64, i64, u64)>,
+        model_spans: Option<Vec<ReplyTraceModelSpan>>,
+        tool_projection: Option<(&str, Value)>,
     ) {
         let status = if ok { "done" } else { "error" };
         self.update_activity(workspace_id, |act| {
+            if let Some(spans) = model_spans {
+                act.model_spans = spans;
+            }
             if let Some(seg) = act
                 .segments
                 .iter_mut()
@@ -615,6 +697,10 @@ impl ProjectAgentRunner {
                 seg["status"] = json!(status);
                 seg["finishedAt"] = json!(finished_at);
                 seg["result"] = result;
+                if let Some((name, input)) = tool_projection {
+                    seg["name"] = json!(name);
+                    seg["input"] = input;
+                }
                 if let Some(trace) = trace {
                     seg["trace"] = json!(trace);
                 }
@@ -676,6 +762,18 @@ impl ProjectAgentRunner {
                 *hold = signal;
             }
         }
+        if err.halts_foreground_tick() {
+            ctx.halt_foreground.store(true, Ordering::Relaxed);
+        }
+        if err.counts_toward_provider_circuit() {
+            ctx.count_circuit.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut code) = ctx.provider_code.lock() {
+            *code = err.provider_code.map(str::to_owned);
+        }
+        if let Ok(mut param) = ctx.provider_param.lock() {
+            *param = err.provider_param.as_deref().map(str::to_owned);
+        }
         self.record_turn_failure_with_detail(
             ctx,
             err.code,
@@ -706,32 +804,53 @@ impl ProjectAgentRunner {
             };
         }
         let reason_for_breaker = display_reason.unwrap_or(code);
+        let count_circuit = ctx.count_circuit.swap(false, Ordering::Relaxed);
+        let provider_code = ctx
+            .provider_code
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let provider_param = ctx
+            .provider_param
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
         let outcome =
-            (code != "WAKE_TIMEOUT" && code != peer_runtime::progress::STALLED).then(|| {
-                self.breaker_store.record_failure(
-                    ctx.workspace_id,
-                    ctx.turn_id,
-                    reason_for_breaker,
-                    Some(ctx.provider_scope),
-                    None,
-                    ctx.now_ms,
-                )
-            });
+            (count_circuit && code != "WAKE_TIMEOUT" && code != peer_runtime::progress::STALLED)
+                .then(|| {
+                    self.breaker_store.record_failure(
+                        ctx.workspace_id,
+                        ctx.turn_id,
+                        reason_for_breaker,
+                        Some(ctx.provider_scope),
+                        None,
+                        ctx.now_ms,
+                    )
+                });
         let (tripped, open_until) = match outcome {
             Some(Ok(out)) => (out.tripped, out.open_until),
             _ => (false, None),
         };
-        let (content, mut meta) = if tripped {
-            let mut m = json!({
-                "circuitOpenUntil": open_until,
-                "errorCode": code,
-            });
+        let attach_facts = |m: &mut Value| {
             if let Some(status) = http_status {
                 m["httpStatus"] = json!(status);
             }
             if let Some(detail) = http_detail.filter(|s| !s.is_empty()) {
                 m["httpDetail"] = json!(detail);
             }
+            if let Some(code) = provider_code.as_deref().filter(|s| !s.is_empty()) {
+                m["providerCode"] = json!(code);
+            }
+            if let Some(param) = provider_param.as_deref().filter(|s| !s.is_empty()) {
+                m["providerParam"] = json!(param);
+            }
+        };
+        let (content, mut meta) = if tripped {
+            let mut m = json!({
+                "circuitOpenUntil": open_until,
+                "errorCode": code,
+            });
+            attach_facts(&mut m);
             let msg = match display_reason.filter(|s| !s.is_empty()) {
                 Some(reason) => format!(
                     "代理连续失败，已暂停自动推进。十分钟后再试，也可以现在手动重试。（{reason}）"
@@ -744,18 +863,16 @@ impl ProjectAgentRunner {
         } else {
             let reason = display_reason.unwrap_or(code);
             let mut m = json!({ "errorCode": code });
-            if let Some(status) = http_status {
-                m["httpStatus"] = json!(status);
-            }
-            if let Some(detail) = http_detail.filter(|s| !s.is_empty()) {
-                m["httpDetail"] = json!(detail);
-            }
+            attach_facts(&mut m);
             (format!("代理暂时不可用：{reason}"), m)
         };
         if let Ok(mut interruption) = ctx.interruption.lock()
             && let Some(receipt) = interruption.take()
         {
             meta["usageInterruption"] = receipt;
+        }
+        if ctx.failure_hold.lock().is_ok_and(|hold| hold.is_some()) {
+            meta["inputAutoRetryHeld"] = json!(true);
         }
         let at = now_iso();
         let card = ctx.conv_store.append_message_idempotent(
@@ -789,7 +906,9 @@ impl ProjectAgentRunner {
             &at,
             None,
         );
-        if card.is_err() {
+        if card.is_ok() {
+            ctx.failure_card_in_thread.store(true, Ordering::SeqCst);
+        } else {
             ctx.failure_card_write_failed.store(true, Ordering::SeqCst);
         }
         TurnEndKind::Failed {
@@ -813,7 +932,12 @@ struct TurnFailureCtx<'a> {
     now_ms: i64,
     preempted: Option<&'a AtomicBool>,
     failure_hold: Mutex<Option<FailureHoldSignal>>,
+    failure_card_in_thread: AtomicBool,
     failure_card_write_failed: AtomicBool,
+    halt_foreground: AtomicBool,
+    count_circuit: AtomicBool,
+    provider_code: Mutex<Option<String>>,
+    provider_param: Mutex<Option<String>>,
 }
 
 impl TurnFailureCtx<'_> {
@@ -1382,6 +1506,21 @@ struct LoadedBotHistory {
     committed_message_ids: Vec<Option<String>>,
 }
 
+fn remember_turn_action(
+    turn_state: &std::sync::Mutex<TurnExecutionState>,
+    workspace: &Path,
+    tool: &str,
+    status: Option<&str>,
+    output: &Value,
+    args: &Value,
+) {
+    if let Ok(mut state) = turn_state.lock() {
+        state
+            .turn_action
+            .observe(workspace, tool, status, output, args);
+    }
+}
+
 fn load_bot_history(
     data_home: &Path,
     workspace_id: &str,
@@ -1493,7 +1632,8 @@ fn load_bot_history(
             if cleaned.trim().is_empty() {
                 continue;
             }
-            let mut projected = json!({"role": m["role"], "content": cleaned});
+            let content = crate::turn_action::inject_host_fact(&cleaned, &m["meta"]);
+            let mut projected = json!({"role": m["role"], "content": content});
             if history::public_observation_reply(m) {
                 projected["meta"] = m["meta"].clone();
                 projected["kind"] = m["kind"].clone();
@@ -2272,6 +2412,8 @@ impl ProjectAgentRunner {
                 } else {
                     &memory.safe_prompt
                 });
+                let system_prompt =
+                    crate::system_context::with_control_context(system_prompt, active_tools);
                 let request = model
                     .prepare_browser_history(
                         &self.data_home,
@@ -2801,6 +2943,57 @@ impl ProjectAgentRunner {
             .await
     }
 
+    pub(crate) async fn run_foreground_wake_turn(
+        &self,
+        opts: &RunTurnOptions<'_>,
+        model: Option<&NativeModel>,
+        verifier: Option<&NativeModel>,
+        admission: TurnAdmission<'_>,
+        selection: &crate::host::DirectRuntimeSelection,
+        cancel: &CancellationToken,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
+        use peer_protocol::runtime_harness::RuntimeKind;
+        if matches!(
+            selection.binding.kind,
+            RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+        ) {
+            let timeout = self
+                .wake_timeout
+                .lock()
+                .map(|v| *v)
+                .unwrap_or(peer_runtime::background_deadline::UNATTENDED_TIMEOUT);
+            let deadline = Arc::new(peer_runtime::background_deadline::BackgroundDeadline::new(
+                cancel, timeout,
+            ));
+            let token = deadline.token().clone();
+            return deadline
+                .run(WAKE_DEADLINE.scope(
+                    Arc::clone(&deadline),
+                    TURN_CONVERSATION.scope(opts.conversation_id.to_owned(), async {
+                        match selection.binding.kind {
+                            RuntimeKind::Codex => {
+                                self.run_codex_turn(opts, selection, admission.retry_turn, &token)
+                                    .await
+                            }
+                            RuntimeKind::ClaudeCode => {
+                                self.run_claude_turn(opts, selection, admission.retry_turn, &token)
+                                    .await
+                            }
+                            RuntimeKind::Acp => {
+                                self.run_acp_turn(opts, selection, admission.retry_turn, &token)
+                                    .await
+                            }
+                            RuntimeKind::Peer => unreachable!(),
+                        }
+                    }),
+                ))
+                .await;
+        }
+        let model = model.ok_or_else(|| ProjectError::code("MODEL_UNAVAILABLE"))?;
+        self.run_turn_with_verifier(opts, model, verifier, admission, cancel)
+            .await
+    }
+
     async fn run_thread_turn(
         &self,
         opts: &RunTurnOptions<'_>,
@@ -2815,6 +3008,11 @@ impl ProjectAgentRunner {
             preempted,
             isolated,
         } = admission;
+        let retry_attempt = explicit_retry_turn
+            .and_then(|token| token.rsplit_once('~').map(|(source, _)| (source, token)));
+        let explicit_retry_turn = retry_attempt
+            .map(|(source, _)| source)
+            .or(explicit_retry_turn);
         let group_context = isolated.is_some_and(|context| context.group_origin.is_some());
         if !opts.holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -2948,12 +3146,19 @@ impl ProjectAgentRunner {
                     evidenced_results: Vec::new(),
                     question: None,
                     failure_hold: None,
+                    failure_card_in_thread: false,
                     delivery_commit_failed: false,
+                    halt_foreground: false,
                 });
             }
-            None => format!("turn-{}", uuid::Uuid::new_v4()),
+            None => match (opts.kind, opts.user_inputs, retry_attempt) {
+                ("user", [input], Some((_, token))) => {
+                    user_attempt_turn_id(opts.conversation_id, &input.input_id, Some(token))
+                }
+                _ => format!("turn-{}", uuid::Uuid::new_v4()),
+            },
         };
-        let _attached_turn = peer_runtime::providers::browser::control::bind_turn(
+        let attached_turn = peer_runtime::providers::browser::control::bind_turn(
             &self.data_home,
             opts.workspace_id,
             opts.conversation_id,
@@ -3091,7 +3296,9 @@ impl ProjectAgentRunner {
                 now_ms,
             ) {
                 Ok(CircuitAdmit::Blocked { open_until }) => {
-                    let delivery_commit_failed = if opts.kind == "user" && manual_trial {
+                    let (delivery_commit_failed, failure_card_in_thread) = if opts.kind == "user"
+                        && manual_trial
+                    {
                         let conv_store = ConversationStore::new(&self.data_home);
                         let anchors: Vec<String> = opts
                             .user_inputs
@@ -3136,9 +3343,9 @@ impl ProjectAgentRunner {
                             None,
                         );
                         self.set_error_status(opts.workspace_id);
-                        card.is_err()
+                        (card.is_err(), card.is_ok())
                     } else {
-                        false
+                        (false, false)
                     };
                     return Ok(AgentTurnOutcome {
                         turn_id,
@@ -3151,10 +3358,12 @@ impl ProjectAgentRunner {
                         tool_calls: 0,
                         evidenced_results: Vec::new(),
                         question: None,
+                        failure_card_in_thread,
                         delivery_commit_failed,
                         failure_hold: Some(FailureHoldSignal::CircuitOpen {
                             open_until_ms: open_until.as_deref().and_then(parse_iso_ms),
                         }),
+                        halt_foreground: true,
                     });
                 }
                 Ok(CircuitAdmit::Admitted { trial }) => trial,
@@ -3579,12 +3788,25 @@ impl ProjectAgentRunner {
                 wc["notes"].as_array().is_some_and(|a| !a.is_empty())
                     || wc["windows"].as_array().is_some_and(|a| !a.is_empty())
             });
+            let user_text = opts
+                .user_inputs
+                .iter()
+                .map(|input| input.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
             let known_signals = TurnProjectionSignals {
                 has_sessions: !sessions.is_empty(),
                 has_objectives: !objectives.is_empty(),
                 has_obligations: false,
                 has_interactive_results: false,
                 has_working_context,
+                has_agent_messages: !agent_messages.is_empty(),
+                has_peer_bots: false,
+                has_legacy_matters: thread.is_some(),
+                wants_unbound_session: crate::matter::tools::explicitly_without_matter(&user_text),
+                wants_legacy_matter: crate::skill_packs::user_requests_legacy_matter(&user_text),
+                wants_browser: crate::skill_packs::user_requests_browser(&user_text)
+                    || attached_turn.is_some(),
             };
             let fallback = auto_activated_packs(&known_signals);
             read_context("skill_packs", {
@@ -3625,9 +3847,14 @@ impl ProjectAgentRunner {
                         || InteractiveResultStore::new(&home)
                             .list_for_owner(&owner)
                             .is_ok_and(|items| !items.is_empty());
+                    let has_peer_bots = crate::BotProfileStore::new(&home)
+                        .list_workspace_ids()
+                        .into_iter()
+                        .any(|id| id != owner.workspace_id);
                     let initial = auto_activated_packs(&TurnProjectionSignals {
                         has_obligations,
                         has_interactive_results,
+                        has_peer_bots,
                         ..known_signals
                     });
                     let catalog = render_unactivated_pack_catalog(&initial);
@@ -3655,16 +3882,35 @@ impl ProjectAgentRunner {
             let ws = opts.workspace_id.to_owned();
             let msgs = selected.model_rows;
             let conversation = opts.conversation_id.to_owned();
-            tokio::task::spawn_blocking(move || load_bot_history(&home, &ws, &conversation, &msgs))
-                .await
-                .unwrap_or(LoadedBotHistory {
+            let workspace = opts.workspace_path.to_owned();
+            let anchors = current_input_anchors.clone();
+            tokio::task::spawn_blocking(move || {
+                if !selected.foreign_runtime {
+                    return load_bot_history(&home, &ws, &conversation, &msgs);
+                }
+                let bridge = history::bridge_peer_history(&workspace, &msgs, &anchors);
+                let live_messages: Vec<_> = bridge
+                    .into_iter()
+                    .map(|content| json!({"role":"user","content":content}))
+                    .collect();
+                LoadedBotHistory {
                     continuity_summary: None,
                     continuity_memory_free: false,
                     continuity_refs: Vec::new(),
                     compaction_epoch: 0,
-                    live_messages: Vec::new(),
-                    committed_message_ids: Vec::new(),
-                })
+                    committed_message_ids: vec![None; live_messages.len()],
+                    live_messages,
+                }
+            })
+            .await
+            .unwrap_or(LoadedBotHistory {
+                continuity_summary: None,
+                continuity_memory_free: false,
+                continuity_refs: Vec::new(),
+                compaction_epoch: 0,
+                live_messages: Vec::new(),
+                committed_message_ids: Vec::new(),
+            })
         };
 
         if let Some(history) = isolated.and_then(|context| context.public_history.as_ref()) {
@@ -3959,6 +4205,14 @@ impl ProjectAgentRunner {
                 .map(str::to_owned)
                 .collect(),
             wake_reports: Arc::new(wake_reports),
+            matter_review_wake_ids: opts
+                .wake_events
+                .iter()
+                .filter(|event| event["payload"]["candidateReview"].is_object())
+                .filter_map(|event| event["eventId"].as_str())
+                .filter(|id| coordination_event_ids.iter().any(|seen| seen == *id))
+                .map(str::to_owned)
+                .collect(),
             published_interactive_refs: vec![],
             activated_packs: initial_packs.clone(),
             memory_inputs: opts
@@ -4019,6 +4273,7 @@ impl ProjectAgentRunner {
             mounted_tools: Vec::new(),
             requested_mounted_tools: Vec::new(),
             pending_handoff: None,
+            turn_action: crate::turn_action::TurnActionFacts::default(),
         }));
 
         let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![Box::new(
@@ -4128,6 +4383,18 @@ impl ProjectAgentRunner {
                 &registered_project_tools,
                 memory_is_current(),
             );
+            if global
+                || thread.is_some()
+                || opts.kind != "user"
+                || current_input_anchors.is_empty()
+                || opts
+                    .user_inputs
+                    .iter()
+                    .any(|i| crate::matter::tools::explicitly_without_matter(&i.text))
+                || isolated.is_some_and(|context| context.background)
+            {
+                capabilities.retain(|id| id != "local.matter.matter_create");
+            }
             if non_git_global {
                 capabilities.retain(|id| id != "local.git.query");
             }
@@ -4142,7 +4409,8 @@ impl ProjectAgentRunner {
             }
             if remote {
                 capabilities.retain(|id| {
-                    !matches!(id.as_str(), "local.page.create" | "local.page.update")
+                    crate::orchestration::services::tool_for(id).is_none()
+                        && !matches!(id.as_str(), "local.page.create" | "local.page.update")
                         && (!crate::verifier::WORKER_CAPABILITY_CEILING.contains(&id.as_str())
                             || crate::verifier::READ_ONLY_CAPABILITY_CEILING.contains(&id.as_str()))
                 });
@@ -4344,7 +4612,12 @@ impl ProjectAgentRunner {
             now_ms,
             preempted,
             failure_hold: Mutex::new(None),
+            failure_card_in_thread: AtomicBool::new(false),
             failure_card_write_failed: AtomicBool::new(false),
+            halt_foreground: AtomicBool::new(false),
+            count_circuit: AtomicBool::new(false),
+            provider_code: Mutex::new(None),
+            provider_param: Mutex::new(None),
         };
 
         let mut unobserved_agent_messages: Vec<_> = agent_messages
@@ -4751,6 +5024,15 @@ impl ProjectAgentRunner {
                         json!({"role": "tool", "tool_call_id": native_id, "content": content}),
                     );
                     all_pack_activations = false;
+                    let output = serde_json::from_str::<Value>(content).unwrap_or(Value::Null);
+                    remember_turn_action(
+                        turn_state.as_ref(),
+                        opts.workspace_path,
+                        "read_file",
+                        Some("success"),
+                        &output,
+                        &call.arguments,
+                    );
                     continue;
                 }
                 let started_at = now_iso();
@@ -4783,6 +5065,7 @@ impl ProjectAgentRunner {
                     &started_at,
                     activity_preview_budget.project(&input_preview, INPUT_LIMIT),
                     Some(&trace),
+                    None,
                 );
 
                 let call_name = call.name.clone();
@@ -4935,6 +5218,16 @@ impl ProjectAgentRunner {
                                 .project(&ToolPreview::new(&failure), RESULT_LIMIT),
                             Some(&trace),
                             Some((ended_ms, ended_ms, 0)),
+                            None,
+                            None,
+                        );
+                        remember_turn_action(
+                            turn_state.as_ref(),
+                            opts.workspace_path,
+                            &call_name,
+                            Some(status),
+                            &failure,
+                            &progress_args,
                         );
                         round_tool_records.push(json!({
                             "name": call_name, "toolCallId": call_id, "input": input_preview.value,
@@ -5128,9 +5421,19 @@ impl ProjectAgentRunner {
                     activity_preview_budget.project(&result_preview, RESULT_LIMIT),
                     Some(&trace),
                     Some((dispatch_start, ended_ms, dispatch_duration)),
+                    None,
+                    None,
                 );
                 // The trace is a display record; model history below still gets the
                 // original tool output. Preserve objects for legacy round readers.
+                remember_turn_action(
+                    turn_state.as_ref(),
+                    opts.workspace_path,
+                    &call_name,
+                    result["status"].as_str(),
+                    &tool_output,
+                    &progress_args,
+                );
                 round_tool_records.push(json!({
                     "name": call_name,
                     "input": input_preview.value,
@@ -5152,6 +5455,20 @@ impl ProjectAgentRunner {
                 {
                     provider_checkpoint = None;
                 }
+                // Never echo rejected credential payloads into assistant call replay.
+                let native_args = if result["status"] == "denied"
+                    && (matches!(
+                        cap_id.as_str(),
+                        "local.file.write" | "local.file.edit" | "local.shell.exec"
+                    ) || memory_secret_reason(&native_args).is_some()
+                        || peer_store::memory_markdown::redact_credential_text(&native_args)
+                            != native_args
+                        || tool_preview::redact_text(&native_args) != native_args)
+                {
+                    "{}".to_owned()
+                } else {
+                    native_args
+                };
                 let content = serde_json::to_string(&tool_output).expect("JSON tool result");
                 native_calls.push(json!({"id": native_id, "type": "function", "function": {"name": call_name, "arguments": native_args}}));
                 native_results.push(provider_checkpoint::checkpoint_result(
@@ -5924,6 +6241,26 @@ impl ProjectAgentRunner {
         if let Some(code) = usage_write_error {
             meta["usageSettlementError"] = json!(code);
         }
+        if thread.is_none()
+            && opts.kind == "wake"
+            && !cancel.is_cancelled()
+            && matches!(
+                final_end,
+                TurnEndKind::ReplyCommitted { .. }
+                    | TurnEndKind::QuietSettled { .. }
+                    | TurnEndKind::AwaitingChildren { .. }
+            )
+        {
+            let markers: Vec<_> = opts
+                .wake_events
+                .iter()
+                .filter(|e| e["botWaitId"].is_string())
+                .filter_map(|e| e["eventId"].as_str())
+                .collect();
+            if !markers.is_empty() {
+                meta["wakeEventIds"] = json!(markers);
+            }
+        }
         let matter_wake = thread.is_some() && opts.kind == "wake";
         if matter_wake {
             if cancel.is_cancelled()
@@ -5936,8 +6273,16 @@ impl ProjectAgentRunner {
             {
                 coordination_event_ids.clear();
             }
-            if !coordination_event_ids.is_empty() {
-                meta["matterWakeEventIds"] = json!(coordination_event_ids);
+            let committed_candidate_reply = matches!(&final_end, TurnEndKind::ReplyCommitted { message_id }
+                if message_id.starts_with("reply-"));
+            let wake_markers: Vec<_> = coordination_event_ids
+                .iter()
+                .filter(|id| {
+                    !committed_candidate_reply || !snapshot.matter_review_wake_ids.contains(id)
+                })
+                .collect();
+            if !wake_markers.is_empty() {
+                meta["matterWakeEventIds"] = json!(wake_markers);
             }
         }
         let mut agent_turn_msg = json!({
@@ -6063,6 +6408,8 @@ impl ProjectAgentRunner {
             && matches!(final_end, TurnEndKind::Failed { .. })
             && (!recorded || failure_ctx.failure_card_write_failed.load(Ordering::SeqCst));
         let failure_hold = failure_ctx.failure_hold.into_inner().unwrap_or_default();
+        let failure_card_in_thread = failure_ctx.failure_card_in_thread.load(Ordering::SeqCst);
+        let halt_foreground = failure_ctx.halt_foreground.load(Ordering::Relaxed);
         Ok(AgentTurnOutcome {
             turn_id,
             end: final_end,
@@ -6074,8 +6421,10 @@ impl ProjectAgentRunner {
             tool_calls: total_tool_calls,
             evidenced_results,
             question,
+            failure_card_in_thread,
             delivery_commit_failed,
             failure_hold,
+            halt_foreground,
         })
     }
 }
@@ -6103,23 +6452,69 @@ mod tests {
     use std::sync::Mutex as StdMutex;
     use tempfile::tempdir;
 
+    fn pacing_cost() -> ForegroundCost {
+        ForegroundCost {
+            first_admission: None,
+            steps: 0,
+            hint_count: 0,
+            next_step: 5,
+            next_elapsed: Duration::from_secs(20),
+            strong_step: 10,
+            strong_elapsed: Duration::from_secs(60),
+            repeat_steps: 8,
+            repeat_elapsed: Duration::from_secs(60),
+        }
+    }
+
     #[test]
     fn foreground_time_hint_uses_the_first_monotonic_admission_once() {
         let start = Instant::now();
-        let mut cost = ForegroundCost {
-            first_admission: None,
-            steps: 0,
-            hinted: false,
-            step_threshold: 4,
-            time_threshold: Duration::from_secs(15),
-        };
+        let mut cost = pacing_cost();
         assert!(cost.hint(start + Duration::from_secs(20)).is_none());
         cost.observe(Some(start), true);
-        assert!(cost.hint(start + Duration::from_secs(14)).is_none());
-        let hint = cost.hint(start + Duration::from_secs(15)).unwrap();
+        assert!(cost.hint(start + Duration::from_secs(19)).is_none());
+        let hint = cost.hint(start + Duration::from_secs(20)).unwrap();
         assert_eq!(hint.steps, 1);
-        assert!(hint.render().contains("project-agent.foreground-cost"));
-        assert!(cost.hint(start + Duration::from_secs(30)).is_none());
+        assert!(!hint.strong);
+        let text = hint.render();
+        assert!(text.starts_with("[Runtime pacing notice]"));
+        assert!(!text.contains("context-tail"));
+        assert!(!text.contains("sha256"));
+        assert!(cost.hint(start + Duration::from_secs(59)).is_none());
+        let again = cost.hint(start + Duration::from_secs(60)).unwrap();
+        assert!(again.strong);
+        assert!(again.render().contains("matter_dispatch"));
+    }
+
+    #[test]
+    fn foreground_step_hint_repeats_on_the_ladder() {
+        let start = Instant::now();
+        let mut cost = pacing_cost();
+        for _ in 0..4 {
+            cost.observe(Some(start), true);
+        }
+        assert!(cost.hint(start).is_none());
+        cost.observe(Some(start), true);
+        let first = cost.hint(start).unwrap();
+        assert_eq!(first.steps, 5);
+        assert!(!first.strong);
+        for _ in 0..4 {
+            cost.observe(Some(start), true);
+        }
+        assert!(cost.hint(start).is_none());
+        cost.observe(Some(start), true);
+        let second = cost.hint(start).unwrap();
+        assert_eq!(second.steps, 10);
+        assert!(second.strong);
+        for _ in 0..7 {
+            cost.observe(Some(start), true);
+        }
+        assert!(cost.hint(start).is_none());
+        cost.observe(Some(start), true);
+        let third = cost.hint(start).unwrap();
+        assert_eq!(third.steps, 18);
+        assert!(third.strong);
+        assert!(!third.render().contains('<') && !third.render().contains("sha256"));
     }
 
     #[test]
@@ -6244,6 +6639,7 @@ mod tests {
             "2026-11-22T00:00:01.000Z",
             PreviewBudget::default().project(&ToolPreview::new(&Value::Null), INPUT_LIMIT),
             None,
+            None,
         );
         assert_eq!(
             runner.activity_for("ws-a").unwrap().segments,
@@ -6264,6 +6660,8 @@ mod tests {
             "2026-11-22T00:00:02.000Z",
             PreviewBudget::default()
                 .project(&ToolPreview::new(&json!("fixture content")), RESULT_LIMIT),
+            None,
+            None,
             None,
             None,
         );
@@ -6425,6 +6823,92 @@ mod tests {
                 Some("in-2".to_owned()),
                 Some("reply-mixed".to_owned())
             ]
+        );
+    }
+
+    #[test]
+    fn load_bot_history_injects_host_facts_without_changing_visible_replies() {
+        let secret = "sk-live-SHOULD-NOT-LEAK";
+        let mut facts = crate::turn_action::TurnActionFacts::default();
+        facts.observe(
+            Path::new("."),
+            "create_page",
+            Some("success"),
+            &json!({"ok": true, "record": {"id": "01d249b0-page", "title": "设置界面重设计 · 表面层 Demo", "format": "html_canvas", "revision": 1}, "content": secret}),
+            &json!({"content": secret}),
+        );
+        facts.observe(
+            Path::new("."),
+            "update_page",
+            Some("success"),
+            &json!({"ok": true, "record": {"id": "01d249b0-page", "title": "设置界面重设计 · 表面层 Demo", "format": "html_canvas", "revision": 2}}),
+            &json!({}),
+        );
+        facts.observe(
+            Path::new("."),
+            "write_file",
+            Some("success"),
+            &json!({"ok": true, "path": "settings-redesign-demo.html", "content": secret}),
+            &json!({"content": secret}),
+        );
+        let visible = "设计稿已经放进文档库。";
+        let mut created = json!({
+            "id": "reply-page",
+            "role": "assistant",
+            "kind": "agent_reply",
+            "content": visible,
+        });
+        crate::turn_action::stamp_reply(&mut created, &facts);
+        let mut idle = json!({
+            "id": "reply-idle",
+            "role": "assistant",
+            "kind": "agent_reply",
+            "content": "我先看一下。",
+        });
+        crate::turn_action::stamp_reply(&mut idle, &crate::turn_action::TurnActionFacts::default());
+        let messages = vec![
+            json!({"id": "in-1", "role": "user", "kind": "user_input", "content": "页面在哪？"}),
+            created,
+            json!({"id": "in-2", "role": "user", "kind": "user_input", "content": "再确认一下"}),
+            idle,
+        ];
+        let loaded = load_bot_history(Path::new("."), "ws-test", "conv", &messages);
+        assert_eq!(messages[1]["content"], visible);
+        assert!(
+            !messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[Host fact:")
+        );
+        assert_eq!(
+            messages[1]["meta"]["pageArtifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(messages[1]["meta"]["pageArtifacts"][0]["revision"], 2);
+        assert_eq!(messages[1]["meta"]["pageArtifacts"][0]["action"], "updated");
+        assert!(
+            !serde_json::to_string(&messages[1])
+                .unwrap()
+                .contains(secret)
+        );
+        assert_eq!(loaded.live_messages[0]["content"], "页面在哪？");
+        assert_eq!(
+            loaded.live_messages[1]["content"],
+            "设计稿已经放进文档库。\n[Host fact: updated page \"设置界面重设计 · 表面层 Demo\" (id=01d249b0-page, format=html_canvas, rev=2); wrote file settings-redesign-demo.html]"
+        );
+        assert!(
+            !loaded.live_messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains(secret)
+        );
+        assert_eq!(loaded.live_messages[2]["content"], "再确认一下");
+        assert_eq!(
+            loaded.live_messages[3]["content"],
+            "我先看一下。\n[Host fact: 0 tools executed in this turn]"
         );
     }
 
@@ -7372,6 +7856,126 @@ mod browser_send_tests {
         assert_eq!(
             server.requests.lock().unwrap().len(),
             if retry { 2 } else { 1 }
+        );
+    }
+}
+
+#[cfg(test)]
+mod circuit_whitelist_tests {
+    use super::*;
+
+    #[test]
+    fn non_provider_errors_never_open_provider_circuit_breaker() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("Breaker Bot")).unwrap();
+        let workspace_id = entry.workspace_id;
+        let conversation_id = profile.agent_conversation_id.unwrap();
+        let conv_store = ConversationStore::new(home.path());
+        let runner = host.runner();
+        let cancel = CancellationToken::new();
+        let anchors = vec!["input-1".to_owned()];
+        let provider_scope = "provider:openai";
+        let now_ms = 1_760_000_000_000_i64;
+
+        let make_ctx = |turn_id: &'static str| TurnFailureCtx {
+            runtime: None,
+            model_provider: "openai",
+            matter_id: None,
+            interruption: Mutex::new(None),
+            conv_store: &conv_store,
+            workspace_id: &workspace_id,
+            conversation_id: &conversation_id,
+            turn_id,
+            turn_kind: "user",
+            input_anchors: &anchors,
+            provider_scope,
+            now_ms,
+            preempted: None,
+            failure_hold: Mutex::new(None),
+            failure_card_in_thread: AtomicBool::new(false),
+            failure_card_write_failed: AtomicBool::new(false),
+            halt_foreground: AtomicBool::new(false),
+            count_circuit: AtomicBool::new(false),
+            provider_code: Mutex::new(None),
+            provider_param: Mutex::new(None),
+        };
+
+        // Repeat non-provider failures well past the breaker threshold
+        for (idx, code) in [
+            "empty_model_response",
+            "empty_model_response",
+            "empty_model_response",
+            "empty_model_response",
+            "empty_model_response",
+            "permission_denied",
+            "permission_denied",
+            "permission_denied",
+            "permission_denied",
+            "permission_denied",
+            "unsupported_tool_response",
+            "work_budget_limited",
+            "yield_checkpoint_unavailable",
+            "execution_outcome_unknown",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let turn_id: &'static str =
+                Box::leak(format!("turn-non-provider-{idx}").into_boxed_str());
+            let ctx = make_ctx(turn_id);
+            let end = runner.record_turn_failure(&ctx, code, &cancel);
+            assert!(
+                matches!(end, TurnEndKind::Failed { .. }),
+                "expected Failed for {code}, got {end:?}"
+            );
+        }
+
+        // Provider circuit must still be open for admission (not tripped!)
+        let admitted = runner
+            .breaker_store
+            .admit(&workspace_id, false, Some(provider_scope), now_ms)
+            .unwrap();
+        assert!(
+            matches!(admitted, CircuitAdmit::Admitted { .. }),
+            "non-provider failures must never trip the provider circuit breaker: {admitted:?}"
+        );
+
+        // Contrast: genuine provider transport/5xx errors via record_model_turn_failure DO trip it
+        let provider_err = ModelError {
+            code: "model_http_error",
+            observation: None,
+            context_overflow_status: None,
+            http_status: Some(503),
+            sse_event_kind: None,
+            provider_code: Some("service_unavailable"),
+            failure_phase: Some(peer_runtime::model::ModelFailurePhase::Headers),
+            retry_after_ms: None,
+            attempts_used: 1,
+            http_detail: None,
+            provider_param: None,
+        };
+        assert!(provider_err.counts_toward_provider_circuit());
+        let mut tripped = false;
+        for idx in 0..8 {
+            let turn_id: &'static str = Box::leak(format!("turn-provider-{idx}").into_boxed_str());
+            let ctx = make_ctx(turn_id);
+            let _ = runner.record_model_turn_failure(&ctx, &provider_err, &cancel);
+            if matches!(
+                runner
+                    .breaker_store
+                    .admit(&workspace_id, false, Some(provider_scope), now_ms)
+                    .unwrap(),
+                CircuitAdmit::Blocked { .. }
+            ) {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(
+            tripped,
+            "real provider 503 failures should trip the circuit breaker"
         );
     }
 }

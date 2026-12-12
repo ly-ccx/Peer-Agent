@@ -7,7 +7,7 @@ import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { emitToolArgProgress } from '../packages/runtime-node/dist/index.js';
+import { emitToolArgProgress } from '../apps/desktop/electron/main/host-runtime/index.mjs';
 
 // The driver deliberately holds each phase while inspecting multiple window,
 // theme and dock layouts. This is a fixture deadlock guard, not a provider or

@@ -192,6 +192,17 @@ export function continuousReplyRows(rows: readonly ConversationDisplayRow[], mes
     const replyTo = message.replyTo.length ? message.replyTo : turn?.replyTo ?? [];
     const work = message.meta.workId || turn?.meta.workId || turnId;
     const anchors = anchorKey(replyTo.map(canonicalAnchor));
+    // A host summary has its own history slot. Leave any earlier attempt's
+    // reply in place so a later delivery can show up alongside both records.
+    if (failure && message.meta.collapsedDuplicates) {
+      const earlier = openAnchors.get(anchors);
+      if (earlier) {
+        openAnchors.delete(anchors);
+        for (const [key, group] of open) if (group === earlier) open.delete(key);
+      }
+      result.push(row);
+      continue;
+    }
     const previousTurn = byTurn.get(turnId);
     const separateDelivery = message.kind === 'agent_reply'
       && (message.turnKind === 'wake' || turn?.turnKind === 'wake' || message.proactive);
@@ -316,7 +327,15 @@ function appendConclusion(group: MutableReply, turnId: string, text: string) {
   // earlier match, or on a similar/narrower restatement, would leave a streamed
   // paragraph in place of the delivered reply.
   if (last && last.text.trim().replace(/\s+/g, ' ') === text.trim().replace(/\s+/g, ' ')) return;
-  group.paragraphs.push({ id: `${turnId}:conclusion`, text });
+  const baseId = `${turnId}:conclusion`;
+  let id = baseId;
+  let suffix = 2;
+  while (group.paragraphIndex.has(id)) {
+    id = `${baseId}:${suffix}`;
+    suffix += 1;
+  }
+  group.paragraphIndex.set(id, group.paragraphs.length);
+  group.paragraphs.push({ id, text });
 }
 
 export function replyRowContains(row: BotConversationViewRow, id: string | null | undefined): boolean {

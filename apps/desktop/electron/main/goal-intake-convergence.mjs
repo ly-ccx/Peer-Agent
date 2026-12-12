@@ -9,4 +9,4 @@ export {
   shouldAutoStartAcceptedGoalRunnerFromChange,
   shouldResumeGoalRunnerAfterUserDecision,
   shouldRecoverAcceptedGoalRunnerOnConversationOpen,
-} from '@peer-agent/runtime-node/project-agent';
+} from './host-runtime/project-agent.mjs';

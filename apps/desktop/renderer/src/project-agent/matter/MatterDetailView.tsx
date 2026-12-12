@@ -1,6 +1,9 @@
+import { MatterWaitLinks } from './MatterWaitLinks';
+import { DecisionGateView, MatterAttentionStrip } from './DecisionGateCard';
 import { MatterEvidence, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
+import { filterHumanTimelineEvidenceRefs } from './timelineEvidence';
 import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -8,43 +11,68 @@ import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { MatterObjects } from './MatterObjects';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import { BotInputDeliveryControl } from '../conversation/BotRecoveryControl';
+import { suppressExecutionFailureBanner } from '../state/deliveryBanner';
 import type { BotWorkIndex } from '../state/botWorkState';
-import { MatterTime } from './MatterPrimitives';
+import { MatterTime, matterRunStatusLabel } from './MatterPrimitives';
 import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMatterDetail } from './matterState';
+import { deriveMatterDisplayState, latestMatterRunFailure, matterPresentation } from '../state/matterDisplayState';
+import {
+  matterCancelConfirmCopy,
+  matterCancelReason,
+  matterForceCloseReason,
+  matterHasLiveRun,
+  revisionOperationId,
+  submitMatterRevision,
+  type DossierTab,
+  type TimelineMessageHint,
+} from './collaboration';
 
+import { matterFailureCopy } from '../state/matterFailurePresentation';
+import { MatterDossier } from './MatterDossier';
 import { MatterLedgerControls } from './MatterLedgerControls';
 import { MatterLedgerDecision, matterLedgerDecisions } from './MatterLedgerDecision';
 
 type MatterDetailRead = ReturnType<typeof useMatterDetail>;
 type DecisionAnswer = { optionId: string; text?: never } | { optionId?: never; text: string };
-const actorLabels: Record<string, string> = { user: '你', main_bot: '主机器人', host: '执行端', worker: '协作助手' };
-const activityLabels: Record<string, string> = {
-  matter_created: '建立任务书', matter_delivered: '验收结项', matter_reopened: '重开任务书', matter_cancelled: '取消任务书',
-  matter_comment: '静默备注', matter_thread_message: '会话消息', worker_coordination: '协同记录',
-  matter_reviewed: '验收记录', deliverable_linked: '关联交付物',
-  created: '建立任务书', updated: '更新任务书', brief_updated: '更新约定', status_changed: '更新状态',
-  run_dispatched: '派发执行', run_dispatch_rejected: '派发被拒绝', run_settled: '执行已结算',
-  decision_asked: '请求决定', decision_answered: '已决定', comment: '评论',
-  matter_force_closed: '强制结案', external_linked: '关联外链', matter_waiting: '更新等待状态', external_progress: '外部引擎提报',
-  delivered: '已交付', reopened: '重开任务书', cancelled: '取消任务书', session_claimed: '认领旧会话',
-};
 
 function references(activity: MatterActivity): string[] {
   const value = activity.payload?.evidenceRefs;
-  return Array.isArray(value) ? [...new Set(value.filter((ref): ref is string => typeof ref === 'string'))] : [];
+  return Array.isArray(value) ? filterHumanTimelineEvidenceRefs(value.filter((ref): ref is string => typeof ref === 'string')) : [];
 }
 
-const milestoneKinds = new Set([
-  'created', 'matter_created', 'matter_delivered', 'delivered', 'matter_reopened', 'reopened',
-  'matter_cancelled', 'cancelled', 'matter_comment', 'comment', 'matter_thread_message', 'worker_coordination',
-  'matter_reviewed', 'deliverable_linked', 'matter_force_closed', 'external_linked', 'matter_waiting', 'external_progress', 'brief_updated', 'status_changed', 'run_dispatch_rejected', 'run_settled',
-]);
+function calloutRunLabel(run: MatterRun, totalRuns: number, delivered: boolean, i18n: I18nRuntime): string {
+  const index = Math.max(1, totalRuns);
+  const base = i18n.t('projectAgent.matterFailure.runLabel', { number: index });
+  if (delivered) {
+    const status = matterRunStatusLabel(run.hostStatus ?? run.state, i18n);
+    return `${base} · ${status}`;
+  }
+  const isolation = run.git?.isolation ?? run.deliveryBinding?.effectiveIsolation;
+  if (isolation === 'worktree') return `${base} · worktree`;
+  const status = matterRunStatusLabel(run.hostStatus ?? run.state, i18n);
+  return status ? `${base} · ${status}` : base;
+}
 
-export function MatterDetailView({ workspaceId, matterId, focusDecision, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence }: {
-  workspaceId: string; matterId: string; focusDecision?: boolean; read: MatterDetailRead; hidden: boolean;
+function runFoldSummary(runs: readonly MatterRun[], matter: Matter, isZh: boolean): string {
+  const runsPart = isZh ? `${runs.length} 次执行` : `${runs.length} ${runs.length === 1 ? 'run' : 'runs'}`;
+  const linksCount = matter.externalLinks?.length ?? 0;
+  if (linksCount > 0) {
+    const linksPart = isZh ? `${linksCount} 外链` : `${linksCount} ${linksCount === 1 ? 'link' : 'links'}`;
+    return `${runsPart} · ${linksPart}`;
+  }
+  const isolation = runs[0]?.git?.isolation ?? runs[0]?.deliveryBinding?.effectiveIsolation;
+  if (isolation === 'worktree') return `${runsPart} · worktree`;
+  return runsPart;
+}
+
+export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence, askCancelRef }: {
+  workspaceId: string; matterId: string; focusDecision?: boolean;
+  dossier?: DossierTab; diffPath?: string;
+  read: MatterDetailRead; hidden: boolean;
   workIndex: BotWorkIndex; i18n: I18nRuntime; isZh: boolean; botName?: string;
   onOrigin?: (messageId: string, groupId?: string) => void;
   onRun: (run: MatterRun) => void; onEvidence: OpenMatterEvidence;
+  askCancelRef?: { current: (() => void) | null };
 }) {
   const detail = read.value;
   const matter = detail?.matter;
@@ -58,9 +86,10 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [change, setChange] = useState<'reopen' | 'cancel' | null>(null);
-  const [reason, setReason] = useState('');
+  const [revisionOpen, setRevisionOpen] = useState(false);
   const operation = useRef(createMatterOperationIds());
   const lifecycle = useRef(createMatterOperationIds());
+  const confirmation = useRef(createMatterOperationIds());
   const submitLock = useRef(false);
   const decision = matter?.needsYouDecision?.answerReceiptId ? null : matter?.needsYouDecision;
   const decisionRows = matterLedgerDecisions(detail?.activities ?? [], matter?.needsYouDecision);
@@ -69,12 +98,21 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
   const decisionCard = useRef<HTMLDivElement>(null);
   const focusedRequest = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
+    const gate = matter?.openGate;
+    if (!hidden && focusDecision && gate && focusedRequest.current !== gate.gateId) {
+      const title = scroll.current?.querySelector<HTMLElement>('.decision-gate-question h3');
+      if (title) {
+        focusedRequest.current = gate.gateId;
+        title.scrollIntoView({ block: 'nearest' });
+        title.focus({ preventScroll: true });
+      }
+    }
     if (!hidden && focusDecision && decision && decisionCard.current && focusedRequest.current === undefined) {
       focusedRequest.current = decision.requestId;
       decisionCard.current?.scrollIntoView({ block: 'nearest' });
       decisionCard.current?.focus({ preventScroll: true });
     }
-  }, [hidden, focusDecision, decision]);
+  }, [hidden, focusDecision, decision, matter?.openGate]);
 
   useLayoutEffect(() => {
     if (hidden || !focusRestore.current || !scroll.current) return;
@@ -128,162 +166,313 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, read, h
   }
 
   async function changeStatus() {
-    if (!matter || !change || !reason.trim() || submitLock.current) return;
-    const payload = { method: change, workspaceId, matterId, revision: matter.revision, reason: reason.trim() };
+    if (!matter || !change || submitLock.current) return;
+    const reason = change === 'cancel' ? matterCancelReason('', isZh) : (isZh ? '用户手动重开' : 'Reopened by user');
+    const payload = { method: change, workspaceId, matterId, revision: matter.revision, reason };
     submitLock.current = true;
     setBusy(true); setError('');
     try {
       const result = await clientApi.projectMatter({ ...payload, operationId: lifecycle.current.for(payload) });
       if (!result.ok) { setError(result.code); return; }
       lifecycle.current.clear();
-      setChange(null); setReason('');
+      setChange(null);
       await read.reload();
     } catch { setError('MATTER_UNAVAILABLE'); }
     finally { submitLock.current = false; setBusy(false); }
   }
 
   const target = matter ? matterDisplayTitle(matter) : null;
-  const messages = new Map(read.messages.map(message => [message.id, message]));
-  const milestones = (detail?.activities ?? []).filter(activity => milestoneKinds.has(activity.kind)
-    || activity.kind === 'run_dispatched' && activity.payload.state === 'rejected');
+  const messages = useMemo<ReadonlyMap<string, TimelineMessageHint>>(
+    () => new Map(read.messages.map(message => [message.id, { content: message.content, turnId: message.turnId }])),
+    [read.messages],
+  );
   const [showEarlierDecisions, setShowEarlierDecisions] = useState(false);
   const latestDecision = decisionRows.at(-1)?.[0];
   const actions = matter?.actions;
+  const presented = matter ? matterPresentation({ ...matter, runs: detail?.runs ?? [] }) : null;
+  const botReview = presented?.display === 'review';
+  const reviewPhase = matter?.candidateReview?.phase;
+  const awaitingConfirmation = reviewPhase === 'awaiting_confirmation';
+  const ownerWait = presented?.display === 'attention' && (!matter?.openGate || awaitingConfirmation);
+  const delivered = presented?.display === 'delivered';
+  const failedRun = matter ? latestMatterRunFailure(matter, detail?.runs ?? []) : undefined;
+  const stalled = Boolean(failedRun) || ((detail?.runs.length ?? 0) === 0
+    && (presented?.display === 'blocked' || presented?.display === 'verification_failed' || presented?.display === 'idle'));
+  const canCancel = Boolean(matter && (actions?.cancel ?? (matter.status !== 'cancelled' && !matter.cancelSettling)));
+  useEffect(() => {
+    if (!askCancelRef) return undefined;
+    askCancelRef.current = canCancel ? () => setChange(current => current === 'cancel' ? null : 'cancel') : null;
+    return () => { askCancelRef.current = null; };
+  }, [askCancelRef, canCancel]);
   const statusAction = matter && (actions?.reopen ?? matter.status === 'delivered') ? 'reopen'
-    : matter && (actions?.cancel ?? (matter.status !== 'cancelled' && !matter.cancelSettling)) ? 'cancel' : null;
-  const statusActionLabel = statusAction === 'reopen' ? (isZh ? '重开' : 'Reopen') : (isZh ? '取消任务书' : 'Cancel matter');
+    : canCancel && !botReview && !ownerWait ? 'cancel' : null;
+  async function closeNow() {
+    if (!matter || submitLock.current) return;
+    submitLock.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const preview = await clientApi.projectMatter({ method: 'close_preview', workspaceId, matterId });
+      if (!preview.ok) { setError(preview.code); return; }
+      const blockers = preview.closingBlockers ?? [];
+      const version = { workspaceId, matterId, revision: preview.revision, briefRevision: preview.briefRevision, operationId: crypto.randomUUID() };
+      const result = blockers.length
+        ? await clientApi.projectMatter({ ...version, method: 'force_close', forceReason: matterForceCloseReason('', isZh) })
+        : await clientApi.projectMatter({ ...version, method: 'close' });
+      if (!result.ok) { setError(result.code); return; }
+      setRevisionOpen(false);
+      await read.reload();
+    } catch { setError('MATTER_UNAVAILABLE'); }
+    finally { submitLock.current = false; setBusy(false); }
+  }
+  async function rerun() {
+    if (!matter || submitLock.current) return;
+    submitLock.current = true;
+    setBusy(true);
+    try {
+      await clientApi.projectAgentSubmitInput({
+        workspaceId, matterId, inputId: crypto.randomUUID(), surface: 'desktop',
+        text: i18n.t('projectAgent.matterDetail.runAgainPrompt'),
+      });
+    } finally { submitLock.current = false; setBusy(false); }
+  }
+  async function confirm() {
+    if (!matter || !awaitingConfirmation || submitLock.current) return;
+    submitLock.current = true;
+    setBusy(true);
+    setError('');
+    const run = detail?.runs[0];
+    const inputId = confirmation.current.for({
+      matterId, sessionId: run?.sessionId, epoch: run?.followUpEpoch,
+      version: run?.resultRevision ?? matter.candidateReview?.replyMessageId ?? matter.revision,
+    });
+    try {
+      const result = await clientApi.projectAgentSubmitInput({
+        workspaceId, matterId, inputId, surface: 'desktop',
+        text: i18n.t('projectAgent.matterReview.confirmPrompt'),
+      });
+      if (!projectInputWasReceived(result, workspaceId, inputId)) {
+        setError('code' in result && result.code ? result.code : 'MATTER_UNAVAILABLE');
+        return;
+      }
+      await read.reload();
+    } catch { setError('MATTER_UNAVAILABLE'); }
+    finally { submitLock.current = false; setBusy(false); }
+  }
   const refresh = () => { setError(''); void read.reload(); };
   const copy = error || read.error;
-  return <main className="matter-detail" hidden={hidden} aria-label={target ?? (isZh ? '任务书' : 'Matter')}>
+  const deliveryCandidate = matter?.delivery?.review?.candidate;
+  const deliveryTask = deliveryCandidate && 'sessionId' in deliveryCandidate
+    ? matterEvidenceTask((detail?.runs ?? []).find(run =>
+      run.sessionId === deliveryCandidate.sessionId && run.followUpEpoch === deliveryCandidate.followUpEpoch))
+    : undefined;
+  const latestRun = detail?.runs[0];
+  const failureCopy = matterFailureCopy(i18n, failedRun, presented?.display);
+
+  return <main className="matter-detail" hidden={hidden} aria-label={target ?? i18n.t('projectAgent.matterDetail.label')}>
+    {matter && change ? <MatterStatusConfirm kind={change} number={matter.number} live={matterHasLiveRun(detail?.runs ?? [])} isZh={isZh} busy={busy} onConfirm={() => void changeStatus()} onDismiss={() => setChange(null)} /> : null}
     <div ref={scroll} className="matter-detail-scroll">
       <div className="matter-detail-body">
         {copy ? <div className="matter-feedback" role="status">
-          <span>{isZh ? '任务书操作未完成' : 'Matter operation incomplete'} ({copy})</span>
-          <button className="matter-ghost" type="button" onClick={refresh}>{isZh ? '刷新' : 'Refresh'}</button>
+          <span>{i18n.t('projectAgent.matterDetail.operationIncomplete')} ({copy})</span>
+          <button className="matter-ghost" type="button" onClick={refresh}>{i18n.t('projectAgent.matterDetail.refresh')}</button>
         </div> : null}
         {detail && matter ? <>
-          <MatterCover matter={matter} runs={detail.runs} botName={host} isZh={isZh} onOrigin={onOrigin}
-            onEvidence={onEvidence} action={statusAction && !change ? <button type="button" className="matter-text-button"
-              disabled={busy} onClick={() => setChange(statusAction)}>{statusActionLabel}</button> : null} createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt} />
-          <section className="matter-ledger-section">
-            {decisionRows.map(([id, card]) => (id === decision?.requestId || id === latestDecision || showEarlierDecisions) &&
-              <MatterLedgerDecision key={id} card={card} isZh={isZh} disabled={busy || actions?.answer === false}
-                anchor={id === decision?.requestId ? decisionCard : undefined}
-                onOption={optionId => void send({ optionId })}
-                onFreeText={() => { setMode('decision'); textarea.current?.focus({ preventScroll: true }); }} />)}
-            {decisionRows.length > (decision && decision.requestId !== latestDecision ? 2 : 1) && <button type="button"
-              className="matter-text-button" aria-expanded={showEarlierDecisions} onClick={() => setShowEarlierDecisions(value => !value)}>
-              {showEarlierDecisions ? (isZh ? '收起较早的决定' : 'Hide earlier decisions') : (isZh ? '查看较早的决定' : 'Show earlier decisions')}
-            </button>}
-            <MatterStateDetails workspaceId={workspaceId} matter={matter} runs={detail.runs} i18n={i18n} error={error}
-              change={change} actionLabel={statusActionLabel} reason={reason} busy={busy} onDismiss={() => setChange(null)} onReason={setReason} onSubmit={() => void changeStatus()}
-              onEvidence={onEvidence} onRecovery={() => { setMode('message'); textarea.current?.focus({ preventScroll: true }); }} />
-            {!hidden && <DirectToolApprovalCards workspaceId={workspaceId} conversationId={matterId} i18n={i18n} />}
-            <BotInputDeliveryControl workspaceId={workspaceId} matterId={matterId} blocker={read.deliveryBlocker ?? null}
-              i18n={i18n} reload={() => void read.reload()} />
-            {read.pendingInputsErrorCode && <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p>}
-          </section>
-          <section className="matter-ledger-section matter-ledger-links">
-            <h3>{isZh ? '关联执行与外链' : 'Runs and links'}</h3>
-            <MatterLedgerControls key={matterId} workspaceId={workspaceId} matter={matter} runs={detail.runs}
-              zh={isZh} onRefresh={() => void read.reload()} />
-            <MatterObjects activityRefs={detail.activities.flatMap(references)} workspaceId={workspaceId} matter={matter} runs={detail.runs} workIndex={workIndex}
-              onRun={run => {
-                focusRestore.current = { run: matterRunKey(run), top: scroll.current?.scrollTop ?? 0 };
-                onRun(run);
-              }} onEvidence={onEvidence} i18n={i18n} loadMore={detail.nextRunOffset !== null ? () => void read.loadRuns() : undefined} />
-          </section>
-          <section className="matter-ledger-section">
-            <h3>{isZh ? '关键进展' : 'Milestones'}</h3>
-            <ol className="matter-ledger-feed">
-              {milestones.map(activity => {
-                const payload = activity.payload;
-                const target = typeof payload.run === 'object' && payload.run ? payload.run as Record<string, unknown> : payload;
-                const run = detail.runs.find(candidate => candidate.sessionId === target.sessionId && candidate.followUpEpoch === target.followUpEpoch);
-                const message = typeof payload.messageId === 'string' && !payload.sourceUnavailable ? messages.get(payload.messageId) : undefined;
-                const turnId = message?.turnId ?? (typeof payload.turnId === 'string' ? payload.turnId : undefined);
-                const task = run && typeof target.planId === 'string'
-                  ? { sessionId: run.sessionId, planId: target.planId, followUpEpoch: run.followUpEpoch } : matterEvidenceTask(run);
-                const kind = activity.kind === 'run_dispatched' ? 'run_dispatch_rejected' : activity.kind;
-                const label = isZh ? activityLabels[kind] ?? kind : kind.replaceAll('_', ' ');
-                const actor = isZh ? actorLabels[activity.actorKind] ?? activity.actorKind : activity.actorKind.replaceAll('_', ' ');
-                const body = activity.body || message?.content;
-                const coordinate = payload.exchangeKind === 'delivery' ? (isZh ? '决定已投递' : 'Decision delivered')
-                  : payload.exchangeKind === 'parent_answer' ? (isZh ? '主持机器人已答复' : 'Host Bot answered') : undefined;
-                return <li key={activity.activityId} data-matter-seq={activity.seq}>
-                  <header><strong>{coordinate || `${label} · ${actor}`}</strong><MatterTime value={activity.createdAt} isZh={isZh} /></header>
-                  {body && <p>{body}</p>}
-                  <MatterEvidence i18n={i18n} owner={label} refs={references(activity)} onOpen={ref => onEvidence(ref, turnId, task)}
-                    context={{ workspaceId, matterId, turnId, task }} />
-                  {activity.body && <button type="button" className="matter-text-button"
-                    onClick={() => { setQuote(activity); setMode('message'); textarea.current?.focus({ preventScroll: true }); }}>
-                    {isZh ? '引用' : 'Quote'}
-                  </button>}
-                </li>;
-              })}
-            </ol>
-            {detail.nextActivitySeq !== null && <button className="matter-text-button" type="button" onClick={() => void read.loadActivities()}>
-              {isZh ? '加载更多进展' : 'Load more milestones'}</button>}
-            {read.threadError && <p role="status">{isZh ? '线程历史不可读取' : 'Thread history unavailable'} ({read.threadError})</p>}
-            {read.messages.some(message => message.pending) && <p role="status">{i18n.t('projectAgent.chat.receivedWaiting')}</p>}
-          </section>
+          <MatterCover
+            matter={matter}
+            runs={detail.runs}
+            botName={host}
+            isZh={isZh}
+            i18n={i18n}
+            onOrigin={onOrigin}
+            onEvidence={onEvidence}
+            criteriaDefaultOpen
+            action={botReview ? <span className="matter-ledger-review-actions">
+              {awaitingConfirmation ? <button type="button" className="matter-ledger-cancel" disabled={busy}
+                onClick={() => void confirm()}>{i18n.t('projectAgent.matterReview.confirm')}</button> : null}
+              <button type="button" className="matter-ledger-cancel" aria-expanded={revisionOpen} disabled={busy}
+                onClick={() => setRevisionOpen(open => !open)}>{i18n.t('projectAgent.matterDetail.addRevision')}</button>
+            </span>
+              : statusAction === 'cancel' ? <button type="button" className="matter-ledger-cancel" aria-label={i18n.t('projectAgent.matterDetail.cancelMatter')} aria-expanded={change === 'cancel'} disabled={busy}
+                onClick={() => setChange(current => current === 'cancel' ? null : 'cancel')}>
+                {i18n.t('projectAgent.matterDetail.cancel')}
+              </button>
+              : statusAction === 'reopen' ? <button type="button" className="matter-ledger-cancel" disabled={busy}
+                onClick={() => setChange('reopen')}>{i18n.t('projectAgent.matterDetail.reopen')}</button> : null}
+            createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt}
+            notice={<>
+              {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
+              {botReview ? <div className="matter-callout-card is-review">
+                <div className="matter-callout-copy">
+                  <strong className="matter-callout-title"><PeerIcon name="clock" size={14} /><span>{
+                    reviewPhase === 'reviewing' ? i18n.t('projectAgent.matterDetail.hostReviewTitle', { host }) : i18n.t(presented.labelKey)
+                  }</span></strong>
+                  {awaitingConfirmation ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.confirmHint', { host })}</span>
+                    : reviewPhase === 'reviewing' ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterDetail.hostReviewDescription')}</span>
+                    : !reviewPhase || reviewPhase === 'awaiting_review' ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.waitHint', { host })}</span>
+                    : null}
+                  {matter.candidateReview?.leadSummary ? <span className="matter-callout-desc">{matter.candidateReview.leadSummary}</span> : null}
+                  {reviewPhase === 'review_failed' && matter.candidateReview?.reasonCode
+                    ? <span className="matter-callout-desc">{matter.candidateReview.reasonCode}</span> : null}
+                </div>
+              </div> : null}
+              {ownerWait ? <div className="matter-callout-card is-owner">
+                <div className="matter-callout-copy">
+                  <strong className="matter-callout-title"><PeerIcon name="warning" size={14} /><span>{i18n.t('projectAgent.matterDetail.ownerConfirmTitle', { host })}</span></strong>
+                  <span className="matter-callout-desc">{matter.waitingOn?.reason || matter.waiting?.reason || i18n.t('projectAgent.matterDetail.ownerConfirmDescription')}</span>
+                </div>
+                <div className="matter-role-actions">
+                  <button type="button" className="matter-role-go" disabled={busy} onClick={() => void closeNow()}>
+                    <PeerIcon name="check" size={13} />{i18n.t('projectAgent.matterDetail.ownerConfirm')}
+                  </button>
+                  <button type="button" className="matter-ledger-cancel" disabled={busy} onClick={() => setRevisionOpen(open => !open)}>
+                    {i18n.t('projectAgent.matterDetail.sendBack')}
+                  </button>
+                </div>
+              </div> : null}
+              {stalled ? <div className="matter-callout-card is-stalled">
+                <div className="matter-callout-top">
+                  <div className="matter-callout-copy">
+                    <strong className="matter-callout-title"><PeerIcon name="warning" size={14} /><span>{failureCopy.title}</span></strong>
+                    <span className="matter-callout-desc">{failureCopy.reason}</span>
+                  </div>
+                  <button type="button" className="matter-role-go" disabled={busy} onClick={() => void rerun()}>{i18n.t(latestRun ? 'projectAgent.matterFailure.runAgain' : 'projectAgent.matterFailure.startRun')}</button>
+                </div>
+                {latestRun ? <button type="button" className="matter-callout-sublink" onClick={() => onRun(latestRun)}>
+                  <span>{calloutRunLabel(latestRun, detail.runs.length, false, i18n)}</span>
+                  <span>{i18n.t('projectAgent.matterFailure.openRun')}<PeerIcon name="chevronRight" size={12} /></span>
+                </button> : null}
+              </div> : null}
+              {delivered ? <div className="matter-callout-card is-delivered">
+                <div className="matter-callout-top">
+                  <div className="matter-callout-copy">
+                    <strong className="matter-callout-title"><PeerIcon name="check" size={14} /><span>{isZh ? '已验收并完成交付' : 'Verified and delivered'}</span></strong>
+                    <span className="matter-callout-desc">{matter.delivery?.summary || (isZh ? '交付报告与代码改动已就绪。' : 'Delivery report and code changes are ready.')}</span>
+                  </div>
+                </div>
+                {matter.delivery?.evidenceRefs?.length ? <MatterEvidence i18n={i18n} owner={isZh ? '交付快照' : 'Delivery snapshot'} refs={matter.delivery.evidenceRefs}
+                  onOpen={ref => onEvidence(ref, undefined, deliveryTask)} context={{ workspaceId, matterId: matter.matterId, task: deliveryTask }} /> : null}
+                {latestRun ? <button type="button" className="matter-callout-sublink" onClick={() => onRun(latestRun)}>
+                  <span>{calloutRunLabel(latestRun, detail.runs.length, true, i18n)}</span>
+                  <span>{i18n.t('projectAgent.matterFailure.openRun')}<PeerIcon name="chevronRight" size={12} /></span>
+                </button> : null}
+              </div> : null}
+            </>}
+            afterCriteria={<>
+              <section className="matter-ledger-section">
+                {decisionRows.map(([id, card]) => (id === decision?.requestId || id === latestDecision || showEarlierDecisions) &&
+                  <MatterLedgerDecision key={id} card={card} isZh={isZh} disabled={busy || actions?.answer === false}
+                    anchor={id === decision?.requestId ? decisionCard : undefined}
+                    onOption={optionId => void send({ optionId })}
+                    onFreeText={() => { setMode('decision'); textarea.current?.focus({ preventScroll: true }); }} />)}
+                {decisionRows.length > (decision && decision.requestId !== latestDecision ? 2 : 1) && <button type="button"
+                  className="matter-text-button" aria-expanded={showEarlierDecisions} onClick={() => setShowEarlierDecisions(value => !value)}>
+                  {showEarlierDecisions ? (isZh ? '收起较早的决定' : 'Hide earlier decisions') : (isZh ? '查看较早的决定' : 'Show earlier decisions')}
+                </button>}
+                <MatterStateDetails workspaceId={workspaceId} matter={matter} runs={detail.runs} i18n={i18n} error={error}
+                  omitCurrentDelivery={delivered}
+                  onEvidence={onEvidence} onRecovery={() => { setMode('message'); textarea.current?.focus({ preventScroll: true }); }} />
+                {!hidden && <DirectToolApprovalCards workspaceId={workspaceId} conversationId={matterId} i18n={i18n} />}
+                <BotInputDeliveryControl workspaceId={workspaceId} matterId={matterId}
+                  blocker={suppressExecutionFailureBanner(read.deliveryBlocker, read.messages) ? null : read.deliveryBlocker ?? null}
+                  i18n={i18n} reload={() => void read.reload()} />
+                {read.pendingInputsErrorCode && <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p>}
+              </section>
+              <MatterDossier
+                workspaceId={workspaceId}
+                matter={matter}
+                isZh={isZh}
+                i18n={i18n}
+                botName={host}
+                hideRevision={botReview || ownerWait}
+                dossier={dossier}
+                diffPath={diffPath}
+                onRefresh={refresh}
+                activities={detail.activities}
+                runs={detail.runs}
+                messages={messages}
+                onRun={onRun}
+                onEvidence={onEvidence}
+                onQuote={activity => { setQuote(activity); setMode('message'); textarea.current?.focus({ preventScroll: true }); }}
+                hasMoreActivities={detail.nextActivitySeq !== null}
+                onLoadMoreActivities={() => void read.loadActivities()}
+                threadError={read.threadError}
+                hasPendingMessage={read.messages.some(message => message.pending)}
+              />
+            </>}
+          />
+          <div className="matter-frost-card">
+            <details className="matter-fold matter-card-fold matter-ledger-links">
+              <summary>
+                <span className="matter-fold-label">
+                  <PeerIcon name="chevronRight" size={13} />
+                  <span>{isZh ? '执行信息与外链' : 'Run details and links'}</span>
+                </span>
+                <span className="matter-fold-summary">{runFoldSummary(detail.runs, matter, isZh)}</span>
+              </summary>
+              <div className="matter-card-fold-body">
+                <MatterLedgerControls key={matterId} workspaceId={workspaceId} matter={matter} runs={detail.runs}
+                  zh={isZh} onRefresh={() => void read.reload()} />
+                <MatterObjects activityRefs={detail.activities.flatMap(references)} workspaceId={workspaceId} matter={matter} runs={detail.runs} workIndex={workIndex}
+                  onRun={run => {
+                    focusRestore.current = { run: matterRunKey(run), top: scroll.current?.scrollTop ?? 0 };
+                    onRun(run);
+                  }} onEvidence={onEvidence} i18n={i18n} loadMore={detail.nextRunOffset !== null ? () => void read.loadRuns() : undefined} />
+              </div>
+            </details>
+          </div>
         </> : !read.error ? <p role="status">{isZh ? '正在读取任务书' : 'Loading Matter'}</p> : null}
       </div>
     </div>
     {matter ? <form className="matter-composer" onSubmit={event => { event.preventDefault(); void send(); }}>
-      <label htmlFor={`matter-input-${matterId}`}>{activeMode === 'comment'
-        ? (isZh ? '静默备注 · 仅记录在任务书' : 'Silent note · recorded in this matter')
-        : activeMode === 'decision' ? (isZh ? '自由回答 · 提交你的决定' : 'Free answer · submit your decision')
-        : (isZh ? `发给 ${host} · 任务书 #${matter.number}（不污染主聊天）` : `To ${host} · Matter #${matter.number} (separate from main chat)`)}</label>
-      {quote ? <p>#{quote.seq} {quote.body}<button type="button" className="matter-text-button"
+      {quote ? <p className="matter-composer-quote">#{quote.seq} {quote.body}<button type="button" className="matter-text-button"
         onClick={() => setQuote(null)} aria-label={isZh ? '移除引用' : 'Remove quote'}><PeerIcon name="close" size={12} /></button></p> : null}
-      <div className="matter-composer-input">
-        <textarea id={`matter-input-${matterId}`} ref={textarea} rows={1} maxLength={activeMode === 'decision' ? 2000 : 12000} value={draft}
+      <div className="matter-composer-card">
+        <textarea id={`matter-input-${matterId}`} className="matter-composer-field" ref={textarea} rows={1} maxLength={activeMode === 'decision' ? 2000 : 12000} value={draft}
+          aria-label={activeMode === 'comment'
+            ? (isZh ? '静默备注 · 仅记录在任务书' : 'Silent note · recorded in this matter')
+            : activeMode === 'decision' ? (isZh ? '自由回答 · 提交你的决定' : 'Free answer · submit your decision')
+            : (isZh ? `发给 ${host} · 任务书 #${matter.number}（不污染主聊天）` : `To ${host} · Matter #${matter.number} (separate from main chat)`)}
           onChange={event => setDraft(event.target.value)} onCompositionStart={event => composition.start(event.currentTarget)} onCompositionEnd={event => composition.end(event.currentTarget)}
           onKeyUp={event => composition.keyUp(event.nativeEvent)}
           onKeyDown={event => {
             if (event.key !== 'Enter' || event.shiftKey || composition.keyDown(event.nativeEvent)) return;
             event.preventDefault(); void send();
-          }} placeholder={activeMode==='comment' ? (isZh?'添加备注，机器人不会收到提醒…':'Add a note without waking the Bot…') : activeMode==='decision' ? (isZh ? '输入你的决定…' : 'Type your decision…') : (isZh ? '输入内容…' : 'Write a message…')} />
-        <button className="matter-ghost" type="button" aria-pressed={activeMode === 'comment'}
-          onClick={() => setMode(activeMode === 'message' ? 'comment' : 'message')}>
-          {activeMode === 'message' ? (isZh ? '静默备注' : 'Silent note') : (isZh ? '发给机器人' : 'Message Bot')}
-        </button>
-        <button className="matter-ghost matter-keycap" type="submit"
-          disabled={busy || !draft.trim() || actions?.[activeMode === 'message' ? 'send' : activeMode === 'comment' ? 'comment' : 'answer'] === false}>
-          {isZh ? '发送' : 'Send'}
-        </button>
+          }} placeholder={activeMode === 'comment'
+            ? (isZh ? '添加备注，机器人不会收到提醒…' : 'Add a note without waking the Bot…')
+            : activeMode === 'decision' ? (isZh ? '输入你的决定…' : 'Type your decision…')
+            : (isZh ? '针对这项任务书继续补充说明…' : 'Add a follow-up note for this matter…')} />
+        <div className="matter-composer-bar">
+          <span className="matter-composer-hint">{activeMode === 'decision'
+            ? (isZh ? '提交你的决定' : 'Submit your decision')
+            : activeMode === 'comment'
+              ? (isZh ? '备注只留在本任务书' : 'Note stays on this Matter')
+              : (isZh ? '仅作用于本任务书' : 'Only this Matter')}</span>
+          {activeMode !== 'decision' ? <button className="matter-composer-note" type="button" aria-pressed={activeMode === 'comment'}
+            onClick={() => setMode(activeMode === 'message' ? 'comment' : 'message')}>
+            {activeMode === 'message' ? (isZh ? '静默备注' : 'Silent note') : (isZh ? '发给机器人' : 'Message Bot')}
+          </button> : <span />}
+          <button className="matter-composer-send" type="submit" aria-label={isZh ? '发送' : 'Send'}
+            disabled={busy || !draft.trim() || actions?.[activeMode === 'message' ? 'send' : activeMode === 'comment' ? 'comment' : 'answer'] === false}>
+            <PeerIcon name="arrowUp" size={14} />
+          </button>
+        </div>
       </div>
       {error ? <p className="matter-error" role="alert">{isZh ? '输入已保留，可以刷新后重试' : 'Draft kept. Refresh and retry.'}</p> : null}
     </form> : null}
   </main>;
 }
 
-function matterStatus(matter: Matter, runs: readonly MatterRun[]) {
-  if (matter.needsYou) return 'decision';
-  if (matter.status !== 'in_progress' && matter.status !== 'pending') return matter.status;
-  if (runs.some(run => run.state === 'running' || run.hostStatus === 'queued')) return matter.status;
-  if (runs.some(run => run.hostStatus === 'result_ready')) return 'review';
-  return runs.length && runs.every(run => ['blocked', 'failed', 'verification_failed'].includes(run.hostStatus ?? run.state)) ? 'blocked' : matter.status;
-}
-
-const statusCopy = {
-  decision: ['需要你拍板', 'Needs your decision'],
-  pending: ['待处理', 'Pending'],
-  in_progress: ['进行中', 'In progress'],
-  waiting: ['等待中', 'Waiting'],
-  review: ['待验收', 'Awaiting review'],
-  delivered: ['已完成交付', 'Delivered'],
-  cancelled: ['已取消', 'Cancelled'],
-  blocked: ['执行受阻', 'Execution blocked'],
-} as const;
-
-function MatterCover({ matter, runs, botName, isZh, onOrigin, onEvidence, createdAt, action }: {
-  matter: Matter; runs: readonly MatterRun[]; botName: string; isZh: boolean; createdAt?: string; action: React.ReactNode;
+function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, createdAt, action, criteriaDefaultOpen, notice, afterCriteria }: {
+  matter: Matter; runs: readonly MatterRun[]; botName: string; isZh: boolean; i18n: I18nRuntime; createdAt?: string; action: React.ReactNode;
+  criteriaDefaultOpen: boolean; notice?: ReactNode; afterCriteria?: ReactNode;
   onOrigin?: (message: string, groupId?: string) => void;
   onEvidence: OpenMatterEvidence;
 }) {
-  const status = matterStatus(matter, runs);
+  const [criteriaExpanded, setCriteriaExpanded] = useState(criteriaDefaultOpen);
+  useEffect(() => { setCriteriaExpanded(criteriaDefaultOpen); }, [matter.matterId, criteriaDefaultOpen]);
+  const presented = matterPresentation({ ...matter, runs });
+  const status = presented.display;
   const source = matter.source;
   const message = source?.validity === 'available'
     ? source.originKind === 'group_chat' ? source.originMessageId : source.messageId
@@ -298,47 +487,130 @@ function MatterCover({ matter, runs, botName, isZh, onOrigin, onEvidence, create
   const met = criteria.filter(item => item.status === 'met').length;
   return <>
     <header className="matter-ledger-cover">
-      <div><CraftedObjectIcon kind="matter" size={23} /><h2><code>#{matter.number}</code> {matter.title}</h2></div>
+      <div><CraftedObjectIcon kind="matter" size={20} /><h2><code>#{matter.number}</code> {matter.title}</h2></div>
       <div className="matter-ledger-meta">
-        <span className="matter-ledger-status" data-status={status}>{statusCopy[status][isZh ? 0 : 1]}</span>
+        <span className="matter-ledger-status" data-status={status} data-lifecycle={presented.lifecycle}
+          title={presented.hintKey ? i18n.t(presented.hintKey) : undefined}>{i18n.t(presented.labelKey)}
+          {presented.hintKey ? <span className="matter-lifecycle-hint">{i18n.t(presented.hintKey)}</span> : null}
+        </span>
+        <span className="matter-meta-sep" aria-hidden="true">·</span>
         <span>{isZh ? '主持' : 'Host'} {botName}</span>
-        {message && onOrigin && <button className="matter-text-button" type="button" onClick={() => onOrigin(message, groupId)}>
-          {groupId ? (isZh ? '群聊来源' : 'Group origin') : (isZh ? '主对话' : 'Main chat')}
-          {createdAt && <time dateTime={createdAt}>{new Date(createdAt).toLocaleTimeString(isZh ? 'zh-CN' : 'en',
-            { hour: '2-digit', minute: '2-digit' })}</time>}
-          <PeerIcon name="arrowUpRight" size={12} />
-        </button>}
+        {message && onOrigin ? <>
+          <span className="matter-meta-sep" aria-hidden="true">·</span>
+          <button className="matter-origin-link" type="button" onClick={() => onOrigin(message, groupId)}>
+            <span>{groupId ? (isZh ? '群聊来源' : 'Group origin') : (isZh ? '主对话' : 'Main chat')}</span>
+            {createdAt && <time dateTime={createdAt}>{new Date(createdAt).toLocaleTimeString(isZh ? 'zh-CN' : 'en',
+              { hour: '2-digit', minute: '2-digit' })}</time>}
+            <PeerIcon name="arrowUpRight" size={11} />
+          </button>
+        </> : null}
         {action}
       </div>
     </header>
-    <section className="matter-ledger-section">
-      <header className="matter-ledger-heading"><h3>{isZh ? '完成标准' : 'Done means'}</h3>
-        <span>{met} / {criteria.length} {isZh ? '已验' : 'verified'}</span></header>
-      <ul className="matter-ledger-criteria">{criteria.map(item => {
-        const verification = reviewed.get(item.id);
-        const refs = verification?.status === item.status ? verification?.evidenceRefs ?? [] : [];
-        return <li key={item.id}>
-          <span className="matter-criterion-mark" data-status={item.status || 'open'}><PeerIcon name={item.status === 'met' ? 'check' : item.status === 'waived' ? 'minus' : 'circle'} size={14} /></span>
-          <span>{item.text}</span>
-          <small>{item.status === 'met' ? (isZh ? '已验' : 'Verified') : item.status === 'waived' ? (isZh ? '已豁免' : 'Waived') : (isZh ? '待验' : 'Pending')}</small>
-          {refs.map(ref => <button key={ref} className="matter-text-button" type="button" onClick={() => onEvidence(ref, undefined, proofTask)}>
-            {isZh ? '证据' : 'Evidence'}<PeerIcon name="arrowUpRight" size={11} />
-          </button>)}
-        </li>;
-      })}</ul>
-    </section>
+    <MatterAttentionStrip attention={matter.attention} i18n={i18n} />
+    <MatterWaitLinks links={matter.waitLinks} isZh={isZh} />
+    {(matter.openGate || matter.lastGate) && <DecisionGateView surface="detail" i18n={i18n}
+      reference={(matter.openGate ?? matter.lastGate)!} initial={matter.openGate ?? matter.lastGate} />}
+    {notice}
+    <div className="matter-frost-card">
+      <details className="matter-fold matter-card-fold" open={criteriaExpanded} onToggle={event => setCriteriaExpanded(event.currentTarget.open)}>
+        <summary>
+          <span className="matter-fold-label"><PeerIcon name="chevronRight" size={13} /><span>{isZh ? '完成标准' : 'Done means'}</span></span>
+          <span className="matter-fold-summary">{met} / {criteria.length} {isZh ? '已验' : 'verified'}</span>
+        </summary>
+        {met < criteria.length && matter.candidateReview?.verification === 'passed'
+          ? <p className="matter-callout-desc matter-criteria-verification-hint">{i18n.t('projectAgent.matterReview.verificationHint')}</p> : null}
+        <ul className="matter-ledger-criteria">{criteria.map(item => {
+          const verification = reviewed.get(item.id);
+          const refs = verification?.status === item.status ? verification?.evidenceRefs ?? [] : [];
+          const criterionStatus = item.status || 'open';
+          return <li key={item.id}>
+            <span className="matter-criterion-mark" data-status={criterionStatus}><PeerIcon name={criterionStatus === 'met' ? 'check' : criterionStatus === 'waived' ? 'minus' : 'circle'} size={14} /></span>
+            <span>{item.text}</span>
+            <small data-status={criterionStatus}>{criterionStatus === 'met' ? (isZh ? '已验' : 'Verified') : criterionStatus === 'waived' ? (isZh ? '已豁免' : 'Waived') : (isZh ? '待验' : 'Pending')}</small>
+            {refs.map(ref => <button key={ref} className="matter-text-button" type="button" onClick={() => onEvidence(ref, undefined, proofTask)}>
+              {isZh ? '证据' : 'Evidence'}<PeerIcon name="arrowUpRight" size={11} />
+            </button>)}
+          </li>;
+        })}</ul>
+      </details>
+    </div>
+    {afterCriteria}
   </>;
 }
 
-function MatterStateDetails({ workspaceId, matter, runs, i18n, error, change, actionLabel, reason, busy, onDismiss, onReason, onSubmit, onEvidence, onRecovery }: {
-  workspaceId: string; matter: Matter; runs: readonly MatterRun[]; i18n: I18nRuntime; error: string; busy: boolean;
-  change: 'reopen' | 'cancel' | null; actionLabel: string; reason: string;
-  onDismiss: () => void; onReason: (value: string) => void; onSubmit: () => void;
+function MatterRevisionDrawer({ workspaceId, matterId, revision, isZh, owner, busy, onClose, onAccepted }: {
+  workspaceId: string; matterId: string; revision: number; isZh: boolean; owner: boolean; busy: boolean;
+  onClose: () => void; onAccepted: () => void;
+}) {
+  const [body, setBody] = useState('');
+  const [note, setNote] = useState('');
+  const operation = useRef(revisionOperationId());
+  const expected = useRef(revision);
+  async function submit() {
+    const text = body.trim();
+    if (!text) return;
+    const draft = { body: text, mustFix: [] as string[], operationId: operation.current, expectedRevision: expected.current };
+    const result = await submitMatterRevision(async current => clientApi.projectMatter({
+      method: 'request_revision', workspaceId, matterId,
+      expectedRevision: current.expectedRevision, body: current.body, mustFix: current.mustFix, operationId: current.operationId,
+    }), draft);
+    if (result.status === 'accepted') {
+      setBody('');
+      operation.current = revisionOperationId();
+      onAccepted();
+      onClose();
+      return;
+    }
+    if (result.status === 'conflict' && typeof result.revision === 'number') expected.current = result.revision;
+    setNote(result.status === 'conflict' ? (isZh ? '任务书已更新，请再发送一次。' : 'The Matter changed. Send it again.') : result.code);
+  }
+  return <form className="matter-revision-drawer" onSubmit={event => { event.preventDefault(); void submit(); }}>
+    <textarea value={body} maxLength={8000} aria-label={isZh ? '修改意见' : 'Revision note'}
+      placeholder={owner
+        ? (isZh ? '写下需要改的地方，提交后主持机器人会继续修改…' : 'Describe what should change…')
+        : (isZh ? '如你也想插手提改动意见，直接输入并发送，原执行引擎会在同一工作树继续改…' : 'Add a note and the same engine will keep working in this tree…')}
+      onChange={event => setBody(event.target.value)} />
+    <div className="matter-revision-actions">
+      <button type="button" className="matter-ledger-cancel" onClick={onClose}>{isZh ? '收起' : 'Close'}</button>
+      <button type="submit" className="matter-role-go" disabled={busy || !body.trim()}>{owner ? (isZh ? '发回修改' : 'Send back') : (isZh ? '发送修改意见' : 'Send note')}</button>
+    </div>
+    {note ? <p role="status">{note}</p> : null}
+  </form>;
+}
+
+function MatterStatusConfirm({ kind, number, live, isZh, busy, onConfirm, onDismiss }: {
+  kind: 'reopen' | 'cancel'; number: number; live: boolean; isZh: boolean; busy: boolean;
+  onConfirm: () => void; onDismiss: () => void;
+}) {
+  const copy = kind === 'cancel'
+    ? matterCancelConfirmCopy(number, live, isZh)
+    : { title: isZh ? `确认重开任务书 #${number}？` : `Reopen matter #${number}?`, detail: isZh ? '无需填写理由' : 'No reason is required.' };
+  return <div className="matter-status-confirm" role="group" aria-label={copy.title}>
+    <div>
+      <p>{copy.title}</p>
+      <small>{copy.detail}</small>
+    </div>
+    <div className="matter-status-confirm-actions">
+      <button type="button" className="matter-status-confirm-back" disabled={busy} onClick={onDismiss}>{isZh ? '返回' : 'Back'}</button>
+      <button type="button" className="matter-status-confirm-go" disabled={busy} onClick={onConfirm}>
+        {kind === 'cancel' ? (isZh ? '确认取消' : 'Confirm cancel') : (isZh ? '确认重开' : 'Confirm reopen')}
+      </button>
+    </div>
+  </div>;
+}
+
+function MatterStateDetails({ workspaceId, matter, runs, i18n, error, omitCurrentDelivery, onEvidence }: {
+  workspaceId: string; matter: Matter; runs: readonly MatterRun[]; i18n: I18nRuntime; error: string;
+  omitCurrentDelivery?: boolean;
   onEvidence: OpenMatterEvidence; onRecovery: () => void;
 }) {
   const zh = i18n.locale.startsWith('zh');
-  const deliveries = [...(matter.delivery ? [matter.delivery] : []), ...[...matter.deliveryHistory].reverse()];
-  const status = matterStatus(matter, runs);
+  const deliveries = [
+    ...(!omitCurrentDelivery && matter.delivery ? [matter.delivery] : []),
+    ...[...matter.deliveryHistory].reverse(),
+  ];
+  const status = deriveMatterDisplayState({ ...matter, runs });
   const remaining = matter.review?.briefRevision === matter.briefRevision ? matter.review.remainingCriteria : undefined;
   const openPulls = (matter.deliverables ?? []).filter(item => item.kind === 'pr' && item.validity === 'available'
     && item.sourceRef.observedState === 'open');
@@ -349,21 +621,14 @@ function MatterStateDetails({ workspaceId, matter, runs, i18n, error, change, ac
     error.startsWith('DELIVERY_') ? error : null,
   ].filter(Boolean);
   return <>
-    {matter.waiting && matter.waiting.source.ref !== matter.needsYouDecision?.requestId && <div className="matter-ledger-banner" data-tone="wait">
+    {matter.waiting && status !== 'attention' && matter.waiting.source.ref !== matter.needsYouDecision?.requestId && <div className="matter-ledger-banner" data-tone="wait">
       <strong>{zh ? '等待中' : 'Waiting'}</strong><p>{matter.waiting.reason}</p>
     </div>}
     {status !== 'delivered' && reasons.length > 0 && <div className="matter-ledger-banner" data-tone="warning" role="status">
       <strong>{zh ? '结项前待核对' : 'Before closing'}</strong>
       {reasons.map(reason => <p key={reason}>{reason}</p>)}
     </div>}
-    {status === 'blocked' && <div className="matter-ledger-banner" data-tone="warning">
-      <strong>{zh ? '执行受阻' : 'Execution blocked'}</strong>
-      <p>{zh ? '展开关联执行可查看失败原因和各次记录。' : 'Open the linked runs for failure details and attempt records.'}</p>
-      {matter.actions?.send !== false && <button className="matter-text-button" type="button" onClick={onRecovery}>
-        {zh ? '联系主持机器人' : 'Message the host Bot'}
-      </button>}
-    </div>}
-    {matter.cancelReason && <p>{matter.cancelReason}</p>}
+    {matter.cancelReason && <div className="matter-ledger-banner" data-tone="wait"><p>{matter.cancelReason}</p></div>}
     {deliveries.map((delivery, index) => {
       const candidate = delivery.review?.candidate;
       const task = candidate && 'sessionId' in candidate ? matterEvidenceTask(runs.find(run =>
@@ -375,10 +640,5 @@ function MatterStateDetails({ workspaceId, matter, runs, i18n, error, change, ac
           onOpen={ref => onEvidence(ref, undefined, task)} context={{ workspaceId, matterId: matter.matterId, task }} />
       </div>;
     })}
-    {change && <form className="matter-actions" onSubmit={event => { event.preventDefault(); onSubmit(); }}>
-      <input aria-label={zh ? '原因' : 'Reason'} value={reason} onChange={event => onReason(event.target.value)} maxLength={1000} required autoFocus />
-      <button type="submit" className="matter-ghost" disabled={busy || !reason.trim()}>{zh ? '确认' : 'Confirm'} {actionLabel}</button>
-      <button type="button" className="matter-text-button" onClick={onDismiss}>{zh ? '返回' : 'Back'}</button>
-    </form>}
   </>;
 }

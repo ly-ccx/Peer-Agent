@@ -24,6 +24,7 @@ export interface LlmBrandHints {
   readonly providerName?: string;
   readonly serviceTemplateId?: string;
   readonly modelId?: string;
+  readonly baseUrl?: string;
 }
 
 const BRAND_LABELS: Readonly<Record<LlmBrandId, string>> = {
@@ -76,7 +77,7 @@ export function resolveLlmBrand(hints: LlmBrandHints): LlmBrandId {
   const modelBrand = matchBrand((hints.modelId ?? '').toLowerCase());
   if (modelBrand) return modelBrand;
 
-  const provider = [hints.brand, hints.channelId, hints.providerName, hints.serviceTemplateId]
+  const provider = [hints.brand, hints.channelId, hints.providerName, hints.serviceTemplateId, hints.baseUrl]
     .filter(Boolean)
     .join(' ')
     .toLowerCase();

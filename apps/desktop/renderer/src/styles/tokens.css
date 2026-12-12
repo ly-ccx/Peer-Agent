@@ -83,6 +83,21 @@
  *  Peer Frost 主色：冷玻璃 + 石墨 + 冰湖青
  * ───────────────────────────────────────────────────────────── */
 :root {
+  --gate-primary: var(--text-primary, #18181b);
+  --gate-secondary: var(--text-secondary, #52525b);
+  --gate-amber: #d97706;
+  --gate-warm: rgba(217, 119, 6, .08);
+  --gate-fill: rgba(15, 23, 42, .042);
+  --gate-hover: rgba(15, 23, 42, .078);
+  --gate-solid: #18181b;
+  --gate-on-solid: #fafafa;
+  --gate-focus: rgba(24, 24, 27, .34);
+  --gate-tag: rgba(24, 24, 27, .07);
+  --gate-tag-ink: #27272a;
+  --gate-green: #548467;
+  --gate-paper: var(--surface-elevated, #ffffff);
+  --gate-stroke: rgba(15, 23, 42, .08);
+  --gate-shadow: 0 1px 2px rgba(15, 23, 42, .04);
   --pf-card-subtle: #F7F8FA;
   --matter-run-accent: #4B5AD6;
   --matter-photo-ink: #FFF;
@@ -133,6 +148,8 @@
   --paper-base: #FAFAFB;
   --paper-sheet: #FAFAFB;
   --paper-raised: #FFFFFF;
+  --runtime-badge-fill: var(--paper-raised);
+  --runtime-badge-shadow: rgba(15, 23, 42, 0.16);
   /* ★ 消息卡 / 面板卡默认 */
   --paper-sunken: #EFEFF2;
   --paper-hover: #F2F2F5;
@@ -143,6 +160,17 @@
   --control-fill: #EFEFF2;
   --control-fill-active: #DCDCE2;
   --control-fill-hover: #E6E6EB;
+  /* Segmented selection is a solid paper chip on a soft track, never a keycap stroke. */
+  --segment-track: rgba(20, 22, 26, 0.065);
+  --segment-active-bg: var(--paper-raised);
+  --segment-active-fg: var(--graphite-base);
+  --segment-active-shadow: 0 1px 2px rgba(15, 18, 24, 0.09);
+  --menu-item-hover: rgba(20, 22, 26, 0.055);
+  --slider-track: var(--control-fill);
+  --slider-fill: var(--graphite-base);
+  --slider-thumb: var(--paper-raised);
+  --slider-thumb-border: rgba(26, 27, 30, 0.18);
+  --slider-thumb-shadow: 0 1px 2px rgba(15, 18, 24, 0.16);
 
   /* ─── Graphite 文字阶（纯中性石墨，0% 脏偏色）─── */
   --graphite-base: #1A1B1E;
@@ -167,6 +195,7 @@
   --state-warn-soft: rgba(59, 111, 171, 0.10);
   /* 与 confirm 同 hue 区，靠 icon+文案区分 */
   --state-danger: #7A3E50;
+  --state-danger-text: var(--state-danger);
   --state-danger-soft: rgba(122, 62, 80, 0.10);
   --state-denied: #5C5A70;
   /* 运行中/信息指示：冷蓝（对齐 azure-seal，非 Tailwind blue-500） */
@@ -202,6 +231,9 @@
   --diff-hunk-fg: var(--azure-seal);
   --diff-hunk-bg: color-mix(in srgb, var(--azure-seal) 12%, transparent);
 
+  /* Shared border-box height of every floating card header, including its 1px hairline. */
+  --shell-card-header-height: 48px;
+
   /* ─── Spacing / Radius / Shadow ─── */
   --space-1: 4px;
   --space-2: 8px;
@@ -233,6 +265,8 @@
   --shadow-popover: 0 6px 20px rgba(26, 29, 33, 0.07), 0 1px 3px rgba(26, 29, 33, 0.04);
   --shadow-panel: 0 2px 12px rgba(26, 29, 33, 0.06);
   --shadow-xs: none;
+  /* Quiet lift for settings paper cards. Dark themes clear it below. */
+  --shadow-row: 0 1px 2px rgba(0, 0, 0, 0.03);
   --shadow-drag: 0 4px 16px rgba(26, 29, 33, 0.10);
   --ui-focus-glow: rgba(26, 27, 30, 0.14);
   /* 弹窗专用磨砂：浅色主题不能整块发白，面板采样顶部浮条的 blur，但用更薄的冷灰玻璃和明确边界。 */
@@ -504,6 +538,21 @@
  *  红线：dark 不是 invert，独立调色，冰面/纸/凹槽三层关系单独验证
  * ───────────────────────────────────────────────────────────── */
 [data-theme="dark"] {
+  --gate-primary: var(--text-primary, #f4f4f5);
+  --gate-secondary: var(--text-secondary, #c3c3ca);
+  --gate-amber: #f59e0b;
+  --gate-warm: rgba(245, 158, 11, .11);
+  --gate-fill: rgba(255, 255, 255, .055);
+  --gate-hover: rgba(255, 255, 255, .095);
+  --gate-solid: #f4f4f5;
+  --gate-on-solid: #18181b;
+  --gate-focus: rgba(244, 244, 245, .42);
+  --gate-tag: rgba(244, 244, 245, .10);
+  --gate-tag-ink: #e4e4e7;
+  --gate-green: #8eb99c;
+  --gate-paper: var(--surface-elevated, #1c1d21);
+  --gate-stroke: rgba(255, 255, 255, .08);
+  --gate-shadow: 0 1px 2px rgba(0, 0, 0, .24);
   --pf-card-subtle: #1D1F26;
   --matter-run-accent: #8D9AFF;
   --matter-card-shadow: 0 4px 18px rgba(0,0,0,.34);
@@ -527,6 +576,9 @@
   /* ─── Frost 正名 token（深黑曜石中性阶）─── */
   --chrome-canvas: #151518;
   --chrome-raised: #151518;
+  /* Official brand badge disc on the cat's sky opening. Slightly lifted from the sheet so the mark reads. */
+  --runtime-badge-fill: #2B2F38;
+  --runtime-badge-shadow: rgba(0, 0, 0, 0.48);
   --chrome-sunken: #101012;
   --chrome-hover: rgba(255, 255, 255, 0.06);
   --chrome-active: rgba(255, 255, 255, 0.11);
@@ -561,6 +613,16 @@
   --control-fill: #28282D;
   --control-fill-active: #3A3A41;
   --control-fill-hover: #313137;
+  --segment-track: rgba(255, 255, 255, 0.075);
+  --segment-active-bg: var(--control-fill-hover);
+  --segment-active-fg: var(--graphite-base);
+  --segment-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --menu-item-hover: rgba(255, 255, 255, 0.07);
+  --slider-track: rgba(255, 255, 255, 0.14);
+  --slider-fill: var(--graphite-soft);
+  --slider-thumb: var(--chrome-keycap-bg);
+  --slider-thumb-border: rgba(255, 255, 255, 0.42);
+  --slider-thumb-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
 
   --graphite-base: #F2F3F5;
   --graphite-base-hover: #DCE0E6;
@@ -581,6 +643,7 @@
   --state-warn: #6B9FCB;
   --state-warn-soft: rgba(107, 159, 203, 0.14);
   --state-danger: #AA6E80;
+  --state-danger-text: #D493A7;
   --state-danger-soft: rgba(170, 110, 128, 0.14);
   --state-denied: #8C8AA0;
   --state-info: #5D9CBF;
@@ -606,6 +669,7 @@
   --shadow-popover: 0 6px 20px rgba(0, 0, 0, 0.20), 0 1px 3px rgba(0, 0, 0, 0.12);
   --shadow-panel: 0 2px 12px rgba(0, 0, 0, 0.40);
   --shadow-drag: 0 4px 16px rgba(0, 0, 0, 0.55);
+  --shadow-row: none;
   /* 弹窗专用磨砂：深色主题保持顶部浮条的真实 blur，但用深色玻璃，避免浅色 token 把暗底洗灰。 */
   --glass-modal-scrim: color-mix(in srgb, var(--chrome-canvas) 62%, transparent);
   --glass-modal-background:
@@ -754,6 +818,7 @@
   --state-success-soft: rgba(64, 160, 43, 0.12);
   --state-warn: #DF8E1D;      /* yellow */
   --state-warn-soft: rgba(223, 142, 29, 0.12);
+  --state-danger-text: var(--state-danger);
   --state-danger: #D20F39;    /* red */
   --state-danger-soft: rgba(210, 15, 57, 0.12);
   --state-denied: #6C6F85;
@@ -861,6 +926,7 @@
   --state-success-soft: rgba(166, 227, 161, 0.14);
   --state-warn: #F9E2AF;      /* yellow */
   --state-warn-soft: rgba(249, 226, 175, 0.14);
+  --state-danger-text: var(--state-danger);
   --state-danger: #F38BA8;    /* red */
   --state-danger-soft: rgba(243, 139, 168, 0.14);
   --state-denied: #6C7086;

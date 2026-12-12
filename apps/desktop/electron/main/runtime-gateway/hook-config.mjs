@@ -3,4 +3,4 @@ export {
   getNodeHookConfigPaths as getHookConfigPaths,
   loadNodeHookConfig as loadHookConfig,
   mergeNodeHookConfigs as mergeHookConfigs,
-} from '@peer-agent/runtime-node';
+} from '../host-runtime/index.mjs';

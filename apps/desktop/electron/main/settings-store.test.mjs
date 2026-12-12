@@ -188,3 +188,31 @@ test('legacy Desktop shell preferences stay on disk and are absent from runtime 
   store.merge({ locale: 'en-US' });
   assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), { ...legacy, locale: 'en-US' });
 });
+
+test('runtime policy retains engine-aware targets without widening the settings projection', () => {
+  const store = createSettingsStore({ settingsFile });
+  const target = { runtimeId: 'codex-default', modelId: 'gpt-5.4', reasoningEffort: 'high' };
+  writeFileSync(settingsFile, JSON.stringify({
+    schemaVersion: 3,
+    modelRouting: {
+      tiers: { strong: { primaryTarget: { ...target, apiKey: 'secret' }, fallbackTargets: [{ modelId: 'local-provider' }] } },
+      roles: { verifier: { mode: 'fixed', target, savedAutoPool: ['local-provider'] } },
+    },
+  }));
+  const routing = store.getRuntimePolicy().modelRouting;
+  assert.deepEqual(routing.tiers.strong.primaryTarget, target);
+  assert.deepEqual(routing.tiers.strong.fallbackTargets, [{ runtimeId: 'local:peer', modelId: 'local-provider' }]);
+  assert.deepEqual(routing.roles.verifier, { mode: 'fixed', target, savedAutoPool: ['local-provider'] });
+  assert.ok(!JSON.stringify(routing).includes('secret'));
+});
+
+test('settings writes omit null role deletion markers from disk and the runtime policy', () => {
+  const store = createSettingsStore({ settingsFile });
+  const compactor = { mode: 'tier', tier: 'economy' };
+  store.merge({ modelRouting: { roles: { compactor, input_predictor: { mode: 'tier', tier: 'fast' } } } });
+  assert.equal(store.getRuntimePolicy().modelRouting.roles.input_predictor.tier, 'fast');
+
+  store.merge({ modelRouting: { roles: { compactor, input_predictor: null } } });
+  assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')).modelRouting.roles, { compactor });
+  assert.deepEqual(store.getRuntimePolicy().modelRouting.roles, { compactor });
+});

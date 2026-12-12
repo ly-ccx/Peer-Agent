@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 const mainSource = readFileSync(new URL('./main.mjs', import.meta.url), 'utf8');
-const goalRunnerHostSource = readFileSync(new URL('../../../../packages/runtime-node/src/project-agent/goal-runner-host.mjs', import.meta.url), 'utf8');
-const rendererSource = readFileSync(
-  new URL('../../renderer/src/chat/components/ChatSurface.tsx', import.meta.url),
+const readOnlyViewSource = readFileSync(
+  new URL('../../renderer/src/project-agent/drawer/ReadOnlyConversationView.tsx', import.meta.url),
+  'utf8',
+);
+const botConversationSource = readFileSync(
+  new URL('../../renderer/src/project-agent/conversation/BotConversation.tsx', import.meta.url),
   'utf8',
 );
 const nativeHostSource = readFileSync(
@@ -13,9 +16,9 @@ const nativeHostSource = readFileSync(
   'utf8',
 );
 
-test('conversation send, restore, Goal Runner and TUI resume share the canonical history seam', () => {
+test('conversation send, restore and TUI resume share the canonical history seam', () => {
+  assert.equal(existsSync(new URL('../../../../packages/runtime-node', import.meta.url)), false);
   assert.match(mainSource, /projectConversationHistory\(persistedConversation\.messages\)/);
-  assert.match(goalRunnerHostSource, /projectConversationHistory\(conversation\.messages\)/);
   // Open-path restore must stay on the shared projector. It yields, and may
   // reuse the Send Prep load, instead of blocking on a sync full projection.
   assert.match(
@@ -26,14 +29,13 @@ test('conversation send, restore, Goal Runner and TUI resume share the canonical
   assert.match(nativeHostSource, /canonical_history::project_history\(&history\.history\.messages\)/);
 });
 
-test('Renderer conversation send submits dispatch facts instead of provider history', () => {
-  assert.doesNotMatch(rendererSource, /toApiMessages\(contextMessages\)/);
-  assert.doesNotMatch(rendererSource, /chatSend\(\{\s*messages:/);
-  assert.doesNotMatch(rendererSource, /buildConversationContinuityContext\(/);
-  assert.match(
-    rendererSource,
-    /conversationsReplaceMessages\(\{\s*id:\s*conversationId,\s*messages:\s*serializeConversationMessages\(\[\.\.\.contextMessages,\s*newAssistant\]\)/,
-  );
+test('Renderer conversation views never build provider history or revive retired Classic ChatSurface', () => {
+  assert.equal(existsSync(new URL('../../renderer/src/chat/components/ChatSurface.tsx', import.meta.url)), false);
+  for (const rendererSource of [readOnlyViewSource, botConversationSource]) {
+    assert.doesNotMatch(rendererSource, /toApiMessages\(contextMessages\)/);
+    assert.doesNotMatch(rendererSource, /chatSend\(\{\s*messages:/);
+    assert.doesNotMatch(rendererSource, /buildConversationContinuityContext\(/);
+  }
 });
 
 test('legacy host-specific history projectors cannot return to production paths', () => {

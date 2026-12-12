@@ -1,3 +1,4 @@
+import { readMatterFailureDiagnostic } from './matterFailurePresentation.ts';
 import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
 /**
@@ -5,18 +6,15 @@ import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding } from '@peer-agent/protocol';
+import type { CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
 import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
 import { readCoordinationDecision, readParentCoordinationWait, type ParentCoordinationWait } from '../coordination/coordinationProjection.ts';
 
-export const DRAWER_WIDTH = 380;
-export const DRAWER_PUSH_MIN_WIDTH = 960;
-
-/** 档案抽屉可拖拽宽度的上下限。
- *  下限保证设置/任务表单不被挤成两行；上限在 960 最小 push 窗口下仍给中间
- *  会话区留下可用宽度（960 - 520 = 440px），不把会话压没。 */
+// Matches the default --pa-drawer-width. A resized panel uses its stored width.
+export const DRAWER_WIDTH = 414;
+const MIN_CHAT_WIDTH = 460;
 export const DRAWER_MIN_WIDTH = 320;
 export const DRAWER_MAX_WIDTH = 520;
 
@@ -82,7 +80,7 @@ export interface DrawerSession {
   readonly modelEffort?: ModelReasoningEffort;
   readonly summary: string;
   readonly workerOutput?: string;
-  readonly failure?: { readonly code: string; readonly message?: string; readonly at?: string };
+  readonly failure?: WorkSessionFailure;
   readonly evidenceRefs: readonly string[];
   readonly progress: string;
   readonly resourceBlocker?: ExecutionResourceBlocker;
@@ -138,8 +136,8 @@ export function closedDrawer(): DrawerMemory {
   return { open: false, tab: 'general', sessionId: null };
 }
 
-export function drawerLayout(windowWidth: number): DrawerLayout {
-  return windowWidth >= DRAWER_PUSH_MIN_WIDTH ? 'push' : 'cover';
+export function drawerLayout(windowWidth: number, sidebarWidth: number, drawerWidth = DRAWER_WIDTH): DrawerLayout {
+  return windowWidth - sidebarWidth - drawerWidth >= MIN_CHAT_WIDTH ? 'push' : 'cover';
 }
 
 /** 档案列表里的时间：当天只显示时分，同年带月日，跨年再带年份。不展示原始 ISO。 */
@@ -250,7 +248,8 @@ export function groupDrawerSessions(sessions: readonly DrawerSession[]): Record<
 export type TaskStatusFacts = Pick<DrawerSession, 'followUp' | 'verificationActive' | 'blockedReason'> & { readonly status: string | null };
 
 export function isVerificationFailed(session: TaskStatusFacts): boolean {
-  return session.status === 'result_ready' && session.followUp?.reason === 'verification_failed';
+  return session.status === 'verification_failed'
+    || (session.status === 'result_ready' && session.followUp?.reason === 'verification_failed');
 }
 
 export function isActivelyVerifying(session: TaskStatusFacts): boolean {
@@ -266,6 +265,20 @@ export function isAwaitingBotReport(session: TaskStatusFacts): boolean {
 
 export function isTaskStatusSpinning(session: TaskStatusFacts): boolean {
   return isActivelyVerifying(session) || session.status === 'starting' || session.status === 'running' || session.status === 'queued';
+}
+
+const STALLED_RUNNING_HOST_LABELS = new Set(['推进中断']);
+
+/**
+ * Legacy goal projection emits `"推进中断"` when `plan.status === 'executing'` while
+ * `runner.status === 'idle'`, even when canonical session status is still actively
+ * `'running'` / `'starting'`. Surface calm, honest running copy instead of alarming
+ * interruption wording until execution has actually stopped or failed.
+ */
+export function isStalledRunningStatusLabel(status: string, statusLabel?: string | null): boolean {
+  return (status === 'running' || status === 'starting')
+    && typeof statusLabel === 'string'
+    && STALLED_RUNNING_HOST_LABELS.has(statusLabel.trim());
 }
 
 export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't' | 'locale'>,
@@ -285,11 +298,16 @@ export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18
   if (session.queueReason === 'dependency_missing') return i18n.t('projectAgent.drawer.dependencyMissing');
   if (session.queueReason === 'disk_space') return i18n.t('projectAgent.drawer.diskSpace');
   if (session.queueReason === 'isolation_failed') return i18n.t('projectAgent.drawer.isolationFailed');
-  return session.queuedBehind?.length
-    ? i18n.t(session.queueReason === 'dependency_failed'
+  if (session.queuedBehind?.length) {
+    return i18n.t(session.queueReason === 'dependency_failed'
       ? 'projectAgent.drawer.dependencyFailed' : 'projectAgent.drawer.queuedBehind',
-      { tasks: session.queuedBehind.map(item => item.title).join(', ') })
-    : fallback || session.statusLabel || (known === 'waiting_user' ? i18n.t('projectAgent.chat.work.waiting') : known ? i18n.t(`projectAgent.chat.sessionState.${known}`) : i18n.t('projectAgent.chat.work.unavailable'));
+      { tasks: session.queuedBehind.map(item => item.title).join(', ') });
+  }
+  if (isStalledRunningStatusLabel(session.status, session.statusLabel)
+    || isStalledRunningStatusLabel(session.status, fallback)) {
+    return i18n.t('projectAgent.chat.sessionState.runningAwaitingOutput');
+  }
+  return fallback || session.statusLabel || (known === 'waiting_user' ? i18n.t('projectAgent.chat.work.waiting') : known ? i18n.t(`projectAgent.chat.sessionState.${known}`) : i18n.t('projectAgent.chat.work.unavailable'));
 }
 
 function planInteger(value: unknown, minimum: number): value is number {
@@ -488,16 +506,23 @@ export function briefFromMemories(items: readonly DrawerMemoryItem[]): string {
   return pinned?.text ?? '';
 }
 
+function isPlaceholderModelToken(value: string) {
+  return value.trim().toLowerCase() === 'default';
+}
+
 function readFrozenWorkerModel(selection: unknown): Pick<DrawerSession, 'modelLabel' | 'modelProviderId' | 'modelId' | 'modelEffort'> {
   const worker = (selection as { worker?: unknown } | null)?.worker;
   const record = worker && typeof worker === 'object' ? worker as Record<string, unknown> : {};
   const modelId = readString(record.modelId);
   const modelProviderId = readString(record.modelProviderId);
+  const usableId = isPlaceholderModelToken(modelId) ? '' : modelId;
+  const usableProvider = isPlaceholderModelToken(modelProviderId) || modelProviderId.toLowerCase() === 'native' ? '' : modelProviderId;
+  const usableLiteral = isPlaceholderModelToken(readString(worker)) ? '' : readString(worker);
   const modelEffort = record.reasoningEffort;
   return {
-    modelLabel: modelId || modelProviderId || readString(worker),
-    ...(modelId ? { modelId } : {}),
-    ...(modelProviderId ? { modelProviderId } : {}),
+    modelLabel: usableId || usableProvider || usableLiteral,
+    ...(usableId ? { modelId: usableId } : {}),
+    ...(usableProvider ? { modelProviderId: usableProvider } : {}),
     ...(isModelReasoningEffort(modelEffort) ? { modelEffort } : {}),
   };
 }
@@ -514,7 +539,7 @@ function readString(value: unknown): string {
 function readSessionFailure(
   rawFailure: unknown,
   originError: unknown,
-): { readonly code: string; readonly message?: string; readonly at?: string } | undefined {
+): WorkSessionFailure | undefined {
   if (rawFailure && typeof rawFailure === 'object') {
     const rec = rawFailure as Record<string, unknown>;
     const code = readString(rec.code) || readString(originError);
@@ -525,6 +550,9 @@ function readSessionFailure(
         code,
         ...(message && message !== code ? { message } : {}),
         ...(at ? { at } : {}),
+        ...readMatterFailureDiagnostic(rec),
+        ...(typeof rec.failureSummary === 'string' && rec.failureSummary.trim()
+          ? { failureSummary: rec.failureSummary.trim().slice(0, 240) } : {}),
       };
     }
   }

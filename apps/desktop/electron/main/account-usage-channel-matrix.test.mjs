@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { listChannelDescriptors } from './provider-channels.mjs';
 import { createAccountUsageService } from './account-usage-service.mjs';
-import { createAccountUsageAdapters } from '../../../../packages/runtime-node/src/account-usage-adapters.mjs';
-import { supportsSubscriptionQuota } from '../../../../packages/runtime-node/src/subscription-quota.mjs';
+import { createAccountUsageAdapters } from './host-runtime/account-usage-adapters.mjs';
+import { supportsSubscriptionQuota } from './host-runtime/subscription-quota.mjs';
 
 // Covers routing and missing credentials for every registered authentication variant.
 // Does not replace each vendor's successful-response and failure-state matrix.

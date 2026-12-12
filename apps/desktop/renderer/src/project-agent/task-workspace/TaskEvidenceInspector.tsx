@@ -1,5 +1,6 @@
 import { CopyButton } from '../../ui/CopyButton';
 import { memo, useRef } from 'react';
+import type { MatterRun } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
 import { useInteractionLayer } from '../../app/hooks/useInteractionLayer';
@@ -12,6 +13,7 @@ import { TaskVerification } from '../drawer/TaskVerification';
 import { CoordinationDetails } from '../drawer/CoordinationDetails';
 import { EvidencePreview } from '../drawer/EvidencePreview';
 import { TaskBranchLineageDetails } from './TaskBranchLineage';
+import { taskFailure } from './taskFailureReason';
 import '../styles/bot-task-detail.css';
 
 export type InspectorTab = 'brief' | 'verdict' | 'coordination';
@@ -21,11 +23,11 @@ export interface TaskEvidenceInspectorProps {
   readonly overlay: boolean;
   readonly workspaceId: string;
   readonly session: DrawerSession;
+  readonly matterRun?: MatterRun;
   readonly model: FrozenTaskModel | null;
   readonly reportState: TaskReportState;
   readonly hasReadReport: boolean;
   readonly context: TaskConversationContext | null;
-  readonly botName: string;
   readonly tab: InspectorTab | null;
   readonly onSelectTab: (tab: InspectorTab) => void;
   readonly i18n: I18nRuntime;
@@ -41,11 +43,11 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
   overlay,
   workspaceId,
   session,
+  matterRun,
   model,
   reportState,
   hasReadReport,
   context,
-  botName,
   tab,
   onSelectTab,
   i18n,
@@ -88,12 +90,12 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
       ];
 
   const activeTab: InspectorTab = tab === 'verdict' && !hasVerification ? 'brief' : tab;
-  const ended = session.followUp ? session.followUp.owner === 'none' : ['accepted', 'cancelled'].includes(session.status);
   const needsYou = session.followUp ? session.followUp.owner === 'user' : ['waiting_user', 'result_ready'].includes(session.status);
   const question = needsYou ? context?.question : null;
   const messageId = context?.messageId || session.anchorMessageId || undefined;
   const updateText = context?.content.replace(/\s+/g, ' ').trim() ?? '';
   const updatePreview = updateText.length > 240 ? `${updateText.slice(0, 240)}…` : updateText;
+  const failure = taskFailure(i18n, session, matterRun);
 
   return (
     <aside
@@ -146,40 +148,44 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
                 {i18n.t('projectAgent.background.retry')}
               </button> : null}
             </div> : null}
-            <section className="bot-inspector-section">
-              <h3>{i18n.t(question ? 'projectAgent.drawer.task.question' : ended
-                ? 'projectAgent.drawer.task.followUpEnded' : 'projectAgent.drawer.task.followUp', { name: botName })}</h3>
-              {question ? <p className="bot-task-question">{question.content}</p>
-                : <p className="bot-task-hint">{i18n.t(ended ? 'projectAgent.drawer.task.endedQuestion' : 'projectAgent.drawer.task.noQuestion', { name: botName })}</p>}
-              <button type="button" className="bot-task-btn" onClick={() => onTaskConversation(question
-                ? { messageId, cardId: question.cardId }
-                : { messageId, taskTitle: session.title, draft: i18n.t(ended ? 'projectAgent.drawer.task.askEndedDraft'
-                    : 'projectAgent.drawer.task.askDraft', { title: session.title }) })}>
-                {i18n.t(question ? 'projectAgent.drawer.task.answer' : ended ? 'projectAgent.drawer.task.askEnded'
-                  : 'projectAgent.drawer.task.ask', { name: botName })}
+            {question ? <section className="bot-inspector-section">
+              <h3>{isZh ? '待你回复的问题' : 'A question for you'}</h3>
+              <p className="bot-task-question">{question.content}</p>
+              <button type="button" className="bot-task-btn" onClick={() => onTaskConversation({ messageId, cardId: question.cardId })}>
+                {isZh ? '去回复' : 'Reply'}
               </button>
-              {!question && <p className="bot-task-action-note">{i18n.t('projectAgent.drawer.task.draftHint')}</p>}
-            </section>
+            </section> : null}
             {!question && updatePreview && <section className="bot-inspector-section">
               <p className="bot-task-update-preview">{updatePreview}</p>
               <button type="button" className="bot-task-btn" onClick={() => onTaskConversation({ messageId })}>
                 {i18n.t('projectAgent.drawer.task.viewUpdate')}
               </button>
             </section>}
-            {session.failure ? (
+            {failure ? (
               <section className="bot-inspector-section">
-                <h3>{isZh ? '中止原因' : 'Failure detail'}</h3>
-                {session.failure.message && session.failure.message !== session.failure.code && <p className="bot-inspector-brief-text">{session.failure.message}</p>}
-                <details><summary><PeerIcon name="chevronRight" size={13} />{isZh ? '诊断信息' : 'Diagnostics'}</summary>
-                  <code className="bot-inspector-code">{session.failure.code}</code>
-                  <CopyButton text={session.failure.code} zh={isZh} />
-                </details>
+                <h3>{failure.title}</h3>
+                <p className="bot-inspector-brief-text">{failure.reason}</p>
+                {failure.code || failure.diagnostic ? (
+                  <details>
+                    <summary><PeerIcon name="chevronRight" size={13} />{i18n.t('projectAgent.matterFailure.diagnostics')}</summary>
+                    {failure.code ? <>
+                      <code className="bot-inspector-code">{failure.code}</code>
+                      <CopyButton text={failure.code} zh={isZh} label={i18n.t('projectAgent.matterFailure.copyCode')} />
+                    </> : null}
+                    {failure.diagnostic ? <>
+                      <p className="bot-inspector-diagnostic">{failure.diagnostic}</p>
+                      <CopyButton text={failure.diagnostic} zh={isZh} label={i18n.t('projectAgent.matterFailure.copyDiagnostic')} />
+                    </> : null}
+                  </details>
+                ) : null}
               </section>
             ) : null}
             {session.summary ? (
               <section className="bot-inspector-section">
-                <h3>{isZh ? '委派说明' : 'Delegated brief'}</h3>
-                <p className="bot-inspector-brief-text">{session.summary}</p>
+                <details>
+                  <summary><PeerIcon name="chevronRight" size={13} />{isZh ? '原始委派说明' : 'Original dispatch brief'}</summary>
+                  <p className="bot-inspector-brief-text">{session.summary}</p>
+                </details>
               </section>
             ) : (
               <p className="bot-inspector-empty">

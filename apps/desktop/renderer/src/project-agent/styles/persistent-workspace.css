@@ -279,8 +279,16 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   background: var(--paper-sheet);
 }
 .ws-work-directory > header {
-  flex-wrap: wrap;
-  padding-block: var(--space-2);
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
+  padding-block: 0;
+  overflow: hidden;
+  border-bottom: 1px solid var(--chrome-hairline);
 }
 .ws-work-directory h2 {
   margin: 0;
@@ -317,13 +325,13 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
 .ws-paper > section {
   margin-block: 20px;
 }
-.ws-paper button:where(:not(.peer-switch)),
-.ws-bot-rules button:not(.matter-text-button),
-.ws-actions button,
-.ws-dialog button,
-.ws-composer button,
-.ws-line button,
-.ws-events > button,
+.ws-paper button:where(:not(.peer-switch)):not([role='menuitem']),
+.ws-bot-rules button:not(.matter-text-button):not([role='menuitem']),
+.ws-actions button:not([role='menuitem']),
+.ws-dialog button:not([role='menuitem']),
+.ws-composer button:not([role='menuitem']),
+.ws-line button:not([role='menuitem']),
+.ws-events > button:not([role='menuitem']),
 .ws-origin {
   border: 1px solid var(--chrome-hairline);
   background: var(--paper-raised);
@@ -419,9 +427,14 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   border-bottom: 1px solid var(--chrome-hairline);
 }
 .ws-group-top {
-  height: 54px;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
+  overflow: hidden;
+  border-bottom: 1px solid var(--chrome-hairline);
   -webkit-app-region: drag;
 }
 .ws-group-top button {
@@ -521,18 +534,30 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--paper-sheet);
+  background: var(--paper-raised);
   border: 1px solid var(--chrome-hairline);
   border-radius: var(--ui-radius-sheet);
   margin: 8px 8px 8px 0;
   overflow: hidden;
 }
+html[data-vibrancy='true'] .bot-shell:not(.is-sidebar-collapsed) > .ws-matter {
+  margin: 0 0 0 var(--bot-float-gap);
+}
+.bot-shell.is-sidebar-collapsed > .ws-matter {
+  margin: 38px 8px 8px 0;
+}
 .ws-matter[data-full='true'] {
   flex: 1;
 }
 .ws-matter > header {
-  padding: 8px 12px;
-  min-height: 50px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  height: var(--shell-card-header-height);
+  min-height: var(--shell-card-header-height);
+  max-height: var(--shell-card-header-height);
+  padding: 0 12px;
+  overflow: hidden;
   border-bottom: 1px solid var(--chrome-hairline);
 }
 .ws-matter .matter-detail {
@@ -577,24 +602,6 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
     animation: none;
   }
 }
-.bot-work-primary:has(> .ws-matter-capsules) {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-}
-.ws-matter-capsules {
-  display: flex;
-  gap: 5px;
-  overflow-x: auto;
-  padding: 4px 8px;
-}
-.ws-matter-capsules button {
-  flex: none;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .ws-activity-counts {
   display: flex;
   gap: 8px;
@@ -702,7 +709,7 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   display: flex;
   align-items: flex-start;
   gap: var(--space-1);
-  color: var(--graphite-mute);
+  color: var(--graphite-soft);
 }
 .ws-handoff svg {
   flex: none;
@@ -730,6 +737,22 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
 
 .ws-dialog { overflow: auto; }
 .ws-dialog h2 { flex: 1; }
+/* Match the shared SVG checkmark's keycap ink in both selected states. */
+.ws-dialog .peer-checkbox { --azure-seal: var(--chrome-keycap-bg); }
+.ws-dialog header.ws-actions button[aria-label] {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.ws-dialog header.ws-actions button[aria-label]:hover { background: var(--chrome-hover); }
+.ws-dialog header.ws-actions button[aria-label]:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: 1px;
+}
 .ws-revisions { display: grid; justify-items: stretch; gap: 4px; }
 .ws-revisions button { text-align: start; }
 .ws-revisions button[aria-pressed='true'] { background: var(--paper-base); font-weight: 600; }
@@ -765,16 +788,16 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
 .ws-approval-heading p, .ws-approval-scope { margin: 3px 0 0; color: var(--graphite-soft); }
 .ws-approval-filter { font-size: var(--ui-font-control); color: var(--graphite-soft); }
 .settings-permissions .ws-approval-heading { margin-block-end: var(--space-3); }
-.settings-permissions .ws-approval-heading h2 { margin: 0; font-size: .875rem; font-weight: 600; }
+.settings-permissions .ws-approval-heading h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--graphite-soft); }
 .settings-permissions .ws-approval-rules { font-size: .8125rem; }
 .settings-permissions .ws-approval-rules > .ws-line {
-  padding: 13px 0;
-  margin: 0;
+  padding: 8px 10px;
+  margin-inline: -10px;
   border: 0;
-  border-bottom: 1px solid var(--chrome-hairline);
-  border-radius: 0;
+  border-radius: var(--ui-radius-row);
   background: transparent;
 }
+.settings-permissions .ws-approval-rules > .ws-line:hover { background: var(--control-fill); }
 .ws-approval-identity { font-size: var(--ui-font-control); }
 .ws-approval-identity > span { color: var(--graphite-soft); }
 .settings-permissions .ws-approval-rules .ws-line[data-located='true'] { box-shadow: inset 2px 0 var(--graphite-soft); padding-inline-start: var(--space-2); }

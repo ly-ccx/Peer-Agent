@@ -14,7 +14,7 @@
  * 只在 Electron 主进程自动安装。node:timers 的具名导入不经过定时器包装。
  */
 
-import { createRotatingLineLog } from '@peer-agent/runtime-node/obligation-log';
+import { createRotatingLineLog } from './host-runtime/project-agent/obligation-log.mjs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -405,14 +405,14 @@ function installForElectron() {
   import('electron').then(({ app }) => hookRendererLongTaskConsole(app, write)).catch(() => {});
   // 计划写盘和诊断相位都走 runtime-node 的 dist 子路径。打包后的 asar 只保留这份 dist，
   // 而且和主进程实际执行的是同一个模块实例。导入失败不能阻止主进程启动。
-  import('@peer-agent/runtime-node/goal-plan-files')
+  import('./host-runtime/goal-plan-files.mjs')
     .then(({ setJsonWriteObserver }) => {
       setJsonWriteObserver((sample) => {
         log(formatPlanWrite(sample));
       });
     })
     .catch(() => {});
-  import('@peer-agent/runtime-node/diagnostic-phase')
+  import('./host-runtime/diagnostic-phase.mjs')
     .then(({ setDiagnosticPhaseObserver }) => {
       setDiagnosticPhaseObserver((name, fields) => recordDiagnosticPhase(name, fields));
     })

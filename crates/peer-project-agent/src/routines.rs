@@ -79,7 +79,7 @@ impl RoutineService {
         page: &IndexPage,
         actor: Option<&RoutineActor>,
     ) -> Result<Value> {
-        let (entries, globally_paused) = self.store.transaction(|tx| -> Result<_> {
+        let read = |tx: &RoutineTransaction<'_>| -> Result<_> {
             let complete = cutover_complete(tx)?;
             let entries = tx
                 .list()?
@@ -103,7 +103,12 @@ impl RoutineService {
                 })
                 .collect::<std::result::Result<Vec<_>, StoreError>>()?;
             Ok((entries, tx.setting("globally_paused")? == Some(json!(true))))
-        })?;
+        };
+        let (entries, globally_paused) = if actor.is_some() {
+            self.store.read(read)?.unwrap_or_default()
+        } else {
+            self.store.transaction(read)?
+        };
         let mut items: Vec<_> = entries
             .into_iter()
             .filter_map(|(entry, latest_run, active_run)| {

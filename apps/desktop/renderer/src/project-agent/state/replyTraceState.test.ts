@@ -6,7 +6,8 @@ import { normalizeBotMessage } from './botConversationState.ts';
 import { relatedReplyDetailIds, type BotReplyRow } from './botReplyContinuity.ts';
 import { replyDetailsFromPage } from './botActivityState.ts';
 import { activityToolProgress, replyActivityLabel } from './replyActivityLabel.ts';
-import { type TraceStep, liveReplyElapsed, replyTrace, traceDuration, traceFooter, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
+import { type TraceStep, formatContextUsage, liveReplyElapsed, replyTrace, traceDuration, traceFilterState, traceFooter, traceHasOffsets, traceOffset, traceRows, traceToolDetails, visibleTraceSteps } from './replyTraceState.ts';
+import { stitchReplyTraces } from './continuousReplyTrace.ts';
 
 const start = Date.parse('2026-12-04T00:00:00Z');
 const active: ProjectAgentActivity = {
@@ -76,6 +77,36 @@ test('recorded spans interleave with tool receipts. Search, failure filtering an
   assert.deepEqual(visibleTraceSteps(trace.steps, 'all', '', 'tool:grep').find(step => step.id === 'tool:grep'), trace.steps[2]);
 });
 
+test('a turn-ending error does not mark earlier successful ACP steps failed', () => {
+  const history = [
+    { id: 'turn', kind: 'agent_turn', turnId: 'turn', createdAt: new Date(start + 1_800).toISOString(),
+      traceModelSpans: [{ startedAtMs: start, endedAtMs: start + 900, durationMs: 900, text: '先读仓库' }],
+      meta: { diagnosticTiming: { startedAt: new Date(start).toISOString(), durationMs: 1_800 } },
+      rounds: [{ toolCalls: [
+        ...[0, 1, 2, 3].map(index => ({ name: 'read_file', toolCallId: `read-${index}`, input: { path: `file-${index}.txt` },
+          result: { status: index % 2 === 0 ? 'success' : 'completed' }, startedAtMs: start + 1_000 + index * 100,
+          endedAtMs: start + 1_040 + index * 100, durationMs: 40 })),
+        { name: 'peer_control/memory_read', toolCallId: 'mem-1', input: { toolName: 'memory_read' },
+          result: { status: 'failed', error: 'user denied permission' }, startedAtMs: start + 1_600,
+          endedAtMs: start + 1_680, durationMs: 80 },
+      ] }] },
+    { id: 'answer', kind: 'agent_reply', turnId: 'turn', role: 'assistant', content: '',
+      cards: [{ cardId: 'card', kind: 'agent_unavailable', content: '工具未获权限，这一轮被中断。' }] },
+  ];
+  const row = replyDetailsFromPage('answer', { ok: true, messages: history });
+  assert.ok(row && row.type === 'message');
+  const trace = replyTrace(row, start + 1_800, '/repo');
+  const tools = trace.steps.filter(step => step.kind === 'tool');
+  assert.equal(tools.length, 5);
+  assert.deepEqual(tools.slice(0, 4).map(step => step.status), ['done', 'done', 'done', 'done']);
+  assert.equal(tools[4]?.status, 'failed');
+  assert.equal(trace.failures, 1);
+  assert.equal(trace.modelTime, 900);
+  assert.equal(trace.toolTime, 240);
+  assert.equal(traceHasOffsets(tools, trace.started), true);
+  assert.equal(traceHasOffsets(tools.map(step => ({ ...step, started: undefined })), undefined), false);
+});
+
 test('old rounds without timing expose no guessed offset, duration, or model attribution', () => {
   const row = replyDetailsFromPage('answer', { ok: true, messages: [
     { id: 'turn', kind: 'agent_turn', turnId: 'turn', rounds: [{ toolCalls: [{ name: 'mcp__linear__get_issue', input: {}, result: { ok: true } }] }] },
@@ -124,4 +155,168 @@ test('three work slices preserve progress across reconnect and expose a stopped 
   assert.ok(details?.type === 'message');
   assert.equal(details.processTurn?.meta.workTrace?.previousTurnId, first.turnId);
   assert.equal(replyTrace(details, start + 2500).steps[0]?.id, 'tool:repeat');
+});
+
+test('replyTrace extracts and formats runtimeContextUsage and preserves it across stitched segments', () => {
+  const history = [
+    {
+      id: 'turn-ctx', kind: 'agent_turn', turnId: 'turn-ctx', createdAt: new Date(start + 4_000).toISOString(),
+      meta: {
+        diagnosticTiming: { startedAt: new Date(start).toISOString(), durationMs: 4_000 },
+        runtimeContextUsage: { used: 18_400, size: 128_000 },
+      },
+      rounds: [],
+    },
+    { id: 'reply-ctx', kind: 'agent_reply', turnId: 'turn-ctx', role: 'assistant', content: 'done' },
+  ];
+  const row = replyDetailsFromPage('reply-ctx', { ok: true, messages: history });
+  assert.ok(row && row.type === 'message');
+  const trace = replyTrace(row, start + 4_000);
+  assert.deepEqual(trace.contextUsage, { used: 18_400, size: 128_000 });
+  assert.equal(formatContextUsage(trace.contextUsage!), '18.4k / 128k');
+  assert.equal(formatContextUsage({ used: 850 }), '850');
+  assert.equal(formatContextUsage({ used: 1_200_000, size: 2_000_000 }), '1.2M / 2M');
+
+  const stitched = stitchReplyTraces([
+    { type: 'message', message: plain },
+    row,
+  ], start + 4_000);
+  assert.deepEqual(stitched.trace.contextUsage, { used: 18_400, size: 128_000 });
+
+  const zeroRow = replyDetailsFromPage('reply-zero', {
+    ok: true,
+    messages: [{ id: 'reply-zero', kind: 'agent_reply', role: 'assistant', content: 'ok', meta: { runtimeContextUsage: { used: 0, size: 0 } } }],
+  });
+  assert.ok(zeroRow && zeroRow.type === 'message');
+  assert.equal(replyTrace(zeroRow, start).contextUsage, undefined);
+});
+
+test('external spans extend on the display clock and keep their coordinates when saved', () => {
+  const closed = { id: 3, timingSource: 'engine_events', startedAtMs: start, endedAtMs: start + 1_500, durationMs: 1_500 } as const;
+  const open = { id: 8, timingSource: 'engine_events', startedAtMs: start + 2_100, durationMs: 0, inProgress: true } as const;
+  const live = { type: 'activity', id: active.turnId, activity: { ...active, modelSpans: [closed, open] } } as const;
+  const early = replyTrace(live, start + 3_000);
+  const late = replyTrace(live, start + 4_000);
+  assert.equal(early.modelTime, 2_400);
+  assert.equal(late.modelTime, 3_400);
+  assert.equal(late.hasEngineEventTiming, true);
+  assert.equal(late.steps[1].id, 'model:8');
+  assert.equal(late.steps[1].ended, start + 4_000);
+  assert.equal(late.steps[1].inProgress, true);
+
+  const settled = {
+    ...open, inProgress: false, endedAtMs: start + 4_000, durationMs: 1_900,
+  };
+  const row = replyDetailsFromPage('answer', { ok: true, messages: [
+    { id: 'turn', kind: 'agent_turn', meta: { diagnosticTiming: { startedAt: active.startedAt,
+      durationMs: 4_000, modelSpans: [closed, settled] } } },
+    { id: 'answer', kind: 'agent_reply', turnId: 'turn', role: 'assistant', content: 'Ready.' },
+  ] });
+  assert.ok(row && row.type === 'message');
+  const history = replyTrace(row, start + 10_000);
+  assert.equal(history.hasEngineEventTiming, true);
+  assert.equal(history.modelTime, late.modelTime);
+  assert.equal(history.total, late.total);
+  assert.deepEqual(history.steps.map(step => [step.id, step.started, step.ended]),
+    late.steps.map(step => [step.id, step.started, step.ended]));
+  assert.equal(history.steps[1].inProgress, undefined);
+});
+
+test('engine timing copy describes inference in both supported languages', () => {
+  assert.equal(createI18n('zh-CN').t('projectAgent.trace.engineEventTiming'), '模型分段按引擎事件与工具间隙推导');
+  assert.equal(createI18n('en-US').t('projectAgent.trace.engineEventTiming'), 'Model spans derived from engine events and tool gaps');
+});
+
+test('a terminal failure with zero recorded steps has no inline trace', () => {
+  const failed = normalizeBotMessage({
+    id: 'host-error', kind: 'system_card', role: 'assistant',
+    cards: [{ kind: 'agent_unavailable', cardId: 'host-error-card' }],
+    meta: { traceSummary: { steps: 0, failures: 1, totalDurationMs: 0 } },
+  })!;
+  assert.equal(traceFooter(reply(failed)), undefined);
+});
+
+test('ACP denied steps use shared safe diagnostics and hide arbitrary input and output previews', () => {
+  const denial = {
+    denialReasonCode: 'protected_payload_denied', deniedTool: 'file_edit', deniedToolName: 'write_file',
+    deniedTargetCategory: 'credential_payload', deniedTargetSummary: 'docs/guide.md',
+  } as const;
+  const raw = {
+    ok: false, status: 'denied', denial, error: '/tmp/from-error.md',
+  };
+  const [saved] = replyTrace({
+    type: 'message', message: plain, processRounds: [{ text: '', toolCalls: [{
+      name: '/tmp/private.md', toolCallId: 'edit', input: { path: '/tmp/private.md', diff: 'not displayable' },
+      result: raw, durationMs: 22, trace: { verb: 'ignored', status: 'failed', errorCode: denial.denialReasonCode },
+    }] }],
+  }, start).steps;
+  const [live] = replyTrace({
+    type: 'activity', activity: { ...active, segments: [{
+      kind: 'tool', id: 'edit', name: '/tmp/private.md', status: 'error', durationMs: 22,
+      input: { text: '/tmp/private.md', truncated: false, redacted: false },
+      result: { text: JSON.stringify(raw), truncated: false, redacted: false },
+    }] },
+  }, start).steps;
+  for (const step of [saved, live]) {
+    assert.equal(step?.name, 'write_file');
+    assert.equal(step?.status, 'failed');
+    assert.equal(step?.duration, 22);
+    assert.deepEqual(step?.denial, denial);
+    assert.equal(step?.details?.targetSummary, 'docs/guide.md');
+    assert.equal(step?.details?.errorCode, undefined);
+    assert.equal(step?.input, undefined);
+    assert.equal(step?.output, undefined);
+    assert.doesNotMatch(JSON.stringify(step), /\/tmp\/|not displayable/);
+  }
+});
+
+test('traceFilterState hides the filter bar without sub-filters and falls back stale selections to all', () => {
+  const read: TraceStep = { id: 'tool:read', kind: 'tool', name: 'read_file', text: '', status: 'done', details: { verb: 'read' } };
+  const edit: TraceStep = { id: 'tool:edit', kind: 'tool', name: 'edit_file', text: '', status: 'done', details: { verb: 'edit' } };
+  const modelSpan: TraceStep = { id: 'model:0', kind: 'model', name: 'model', text: '' };
+  const failedEdit: TraceStep = { id: 'tool:fail', kind: 'tool', name: 'edit_file', text: '', status: 'failed', failed: true, details: { verb: 'edit' } };
+  const command: TraceStep = { id: 'tool:bash', kind: 'tool', name: 'bash', text: '', status: 'done', details: { verb: 'bash' } };
+  const thought: TraceStep = { id: 'model:thought', kind: 'thought', name: 'model', text: '核对步骤' };
+
+  assert.deepEqual(traceFilterState([], 'all'), { total: 0, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([], 'failure'), { total: 0, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([modelSpan], 'thought'), { total: 0, options: [], effectiveFilter: 'all' });
+
+  assert.deepEqual(traceFilterState([read, edit], 'all'), { total: 2, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([read, edit], 'failure'), { total: 2, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([read, edit], 'command'), { total: 2, options: [], effectiveFilter: 'all' });
+  assert.deepEqual(traceFilterState([read, edit], 'thought'), { total: 2, options: [], effectiveFilter: 'all' });
+
+  assert.deepEqual(traceFilterState([read, failedEdit], 'failure'), {
+    total: 2,
+    options: [{ filter: 'all', count: 2 }, { filter: 'failure', count: 1 }],
+    effectiveFilter: 'failure',
+  });
+  assert.deepEqual(traceFilterState([read, command], 'command'), {
+    total: 2,
+    options: [{ filter: 'all', count: 2 }, { filter: 'command', count: 1 }],
+    effectiveFilter: 'command',
+  });
+  assert.deepEqual(traceFilterState([read, thought], 'thought'), {
+    total: 2,
+    options: [{ filter: 'all', count: 2 }, { filter: 'thought', count: 1 }],
+    effectiveFilter: 'thought',
+  });
+
+  // Stale selected sub-filter falls back to all when another sub-filter remains or disappears.
+  assert.deepEqual(traceFilterState([read, command], 'failure'), {
+    total: 2,
+    options: [{ filter: 'all', count: 2 }, { filter: 'command', count: 1 }],
+    effectiveFilter: 'all',
+  });
+  assert.deepEqual(traceFilterState([read, failedEdit, command, thought], 'command'), {
+    total: 4,
+    options: [
+      { filter: 'all', count: 4 },
+      { filter: 'failure', count: 1 },
+      { filter: 'command', count: 1 },
+      { filter: 'thought', count: 1 },
+    ],
+    effectiveFilter: 'command',
+  });
 });

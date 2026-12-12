@@ -1,1 +1,1 @@
-export { emitToolArgProgress } from '@peer-agent/runtime-node';
+export { emitToolArgProgress } from '../host-runtime/index.mjs';

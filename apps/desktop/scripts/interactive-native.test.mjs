@@ -32,7 +32,7 @@ test('native resource window uses actual preload, authorized IPC, domain state a
     import{app,BrowserWindow,ipcMain}from'electron';
     import { setupElectronFixtureWindows } from ${JSON.stringify(electronTestWindowModule.href)};
     import{validateDraft}from${JSON.stringify(pathToFileURL(require.resolve('@peer-agent/interactive-content')).href)};
-    import{createInteractiveResultStore,createInteractiveStateStore}from${JSON.stringify(href('packages/runtime-node/dist/interactive-results-public.js'))};
+    import{createInteractiveResultStore,createInteractiveStateStore}from${JSON.stringify(href('apps/desktop/electron/main/host-runtime/interactive-results.mjs'))};
     import{createDesktopInteractiveApplication}from${JSON.stringify(href('apps/desktop/electron/main/interactive-results/application-service.mjs'))};
     import{createResourceWindowController}from${JSON.stringify(href('apps/desktop/electron/main/resource-window-controller.mjs'))};
     import{createTrustedWindowRegistry}from${JSON.stringify(href('apps/desktop/electron/main/ipc/trusted-window-registry.mjs'))};

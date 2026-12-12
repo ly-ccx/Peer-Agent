@@ -1,23 +1,9 @@
 import { memo, type MouseEventHandler } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { PeerIcon } from '../../ui/icons';
-import { ExecutorIcon, executorDisplayName } from '../ExecutorIcon';
 import type { DrawerSession } from '../state/drawerState';
 import { formatDrawerSessionStatus, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed } from '../state/drawerState';
 import { canCancelTask } from '../state/botWorkState';
-import { summarizeActiveSessions, type SidebarTaskEntry } from '../state/botNavigationState';
-import type { TouchBarTrayMode } from './TouchBarTray';
-
-export interface BotChatTouchBarProps {
-  readonly kind: 'bot';
-  readonly activeTasks: readonly SidebarTaskEntry[];
-  readonly historyTotal: number;
-  readonly trayMode: TouchBarTrayMode;
-  readonly i18n: I18nRuntime;
-  readonly activeTriggerRef: React.RefObject<HTMLButtonElement | null>;
-  readonly historyTriggerRef: React.RefObject<HTMLButtonElement | null>;
-  readonly onToggleTray: (mode: Exclude<TouchBarTrayMode, null>) => void;
-}
 
 export interface TaskWorkspaceTouchBarProps {
   readonly kind: 'task';
@@ -32,52 +18,10 @@ export interface TaskWorkspaceTouchBarProps {
   readonly onRerunDraft?: () => void;
 }
 
-export type ComposerTouchBarProps = BotChatTouchBarProps | TaskWorkspaceTouchBarProps;
+export type ComposerTouchBarProps = TaskWorkspaceTouchBarProps;
 
 export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTouchBarProps) {
   const isZh = props.i18n.locale.startsWith('zh');
-
-  if (props.kind === 'bot') {
-    const summary = summarizeActiveSessions(props.activeTasks, props.i18n);
-    if (summary.total === 0) return null;
-    const summaryText = [isZh ? `${summary.total} 个任务` : `${summary.total} ${summary.total === 1 ? 'task' : 'tasks'}`, ...summary.segments].join(' · ');
-
-    return (
-      <div className="bot-touchbar-strip bot-touchbar-summary" role="toolbar" aria-label={isZh ? '机器人快捷操作' : 'Bot Touch Bar'}>
-        <div className="bot-tb-left">
-          <button
-            ref={props.activeTriggerRef}
-            type="button"
-            className={`bot-tb-status${props.trayMode === 'active' ? ' is-open' : ''}`}
-            title={summaryText}
-            aria-expanded={props.trayMode === 'active'}
-            onClick={() => props.onToggleTray('active')}
-          >
-            <span className="bot-tb-glyph" data-tone={summary.leadTone}>
-                <ExecutorIcon size={13} title={executorDisplayName('peer', isZh)} />
-            </span>
-            <span className="bot-tb-status-text">{summaryText}</span>
-            <PeerIcon name={props.trayMode === 'active' ? 'chevronDown' : 'chevronUp'} size={12} />
-          </button>
-        </div>
-        <div className="bot-tb-right">
-          <button
-            ref={props.historyTriggerRef}
-            type="button"
-            className={`bot-tb-chip${props.trayMode === 'history' ? ' is-open' : ''}`}
-            aria-expanded={props.trayMode === 'history'}
-            onClick={() => props.onToggleTray('history')}
-          >
-            <PeerIcon name="historyLog" size={13} />
-            <span>{isZh ? '历史任务' : 'History'}</span>
-            {props.historyTotal > 0 ? <span className="bot-tb-count">{props.historyTotal}</span> : null}
-            <PeerIcon name={props.trayMode === 'history' ? 'chevronDown' : 'chevronUp'} size={12} />
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   const { session, hasPendingApproval, i18n } = props;
   const followUp = session.followUp;
   const ended = followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused', 'failed'].includes(session.status);

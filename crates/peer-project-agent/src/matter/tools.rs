@@ -2,13 +2,25 @@ use super::*;
 use crate::{SessionSupervisor, provider::TurnExecutionState};
 use peer_protocol::memory::MemoryRef;
 
-pub(crate) const CAPABILITIES: [&str; 6] = [
+pub(crate) const CANCEL_CAPABILITY: &str = "local.matter.matter_cancel";
+pub(crate) const FORCE_CLEANUP_REVIEW: &str =
+    "Force-delete the managed worktree and discard its uncommitted changes.";
+
+pub(crate) const CAPABILITIES: [&str; 14] = [
     "local.matter.create_matter",
     "local.matter.update_matter",
     "local.matter.comment_matter",
     "local.matter.dispatch_matter_run",
     "local.matter.list_matters",
     "local.matter.read_matter",
+    "local.matter.cancel_empty_draft_matter",
+    "local.matter.matter_dispatch",
+    "local.matter.matter_read",
+    "local.matter.matter_post",
+    "local.matter.matter_submit",
+    "local.matter.matter_resolve",
+    "local.matter.handoff_run",
+    CANCEL_CAPABILITY,
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -86,7 +98,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
     let definitions = [
         (
             "create_matter",
-            "Create the dossier for new work requiring verified delivery, multiple turns, or delegation. Reuse the existing Matter for the same goal. For a direct-work dossier, continue in its own thread. Ordinary short replies, lookups and short direct work stay in main chat.",
+            "Create the dossier for new work requiring verified delivery, multiple turns, or delegation. Reuse an active Matter with the same title and goal, or the same source message and title; the host returns that Matter with deduplicated set. For a direct-work dossier, continue in its own thread. Ordinary short replies, lookups and short direct work stay in main chat.",
             json!({"brief":brief}),
             &["brief"][..],
         ),
@@ -135,10 +147,64 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
             json!({"matterId":text}),
             &["matterId"],
         ),
+        (
+            "cancel_empty_draft_matter",
+            "Cancel a pending Matter that has never started: no Runs, no pending decision, and no external claim. A Matter that has started, is waiting, needs the user, or has an external effect still requires the user to cancel it.",
+            json!({"matterId":text,"reason":text}),
+            &["matterId", "reason"],
+        ),
+        (
+            "matter_dispatch",
+            "Open one Matter, publish spec.md, and start one Run. Same operationId and same request replay the original matterId and runId. Read spec.md by path; do not paste it back.",
+            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":{"type":"string","description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."}}),
+            &["operationId", "title", "goal", "doneMeans", "specBody"],
+        ),
+        (
+            "matter_read",
+            "Read lifecycle, waiting owner, artifact pointers and incremental matter events. Use includeSpec or includeReport for artifact text and pass specNextOffset or reportNextOffset as specOffset or reportOffset to continue.",
+            json!({"matterId":text,"afterSeq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},"includeSpec":{"type":"boolean"},"includeReport":{"type":"boolean"},"specOffset":{"type":"integer","minimum":0},"reportOffset":{"type":"integer","minimum":0}}),
+            &["matterId"],
+        ),
+        (
+            "matter_post",
+            "Append progress, question, reply, needs_you, or revision_request. Questions wake the parent. A reply or revision continues the same Run.",
+            json!({"matterId":text,"operationId":text,"kind":{"enum":["progress","question","reply","needs_you","revision_request"]},"body":text,"expectedRevision":revision,"detailMarkdown":text,"blocking":{"type":"boolean"},"replyTo":text,"mustFix":{"type":"array","items":text},"options":{"type":"array","items":text,"maxItems":8},"recommended":text}),
+            &["matterId", "operationId", "kind", "body"],
+        ),
+        (
+            "matter_submit",
+            "Publish report.md and let the host collect diff.json. A late submit after cancel or done is archived and does not reopen the Matter.",
+            json!({"matterId":text,"operationId":text,"shortSummary":text,"reportBody":text,"runId":text,"openRisks":{"type":"array","items":text}}),
+            &["matterId", "operationId", "shortSummary"],
+        ),
+        (
+            "matter_resolve",
+            "Accept the current Matter candidate through its verified completion criteria, or cancel the Matter. Acceptance does not merge branches.",
+            json!({"matterId":text,"operationId":text,"expectedRevision":revision,"outcome":{"enum":["done","cancelled"]},"summary":text,"cleanupWorktree":{"type":"boolean"},"runId":text,"followUpEpoch":{"type":"integer","minimum":0},"briefRevision":revision,"resultRevision":text,"evidenceRefs":{"type":"array","items":text},"verifiedCriteria":{"type":"array","items":{"type":"object","properties":{"criterionId":text,"status":{"enum":["met","waived"]},"summary":text,"evidenceRefs":{"type":"array","items":text},"waiverReceiptRef":text},"required":["criterionId","status","summary"]}}}),
+            &[
+                "matterId",
+                "operationId",
+                "expectedRevision",
+                "outcome",
+                "summary",
+            ],
+        ),
+        (
+            "matter_handoff_run",
+            "After the previous process tree has stopped, start the next Run and publish a pointer pack for spec.md, report.md, diff.json and run-brief.md.",
+            json!({"matterId":text,"operationId":text,"brief":text,"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
+            &["matterId", "operationId", "brief"],
+        ),
+        (
+            "matter_cancel",
+            "Stop the active Run or cancel the Matter. Request cleanup to retire its managed worktree.",
+            json!({"matterId":text,"operationId":text,"reason":{"type":"string","maxLength":2000},"scope":{"enum":["matter","run_only"]},"expectedRevision":revision,"cleanupWorktree":{"type":"boolean"},"force":{"type":"boolean","default":false,"description":"When cleanupWorktree is true, force-remove a dirty managed worktree and discard uncommitted changes inside it. Only pass true after explicit user confirmation."}}),
+            &["matterId", "operationId", "reason"],
+        ),
     ];
     definitions.into_iter().zip(CAPABILITIES).map(|((name, description, properties, required), id)| {
         (name.to_owned(), json!({
-            "capabilityId":id, "displayName":name, "description":description, "sideEffectLevel":"L1",
+            "capabilityId":id, "displayName":name, "description":description, "sideEffectLevel":if id == CANCEL_CAPABILITY {"L2"} else {"L1"},
             "modeScopes":["project_agent"],
             "inputSchema":{"type":"object","additionalProperties":false,"properties":properties,"required":required},
         }))
@@ -154,7 +220,31 @@ impl MatterService {
         call_id: &str,
         args: &Value,
     ) -> Result<Value> {
+        self.execute_operation(supervisor, state, capability, call_id, args, None)
+    }
+
+    fn execute_operation(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut TurnExecutionState,
+        capability: &str,
+        call_id: &str,
+        args: &Value,
+        control_key: Option<&str>,
+    ) -> Result<Value> {
         let string = |name| args[name].as_str().ok_or_else(invalid);
+        if matches!(
+            capability,
+            "local.matter.matter_dispatch"
+                | "local.matter.matter_read"
+                | "local.matter.matter_post"
+                | "local.matter.matter_submit"
+                | "local.matter.matter_resolve"
+                | "local.matter.handoff_run"
+                | CANCEL_CAPABILITY
+        ) {
+            return self.execute_live(supervisor, state, capability, args);
+        }
         match capability {
             "local.matter.list_matters" => {
                 return Ok(json!({"ok":true,"items":self.safe_catalog(&state.workspace_id)?}));
@@ -175,21 +265,50 @@ impl MatterService {
             .as_deref()
             .ok_or(MatterError::Rejected("CURRENT_SOURCE_REQUIRED"))?;
         self.admits_memory(&authorization.memory_refs)?;
-        let operation_id = format!(
-            "turn:{}",
-            crate::sha256_hex(format!("{}:{source}:{call_id}", state.turn_id).as_bytes())
-        );
+        let operation_id = if let Some(key) = control_key {
+            format!(
+                "control:{}",
+                crate::sha256_json(&json!([workspace, source, key]))
+            )
+        } else {
+            format!(
+                "turn:{}",
+                crate::sha256_hex(format!("{}:{source}:{call_id}", state.turn_id).as_bytes())
+            )
+        };
         let op = Operation {
             scope: &workspace,
             id: &operation_id,
             actor: Actor::MainBot(source),
             memory_refs: &authorization.memory_refs,
         };
+        if capability == "local.matter.cancel_empty_draft_matter" {
+            let commit = self.cancel_empty_draft(&op, string("matterId")?, string("reason")?)?;
+            state.matter_changes.push(commit.receipt.clone());
+            return Ok(commit.receipt);
+        }
         let result = if capability == "local.matter.create_matter" {
             if authorization.allow_untracked_dispatch {
                 return Err(MatterError::Rejected("EXPLICIT_WITHOUT_MATTER"));
             }
-            if !authorization.can_create || authorization.target.is_some() {
+            let brief: Brief = parse(args["brief"].clone())?;
+            if let Some((target_id, _)) = authorization.target.clone() {
+                if let Some(existing) = self.matching_open_matter(
+                    &workspace,
+                    &brief,
+                    source,
+                    authorization.group_origin.as_ref(),
+                )? && existing["matterId"].as_str() == Some(target_id.as_str())
+                {
+                    let receipt = duplicate_receipt(&existing);
+                    let revision = receipt["revision"].as_u64().ok_or_else(invalid)?;
+                    state.matter.target = Some((target_id, revision));
+                    state.matter_changes.push(receipt.clone());
+                    return Ok(receipt);
+                }
+                return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+            }
+            if !authorization.can_create {
                 return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
             }
             let origin = authorization
@@ -207,7 +326,7 @@ impl MatterService {
             {
                 return Err(MatterError::Rejected("GROUP_ORIGIN_UNAVAILABLE"));
             }
-            self.create_with_origin(&op, parse(args["brief"].clone())?, origin, group_origin)?
+            self.create_with_origin(&op, brief, origin, group_origin)?
         } else {
             let id = string("matterId")?;
             let revision = args["revision"].as_u64().ok_or_else(invalid)?;
@@ -270,5 +389,91 @@ impl MatterService {
         state.matter.target = Some((id, revision));
         state.matter_changes.push(result.receipt.clone());
         Ok(result.receipt)
+    }
+
+    fn execute_live(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut TurnExecutionState,
+        capability: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        let turn = super::primitives::LiveDispatch {
+            scope: &state.workspace_id,
+            workspace: &state.workspace_path,
+            conversation_id: &state.conversation_id,
+            anchors: &state.current_input_anchors,
+            holds_lease: state.holds_lease,
+        };
+        let value = match capability {
+            "local.matter.matter_dispatch" => self.dispatch_supervised(supervisor, &turn, args)?,
+            "local.matter.handoff_run" => self.handoff_supervised(supervisor, &turn, args)?,
+            "local.matter.matter_post" => {
+                let value = self.matter_post(&state.workspace_id, args, "parent_bot")?;
+                if let Some(session) = self.deliver_run_message(
+                    supervisor,
+                    &state.workspace_id,
+                    value["matterId"].as_str().ok_or_else(invalid)?,
+                    value["eventId"].as_str().ok_or_else(invalid)?,
+                    state.holds_lease,
+                )? {
+                    state.messaged_session_ids.push(session);
+                }
+                value
+            }
+            CANCEL_CAPABILITY => {
+                self.cancel_supervised(supervisor, &state.workspace_id, state.holds_lease, args)?
+            }
+            "local.matter.matter_resolve" => self.resolve_supervised(
+                supervisor,
+                &state.workspace_id,
+                state.holds_lease,
+                &state.conversation_id,
+                args,
+            )?,
+            "local.matter.matter_read" | "local.matter.matter_submit" => {
+                self.execute_primitive(&state.workspace_id, capability, args)?
+            }
+            _ => return Err(invalid()),
+        };
+        if matches!(
+            capability,
+            "local.matter.matter_dispatch" | "local.matter.handoff_run"
+        ) && let Some(run) = value["runId"].as_str()
+        {
+            state.spawned_session_ids.push(run.to_owned());
+        }
+        if let (Some(id), Some(revision)) = (value["matterId"].as_str(), value["revision"].as_u64())
+        {
+            state.matter.target = Some((id.to_owned(), revision));
+            state.matter_changes.push(value.clone());
+        }
+        Ok(value)
+    }
+}
+
+impl MatterService {
+    pub(crate) fn control_create(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut TurnExecutionState,
+        args: &Value,
+    ) -> Result<Value> {
+        let mut brief = args["brief"].clone();
+        let done = brief
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .remove("done_means")
+            .ok_or_else(invalid)?;
+        brief["doneMeans"] = done;
+        let key = args["operation_id"].as_str().ok_or_else(invalid)?;
+        self.execute_operation(
+            supervisor,
+            state,
+            "local.matter.create_matter",
+            key,
+            &json!({"brief":brief}),
+            Some(key),
+        )
     }
 }

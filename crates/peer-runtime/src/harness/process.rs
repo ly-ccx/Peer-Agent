@@ -53,7 +53,24 @@ fn managed_environment() -> Vec<(String, String)> {
     env
 }
 
+// Bind the observer to this launch future, never to a numeric PID. A dropped
+// guard or a failed tree stop is deliberately not proof of a process exit.
+type ExitObserver = Box<dyn FnOnce(bool) + Send + Sync>;
+tokio::task_local! {
+    static PROCESS_STARTED: Box<dyn Fn() -> ExitObserver + Send + Sync>;
+}
+impl super::ExternalLaunchResources {
+    pub fn run_observed<T>(
+        self,
+        started: impl Fn() -> ExitObserver + Send + Sync + 'static,
+        future: impl std::future::Future<Output = T>,
+    ) -> impl std::future::Future<Output = T> {
+        PROCESS_STARTED.scope(Box::new(started), self.run(future))
+    }
+}
+
 pub(super) struct ManagedCli {
+    observer: Option<ExitObserver>,
     child: Box<dyn ChildWrapper>,
     #[cfg(unix)]
     input: tokio::net::UnixStream,
@@ -65,7 +82,8 @@ pub(super) struct ManagedCli {
     #[cfg(unix)]
     pid: u32,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    marker: String,
+    marker: tree::Marker,
+    observation: Option<(WorkerProcesses, usize)>,
     stopped: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     stop_budget: Duration,
@@ -125,18 +143,19 @@ impl ManagedCli {
         }
     }
 
+    /// Isolate unbound and gateway probes. BYOS uses the same HOME as an ACP turn.
     pub(super) async fn spawn_acp(
         launch: &ResolvedLaunch,
         args: &[&str],
         cwd: &Path,
-        probe: bool,
+        isolated: bool,
         policy: Option<&peer_protocol::runtime_manifest::RuntimeAcpPolicy>,
     ) -> io::Result<Self> {
         Self::start(
             launch,
             args,
             cwd,
-            probe.then_some(cwd),
+            isolated.then_some(cwd),
             false,
             CliEnvironment::Acp(policy),
         )
@@ -267,7 +286,13 @@ impl ManagedCli {
             if let CliEnvironment::Acp(Some(policy)) = environment {
                 c.envs(&policy.environment);
             }
-            if let Some((name, path)) = &launch.config_override {
+            if matches!(environment, CliEnvironment::Acp(_)) {
+                for (key, value) in super::installer::managed_marker_env(&launch.program) {
+                    c.env(key, value);
+                }
+            }
+            // Version/schema captures must never inherit an account override.
+            if !capture_exit && let Some((name, path)) = &launch.config_override {
                 c.env(name, path);
             }
             if probe_home.is_some()
@@ -317,6 +342,15 @@ impl ManagedCli {
             if let CliEnvironment::Extra(items) = environment {
                 c.envs(items.iter().copied());
             }
+            // The bearer is restricted to this run. Managed CLI children must
+            // fail closed when an engine has no mount.
+            c.env("PEER_AGENT_HOME", cwd.join(".peer-managed-unavailable"));
+            if let Some((endpoint, token)) = super::launch_resources::control_endpoint()
+                .zip(super::launch_resources::control_bearer())
+            {
+                c.env("PEER_CONTROL_MCP_ENDPOINT", endpoint)
+                    .env(super::launch_resources::CONTROL_TOKEN_ENV, token);
+            }
             c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
         });
         cmd.wrap(KillOnDrop);
@@ -324,6 +358,8 @@ impl ManagedCli {
         cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
         #[cfg(windows)]
         cmd.wrap(process_wrap::tokio::JobObject);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let marker = tree::Marker::before_spawn(&marker).await;
         let mut child = cmd.spawn()?;
         let output = BufReader::new(
             child
@@ -354,6 +390,8 @@ impl ManagedCli {
             .take()
             .ok_or_else(|| io::Error::other("missing stdin"))?;
         Ok(Self {
+            observer: PROCESS_STARTED.try_with(|started| started()).ok(),
+            observation: child.id().and_then(WorkerProcesses::register),
             child,
             input,
             output,
@@ -392,11 +430,30 @@ impl ManagedCli {
     }
 
     pub(super) async fn send(&mut self, value: &serde_json::Value) -> io::Result<()> {
+        self.send_bounded(value, 1024 * 1024).await
+    }
+
+    pub(super) async fn send_with_limit(
+        &mut self,
+        value: &serde_json::Value,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        tokio::time::timeout(timeout, self.send_bounded(value, max_bytes))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "runtime request timed out"))?
+    }
+
+    async fn send_bounded(
+        &mut self,
+        value: &serde_json::Value,
+        max_bytes: usize,
+    ) -> io::Result<()> {
         if value["method"] == "model/list" {
             self.probing_catalog = PROBE_CATALOG_TIMEOUT.try_with(|_| ()).is_ok();
         }
         let mut bytes = serde_json::to_vec(value)?;
-        if bytes.len() > 1024 * 1024 {
+        if bytes.len() > max_bytes {
             return Err(io::Error::other("oversize runtime request"));
         }
         bytes.push(b'\n');
@@ -411,7 +468,10 @@ impl ManagedCli {
     }
     pub(super) async fn line(&mut self, limit: usize) -> io::Result<Vec<u8>> {
         if self.partial.len() > limit {
-            return Err(io::Error::other("oversize runtime frame"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize runtime frame",
+            ));
         }
         let mut pending = PendingCatalogIo(self.probing_catalog);
         let read = (&mut self.output)
@@ -420,7 +480,13 @@ impl ManagedCli {
             .await;
         pending.0 = false;
         read?;
-        if self.partial.len() > limit || self.partial.pop() != Some(b'\n') {
+        if self.partial.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize runtime frame",
+            ));
+        }
+        if self.partial.pop() != Some(b'\n') {
             return Err(io::Error::other("incomplete runtime frame"));
         }
         Ok(std::mem::take(&mut self.partial))
@@ -534,18 +600,235 @@ impl ManagedCli {
             .await
             .map_err(|_| io::Error::other("runtime tree not stopped"))??;
         }
+        if let Some((owner, index)) = &self.observation
+            && let Ok(mut roots) = owner.0.lock()
+            && let Some(root) = roots.get_mut(*index)
+        {
+            // Windows wait alone proves only the leader exited.
+            root.reaped = cfg!(any(target_os = "linux", target_os = "macos"));
+        }
         self.stopped = true;
+        if let Some(observer) = self.observer.take() {
+            observer(true);
+        }
         Ok(())
     }
 }
 
 impl Drop for ManagedCli {
     fn drop(&mut self) {
+        if let Some(observer) = self.observer.take() {
+            observer(false);
+        }
         if !self.stopped {
             #[cfg(unix)]
             drop(self.child.stdin().take());
             #[cfg(not(unix))]
             let _ = self.child.start_kill();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn adr160_managed_launch_only_reports_confirmed_exit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let launch = super::cli_resolve::fixture_launch(Path::new("/bin/cat"));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let workers = WorkerProcesses::default();
+    let mut cli = PROCESS_STARTED
+        .scope(
+            Box::new(move || {
+                let tx = tx.clone();
+                Box::new(move |confirmed| {
+                    tx.send(confirmed).unwrap();
+                })
+            }),
+            workers.observe(ManagedCli::spawn(&launch, &[], &path, &path)),
+        )
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    cli.stop().await.unwrap();
+    cli.stop().await.unwrap();
+    drop(cli);
+    assert_eq!(rx.recv().await, Some(true));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert_eq!(workers.receipt().unwrap().len(), 1);
+    assert_eq!(rx.recv().await, None);
+}
+
+// Installed by the supervisor for one attempt only. An observer owns no OS
+// handles and cannot signal a PID. Only ManagedCli::stop can publish proof.
+#[derive(Clone, Default)]
+pub struct WorkerProcesses(std::sync::Arc<std::sync::Mutex<Vec<ManagedRoot>>>);
+struct ManagedRoot {
+    pid: u32,
+    start: Option<u64>,
+    reaped: bool,
+}
+tokio::task_local! {static WORKER_PROCESSES: WorkerProcesses;}
+impl WorkerProcesses {
+    pub async fn observe<T>(&self, future: impl Future<Output = T>) -> T {
+        WORKER_PROCESSES.scope(self.clone(), future).await
+    }
+    fn register(pid: u32) -> Option<(Self, usize)> {
+        WORKER_PROCESSES
+            .try_with(|observer| {
+                let mut roots = observer.0.lock().ok()?;
+                let index = roots.len();
+                roots.push(ManagedRoot {
+                    pid,
+                    start: worker_process_identity(pid).map(|i| i.0),
+                    reaped: false,
+                });
+                Some((observer.clone(), index))
+            })
+            .ok()
+            .flatten()
+    }
+    pub fn receipt(&self) -> Option<Vec<(u32, u64)>> {
+        let roots = self.0.lock().ok()?;
+        if roots.is_empty() {
+            return None;
+        }
+        roots
+            .iter()
+            .map(|r| {
+                if r.reaped {
+                    Some((r.pid, r.start?))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    pub fn members(&self) -> Option<Vec<(u32, u64)>> {
+        let roots = self.0.lock().ok()?;
+        let mut members = std::collections::BTreeMap::new();
+        for root in roots.iter().filter(|r| !r.reaped) {
+            let start = root.start?;
+            if worker_process_identity(root.pid)?.0 != start {
+                return None;
+            }
+            members.insert(root.pid, start);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            tree::collect_members(root.pid, &mut members)?;
+            if worker_process_identity(root.pid)?.0 != start {
+                return None;
+            }
+        }
+        Some(members.into_iter().collect())
+    }
+}
+
+/// OS creation identity and parent PID. No process arguments or environment.
+pub fn worker_process_identity(pid: u32) -> Option<(u64, u32)> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let info = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid as i32, 1).ok()?;
+        (info.pbi_pid == pid && info.pbi_status != libc::SZOMB).then_some((
+            info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+            info.pbi_ppid,
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(") ")?.1.split_ascii_whitespace();
+        if matches!(fields.next()?, "Z" | "X") {
+            return None;
+        }
+        let parent = fields.next()?.parse().ok()?;
+        Some((fields.nth(17)?.parse().ok()?, parent))
+    }
+    #[cfg(windows)]
+    {
+        match peer_store::windows_live_process_start(pid) {
+            peer_store::WindowsProcessStart::Present(created) => Some((created, 0)),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    None
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[tokio::test]
+async fn adr160_reaping_requires_the_same_managed_handle() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("worker");
+    fs::write(
+        &script,
+        "#!/bin/sh\n/bin/sleep 60 &\nprintf '%s\\n' \"$!\"\nwait\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let observation = WorkerProcesses::default();
+    let mut cli = observation
+        .observe(ManagedCli::spawn(
+            &super::cli_resolve::fixture_launch(&script),
+            &[],
+            home.path(),
+            home.path(),
+        ))
+        .await
+        .unwrap();
+    let child = String::from_utf8(cli.line(100).await.unwrap())
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    assert!(observation.receipt().is_none());
+    let pid = cli.pid();
+    let start = worker_process_identity(pid).unwrap().0;
+    assert!(
+        observation
+            .members()
+            .unwrap()
+            .iter()
+            .any(|(p, _)| *p == child)
+    );
+    observation.0.lock().unwrap()[0].start = Some(start + 1);
+    assert!(observation.members().is_none());
+    observation.0.lock().unwrap()[0].start = Some(start);
+    cli.stop().await.unwrap();
+    assert_eq!(observation.receipt(), Some(vec![(pid, start)]));
+    assert!(observation.members().unwrap().is_empty());
+    assert!(WorkerProcesses::default().receipt().is_none());
+}
+
+#[cfg(all(
+    feature = "test-fixtures",
+    any(target_os = "macos", target_os = "linux")
+))]
+impl WorkerProcesses {
+    /// Exercise the real guardian, cancellation and reap path without an engine
+    /// account, user configuration or a caller-selected executable.
+    pub async fn fixture_worker(
+        &self,
+        root: &Path,
+        ready: tokio::sync::oneshot::Sender<()>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> io::Result<()> {
+        let launch = ResolvedLaunch {
+            program: "/bin/sleep".into(),
+            effective_path: "/usr/bin:/bin".into(),
+            config_override: None,
+        };
+        let mut child = self
+            .observe(ManagedCli::spawn(&launch, &["30"], root, root))
+            .await?;
+        let _ = ready.send(());
+        cancel.cancelled().await;
+        // The fixture exercises the supervisor's 1200 ms stop window, including
+        // both process snapshots and a real wait on the guardian. The adapter
+        // deadline has its own tests on ManagedCli::stop.
+        child.stop_with_budget(Duration::from_millis(1000)).await
     }
 }

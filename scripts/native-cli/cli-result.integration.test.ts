@@ -3,9 +3,9 @@ import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { interactiveArtifactRef } from '../../packages/protocol/dist/index.js';
-import { createBotProfileStore } from '../../packages/runtime-node/dist/project-agent-public.js';
+import { createBotProfileStore } from '../../apps/desktop/electron/main/host-runtime/project-agent.mjs';
 import { createInteractiveResultStore, createInteractiveRetention, createInteractiveStateStore, INTERACTIVE_RETENTION_SOURCES,
-  readLocalInteractiveText, runInteractiveValidation } from '../../packages/runtime-node/dist/interactive-results-public.js';
+  readLocalInteractiveText, runInteractiveValidation } from '../../apps/desktop/electron/main/host-runtime/interactive-results.mjs';
 
 const nativeResult = path.resolve(process.env.PEER_TEST_NATIVE_RESULT_BINARY ?? 'target/release/peer-native');
 async function withPublication(check: (fixture: Awaited<ReturnType<typeof publication>>) => void | Promise<void>, fallback?: string, program?: string) {

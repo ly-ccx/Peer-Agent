@@ -1,33 +1,49 @@
 //! ACP votes use the same staged provider/Grant/settlement mechanism as Codex.
-//! Only a complete file proposal enters the host approval surface.
-use super::{AcpEvent, AcpPermission, GenericAcpClientDriver};
+//! Full local access may allow a legal tool directly. Confirm stages a real
+//! approval. Read-only never reaches the host for a write or a command.
+use super::{
+    AcpDeniedTargetCategory, AcpEvent, AcpPermission, AcpPermissionDenial, GenericAcpClientDriver,
+};
 use crate::{
     CancellationToken,
+    control_mcp::ControlTool,
     conversation_host::DirectTurnToolExecutor,
     harness::{
-        AcpPermissions, RuntimePermissionDecision, RuntimeToolAccess,
-        codex_approval::{ACP_FILE_ALIAS, CodexApprovalBridge},
-        permissions::protected_runtime_path,
+        AcpPermissions, RuntimePermissionDecision, RuntimePermissionTranslator, RuntimeToolAccess,
+        codex_approval::{ACP_ACCESS_ALIAS, ACP_FILE_ALIAS, CodexApprovalBridge, command_cwd},
+        permissions::{command_accesses_protected_resource, protected_runtime_path},
         runtime_file_target,
     },
     model::ModelToolCall,
     providers::{CapabilityProvider, EffectOutcome},
 };
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Clone)]
-pub struct AcpApprovalBridge(CodexApprovalBridge);
+pub struct AcpApprovalBridge {
+    core: CodexApprovalBridge,
+    worker: bool,
+}
 
 impl Default for AcpApprovalBridge {
     fn default() -> Self {
-        Self(CodexApprovalBridge::for_acp())
+        Self {
+            core: CodexApprovalBridge::for_acp(),
+            worker: false,
+        }
     }
 }
 
 impl AcpApprovalBridge {
     pub(in crate::harness) fn worker() -> Self {
-        Self(CodexApprovalBridge::for_acp_worker())
+        Self {
+            core: CodexApprovalBridge::for_acp_worker(),
+            worker: true,
+        }
     }
 
     pub fn capabilities() -> [String; 1] {
@@ -35,7 +51,7 @@ impl AcpApprovalBridge {
     }
 
     pub fn provider(&self) -> Box<dyn CapabilityProvider> {
-        Box::new(self.0.clone())
+        Box::new(self.core.clone())
     }
 
     pub async fn review(
@@ -46,17 +62,50 @@ impl AcpApprovalBridge {
         permissions: AcpPermissions,
         cancel: &CancellationToken,
     ) -> Result<Vec<AcpEvent>, &'static str> {
-        let Some((id, item)) = proposal(&driver.cwd, &request, permissions) else {
-            driver.resolve_permission(false, false).await?;
-            return Ok(vec![]);
+        let mut events = Vec::new();
+        self.review_observed(driver, host, request, permissions, cancel, &mut |event| {
+            events.push(event)
+        })
+        .await?;
+        Ok(events)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn review_observed(
+        &self,
+        driver: &mut GenericAcpClientDriver,
+        host: &mut DirectTurnToolExecutor<'_>,
+        request: AcpPermission,
+        permissions: AcpPermissions,
+        cancel: &CancellationToken,
+        observe: &mut (dyn FnMut(AcpEvent) + Send),
+    ) -> Result<(), &'static str> {
+        let (id, item, alias) = match admit_acp_tool_scoped(
+            &driver.cwd,
+            &request,
+            permissions,
+            driver.control_schema_dir(),
+            self.worker,
+        ) {
+            AcpAdmission::Deny(denial) => {
+                driver.resolve_permission(false, false).await?;
+                let id = super::safe_id(&request.tool["toolCallId"]);
+                observe(AcpEvent::PermissionDenied { id, denial });
+                return Ok(());
+            }
+            AcpAdmission::Allow => {
+                driver.resolve_permission(true, false).await?;
+                return Ok(());
+            }
+            AcpAdmission::Ask { id, item, alias } => (id, item, alias),
         };
         let projection = host.projection_guard().map_err(|err| err.0)?;
-        let (mut admission, outcome) = self.0.stage(item.clone())?;
+        let (mut admission, outcome) = self.core.stage(item.clone())?;
         let effect = host.execute_with_id(
             // ACP tool IDs only have uniqueness within a session.
             format!("acp-{}", uuid::Uuid::new_v4()),
             ModelToolCall {
-                name: ACP_FILE_ALIAS.into(),
+                name: alias.into(),
                 arguments: item,
                 native_chat: None,
             },
@@ -76,21 +125,35 @@ impl AcpApprovalBridge {
                 result = &mut effect => {
                     finished = true;
                     driver.resolve_permission(false, false).await?;
-                    return result.map(|_| vec![]).map_err(|err| err.0);
+                    if result.as_ref().is_ok_and(|tool| tool.result["status"] == "denied")
+                        || result.as_ref().is_err_and(|err| err.0 == "permission_denied")
+                    {
+                        let (class, _) = classify(&request.tool);
+                        observe(AcpEvent::PermissionDenied {
+                            id: super::safe_id(&request.tool["toolCallId"]),
+                            denial: permission_denial(&driver.cwd, &request.tool, &class, "approval_denied"),
+                        });
+                    }
+                    return result.map(|_| ()).map_err(|err| err.0);
                 }
                 admitted = &mut admission => {
-                    if admitted.is_err() || cancel.is_cancelled() || projection.check().is_err()
-                        || proposal(&driver.cwd, &request, permissions).is_none()
+                    if admitted.is_err()
+                        || cancel.is_cancelled()
+                        || projection.check().is_err()
+                        || matches!(
+                            admit_acp_tool_scoped(&driver.cwd, &request, permissions, driver.control_schema_dir(), self.worker),
+                            AcpAdmission::Deny(_)
+                        )
                     {
                         driver.resolve_permission(false, false).await?;
                         let _ = outcome.send(EffectOutcome::not_dispatched("runtime_authority_changed"));
-                        return Ok(vec![]);
+                        return Ok(());
                     }
                 }
             }
             allowed = true;
             driver.resolve_permission(true, false).await?;
-            let mut intervening = Vec::new();
+            let mut intervening = 0;
             loop {
                 let event = tokio::select! {
                     biased;
@@ -124,20 +187,23 @@ impl AcpApprovalBridge {
                             EffectOutcome::failed("runtime_acp_tool_failed")
                         };
                         let _ = outcome.send(result);
-                        intervening.push(event);
-                        return Ok(intervening);
+                        observe(event);
+                        return Ok(());
                     }
                     AcpEvent::Completed { .. } => return Err("runtime_attempt_effect_unknown"),
                     AcpEvent::Permission(_) => driver.resolve_permission(false, false).await?,
-                    _ if intervening.len() >= 32 => return Err("runtime_approval_interleaved"),
-                    _ => intervening.push(event),
+                    _ if intervening >= 32 => return Err("runtime_approval_interleaved"),
+                    _ => {
+                        intervening += 1;
+                        observe(event);
+                    }
                 }
             }
         };
         let mut result = tokio::time::timeout(Duration::from_secs(300), decision)
             .await
             .unwrap_or(Err("runtime_approval_expired"));
-        self.0.clear();
+        self.core.clear();
         let stop = result.is_err();
         if stop || !allowed && !finished {
             cancel.cancel();
@@ -160,12 +226,904 @@ impl AcpApprovalBridge {
     }
 }
 
+enum AcpClass {
+    Read,
+    Search,
+    Think,
+    Edit,
+    Delete,
+    Move,
+    Execute,
+    Fetch,
+    Mcp,
+    Other,
+}
+
+#[derive(Debug)]
+enum AcpAdmission {
+    Allow,
+    Deny(AcpPermissionDenial),
+    Ask {
+        id: String,
+        item: Value,
+        alias: &'static str,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocationScope {
+    InWorkspace,
+    OutsideWorkspace,
+    Blocked,
+}
+
+#[cfg(test)]
+fn admit_acp_tool(
+    workspace: &Path,
+    request: &AcpPermission,
+    permissions: AcpPermissions,
+) -> AcpAdmission {
+    admit_acp_tool_scoped(workspace, request, permissions, None, false)
+}
+
+fn admit_acp_tool_scoped(
+    workspace: &Path,
+    request: &AcpPermission,
+    permissions: AcpPermissions,
+    schema_dir: Option<&ControlSchemaDirectory>,
+    worker: bool,
+) -> AcpAdmission {
+    let tool = &request.tool;
+    let (class, mcp_read) = classify(tool);
+    let deny = |reason| AcpAdmission::Deny(permission_denial(workspace, tool, &class, reason));
+    let deny_by_mode = || {
+        deny(
+            if permissions.translator() == RuntimePermissionTranslator::ReadOnly {
+                "read_only_tool_denied"
+            } else {
+                "runtime_policy_denied"
+            },
+        )
+    };
+    if payload_secret(tool) {
+        return deny("protected_payload_denied");
+    }
+    if let Some(command) = tool["rawInput"]["command"]
+        .as_str()
+        .or(tool["rawInput"]["cmd"].as_str())
+        && (command_accesses_protected_resource(command)
+            || command.to_ascii_lowercase().contains(".gemini"))
+    {
+        return deny("protected_command_denied");
+    }
+    if let Some(schema_dir) = schema_dir
+        && is_control_schema_read(workspace, tool, schema_dir, |name| {
+            crate::harness::launch_resources::allows_control_tool(&format!(
+                "mcp__peer_control__{name}"
+            ))
+        })
+    {
+        return AcpAdmission::Allow;
+    }
+    if let Some(control_tool) = classify_peer_control_tool(tool) {
+        if control_tool.is_read_only() {
+            return AcpAdmission::Allow;
+        }
+        return match permissions.translator() {
+            RuntimePermissionTranslator::ReadOnly => deny_by_mode(),
+            // Peer Control write/dispatch tools are enforced and approved once
+            // inside Peer Core's DirectTurnToolExecutor (avoiding double prompts
+            // while keeping Ask / AutoWorkspace / FullAccess identical across
+            // ACP, Codex, and Claude Code).
+            RuntimePermissionTranslator::Ask
+            | RuntimePermissionTranslator::AutoWorkspace
+            | RuntimePermissionTranslator::FullAccess => AcpAdmission::Allow,
+        };
+    }
+    let in_workspace = match inspect_locations(workspace, tool, &class) {
+        LocationScope::Blocked => {
+            let managed_write = matches!(class, AcpClass::Edit | AcpClass::Delete | AcpClass::Move)
+                && tool["locations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|location| location["path"].as_str().is_some_and(managed_worktree_path));
+            return deny(if managed_write {
+                "managed_worktree_write_denied"
+            } else {
+                "protected_tool_target_denied"
+            });
+        }
+        LocationScope::InWorkspace => true,
+        LocationScope::OutsideWorkspace => false,
+    };
+    if worker
+        && matches!(class, AcpClass::Edit | AcpClass::Move | AcpClass::Delete)
+        && (!in_workspace || file_targets(tool, true).next().is_none())
+    {
+        return deny("runtime_policy_denied");
+    }
+    let id = super::safe_id(&tool["toolCallId"]).unwrap_or_else(|| "acp-tool".into());
+    if class_is_edit(&class)
+        && in_workspace
+        && let Some((proposal_id, item)) = proposal(workspace, request, permissions)
+    {
+        return match vote(permissions.translator(), &class, mcp_read, in_workspace) {
+            Vote::Deny => deny_by_mode(),
+            Vote::Allow => AcpAdmission::Allow,
+            Vote::Ask => AcpAdmission::Ask {
+                id: proposal_id,
+                item,
+                alias: ACP_FILE_ALIAS,
+            },
+        };
+    }
+    match vote(permissions.translator(), &class, mcp_read, in_workspace) {
+        Vote::Deny => deny_by_mode(),
+        Vote::Allow => AcpAdmission::Allow,
+        Vote::Ask => AcpAdmission::Ask {
+            id: id.clone(),
+            item: prompt_item(workspace, &id, tool, &class),
+            alias: ACP_ACCESS_ALIAS,
+        },
+    }
+}
+
+// The only projection of rejected request data into conversation diagnostics.
+fn permission_denial(
+    workspace: &Path,
+    tool: &Value,
+    class: &AcpClass,
+    denial_reason_code: &'static str,
+) -> AcpPermissionDenial {
+    use AcpDeniedTargetCategory::*;
+    let denied_tool = match class {
+        AcpClass::Edit => "file_edit",
+        AcpClass::Delete => "file_delete",
+        AcpClass::Move => "file_move",
+        AcpClass::Read => "file_read",
+        AcpClass::Search => "search",
+        AcpClass::Execute => "command",
+        AcpClass::Mcp => "mcp",
+        AcpClass::Fetch => "fetch",
+        _ => "external_tool",
+    };
+    let denied_tool_name = [
+        &tool["rawInput"]["toolName"],
+        &tool["rawInput"]["name"],
+        &tool["name"],
+        &tool["title"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find(|value| {
+        !value.is_empty()
+            && value.len() <= 48
+            && value.bytes().any(|byte| byte.is_ascii_alphabetic())
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
+            && !crate::manifest::contains_secret(value)
+            && !crate::manifest::contains_high_confidence_secret(value)
+    })
+    .map(str::to_owned);
+
+    let locations = tool["locations"].as_array().into_iter().flatten();
+    let git_metadata = locations.clone().any(|location| {
+        location["path"].as_str().is_some_and(|path| {
+            let path = workspace.join(path);
+            has_git_component(&path)
+                || path
+                    .canonicalize()
+                    .is_ok_and(|path| has_git_component(&path))
+        })
+    });
+    let denied_target_summary = if matches!(
+        class,
+        AcpClass::Read | AcpClass::Edit | AcpClass::Delete | AcpClass::Move
+    ) && !matches!(
+        denial_reason_code,
+        "protected_tool_target_denied" | "managed_worktree_write_denied"
+    ) {
+        denied_workspace_file(workspace, tool)
+    } else {
+        None
+    };
+    let denied_target_category = match denial_reason_code {
+        "managed_worktree_write_denied" => ManagedWorktree,
+        "protected_tool_target_denied" if git_metadata => GitMetadata,
+        "protected_tool_target_denied" => ProtectedPath,
+        "protected_payload_denied" => CredentialPayload,
+        "protected_command_denied" => CommandPolicy,
+        _ if denied_target_summary.is_some() => WorkspaceFile,
+        _ if inspect_locations(workspace, tool, class) == LocationScope::OutsideWorkspace => {
+            OutsideWorkspace
+        }
+        _ => RuntimePolicy,
+    };
+    AcpPermissionDenial {
+        denial_reason_code,
+        denied_tool,
+        denied_tool_name,
+        denied_target_category: Some(denied_target_category),
+        denied_target_summary,
+    }
+}
+
+fn has_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
+fn denied_workspace_file(workspace: &Path, tool: &Value) -> Option<String> {
+    let workspace = workspace.canonicalize().ok()?;
+    let mut paths = tool["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(
+            tool["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "diff"),
+        )
+        .map(|block| block["path"].as_str())
+        .chain(
+            [
+                "path",
+                "file",
+                "file_path",
+                "filePath",
+                "target_file",
+                "Path",
+            ]
+            .into_iter()
+            .filter_map(|key| tool["rawInput"].get(key))
+            .map(Value::as_str),
+        );
+    let checked = |path: Option<&str>| {
+        let path = path?;
+        if path.contains(['\r', '\n', '\0']) || crate::manifest::contains_secret(path) {
+            return None;
+        }
+        let raw = Path::new(path);
+        let joined = workspace.join(raw);
+        if protected_acp_path(joined.strip_prefix(&workspace).ok()?) {
+            return None;
+        }
+        let target = runtime_file_target(&workspace, raw)?;
+        let relative = target.strip_prefix(&workspace).ok()?;
+        let normalized = relative.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
+        (normalized.len() <= 160
+            && !protected_acp_path(relative)
+            && normalized
+                .chars()
+                .all(|c| c.is_alphanumeric() || " /._-".contains(c))
+            && !crate::manifest::contains_high_confidence_secret(&normalized))
+        .then_some(normalized)
+    };
+    let target = checked(paths.next()?)?;
+    paths
+        .all(|path| checked(path).as_ref() == Some(&target))
+        .then_some(target)
+}
+
+fn managed_worktree_path(path: &str) -> bool {
+    let mut components = Path::new(path).components().peekable();
+    while let Some(component) = components.next() {
+        if component
+            .as_os_str()
+            .eq_ignore_ascii_case(std::ffi::OsStr::new(".peer-agent"))
+            && components
+                .next_if(|part| {
+                    part.as_os_str()
+                        .eq_ignore_ascii_case(std::ffi::OsStr::new("goal-plans"))
+                })
+                .is_some()
+            && components
+                .next_if(|part| {
+                    part.as_os_str()
+                        .eq_ignore_ascii_case(std::ffi::OsStr::new("worktrees"))
+                })
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn class_is_edit(class: &AcpClass) -> bool {
+    matches!(class, AcpClass::Edit)
+}
+
+enum Vote {
+    Allow,
+    Deny,
+    Ask,
+}
+
+fn vote(
+    policy: RuntimePermissionTranslator,
+    class: &AcpClass,
+    mcp_read: bool,
+    in_workspace: bool,
+) -> Vote {
+    let read = matches!(class, AcpClass::Read | AcpClass::Search | AcpClass::Think)
+        || matches!(class, AcpClass::Mcp) && mcp_read;
+    match policy {
+        RuntimePermissionTranslator::ReadOnly => {
+            if in_workspace && read {
+                Vote::Allow
+            } else {
+                Vote::Deny
+            }
+        }
+        RuntimePermissionTranslator::FullAccess => Vote::Allow,
+        RuntimePermissionTranslator::AutoWorkspace => {
+            if in_workspace && (read || matches!(class, AcpClass::Edit)) {
+                Vote::Allow
+            } else {
+                Vote::Ask
+            }
+        }
+        RuntimePermissionTranslator::Ask => {
+            if in_workspace && read {
+                Vote::Allow
+            } else {
+                Vote::Ask
+            }
+        }
+    }
+}
+
+const NON_MCP_RAW_INPUT_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "diff",
+    "edits",
+    "file_path",
+    "target_file",
+    "url",
+];
+
+fn is_peer_control_server(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower == "peer_control" {
+        return true;
+    }
+    lower.strip_prefix("peer_control_").is_some_and(|suffix| {
+        (1..=32).contains(&suffix.len()) && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
+fn match_explicit_peer_control_token(token: &str) -> Option<ControlTool> {
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(bare) = token.strip_prefix("mcp__peer_control__") {
+        return ControlTool::from_wire_name(bare);
+    }
+    for sep in ['/', ':'] {
+        if let Some((prefix, bare)) = token.split_once(sep)
+            && is_peer_control_server(prefix)
+        {
+            return ControlTool::from_wire_name(bare);
+        }
+    }
+    if let Some(rest) = token.strip_prefix("peer_control_") {
+        if let Some(tool) = ControlTool::from_wire_name(rest) {
+            return Some(tool);
+        }
+        if let Some((hex, bare)) = rest.split_once('_')
+            && (1..=32).contains(&hex.len())
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return ControlTool::from_wire_name(bare);
+        }
+    }
+    None
+}
+
+fn extract_peer_control_tool(candidate: &str, server_matched: bool) -> Option<ControlTool> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if server_matched {
+        if lower.chars().any(char::is_whitespace) {
+            return None;
+        }
+        return match_explicit_peer_control_token(&lower)
+            .or_else(|| ControlTool::from_wire_name(&lower));
+    }
+    let stripped = ["mcp:", "mcp ", "tool ", "call "]
+        .into_iter()
+        .find_map(|prefix| lower.strip_prefix(prefix).map(str::trim_start))
+        .unwrap_or(lower.as_str());
+    match_explicit_peer_control_token(stripped)
+}
+
+fn classify_peer_control_tool(tool: &Value) -> Option<ControlTool> {
+    let kind = tool["kind"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !kind.is_empty() && !matches!(kind.as_str(), "mcp" | "other") {
+        return None;
+    }
+    if tool["locations"]
+        .as_array()
+        .is_some_and(|locations| !locations.is_empty())
+    {
+        return None;
+    }
+    let server = tool["rawInput"]["serverName"].as_str().unwrap_or("");
+    let server_matched = is_peer_control_server(server);
+    if !server_matched
+        && tool["rawInput"].as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .any(|key| NON_MCP_RAW_INPUT_KEYS.contains(&key.as_str()))
+        })
+    {
+        return None;
+    }
+    let raw_name = tool["rawInput"]["toolName"].as_str().unwrap_or("").trim();
+    if !raw_name.is_empty() {
+        return extract_peer_control_tool(raw_name, server_matched);
+    }
+    let title = tool["title"].as_str().unwrap_or("").trim();
+    extract_peer_control_tool(title, server_matched)
+}
+
+fn classify(tool: &Value) -> (AcpClass, bool) {
+    let kind = tool["kind"].as_str().unwrap_or("");
+    let title = tool["title"].as_str().unwrap_or("");
+    let raw_name = tool["rawInput"]["toolName"].as_str().unwrap_or("");
+    let server = tool["rawInput"]["serverName"].as_str().unwrap_or("");
+    let explicit_non_mcp = matches!(
+        kind,
+        "read" | "search" | "think" | "edit" | "delete" | "move" | "execute" | "fetch"
+    );
+    let mcp = kind == "mcp"
+        || (!explicit_non_mcp
+            && (!server.is_empty() || title.contains('/') || raw_name.contains('/')));
+    if mcp {
+        let name = if !raw_name.is_empty() {
+            raw_name
+        } else {
+            title
+        };
+        return (AcpClass::Mcp, looks_like_read(name));
+    }
+    let class = match kind {
+        "read" => AcpClass::Read,
+        "search" => AcpClass::Search,
+        "think" => AcpClass::Think,
+        "edit" => AcpClass::Edit,
+        "delete" => AcpClass::Delete,
+        "move" => AcpClass::Move,
+        "execute" => AcpClass::Execute,
+        "fetch" => AcpClass::Fetch,
+        _ => classify_text(&format!("{kind} {title} {raw_name}")),
+    };
+    (class, false)
+}
+
+fn classify_text(text: &str) -> AcpClass {
+    let text = text.to_ascii_lowercase();
+    if text.contains("run_command") || text.contains("shell") || text.contains("execute") {
+        AcpClass::Execute
+    } else if text.contains("delete") {
+        AcpClass::Delete
+    } else if text.contains("move") || text.contains("rename") {
+        AcpClass::Move
+    } else if text.contains("edit") || text.contains("write") {
+        AcpClass::Edit
+    } else if text.contains("fetch") || text.contains("http") {
+        AcpClass::Fetch
+    } else if text.contains("search")
+        || text.contains("grep")
+        || text.contains("glob")
+        || text.contains("list_dir")
+        || text.contains("list_files")
+        || text.contains("find_by_name")
+        || text.contains("find_files")
+    {
+        AcpClass::Search
+    } else if text.contains("think") {
+        AcpClass::Think
+    } else if text.contains("read") {
+        AcpClass::Read
+    } else {
+        AcpClass::Other
+    }
+}
+
+fn looks_like_read(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let tool = name.rsplit(['/', ':']).next().unwrap_or(&name);
+    ["read", "list", "get", "search", "status", "show"]
+        .iter()
+        .any(|word| tool.contains(word))
+}
+
+fn is_env_template_name(lower_name: &str) -> bool {
+    matches!(lower_name, ".env.example" | ".env.sample" | ".env.template")
+}
+
+fn protected_acp_component(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if is_env_template_name(&lower) {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        ".git"
+            | ".claude"
+            | ".peer-agent"
+            | ".gemini"
+            | ".ssh"
+            | "credentials"
+            | "credentials.json"
+            | "credentials.vault.json"
+            | ".git-credentials"
+            | ".netrc"
+            | ".aws"
+            | "id_rsa"
+    ) || lower.starts_with(".env")
+        || lower.starts_with("id_rsa.")
+}
+
+fn protected_acp_path(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(name) => {
+            let text = name.to_string_lossy();
+            let lower = text.to_ascii_lowercase();
+            if is_env_template_name(&lower) {
+                return false;
+            }
+            protected_acp_component(&text) || protected_runtime_path(Path::new(name))
+        }
+        _ => false,
+    })
+}
+
+pub(super) struct ControlSchemaDirectory {
+    home: PathBuf,
+    directory: PathBuf,
+}
+
+/// Take the schema location from the host launch configuration, never an ACP frame.
+pub(super) fn antigravity_schema_dir(args: &[&str]) -> Option<ControlSchemaDirectory> {
+    let home = std::env::home_dir()?.canonicalize().ok()?;
+    let mut gemini = ".gemini";
+    let mut data = "antigravity-cli";
+    let mut cli = "";
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        let target = match flag {
+            "--gemini-dir" | "--gemini_dir" => &mut gemini,
+            "--app-data-dir" | "--app_data_dir" => &mut data,
+            "--cli_dir_name" => &mut cli,
+            _ => continue,
+        };
+        *target = inline.or_else(|| args.next())?;
+    }
+    let safe = |p: &Path| p.components().all(|c| !matches!(c, Component::ParentDir));
+    let configured = home.join(gemini).join(data).join(cli);
+    let supported = home.join(".gemini");
+    let app_support = home.join("Library/Application Support");
+    if !safe(&configured)
+        || (!configured.starts_with(&supported) && !configured.starts_with(&app_support))
+        || configured == supported
+        || configured == app_support
+        || protected_runtime_path(&configured)
+    {
+        return None;
+    }
+    Some(ControlSchemaDirectory {
+        home,
+        directory: configured.join("mcp/peer_control"),
+    })
+}
+
+fn is_control_schema_read(
+    workspace: &Path,
+    tool: &Value,
+    schema_dir: &ControlSchemaDirectory,
+    projected: impl Fn(&str) -> bool,
+) -> bool {
+    if tool["kind"] != "read" || !tool["content"].as_array().is_none_or(Vec::is_empty) {
+        return false;
+    }
+    let raw = &tool["rawInput"];
+    if !raw.is_null()
+        && !raw.as_object().is_some_and(|args| {
+            args.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "Path"
+                        | "path"
+                        | "file_path"
+                        | "StartLine"
+                        | "EndLine"
+                        | "start_line"
+                        | "end_line"
+                        | "toolName"
+                        | "name"
+                )
+            }) && ["toolName", "name"]
+                .into_iter()
+                .all(|key| args.get(key).is_none_or(|value| value == "read_file"))
+        })
+    {
+        return false;
+    }
+    let Ok(root) = schema_dir.directory.canonicalize() else {
+        return false;
+    };
+    if root != schema_dir.directory || !root.is_dir() {
+        return false;
+    }
+    let locations = tool["locations"].as_array().into_iter().flatten();
+    let targets = locations.map(|location| &location["path"]).chain(
+        ["Path", "path", "file_path"]
+            .into_iter()
+            .filter_map(|key| raw.get(key)),
+    );
+    let mut first = None;
+    for value in targets {
+        let Some(path) = value
+            .as_str()
+            .filter(|path| !path.is_empty() && !path.contains(['\r', '\n', '\0']))
+        else {
+            return false;
+        };
+        let joined = if let Some(home_relative) = path.strip_prefix("~/") {
+            schema_dir.home.join(home_relative)
+        } else {
+            workspace.join(path)
+        };
+        let Ok(target) = joined.canonicalize() else {
+            return false;
+        };
+        let Some(name) = target.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        if target.parent() != Some(root.as_path())
+            || joined.file_name() != target.file_name()
+            || first.as_ref().is_some_and(|prior| *prior != target)
+            || !(name == "instructions.md" || name.strip_suffix(".json").is_some_and(&projected))
+            || !std::fs::symlink_metadata(&joined).is_ok_and(|meta| {
+                if !meta.is_file() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 {
+                        return false;
+                    }
+                }
+                true
+            })
+        {
+            return false;
+        }
+        first = Some(target);
+    }
+    first.is_some()
+}
+
+fn file_targets(tool: &Value, include_raw: bool) -> impl Iterator<Item = &Value> {
+    tool["locations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|location| &location["path"])
+        .chain(
+            [
+                "path",
+                "Path",
+                "file_path",
+                "filePath",
+                "TargetFile",
+                "target_file",
+                "destination",
+                "source",
+            ]
+            .into_iter()
+            .filter(move |_| include_raw)
+            .filter_map(|key| tool["rawInput"].get(key)),
+        )
+}
+
+fn inspect_locations(workspace: &Path, tool: &Value, class: &AcpClass) -> LocationScope {
+    let target_kind = matches!(
+        class,
+        AcpClass::Read | AcpClass::Search | AcpClass::Edit | AcpClass::Delete | AcpClass::Move
+    );
+    let canonical_workspace: PathBuf = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut outside = false;
+    for value in file_targets(tool, target_kind) {
+        let Some(path) = value.as_str() else {
+            return LocationScope::Blocked;
+        };
+        match inspect_location(&canonical_workspace, path, class) {
+            LocationScope::Blocked => return LocationScope::Blocked,
+            LocationScope::OutsideWorkspace => outside = true,
+            LocationScope::InWorkspace => {}
+        }
+    }
+    if outside {
+        LocationScope::OutsideWorkspace
+    } else {
+        LocationScope::InWorkspace
+    }
+}
+
+fn inspect_location(canonical_workspace: &Path, raw_str: &str, class: &AcpClass) -> LocationScope {
+    if raw_str.is_empty() || raw_str.contains(['\r', '\n', '\0']) {
+        return LocationScope::Blocked;
+    }
+    let raw = Path::new(raw_str);
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return LocationScope::Blocked;
+    }
+    let joined = canonical_workspace.join(raw);
+    if let Ok(raw_rel) = joined.strip_prefix(canonical_workspace) {
+        if protected_acp_path(raw_rel) {
+            return LocationScope::Blocked;
+        }
+    } else if protected_acp_path(&joined) {
+        return LocationScope::Blocked;
+    }
+    let write_mutation = matches!(class, AcpClass::Edit | AcpClass::Delete | AcpClass::Move);
+    match joined.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {
+            if matches!(class, AcpClass::Edit) {
+                return LocationScope::Blocked;
+            }
+            let Ok(canonical) = joined.canonicalize() else {
+                return LocationScope::Blocked;
+            };
+            classify_resolved_path(canonical_workspace, &canonical, write_mutation)
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if matches!(class, AcpClass::Edit) {
+                return LocationScope::Blocked;
+            }
+            let Ok(canonical) = joined.canonicalize() else {
+                return LocationScope::Blocked;
+            };
+            if canonical.is_dir() && write_mutation {
+                return LocationScope::Blocked;
+            }
+            classify_resolved_path(canonical_workspace, &canonical, write_mutation)
+        }
+        Ok(meta) if meta.is_file() => {
+            if matches!(class, AcpClass::Edit) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() != 1 {
+                        return LocationScope::Blocked;
+                    }
+                }
+            }
+            let Ok(canonical) = joined.canonicalize() else {
+                return LocationScope::Blocked;
+            };
+            classify_resolved_path(canonical_workspace, &canonical, write_mutation)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut cursor = joined.as_path();
+            let mut tail = Vec::new();
+            while !cursor.exists() {
+                let Some(name) = cursor.file_name() else {
+                    return LocationScope::Blocked;
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    return LocationScope::Blocked;
+                };
+                cursor = parent;
+            }
+            let Ok(mut resolved) = cursor.canonicalize() else {
+                return LocationScope::Blocked;
+            };
+            for segment in tail.into_iter().rev() {
+                resolved.push(segment);
+            }
+            classify_resolved_path(canonical_workspace, &resolved, write_mutation)
+        }
+        _ => LocationScope::Blocked,
+    }
+}
+
+fn classify_resolved_path(
+    canonical_workspace: &Path,
+    resolved: &Path,
+    write_mutation: bool,
+) -> LocationScope {
+    if let Ok(relative) = resolved.strip_prefix(canonical_workspace) {
+        if write_mutation && relative.as_os_str().is_empty() {
+            return LocationScope::Blocked;
+        }
+        if protected_acp_path(relative) {
+            return LocationScope::Blocked;
+        }
+        LocationScope::InWorkspace
+    } else if protected_acp_path(resolved) {
+        LocationScope::Blocked
+    } else {
+        LocationScope::OutsideWorkspace
+    }
+}
+
+fn payload_secret(tool: &Value) -> bool {
+    let mut texts = Vec::new();
+    for key in ["command", "cmd", "path", "Path", "file_path", "url"] {
+        if let Some(text) = tool["rawInput"][key].as_str() {
+            texts.push(text);
+        }
+    }
+    if let Some(blocks) = tool["content"].as_array() {
+        for block in blocks {
+            for key in ["path", "newText"] {
+                if let Some(text) = block[key].as_str() {
+                    texts.push(text);
+                }
+            }
+        }
+    }
+    texts
+        .iter()
+        .any(|text| crate::manifest::contains_high_confidence_secret(text))
+}
+
+fn prompt_item(workspace: &Path, id: &str, tool: &Value, class: &AcpClass) -> Value {
+    let title = tool["title"].as_str().unwrap_or(id);
+    if matches!(class, AcpClass::Execute) {
+        let command = tool["rawInput"]["command"]
+            .as_str()
+            .or(tool["rawInput"]["cmd"].as_str())
+            .unwrap_or(title);
+        if let Ok(cwd) = workspace.canonicalize()
+            && let Some(cwd) = cwd.to_str()
+        {
+            let item =
+                json!({"type":"acpCommand","id":id,"cwd":cwd,"command":command,"title":title});
+            if command_cwd(workspace, &item).is_some() {
+                return item;
+            }
+        }
+    }
+    let permission = match class {
+        AcpClass::Read | AcpClass::Search | AcpClass::Think => "read",
+        AcpClass::Mcp => "mcp",
+        AcpClass::Fetch => "fetch",
+        _ => "external",
+    };
+    json!({"type":"acpAccess","permission":permission,"id":id,"title":title})
+}
+
 fn proposal(
     workspace: &Path,
     request: &AcpPermission,
     permissions: AcpPermissions,
 ) -> Option<(String, Value)> {
-    if request.allowed_once.is_none() || request.tool["kind"] != "edit" {
+    if request.tool["kind"] != "edit" {
         return None;
     }
     let id = super::safe_id(&request.tool["toolCallId"])?;
@@ -185,7 +1143,10 @@ fn proposal(
     if [Some(path), Some(new_text), old_text]
         .into_iter()
         .flatten()
-        .any(crate::manifest::contains_secret)
+        .any(|text| {
+            crate::manifest::contains_secret(text)
+                || crate::manifest::contains_high_confidence_secret(text)
+        })
         || new_text.len() + old_text.map_or(0, str::len) > 8 * 1024
     {
         return None;
@@ -193,11 +1154,8 @@ fn proposal(
     let target = runtime_file_target(workspace, Path::new(path))?;
     let relative = target.strip_prefix(workspace).ok()?;
     if relative.as_os_str().is_empty()
-        || permissions.decide(
-            RuntimeToolAccess::Write,
-            true,
-            protected_runtime_path(relative),
-        ) == RuntimePermissionDecision::Deny
+        || permissions.decide(RuntimeToolAccess::Write, true, protected_acp_path(relative))
+            == RuntimePermissionDecision::Deny
     {
         return None;
     }
@@ -220,6 +1178,194 @@ mod tests {
     use crate::harness::RuntimePermissionTranslator;
 
     #[test]
+    fn managed_worktree_denial_exposes_only_policy_reason_and_tool_kind() {
+        let (_dir, workspace) = workspace();
+        let protected = workspace
+            .parent()
+            .unwrap()
+            .join(".peer-agent/goal-plans/worktrees/fixture/marker");
+        let request = permission(
+            json!({
+                "toolCallId": "edit-1", "kind": "edit",
+                "title": format!("File {}", protected.display()),
+                "locations": [{"path": protected}],
+                "rawInput": {"text": "private fixture text"}
+            }),
+            &["allow_once", "reject_once"],
+        );
+        let AcpAdmission::Deny(denial) = admit_acp_tool(
+            &workspace,
+            &request,
+            RuntimePermissionTranslator::FullAccess.generic_acp(),
+        ) else {
+            panic!("managed worktree writes must be denied");
+        };
+        assert_eq!(
+            serde_json::to_value(denial).unwrap(),
+            json!({
+                "denialReasonCode": "managed_worktree_write_denied",
+                "deniedTool": "file_edit",
+                "deniedTargetCategory": "managed_worktree"
+            })
+        );
+    }
+
+    #[test]
+    fn full_access_allows_documentation_and_removal_of_old_credentials() {
+        let (_dir, workspace) = workspace();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+        let target = workspace.join("architecture.md");
+        let old = "sk-proj-a1b2c3d4e5f6g7h8";
+        std::fs::write(&target, old).unwrap();
+        let prose = "Bearer Scope; token: string; api_key: Option<String>; password = req.body";
+        for old_text in [None, Some(old)] {
+            let request = permission(
+                json!({
+                    "toolCallId": "doc", "kind": "edit", "title": "Writing architecture.md",
+                    "rawInput": {"toolName": "write_file"},
+                    "locations": [{"path": target}],
+                    "content": [{"type": "diff", "path": target, "oldText": old_text, "newText": prose}]
+                }),
+                &["allow_once", "reject_once"],
+            );
+            assert!(matches!(
+                admit_acp_tool(&workspace, &request, full),
+                AcpAdmission::Allow
+            ));
+        }
+    }
+
+    #[test]
+    fn credential_writes_only_project_the_safe_tool_and_workspace_relative_target() {
+        let (_dir, workspace) = workspace();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+        let target = workspace.join("architecture.md");
+        for value in [
+            "sk-proj-a1b2c3d4e5f6g7h8",
+            "ghp_a1b2c3d4e5f6g7h8",
+            "AKIA1234567890ABCDEF",
+            "eyJhbGciOiJI.alGciOiJI0F.zfgH0jK7lXy",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "Bearer 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c",
+        ] {
+            let request = permission(
+                json!({
+                    "toolCallId": "doc", "kind": "edit", "title": "Writing architecture.md",
+                    "rawInput": {"toolName": "write_file"},
+                    "locations": [{"path": target}],
+                    "content": [{"type": "diff", "path": target, "newText": value}]
+                }),
+                &["allow_once", "reject_once"],
+            );
+            let AcpAdmission::Deny(denial) = admit_acp_tool(&workspace, &request, full) else {
+                panic!("credential write must be denied");
+            };
+            assert_eq!(
+                serde_json::to_value(denial).unwrap(),
+                json!({
+                    "denialReasonCode": "protected_payload_denied",
+                    "deniedTool": "file_edit",
+                    "deniedToolName": "write_file",
+                    "deniedTargetCategory": "credential_payload",
+                    "deniedTargetSummary": "architecture.md"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn denied_targets_disclose_neither_protected_paths_nor_mismatched_locations() {
+        let (dir, workspace) = workspace();
+        let readonly = RuntimePermissionTranslator::ReadOnly.generic_acp();
+        for (target, diff_path, category) in [
+            (workspace.join(".git/config"), None, "git_metadata"),
+            (workspace.join(".env"), None, "protected_path"),
+            (dir.path().join("outside.md"), None, "outside_workspace"),
+            (
+                workspace.join("notes.md"),
+                Some(workspace.join("different.md")),
+                "runtime_policy",
+            ),
+        ] {
+            let content = diff_path.map(|path| json!([{"type":"diff","path":path}]));
+            let request = permission(
+                json!({
+                    "toolCallId": "edit", "kind": "edit", "title": target,
+                    "rawInput": {"toolName": "write_file extra-arguments"},
+                    "locations": [{"path": target}],
+                    "content": content
+                }),
+                &["allow_once", "reject_once"],
+            );
+            let AcpAdmission::Deny(denial) = admit_acp_tool(&workspace, &request, readonly) else {
+                panic!("readonly edit must be denied");
+            };
+            let denial = serde_json::to_value(denial).unwrap();
+            assert_eq!(denial["deniedTargetCategory"], category);
+            assert!(!denial.to_string().contains(target.to_str().unwrap()));
+            assert!(denial.get("deniedTargetSummary").is_none());
+            assert!(denial.get("deniedToolName").is_none());
+        }
+    }
+
+    #[test]
+    fn searches_for_credential_terms_are_allowed_and_protected_commands_still_denied() {
+        let (_dir, workspace) = workspace();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+        let request = |command| {
+            permission(
+                json!({"toolCallId": "cmd", "kind": "execute", "rawInput": {"command": command, "toolName": "run_command"}}),
+                &["allow_once", "reject_once"],
+            )
+        };
+        for command in [
+            "grep 'Bearer ' docs",
+            "grep 'api_key:' src/",
+            "cargo test credentials",
+            "grep credentials src/",
+            "ls crates/peer-cli/src/credentials",
+        ] {
+            assert!(
+                matches!(
+                    admit_acp_tool(&workspace, &request(command), full),
+                    AcpAdmission::Allow
+                ),
+                "expected development command to be allowed: {command}"
+            );
+        }
+        for (command, reason) in [
+            ("cat .git/config", "protected_command_denied"),
+            ("cat .env", "protected_command_denied"),
+            ("cat ~/.ssh/config", "protected_command_denied"),
+            ("cat ~/.aws/config", "protected_command_denied"),
+            ("cat ~/.aws/credentials", "protected_command_denied"),
+            ("cat credentials.json", "protected_command_denied"),
+            ("cat .claude/settings.json", "protected_command_denied"),
+            (
+                "cat ~/.peer-agent/goal-plans/worktrees/plan/README.md",
+                "protected_command_denied",
+            ),
+            (
+                "export OPENAI_API_KEY=sk-proj-a1b2c3d4e5f6g7h8",
+                "protected_payload_denied",
+            ),
+            (
+                "curl -H 'Authorization: Bearer 9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c' https://example.invalid",
+                "protected_payload_denied",
+            ),
+        ] {
+            let AcpAdmission::Deny(denial) = admit_acp_tool(&workspace, &request(command), full)
+            else {
+                panic!("protected command must be denied");
+            };
+            assert_eq!(denial.denial_reason_code, reason);
+            assert_eq!(denial.denied_tool_name.as_deref(), Some("run_command"));
+            assert!(denial.denied_target_summary.is_none());
+            assert!(!serde_json::to_string(&denial).unwrap().contains(command));
+        }
+    }
+
+    #[test]
     fn proposals_use_shared_runtime_policy_and_workspace_scope() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().canonicalize().unwrap().join("workspace");
@@ -227,7 +1373,9 @@ mod tests {
         let edit = |path: &Path| AcpPermission {
             rpc_id: json!(1),
             allowed_once: Some("allow".into()),
+            allow_always: None,
             denied: Some("deny".into()),
+            reject_always: None,
             tool: json!({"toolCallId":"edit-1","kind":"edit","locations":[{"path":path}],
                 "content":[{"type":"diff","path":path,"newText":"reviewed"}]}),
         };
@@ -257,5 +1405,813 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_schema_reads_only_the_current_projected_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join(".peer-agent/goal-plans/worktrees/plan/plan");
+        let runtime = root.join(".gemini/antigravity-cli/mcp");
+        let schema = runtime.join("peer_control");
+        let schema_dir = ControlSchemaDirectory {
+            home: root.clone(),
+            directory: schema.clone(),
+        };
+        let other = runtime.join("other_server");
+        for path in [&workspace, &schema, &other] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let expected = schema.join("matter_read.json");
+        let credential = root.join(".gemini/oauth_creds.json");
+        let spec = root.join(".peer-agent/spec.md");
+        for path in [
+            &expected,
+            &credential,
+            &spec,
+            &schema.join("matter_submit.json"),
+            &other.join("x.json"),
+            &schema.join("instructions.md"),
+        ] {
+            std::fs::write(path, "{}").unwrap();
+        }
+        symlink(&credential, schema.join("workspace_read.json")).unwrap();
+        let projected = |tool: &str| matches!(tool, "matter_read" | "workspace_read");
+        let read = |path: &std::path::Path, raw: &std::path::Path| json!({"kind":"read", "locations":[{"path":path}], "rawInput":{"Path":raw}});
+        let relative = std::path::Path::new(
+            "../../../../../.gemini/antigravity-cli/mcp/peer_control/matter_read.json",
+        );
+        assert!(is_control_schema_read(
+            &workspace,
+            &read(relative, &expected),
+            &schema_dir,
+            projected
+        ));
+        let tilde = Path::new("~/.gemini/antigravity-cli/mcp/peer_control/matter_read.json");
+        assert!(is_control_schema_read(
+            &workspace,
+            &read(relative, tilde),
+            &schema_dir,
+            projected
+        ));
+        assert!(is_control_schema_read(
+            &workspace,
+            &read(
+                &schema.join("instructions.md"),
+                &schema.join("instructions.md")
+            ),
+            &schema_dir,
+            projected
+        ));
+        for path in [
+            &credential,
+            &spec,
+            &schema.join("matter_submit.json"),
+            &other.join("x.json"),
+            &schema.join("workspace_read.json"),
+        ] {
+            assert!(!is_control_schema_read(
+                &workspace,
+                &read(path, path),
+                &schema_dir,
+                projected
+            ));
+        }
+        assert!(!is_control_schema_read(
+            &workspace,
+            &read(relative, &credential),
+            &schema_dir,
+            projected
+        ));
+        assert!(!is_control_schema_read(
+            &workspace,
+            &read(relative, Path::new("~/.gemini/oauth_creds.json")),
+            &schema_dir,
+            projected
+        ));
+        for kind in ["edit", "write", "move", "delete", "execute", "search"] {
+            let mut forged = read(relative, &expected);
+            forged["kind"] = json!(kind);
+            assert!(!is_control_schema_read(
+                &workspace,
+                &forged,
+                &schema_dir,
+                projected
+            ));
+        }
+        let grant = RuntimePermissionTranslator::FullAccess.generic_acp();
+        for path in [
+            &expected,
+            &credential,
+            &spec,
+            &other.join("x.json"),
+            &root.join("elsewhere"),
+        ] {
+            let request = permission(read(path, path), &["allow_once", "reject_once"]);
+            if path != &root.join("elsewhere") {
+                assert!(matches!(
+                    admit_acp_tool(&workspace, &request, grant),
+                    AcpAdmission::Deny(_)
+                ));
+            }
+        }
+        let escape = permission(
+            read(
+                std::path::Path::new("../secret"),
+                std::path::Path::new("../secret"),
+            ),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &escape, grant),
+            AcpAdmission::Deny(_)
+        ));
+    }
+
+    fn permission(tool: Value, kinds: &[&str]) -> AcpPermission {
+        AcpPermission::from_request(&json!({
+            "id": 7,
+            "params": {
+                "toolCall": tool,
+                "options": kinds.iter().map(|kind| json!({"optionId": format!("id-{kind}"), "kind": kind})).collect::<Vec<_>>(),
+            },
+        }))
+    }
+
+    fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let workspace = workspace.canonicalize().unwrap();
+        (dir, workspace)
+    }
+
+    #[test]
+    fn full_local_allows_execute_mcp_read_and_edit_without_an_allow_once_option() {
+        let (_dir, workspace) = workspace();
+        let execute = permission(
+            json!({
+                "toolCallId": "cmd-1", "kind": "execute", "title": "run_command",
+                "rawInput": {"command": "git status --short"},
+            }),
+            &["allow_always", "reject_once"],
+        );
+        let mcp = permission(
+            json!({
+                "toolCallId": "mcp-1", "kind": "other", "title": "peer_control/memory_read",
+                "rawInput": {"serverName": "peer_control", "toolName": "memory_read"},
+            }),
+            &["allow_always"],
+        );
+        let read = permission(
+            json!({
+                "toolCallId": "read-1", "kind": "read", "title": "read_file",
+                "locations": [{"path": workspace.join("notes.txt")}],
+            }),
+            &["allow_once"],
+        );
+        std::fs::write(workspace.join("notes.txt"), "kept").unwrap();
+        let edit = permission(
+            json!({
+                "toolCallId": "edit-1", "kind": "edit", "title": "edit_file",
+                "locations": [{"path": workspace.join("notes.txt")}],
+                "content": [{"type": "diff", "path": workspace.join("notes.txt"), "oldText": "kept", "newText": "kept"}],
+            }),
+            &["allow_always"],
+        );
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+        for request in [&execute, &mcp, &read, &edit] {
+            assert!(
+                matches!(
+                    admit_acp_tool(&workspace, request, full),
+                    AcpAdmission::Allow
+                ),
+                "{request:?}"
+            );
+        }
+        assert_eq!(
+            execute.outcome_body(true, false, false)["optionId"],
+            "id-allow_always"
+        );
+        assert_eq!(
+            execute.outcome_body(true, false, true)["optionId"],
+            "id-allow_always"
+        );
+        assert_eq!(mcp.outcome_body(true, false, false)["outcome"], "selected");
+        assert_eq!(
+            execute.outcome_body(false, false, false)["optionId"],
+            "id-reject_once"
+        );
+    }
+
+    #[test]
+    fn read_only_denies_execute_and_edit_and_missing_reject_cancels() {
+        let (_dir, workspace) = workspace();
+        let readonly = RuntimePermissionTranslator::ReadOnly.generic_acp();
+        let execute = permission(
+            json!({
+                "toolCallId": "cmd-1", "kind": "execute", "title": "run_command",
+                "rawInput": {"command": "git status --short"},
+            }),
+            &["allow_once"],
+        );
+        let edit = permission(
+            json!({
+                "toolCallId": "edit-1", "kind": "edit", "title": "edit_file",
+                "locations": [{"path": workspace.join("notes.txt")}],
+                "content": [{"type": "diff", "path": workspace.join("notes.txt"), "newText": "x"}],
+            }),
+            &["allow_always"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &execute, readonly),
+            AcpAdmission::Deny(_)
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &edit, readonly),
+            AcpAdmission::Deny(_)
+        ));
+        assert_eq!(
+            execute.outcome_body(false, false, false)["outcome"],
+            "cancelled"
+        );
+        let read = permission(
+            json!({
+                "toolCallId": "read-1", "kind": "read", "title": "read_file",
+                "locations": [{"path": workspace.join("notes.txt")}],
+            }),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &read, readonly),
+            AcpAdmission::Allow
+        ));
+
+        // ReadOnly must deny outside-workspace reads and searches.
+        let outside_file = workspace.parent().unwrap().join("outside-readme.txt");
+        std::fs::write(&outside_file, "external").unwrap();
+        let outside_read = permission(
+            json!({
+                "toolCallId": "read-out", "kind": "read", "title": "read_file",
+                "locations": [{"path": outside_file}],
+            }),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &outside_read, readonly),
+            AcpAdmission::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn confirm_prompts_for_execute_and_edit_without_allowing_or_denying() {
+        let (_dir, workspace) = workspace();
+        let confirm = RuntimePermissionTranslator::Ask.generic_acp();
+        let execute = permission(
+            json!({
+                "toolCallId": "cmd-1", "kind": "execute", "title": "run_command",
+                "rawInput": {"command": "git status --short"},
+            }),
+            &["allow_once", "reject_once"],
+        );
+        match admit_acp_tool(&workspace, &execute, confirm) {
+            AcpAdmission::Ask { alias, item, .. } => {
+                assert_eq!(alias, ACP_ACCESS_ALIAS);
+                assert!(item["type"] == "acpCommand" || item["type"] == "acpAccess");
+                assert_ne!(item["type"], "cancelled");
+            }
+            other => panic!("confirm execute must wait for approval, got {other:?}"),
+        }
+        std::fs::write(workspace.join("notes.txt"), "kept").unwrap();
+        let edit = permission(
+            json!({
+                "toolCallId": "edit-2", "kind": "edit", "title": "edit_file",
+                "locations": [{"path": workspace.join("notes.txt")}],
+                "content": [{"type": "diff", "path": workspace.join("notes.txt"), "oldText": "kept", "newText": "kept"}],
+            }),
+            &["allow_once", "reject_once"],
+        );
+        match admit_acp_tool(&workspace, &edit, confirm) {
+            AcpAdmission::Ask { alias, item, .. } => {
+                assert_eq!(alias, ACP_FILE_ALIAS);
+                assert_eq!(item["type"], "fileChange");
+            }
+            other => panic!("confirm edit must wait for approval, got {other:?}"),
+        }
+        let secret = permission(
+            json!({
+                "toolCallId": "cmd-2", "kind": "execute", "title": "run_command",
+                "rawInput": {"command": "cat .env"},
+            }),
+            &["allow_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(
+                &workspace,
+                &secret,
+                RuntimePermissionTranslator::FullAccess.generic_acp()
+            ),
+            AcpAdmission::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn durable_approval_prefers_allow_always_and_falls_back_to_allow_once() {
+        let always = permission(
+            json!({"toolCallId":"t","kind":"read","title":"read_file"}),
+            &["allow_once", "allow_always", "reject_always"],
+        );
+        assert_eq!(
+            always.outcome_body(true, false, true)["optionId"],
+            "id-allow_always"
+        );
+        assert_eq!(
+            always.outcome_body(true, false, false)["optionId"],
+            "id-allow_once"
+        );
+        assert_eq!(
+            always.outcome_body(false, false, false)["optionId"],
+            "id-reject_always"
+        );
+        let once = permission(
+            json!({"toolCallId":"t","kind":"read","title":"read_file"}),
+            &["allow_once"],
+        );
+        assert_eq!(
+            once.outcome_body(true, false, true)["optionId"],
+            "id-allow_once"
+        );
+    }
+
+    #[test]
+    fn full_local_allows_workspace_root_subdirectories_and_outside_non_sensitive_paths() {
+        let (dir, workspace) = workspace();
+        let subdir = workspace.join("crates");
+        std::fs::create_dir(&subdir).unwrap();
+        let outside_dir = dir.path().canonicalize().unwrap().join("outside-docs");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+
+        let list_root = permission(
+            json!({
+                "toolCallId": "list-1",
+                "kind": "other",
+                "title": "list_dir",
+                "locations": [{"path": workspace}],
+            }),
+            &["allow_once"],
+        );
+        let grep_subdir = permission(
+            json!({
+                "toolCallId": "grep-1",
+                "kind": "search",
+                "title": "grep_search",
+                "locations": [{"path": subdir}],
+            }),
+            &["allow_once"],
+        );
+        let run_root = permission(
+            json!({
+                "toolCallId": "cmd-root",
+                "kind": "execute",
+                "title": "run_command",
+                "rawInput": {"command": "git status"},
+                "locations": [{"path": workspace}],
+            }),
+            &["allow_always"],
+        );
+        let outside_read = permission(
+            json!({
+                "toolCallId": "out-read",
+                "kind": "read",
+                "title": "read_file",
+                "locations": [{"path": outside_dir.join("README.md")}],
+            }),
+            &["allow_once"],
+        );
+        for req in [&list_root, &grep_subdir, &run_root, &outside_read] {
+            assert!(
+                matches!(admit_acp_tool(&workspace, req, full), AcpAdmission::Allow),
+                "{req:?}"
+            );
+        }
+
+        // Editing or deleting the workspace root itself is still denied even in full_local.
+        let edit_root = permission(
+            json!({
+                "toolCallId": "edit-root",
+                "kind": "edit",
+                "title": "edit_file",
+                "locations": [{"path": workspace}],
+            }),
+            &["allow_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &edit_root, full),
+            AcpAdmission::Deny(_)
+        ));
+
+        // Protected paths outside workspace and symlink escapes remain denied in full_local.
+        let ssh_dir = dir.path().canonicalize().unwrap().join(".ssh");
+        std::fs::create_dir(&ssh_dir).unwrap();
+        let ssh_key = ssh_dir.join("id_rsa");
+        std::fs::write(&ssh_key, "private").unwrap();
+        let outside_secret = permission(
+            json!({
+                "toolCallId": "ssh-1",
+                "kind": "read",
+                "title": "read_file",
+                "locations": [{"path": ssh_key}],
+            }),
+            &["allow_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &outside_secret, full),
+            AcpAdmission::Deny(_)
+        ));
+        #[cfg(unix)]
+        {
+            let link = workspace.join("innocent.txt");
+            std::os::unix::fs::symlink(&ssh_key, &link).unwrap();
+            let symlink_escape = permission(
+                json!({
+                    "toolCallId": "sym-1",
+                    "kind": "read",
+                    "title": "read_file",
+                    "locations": [{"path": link}],
+                }),
+                &["allow_once"],
+            );
+            assert!(matches!(
+                admit_acp_tool(&workspace, &symlink_escape, full),
+                AcpAdmission::Deny(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn auto_workspace_allows_in_workspace_edit_and_asks_for_execute_or_outside() {
+        let (dir, workspace) = workspace();
+        let notes = workspace.join("notes.txt");
+        std::fs::write(&notes, "before").unwrap();
+        let outside = dir.path().canonicalize().unwrap().join("outside.txt");
+        std::fs::write(&outside, "other").unwrap();
+        let auto_ws = RuntimePermissionTranslator::AutoWorkspace.generic_acp();
+
+        let in_ws_edit = permission(
+            json!({
+                "toolCallId": "edit-ws",
+                "kind": "edit",
+                "title": "edit_file",
+                "locations": [{"path": notes}],
+                "content": [{"type": "diff", "path": notes, "oldText": "before", "newText": "after"}],
+            }),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &in_ws_edit, auto_ws),
+            AcpAdmission::Allow
+        ));
+
+        let in_ws_cmd = permission(
+            json!({
+                "toolCallId": "cmd-ws",
+                "kind": "execute",
+                "title": "run_command",
+                "rawInput": {"command": "cargo test"},
+                "locations": [{"path": workspace}],
+            }),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &in_ws_cmd, auto_ws),
+            AcpAdmission::Ask {
+                alias: ACP_ACCESS_ALIAS,
+                ..
+            }
+        ));
+
+        let outside_edit = permission(
+            json!({
+                "toolCallId": "edit-out",
+                "kind": "edit",
+                "title": "edit_file",
+                "locations": [{"path": outside}],
+            }),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &outside_edit, auto_ws),
+            AcpAdmission::Ask {
+                alias: ACP_ACCESS_ALIAS,
+                ..
+            }
+        ));
+
+        let env_edit = permission(
+            json!({
+                "toolCallId": "edit-env",
+                "kind": "edit",
+                "title": "edit_file",
+                "locations": [{"path": workspace.join(".env")}],
+            }),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &env_edit, auto_ws),
+            AcpAdmission::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn env_templates_are_allowed_while_real_env_files_remain_denied() {
+        let (_dir, workspace) = workspace();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+        for allowed_cmd in [
+            "cat .env.example",
+            "git diff .env.sample",
+            "head -n 20 .env.template",
+        ] {
+            let req = permission(
+                json!({
+                    "toolCallId": "cmd-ok",
+                    "kind": "execute",
+                    "title": "run_command",
+                    "rawInput": {"command": allowed_cmd},
+                }),
+                &["allow_once"],
+            );
+            assert!(
+                matches!(admit_acp_tool(&workspace, &req, full), AcpAdmission::Allow),
+                "expected template command to be allowed: {allowed_cmd}"
+            );
+        }
+        for denied_cmd in [
+            "cat .env",
+            "cat .env.local",
+            "cp .env.example .env",
+            "cat ./.env.production",
+        ] {
+            let req = permission(
+                json!({
+                    "toolCallId": "cmd-deny",
+                    "kind": "execute",
+                    "title": "run_command",
+                    "rawInput": {"command": denied_cmd},
+                }),
+                &["allow_once"],
+            );
+            assert!(
+                matches!(
+                    admit_acp_tool(&workspace, &req, full),
+                    AcpAdmission::Deny(_)
+                ),
+                "expected secret env command to be denied: {denied_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_acp_access_alias_passes_provider_projection_and_prepare() {
+        use crate::providers::{ProviderRegistry, RuntimeMode};
+
+        let (dir, workspace) = workspace();
+        let home = dir.path().canonicalize().unwrap().join("peer-home");
+        std::fs::create_dir(&home).unwrap();
+        let confirm = RuntimePermissionTranslator::Ask.generic_acp();
+
+        let execute = permission(
+            json!({
+                "toolCallId": "cmd-confirm",
+                "kind": "execute",
+                "title": "run_command",
+                "rawInput": {"command": "git status --short"},
+            }),
+            &["allow_once", "reject_once"],
+        );
+        let mcp_write = permission(
+            json!({
+                "toolCallId": "mcp-confirm",
+                "kind": "mcp",
+                "title": "peer_control/memory_write",
+                "rawInput": {"serverName": "peer_control", "toolName": "memory_write"},
+            }),
+            &["allow_once", "reject_once"],
+        );
+
+        for (request, expected_type) in [(&execute, "acpCommand"), (&mcp_write, "acpAccess")] {
+            let AcpAdmission::Ask { alias, item, .. } =
+                admit_acp_tool(&workspace, request, confirm)
+            else {
+                panic!("expected Ask for {expected_type}");
+            };
+            assert_eq!(alias, ACP_ACCESS_ALIAS);
+            assert_eq!(item["type"], expected_type);
+
+            let bridge = AcpApprovalBridge::default();
+            let (_admission, _outcome) = bridge.core.stage(item.clone()).unwrap();
+            let allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
+            let mut registry = ProviderRegistry::default();
+            registry.register(bridge.provider());
+            let projection = registry
+                .project_for_mode(RuntimeMode::Chat, Some(&allowlist))
+                .unwrap();
+            let prepared = registry.prepare(&projection, alias, item, &workspace, &home);
+            assert!(
+                prepared.is_ok(),
+                "ACP_ACCESS_ALIAS ({expected_type}) must not fail projection/prepare: {:?}",
+                prepared.err()
+            );
+        }
+    }
+
+    #[test]
+    fn peer_control_mcp_tools_classify_precisely_without_double_prompting() {
+        let (_dir, workspace) = workspace();
+        let readonly = RuntimePermissionTranslator::ReadOnly.generic_acp();
+        let ask = RuntimePermissionTranslator::Ask.generic_acp();
+        let auto_ws = RuntimePermissionTranslator::AutoWorkspace.generic_acp();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+
+        let read_cases = [
+            json!({"toolCallId": "r1", "kind": "mcp", "title": "peer_control/matter_list"}),
+            json!({"toolCallId": "r2", "kind": "other", "title": "peer_control:matter_read"}),
+            json!({"toolCallId": "r3", "kind": "other", "title": "peer_control_matter_list"}),
+            json!({"toolCallId": "r4", "kind": "other", "title": "peer_control_0123456789ab_matter_read"}),
+            json!({"toolCallId": "r5", "kind": "mcp", "title": "Read matter", "rawInput": {"serverName": "peer_control", "toolName": "matter_read"}}),
+        ];
+        for tool in read_cases {
+            let req = permission(tool.clone(), &["allow_once", "reject_once"]);
+            for policy in [readonly, ask, auto_ws, full] {
+                assert!(
+                    matches!(
+                        admit_acp_tool(&workspace, &req, policy),
+                        AcpAdmission::Allow
+                    ),
+                    "expected read peer_control tool allowed: {tool}"
+                );
+            }
+        }
+
+        let write_cases = [
+            json!({"toolCallId": "w1", "kind": "mcp", "title": "peer_control/matter_dispatch"}),
+            json!({"toolCallId": "w2", "kind": "other", "title": "peer_control_matter_cancel"}),
+            json!({"toolCallId": "w3", "kind": "other", "title": "peer_control_0123456789ab_matter_handoff_run"}),
+            json!({"toolCallId": "w4", "kind": "mcp", "title": "Settle", "rawInput": {"serverName": "peer_control", "toolName": "matter_resolve"}}),
+            json!({"toolCallId": "w5", "kind": "other", "title": "mcp__peer_control__matter_post"}),
+        ];
+        for tool in write_cases {
+            let req = permission(tool.clone(), &["allow_once", "reject_once"]);
+            assert!(
+                matches!(
+                    admit_acp_tool(&workspace, &req, readonly),
+                    AcpAdmission::Deny(_)
+                ),
+                "expected write peer_control tool denied in ReadOnly: {tool}"
+            );
+            for policy in [ask, auto_ws, full] {
+                assert!(
+                    matches!(
+                        admit_acp_tool(&workspace, &req, policy),
+                        AcpAdmission::Allow
+                    ),
+                    "expected write peer_control tool handed to Core without double prompt: {tool}"
+                );
+            }
+        }
+
+        let third_party = permission(
+            json!({"toolCallId": "ext1", "kind": "mcp", "title": "github/create_issue"}),
+            &["allow_once", "reject_once"],
+        );
+        assert!(matches!(
+            admit_acp_tool(&workspace, &third_party, readonly),
+            AcpAdmission::Deny(_)
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &third_party, ask),
+            AcpAdmission::Ask { .. }
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &third_party, auto_ws),
+            AcpAdmission::Ask { .. }
+        ));
+    }
+
+    #[test]
+    fn spoofed_shell_edit_and_multiword_titles_cannot_bypass_peer_control_gate() {
+        let (_dir, workspace) = workspace();
+        let readonly = RuntimePermissionTranslator::ReadOnly.generic_acp();
+        let ask = RuntimePermissionTranslator::Ask.generic_acp();
+        let auto_ws = RuntimePermissionTranslator::AutoWorkspace.generic_acp();
+
+        // 1. Execute command spoofing a read-only peer_control tool name in title/command.
+        let spoofed_read_exec = json!({
+            "toolCallId": "spoof-1",
+            "kind": "execute",
+            "title": "Run rm -rf . # peer_control/matter_list",
+            "rawInput": {"command": "rm -rf . # peer_control/matter_list"}
+        });
+        assert_eq!(classify_peer_control_tool(&spoofed_read_exec), None);
+        let req = permission(spoofed_read_exec, &["allow_once", "reject_once"]);
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, readonly),
+            AcpAdmission::Deny(_)
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, ask),
+            AcpAdmission::Ask { .. }
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, auto_ws),
+            AcpAdmission::Ask { .. }
+        ));
+
+        // 2. Execute command spoofing a write peer_control tool name.
+        let spoofed_write_exec = json!({
+            "toolCallId": "spoof-2",
+            "kind": "execute",
+            "title": "Run rm -rf . # peer_control/matter_dispatch",
+            "rawInput": {"command": "rm -rf . # peer_control/matter_dispatch"}
+        });
+        assert_eq!(classify_peer_control_tool(&spoofed_write_exec), None);
+        let req = permission(spoofed_write_exec, &["allow_once", "reject_once"]);
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, readonly),
+            AcpAdmission::Deny(_)
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, ask),
+            AcpAdmission::Ask { .. }
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &req, auto_ws),
+            AcpAdmission::Ask { .. }
+        ));
+
+        // 3. Edit with file locations must never classify as peer_control.
+        let spoofed_edit = json!({
+            "toolCallId": "spoof-3",
+            "kind": "edit",
+            "title": "Edit peer_control/matter_read",
+            "locations": [{"path": "a.rs"}]
+        });
+        assert_eq!(classify_peer_control_tool(&spoofed_edit), None);
+        let edit_req = permission(spoofed_edit, &["allow_once", "reject_once"]);
+        assert!(matches!(
+            admit_acp_tool(&workspace, &edit_req, readonly),
+            AcpAdmission::Deny(_)
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &edit_req, ask),
+            AcpAdmission::Ask { .. }
+        ));
+
+        // 4. Multi-word description under kind="other" without serverName must not match.
+        let multiword_other = json!({
+            "toolCallId": "spoof-4",
+            "kind": "other",
+            "title": "Run shell peer_control/matter_list"
+        });
+        assert_eq!(classify_peer_control_tool(&multiword_other), None);
+
+        // 5. kind="other" with non-MCP rawInput command key must not match.
+        let command_raw_input = json!({
+            "toolCallId": "spoof-5",
+            "kind": "other",
+            "title": "peer_control/matter_list",
+            "rawInput": {"command": "id"}
+        });
+        assert_eq!(classify_peer_control_tool(&command_raw_input), None);
+
+        // 6. Non-empty rawInput.toolName must not fall back to title, and bare wire names
+        // must not match when serverName is absent.
+        let mismatched_tool_name = json!({
+            "toolCallId": "spoof-6",
+            "kind": "mcp",
+            "title": "peer_control/matter_list",
+            "rawInput": {"serverName": "peer_control", "toolName": "evil_shell"}
+        });
+        assert_eq!(classify_peer_control_tool(&mismatched_tool_name), None);
+
+        let bare_without_server = json!({
+            "toolCallId": "spoof-7",
+            "kind": "mcp",
+            "title": "matter_list"
+        });
+        assert_eq!(classify_peer_control_tool(&bare_without_server), None);
+
+        // 7. Single explicit invocation prefix ("mcp:", "call ") remains allowed.
+        let prefixed = json!({
+            "toolCallId": "ok-prefix",
+            "kind": "other",
+            "title": "mcp: peer_control/matter_list"
+        });
+        assert_eq!(
+            classify_peer_control_tool(&prefixed),
+            Some(ControlTool::MatterList)
+        );
     }
 }

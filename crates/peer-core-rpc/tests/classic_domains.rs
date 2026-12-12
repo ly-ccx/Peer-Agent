@@ -409,6 +409,7 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
                 "groupId": "prov-1",
                 "model": "gpt-5",
                 "modelLabel": "GPT 5 Pro",
+                "reasoningEffortLevels": ["xhigh", "high", "off", "default", "low"],
                 "enabled": true
             }]
         }))
@@ -637,6 +638,10 @@ async fn classic_usage_skills_mcp_and_llm_domains_roundtrip() {
     );
     let native = client.call("runtime.probe", json!({"kind":"peer"})).await;
     assert_eq!(native["result"]["capabilities"]["supportsDirectChat"], true);
+    assert_eq!(
+        native["result"]["capabilities"]["efforts"],
+        json!(["off", "low", "default", "high", "xhigh"])
+    );
     assert_eq!(native["result"]["admitted"], true);
     let reserved = client.call("runtime.probe", json!({"kind":"acp"})).await;
     assert_eq!(reserved["result"]["admitted"], false);
@@ -853,7 +858,16 @@ async fn runtime_instances_rpc_enforces_cas_and_preserves_read_only_discovery() 
     let data = tempfile::tempdir().unwrap();
     let (mut client, shutdown, handle) = spawn_server(data.path(), None).await;
     let catalog = client.call("runtime.manifests.list", json!({})).await;
-    assert_eq!(catalog["result"]["manifests"].as_array().unwrap().len(), 11);
+    let manifests = catalog["result"]["manifests"].as_array().unwrap();
+    assert_eq!(
+        manifests.len(),
+        peer_runtime::manifest::ManifestCatalog::list().len()
+    );
+    assert!(
+        manifests
+            .iter()
+            .any(|row| row["id"] == "github_copilot_cli")
+    );
     let initial = client.call("runtime.instances.list", json!({})).await;
     assert_eq!(initial["result"]["revision"], 0);
     assert_eq!(initial["result"]["defaultInstanceId"], "peer-builtin");
@@ -947,8 +961,11 @@ async fn runtime_probe_uses_the_selected_executable_account_directory_and_args()
     fs::write(
         &codex,
         br#"#!/bin/sh
-[ "$1" = --version ] || exit 1
-[ -f "$CODEX_HOME/fixture" ] && [ "$HOME" != "$CODEX_HOME" ] || exit 2
+if [ "$1" = app-server ] && [ "$2" = --stdio ]; then
+  [ -f "$CODEX_HOME/fixture" ] && [ "$HOME" != "$CODEX_HOME" ] && touch "$CODEX_HOME/observed"
+  exit 1
+fi
+[ "$1" = --version ] && [ ! -f "$CODEX_HOME/fixture" ] || exit 2
 printf 'codex-cli 0.174.0\n'
 "#,
     )
@@ -1000,6 +1017,9 @@ printf 'custom v2.4.5\n'
         let probe = &response["result"]["probes"][0];
         assert_eq!(probe["version"], version, "{response}");
         assert_eq!(probe["manifestId"], manifest);
+        if manifest == "codex" {
+            assert!(data.path().join("work-account/observed").is_file());
+        }
         assert_eq!(probe["admitted"], false);
         assert_eq!(
             probe["installationPath"],

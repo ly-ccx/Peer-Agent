@@ -252,7 +252,7 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   assert.equal(await active.locator('[data-crafted-kind="matter"]').count(), 2);
   await capture('obsidian-workpanel-active-matters.png');
   await active.filter({ hasText: ledgerTitle }).click();
-  const detail = page.locator('.ws-matter .matter-detail');
+  const detail = page.locator('.bot-work-panel .matter-detail, .ws-matter .matter-detail');
   await detail.locator('[data-matter-decision]').waitFor();
   await page.waitForFunction(() => document.activeElement?.hasAttribute('data-matter-decision'));
   await detail.locator('.matter-ledger-run').nth(1).waitFor();
@@ -271,7 +271,7 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   const composer = detail.locator('.matter-composer textarea');
   await composer.fill('保留分栏切换前的草稿');
   await page.getByRole('button', { name: '全宽', exact: true }).click();
-  assert.equal(await page.locator('.ws-matter').getAttribute('data-full'), 'true');
+  assert.equal(await page.locator('.matter-detail-layer, .ws-matter').first().getAttribute('data-full'), 'true');
   await page.getByRole('button', { name: '分栏', exact: true }).click();
   assert.equal(await composer.inputValue(), '保留分栏切换前的草稿');
   await composer.fill('');
@@ -292,7 +292,7 @@ export async function auditWorkPanel({ page, app, report, directory, home, works
   await detail.getByRole('button', { name: '发送', exact: true }).click();
   await detail.getByText('只记录此条备注。', { exact: true }).waitFor();
   audit.measurements.noteRecorded = true;
-  await page.getByRole('button', { name: '关闭任务书', exact: true }).click();
+  await page.getByRole('button', { name: '关闭面板', exact: true }).click();
   await waitForWorkPanelMotion(page);
   await page.evaluate(id => localStorage.setItem(`peer.projectAgent.drawer.${id}`, JSON.stringify({ tab: 'tasks' })), workspaceId);
   await page.locator('.bot-row').filter({ hasText: 'project-001' }).click();

@@ -16,6 +16,8 @@ pub mod circuit_breaker;
 pub mod context_delta;
 pub mod coordination_bridge;
 mod coordination_log;
+pub mod orchestration;
+mod turn_action;
 pub use coordination_log::coordination_log;
 mod bot_interactions;
 mod bot_teams;
@@ -25,6 +27,7 @@ mod direct_handoff;
 mod direct_steps;
 pub mod directory;
 pub mod drafts;
+mod git_baselines;
 mod global_bot;
 mod global_preferences;
 pub mod group_chat;
@@ -237,6 +240,7 @@ pub use worktree::{GoalWorktreeAdapter, HandoffOutcome, WorktreeHandle};
 pub struct ProjectError {
     pub code: &'static str,
     pub detail: String,
+    pub matter_failure: Option<Box<peer_protocol::project_matter::MatterRunFailure>>,
 }
 
 impl ProjectError {
@@ -244,12 +248,34 @@ impl ProjectError {
         Self {
             code,
             detail: detail.into(),
+            matter_failure: None,
         }
     }
     pub fn code(code: &'static str) -> Self {
         Self {
             code,
             detail: code.to_owned(),
+            matter_failure: None,
+        }
+    }
+}
+
+impl From<peer_protocol::project_matter::WorkerCheckoutFailure> for ProjectError {
+    fn from(reason: peer_protocol::project_matter::WorkerCheckoutFailure) -> Self {
+        Self {
+            code: peer_protocol::project_matter::WorkerCheckoutFailure::CODE,
+            detail: reason.summary().into(),
+            matter_failure: Some(Box::new(reason.into())),
+        }
+    }
+}
+
+impl From<peer_runtime::conversation_host::DirectTurnStartError> for ProjectError {
+    fn from(error: peer_runtime::conversation_host::DirectTurnStartError) -> Self {
+        use peer_runtime::conversation_host::DirectTurnStartError;
+        match error {
+            DirectTurnStartError::Host(error) => error.into(),
+            DirectTurnStartError::WorkerCheckout(reason) => reason.into(),
         }
     }
 }
@@ -436,39 +462,12 @@ fn compiled_regex(pattern: &str) -> regex::Regex {
 
 /// Apply the shared shell redaction rules to a bounded UTF-16 preview.
 pub fn redact_shell_output(raw: &str) -> String {
-    use regex::Regex;
-    use std::sync::OnceLock;
-
-    const WS: &str = r"\t\n\v\f\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
     const LIMIT: usize = 4_000;
     const SUFFIX: &str = "\n...[preview truncated]";
     let body = raw.strip_suffix(SUFFIX).unwrap_or(raw);
-    let prefix = utf16_slice(body, LIMIT);
-    let mut truncated = prefix.len() < body.len() || body.len() < raw.len();
-    let mut text = prefix.to_owned();
+    let mut text = peer_store::memory_markdown::redact_credential_text(body);
+    let mut truncated = body.len() < raw.len();
 
-    static RE: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    for (re, to) in RE.get_or_init(|| {
-        vec![
-            (compiled_regex("AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
-            (
-                compiled_regex("sk-[A-Za-z0-9_-]{20,}"),
-                "[REDACTED_API_KEY]",
-            ),
-            (
-                compiled_regex(&format!(r"((?i-u:Bearer)[{WS}]+)[A-Za-z0-9._-]+")),
-                "${1}[REDACTED_TOKEN]",
-            ),
-            (
-                compiled_regex(&format!(
-                    r"((?i-u:[A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY))=)[^{WS}]+"
-                )),
-                "${1}[REDACTED]",
-            ),
-        ]
-    }) {
-        text = re.replace_all(&text, *to).into_owned();
-    }
     // A short matched value can expand into a longer placeholder. Keep
     // complete placeholders so that a second pass sees the same boundary.
     let bounded = utf16_slice(&text, LIMIT);
@@ -519,7 +518,7 @@ pub fn is_safe_diagnostic_relative_path(item: &str) -> bool {
     static SECRET_HINT: OnceLock<Regex> = OnceLock::new();
     let re = SECRET_HINT.get_or_init(|| {
         compiled_regex(
-            r"(?i:\b(?:sk|pk|rk)-[A-Za-z0-9]{8,}|Bearer\s|(?:api[_-]?key|token|secret|password)\s*[=:])",
+            r"(?i:(?-u:\b)(?:sk|pk|rk)-[A-Za-z0-9]{8,}|Bearer\s|(?:api[_-]?key|token|secret|password)\s*[=:])",
         )
     });
     !re.is_match(item)
@@ -572,6 +571,11 @@ pub(crate) fn read_full_conversation_messages(
 
 #[cfg(test)]
 extern crate self as peer_project_agent;
+// Keep the disk-heavy timing gates from measuring one another's SQLite
+// transactions. This guard only exists in the combined library test binary.
+#[cfg(test)]
+static STORAGE_BENCHMARK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 #[path = "../tests/support/project_agent_model.rs"]
 mod test_model;

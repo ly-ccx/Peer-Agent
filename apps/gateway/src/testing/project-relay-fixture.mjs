@@ -4,15 +4,15 @@ import path from 'node:path';
 import {request as httpRequest} from 'node:http';
 import {WebSocket} from 'ws';
 import {createConversationStore} from '../../../../packages/conversation-store/dist/index.mjs';
-import {createBotDirectory,createBotLifecycle,createInputQueue,createProjectRegistry} from '../../../../packages/runtime-node/dist/index.js';
-import {startRemoteDeviceConnector} from '../../../../packages/runtime-node/src/remote-device-connector.mjs';
+import {createBotDirectory,createBotLifecycle,createInputQueue,createProjectRegistry} from '../../../desktop/electron/main/host-runtime/index.mjs';
+import {startRemoteDeviceConnector} from '../../../desktop/electron/main/host-runtime/remote-device-connector.mjs';
 import {setupRemoteAccess} from '../../../desktop/electron/main/runtime-gateway/setup-remote-access.mjs';
 import {createAccountSessions} from '../account-sessions.mjs';
 import {createDeviceStore} from '../device-store.mjs';
 import {createAccountHttp} from '../account-http.mjs';
 import {createGatewayHttpServer} from '../http-server.mjs';
 
-import {createInteractiveResultStore,createInteractiveTextReader,runInteractiveValidation} from '../../../../packages/runtime-node/dist/interactive-results-public.js';
+import {createInteractiveResultStore,createInteractiveTextReader,runInteractiveValidation} from '../../../desktop/electron/main/host-runtime/interactive-results.mjs';
 
 /** Test-only loopback transport seam. Real identity proof, HTTP, stores and queue. */
 export async function createProjectRelayFixture({scriptedReply=false,interactiveResults=false}={}) {

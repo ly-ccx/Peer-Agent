@@ -6,6 +6,7 @@ const MAIN_WINDOW_ONLY = Object.freeze(['main']);
 const ALL_APP_WINDOW_ROLES = Object.freeze([
   'main',
   'permission-drag-float',
+  'tray-popover',
 ]);
 
 function allowedWindowRolesFor(channel, rendererToMain) {
@@ -15,6 +16,7 @@ function allowedWindowRolesFor(channel, rendererToMain) {
   if (channel.startsWith('interactive-results:')) return Object.freeze(['main', 'resource']);
   if (channel.startsWith('resource-window:')) return ['resource-window:open', 'resource-window:history', 'resource-window:restore', 'resource-window:forget', 'resource-window:return-ack'].includes(channel) ? MAIN_WINDOW_ONLY : Object.freeze(['resource']);
   if (channel === 'settings:get-sync') return ALL_APP_WINDOW_ROLES;
+  if (channel.startsWith('tray:')) return Object.freeze(['tray-popover']);
   const roles = ['main'];
   if (
     channel === 'browser:start-app-drag'
@@ -291,11 +293,13 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:create',
   'project-agent:ensure-global',
   'project-agent:new-conversation',
+  'project-agent:set-conversation-runtime',
   'project-agent:conversation-handoff-preview',
   'project-agent:conversation-handoff-commit',
   'project-agent:global-preferences-get',
   'project-agent:global-preferences-update',
   'project-agent:prepare-page-canvas',
+  'project-agent:read-inline-canvas',
   'project-agent:resolve-chrome-endpoint',
   'project-agent:persistent-workspace',
   'project-agent:bot-teams-get',
@@ -323,6 +327,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:git-branches',
   'project-agent:git-switch-branch',
   'project-agent:git-create-branch',
+  'project-agent:git-set-default-base',
   'project-agent:rebind-folder',
   'project-agent:search',
   'project-agent:start-familiarize',
@@ -332,6 +337,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:stop-response',
   'project-agent:takeover-host',
   'project-agent:recovery',
+  'project-agent:act-handoff-card',
   'project-agent:submit-input',
   'project-agent:read-input-draft',
   'project-agent:write-input-draft',
@@ -427,6 +433,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'runtime:instances:probe',
   'runtime:instances:set-default',
   'runtime:instances:upsert',
+  'runtime:install',
   'runtime:list',
   'runtime:manifests:list',
   'runtime:pool:release',
@@ -446,6 +453,8 @@ const INVOKE_CHANNELS = Object.freeze([
   'workspace:set-active',
   'workspace:set-primary',
   'workspace:update',
+  'tray:act',
+  'tray:snapshot',
 ]);
 
 const SEND_SYNC_CHANNELS = Object.freeze([
@@ -458,6 +467,7 @@ const SEND_SYNC_CHANNELS = Object.freeze([
 
 const SEND_CHANNELS = Object.freeze([
   'browser:fda-drag-float-dragging',
+  'tray:layout',
 ]);
 
 const EVENT_CHANNELS = Object.freeze([
@@ -515,8 +525,11 @@ const EVENT_CHANNELS = Object.freeze([
   // Task and Bot notifications still route here. Keep the existing wire name.
   'quick-chat:open-conversation',
   'runtime:event',
+  'runtime:install-progress',
   'shortcuts:action',
   'shortcuts:changed',
+  'tray:navigate',
+  'tray:snapshot-changed',
   'updater:event',
   'window:fullscreen-changed',
   'workspaces:changed',

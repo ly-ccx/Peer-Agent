@@ -14,6 +14,8 @@ use peer_store::{
 mod commit_provider;
 mod hook_scan;
 mod lifecycle;
+mod structured_diff;
+pub(crate) mod workbench;
 pub(crate) use commit_provider::{TASK_COMMIT_CAPABILITY, TaskCommitProvider};
 pub(crate) use hook_scan::scan_handoff;
 pub(crate) use lifecycle::{CleanupIntent, DeliverySnapshot, MergeIntent};
@@ -25,6 +27,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+pub use structured_diff::{DiffFileEntry, StructuredWorktreeDiff};
 
 mod recovery;
 
@@ -48,6 +51,7 @@ pub enum HandoffOutcome {
     Stopped {
         reason: &'static str,
         detail: String,
+        diagnostics: Value,
     },
 }
 
@@ -70,6 +74,11 @@ fn safe_segment(value: &str, fallback: &str) -> String {
     } else {
         clipped
     }
+}
+
+fn task_branch_suffix(plan_id: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(plan_id.as_bytes()));
+    digest[..16].to_owned()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -239,7 +248,7 @@ fn git_path(path: &Path, flag: &str) -> Option<PathBuf> {
     path.join(value).canonicalize().ok()
 }
 
-fn valid_oid(value: &str) -> bool {
+pub(crate) fn valid_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -255,6 +264,10 @@ fn resolve_commit(repo: &Path, reference: &str) -> Option<String> {
     )
     .ok()?;
     valid_oid(&commit).then_some(commit)
+}
+
+pub(crate) fn baseline_repo_key(key: &str) -> bool {
+    key == "." || valid_repo_key(key)
 }
 
 fn valid_repo_key(key: &str) -> bool {
@@ -368,7 +381,7 @@ fn current_branch(path: &Path) -> Result<Option<String>, &'static str> {
     }
 }
 
-fn safe_base_ref(reference: &str) -> bool {
+pub(crate) fn safe_base_ref(reference: &str) -> bool {
     !reference.is_empty()
         && reference.len() <= 255
         && !reference.starts_with('-')
@@ -404,6 +417,107 @@ fn baseline(root: &Path, input: Option<&str>) -> Result<String, &'static str> {
         (None, _) => Err("base_ref_unresolved"),
         _ => Err("base_ref_ambiguous"),
     }
+}
+
+/// Admission for a new Matter, before it can allocate an identity or publish a spec.
+/// The supervisor still binds and verifies the actual checkout during preparation.
+pub(crate) fn admit_matter_dispatch(
+    home: &Path,
+    (workspace_id, workspace): (&str, &Path),
+    isolation: &str,
+    target: Option<&str>,
+    base: Option<&str>,
+) -> Result<Option<String>, ProjectError> {
+    let reject = |code, message, reason, candidates: &[&str]| {
+        ProjectError::new(
+            code,
+            json!({"message":message,"reasonCode":reason,"candidateRepos":candidates}).to_string(),
+        )
+    };
+    let discovery_error = |reason| {
+        reject(
+            "WORKTREE_ADMISSION_REJECTED",
+            "Git repository discovery could not verify the workspace. Check the workspace registration and target_repo.",
+            reason,
+            &[],
+        )
+    };
+    let root = workspace
+        .canonicalize()
+        .map_err(|_| discovery_error("workspace_unavailable"))?;
+    let repos = discover(&root).map_err(discovery_error)?;
+    let candidates: Vec<_> = repos
+        .iter()
+        .filter(|repo| baseline(&repo.root, None).is_ok())
+        .map(|repo| repo.repo_key.as_str())
+        .collect();
+    let repo = match (target, repos.as_slice()) {
+        (Some(key), _) => repos.iter().find(|repo| repo.repo_key == key),
+        (None, [repo])
+            if !candidates.is_empty() && (isolation != "worktree" || repo.repo_key == ".") =>
+        {
+            Some(repo)
+        }
+        (None, [])
+            if isolation != "worktree"
+                && crate::git_baselines::resolve_dispatch_base(home, workspace_id, None, base)
+                    .is_none() =>
+        {
+            return Ok(None);
+        }
+        (None, _) if !candidates.is_empty() => {
+            return Err(reject(
+                "TARGET_REPO_REQUIRED",
+                "Specify target_repo as an eligible repository relative to the workspace for worktree isolation, or use read_only isolation.",
+                "needs-target",
+                &candidates,
+            ));
+        }
+        (None, _) => {
+            return Err(reject(
+                "WORKTREE_REQUIRES_GIT_REPO",
+                "Worktree isolation requires a Git repository with a committed HEAD. Use shared_workspace or read_only isolation for a non-Git workspace.",
+                if repos.is_empty() {
+                    "git_not_repository"
+                } else {
+                    "head_unresolved"
+                },
+                &[],
+            ));
+        }
+    };
+    let Some(repo) = repo.filter(|repo| candidates.contains(&repo.repo_key.as_str())) else {
+        return Err(reject(
+            "INVALID_TARGET_REPO",
+            "The requested target_repo must name an authorized Git repository within the workspace with a committed HEAD.",
+            if repo.is_some() {
+                "head_unresolved"
+            } else {
+                "target_not_authorized"
+            },
+            &candidates,
+        ));
+    };
+    workbench::guard_path(
+        home,
+        &repo.root,
+        &repo.common_dir,
+        current_branch(&repo.root)
+            .map_err(discovery_error)?
+            .as_deref()
+            .unwrap_or_default(),
+    )?;
+    let base =
+        crate::git_baselines::resolve_dispatch_base(home, workspace_id, Some(&repo.repo_key), base);
+    baseline(&repo.root, base.as_deref()).map_err(|reason| {
+        reject(
+            "WORKTREE_ADMISSION_REJECTED",
+            "The Git base_ref could not be resolved to a commit in the target repository.",
+            reason,
+            &candidates,
+        )
+    })?;
+    Ok((isolation != "none").then(|| repo.repo_key.clone()))
 }
 
 fn registered_worktree(target: &Path, worktree: &Path, branch: &str) -> bool {
@@ -471,6 +585,35 @@ pub(crate) fn verify_binding(binding: &Value) -> bool {
         None => git_path(target, "--git-common-dir")
             .is_some_and(|common| verify_worktree(tree, target, &common, branch, base)),
     }
+}
+
+pub(crate) fn candidate_target_checkout(binding: &Value) -> (Option<bool>, Option<bool>) {
+    let Some(target) = binding["targetWorkspacePath"].as_str().map(Path::new) else {
+        return (None, None);
+    };
+    let dirty = local_checkout_git(target, &["status", "--porcelain=v1"])
+        .ok()
+        .map(|status| !status.is_empty());
+    let tip_changed = binding["targetBranch"]
+        .as_str()
+        .zip(binding["expectedTargetTip"].as_str())
+        .and_then(|(branch, tip)| {
+            resolve_commit(target, &format!("refs/heads/{branch}")).map(|head| head != tip)
+        });
+    (dirty, tip_changed)
+}
+
+pub(crate) fn in_place_delivery_head(binding: &Value) -> Option<String> {
+    let root = Path::new(binding["repoRoot"].as_str()?);
+    let common = Path::new(binding["repoCommonDir"].as_str()?);
+    if binding["executionIsolation"] != "none"
+        || binding["executionRoot"].as_str().map(Path::new) != Some(root)
+        || git_path(root, "--show-toplevel").as_deref() != Some(root)
+        || git_path(root, "--git-common-dir").as_deref() != Some(common)
+    {
+        return None;
+    }
+    resolve_commit(root, "HEAD")
 }
 
 /// Read-only identity of the authorized checkout, including staged and unstaged changes.
@@ -746,6 +889,15 @@ pub struct GoalWorktreeAdapter {
 }
 
 impl GoalWorktreeAdapter {
+    pub fn collect_structured_diff(
+        &self,
+        worktree_path: &Path,
+        base_sha: &str,
+    ) -> StructuredWorktreeDiff {
+        let _adapter = self;
+        structured_diff::collect(worktree_path, base_sha)
+    }
+
     pub fn new(data_home: impl AsRef<Path>, branch_prefix: Option<&str>) -> Self {
         let prefix = branch_prefix
             .map(str::trim)
@@ -843,6 +995,14 @@ impl GoalWorktreeAdapter {
             Ok(branch) => branch,
             Err(reason) => return reject(binding, "base_ref", reason, &[]),
         };
+        if let Err(error) = workbench::guard_path(
+            &self.data_home,
+            &repo.root,
+            &repo.common_dir,
+            target_branch.as_deref().unwrap_or_default(),
+        ) {
+            return reject(binding, "prepare", error.code, &[]);
+        }
         let (reference, resolved) = match base {
             Baseline::Named(reference) => {
                 (reference.unwrap_or("HEAD"), baseline(&repo.root, reference))
@@ -887,13 +1047,22 @@ impl GoalWorktreeAdapter {
         binding["mainTreeDirty"] = json!(dirty);
         if binding["targetBranch"].is_string() {
             let tip = json!(resolve_commit(&repo.root, "HEAD"));
+            if let (Some(base), Some(target)) = (binding["baseCommit"].as_str(), tip.as_str())
+                && base != target
+                && let Ok(common) = local_checkout_git(&repo.root, &["merge-base", base, target])
+            {
+                binding["baseDiverged"] = json!(common != base && common != target);
+            }
             binding["targetTip"] = tip.clone();
             binding["expectedTargetTip"] = tip;
         }
         if isolate {
             let slug = safe_segment(slug, "task").replace('.', "-");
-            let digest = format!("{:x}", Sha256::digest(plan_id.as_bytes()));
-            let branch = format!("{}/task/{slug}-{}", self.branch_prefix, &digest[..16]);
+            let branch = format!(
+                "{}/task/{slug}-{}",
+                self.branch_prefix,
+                task_branch_suffix(plan_id)
+            );
             binding["taskBranch"] = json!(branch);
             binding["branch"] = json!(branch);
             block_binding(&mut binding, "prepare", "preparation_pending");
@@ -940,6 +1109,8 @@ impl GoalWorktreeAdapter {
             .common_lock(common)
             .map_err(|error| ("prepare", error.code))?;
         let path = self.worktree_dir(plan_id);
+        workbench::guard_path(&self.data_home, &path, common, branch)
+            .map_err(|e| ("prepare", e.code))?;
         self.with_management_claim(
             WorktreeResourceAction::Prepare,
             plan_id,
@@ -1157,6 +1328,7 @@ impl GoalWorktreeAdapter {
     ) -> Result<HandoffOutcome, ProjectError> {
         if handle.target_branch.is_empty() {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "target_branch_unbound",
                 detail: "a named target branch is required".to_owned(),
             });
@@ -1177,6 +1349,7 @@ impl GoalWorktreeAdapter {
         let wt_dirty = local_checkout_git(&handle.worktree_path, &["status", "--porcelain"])?;
         if !wt_dirty.is_empty() {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "worktree_dirty",
                 detail: "task worktree has uncommitted changes".to_owned(),
             });
@@ -1188,6 +1361,7 @@ impl GoalWorktreeAdapter {
         let target_dirty = local_checkout_git(&handle.repository_root, &["status", "--porcelain"])?;
         if !target_dirty.is_empty() || recovery::merge_pending(&handle.repository_root)? {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "target_workspace_dirty",
                 detail: "target workspace has uncommitted changes".to_owned(),
             });
@@ -1199,6 +1373,7 @@ impl GoalWorktreeAdapter {
         .unwrap_or_default();
         if current_branch != handle.target_branch {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "target_branch_changed",
                 detail: format!(
                     "expected branch {}, currently on {}",
@@ -1212,6 +1387,7 @@ impl GoalWorktreeAdapter {
         }
         if before != expected_tip {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "target_tip_changed",
                 detail: "target tip no longer matches the bound target".into(),
             });
@@ -1260,8 +1436,9 @@ impl GoalWorktreeAdapter {
                     return Err(ProjectError::new("execution_outcome_unknown", err.detail));
                 }
                 Ok(HandoffOutcome::Stopped {
+                    diagnostics: Value::Null,
                     reason: "merge_conflict",
-                    detail: err.detail,
+                    detail: "Git reported a merge conflict.".into(),
                 })
             }
         }

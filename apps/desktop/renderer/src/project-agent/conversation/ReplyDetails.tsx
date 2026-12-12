@@ -5,40 +5,32 @@ import { ReplyDetailsContext } from './ReplyContext';
 import { BotProcess, type ProcessDisclosure } from './BotProcess';
 import { CardDiagnostics } from './CardView';
 import { DelegatedWork } from './DelegatedWork';
-import { PeerIcon } from '../../ui/icons';
-
 /** Uses the same live/history projection as the chat; it has no execution path. */
-export function ReplyDetails({ row, loading = false, workspaceId, botName, workspacePath, workIndex, i18n, onOpenEvidence, onOpenWork, disclosure, relatedTurns = [], onOpenRelatedReply }: {
+export function ReplyDetails({ row, segments, earlier = false, onLoadEarlier, loading = false, workspaceId, botName, workspacePath, workIndex, i18n, onOpenWork, disclosure }: {
   readonly row: ConversationDisplayRow | undefined;
+  readonly segments?: readonly Exclude<ConversationDisplayRow, { type: 'separator' }>[];
+  readonly earlier?: boolean;
+  readonly onLoadEarlier?: () => void;
   readonly loading?: boolean;
   readonly workspaceId: string; readonly botName: string; readonly workIndex: BotWorkIndex;
   readonly workspacePath?: string;
-  readonly i18n: I18nRuntime; readonly onOpenEvidence: (id: string) => void;
+  readonly i18n: I18nRuntime;
   readonly onOpenWork: (id: string) => void;
   readonly disclosure: ProcessDisclosure;
-  readonly relatedTurns?: readonly string[];
-  readonly onOpenRelatedReply?: (id: string) => void;
 }) {
   if (loading) return <p className="bot-reply-details-note" role="status">{i18n.t('projectAgent.background.loading')}</p>;
   if (!row || row.type === 'separator') return <p className="bot-reply-details-note">{i18n.t('projectAgent.chat.context.unavailable')}</p>;
-  const evidenceRefs = row.type === 'message' ? row.processRounds?.flatMap(round =>
-    round.toolCalls.flatMap(call => call.evidenceRef ? [call.evidenceRef] : [])) : undefined;
   const message = row.type === 'message' ? row.message : undefined;
   const work = replyWork(message ?? { sources: [], marks: [], meta: {}, replyTo: row.activity?.replyTo ?? [] }, workIndex);
+  const diagnosticCards = message?.cards.filter(card => card.kind === 'agent_unavailable' && card.content) ?? [];
   return <div className="bot-reply-details" data-reply-id={message?.id ?? row.activity?.turnId}>
-    <BotProcess row={row} botName={botName} workspacePath={workspacePath} i18n={i18n} disclosure={disclosure} />
-    <ReplyDetailsContext key={message?.id ?? row.activity?.turnId} workspaceId={workspaceId} message={message} evidenceRefs={evidenceRefs} i18n={i18n} onOpenEvidence={onOpenEvidence}>
-      {relatedTurns.length && onOpenRelatedReply ? <details className="bot-reply-related-turns">
-        <summary><span>{i18n.t('projectAgent.chat.reply.related', { count: relatedTurns.length })}</span><PeerIcon name="chevronDown" size={12} /></summary>
-        {relatedTurns.map((id, index) => <button type="button" key={id} onClick={() => onOpenRelatedReply(id)}>
-          {i18n.t('projectAgent.chat.reply.relatedTurn', { number: index + 1 })}
-        </button>)}
-      </details> : null}
-      {work.length ? <section className="bot-reply-work-section" aria-label={i18n.t('projectAgent.chat.work.heading')}>
+    <BotProcess row={row} segments={segments} earlier={earlier} onLoadEarlier={onLoadEarlier} botName={botName} workspacePath={workspacePath} i18n={i18n} disclosure={disclosure} />
+    <ReplyDetailsContext key={message?.id ?? row.activity?.turnId} workspaceId={workspaceId} message={message} i18n={i18n}>
+      {work.length ? <section className="bot-trace-card bot-reply-work-section" aria-label={i18n.t('projectAgent.chat.work.heading')}>
         <h3>{i18n.t('projectAgent.chat.work.heading')}</h3>
         <DelegatedWork rows={work} botName={botName} i18n={i18n} onOpen={onOpenWork} disclosure={disclosure} />
       </section> : null}
-      {message ? <CardDiagnostics cards={message.cards} i18n={i18n} /> : null}
+      {diagnosticCards.length ? <CardDiagnostics cards={diagnosticCards} i18n={i18n} /> : null}
     </ReplyDetailsContext>
   </div>;
 }

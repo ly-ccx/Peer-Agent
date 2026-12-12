@@ -4,8 +4,8 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { createDeviceStore } from './device-store.mjs';
 import { createGatewayHttpServer } from './http-server.mjs';
-import { createRemoteBindingStore } from '../../../packages/runtime-node/src/remote-binding-store.mjs';
-import { connectRemoteDevice } from '../../../packages/runtime-node/src/remote-device-connection.mjs';
+import { createRemoteBindingStore } from '../../desktop/electron/main/host-runtime/remote-binding-store.mjs';
+import { connectRemoteDevice } from '../../desktop/electron/main/host-runtime/remote-device-connection.mjs';
 
 for (const saveFails of [false, true]) {
   test(`connector-drives-enrollment-save-fails-${saveFails}`, { timeout: 8000 }, async t => {

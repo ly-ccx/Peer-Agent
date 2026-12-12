@@ -254,6 +254,10 @@
   overflow-wrap: anywhere;
 }
 
+.bot-coordination-entries:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .bot-coordination-log > summary:focus-visible,
 .bot-coordination-entries:focus-visible {
   outline: var(--ui-focus-width) solid var(--ui-focus-color);

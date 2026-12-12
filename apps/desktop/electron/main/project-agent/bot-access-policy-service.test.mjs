@@ -25,23 +25,28 @@ test('Bot access mutation remains restricted to the local main window', () => {
   assert.deepEqual(entry.allowedWindowRoles, ['main']);
 });
 
-test('recovery approval cannot reuse a previous Bot policy revision, while plan approval stays separate', async () => {
-  let current = { approvalId: 'old-tool', workspaceId: 'a', conversationId: 'child', planId: 'p', state: 'stale',
-    capabilityId: 'local.file.write', policyRevision: 'bot:a:bot-a:1', argsDigest: 'a'.repeat(64) };
-  let remembered = 0, resumed = 0;
-  const service = createProjectAgentApplicationService({ enabled: () => true,
-    accessAuthority: { resolve: () => ({ ok: true, policy: { workspaceId: 'a', conversationId: 'bot-a', revision: 2 } }) },
-    approvals: { list: () => [current], append: record => { current = record; return record; } },
-    settleLive: () => false, rememberGrant: () => { remembered++; },
-    sessions: { get: () => null, resumeFromApproval: () => { resumed++; return { ok: true }; } },
+test('approval decisions delegate exclusively to Rust Core authority and reject when unavailable', async () => {
+  const seen = [];
+  const service = createProjectAgentApplicationService({
+    enabled: () => true,
+    classicCoreBridge: {
+      isAvailable: () => true,
+      isProjectBotHostActive: () => true,
+      projectBotDecideApproval: async (payload) => {
+        seen.push(payload);
+        return { ok: true, approval: { approvalId: payload.approvalId, state: 'expired', decisionReason: 'permission_policy_changed' } };
+      },
+    },
   });
   const expired = await service.decideApproval({ workspaceId: 'a', approvalId: 'old-tool', decision: 'approve' });
-  assert.equal(expired.approval.state, 'expired'); assert.equal(expired.approval.decisionReason, 'permission_policy_changed');
-  assert.equal(remembered, 0); assert.equal(resumed, 0);
-  current = { ...current, approvalId: 'plan:p', state: 'open', capabilityId: 'goal.plan' };
-  const plan = await service.decideApproval({ workspaceId: 'a', approvalId: 'plan:p', decision: 'approve' });
-  assert.equal(plan.approval.state, 'approved'); assert.equal(resumed, 1);
+  assert.equal(expired.approval.state, 'expired');
+  assert.equal(expired.approval.decisionReason, 'permission_policy_changed');
+  assert.equal(seen.length, 1);
   service.dispose();
+
+  const unavailable = createProjectAgentApplicationService({ enabled: () => true });
+  assert.equal((await unavailable.decideApproval({ workspaceId: 'a', approvalId: 'old-tool', decision: 'approve' })).code, 'HOST_OFFLINE');
+  unavailable.dispose();
 });
 
 test('a committed Bot change retires stale tool cards without retiring a plan or an independent conversation', () => {

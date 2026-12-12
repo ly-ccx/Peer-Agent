@@ -84,7 +84,7 @@ async function takeChannel(
       const request = clientApi.usageGetSnapshot({
         window: query.window, timezone: query.timezone, filters: { groupId, limit: 1 },
         includeLocalLedger: false, refreshSubscription: refresh === 'both', refreshVendor: true,
-        forceRefresh: force,
+        refreshRuntime: false, forceRefresh: force,
       });
       inFlight.add(request);
       let snapshot;
@@ -188,7 +188,7 @@ class UsageReadEntry {
     const localNeeded = !retryId && (force || Date.now() >= this.localAt);
     if (localNeeded) {
       this.publish({ ...this.state, read: { ...this.state.read, loading: true } });
-      void clientApi.usageGetSnapshot({ ...this.query, forceRefresh: force }).then(snapshot => {
+      void clientApi.usageGetSnapshot({ ...this.query, forceRefresh: force, refreshRuntime: true }).then(snapshot => {
         if (!current()) return;
         this.localAt = Date.now() + cacheTtl;
         this.publish({ ...this.state, read: { snapshot } });
@@ -240,16 +240,28 @@ class UsageReadEntry {
           if (previous) results.set(groupId, { ...previous, snapshot: { ...previous.snapshot,
             l3: { ...previous.snapshot.l3, freshness: 'stale' },
             l4: { ...previous.snapshot.l4, vendor: previous.snapshot.l4.vendor && { ...previous.snapshot.l4.vendor, freshness: 'stale' } },
+            quotaChannels: previous.snapshot.quotaChannels?.map(entry => ({ ...entry, freshness: 'stale', refreshFailure: status })),
           } });
         }
         if (!reading) {
           this.pending.delete(groupId);
-          const resets = [channel?.snapshot.l3.windows, channel?.snapshot.l3.vendor?.windows].flatMap(windows =>
-            windows?.flatMap(item => {
-              const window = (item.window ?? item) as { reset?: string; resetsAt?: string };
-              const reset = timestamp(window.reset ?? window.resetsAt);
+          const observed = channel ?? results.get(groupId);
+          const resets = [
+            ...[observed?.snapshot.l3.windows, observed?.snapshot.l3.vendor?.windows].flatMap(windows =>
+              windows?.flatMap(item => {
+                const nested = item.window;
+                const source = nested !== null && typeof nested === 'object' && !Array.isArray(nested)
+                  ? nested as Readonly<Record<string, unknown>>
+                  : item;
+                const raw = source.reset ?? source.resetsAt;
+                const reset = timestamp(typeof raw === 'number' || typeof raw === 'string' ? raw : undefined);
+                return Number.isFinite(reset) ? [reset] : [];
+              }) ?? []),
+            ...observed?.snapshot.quotaChannels?.flatMap(entry => entry.windows.flatMap(window => {
+              const reset = timestamp(window.resetsAt ?? window.reset);
               return Number.isFinite(reset) ? [reset] : [];
-            }) ?? []);
+            })) ?? [],
+          ];
           this.targetExpiry.set(groupId, Math.min(at + (channelFailed(outcome) ? failureTtl : cacheTtl), ...resets));
         }
         publishChannels(results, outcomes);

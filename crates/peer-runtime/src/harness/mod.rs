@@ -2,7 +2,11 @@
 //! describes the transport independently of authorization to run a turn.
 mod acp;
 mod pool;
-pub use acp::{AcpApprovalBridge, AcpEvent, AcpLease, AcpOpened, GenericAcpClientDriver};
+pub use acp::{
+    AcpApprovalBridge, AcpDeniedTargetCategory, AcpEvent, AcpLease, AcpOpened, AcpPermissionDenial,
+    GenericAcpClientDriver, acp_permission_denied_text, acp_tool_error, acp_tool_input,
+    acp_tool_name, acp_tool_terminal,
+};
 pub use pool::{CodexLease, RuntimePool};
 mod approval;
 pub use approval::HarnessApproval;
@@ -16,6 +20,11 @@ pub use claude::{
 mod checkout;
 pub use checkout::WorkerCheckout;
 mod cli_resolve;
+mod installer;
+pub use installer::{
+    ArchiveOverride, HostTools, InstallProgress, InstallReceipt, ManagedInstallRequest,
+    install_managed_runtime,
+};
 mod codex;
 mod codex_approval;
 pub use codex_approval::CodexApprovalBridge;
@@ -23,10 +32,18 @@ mod driver;
 mod instance;
 pub use instance::{
     AdmittedCodexLaunch, admit_acp_instance, admit_claude_instance, admit_codex_instance,
-    admit_direct_instance, admit_worker_instance, discovered_instances, probe_instance,
+    admit_direct_instance, admit_direct_instance_with_probe, admit_worker_instance,
+    cached_image_input_support, discovered_instances, probe_instance, record_image_input_support,
     validate_binary_override,
 };
-mod permissions;
+mod media;
+pub use media::{
+    EXTERNAL_MAX_IMAGE_BYTES_CLAUDE, EXTERNAL_MAX_IMAGE_BYTES_DEFAULT, EXTERNAL_MAX_IMAGE_COUNT,
+    EXTERNAL_MAX_TOTAL_IMAGE_BYTES, ExternalImageAttachment, MULTIMODAL_FRAME_LIMIT,
+    MULTIMODAL_WRITE_TIMEOUT, image_ext_for_external_mime, is_supported_external_image_mime,
+    matches_image_magic, max_external_image_bytes,
+};
+pub(crate) mod permissions;
 pub use permissions::{
     AcpPermissions, ClaudePermissions, CodexPermissions, RuntimePermissionDecision,
     RuntimePermissionTranslator, RuntimeToolAccess, runtime_file_target,
@@ -36,6 +53,7 @@ pub use launch_resources::{
     ExternalGatewayRequest, ExternalLaunchResources, drive_managed_engine, revoke_managed_launch,
 };
 mod process;
+pub use process::{WorkerProcesses, worker_process_identity};
 mod transcript;
 pub mod worker;
 use cli_resolve::EngineCli;
@@ -48,8 +66,10 @@ use std::{sync::LazyLock, time::Duration};
 pub use transcript::HarnessTranscript;
 
 // The first process also pays for its interpreter or native CLI cold start.
-// Handshake, schema, and login-shell discovery each have their own deadline.
-const VERSION_PROBE_BUDGET: Duration = Duration::from_secs(2);
+// A Python .par or a cold Node/uvx launch can spend several seconds before
+// `--version` prints. Handshake, schema, and login-shell discovery each have
+// their own deadline.
+const VERSION_PROBE_BUDGET: Duration = Duration::from_secs(6);
 
 pub struct RuntimeCatalog;
 
@@ -120,7 +140,7 @@ impl RuntimeCatalog {
             diagnostic: None,
             admission_blockers: vec![],
         };
-        let probe = async {
+        let probe: Result<(), &'static str> = async {
             let launch = cli_resolve::resolve(engine.ok_or("runtime_kind_reserved")?).await?;
             let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
             if kind == RuntimeKind::Codex {
@@ -143,28 +163,20 @@ impl RuntimeCatalog {
                 .find(|part| is_semver(part))
                 .ok_or("runtime_invalid_version")?;
             result.version = Some(version.to_owned());
+            result.protocol = Some(protocol.into());
             match kind {
                 RuntimeKind::Codex => {
-                    let (handshake, schema) = tokio::join!(
-                        codex::handshake(&launch, dir.path()),
-                        codex::schema(&launch, dir.path())
-                    );
-                    let catalog = handshake?;
-                    result.protocol = Some(protocol.into());
-                    let mut capabilities = schema?;
-                    capabilities.models = catalog.models;
-                    capabilities.efforts = catalog.shared_efforts;
-                    result.capabilities = Some(capabilities);
+                    // No saved instance was supplied. A blank account directory
+                    // must not be reported as the user's available models.
+                    codex::schema(&launch, dir.path()).await?;
+                    Err("runtime_account_unverified")
                 }
                 RuntimeKind::ClaudeCode => {
                     claude::verify_version(version)?;
-                    claude::handshake(&launch, dir.path()).await?;
-                    result.capabilities = Some(claude::capabilities());
+                    Err("runtime_account_unverified")
                 }
                 _ => unreachable!(),
             }
-            result.protocol = Some(protocol.into());
-            Ok(())
         }
         .await;
         result.diagnostic = probe.err().map(str::to_owned);
@@ -210,6 +222,7 @@ impl PeerBuiltinHarness {
                 supports_cancel: true,
                 supports_pre_dispatch_round_limit: true,
                 supports_process_tree_containment: true,
+                supports_image_input: Some(true),
                 quota_source: QuotaSource::Combined,
                 models: Vec::new(),
                 efforts: Vec::new(),
@@ -417,15 +430,25 @@ wait
         // can associate this detached process with the managed CLI.
         timeout(Duration::from_secs(1), async {
             loop {
-                let output = tokio::process::Command::new("/bin/ps")
-                    .args(["-o", "ppid=", "-p", &detached.as_raw_pid().to_string()])
-                    .output()
-                    .await
-                    .unwrap();
-                let parent = String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .parse::<i32>()
-                    .unwrap();
+                #[cfg(target_os = "macos")]
+                let parent = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(
+                    detached.as_raw_pid(),
+                    1,
+                )
+                .unwrap()
+                .pbi_ppid as i32;
+                #[cfg(target_os = "linux")]
+                let parent = {
+                    let output = tokio::process::Command::new("/bin/ps")
+                        .args(["-o", "ppid=", "-p", &detached.as_raw_pid().to_string()])
+                        .output()
+                        .await
+                        .unwrap();
+                    String::from_utf8_lossy(&output.stdout)
+                        .trim()
+                        .parse::<i32>()
+                        .unwrap()
+                };
                 if parent != pids["main"].as_raw_pid()
                     && rustix::process::getpgid(rustix::process::Pid::from_raw(parent))
                         .is_ok_and(|group| group.as_raw_pid() != cli.group() as i32)

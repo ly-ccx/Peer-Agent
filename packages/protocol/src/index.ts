@@ -5,7 +5,7 @@ export type * from './computer-use.ts';
 export type * from './group-chat.ts';
 export type * from './routine.ts';
 export type * from './persistent-workspace.ts';
-export { isGlobalBotProfile } from './project.ts';
+export { isGlobalBotProfile, resolveRuntimeImageInputSupport } from './project.ts';
 export { BOT_CONTEXT_BOUNDARY_KIND } from './project.ts';
 export type { NewBotConversationResult, EnsureGlobalBotResult, GlobalBotErrorCode, GlobalBotPreferences, GlobalBotPreferencesResult, GlobalBotPreferencesUpdate, GlobalBotRpc, GlobalBotRpcFailure, GlobalBotRpcNotifications } from './project.ts';
 export type { BotTeam, BotTeams, BotTeamsResult, UpdateBotTeams, BotTeamsRpc, BotTeamsNotifications } from './workspace.ts';
@@ -38,10 +38,10 @@ export { deriveSessionFacts, type SessionFactSnapshot } from './session-facts.ts
 export { runtimeSessionFacts, runtimeSessionOwnership, hasPendingRuntimeSessions } from './runtime-session-facts.ts';
 export type { RuntimeHandling, RuntimeSessionFacts, RuntimeSessionOwnership, ResourceWaitScope, ResourceWaitReference,
   ResourceWaitFact, ResourceWaitInspection, ResourceWaitPort } from './runtime-session-facts.ts';
-export { projectAgentFailureKind, classifyProjectAgentFailure, type ProjectRecoveryFailureKind, type ProviderRequestRecovery, type ProjectAgentTurnRecovery, type ReplyAnchorCandidate } from './project-agent-failure.ts';
+export { readAcpDenialDiagnostic, type AcpDenialDiagnostic, projectAgentFailureKind, classifyProjectAgentFailure, type ProjectRecoveryFailureKind, type ProjectAgentFailureFacts, type ProviderRequestRecovery, type ProjectAgentTurnRecovery, type ReplyAnchorCandidate } from './project-agent-failure.ts';
 export type { EvidenceSourceDescription, EvidenceDeliveryBinding, EvidenceDelivery, ProjectAgentEvidenceReadRequest, ProjectAgentEvidenceReadResult } from './evidence-inspection.ts';
 export { toolActivityPreview, toolActivitySummary } from './tool-activity-preview.ts';
-export { isModelReasoningEffort, modelReasoningLevels, modelDefaultReasoningEffort, type ModelReasoningEffort } from './model-reasoning.ts';
+export { KNOWN_MODEL_REASONING_EFFORTS, isModelReasoningEffort, modelReasoningLevels, modelDefaultReasoningEffort, sortReasoningEfforts, type KnownModelReasoningEffort, type ModelReasoningEffort } from './model-reasoning.ts';
 export type {
   SelectionRange,
   SelectionReference,
@@ -94,6 +94,10 @@ export type {
   NativeUsageRecoveryProgress,
   UnifiedUsageQuery,
   UnifiedUsageSnapshot,
+  UsageQuotaChannel,
+  UsageQuotaCredits,
+  UsageQuotaKind,
+  UsageQuotaWindow,
   UsageObservationPage,
   UsageDailyBucket,
   UsageActivity,
@@ -535,6 +539,7 @@ export type LlmDiagnosticErrorCategory =
   | 'permission_denied'
   | 'model_not_found'
   | 'protocol_mismatch'
+  | 'request_incompatible'
   | 'capability_mismatch'
   | 'local_runtime_stopped'
   | 'timeout'
@@ -643,7 +648,10 @@ export type {
 /** 订阅额度窗口（session / weekly / model 等）。 */
 export interface LlmSubscriptionQuotaWindow {
   readonly id: string;
+  readonly kind?: 'rolling_5h' | 'daily' | 'weekly' | 'monthly' | 'session' | 'model_pool' | 'mcp' | 'key_limit' | 'balance';
   readonly label?: string;
+  readonly available?: boolean;
+  readonly channelId?: string;
   readonly remainingPercent?: number;
   readonly usedPercent?: number;
   readonly resetsAt?: string;
@@ -679,6 +687,7 @@ export interface LlmSubscriptionQuota {
   readonly authMethod?: LlmAuthMethod;
   readonly provider?: 'chatgpt' | 'grok';
   readonly planLabel?: string;
+  readonly credits?: import('./usage-accounting.ts').UsageQuotaCredits;
   readonly remainingPercent?: number;
   readonly usedPercent?: number;
   readonly resetsAt?: string;
@@ -768,8 +777,10 @@ export interface LlmProviderConfigView extends LlmProviderConfig {
 }
 
 // ── Provider 多模型（父子）模型 ─────────────────────────────────────────────
-// 一个 provider（父）共享鉴权与接入信息（apiKey / baseUrl / OAuth），
-// 其下挂多个模型（子），每个模型各自持有模型级参数（上下文/定价/推理/自定义 Header）。
+// 一个 provider（父）共享鉴权与接入信息（apiKey / baseUrl / OAuth / customHeaders），
+// 其下挂多个模型（子），每个模型各自持有模型级参数（上下文/定价/推理）。
+// customHeaders 是连接级配置：按渠道单份保存、组内模型共享，打平后的每条记录读到的是同一份；
+// 它只在连接表单编辑，不属于模型级参数。
 // 存储层以此父子结构落盘，但 listProviders() 仍向下游打平成 provider×model 组合
 // （复合 id = groupId::modelId），以最小化聊天路由 / 凭证解析 / 聊天区的改动面。
 
@@ -877,6 +888,8 @@ export function resolveLlmModelOptionChoice(
 
 // ADR 28: 订阅(OAuth)登录后从远程拉取的可用模型项。
 export interface LlmModelInfo {
+  readonly reasoningDefaultEffort?: string;
+  readonly maxContextWindow?: number;
   readonly id: string;
   readonly label: string;
   // 模型创建时间戳(秒),用于"最新"排序;远程未提供时缺省。
@@ -907,14 +920,16 @@ export interface LlmModelInfo {
 }
 
 // 列模型结果。source 标明数据来源:
-// - 'builtin' : 订阅(codex 平面)内置权威目录,平面无列模型接口,内置即真值。
+// - 'builtin' : 离线保底。cache 只复用同账号的目录快照。
 // - 'remote'  : 通过 provider 的公开远程接口或官方 SDK 动态拉取。
 // - 'fallback': 远程失败后的兜底(保留以兼容历史诊断语义)。
 // - 'local'   : 从本机 provider 登录态/cache 派生的目录。
 export interface LlmModelListResult {
   readonly success: boolean;
   readonly models: readonly LlmModelInfo[];
-  readonly source?: 'builtin' | 'remote' | 'fallback' | 'local';
+  readonly source?: 'builtin' | 'remote' | 'fallback' | 'local' | 'cache';
+  readonly fetchedAt?: number;
+  readonly stale?: boolean;
   readonly error?: string;
 }
 
@@ -1203,6 +1218,7 @@ export * from './compaction.ts';
 export * from './context-accounting.ts';
 export * from './memory.ts';
 export * from './system-context.ts';
+export * from './handoff-card.ts';
 export * from './goal.ts';
 export * from './acceptance-close-gate.ts';
 export * from './acceptance-basis.ts';
@@ -1220,7 +1236,6 @@ export * from './project.ts';
 export * from './objectives.ts';
 export * from './remote-access-settings.ts';
 
-export type { BotModelSelectionUpdateRequest, BotModelSelectionUpdateResult } from './bot-model-selection.ts';
 export * from './local-image.ts';
 export * from './local-read.ts';
 export * from './native-process.ts';
@@ -1262,4 +1277,6 @@ export type { WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView } from
 export * from "./parent-coordination.js";
 
 export * from "./project-matter.ts";
+export * from "./decision-gate.ts";
+export * from "./event-wait.ts";
 export * from './runtime-manifest.ts';

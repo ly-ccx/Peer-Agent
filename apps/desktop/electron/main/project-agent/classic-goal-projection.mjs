@@ -1,4 +1,4 @@
-import { projectClassicGoals, projectHistory } from '@peer-agent/runtime-node';
+import { projectClassicGoals, projectHistory } from '../host-runtime/index.mjs';
 
 /** A current read batch, never an execution or permission snapshot. */
 export function createClassicGoalProjection({ registry, conversationStore, goalPlanStore }) {

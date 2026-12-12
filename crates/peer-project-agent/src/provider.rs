@@ -71,6 +71,7 @@ pub struct TurnExecutionState {
     pub cancelled_session_ids: Vec<String>,
     pub coordination_notice_sessions: HashSet<String>,
     pub wake_reports: Arc<HashMap<String, crate::WorkSessionReport>>,
+    pub(crate) matter_review_wake_ids: Vec<String>,
     pub published_interactive_refs: Vec<String>,
     pub activated_packs: Vec<String>,
     pub(crate) mounted_tools: Vec<MountedTool>,
@@ -87,6 +88,7 @@ pub struct TurnExecutionState {
     pub(crate) matter: crate::matter::tools::TurnMatterAuthorization,
     pub(crate) matter_changes: Vec<Value>,
     pub(crate) pending_handoff: Option<(String, DelegationHandoff)>,
+    pub(crate) turn_action: crate::turn_action::TurnActionFacts,
 }
 
 #[derive(Clone, Debug)]
@@ -811,7 +813,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             Self::manifest(
                 "request_obligation_authorization",
                 "local.delegation.request_obligation_authorization",
-                "Request a user-confirmed authorization grant to retire/restore execution follow-up or close an unsettled claim.",
+                "Request host authorization to retire/restore execution follow-up or close an unsettled claim. Proven-dead legacy close_claim may be host-issued without a user card.",
                 json!({
                     "type": "object",
                     "required": ["items"],
@@ -968,6 +970,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         }
         manifests.push(Self::manifest("memory_read_topic","local.memory.read_topic","Read a governed Markdown topic by stable identity and optional revision.",json!({"type":"object","required":["topic_id"],"properties":{"topic_id":{"type":"string"},"revision":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false})));
         manifests.extend(crate::matter::tools::manifests());
+        manifests.extend(crate::orchestration::services::manifests());
         manifests.extend(crate::routine_tools::manifests());
         manifests.extend(crate::bot_bus::tools::manifests());
         manifests
@@ -976,7 +979,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
     fn prepare(
         &mut self,
         capability: &str,
-        args: Value,
+        mut args: Value,
         _workspace: &Path,
         _home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
@@ -991,7 +994,10 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                 self.lease_epoch.clone(),
             );
         }
-        if !capability.starts_with("local.delegation.")
+        if let Some(tool) = crate::orchestration::services::tool_for(capability) {
+            tool.validate_orchestration(&args)
+                .map_err(|_| HostError("INVALID_INPUT"))?;
+        } else if !capability.starts_with("local.delegation.")
             && !capability.starts_with("local.memory.")
             && !capability.starts_with("local.objective.")
             && !capability.starts_with("local.continuity.")
@@ -1000,6 +1006,13 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             && capability != INTERACTIVE_INSPECT_CAPABILITY
         {
             return Err(HostError("tool_not_projected"));
+        }
+        if capability == crate::matter::tools::CANCEL_CAPABILITY {
+            crate::matter::cancel_cleanup_flags(&args)
+                .map_err(|_| HostError("INVALID_ARGUMENTS"))?;
+        }
+        if capability == "local.matter.matter_read" {
+            crate::matter::normalize_matter_read_offsets(&mut args);
         }
         Ok(Box::new(PreparedProjectEffect {
             capability: capability.to_owned(),
@@ -1011,6 +1024,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             state: Arc::clone(&self.state),
             memory_epoch: self.memory_epoch,
             lease_epoch: self.lease_epoch.clone(),
+            admission: None,
         }))
     }
 }
@@ -1025,11 +1039,25 @@ struct PreparedProjectEffect {
     state: Arc<Mutex<TurnExecutionState>>,
     memory_epoch: Option<u64>,
     lease_epoch: Option<String>,
+    admission: Option<peer_runtime::providers::EffectAdmission>,
 }
 
 impl PreparedEffect for PreparedProjectEffect {
     fn args(&self) -> &Value {
         &self.args
+    }
+
+    fn admission(&mut self, port: peer_runtime::providers::EffectAdmission) {
+        self.admission = Some(port);
+    }
+
+    fn destructive_review(&self) -> Option<&'static str> {
+        (self.capability == crate::matter::tools::CANCEL_CAPABILITY && self.args["force"] == true)
+            .then_some(crate::matter::tools::FORCE_CLEANUP_REVIEW)
+    }
+
+    fn requires_scoped_approval(&self) -> bool {
+        self.capability == crate::matter::tools::CANCEL_CAPABILITY
     }
 
     fn requires_once_approval(&self) -> bool {
@@ -1052,7 +1080,13 @@ impl PreparedEffect for PreparedProjectEffect {
     }
 
     fn permission(&self) -> ProviderPermission {
-        ProviderPermission::ProjectControl
+        if crate::orchestration::services::tool_for(&self.capability)
+            .is_some_and(|t| t.is_read_only())
+        {
+            ProviderPermission::Read
+        } else {
+            ProviderPermission::ProjectControl
+        }
     }
 
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, HostError> {
@@ -1065,6 +1099,14 @@ impl PreparedEffect for PreparedProjectEffect {
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         Ok(Box::pin(async move {
+            if self.destructive_review().is_some() {
+                let Some(gate) = &self.admission else {
+                    return EffectOutcome::not_dispatched("runtime_approval_unavailable");
+                };
+                if let Err(error) = gate.check().await {
+                    return EffectOutcome::not_dispatched(error.0);
+                }
+            }
             if cancel.is_cancelled() {
                 return EffectOutcome {
                     status: "cancelled",
@@ -1087,6 +1129,30 @@ impl PreparedEffect for PreparedProjectEffect {
                 });
             let res = if lease_changed {
                 Err(ProjectError::code("LEASE_REQUIRED").into())
+            } else if let Some(tool) = crate::orchestration::services::tool_for(&self.capability) {
+                (|| -> Result<_, ProjectError> {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| ProjectError::code("TURN_UNAVAILABLE"))?;
+                    if state.conversation_id != call.conversation_id()
+                        || self.lease_epoch.as_deref().is_none_or(|epoch| {
+                            !self
+                                .coordination
+                                .holds_generation(&state.workspace_id, epoch)
+                        })
+                    {
+                        return Err(ProjectError::code("LEASE_REQUIRED"));
+                    }
+                    crate::orchestration::services::execute(
+                        &self.data_home,
+                        &self.supervisor,
+                        &mut state,
+                        tool,
+                        &self.args,
+                    )
+                })()
+                .map_err(Into::into)
             } else if crate::bot_bus::tools::CAPABILITIES.contains(&self.capability.as_str()) {
                 (|| -> Result<_, ProjectError> {
                     let state = self
@@ -1830,6 +1896,9 @@ pub(crate) fn commit_composed_reply(
     let at = crate::now_iso();
     let mut msg = composed.message;
     msg["createdAt"] = json!(at);
+    if !fallback && !state.matter_review_wake_ids.is_empty() {
+        msg["meta"]["matterWakeEventIds"] = json!(state.matter_review_wake_ids);
+    }
     if !fallback {
         capture_explicit_requests(data_home, state);
     }
@@ -1878,6 +1947,7 @@ pub(crate) fn commit_composed_reply(
     if fallback {
         msg["meta"]["fallback"] = json!(true);
     }
+    crate::turn_action::stamp_reply(&mut msg, &state.turn_action);
 
     if surfacing == Surfacing::Digest {
         DigestQueue::new(data_home).hold(
@@ -3141,6 +3211,70 @@ fn project_isolation_receipt(out: &mut Value, plan: &Value) {
     }
 }
 
+fn matter_tool_failure(capability: &str, error: crate::matter::MatterError) -> CapFailure {
+    let collaboration = matches!(
+        capability,
+        "local.matter.matter_dispatch"
+            | "local.matter.matter_read"
+            | "local.matter.matter_post"
+            | "local.matter.matter_submit"
+            | "local.matter.matter_resolve"
+            | "local.matter.handoff_run"
+            | crate::matter::tools::CANCEL_CAPABILITY
+    );
+    let code = match error {
+        crate::matter::MatterError::RuntimeRejected(error) => {
+            let admission = serde_json::from_str::<Value>(&error.detail).ok();
+            return CapFailure {
+                err: error,
+                extra: admission.map(|value| json!({"runtimeAdmission":value})),
+            };
+        }
+        crate::matter::MatterError::ClosingBlocked(blockers) => {
+            return ProjectError::new(
+                "MATTER_CLOSING_BLOCKED",
+                json!({"closingBlockers":blockers}).to_string(),
+            )
+            .into();
+        }
+        crate::matter::MatterError::ArtifactTooLarge {
+            field,
+            bytes,
+            limit,
+        } => {
+            return CapFailure {
+                err: ProjectError::new(
+                    "matter_artifact_too_large",
+                    format!("{field} is {bytes} bytes; limit is {limit}"),
+                ),
+                extra: Some(json!({
+                    "recoverable": true,
+                    "field": field,
+                    "bytes": bytes,
+                    "limit": limit,
+                })),
+            };
+        }
+        crate::matter::MatterError::Rejected(code) => code,
+        crate::matter::MatterError::Store(
+            peer_store::matter::MatterStoreError::RevisionConflict { .. },
+        ) => "REVISION_CONFLICT",
+        crate::matter::MatterError::Store(
+            peer_store::matter::MatterStoreError::OperationConflict,
+        ) if collaboration => "OPERATION_CONFLICT",
+        _ => "MATTER_UNAVAILABLE",
+    };
+    let failure = ProjectError::code(code);
+    if collaboration {
+        CapFailure {
+            err: failure,
+            extra: Some(json!({"recoverable": true, "code": code})),
+        }
+    } else {
+        failure.into()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_project_capability(
     capability: &str,
@@ -3188,30 +3322,7 @@ fn execute_project_capability(
             }
             crate::matter::MatterService::new(data_home)
                 .execute_tool(supervisor, &mut state, cap, tool_call_id, args)
-                .map_err(|error| {
-                    let code = match error {
-                        crate::matter::MatterError::RuntimeRejected(error) => {
-                            let admission = serde_json::from_str::<Value>(&error.detail).ok();
-                            return CapFailure {
-                                err: error,
-                                extra: admission.map(|value| json!({"runtimeAdmission":value})),
-                            };
-                        }
-                        crate::matter::MatterError::ClosingBlocked(blockers) => {
-                            return ProjectError::new(
-                                "MATTER_CLOSING_BLOCKED",
-                                json!({"closingBlockers":blockers}).to_string(),
-                            )
-                            .into();
-                        }
-                        crate::matter::MatterError::Rejected(code) => code,
-                        crate::matter::MatterError::Store(
-                            peer_store::matter::MatterStoreError::RevisionConflict { .. },
-                        ) => "REVISION_CONFLICT",
-                        _ => "MATTER_UNAVAILABLE",
-                    };
-                    ProjectError::code(code).into()
-                })
+                .map_err(|error| matter_tool_failure(cap, error))
         }
         "local.delegation.spawn_session" => {
             if state.matter.target.is_some() {
@@ -3361,14 +3472,32 @@ fn execute_project_capability(
                 };
                 let ev_total = report.evidence_refs.len();
                 let ev_refs: Vec<&String> = report.evidence_refs.iter().take(12).collect();
-                let worker_out: String = if report.worker_output.chars().count() > 3800 {
-                    let head: String = report.worker_output.chars().take(3800).collect();
-                    format!(
-                        "{head}\n…[truncated; total {} chars]",
-                        report.worker_output.chars().count()
+                let report_detail = args["detail"].as_str() == Some("report");
+                let (worker_out, output_page) = if report_detail {
+                    let offset = args["offset"].as_u64().unwrap_or(0);
+                    let max_chars = args["maxChars"].as_u64().unwrap_or(8_000);
+                    let (text, total, truncated) =
+                        crate::matter::page_report(&report.worker_output, offset, max_chars);
+                    (
+                        text,
+                        Some(json!({
+                            "offset": offset,
+                            "maxChars": max_chars.clamp(1, 32_000),
+                            "totalChars": total,
+                            "truncated": truncated,
+                        })),
+                    )
+                } else if report.worker_output.chars().count() > 3_800 {
+                    let head: String = report.worker_output.chars().take(3_800).collect();
+                    let path = report.report_path.as_deref().unwrap_or("report.md");
+                    (
+                        format!(
+                            "{head}\n…[preview only, not the complete worker output. Read `{path}` with get_session detail=report, offset, and maxChars.]"
+                        ),
+                        None,
                     )
                 } else {
-                    report.worker_output.clone()
+                    (report.worker_output.clone(), None)
                 };
                 let mut compact_report = json!({
                     "taskBrief": brief_preview,
@@ -3377,7 +3506,14 @@ fn execute_project_capability(
                     "verdictOutcome": report.verdict_outcome,
                     "independentVerifier": report.independent_verifier,
                     "workerOutput": worker_out,
+                    "reportPath": report.report_path,
+                    "reportBytes": report.report_bytes,
+                    "diffPath": report.diff_path,
+                    "diffSummary": report.diff_summary,
                 });
+                if let Some(page) = output_page {
+                    compact_report["outputPage"] = page;
+                }
                 if let Ok(plan) =
                     supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)
                 {

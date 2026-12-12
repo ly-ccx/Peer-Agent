@@ -5,9 +5,13 @@
  */
 import type { BotListItem, BotListSession, FollowUpProjection, MatterRun, MatterSummary } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
+import { isActivelyVerifying, isAwaitingBotReport, isStalledRunningStatusLabel, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
-export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> & { readonly focusDecision?: boolean };
+export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> & {
+  readonly focusDecision?: boolean;
+  readonly dossier?: 'report' | 'spec' | 'diff' | 'timeline';
+  readonly diffPath?: string;
+};
 
 export type ShellView =
   | { readonly kind: 'bot'; readonly workspaceId: string }
@@ -90,6 +94,12 @@ export function navigateTo(state: NavigationState, next: ShellView): NavigationS
   const current = currentNavigationView(state);
   const expandedBots = { ...state.expandedBots, [next.workspaceId]: true };
   if (viewsEqual(current, next)) {
+    // Preserve updated Matter sub-view fields (dossier, diffPath, focusDecision)
+    // in place without pushing a duplicate stack entry.
+    if (current && current.kind === 'matter' && next.kind === 'matter' && current.matter !== next.matter) {
+      const stack = state.stack.map((entry, idx) => (idx === state.index ? next : entry));
+      return { ...state, stack, expandedBots };
+    }
     return { ...state, expandedBots };
   }
   const head = state.index >= 0 ? state.stack.slice(0, state.index + 1) : [];
@@ -158,6 +168,11 @@ export function pruneDeletedWorkspace(state: NavigationState, deletedWorkspaceId
       if (idx <= state.index) nextIndex -= 1;
       return;
     }
+    // Collapse consecutive duplicates created by pruning an intervening workspace (e.g. [A, B, A] -> [A]).
+    if (remaining.length > 0 && viewsEqual(remaining[remaining.length - 1]!, entry)) {
+      if (idx <= state.index) nextIndex -= 1;
+      return;
+    }
     remaining.push(entry);
   });
   const clamped = remaining.length === 0 ? -1 : Math.max(0, Math.min(remaining.length - 1, nextIndex));
@@ -203,7 +218,7 @@ function fromBotListSession(session: BotListSession): SidebarTaskEntry | null {
     ...(session.startedAt ? { startedAt: session.startedAt } : {}),
     ...(session.endedAt ? { endedAt: session.endedAt } : {}),
     followUp: session.followUp,
-    phaseLabel: session.phaseLabel,
+    phaseLabel: isStalledRunningStatusLabel(session.status, session.phaseLabel) ? undefined : session.phaseLabel,
     anchorMessageId: session.anchorMessageId,
     planId: session.planId,
   };
@@ -221,7 +236,7 @@ function fromDrawerSession(session: DrawerSession): SidebarTaskEntry {
     followUp: session.followUp,
     verificationActive: session.verificationActive,
     blockedReason: session.blockedReason,
-    phaseLabel: session.statusLabel,
+    phaseLabel: isStalledRunningStatusLabel(session.status, session.statusLabel) ? undefined : session.statusLabel,
     anchorMessageId: session.anchorMessageId || undefined,
     planId: session.planId,
   };

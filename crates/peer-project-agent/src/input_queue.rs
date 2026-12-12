@@ -27,6 +27,19 @@ const MAX_QUEUE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 200_000;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub fn is_handoff_answer(answer: &str) -> bool {
+    answer
+        .trim()
+        .strip_prefix("card:question:")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(session, question)| {
+            !matches!(session, "reply" | "objective")
+                && question
+                    .split(':')
+                    .any(|part| part.trim().starts_with("handoff"))
+        })
+}
+
 pub fn input_message_id(input_id: &str) -> Result<String, ProjectError> {
     let trimmed = input_id.trim();
     if !is_valid_input_id(trimmed) {
@@ -94,7 +107,7 @@ impl ProjectInput {
         }
     }
 
-    fn conversation_message(&self) -> Result<Value, ProjectError> {
+    fn conversation_message(&self, attachments: Option<&[Value]>) -> Result<Value, ProjectError> {
         let msg_id = input_message_id(&self.input_id)?;
         let mut msg = json!({
             "id": msg_id,
@@ -121,7 +134,7 @@ impl ProjectInput {
         if !self.attachment_refs.is_empty() {
             msg["attachmentRefs"] = json!(self.attachment_refs);
         }
-        if let Some(ref atts) = self.attachments
+        if let Some(atts) = attachments
             && !atts.is_empty()
         {
             msg["attachments"] = json!(atts);
@@ -146,14 +159,21 @@ impl ProjectInput {
     }
 
     fn validate_for_delivery(&self) -> Result<(), ProjectError> {
-        if !has_user_content(self.conversation_text(), self.attachments.as_deref()) {
+        self.validate_record(self.attachments.as_deref())
+    }
+
+    fn validate_record(&self, attachments: Option<&[Value]>) -> Result<(), ProjectError> {
+        if !has_user_content(self.conversation_text(), attachments) {
             return Err(ProjectError::code("EMPTY_INPUT"));
         }
-        ConversationStore::validate_project_message(&self.conversation_message()?, &self.created_at)
-            .map_err(|error| match error {
-                peer_store::StoreError::HistoryLimit => ProjectError::code("INPUT_TOO_LARGE"),
-                _ => ProjectError::code("INVALID_QUEUED_INPUT"),
-            })
+        ConversationStore::validate_project_message(
+            &self.conversation_message(attachments)?,
+            &self.created_at,
+        )
+        .map_err(|error| match error {
+            peer_store::StoreError::HistoryLimit => ProjectError::code("INPUT_TOO_LARGE"),
+            _ => ProjectError::code("INVALID_QUEUED_INPUT"),
+        })
     }
 }
 
@@ -168,8 +188,20 @@ struct CursorState {
     executed_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     completed_input_ids: Vec<String>,
+    /// Unread rows the user explicitly abandoned. Consume skips them.
+    /// Completion and retry still may not skip an unread row by themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    abandoned_input_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     explicit_retries: BTreeMap<String, String>,
+    /// Single-row permanent delivery rejections quarantined so they cannot block later inputs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    quarantined_inputs: BTreeMap<String, String>,
+}
+
+fn cursor_skips(cursor: &CursorState, id: &str) -> bool {
+    cursor.completed_input_ids.iter().any(|item| item == id)
+        || cursor.abandoned_input_ids.iter().any(|item| item == id)
 }
 
 pub struct SubmitInputRequest<'a> {
@@ -258,6 +290,40 @@ fn optional_history_token(value: Option<&str>) -> Option<String> {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+fn open_queue_for_append(file: &Path) -> Result<(fs::File, u64), ProjectError> {
+    let mut options = OpenOptions::new();
+    options.read(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let handle = options
+        .open(file)
+        .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
+    let metadata = handle
+        .metadata()
+        .map_err(|_| ProjectError::code("IO_ERROR"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Repair older queues before appending. Never chmod a link target.
+        let named = fs::symlink_metadata(file).map_err(|_| ProjectError::code("IO_ERROR"))?;
+        if !named.is_file()
+            || metadata.nlink() != 1
+            || (metadata.dev(), metadata.ino()) != (named.dev(), named.ino())
+        {
+            return Err(ProjectError::code("IO_ERROR"));
+        }
+        if metadata.mode() & 0o7777 != 0o600 {
+            handle
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| ProjectError::code("IO_ERROR"))?;
+        }
+    }
+    Ok((handle, metadata.len()))
 }
 
 impl InputQueue {
@@ -416,6 +482,9 @@ impl InputQueue {
             ProjectError,
         >,
     ) -> Result<ProjectInput, ProjectError> {
+        if request.answer_to.as_deref().is_some_and(is_handoff_answer) {
+            return Err(ProjectError::code("HANDOFF_ACTION_REQUIRED"));
+        }
         let ws = request.workspace_id.trim();
         let input_id = request.input_id.trim();
         if !is_valid_workspace_id(ws) {
@@ -436,10 +505,11 @@ impl InputQueue {
                 }
                 if let Some(requested) = runtime_override {
                     if let Some(locked) = &found.locked_runtime {
-                        crate::runtime_binding::check_conversation_override(locked, requested)?;
-                        if found.runtime_override.as_ref().is_some_and(|stored| {
-                            stored.model != requested.model || stored.effort != requested.effort
-                        }) {
+                        if !crate::runtime_binding::same_runtime_target(locked, requested)
+                            || found.runtime_override.as_ref().is_some_and(|stored| {
+                                stored.model != requested.model || stored.effort != requested.effort
+                            })
+                        {
                             return Err(ProjectError::code("input_runtime_conflict"));
                         }
                     } else if found.runtime_override.as_ref() != Some(requested) {
@@ -451,18 +521,17 @@ impl InputQueue {
             if let Some(binding) = runtime_override {
                 binding.validate().map_err(ProjectError::code)?;
             }
-            let normalized_attachments = if request.attachments.is_empty() {
-                None
-            } else {
-                lock.check_owned()?;
-                Some(crate::attachments::persist_input_attachments(
-                    &self.runtime_root.join(ws),
-                    &request.attachments,
-                )?)
-            };
             if text.len() > MAX_TEXT_BYTES {
                 return Err(ProjectError::code("INPUT_TOO_LARGE"));
             }
+            let mut staged = (!request.attachments.is_empty())
+                .then(|| {
+                    crate::attachments::StagedUploads::prepare(
+                        &self.runtime_root.join(ws),
+                        &request.attachments,
+                    )
+                })
+                .transpose()?;
             let history_ref =
                 optional_history_token(request.history_ref.as_deref()).map(Value::String);
             let history_snapshot_id =
@@ -498,7 +567,9 @@ impl InputQueue {
                 quote_refs: request.quote_refs.clone(),
                 task_refs: request.task_refs.clone(),
                 attachment_refs: request.attachment_refs.clone(),
-                attachments: normalized_attachments,
+                attachments: staged
+                    .as_mut()
+                    .map(|uploads| std::mem::take(&mut uploads.inline)),
                 resource_feedback: None,
                 created_at: now_iso(),
                 memory_source_admission: Some(source_admission),
@@ -507,26 +578,23 @@ impl InputQueue {
                 history_snapshot_id,
                 history_confirmed,
             };
-            row.validate_for_delivery()?;
+            // The history budget covers blob references. Admission additionally
+            // checks image content and per-engine limits before the first write.
+            row.validate_record(staged.as_ref().map(|uploads| uploads.records.as_slice()))?;
             if let Some((locked, binding)) = admit(&row, &existing)? {
                 row.locked_runtime = Some(locked);
                 row.runtime_override = Some(binding);
+            }
+            if let Some(uploads) = staged {
+                lock.check_owned()?;
+                row.attachments = Some(uploads.persist()?);
             }
             let file = self.queue_file(ws)?;
             let mut line = serde_json::to_string(&row)
                 .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
             line.push('\n');
             lock.check_owned()?;
-            let mut handle = OpenOptions::new()
-                .read(true)
-                .create(true)
-                .append(true)
-                .open(&file)
-                .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-            let bytes = handle
-                .metadata()
-                .map_err(|_| ProjectError::code("IO_ERROR"))?
-                .len();
+            let (mut handle, bytes) = open_queue_for_append(&file)?;
             if bytes.saturating_add(line.len() as u64) > MAX_QUEUE_BYTES {
                 return Err(ProjectError::code("INPUT_QUEUE_LIMIT"));
             }
@@ -621,13 +689,7 @@ impl InputQueue {
         &self,
         workspace_id: &str,
     ) -> Result<(Vec<ProjectInput>, CursorState, usize, usize), ProjectError> {
-        let cursor = self.read_checked_cursor(workspace_id)?;
-        let (inputs, damaged_suffix) =
-            self.scan_inputs(workspace_id, cursor.input_id.as_deref())?;
-        let (delivered, executed) = Self::cursor_offsets(&inputs, &cursor)?;
-        if damaged_suffix {
-            return Err(ProjectError::code("CORRUPT_INPUT_QUEUE"));
-        }
+        let (inputs, cursor, delivered, executed) = self.consume_snapshot(workspace_id)?;
         if inputs[delivered..]
             .iter()
             .any(|item| item.validate_for_delivery().is_err())
@@ -635,6 +697,31 @@ impl InputQueue {
             return Err(ProjectError::code("INVALID_QUEUED_INPUT"));
         }
         Ok((inputs, cursor, delivered, executed))
+    }
+
+    /// Snapshot used by `consume_with_route`: preserves strict cursor/file integrity
+    /// while validating unread rows individually so a single malformed row can be
+    /// quarantined without head-of-line blocking later valid messages.
+    fn consume_snapshot(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(Vec<ProjectInput>, CursorState, usize, usize), ProjectError> {
+        let cursor = self.read_checked_cursor(workspace_id)?;
+        let (inputs, damaged_suffix) =
+            self.scan_inputs(workspace_id, cursor.input_id.as_deref())?;
+        let (delivered, executed) = Self::cursor_offsets(&inputs, &cursor)?;
+        if damaged_suffix {
+            return Err(ProjectError::code("CORRUPT_INPUT_QUEUE"));
+        }
+        Ok((inputs, cursor, delivered, executed))
+    }
+
+    pub fn quarantined_reason(&self, workspace_id: &str, input_id: &str) -> Option<String> {
+        self.read_checked_cursor(workspace_id)
+            .ok()?
+            .quarantined_inputs
+            .get(input_id)
+            .cloned()
     }
 
     fn cursor_offsets(
@@ -656,6 +743,7 @@ impl InputQueue {
         }
         // Legacy queues may omit old, independently settled identities.
         // A completion or retry may never authorize skipping a known unread row.
+        // An explicit handoff abandon is the only unread hole, and consume honors it.
         if inputs[delivered..].iter().any(|row| {
             cursor.completed_input_ids.contains(&row.input_id)
                 || cursor.explicit_retries.contains_key(&row.input_id)
@@ -709,13 +797,18 @@ impl InputQueue {
         if self.is_known_empty(workspace_id, sources.as_ref()) {
             return PendingProbe::Empty;
         }
-        match self.delivery_snapshot(workspace_id) {
+        // A parseable unread row with invalid input is work for the consumer:
+        // it records a quarantine receipt and continues through the queue.
+        match self.consume_snapshot(workspace_id) {
             Ok((inputs, cursor, delivered, executed)) => {
-                let unread = inputs.len() - delivered;
+                let unread = inputs[delivered..]
+                    .iter()
+                    .filter(|item| !cursor_skips(&cursor, &item.input_id))
+                    .count();
                 let count = unread
                     + inputs[executed..delivered]
                         .iter()
-                        .filter(|item| !cursor.completed_input_ids.contains(&item.input_id))
+                        .filter(|item| !cursor_skips(&cursor, &item.input_id))
                         .count();
                 if count == 0 {
                     self.remember_empty(workspace_id, sources);
@@ -732,14 +825,6 @@ impl InputQueue {
         self.pending_probe(workspace_id) != PendingProbe::Empty
     }
 
-    pub(crate) fn unread_inputs(
-        &self,
-        workspace_id: &str,
-    ) -> Result<(Vec<ProjectInput>, usize), ProjectError> {
-        let (inputs, _, delivered, _) = self.delivery_snapshot(workspace_id)?;
-        Ok((inputs, delivered))
-    }
-
     pub(crate) fn has_runnable(
         &self,
         workspace_id: &str,
@@ -749,13 +834,16 @@ impl InputQueue {
         if self.is_known_empty(workspace_id, sources.as_ref()) {
             return Ok(false);
         }
-        let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace_id)?;
-        if inputs.len() > delivered {
+        let (inputs, cursor, delivered, executed) = self.consume_snapshot(workspace_id)?;
+        if inputs[delivered..]
+            .iter()
+            .any(|item| !cursor_skips(&cursor, &item.input_id))
+        {
             return Ok(true);
         }
         let mut any_pending = false;
         for input in &inputs[executed..delivered] {
-            if !cursor.completed_input_ids.contains(&input.input_id) {
+            if !cursor_skips(&cursor, &input.input_id) {
                 any_pending = true;
                 if can_execute(input) {
                     return Ok(true);
@@ -777,8 +865,7 @@ impl InputQueue {
         self.with_lock(workspace_id, |lock| {
             let (inputs, cursor, _, executed) = self.delivery_snapshot(workspace_id)?;
             if inputs[executed..].iter().any(|input| {
-                input.thread_target.is_main()
-                    && !cursor.completed_input_ids.contains(&input.input_id)
+                input.thread_target.is_main() && !cursor_skips(&cursor, &input.input_id)
             }) {
                 return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
             }
@@ -790,16 +877,31 @@ impl InputQueue {
     pub(crate) fn with_thread_snapshot<T>(
         &self,
         workspace: &str,
-        target: &ConversationThreadTarget,
-        read: impl FnOnce(bool, &[ProjectInput]) -> Result<T, ProjectError>,
+        _target: &ConversationThreadTarget,
+        read: impl FnOnce(&mut ThreadQueueAccess<'_>) -> Result<T, ProjectError>,
     ) -> Result<T, ProjectError> {
         self.with_lock(workspace, |lock| {
-            let (rows, cursor, _, executed) = self.delivery_snapshot(workspace)?;
-            let pending = rows[executed..].iter().any(|row| {
-                row.thread_target == *target && !cursor.completed_input_ids.contains(&row.input_id)
-            });
+            let mut access = self.queue_access(workspace, lock)?;
             lock.check_owned()?;
-            read(pending, &rows)
+            read(&mut access)
+        })
+    }
+
+    fn queue_access<'a>(
+        &'a self,
+        workspace: &'a str,
+        lock: &'a DirectoryLock,
+    ) -> Result<ThreadQueueAccess<'a>, ProjectError> {
+        let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace)?;
+        Ok(ThreadQueueAccess {
+            queue: self,
+            workspace,
+            lock,
+            inputs,
+            delivered,
+            executed,
+            completed_input_ids: cursor.completed_input_ids,
+            abandoned_input_ids: cursor.abandoned_input_ids,
         })
     }
 
@@ -812,7 +914,10 @@ impl InputQueue {
             .into_iter()
             .take(delivered)
             .skip(executed)
-            .filter(|input| !cursor.completed_input_ids.contains(&input.input_id))
+            .filter(|input| {
+                !input.answer_to.as_deref().is_some_and(is_handoff_answer)
+                    && !cursor_skips(&cursor, &input.input_id)
+            })
             .collect())
     }
 
@@ -860,6 +965,7 @@ impl InputQueue {
             && executed == delivered
             && delivered == inputs.len()
             && cursor.completed_input_ids.is_empty()
+            && cursor.abandoned_input_ids.is_empty()
             && cursor.explicit_retries.is_empty()
         {
             return Ok(ConsumeOutcome {
@@ -868,11 +974,89 @@ impl InputQueue {
             });
         }
         self.with_lock(ws, |lock| {
-            let (inputs, mut cursor, start, _) = self.delivery_snapshot(ws)?;
+            let (inputs, mut cursor, start, _) = self.consume_snapshot(ws)?;
             let mut consumed = Vec::new();
             for item in &inputs[start..] {
-                let conversation = route(item)?;
-                let mut msg = item.conversation_message()?;
+                if cursor
+                    .abandoned_input_ids
+                    .iter()
+                    .any(|id| id == &item.input_id)
+                {
+                    cursor.input_id = Some(item.input_id.clone());
+                    cursor.consumed_at = Some(now_iso());
+                    cursor.abandoned_input_ids.retain(|id| id != &item.input_id);
+                    if !cursor
+                        .completed_input_ids
+                        .iter()
+                        .any(|id| id == &item.input_id)
+                    {
+                        cursor.completed_input_ids.push(item.input_id.clone());
+                    }
+                    lock.check_owned()?;
+                    self.write_cursor_state(ws, &cursor)?;
+                    continue;
+                }
+                let quarantine = |cursor: &mut CursorState, reason: &str| -> Result<(), ProjectError> {
+                    peer_runtime::diagnostics::stderr_line(format_args!(
+                        "quarantining undeliverable queued input workspace={ws} input_id={} reason={reason}",
+                        item.input_id
+                    ));
+                    cursor.input_id = Some(item.input_id.clone());
+                    cursor.consumed_at = Some(now_iso());
+                    cursor.abandoned_input_ids.retain(|id| id != &item.input_id);
+                    if !cursor
+                        .completed_input_ids
+                        .iter()
+                        .any(|id| id == &item.input_id)
+                    {
+                        cursor.completed_input_ids.push(item.input_id.clone());
+                    }
+                    if cursor.quarantined_inputs.len() >= 200
+                        && let Some(oldest) = cursor.quarantined_inputs.keys().next().cloned()
+                    {
+                        cursor.quarantined_inputs.remove(&oldest);
+                    }
+                    cursor
+                        .quarantined_inputs
+                        .insert(item.input_id.clone(), reason.to_owned());
+                    lock.check_owned()?;
+                    self.write_cursor_state(ws, cursor)
+                };
+                if item.answer_to.as_deref().is_some_and(is_handoff_answer) {
+                    quarantine(&mut cursor, "HANDOFF_ACTION_REQUIRED")?;
+                    continue;
+                }
+                if let Err(err) = item.validate_for_delivery() {
+                    quarantine(&mut cursor, err.code)?;
+                    continue;
+                }
+                let conversation = match route(item) {
+                    Ok(conv) => conv,
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            "NOT_FOUND"
+                                | "MATTER_NOT_FOUND"
+                                | "MATTER_CLOSED"
+                                | "MATTER_ARCHIVED"
+                                | "CONVERSATION_REQUIRED"
+                                | "INPUT_THREAD_REQUIRED"
+                                | "INVALID_INPUT"
+                                | "INVALID_QUEUED_INPUT"
+                        ) =>
+                    {
+                        quarantine(&mut cursor, err.code)?;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let mut msg = match item.conversation_message(item.attachments.as_deref()) {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        quarantine(&mut cursor, err.code)?;
+                        continue;
+                    }
+                };
                 if let Some(rows) = item
                     .resource_feedback
                     .as_deref()
@@ -887,7 +1071,8 @@ impl InputQueue {
                         )
                         .is_none()
                     {
-                        return Err(ProjectError::code("history_resource_feedback_unsupported"));
+                        quarantine(&mut cursor, "history_resource_feedback_unsupported")?;
+                        continue;
                     }
                     msg["resourceFeedback"] = json!(rows);
                     msg["feedbackOwner"] = json!(ws);
@@ -967,7 +1152,10 @@ impl InputQueue {
         let replies: HashSet<&str> = replied_message_ids.iter().map(String::as_str).collect();
         for item in &inputs[..=delivered_idx] {
             let msg_id = format!("input-{}", item.input_id);
-            if completed.contains(&item.input_id) || replies.contains(msg_id.as_str()) {
+            if item.answer_to.as_deref().is_some_and(is_handoff_answer)
+                || completed.contains(&item.input_id)
+                || replies.contains(msg_id.as_str())
+            {
                 acked.insert(item.input_id.clone());
             }
         }
@@ -1052,6 +1240,9 @@ impl InputQueue {
             let inputs = self.read_inputs_unlocked(ws)?;
             let mut cursor = self.read_checked_cursor(ws)?;
             Self::cursor_offsets(&inputs, &cursor)?;
+            if turn_id.is_some() && cursor.explicit_retries.contains_key(target_id) {
+                return Ok(false);
+            }
             let Some(delivered_idx) = cursor
                 .input_id
                 .as_deref()
@@ -1085,9 +1276,10 @@ impl InputQueue {
             }
             acked.remove(target_id);
             if let Some(turn_id) = turn_id {
-                cursor
-                    .explicit_retries
-                    .insert(target_id.to_owned(), turn_id.to_owned());
+                cursor.explicit_retries.insert(
+                    target_id.to_owned(),
+                    format!("{turn_id}~{}", uuid::Uuid::new_v4()),
+                );
             } else {
                 cursor.explicit_retries.remove(target_id);
             }
@@ -1129,15 +1321,17 @@ impl InputQueue {
                 }
             }
         }
-        if let Some(comp) = obj.get("completedInputIds") {
-            let Some(arr) = comp.as_array() else {
-                return Err(ProjectError::code("CORRUPT_INPUT_CURSOR"));
-            };
-            if arr
-                .iter()
-                .any(|item| !item.as_str().is_some_and(is_valid_input_id))
-            {
-                return Err(ProjectError::code("CORRUPT_INPUT_CURSOR"));
+        for key in ["completedInputIds", "abandonedInputIds"] {
+            if let Some(comp) = obj.get(key) {
+                let Some(arr) = comp.as_array() else {
+                    return Err(ProjectError::code("CORRUPT_INPUT_CURSOR"));
+                };
+                if arr
+                    .iter()
+                    .any(|item| !item.as_str().is_some_and(is_valid_input_id))
+                {
+                    return Err(ProjectError::code("CORRUPT_INPUT_CURSOR"));
+                }
             }
         }
         serde_json::from_value(val).map_err(|_| ProjectError::code("CORRUPT_INPUT_CURSOR"))
@@ -1155,10 +1349,13 @@ impl InputQueue {
         let inputs = self.read_inputs_strict(ws)?;
         let state = self.read_checked_cursor(ws)?;
         let (delivered, executed) = Self::cursor_offsets(&inputs, &state)?;
-        let depth = inputs.len() - delivered;
+        let depth = inputs[delivered..]
+            .iter()
+            .filter(|item| !cursor_skips(&state, &item.input_id))
+            .count();
         let execution_depth = inputs[executed..delivered]
             .iter()
-            .filter(|item| !state.completed_input_ids.contains(&item.input_id))
+            .filter(|item| !cursor_skips(&state, &item.input_id))
             .count();
         Ok(InputDiagnosticSnapshot {
             depth,
@@ -1166,6 +1363,129 @@ impl InputQueue {
             cursor: state.input_id,
             executed_cursor: state.executed_input_id,
         })
+    }
+
+    fn settle_handoff_unlocked(
+        &self,
+        workspace: &str,
+        thread: &ConversationThreadTarget,
+        failure_ids: &[String],
+        abandon_unread: bool,
+    ) -> Result<(), ProjectError> {
+        if !failure_ids.is_empty() {
+            let inputs = self.read_inputs_unlocked(workspace)?;
+            let mut cursor = self.read_checked_cursor(workspace)?;
+            Self::cursor_offsets(&inputs, &cursor)?;
+            self.compute_pending_execution(workspace, &inputs, &mut cursor, failure_ids, &[])?;
+        }
+        if abandon_unread {
+            self.abandon_unread_unlocked(workspace, thread)?;
+        }
+        Ok(())
+    }
+
+    fn abandon_unread_unlocked(
+        &self,
+        workspace: &str,
+        thread: &ConversationThreadTarget,
+    ) -> Result<(), ProjectError> {
+        let (inputs, mut cursor, mut delivered, mut executed) =
+            self.delivery_snapshot(workspace)?;
+        let mut abandoned: HashSet<String> = cursor.abandoned_input_ids.iter().cloned().collect();
+        for item in &inputs[delivered..] {
+            if item.thread_target == *thread {
+                abandoned.insert(item.input_id.clone());
+            }
+        }
+        while delivered < inputs.len() && abandoned.contains(&inputs[delivered].input_id) {
+            let id = inputs[delivered].input_id.clone();
+            abandoned.remove(&id);
+            cursor.input_id = Some(id.clone());
+            cursor.consumed_at = Some(now_iso());
+            if executed == delivered {
+                cursor.executed_input_id = Some(id);
+                executed += 1;
+            } else if !cursor.completed_input_ids.iter().any(|item| item == &id) {
+                cursor.completed_input_ids.push(id);
+            }
+            delivered += 1;
+        }
+        cursor.abandoned_input_ids = abandoned
+            .into_iter()
+            .filter(|id| {
+                inputs
+                    .iter()
+                    .position(|row| row.input_id == *id)
+                    .is_some_and(|index| index >= delivered)
+            })
+            .collect();
+        cursor.abandoned_input_ids.sort();
+        cursor.completed_input_ids.sort();
+        cursor.completed_input_ids.dedup();
+        self.write_cursor_state(workspace, &cursor)
+    }
+}
+
+pub(crate) struct ThreadQueueAccess<'a> {
+    queue: &'a InputQueue,
+    workspace: &'a str,
+    lock: &'a DirectoryLock,
+    inputs: Vec<ProjectInput>,
+    delivered: usize,
+    executed: usize,
+    completed_input_ids: Vec<String>,
+    abandoned_input_ids: Vec<String>,
+}
+
+impl ThreadQueueAccess<'_> {
+    pub(crate) fn inputs(&self) -> &[ProjectInput] {
+        &self.inputs
+    }
+
+    pub(crate) fn pending_for<'b>(
+        &'b self,
+        target: &'b ConversationThreadTarget,
+    ) -> impl Iterator<Item = (bool, &'b ProjectInput)> + 'b {
+        self.inputs
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, row)| {
+                if index < self.executed
+                    || row.thread_target != *target
+                    || self
+                        .completed_input_ids
+                        .iter()
+                        .any(|id| id == &row.input_id)
+                    || self
+                        .abandoned_input_ids
+                        .iter()
+                        .any(|id| id == &row.input_id)
+                {
+                    return None;
+                }
+                Some((index < self.delivered, row))
+            })
+    }
+
+    pub(crate) fn settle(
+        &mut self,
+        thread: &ConversationThreadTarget,
+        failure_ids: &[String],
+        abandon_unread: bool,
+    ) -> Result<(), ProjectError> {
+        if failure_ids.is_empty() && !abandon_unread {
+            return Ok(());
+        }
+        self.lock.check_owned()?;
+        self.queue
+            .settle_handoff_unlocked(self.workspace, thread, failure_ids, abandon_unread)?;
+        let refreshed = self.queue.queue_access(self.workspace, self.lock)?;
+        self.inputs = refreshed.inputs;
+        self.delivered = refreshed.delivered;
+        self.executed = refreshed.executed;
+        self.completed_input_ids = refreshed.completed_input_ids;
+        self.abandoned_input_ids = refreshed.abandoned_input_ids;
+        Ok(())
     }
 }
 
@@ -1194,6 +1514,107 @@ mod tests {
         assert!(outcome.consumed.is_empty());
         assert!(outcome.pending_execution.is_empty());
         assert!(legacy.check_owned().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_queue_is_private_on_create_and_legacy_append() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempdir().unwrap();
+        let queue = InputQueue::new(home.path());
+        let file = queue.queue_file("ws").unwrap();
+        for input_id in ["first", "second"] {
+            if file.exists() {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            queue
+                .submit_input(&SubmitInputRequest {
+                    workspace_id: "ws",
+                    input_id,
+                    surface: "desktop",
+                    text: "Private",
+                    anchor_refs: vec![],
+                    quote_refs: vec![],
+                    task_refs: vec![],
+                    attachment_refs: vec![],
+                    attachments: vec![],
+                    answer_to: None,
+                    history_ref: None,
+                    history_snapshot_id: None,
+                    history_confirmed: None,
+                })
+                .unwrap();
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+        }
+        assert_eq!(queue.list("ws").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn legacy_handoff_input_is_quarantined_even_if_previously_delivered() {
+        let dir = tempdir().unwrap();
+        let conv_store = ConversationStore::new(dir.path());
+        let conv = conv_store
+            .create_project_conversation(
+                &NewProjectConversation {
+                    id: None,
+                    title: "Bot",
+                    workspace_id: "ws-1",
+                    workspace_path: Some("/tmp/repo"),
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "project_agent",
+                    created_at: &now_iso(),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let conv_id = conv["id"].as_str().unwrap();
+
+        let queue = InputQueue::new(dir.path());
+        let mut req = SubmitInputRequest {
+            workspace_id: "ws-1",
+            input_id: "in-1",
+            surface: "tui",
+            text: "Hello bot",
+            anchor_refs: vec![],
+            quote_refs: vec![],
+            task_refs: vec![],
+            attachment_refs: vec![],
+            attachments: vec![],
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        };
+        let legacy = "card:question:s:handoff_conflict-old";
+        req.answer_to = Some(legacy.into());
+        assert_eq!(
+            queue.submit_input(&req).unwrap_err().code,
+            "HANDOFF_ACTION_REQUIRED"
+        );
+        req.answer_to = None;
+        let mut row = queue.submit_input(&req).unwrap();
+        row.answer_to = Some(legacy.into());
+        fs::write(
+            queue.queue_file("ws-1").unwrap(),
+            format!("{}\n", json!(row)),
+        )
+        .unwrap();
+        let outcome = queue.consume("ws-1", conv_id, &conv_store, true).unwrap();
+        assert!(outcome.consumed.is_empty() && outcome.pending_execution.is_empty());
+        let mut cursor = queue.read_cursor_state("ws-1").unwrap();
+        cursor.executed_input_id = None;
+        cursor.completed_input_ids.clear();
+        assert!(
+            queue
+                .compute_pending_execution("ws-1", &[row], &mut cursor, &[], &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1422,10 +1843,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             queue.pending_probe(ws),
-            PendingProbe::Blocked {
-                code: "INVALID_QUEUED_INPUT"
+            PendingProbe::Pending {
+                count: 2,
+                unread: 2
             }
         );
+        assert!(queue.has_runnable(ws, |_| false).unwrap());
         let mut rejected = request("ref-only");
         rejected.text = "\u{feff}";
         rejected.attachment_refs = vec![" ".into()];
@@ -1682,5 +2105,102 @@ mod tests {
         assert_eq!(unconsumed2.len(), 1);
         assert_eq!(unconsumed2[0].input_id, "in-2");
         assert_eq!(unconsumed2[0].answer_to, None);
+    }
+
+    #[test]
+    fn consume_with_route_quarantines_poison_rows_without_blocking_later_inputs() {
+        let dir = tempdir().unwrap();
+        let queue = InputQueue::new(dir.path());
+        let convs = ConversationStore::new(dir.path());
+        let ws = "ws-poison-quarantine";
+        let conv_id = "conv-poison-quarantine";
+        convs
+            .create_project_conversation(
+                &peer_store::NewProjectConversation {
+                    id: Some(conv_id),
+                    title: "Quarantine",
+                    workspace_id: ws,
+                    workspace_path: None,
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "chat",
+                    created_at: "2026-12-10T00:00:00.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let submit = |id: &str, text: &str| {
+            queue
+                .submit_input(&SubmitInputRequest {
+                    workspace_id: ws,
+                    input_id: id,
+                    surface: "desktop",
+                    text,
+                    anchor_refs: vec![],
+                    quote_refs: vec![],
+                    task_refs: vec![],
+                    attachment_refs: vec![],
+                    attachments: vec![],
+                    answer_to: None,
+                    history_ref: None,
+                    history_snapshot_id: None,
+                    history_confirmed: None,
+                })
+                .unwrap()
+        };
+        let first = submit("good-1", "before poison");
+        // Append a malformed row directly to inputs.jsonl to simulate legacy/corrupt single-row poison.
+        let mut bad = first.clone();
+        bad.input_id = "poison-malformed".into();
+        bad.text = "\u{feff}".into();
+        bad.task_refs = vec![" ".into()];
+        let file = queue.queue_file(ws).unwrap();
+        writeln!(
+            OpenOptions::new().append(true).open(&file).unwrap(),
+            "{}",
+            json!(bad)
+        )
+        .unwrap();
+        // Append an unroutable row (simulating a deleted Matter target).
+        let unroutable = submit("poison-missing-matter", "to deleted matter");
+        let after = submit("good-2", "after poison");
+
+        let outcome = queue
+            .consume_with_route(ws, &convs, true, |item| {
+                if item.input_id == unroutable.input_id {
+                    Err(ProjectError::code("MATTER_NOT_FOUND"))
+                } else {
+                    Ok(conv_id.to_owned())
+                }
+            })
+            .unwrap();
+        let consumed_ids: Vec<&str> = outcome
+            .consumed
+            .iter()
+            .map(|i| i.input_id.as_str())
+            .collect();
+        assert_eq!(
+            consumed_ids,
+            vec![first.input_id.as_str(), after.input_id.as_str()]
+        );
+        assert_eq!(
+            queue.quarantined_reason(ws, "poison-malformed").as_deref(),
+            Some("EMPTY_INPUT")
+        );
+        assert_eq!(
+            queue
+                .quarantined_reason(ws, "poison-missing-matter")
+                .as_deref(),
+            Some("MATTER_NOT_FOUND")
+        );
+        // Queue is no longer blocked after quarantine.
+        assert!(matches!(
+            queue.pending_probe(ws),
+            PendingProbe::Pending {
+                count: 2,
+                unread: 0
+            }
+        ));
     }
 }

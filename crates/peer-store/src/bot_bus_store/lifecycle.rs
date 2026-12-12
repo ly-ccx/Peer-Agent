@@ -66,6 +66,32 @@ impl BusTransaction<'_> {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+    /// Non-consuming, recipient-bound view. Never expose packets or internal worker snapshots.
+    pub fn control_inbox(
+        &self,
+        bot: &str,
+        at: i64,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut stmt=self.sql.prepare_cached("SELECT d.id,d.state FROM bus_deliveries d JOIN bus_messages m ON d.message=m.id WHERE d.recipient=?1 AND d.ready<=?2 AND d.expires>?2 AND (d.deadline IS NULL OR d.deadline>?2)
+        AND d.state IN ('pending','delivering','awaiting_async_reply')
+        AND NOT EXISTS(SELECT 1 FROM bus_mutes WHERE bot IN ('*',d.recipient,m.issuer))
+        ORDER BY d.ready,d.id LIMIT ?3 OFFSET ?4")?;
+        let rows = stmt.query_map(params![bot, at, limit.min(101), offset], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut items = vec![];
+        for row in rows {
+            let (id, state) = row?;
+            let (_, env, _) = self.delivery(&id)?;
+            if env.recipient_bot_id != bot {
+                return Err("BUS_NOT_RECIPIENT".into());
+            }
+            items.push(serde_json::json!({"deliveryId":id,"state":state,"sender":env.verified_sender,"correlationId":env.correlation_id,"title":env.title,"summary":env.summary,"replyContract":env.reply_contract}));
+        }
+        Ok(items)
+    }
     pub fn read_passive(&self, bot: &str, at: i64) -> Result<Vec<BotBusDeliveryEnvelope>> {
         let mut stmt = self.sql.prepare_cached("SELECT d.id,d.envelope,d.message,d.coalesced FROM bus_deliveries d INDEXED BY delivery_inbox JOIN bus_messages m ON d.message=m.id
             WHERE d.recipient=?1 AND d.state='pending' AND d.can_wake=0 AND d.expires>?2 AND d.ready<=?2

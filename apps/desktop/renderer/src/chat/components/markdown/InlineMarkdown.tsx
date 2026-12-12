@@ -1,15 +1,18 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { clientApi } from '../../../clientApi';
 import { ImageLightbox } from '../thread/ImageLightbox';
-import { useWorkbenchOptional } from '../../../workbench/WorkbenchContext';
+import { useWorkbenchFileActions } from '../../../workbench/WorkbenchContext';
 import {
   isLocalImagePath,
   loadLocalImageDataUrl,
 } from '../../state/localImagePreview';
 import { findMarkdownImage, findMarkdownLink, safeExternalHref } from './inlineMarkdownLinks';
+import { STREAMING_LINK_PREFIX } from '../../state/streamingTailStabilizer.ts';
 import { DocumentPreviewContext, LocalDocumentRenderingContext } from './DocumentPreviewContext';
 import { documentReferenceLocation, documentReferencePath, documentReferencesInText, isGitReferenceContext } from './documentReference';
 import { PeerIcon } from '../../../ui/icons';
+import { InlineMathView } from './RichMediaBlocks';
+import { findInlineMath } from './richMediaPolicy.ts';
 
 /**
  * 透传当前会话的 workspacePath，作为聊天消息内"相对文件路径"的解析基准。
@@ -109,7 +112,7 @@ function FilePathCode({ raw, alt, children }: { raw: string; alt?: string; child
   const candidate = preview ? documentReferencePath(raw) : null;
   const reference = candidate && preview?.resolve ? preview.resolve(candidate) : candidate;
   const workspacePath = useContext(WorkspacePathContext);
-  const workbench = useWorkbenchOptional();
+  const files = useWorkbenchFileActions();
   const parsed = parseFilePathToken(raw);
   const absPath = parsed ? resolveAbsolutePath(parsed, workspacePath) : null;
   // 透传原始相对路径：当 absPath 在当前 workspace 解析不到时，
@@ -190,13 +193,13 @@ function FilePathCode({ raw, alt, children }: { raw: string; alt?: string; child
   }
 
   const handleOpen = () => {
-    if (workbench) {
+    if (files) {
       if (isDir) {
         // 目录：打开右侧 Workbench 的「文件」视图并定位/展开到该目录。
-        workbench.revealInFiles(absPath, workspacePath ?? undefined, relPath);
+        files.revealInFiles(absPath, workspacePath ?? undefined, relPath);
       } else {
         // 文件：打开 Diff 视图。
-        workbench.openDiff(absPath, workspacePath ?? undefined, relPath);
+        files.openDiff(absPath, workspacePath ?? undefined, relPath);
       }
     } else {
       void clientApi.openPath(absPath);
@@ -346,9 +349,11 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
     const fontToken = findFontToken(text, cursor);
     const imageToken = findMarkdownImage(text, cursor);
     const linkToken = findMarkdownLink(text, cursor);
+    const mathToken = findInlineMath(text, cursor);
     const candidates = [
       ...(imageToken ? [{ type: 'image' as const, ...imageToken }] : []),
       ...(linkToken ? [{ type: 'link' as const, ...linkToken }] : []),
+      ...(mathToken ? [{ type: 'math' as const, start: mathToken.start, end: mathToken.end, tex: mathToken.tex }] : []),
       { type: 'code' as const, start: text.indexOf('`', cursor), marker: '`' },
       { type: 'strong' as const, start: text.indexOf('**', cursor), marker: '**' },
       { type: 'em' as const, start: findSingleStar(text, cursor), marker: '*' },
@@ -363,6 +368,12 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
 
     if (next.start > cursor) {
       nodes.push(mappedText(cursor, next.start));
+    }
+    if (next.type === 'math') {
+      nodes.push(<InlineMathView key={`${keyPrefix}-inline-${tokenIndex}`} tex={next.tex} />);
+      tokenIndex += 1;
+      cursor = next.end;
+      continue;
     }
     if (next.type === 'image') {
       const key = `${keyPrefix}-inline-${tokenIndex}`;
@@ -388,6 +399,12 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
     if (next.type === 'link') {
       const key = `${keyPrefix}-inline-${tokenIndex}`;
       const label = renderInlineMarkdown(next.label, `${key}-label`, undefined, false);
+      if (next.destination.startsWith(STREAMING_LINK_PREFIX)) {
+        nodes.push(<span key={key} className="markdown-streaming-link">{label}</span>);
+        tokenIndex += 1;
+        cursor = next.end;
+        continue;
+      }
       const externalHref = safeExternalHref(next.destination);
       if (externalHref) {
         nodes.push(

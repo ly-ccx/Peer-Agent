@@ -13,6 +13,22 @@ const STDERR: &str = "stderr.txt";
 const METADATA: &str = "metadata.json";
 type Identity = (u64, u64);
 
+// Keep JSON structure intact, including on the initial "running" publication.
+fn write_private_metadata(file: &mut File, metadata: &Value) -> io::Result<()> {
+    fn redact(value: &mut Value) {
+        match value {
+            Value::String(text) => *text = crate::memory_markdown::redact_credential_text(text),
+            Value::Array(items) => items.iter_mut().for_each(redact),
+            Value::Object(fields) => fields.values_mut().for_each(redact),
+            _ => {}
+        }
+    }
+    let mut safe = metadata.clone();
+    redact(&mut safe);
+    serde_json::to_writer(file, &safe)?;
+    Ok(())
+}
+
 fn invalid() -> io::Error {
     io::Error::other("shell_artifact_unavailable")
 }
@@ -170,7 +186,7 @@ mod imp {
 
     fn write_metadata(parent: &File, name: &str, metadata: &Value) -> io::Result<Identity> {
         let mut file = create_file(parent, name)?;
-        serde_json::to_writer(&mut file, metadata)?;
+        write_private_metadata(&mut file, metadata)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         identity(&file)
@@ -317,7 +333,7 @@ mod imp {
 
     fn write_metadata(parent: &Path, name: &str, metadata: &Value) -> io::Result<Identity> {
         let mut file = create_file(parent, name)?;
-        serde_json::to_writer(&mut file, metadata)?;
+        write_private_metadata(&mut file, metadata)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         file_identity(&file)
@@ -353,6 +369,30 @@ mod tests {
         let current: Value =
             serde_json::from_reader(File::open(directory.join(METADATA)).unwrap()).unwrap();
         assert_eq!(current["status"], "running");
+    }
+
+    #[test]
+    fn redacts_running_command_and_nested_final_previews() {
+        let home = tempfile::tempdir().unwrap();
+        let task = "shell_239cc372-7880-4d2e-8e8f-2a1b9bb111a7";
+        let file = home
+            .path()
+            .join(ROOT)
+            .join("2026-11-18")
+            .join(task)
+            .join(METADATA);
+        let mut data = json!({"command":"echo PASSWORD=secret123","status":"running"});
+        let (mut writer, _, _) =
+            ShellArtifacts::begin(home.path(), "2026-11-18T00:00:00Z", task, &data).unwrap();
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(read()["command"], "echo PASSWORD=[REDACTED]");
+        data["output"] = json!({"preview":["keep Bearer privateabc","TOKEN=secret123"]});
+        writer.finish(&data).unwrap();
+        assert_eq!(
+            read()["output"]["preview"],
+            json!(["keep Bearer [REDACTED_TOKEN]", "TOKEN=[REDACTED]"])
+        );
+        assert!(!read().to_string().contains("secret123"));
     }
 
     #[test]

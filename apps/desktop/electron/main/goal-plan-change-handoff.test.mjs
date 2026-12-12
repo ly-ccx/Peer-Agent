@@ -7,7 +7,7 @@ import {
   shouldAutoStartAcceptedGoalRunner,
   shouldAutoStartAcceptedGoalRunnerFromChange,
   shouldRearmFailedGoalPlanFromChange,
-} from '../../../../packages/runtime-node/src/goal-intake-convergence.mjs';
+} from './host-runtime/goal-intake-convergence.mjs';
 
 // Execute the real Desktop composition function without booting Electron.
 // Dependencies are injected; the function body is not reproduced in this test.

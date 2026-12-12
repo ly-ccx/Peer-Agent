@@ -59,8 +59,8 @@
   .capability-tabs {
     @apply grid h-10 w-full max-w-[420px] auto-cols-fr grid-flow-col gap-1 p-1;
     border-radius: var(--ui-radius-panel);
-    background: var(--control-fill);
-    border: 1px solid var(--chrome-hairline);
+    background: var(--segment-track);
+    border: none;
   }
 
   .capability-tabs-row {
@@ -79,13 +79,21 @@
   }
 
   .capability-tabs button.active {
-    color: var(--chrome-keycap-fg);
-    background: var(--chrome-keycap-bg);
-    box-shadow: var(--chrome-keycap-shadow);
+    color: var(--segment-active-fg);
+    background: var(--segment-active-bg);
+    box-shadow: var(--segment-active-shadow);
   }
 
   .capability-sections {
     @apply grid gap-8 pt-6;
+  }
+
+  .capability-sections:focus,
+  .capability-sections:focus-visible,
+  .skill-panel > section[role="tabpanel"]:focus,
+  .skill-panel > section[role="tabpanel"]:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .capability-section {
@@ -389,46 +397,29 @@
     background: var(--paper-raised);
   }
 
-  .skill-panel-content {
-    @apply grid min-h-0 gap-3;
-  }
-
   .skill-sub-tabs {
     @apply flex h-9 items-center gap-1 rounded-[var(--ui-radius-control)] p-1;
-    background: var(--control-fill);
+    background: var(--segment-track);
+    border: none;
     width: fit-content;
   }
 
   .skill-sub-tabs button {
     @apply min-w-0 rounded-[var(--ui-radius-control)] px-4 py-1.5 text-[13px] font-medium;
+    border: none;
+    box-shadow: none;
     color: var(--graphite-soft);
   }
 
   .skill-sub-tabs button:hover {
     color: var(--graphite-base);
-    background: var(--paper-hover);
   }
 
   .skill-sub-tabs button.active {
-    color: var(--chrome-keycap-fg);
-    background: var(--chrome-keycap-bg);
-  }
-
-  .skill-toolbar {
-    @apply flex items-center gap-3 pb-5;
-  }
-
-  .skill-search-box {
-    @apply flex flex-1 items-center gap-2 rounded-[var(--ui-radius-control)] px-3;
-    height: 36px;
-    border: 1px solid var(--chrome-hairline);
-    background: var(--paper-raised);
-    max-width: 320px;
-  }
-
-  .skill-search-icon {
-    @apply shrink-0 text-[14px];
-    color: var(--graphite-fade);
+    border: none;
+    color: var(--segment-active-fg);
+    background: var(--segment-active-bg);
+    box-shadow: var(--segment-active-shadow);
   }
 
   .skill-search-input {
@@ -455,148 +446,6 @@
   .skill-grid {
     @apply grid gap-4;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .skill-market-grid {
-    @apply grid gap-3;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .skill-market-card {
-    @apply relative flex min-w-0 items-start gap-2.5 px-3 py-2.5;
-    border: 1px solid var(--chrome-hairline);
-    border-radius: var(--ui-radius-row);
-    color: var(--graphite-base);
-    background: var(--paper-raised);
-    transition: border-color var(--za-motion-fast) var(--za-ease-standard), box-shadow var(--za-motion-fast) var(--za-ease-standard);
-    overflow: hidden;
-  }
-
-  .skill-market-card::after {
-    content: '';
-    @apply absolute inset-0 rounded-[var(--ui-radius-control)];
-    background: color-mix(in srgb, var(--paper-raised) 32%, transparent);
-    backdrop-filter: blur(1.5px);
-    -webkit-backdrop-filter: blur(2px);
-    opacity: 0;
-    transition: opacity var(--za-motion-medium) var(--za-ease-standard);
-    pointer-events: none;
-  }
-
-  .skill-market-card:hover::after {
-    opacity: 1;
-  }
-
-  .skill-market-card:hover {
-    border-color: var(--chrome-hairline-strong);
-    box-shadow: var(--shadow-panel);
-  }
-
-  .skill-market-card-icon {
-    @apply h-8 w-8 shrink-0 rounded-[var(--ui-radius-control-compact)] object-cover;
-  }
-
-  .skill-market-card-body {
-    @apply grid min-w-0 flex-1 gap-0.5;
-  }
-
-  .skill-market-card-name {
-    @apply truncate text-[13px] font-semibold;
-  }
-
-  .skill-market-card-desc {
-    @apply m-0 text-[11px] leading-relaxed;
-    color: var(--graphite-soft);
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
-  .skill-market-card-meta {
-    @apply flex items-center gap-3 text-[10px];
-    color: var(--graphite-fade);
-  }
-
-  .skill-market-card-footer {
-    @apply flex items-center justify-between;
-  }
-
-  .skill-market-card-services {
-    @apply flex items-center gap-0.5;
-  }
-
-  .skill-market-service-icon {
-    @apply relative flex h-4 w-4 shrink-0 cursor-default items-center justify-center overflow-hidden rounded-[var(--ui-radius-chip)];
-  }
-
-  .skill-market-service-icon img {
-    @apply h-full w-full object-cover;
-  }
-
-  .skill-market-service-placeholder {
-    @apply flex h-full w-full items-center justify-center rounded-[var(--ui-radius-chip)] text-[8px] font-medium;
-    background: var(--control-fill);
-    color: var(--graphite-fade);
-  }
-
-  .skill-market-card-tags {
-    @apply flex flex-wrap gap-1;
-  }
-
-  .skill-market-tag {
-    @apply rounded-[var(--ui-radius-pill)] px-1.5 py-0 text-[8px];
-    background: var(--control-fill);
-    color: var(--graphite-soft);
-  }
-
-  .skill-market-card--installed::after {
-    display: none;
-  }
-
-  .skill-market-card--installed:hover {
-    box-shadow: none;
-  }
-
-  .skill-market-card-badge {
-    @apply absolute text-[10px] font-bold leading-none;
-    top: 10px;
-    right: -20px;
-    padding: 3px 24px;
-    background: var(--state-success);
-    color: var(--paper-raised);
-    transform: rotate(45deg);
-    z-index: 1;
-  }
-
-  .skill-market-card-install-btn {
-    @apply absolute rounded-[var(--ui-radius-control)] px-3 py-1 text-[12px] font-medium;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    z-index: 1;
-    background: var(--chrome-keycap-bg);
-    color: var(--chrome-keycap-fg);
-    border: 1px solid var(--chrome-keycap-border);
-    cursor: pointer;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity var(--za-motion-medium) var(--za-ease-standard);
-    box-shadow: var(--chrome-keycap-shadow);
-  }
-
-  .skill-market-card:hover .skill-market-card-install-btn {
-    opacity: 1;
-    pointer-events: auto;
-  }
-
-  .skill-market-card-install-btn:hover {
-    opacity: 0.92;
-  }
-
-  .skill-market-card-install-btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
   }
 
   .skill-card {
@@ -665,18 +514,6 @@
     @apply flex shrink-0 items-center gap-2;
   }
 
-  .skill-card-menu {
-    @apply text-[14px] leading-none tracking-widest;
-    color: var(--graphite-fade);
-    padding: 2px 4px;
-    border-radius: var(--ui-radius-chip);
-  }
-
-  .skill-card-menu:hover {
-    color: var(--graphite-base);
-    background: var(--paper-hover);
-  }
-
   .skill-card-desc {
     @apply min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[12px] leading-5;
     color: var(--graphite-fade);
@@ -685,165 +522,6 @@
   .skill-loading {
     @apply py-12 text-center text-[14px];
     color: var(--graphite-fade);
-  }
-
-  .skill-aone-login-btn {
-    @apply mt-3 rounded-[var(--ui-radius-control)] px-5 py-2 text-[14px] font-medium;
-    background: var(--chrome-keycap-bg);
-    color: var(--chrome-keycap-fg);
-    border: 1px solid var(--chrome-keycap-border);
-    cursor: pointer;
-    transition: opacity var(--za-motion-fast) var(--za-ease-standard);
-  }
-
-  .skill-aone-login-btn:hover {
-    opacity: 0.9;
-  }
-
-  .skill-aone-login-btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  /* Aone skill card grid */
-  .aone-skill-grid {
-    @apply grid gap-3;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  }
-
-  .aone-skill-sentinel {
-    grid-column: 1 / -1;
-    @apply flex justify-center py-4 text-[12px];
-    color: var(--graphite-fade);
-  }
-
-  .aone-skill-end {
-    opacity: 0.6;
-  }
-
-  .aone-skill-card {
-    @apply relative flex flex-col gap-1.5 rounded-[var(--ui-radius-panel)] px-3 py-2.5;
-    border: 1px solid var(--chrome-hairline);
-    background: var(--paper-raised);
-    transition: box-shadow var(--za-motion-fast) var(--za-ease-standard), border-color var(--za-motion-fast) var(--za-ease-standard);
-    overflow: hidden;
-  }
-
-  .aone-skill-card::after {
-    content: '';
-    @apply absolute inset-0 rounded-[var(--ui-radius-panel)];
-    background: color-mix(in srgb, var(--paper-raised) 32%, transparent);
-    backdrop-filter: blur(1.5px);
-    -webkit-backdrop-filter: blur(2px);
-    opacity: 0;
-    transition: opacity var(--za-motion-medium) var(--za-ease-standard);
-    pointer-events: none;
-  }
-
-  .aone-skill-card:hover::after {
-    opacity: 1;
-  }
-
-  .aone-skill-card:hover {
-    border-color: var(--chrome-hairline-strong);
-    box-shadow: var(--shadow-panel);
-  }
-
-  /* 已接入卡片禁用 hover 效果 */
-  .aone-skill-card--installed::after {
-    display: none;
-  }
-
-  .aone-skill-card--installed:hover {
-    box-shadow: none;
-  }
-
-  .aone-skill-card-header {
-    @apply flex items-center gap-2;
-  }
-
-  .aone-skill-card-icon {
-    @apply h-7 w-7 shrink-0 rounded-[var(--ui-radius-control-compact)] object-cover;
-  }
-
-  .aone-skill-card-avatar {
-    @apply flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--ui-radius-control-compact)] text-[12px] font-medium;
-    background: var(--control-fill);
-    color: var(--graphite-soft);
-  }
-
-  .aone-skill-card-title-row {
-    @apply flex min-w-0 flex-1 items-center justify-between gap-2;
-  }
-
-  .aone-skill-card-name {
-    @apply truncate text-[13px] font-semibold;
-    color: var(--graphite-base);
-  }
-
-  .aone-skill-card-stats {
-    @apply flex shrink-0 items-center gap-1.5 text-[11px];
-    color: var(--graphite-fade);
-  }
-
-  .aone-skill-card-stat {
-    @apply whitespace-nowrap;
-  }
-
-  .aone-skill-card-desc {
-    @apply line-clamp-2 text-[12px] leading-snug;
-    color: var(--graphite-soft);
-  }
-
-  .aone-skill-card-footer {
-    @apply flex items-center gap-2 text-[11px];
-    color: var(--graphite-fade);
-  }
-
-  .aone-skill-card-tag {
-    @apply rounded-[var(--ui-radius-chip)] px-1.5 py-0.5 shrink-0;
-    background: var(--control-fill);
-    color: var(--graphite-soft);
-  }
-
-  .aone-skill-card-owner {
-    @apply truncate;
-  }
-
-  .aone-skill-card-badge {
-    @apply absolute text-[10px] font-bold leading-none;
-    top: 10px;
-    right: -20px;
-    padding: 3px 24px;
-    background: var(--state-success);
-    color: var(--paper-raised);
-    transform: rotate(45deg);
-    z-index: 1;
-  }
-
-  .aone-skill-card-install-btn {
-    @apply absolute rounded-[var(--ui-radius-control)] px-3 py-1 text-[12px] font-medium;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    z-index: 1;
-    background: var(--chrome-keycap-bg);
-    color: var(--chrome-keycap-fg);
-    border: 1px solid var(--chrome-keycap-border);
-    cursor: pointer;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity var(--za-motion-medium) var(--za-ease-standard);
-    box-shadow: var(--chrome-keycap-shadow);
-  }
-
-  .aone-skill-card:hover .aone-skill-card-install-btn {
-    opacity: 1;
-    pointer-events: auto;
-  }
-
-  .aone-skill-card-install-btn:hover {
-    opacity: 0.92;
   }
 
   /* Upload dialog —— 遮罩/动效由 Overlay 基座提供；本类只负责面板布局 */
@@ -888,17 +566,6 @@
     @apply grid h-[18px] w-[18px] shrink-0 place-items-center rounded-[var(--ui-radius-circle)] text-[11px] font-bold;
     background: var(--azure-seal);
     color: var(--paper-raised);
-  }
-
-  .skill-upload-banner-close {
-    @apply ml-auto grid h-5 w-5 shrink-0 place-items-center rounded-[var(--ui-radius-chip)] text-[14px];
-    color: var(--graphite-fade);
-    background: transparent;
-    border: none;
-  }
-
-  .skill-upload-banner-close:hover {
-    color: var(--graphite-base);
   }
 
   /* File field */
@@ -1205,8 +872,8 @@
   .skill-view-tabs {
     @apply mb-0 inline-flex w-fit p-1;
     border-radius: var(--ui-radius-panel);
-    background: var(--paper-sunken);
-    border: 1px solid var(--chrome-hairline);
+    background: var(--segment-track);
+    border: none;
   }
   .skill-view-tabs button {
     @apply rounded-[var(--ui-radius-control)] border-0 bg-transparent px-4 py-2 text-[13px] font-medium;
@@ -1216,9 +883,9 @@
     color: var(--graphite-base);
   }
   .skill-view-tabs button.active {
-    color: var(--graphite-base);
-    background: var(--paper-raised);
-    box-shadow: var(--chrome-glass-row-shadow);
+    color: var(--segment-active-fg);
+    background: var(--segment-active-bg);
+    box-shadow: var(--segment-active-shadow);
   }
   /* 搜索/分类/同步与顶部「市场/已安装」同一行右侧 */
   .skill-marketplace-toolbar {
@@ -1258,9 +925,6 @@
     border-color: var(--chrome-hairline-strong);
     box-shadow: var(--shadow-panel);
   }
-  .skill-marketplace-card-top {
-    @apply flex min-w-0 items-center gap-2;
-  }
   .skill-marketplace-card-body {
     @apply flex min-h-0 min-w-0 w-full flex-1 flex-col items-start gap-2 border-0 bg-transparent p-0 text-left;
     color: inherit;
@@ -1286,10 +950,6 @@
     @apply m-0 line-clamp-2 w-full text-[12.5px] leading-5;
     color: var(--graphite-soft);
   }
-  .skill-marketplace-card-copy { @apply flex min-w-0 flex-1 flex-col gap-1; }
-  .skill-marketplace-card-copy strong { @apply truncate text-[14px]; color: var(--graphite-base); }
-  .skill-marketplace-card-copy small { @apply text-[11px]; color: var(--graphite-fade); }
-  .skill-marketplace-card-copy > span { @apply line-clamp-2 text-[12px] leading-5; color: var(--graphite-soft); }
   /* Peer Frost 红线 1：Azure 不上 CTA。卡片安装态常态中性哑光，悬停升格为 G 级键帽 */
   .skill-marketplace-install {
     @apply shrink-0 px-3.5 py-1.5 text-[12px] font-semibold;
@@ -1354,10 +1014,10 @@
     @apply flex min-w-0 max-w-full flex-wrap items-center gap-2;
   }
   .skill-marketplace-install-scope {
-    @apply inline-flex max-w-full shrink-0 items-center gap-1 rounded-[var(--ui-radius-pill)] p-1;
+    @apply inline-flex max-w-full shrink-0 items-center gap-1 rounded-[var(--ui-radius-control)] p-1;
     width: fit-content;
-    background: var(--paper-sunken);
-    border: 1px solid var(--chrome-hairline);
+    background: var(--segment-track);
+    border: none;
   }
   .skill-marketplace-install-scope button {
     @apply min-w-0 text-[12px] font-medium transition-colors;
@@ -1534,11 +1194,6 @@
     border: 1px solid color-mix(in srgb, var(--state-danger) 28%, var(--chrome-hairline));
   }
   .skill-marketplace-empty { @apply py-8 text-center text-[13px]; color: var(--graphite-fade); }
-  .skill-marketplace-card-main {
-    @apply flex min-w-0 w-full flex-col items-start gap-2 border-0 bg-transparent p-0 text-left;
-    color: inherit; cursor: pointer;
-  }
-  .skill-marketplace-card-main > p { @apply m-0 line-clamp-2 w-full text-[12px] leading-5; color: var(--graphite-soft); }
   .skill-marketplace-card-footer {
     @apply mt-auto flex min-w-0 items-center justify-between gap-3 pt-1;
   }
@@ -1658,9 +1313,10 @@
 }
 
 .capability-tabs.ui-choice-strip > button:is([aria-selected='true'], .active) {
-  background: var(--chrome-keycap-bg);
-  color: var(--chrome-keycap-fg);
-  box-shadow: var(--chrome-keycap-shadow);
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
 }
 
 .skill-view-tabs.ui-choice-strip > button {
@@ -1670,9 +1326,10 @@
 }
 
 .skill-view-tabs.ui-choice-strip > button:is([aria-selected='true'], .active) {
-  background: var(--paper-raised);
-  color: var(--graphite-base);
-  box-shadow: var(--chrome-glass-row-shadow);
+  border: none;
+  background: var(--segment-active-bg);
+  color: var(--segment-active-fg);
+  box-shadow: var(--segment-active-shadow);
 }
 
 .capability-tabs-row .skill-upload-btn.ui-button {
@@ -1690,19 +1347,30 @@
   border-color: var(--chrome-hairline-strong);
 }
 
+.skill-marketplace-install-scope.ui-choice-strip {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: none;
+  border-radius: var(--ui-radius-control);
+  background: var(--segment-track);
+}
 .skill-marketplace-install-scope.ui-choice-strip > button {
   padding: var(--space-1) var(--space-3);
-  border-radius: var(--ui-radius-pill);
+  border: none;
+  border-radius: calc(var(--ui-radius-control) - 3px);
   color: var(--graphite-soft);
   background: transparent;
+  box-shadow: none;
 }
 .skill-marketplace-install-scope.ui-choice-strip > button:hover:not(:disabled) {
   color: var(--graphite-base);
 }
 .skill-marketplace-install-scope.ui-choice-strip > button[aria-checked="true"] {
-  color: var(--chrome-keycap-fg);
-  background: var(--chrome-keycap-bg);
-  box-shadow: var(--chrome-keycap-shadow);
+  border: none;
+  color: var(--segment-active-fg);
+  background: var(--segment-active-bg);
+  box-shadow: var(--segment-active-shadow);
 }
 
 .skill-marketplace-workspace-dropdown .pa-dropdown-item-hint {

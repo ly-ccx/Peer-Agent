@@ -14,6 +14,7 @@ export type ChannelUsage = {
 
 export type QuotaItem = {
   readonly id: string;
+  readonly groupId: string;
   readonly scope: Exclude<UsageScope, 'overview'>;
   readonly channel: string;
   readonly kind: 'window' | 'budget' | 'balance' | 'spend';
@@ -69,8 +70,10 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
     const channel = provider.name;
     const appendWindows = (windows: NonNullable<typeof l3.windows>, observedAt: typeof l3.observedAt, stale: boolean) => {
       for (const [index, item] of windows.entries()) {
-        const window = typeof item.window === 'object' ? asFields(item.window) : item;
+        const nested = item.window;
+        const window = nested !== null && typeof nested === 'object' && !Array.isArray(nested) ? asFields(nested) : item;
         const name = string(window.window) ?? string(window.id);
+        // This window's own reset only. A sibling window's reset must not be copied here.
         const resetValue = window.resetsAt ?? window.reset;
         const reset = string(resetValue) ?? (typeof resetValue === 'number' ? String(resetValue) : undefined);
         const resetAt = timestamp(reset);
@@ -83,7 +86,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
         const remainingUnits = numeric(window.remaining);
         const unit = string(window.unit);
         result.push({
-          id: JSON.stringify([groupId, 'window', name, index]),
+          id: JSON.stringify([groupId, 'window', name, index]), groupId,
           scope: subscriptionScope(provider, window), channel, kind: 'window', name, remaining, reset, observedAt, stale, fast: fast && !stale,
           metadata: remainingUnits === undefined || !unit ? undefined : `${remainingUnits.toLocaleString()} ${unit}`,
         });
@@ -101,7 +104,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
       const remaining = limit !== undefined && limit > 0 && budget?.percentUsed != null
         ? percent(100 - budget.percentUsed) : undefined;
       result.push({
-        id: JSON.stringify([groupId, 'budget']), scope: 'peer', channel, kind: 'budget',
+        id: JSON.stringify([groupId, 'budget']), groupId, scope: 'peer', channel, kind: 'budget',
         currency: 'USD', amount, limit, remaining,
         reset: budget?.nextResetAtUtc, partial: Boolean(budget && budget.coverage !== 'complete'),
         unavailable: budgetUnavailable,
@@ -111,7 +114,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
       for (const [index, balance] of (l4.vendor.balances ?? []).entries()) {
         const amount = numeric(balance.total);
         if (amount !== undefined) result.push({
-          id: JSON.stringify([groupId, 'balance', index]), scope: 'vendor', channel, kind: 'balance', amount,
+          id: JSON.stringify([groupId, 'balance', index]), groupId, scope: 'vendor', channel, kind: 'balance', amount,
           observedAt: l4.vendor.observedAt, stale: l4.vendor.freshness === 'stale',
           currency: balance.currency ?? undefined,
         });
@@ -119,7 +122,7 @@ export function quotaItems(channels: readonly ChannelUsage[], now = Date.now()):
       for (const [index, spend] of (l4.vendor.spend ?? []).entries()) {
         const amount = numeric(spend.amount);
         if (amount !== undefined) result.push({
-          id: JSON.stringify([groupId, 'spend', index]), scope: 'vendor', channel, kind: 'spend', amount,
+          id: JSON.stringify([groupId, 'spend', index]), groupId, scope: 'vendor', channel, kind: 'spend', amount,
           observedAt: l4.vendor.observedAt, stale: l4.vendor.freshness === 'stale',
           currency: spend.currency, metadata: spend.period,
         });

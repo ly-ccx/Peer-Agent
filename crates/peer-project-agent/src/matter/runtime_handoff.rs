@@ -1,4 +1,4 @@
-use super::*;
+use super::{spec_files, *};
 use crate::{NativeProjectHost, SpawnSessionRequest};
 use peer_protocol::{
     ConversationDispatchPhase, ConversationExecutionPhase,
@@ -83,6 +83,7 @@ impl MatterService {
         doc: &Value,
         target_runtime: &WorkerRuntimeSpec,
     ) -> Result<PreparedHandoff> {
+        crate::orchestration::workbench::guard_matter(tx, id)?;
         require_active(doc)?;
         let latest = tx.runs(id, 0, 1, false)?.pop();
         let runs = tx.runs(id, 0, 101, true)?;
@@ -203,10 +204,21 @@ impl MatterService {
         input: RuntimeHandoffInput,
         preview_token: Option<&str>,
     ) -> Result<MatterCommit> {
+        self.handoff_runtime_checked(host, scope, id, input, preview_token, None)
+    }
+    pub fn handoff_runtime_checked(
+        &self,
+        host: &NativeProjectHost,
+        scope: &str,
+        id: &str,
+        input: RuntimeHandoffInput,
+        preview_token: Option<&str>,
+        revision: Option<u64>,
+    ) -> Result<MatterCommit> {
         let instruction = input.instruction.as_deref().unwrap_or(
             "Continue the Matter using the settled handoff facts. Preserve existing effects and carry out the remaining work.",
         );
-        validate_text(instruction, 3000)?;
+        spec_files::validate_artifact_text(instruction, "instruction")?;
         if !peer_runtime::context_handoff::admits_handoff_text(instruction) {
             return Err(MatterError::Rejected("HANDOFF_INSTRUCTION_UNAVAILABLE"));
         }
@@ -216,7 +228,12 @@ impl MatterService {
             input.target_runtime,
             input.instruction
         ]);
-        if let Some(token) = preview_token {
+        if let Some(r) = revision {
+            fingerprint
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .push(json!({"revision":r}));
+        } else if let Some(token) = preview_token {
             fingerprint
                 .as_array_mut()
                 .ok_or_else(invalid)?
@@ -232,6 +249,42 @@ impl MatterService {
             actor: Actor::User,
             memory_refs: &[],
         };
+        // Replay before inspecting live state, publishing a spec or taking a
+        // new preview. The preview is ephemeral and not part of the CLI key.
+        let checked_preview = if let Some(revision) = revision {
+            if let Some(commit) = self.read(scope, |tx| {
+                Ok(tx
+                    .ok_or(MatterStoreError::NotFound)?
+                    .replay(&operation, &json!([op.actor.name(), fingerprint]))?)
+            })? {
+                return Ok(commit);
+            }
+            let current = self.read(scope, |tx| {
+                Ok(tx.ok_or(MatterStoreError::NotFound)?.get(id)?)
+            })?;
+            MatterWrite::verify(
+                &current,
+                MatterVersions {
+                    revision,
+                    brief_revision: None,
+                },
+            )?;
+            let preview = self.preview_runtime_handoff(host, scope, id, &input.target_runtime)?;
+            Some(
+                preview["previewToken"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let preview_token = checked_preview.as_deref().or(preview_token);
+        let current = self.read(scope, |read| {
+            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
+        })?;
+        let spec_path =
+            spec_files::publish_spec(&self.home, scope, &current, instruction)?.relative_path;
         let registry = host
             .registry()
             .get(scope)
@@ -256,6 +309,15 @@ impl MatterService {
                 }
                 let mut doc = tx.get(id)?;
                 self.admits_memory(&tx.memory_refs()?)?;
+                if let Some(revision) = revision {
+                    MatterWrite::verify(
+                        &doc,
+                        MatterVersions {
+                            revision,
+                            brief_revision: None,
+                        },
+                    )?;
+                }
                 let expected = current_versions(&doc);
                 let prepared_handoff =
                     self.prepare_handoff(supervisor, tx, scope, id, &doc, &input.target_runtime)?;
@@ -313,10 +375,11 @@ impl MatterService {
                         .chars()
                         .take(60)
                         .collect(),
-                    brief: format!("Matter goal: {}\n\n{instruction}", pack.current_goal)
-                        .chars()
-                        .take(4000)
-                        .collect(),
+                    brief: spec_files::bounded_handoff_text(
+                        &format!("Matter goal: {}\n\n{instruction}", pack.current_goal),
+                        &spec_path,
+                        spec_files::absolute_artifact(&self.home, id, &spec_path).as_deref(),
+                    ),
                     kind: if read_only { "research" } else { "code" }.into(),
                     read_only,
                     resource_tags: Vec::new(),
@@ -382,7 +445,7 @@ impl MatterService {
             .find_plan_by_session(scope, &summary.session_id)
             .ok_or(MatterStoreError::NotFound)?;
         let run = execution::run_fact(&plan, &summary, mode, brief_revision);
-        self.finish_dispatch(scope, &operation, id, intent, &activity, &run)
+        self.finish_dispatch(scope, &operation, id, intent, &activity, (&plan, &run))
     }
 
     fn guard_handoff_thread(&self, id: &str) -> Result<()> {

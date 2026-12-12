@@ -3,4 +3,4 @@
 export {
   automationRunIsTerminal,
   createAutomationStore,
-} from '@peer-agent/runtime-node';
+} from './host-runtime/index.mjs';

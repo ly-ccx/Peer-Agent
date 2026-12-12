@@ -1,3 +1,4 @@
+import { readRoutingRuntimeDirectory, recordRoutingRuntimeProbes, markRoutingProbeFailure } from './routing-runtime-directory.mjs';
 import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
 import { createComputerUseHotkey } from './computer-use-hotkey.mjs';
@@ -15,7 +16,7 @@ import { createBrowserWindowController } from './browser-window-controller.mjs';
 import { createBrowserWindowIpcRegistrations } from './ipc/register-browser-window-ipc.mjs';
 import { silentElectronTest, hideElectronTestDock, handleElectronTestWindowReveal } from './electron-test-window.cjs';
 import { installPageCanvasHost } from './page-canvas-host.mjs';
-import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, globalShortcut, Menu, nativeImage, nativeTheme, Notification, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
+import { app, net, BrowserWindow, WebContentsView, clipboard, dialog, ipcMain as electronIpcMain, globalShortcut, Menu, nativeImage, nativeTheme, Notification, powerMonitor, screen, session, shell, systemPreferences, Tray, webContents } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
 import { createEmbeddedBrowserHost } from './embedded-browser-host.mjs';
 import { createMcpOAuthCallback } from './mcp-oauth-callback.mjs';
@@ -28,7 +29,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import os from 'node:os';
 const execFileAsync = promisify(execFile);
-import { resolveRoleRoute } from '@peer-agent/runtime-node/models';
+import { resolveRoleRoute } from './host-runtime/models.mjs';
 import { createUsageRequestLog } from './usage-request-log.mjs';
 import { startOfLocalDayMs, sumRoleSpendUsd } from './usage-stats.mjs';
 import { createCapabilityRegistry } from './capability-registry.mjs';
@@ -71,14 +72,6 @@ import {
 import { applyCookiesToSession } from './session-import/apply-cookies.mjs';
 import { createPasswordVaultStore } from './password-vault-store.mjs';
 import { buildAppMenu, installShortcutMenuRouting, setShortcutRecording } from './app-menu.mjs';
-import { createLocalShellProvider } from './runtime-gateway/local-shell-provider.mjs';
-import { getApplicationShellTasks, disposeApplicationShellTasks } from './runtime-gateway/application-shell-tasks.mjs';
-import {
-  getApplicationShellSessions,
-  disposeApplicationShellConversation,
-  disposeApplicationShellSessions,
-} from './runtime-gateway/application-shell-sessions.mjs';
-import { createLocalSkillProvider } from './runtime-gateway/local-skill-provider.mjs';
 import { createSkillStore } from './skill-store.mjs';
 import { createSkillHubApiClient } from './skillhub-api-client.mjs';
 import { createQoderApiClient, createQoderMarketplaceService } from './qoder-marketplace-service.mjs';
@@ -87,9 +80,6 @@ import { createSkillHubMarketplaceService } from './skillhub-marketplace-service
 import { createShellEnvSnapshot } from './runtime-gateway/shell-env-snapshot.mjs';
 import { createSettingsStore } from './settings-store.mjs';
 import { createShortcutService } from './shortcut-service.mjs';
-import { createAppshotService } from './appshot-service.mjs';
-import { buildAppshotPermissionPreflight, openScreenRecordingSettings } from './appshot-permission-preflight.mjs';
-import { completeAppshotHotkey, deliverAppshot } from './appshot-delivery.mjs';
 import { getOAuthWindowWebContents } from './window-routing.mjs';
 import { createMcpRegistry } from './mcp-registry.mjs';
 import { createMcpCredentialResolver, createMcpCredentialStore } from './mcp-credential-store.mjs';
@@ -109,6 +99,9 @@ import { createProviderConfigurationApplicationService } from './provider-config
 import { createProviderAccessApplicationService } from './provider-access-application-service.mjs';
 import { resolveDockIconPaths } from './dock-icon-paths.mjs';
 import { createTrayController } from './tray-controller.mjs';
+import { createTrayPopoverController } from './tray-popover-window.mjs';
+import { buildTrayPopoverSnapshot, countWorkingBots } from './tray-popover-model.mjs';
+import { createTrayIpcRegistrations } from './ipc/register-tray-ipc.mjs';
 import { clearPendingTask, peekPendingTask, readAndClearPendingTask, writePendingTask } from './pending-task-store.mjs';
 import {
   buildAnthropicToolsFromModelProjection,
@@ -127,9 +120,8 @@ import {
   createApprovalStore,
   createHostLease,
   listBotWorkspaceIds
-} from "@peer-agent/runtime-node/storage";
+} from "./host-runtime/storage.mjs";
 import {
-  buildGoalRunnerMessage,
   resolveWorkspaceHead,
   decideIntakeConvergence,
   isStalledAcceptedGoalRunner,
@@ -139,15 +131,15 @@ import {
   shouldRearmFailedGoalPlanFromChange,
   shouldResumeGoalRunnerAfterUserDecision,
   shouldRecoverAcceptedGoalRunnerOnConversationOpen
-} from "@peer-agent/runtime-node/project-agent";
+} from "./host-runtime/project-agent.mjs";
 import {
   removeConversationToolArtifacts
-} from "@peer-agent/runtime-node/providers";
+} from "./host-runtime/providers.mjs";
 import {
   createResourceEditStorage,
   createBotProfileStore,
   createBotAccessPolicyAuthority
-} from "@peer-agent/runtime-node/project-agent";
+} from "./host-runtime/project-agent.mjs";
 import {
   createContextAccountingCompactionPipeline,
   createRestoredObservedContextAccountingSnapshot,
@@ -186,7 +178,6 @@ import {
   resolveContinuableGoalPlan,
   routeGoalMessage,
 } from './goal-message-router.mjs';
-import { createLocalGoalProvider } from './runtime-gateway/local-goal-provider.mjs';
 import {
   beginCompaction,
   endCompaction,
@@ -416,7 +407,11 @@ const MCP_OAUTH_CALLBACK_URL = mcpOAuthCallback.url;
 const closeMcpOAuthCallback = mcpOAuthCallback.dispose;
 const waitForMcpOAuthCallback = mcpOAuthCallback.wait;
 
-const llmConfigStore = createLlmConfigStore();
+const llmConfigStore = createLlmConfigStore({
+  invalidateCatalog: id => {
+    if (classicCoreBridge.isAvailable()) void classicCoreBridge.subscriptionModels({ id, invalidate: true }).catch(() => {});
+  },
+});
 const conversationStore = createConversationStore();
 const readNotificationMessages = createConversationNotificationReader(conversationStore);
 const classicAdapter = createClassicJsonlAdapter(conversationStore);
@@ -687,6 +682,12 @@ let projectAgentDirectory = {
   workspaceIdForConversation: () => '',
 };
 let trayController = null;
+let trayPopoverController = null;
+const trayBridge = {
+  snapshot: () => trayPopoverController?.snapshot?.() ?? buildTrayPopoverSnapshot({}),
+  act: (action) => trayPopoverController?.act?.(action) ?? { ok: false },
+  layout: (payload) => trayPopoverController?.layout?.(payload),
+};
 let desktopLifecycleBinding = null;
 const stopGoalPlanChangeSubscription = bindExternalGoalPlanChanges({
   goalPlanStore,
@@ -753,6 +754,9 @@ function broadcastToAllWindows(channel, payload) {
     if (!win.isDestroyed() && !providerBillingSync.ownsContents(win.webContents)) win.webContents.send(channel, payload);
   }
   if (channel === 'project-agent:changed') trayController?.refreshBadge();
+  if (channel === 'project-agent:changed' || channel === 'automations:changed') {
+    void trayPopoverController?.publish?.();
+  }
 }
 
 function getPeerAgentMainWindow() {
@@ -878,8 +882,90 @@ function openTrayNewChat() {
   sendMainWindowChannel('shortcuts:action', 'newConversation');
 }
 
+async function readTrayPopoverSnapshot() {
+  const locale = settingsStore.getAll()?.locale || 'zh-CN';
+  let bots = [];
+  try {
+    const listed = await projectAgentDirectory.listTrayBots?.();
+    bots = Array.isArray(listed) ? listed : [];
+  } catch (error) {
+    console.warn('[tray] bot roster failed:', error);
+  }
+  let automationRuntime = { activeCount: 0, globallyPaused: false };
+  try {
+    automationRuntime = {
+      ...(await automationRuntimeOwner.runtimeState()),
+      activeCount: (await automationApplicationService.list({ statuses: ['active'] })).length,
+    };
+  } catch (error) {
+    console.warn('[tray] automation snapshot failed:', error);
+  }
+  return buildTrayPopoverSnapshot({ bots, automationRuntime, locale });
+}
+
+async function handleTrayPopoverAction(action) {
+  switch (action?.action) {
+    case 'open-main':
+      showOrCreateMainWindow();
+      return { ok: true };
+    case 'open-bot':
+      return { ok: openBotFromSurfacing({ workspaceId: action.workspaceId }) };
+    case 'open-automations':
+      openAutomationRunFromNotification({});
+      return { ok: true };
+    case 'toggle-automations':
+      await automationApplicationService.setRuntimePaused({ paused: action.paused !== false });
+      return { ok: true };
+    case 'ask-peer': {
+      let bots = [];
+      try {
+        const listed = await projectAgentDirectory.listTrayBots?.();
+        bots = Array.isArray(listed) ? listed : [];
+      } catch {
+        bots = [];
+      }
+      const globalBot = bots.find((bot) => bot?.profile?.kind === 'global');
+      if (globalBot?.workspaceId) openBotFromSurfacing({ workspaceId: globalBot.workspaceId });
+      else showOrCreateMainWindow();
+      return { ok: true };
+    }
+    case 'quota':
+      sendMainWindowChannel('tray:navigate', { kind: 'quota' });
+      return { ok: true };
+    case 'settings':
+      sendMainWindowChannel('tray:navigate', { kind: 'settings' });
+      return { ok: true };
+    case 'quit':
+      app.quit();
+      return { ok: true };
+    default:
+      return { ok: false };
+  }
+}
+
 function createAppTrayController() {
-  return createTrayController({
+  const popover = createTrayPopoverController({
+    BrowserWindow,
+    screen,
+    preloadPath: path.join(__dirname, '../preload/preload.cjs'),
+    rendererLocation: getTrustedRendererLocation(),
+    registerWindow: (record) => trustedWindowRegistry.registerWindow(record),
+    getSnapshot: readTrayPopoverSnapshot,
+    onAction: handleTrayPopoverAction,
+  });
+  const controller = createTrayController({
+    popover,
+    powerMonitor,
+    systemPreferences,
+    getLocale: () => settingsStore.getAll()?.locale || 'zh-CN',
+    getWorkingCount: async () => {
+      try {
+        const listed = await projectAgentDirectory.listTrayBots?.();
+        return countWorkingBots(Array.isArray(listed) ? listed : []);
+      } catch {
+        return 0;
+      }
+    },
     Tray,
     Menu,
     nativeImage,
@@ -913,6 +999,7 @@ function createAppTrayController() {
         });
       },
       onOpenBot: (payload) => openBotFromSurfacing(payload),
+      onOpenSettings: () => sendMainWindowChannel('tray:navigate', { kind: 'settings' }),
       onQuit: () => {
         app.quit();
       },
@@ -921,6 +1008,13 @@ function createAppTrayController() {
     listNeedsYouBots: () => projectAgentDirectory.listNeedsYouBots?.(),
     getNeedsYouCount: () => projectAgentDirectory.readNeedsYouCount?.() ?? 0,
   });
+  if (!controller.isActive()) {
+    popover.destroy();
+    trayPopoverController = null;
+    return controller;
+  }
+  trayPopoverController = popover;
+  return controller;
 }
 
 function showTaskSystemNotification({ title, body, onClick }) {
@@ -1277,94 +1371,6 @@ function loadRendererWindow(targetWindow) {
   }
 }
 
-// Appshots P0a (ADR 59): user-gesture-only capture; never exposed as a model tool.
-const appshotService = createAppshotService({
-  getScreenPermissionStatus: (type = 'screen') => systemPreferences.getMediaAccessStatus(type),
-  artifactsDir: path.join(app.getPath('userData'), 'appshot-artifacts'),
-  log: (line) => console.log('[appshot]', line),
-});
-
-async function handleAppshotHotkey(source = 'hotkey') {
-  try {
-    // Settings gate (T8): the panel toggle is the single source of truth.
-    const appshotSettings = settingsStore.getAll().appshots;
-    if (appshotSettings && appshotSettings.enabled === false) {
-      console.warn('[appshot] skipped: disabled in settings');
-      return { ok: false, code: 'disabled', detail: 'appshots disabled in settings' };
-    }
-    const preflight = buildAppshotPermissionPreflight({
-      getMediaAccessStatus: (type) => systemPreferences.getMediaAccessStatus(type),
-    });
-    if (!preflight.canCapture) {
-      console.warn('[appshot] preflight blocked:', preflight.status);
-      void openScreenRecordingSettings({ shellOpenExternal: (url) => shell.openExternal(url) });
-      notifyAppshotOutcome(source, { ok: false, code: 'permission_denied' });
-      return { ok: false, code: 'permission_denied', detail: preflight.status };
-    }
-    const result = await appshotService.capture();
-    if (!result.ok) {
-      console.warn('[appshot] capture failed:', result.code);
-      notifyAppshotOutcome(source, result);
-      return result;
-    }
-    // T7: small inline thumbnail for instant card rendering (ADR 59: full image
-    // stays on disk; only a bounded-width thumbnail may inline as dataUrl).
-    let thumbnailDataUrl;
-    try {
-      const image = nativeImage.createFromPath(result.payload.visual.filePath);
-      if (!image.isEmpty()) {
-        const size = image.getSize();
-        const width = Math.min(480, size.width);
-        thumbnailDataUrl = `data:image/jpeg;base64,${image.resize({ width }).toJPEG(60).toString('base64')}`;
-      }
-    } catch {
-      thumbnailDataUrl = undefined; // card falls back to the broken/placeholder state
-    }
-    const delivery = deliverAppshot({
-      payload: result.payload,
-      listBots: () => projectAgentDirectory.listItems?.() || [],
-      submitInput: (input) => projectAgentDirectory.submitInput?.(input),
-      options: { thumbnailDataUrl },
-    });
-    return completeAppshotHotkey(source, result, delivery, notifyAppshotOutcome, console.log);
-  } catch (err) {
-    console.error('[appshot] hotkey handling failed:', err?.message ?? err);
-    notifyAppshotOutcome(source, { ok: false, code: 'window_not_capturable' });
-    return { ok: false, code: 'window_not_capturable', detail: 'unexpected failure' };
-  }
-}
-
-function notifyAppshotOutcome(source, outcome) {
-  if (source !== 'hotkey') return;
-  try {
-    if (outcome.ok) {
-      const notified = showTaskSystemNotification({
-        title: 'Appshot',
-        body: `已捕获「${outcome.appName}」窗口，已添加到会话。`,
-        onClick: () => (outcome.delivery?.workspaceId
-          ? openBotFromSurfacing({ workspaceId: outcome.delivery.workspaceId })
-          : openConversationFromTaskNotification({
-            conversationId: outcome.delivery?.conversationId,
-            messageId: outcome.delivery?.messageId,
-            source: 'appshot-notification',
-          })),
-      });
-      if (!notified) console.log('[appshot] delivered (notification unavailable)');
-      return;
-    }
-    const bodies = {
-      permission_denied: '缺少屏幕录制权限，请在系统设置中授权。',
-      peer_frontmost: 'Peer 自身在前台，请切换到要捕获的应用后重试。',
-      no_window: '未找到可捕获的前台窗口。',
-      window_not_capturable: '该窗口不支持捕获。',
-      NO_BOT: '还没有机器人，这次截图没有送出。',
-    };
-    showTaskSystemNotification({ title: 'Appshot', body: bodies[outcome.code] ?? '捕获失败。' });
-  } catch (err) {
-    console.warn('[appshot] feedback failed:', err?.message ?? err);
-  }
-}
-
 const shortcutService = createShortcutService({ settingsStore });
 
 const settingsApplicationService = createSettingsApplicationService({
@@ -1504,6 +1510,7 @@ function getOrdinaryBrowserContents(id) {
 }
 
 const providerAccessApplicationService = createProviderAccessApplicationService({
+  listAccountModels: params => classicCoreBridge.subscriptionModels(params),
   fetchQuota: (id, force) => fetchProviderSubscriptionQuota({
     providerId: id,
     llmConfigStore,
@@ -1601,13 +1608,7 @@ const conversationApplicationService = createConversationApplicationService({
   unpinConversation: (id) => conversationStore.unpinConversation(id),
   reorderPinnedConversations: (ids) => conversationStore.reorderPinnedConversations(ids),
   autoArchiveConversations: (params) => conversationStore.autoArchiveConversations(params),
-  deleteConversation: (id) => {
-    const result = conversationStore.deleteConversation(id);
-    void disposeApplicationShellConversation(dataHome, id).catch((error) => {
-      console.warn('[main] conversation shell cleanup failed:', error);
-    });
-    return result;
-  },
+  deleteConversation: (id) => conversationStore.deleteConversation(id),
   addUsage: (id, usage) => conversationStore.addUsage(id, usage),
   listActiveConversationIds: () => chatStreamApplicationService.listActive().conversationIds,
   deletePlanByConversation: (id) => goalPlanStore.deletePlanByConversation(id),
@@ -1924,6 +1925,12 @@ const interactiveResultsApplication = createDesktopInteractiveApplication({ getR
   getNativeBinding: sender => resourceWindowController.interactiveBinding(sender), openWindow: (sender, reference) => resourceWindowController.open(sender, { resource: { kind: 'interactive', reference } }),
   prepareFeedback: resourceFeedbackPreparation.prepare, readDraft: request => projectAgentDirectory.readInputDraft?.(request),
 });
+const resourceEditProfiles = createBotProfileStore({ rootDir: dataHome });
+const resourceEditOwner = workspaceId => {
+  const profile = resourceEditProfiles.read(workspaceId);
+  return profile && (profile.status === 'active' || profile.status == null) && profile.agentConversationId ? { conversationId: profile.agentConversationId } : null;
+};
+
 const resourceWindowController = createResourceWindowController({
   BrowserWindow, trustedWindows: trustedWindowRegistry, rendererLocation: getTrustedRendererLocation(),
   preloadPath: path.join(__dirname, '../preload/resource-window.cjs'),
@@ -1932,20 +1939,12 @@ const resourceWindowController = createResourceWindowController({
   prepareFeedback: request => resourceFeedbackPreparation.prepare(request),
   getAppearance: () => settingsStore.getAll().appearance,
   getLocale: () => sessionStore.getSession().locale,
+  nativeTheme,
   readHistory: () => settingsStore.getAll().resourceWindowReadingHistory,
   writeHistory: value => settingsStore.merge({ resourceWindowReadingHistory: value }),
-  getOwner: workspaceId => {
-    const item = projectAgentDirectory.listItems?.().find(value => value.workspaceId === workspaceId);
-    return item?.profile?.status === 'active' && item.profile.agentConversationId
-      ? { conversationId: item.profile.agentConversationId } : null;
-  },
+  // O(1) single-profile read instead of scanning every bot's messages/sessions/approvals via listItems().
+  getOwner: resourceEditOwner,
 });
-
-const resourceEditProfiles = createBotProfileStore({ rootDir: dataHome });
-const resourceEditOwner = workspaceId => {
-  const profile = resourceEditProfiles.read(workspaceId);
-  return profile && (profile.status === 'active' || profile.status == null) && profile.agentConversationId ? { conversationId: profile.agentConversationId } : null;
-};
 const resourceEditStorage = createResourceEditStorage({ rootDir: path.join(dataHome, 'project-runtime') });
 const resourceEditSources = createResourceEditSources({ fileAccess: fileAccessApplicationService, resourceWindows: resourceWindowController,
   getRole: sender => trustedWindowRegistry.getRole(sender), getOwner: resourceEditOwner });
@@ -1983,7 +1982,7 @@ browserWindowController = createBrowserWindowController({
     return { conversationId, ...(workspaceId ? { workspaceId } : {}) };
   },
   canFocus: conversationId => !!viewingBotWorkspaceId && projectAgentDirectory.workspaceIdForConversation(conversationId) === viewingBotWorkspaceId,
-  getAppearance: () => settingsStore.getAll().appearance, getLocale: () => sessionStore.getSession().locale,
+  getAppearance: () => settingsStore.getAll().appearance, getLocale: () => sessionStore.getSession().locale, nativeTheme,
 });
 
 const goalApplicationService = createGoalApplicationService({
@@ -2165,6 +2164,7 @@ function registerDesktopIpcHost() {
   return registerIpcOwners({
   ipc: ipcMain,
   registrations: [
+    ...createTrayIpcRegistrations({ bridge: trayBridge }),
     ...createBotBusIpcRegistrations({ getClient: () => peerCoreClient }),
     ...createInputPredictionIpcRegistrations({ prediction: inputPrediction }),
     ...createDesktopIpcRegistrations({
@@ -2172,13 +2172,9 @@ function registerDesktopIpcHost() {
       openLink: (kind) => productLinkService.open(kind),
     },
     appshot: {
-      capture: () => handleAppshotHotkey('settings-test'),
-      getPermissionStatus: () => buildAppshotPermissionPreflight({
-        getMediaAccessStatus: (type) => systemPreferences.getMediaAccessStatus(type),
-      }),
-      openScreenSettings: () => openScreenRecordingSettings({
-        shellOpenExternal: (url) => shell.openExternal(url),
-      }),
+      capture: () => ({ ok: false, code: 'APPSHOT_RETIRED' }),
+      getPermissionStatus: () => ({ status: 'retired', canCapture: false }),
+      openScreenSettings: () => ({ ok: false, code: 'APPSHOT_RETIRED' }),
     },
     shortcuts: { ...shortcutService, setRecording: setShortcutRecording },
     bootstrap: {
@@ -2223,6 +2219,7 @@ function registerDesktopIpcHost() {
     }),
     ...createSettingsIpcRegistrations({
       settings: settingsApplicationService,
+      listRoutingRuntimes: () => readRoutingRuntimeDirectory(classicCoreBridge),
       permissions: permissionGrantService, listProviders: () => llmConfigStore.listProviders(),
     }),
     ...createHostIpcRegistrations({
@@ -2399,13 +2396,7 @@ function registerDesktopIpcHost() {
           if (!classicCoreBridge.isAvailable()) {
             return conversationApplicationService.remove(payload);
           }
-          const remaining = await classicCoreBridge.deleteConversation(payload);
-          if (payload?.id) {
-            void disposeApplicationShellConversation(dataHome, payload.id).catch((error) => {
-              console.warn('[main] conversation shell cleanup failed:', error);
-            });
-          }
-          return remaining;
+          return classicCoreBridge.deleteConversation(payload);
         },
         addUsage: (payload) => (
           classicCoreBridge.isAvailable()
@@ -2420,7 +2411,18 @@ function registerDesktopIpcHost() {
         listContextEpochEvents: (params) => promptSnapshotStore.listContextEpochEvents(params),
         getContextEpochChain: (params) => promptSnapshotStore.getContextEpochChain(params),
       },
-      runtime: classicCoreBridge,
+      runtime: {
+        ...classicCoreBridge,
+        runtimeInstancesProbe: async (params) => {
+          try {
+            const observations = await classicCoreBridge.runtimeInstancesProbe(params);
+            return recordRoutingRuntimeProbes(classicCoreBridge, observations);
+          } catch (error) {
+            markRoutingProbeFailure(classicCoreBridge, params);
+            throw error;
+          }
+        },
+      },
       usage: {
         snapshot: classicCoreBridge.usageGetSnapshot,
         stats: () => (
@@ -3646,17 +3648,8 @@ async function handleChatContextRestored(
   // - Goal Runner tick:瘦口径——裸文本历史 + tick 指令,连续性走 system 摘要。
   // restored 必须按「下一次实际会走哪条路」选口径,否则 goal 会话打开值与 tick 运行值
   // 互相跳变(曾现象:idle 4% → tick 运行 2%,两个数各自都真,但口径不连续)。
-  const conversationPlans = typeof goalPlanStore?.listPlansByConversation === 'function'
-    ? goalPlanStore.listPlansByConversation(conversationId)
-    : [];
-  const runningPlan = conversationPlans.find((plan) => plan?.runner?.status === 'running') ?? null;
   const canonicalHistory = await projectConversationHistoryYielding(conv.messages);
-  const activeMessages = runningPlan
-    ? [
-        ...canonicalHistory.messages,
-        { role: 'user', content: buildGoalRunnerMessage(runningPlan, (runningPlan.runner?.roundCount ?? 0) + 1) },
-      ]
-    : canonicalHistory.messages;
+  const activeMessages = canonicalHistory.messages;
   if (activeMessages.length === 0) return null;
   const continuityContext = desktopContinuityContextFromProjection(canonicalHistory);
 
@@ -3892,26 +3885,12 @@ function startLocalRuntime() {
     targetDirectory: skillInstallTargets,
   });
 
-  const shellProvider = createLocalShellProvider({
-    workspaceRoot: resourcesRoot,
-    userDataPath,
-    taskManager: getApplicationShellTasks(userDataPath),
-    sessionManager: getApplicationShellSessions(userDataPath, resourcesRoot),
-  });
-
   localToolHost = createLocalToolHost({
     workspaceRoot: resourcesRoot,
     userDataPath,
     sessionStore,
-    mcpRegistry,
-    mcpCredentialResolver,
-    shellProvider,
     automationProposalService,
-    // 让 AI 工具路径（goal_create_plan / goal_update_task）与 IPC 路径共享同一个
-    // goalPlanStore 实例，避免出现"两个实例指向同磁盘、需重挂载才同步"的 bug。
-    goalProvider: createLocalGoalProvider({ goalPlanStore }),
     extraProviders: [
-      ...(skillStore ? [createLocalSkillProvider({ skillStore })] : []),
       ...(desktopPreviewProvider ? [desktopPreviewProvider] : []),
     ],
     onRuntimeEvent: forwardRuntimeEvent,
@@ -3957,11 +3936,7 @@ function startLocalRuntime() {
         await hostLeases.closeAfterDraining();
         await remoteAccess?.stop().catch(() => {});
         remoteAccess = null;
-        await Promise.all([
-          desktopPreviewProvider?.dispose(),
-          disposeApplicationShellTasks(userDataPath),
-          disposeApplicationShellSessions(userDataPath),
-        ]);
+        await desktopPreviewProvider?.dispose();
       } finally {
         unregisterDesktopPreviewService(goalPlanStore);
         localToolHost?.unsubscribeRuntimeEvents?.();
@@ -3982,6 +3957,7 @@ async function startDesktopAffordances() {
       for (const dispose of [
         () => stopAutoUpdater(),
         () => trayController?.destroy?.(),
+        () => { trayPopoverController = null; },
         () => { projectAgentNotifier = null; },
       ]) {
         try {
@@ -4060,9 +4036,7 @@ async function startDesktopAffordances() {
     console.warn('[appshot] failed to clear persisted appshot shortcut:', err?.message ?? err);
   }
 
-  // Appshots T3.1: absorb the one-time window-list binary compile + first-exec
-  // security scan at startup (still useful for settings-test capture latency).
-  void appshotService.warmup();
+  // Appshot shortcut was retired (user decision 2026-07-30); skip eager swiftc warmup at startup.
 
   // 自动更新：通道按「设置项优先，回退版本号语义」解析（beta / stable）。
   // 渲染层负责表达（版本徽标红点 / 摘要弹窗 / 进度条），事件经 updater:event 广播。

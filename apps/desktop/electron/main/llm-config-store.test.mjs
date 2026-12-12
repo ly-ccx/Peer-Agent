@@ -7,8 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { createConversationStore } from '@peer-agent/conversation-store';
-import { createProjectRegistry } from '@peer-agent/runtime-node/providers';
-import { createGoalPlanStore, readModelConfigFile } from '@peer-agent/runtime-node/storage';
+import { createProjectRegistry } from './host-runtime/providers.mjs';
+import { createGoalPlanStore, readModelConfigFile } from './host-runtime/storage.mjs';
 
 import {
   modelApiKeyCredentialKey,
@@ -280,6 +280,7 @@ test('Desktop model watcher broadcasts each migration and later edit exactly onc
         assert.equal((await readDetail()).ok, true);
         const migrated = readModelConfigFile(configFile);
         assert.notEqual(migrated.revision, old.revision);
+        assert.equal(notifications, 1, 'the read fence publishes migration before a delayed watcher');
         assert.equal((await expectRefresh(1)).ok, true);
         assert.equal(readModelConfigFile(configFile).revision, migrated.revision);
 
@@ -470,7 +471,7 @@ test('subscription migration self-heals label/model mismatched records from buil
   assert.equal(persisted.model, 'gpt-6-astra');
 }));
 
-test('subscription migration falls back to default when mismatched label has no unique catalog match', () => withStore(({ configFile }) => {
+test('subscription migration preserves configured IDs when mismatched label has no unique catalog match', () => withStore(({ configFile }) => {
   const dirty = {
     id: '32ddcdf4-9cbd-4ca6-87b1-f3d596cc25d9',
     groupId: '32ddcdf4-9cbd-4ca6-87b1-f3d596cc25d9',
@@ -487,9 +488,8 @@ test('subscription migration falls back to default when mismatched label has no 
   const healed = restored.find((item) => item.id === dirty.id);
 
   assert.ok(healed, 'provider should be restored');
-  // label 与目录条目不再对应，回退到权威默认模型，label 同步为默认模型的展示名。
-  assert.equal(healed.model, 'gpt-6.2-astra');
-  assert.equal(healed.modelLabel, 'GPT-6.2 Astra');
+  assert.equal(healed.model, dirty.model);
+  assert.equal(healed.modelLabel, dirty.modelLabel);
 }));
 
 test('subscription context tiers project through creation, update, and reload', () => withStore(({ configFile }) => {
@@ -1138,6 +1138,62 @@ test('API key connection test uses the shared Desktop provider transport', async
   assert.equal(calls.length, 1);
   assert.equal(calls[0].url, 'https://api.openai.com/v1/chat/completions');
   assert.equal(JSON.parse(calls[0].init.body).model, 'gpt-test');
+}));
+
+test('connection test sends custom headers and redacts their values like the API key', async () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (url, init) => {
+      calls.push({ url, init });
+      return new Response('tenant token tenant-secret-value-42 rejected for key rc-api-key-secret-1; tenant=default', { status: 403 });
+    },
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'rc-api-key-secret-1',
+    baseUrl: 'https://gateway.example/v1',
+    model: 'gateway-model',
+    customHeaders: { 'X-Tenant-Token': 'tenant-secret-value-42', 'X-Gateway-Project': 'default' },
+  });
+
+  const result = await store.testConnection(provider.id);
+
+  assert.equal(result.success, false);
+  assert.equal(calls[0].init.headers['X-Tenant-Token'], 'tenant-secret-value-42');
+  assert.equal(calls[0].init.headers['X-Gateway-Project'], 'default');
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer rc-api-key-secret-1');
+  // Header 值与 API Key 同样在源头脱敏；default 这类短取值保持可读。
+  const redacted = 'HTTP 403: tenant token [redacted] rejected for key [redacted]; tenant=default';
+  assert.equal(result.error, redacted);
+  assert.equal(result.diagnostic.sanitizedDetail, redacted);
+  const storedDiagnostic = store.listProviders().find((item) => item.id === provider.id).lastDiagnostic;
+  assert.equal(JSON.stringify(storedDiagnostic).includes('tenant-secret-value-42'), false);
+}));
+
+test('connection test redacts a header value before truncating the error text', async () => withStore(async ({ configFile }) => {
+  // 远端回显的正文在 200 字处被截断，截断点落在 Header 值内部。
+  const secret = 'tenant-secret-value-42';
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async () => new Response(`${'x'.repeat(180)}${secret}${'y'.repeat(40)}`, { status: 403 }),
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'rc-api-key-secret-1',
+    baseUrl: 'https://gateway.example/v1',
+    model: 'gateway-model',
+    customHeaders: { 'X-Tenant-Token': secret },
+  });
+
+  const error = (await store.testConnection(provider.id)).error;
+
+  assert.equal(error.length, 'HTTP 403: '.length + 200);
+  assert.equal(error.includes('tenant-sec'), false);
+  // 180 + 10（[redacted]）+ 10 = 200：先替换再截断，长度不变且不留下半截值。
+  assert.equal(error, `HTTP 403: ${'x'.repeat(180)}[redacted]${'y'.repeat(10)}`);
 }));
 
 test('legacy provider updates also update channel identity when channelId is omitted', () => withStore(({ configFile }) => {
@@ -1954,7 +2010,7 @@ test('getApiKeyRequestConfig leaves catalog config untouched for channels withou
   assert.equal(config.modelCatalog, undefined);
 }));
 
-test('synced reasoning levels expose off aliases and fall back for invalid declarations', async () => withStore(async ({ configFile }) => {
+test('synced reasoning levels expose off aliases, keep safe custom ids, and fall back for invalid declarations', async () => withStore(async ({ configFile }) => {
   const store = createLlmConfigStore({ configFile });
   const created = store.addProvider({
     provider: 'anthropic',
@@ -1964,10 +2020,10 @@ test('synced reasoning levels expose off aliases and fall back for invalid decla
     apiKey: 'key-test',
     reasoningEffortValues: [' High ', 'none', 'minimal', 'low', 'max', 'max', 'unsupported'],
   });
-  assert.deepEqual(created.reasoningEffortLevels, ['off', 'low', 'high', 'max']);
+  assert.deepEqual(created.reasoningEffortLevels, ['off', 'low', 'high', 'max', 'unsupported']);
   assert.deepEqual(created.reasoningEffortValues, [' High ', 'none', 'minimal', 'low', 'max', 'max', 'unsupported']);
 
-  const updated = store.updateProvider(created.id, { reasoningEffortValues: ['unsupported'] });
+  const updated = store.updateProvider(created.id, { reasoningEffortValues: ['', '   ', '\n', '\u0001'] });
   assert.deepEqual(updated.reasoningEffortLevels, ['off', 'low', 'default', 'high', 'xhigh']);
 }));
 
@@ -2082,4 +2138,152 @@ test('connection diagnostics redact an echoed credential before truncating the r
   assert.equal(result.success, false);
   assert.equal(result.error.includes(apiKey.slice(0, 15)), false);
   assert.equal(readFileSync(configFile, 'utf8').includes(apiKey.slice(0, 15)), false);
+}));
+
+test('OpenAI connection probes use max_completion_tokens and a responses minimum of 16', () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ model: 'gpt-6.2-sol' }), { status: 200 });
+    },
+  });
+  for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra', 'o3-mini']) {
+    calls.length = 0;
+    const provider = store.addProvider({
+      provider: 'openai',
+      authMethod: 'api_key',
+      apiKey: 'sk-test',
+      baseUrl: 'https://api.openai.com/v1',
+      model,
+    });
+    const result = await store.testConnection(provider.id);
+    assert.equal(result.success, true, model);
+    assert.equal(calls[0].body.max_completion_tokens, 16, model);
+    assert.equal(calls[0].body.max_tokens, undefined, model);
+  }
+
+  calls.length = 0;
+  const responses = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'sk-test',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-6.2-astra',
+    wireOverride: 'openai-responses',
+  });
+  assert.equal((await store.testConnection(responses.id)).success, true);
+  assert.equal(calls[0].url, 'https://api.openai.com/v1/responses');
+  assert.equal(calls[0].body.max_output_tokens, 16);
+}));
+
+test('unknown OpenAI models retry once when max_tokens is rejected', () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (body.max_tokens) {
+        return new Response(JSON.stringify({
+          error: {
+            message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+            type: 'invalid_request_error',
+            param: 'max_tokens',
+          },
+        }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ model: body.model, choices: [{ message: { content: 'ok' } }] }), { status: 200 });
+    },
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'sk-secret-value',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'future-gateway-model',
+  });
+  const tested = await store.testConnection(provider.id);
+  assert.equal(tested.success, true);
+  assert.equal(calls[0].max_tokens, 1);
+  assert.equal(calls[1].max_completion_tokens, 16);
+  assert.equal(calls.length, 2);
+
+  calls.length = 0;
+  const completed = await store.completePrompt({ id: provider.id, prompt: 'say hi' });
+  assert.equal(completed.success, true);
+  assert.equal(completed.text, 'ok');
+  assert.equal(calls[0].max_tokens >= 64, true);
+  assert.equal(calls[0].temperature, 0.2);
+  assert.equal(calls[1].max_completion_tokens, calls[0].max_tokens);
+  assert.equal(calls[1].temperature, 0.2);
+  assert.equal(calls.length, 2);
+}));
+
+test('completePrompt omits temperature for models that use max_completion_tokens', () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (_url, init) => {
+      calls.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'done' } }] }), { status: 200 });
+    },
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'sk-test',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-6.2-sol',
+  });
+  const result = await store.completePrompt({ id: provider.id, prompt: 'say hi', maxTokens: 80 });
+  assert.equal(result.success, true);
+  assert.equal(calls[0].max_completion_tokens, 80);
+  assert.equal(calls[0].max_tokens, undefined);
+  assert.equal(calls[0].temperature, undefined);
+}));
+
+test('completePrompt drops a rejected temperature on one retry and still redacts secrets', () => withStore(async ({ configFile }) => {
+  const calls = [];
+  const apiKey = 'sk-temperature-secret';
+  const store = createLlmConfigStore({
+    configFile,
+    providerFetch: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (body.temperature !== undefined) {
+        return new Response(`Unsupported parameter: 'temperature' is not supported. key ${apiKey}`, { status: 400 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'plain' } }] }), { status: 200 });
+    },
+  });
+  const provider = store.addProvider({
+    provider: 'openai',
+    authMethod: 'api_key',
+    apiKey,
+    baseUrl: 'https://gateway.example/v1',
+    model: 'legacy-chat',
+  });
+  const result = await store.completePrompt({ id: provider.id, prompt: 'say hi' });
+  assert.equal(result.success, true);
+  assert.equal(result.text, 'plain');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].temperature, undefined);
+  assert.equal(calls[1].max_tokens, calls[0].max_tokens);
+}));
+
+test('ChatGPT imported and manual models survive reload without replacing the default', () => withStore(({ configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const head = store.addProvider({ provider:'openai', authMethod:'oauth_chatgpt' });
+  const group = head.groupId ?? head.id;
+  const levels = ['low','medium','high','xhigh','max','ultra','persistent'];
+  store.addModel(group,{model:'gpt-6.3-astra',metadataSource:'remote',contextWindow:333333,reasoningEffortValues:levels,reasoningDefaultEffort:'medium'});
+  store.addModel(group,{model:'gpt-6.9-future',metadataSource:'manual'});
+  const rows = createLlmConfigStore({configFile}).listProviders();
+  assert.equal(rows.find(m=>m.isDefault).model,'gpt-6.2-astra');
+  const remote=rows.find(m=>m.model==='gpt-6.3-astra');
+  assert.equal(remote.contextWindow,333333);
+  assert.deepEqual(remote.reasoningEffortValues,levels);
+  assert.equal(rows.find(m=>m.model==='gpt-6.9-future').metadataSource,'manual');
 }));

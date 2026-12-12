@@ -8,8 +8,8 @@ import { join } from 'node:path';
 import { WebSocket } from 'ws';
 import { createDeviceStore } from './device-store.mjs';
 import { createGatewayHttpServer } from './http-server.mjs';
-import { createRemoteBindingStore } from '../../../packages/runtime-node/src/remote-binding-store.mjs';
-import { createRemoteDeviceHandshake } from '../../../packages/runtime-node/src/remote-device-handshake.mjs';
+import { createRemoteBindingStore } from '../../desktop/electron/main/host-runtime/remote-binding-store.mjs';
+import { createRemoteDeviceHandshake } from '../../desktop/electron/main/host-runtime/remote-device-handshake.mjs';
 
 // Cross-module test uses real crypto and sockets; account claim is a verified-login
 // precondition. No IdP, Keychain, TLS proxy or Runtime execution is represented here.

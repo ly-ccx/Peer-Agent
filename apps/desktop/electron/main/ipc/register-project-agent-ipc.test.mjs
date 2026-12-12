@@ -13,10 +13,12 @@ const CHANNELS = [
   'project-agent:read-access-policy',
   'project-agent:update-access-policy',
   'project-agent:read-avatar',
+  'project-agent:read-inline-canvas',
   'project-agent:create',
   'project-agent:update-profile',
   'project-agent:rebind-folder',
   'project-agent:delete',
+  'project-agent:act-handoff-card',
   'project-agent:submit-input',
   'project-agent:read-input-draft',
   'project-agent:write-input-draft',
@@ -70,6 +72,7 @@ function harness() {
       updateProfile: port('update-profile'),
       rebindFolder: port('rebind-folder'),
       deleteBot: port('delete'),
+      actHandoffCard: port('act-handoff-card'),
       submitInput: port('submit-input'),
       readInputDraft: port('read-input-draft'),
       writeInputDraft: port('write-input-draft'),
@@ -123,22 +126,40 @@ test('project-agent-ipc 注册全部项目代理通道', () => {
 test('每个通道把载荷交给应用服务，创建和改档案带上发送方', async () => {
   const { handlers, calls } = harness();
   const sender = { id: 7 };
+  const canvasChannel = 'project-agent:read-inline-canvas';
+  assert.deepEqual(await handlers.get(canvasChannel)({ sender, senderFrame: {} }, { workspaceId: 'w', file: 'a.html' }), { ok: false, code: 'SCOPE_DENIED' });
+  assert.deepEqual(await handlers.get(canvasChannel)({ sender }, { channel: canvasChannel }), { ok: false, code: 'INVALID_INPUT' });
   for (const channel of CHANNELS) {
+    if (channel === canvasChannel) continue;
     const payload = { channel };
-    if (channel === 'project-agent:create' || channel === 'project-agent:update-profile') {
-      await handlers.get(channel)({ sender }, payload);
-    } else {
-      await handlers.get(channel)({ sender }, payload);
-    }
+    await handlers.get(channel)({ sender }, payload);
   }
-  assert.equal(calls.length, CHANNELS.length);
+  assert.equal(calls.length, CHANNELS.length - 1);
   assert.deepEqual(calls.find(row => row[0] === 'create'), ['create', { channel: 'project-agent:create' }, sender]);
   assert.deepEqual(calls.find(row => row[0] === 'update-profile'), ['update-profile', { channel: 'project-agent:update-profile' }, sender]);
   assert.deepEqual(calls.find(row => row[0] === 'rebind-folder'), ['rebind-folder', { channel: 'project-agent:rebind-folder' }, sender]);
   assert.ok(calls.some(row => row[0] === 'list' && row[1].channel === 'project-agent:list'));
+  assert.equal(calls.some((call) => call[0] === 'act-handoff-card'), true);
   assert.equal(calls.some((call) => call[0] === 'submit-input'), true);
   assert.equal(calls.some((call) => call[0] === 'decide-approval'), true);
   assert.deepEqual(calls.at(-1), ['diagnostics', { channel: 'project-agent:diagnostics' }, sender]);
+});
+
+test('matter IPC forwards collaboration methods without rewriting them', async () => {
+  const { handlers, calls } = harness();
+  const methods = [
+    'project.matter.read_artifact',
+    'project.matter.events',
+    'project.matter.request_revision',
+  ];
+  for (const method of methods) {
+    await handlers.get('project-agent:matter')({ sender: { id: 1 } }, {
+      method,
+      workspaceId: 'w',
+      matterId: 'm',
+    });
+  }
+  assert.deepEqual(calls.map((row) => row[1].method), methods);
 });
 
 test('Git status IPC accepts only registered workspace IDs and never forwards renderer paths', async () => {

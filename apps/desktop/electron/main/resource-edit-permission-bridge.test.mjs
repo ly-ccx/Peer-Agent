@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApprovalStore } from '@peer-agent/runtime-node';
+import { createApprovalStore } from './host-runtime/index.mjs';
 import { RESOURCE_FILE_REPLACE_CAPABILITY as capabilityId } from '@peer-agent/protocol';
 import { createResourceEditPermissionBridge } from './resource-edit-permission-bridge.mjs';
 import { createChatPermissionGate, settleActivePermissionRequest } from './runtime-gateway/local-permission-gate.mjs';

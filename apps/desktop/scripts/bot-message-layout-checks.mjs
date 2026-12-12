@@ -194,7 +194,7 @@ export async function checkBotMessageLayout({ page, until, report, captureDirect
   await page.setViewportSize(viewport);
   await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
   await scrollToBotMessage(page, page.locator('#bot-msg-rc-message-9999'));
-  assert.equal(await message.locator('.bot-message-action-details, .bot-reply-context > button').count(), 1);
+  assert.equal(await message.locator('.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button').count(), 1);
   report.messageLayout = { completeText: true, fitBounds: true, diagnosticsCollapsed: true, detailsKeyboard: true, cases,
     scope: 'Production system-card rendering from isolated canonical conversation data, including long JSON, URL and unbroken ID; no provider network' };
 }

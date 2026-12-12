@@ -1,5 +1,5 @@
 import { BusMuteSetting } from '../bot-bus/BusMuteSetting';
-import { executorKindFromRuntime } from '../ExecutorIcon';
+import { useBotAvatarRuntime } from '../botChannelCatalog';
 import { GlobalBotPreferenceRows } from '../GlobalBotPreferenceRows';
 import { MotionDetails } from '../../app/components/MotionDetails';
 import { useEditableResource } from '../../ui/forms/useEditableResource';
@@ -14,6 +14,7 @@ import {
   isGlobalBotProfile,
   type BotProfile,
   type BotProfileCommunicationStyle,
+  type RuntimeBinding,
 } from '@peer-agent/protocol';
 import { memo, useEffect, useId, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -44,6 +45,7 @@ function isCommunicationStyle(value: string): value is BotProfileCommunicationSt
 export const BotSettingsTab = memo(function BotSettingsTab({
   workspaceId,
   profile,
+  activeRuntimeBinding = null,
   i18n,
   onProfile,
   onDeleted,
@@ -53,6 +55,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
 }: {
   readonly workspaceId: string;
   readonly profile: BotProfile;
+  readonly activeRuntimeBinding?: RuntimeBinding | null;
   readonly i18n: I18nRuntime;
   readonly onProfile: (profile: BotProfile) => void;
   readonly onDeleted: () => void;
@@ -61,6 +64,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
   readonly onOpenSettings?: () => void;
 }) {
   const global = isGlobalBotProfile(profile);
+  const runtime = useBotAvatarRuntime(profile, activeRuntimeBinding);
   const nameId = useId();
   const action = useSettingsAction();
   const avatarAction = useSettingsAction();
@@ -131,7 +135,7 @@ export const BotSettingsTab = memo(function BotSettingsTab({
       <section className="bot-settings-hero" aria-label={i18n.t('projectAgent.drawer.settings.appearance')}>
         <button type="button" className="bot-settings-hero-avatar" aria-label={i18n.t('projectAgent.drawer.settings.workshopTitle')} title={customize} aria-haspopup="dialog"
           onClick={event => openWorkshop(event.currentTarget)}>
-          <BotAvatar executorKind={executorKindFromRuntime(profile.runtimeBinding?.kind, profile.runtimeBinding?.acpProductId)} avatar={profile.avatar} workspaceId={workspaceId} label={profile.displayName} />
+          <BotAvatar {...runtime} avatar={profile.avatar} workspaceId={workspaceId} label={profile.displayName} />
           <span className="bot-settings-avatar-edit"><PeerIcon name="pencil" size={12} /></span>
         </button>
         <div className="bot-settings-hero-meta">

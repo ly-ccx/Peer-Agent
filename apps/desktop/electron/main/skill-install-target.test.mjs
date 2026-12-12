@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createBotProfileStore, createProjectRegistry, createSkillStore } from '@peer-agent/runtime-node';
+import { createBotProfileStore, createProjectRegistry, createSkillStore } from './host-runtime/index.mjs';
 import AdmZip from 'adm-zip';
 import { createQoderMarketplaceService } from './qoder-marketplace-service.mjs';
 import { createSkillInstallTargetDirectory } from './skill-install-target.mjs';

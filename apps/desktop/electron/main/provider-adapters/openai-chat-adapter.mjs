@@ -2,7 +2,7 @@ import {
   consumeOpenAIStream,
   sendOpenAIChatStream as sendOpenAIChatStreamShared,
   shouldUsePublicOpenAIChatStream,
-} from '@peer-agent/runtime-node';
+} from '../host-runtime/index.mjs';
 
 import { fetchWithConnectionRecovery } from '../provider-transports/recovering-fetch.mjs';
 

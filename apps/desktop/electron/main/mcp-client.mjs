@@ -13,4 +13,4 @@ export {
   readMcpResource,
   startMcpOAuth,
   testMcpConnection,
-} from '@peer-agent/runtime-node';
+} from './host-runtime/index.mjs';

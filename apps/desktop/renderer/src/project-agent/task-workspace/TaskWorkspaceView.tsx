@@ -15,13 +15,13 @@ import type { TaskConversationContext, TaskConversationRequest } from '../state/
 import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
 import { CoordinationDecision } from '../coordination/CoordinationDecision';
-import { CoordinationLog } from '../coordination/CoordinationLog';
 import { MatterLineage } from '../matter/MatterPrimitives';
 import { createMatterOperationIds } from '../matter/matterState';
 import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
 import { frozenTaskModel, type FrozenTaskModel } from './frozenTaskModel';
+import { taskFailure } from './taskFailureReason';
 import '../styles/bot-task-workspace.css';
 import '../styles/bot-touchbar.css';
 
@@ -62,46 +62,6 @@ export interface TaskWorkspaceViewProps {
 }
 
 const INSPECTOR_PUSH_MIN = 960;
-
-function formatFailureReason(code: string, isZh: boolean): string {
-  const knownZh: Record<string, string> = {
-    tool_not_projected: '此任务无法使用所需工具',
-    WORKER_MODEL_UNAVAILABLE: '工作会话执行模型不可用',
-    agent_loop_exhausted: '已达到单次执行的最大工具轮次上限',
-    model_timeout: '模型响应超时',
-    model_transport_failed: '模型网络连接中断',
-    model_stream_interrupted: '模型输出流意外中断',
-    model_http_rejected: '模型服务拒绝了本次请求',
-    BACKGROUND_VERSION_CHANGED: '执行期间状态发生并发变更，请查看详情',
-    permission_denied: '操作被权限边界拒绝',
-    git_path_not_found: 'Git 查询路径不存在或无法读取',
-    verifier_timeout: '独立核验超时（5 分钟）',
-    verifier_permission_denied: '核验会话触发了只读边界限制',
-    verifier_report_invalid: '未能读取核验结论，请重新核验',
-    verifier_host_interrupted: '执行端重启，结果检查已中断',
-  };
-  const knownEn: Record<string, string> = {
-    tool_not_projected: 'The tool this task needs is unavailable',
-    WORKER_MODEL_UNAVAILABLE: 'Worker model is unavailable',
-    agent_loop_exhausted: 'Reached the maximum tool-turn limit for this session',
-    model_timeout: 'Model request timed out',
-    model_transport_failed: 'Model network connection failed',
-    model_stream_interrupted: 'Model response stream was interrupted',
-    model_http_rejected: 'Model provider rejected the request',
-    BACKGROUND_VERSION_CHANGED: 'State changed concurrently during execution. See details',
-    permission_denied: 'Action denied by permission boundary',
-    git_path_not_found: 'Git query path does not exist or cannot be read',
-    verifier_timeout: 'Independent verification timed out',
-    verifier_permission_denied: 'Verifier attempted an action outside its read-only boundary',
-    verifier_report_invalid: 'The verification result could not be read. Try verifying again.',
-    verifier_host_interrupted: 'Verification interrupted by host restart',
-  };
-  const dict = isZh ? knownZh : knownEn;
-  if (Object.hasOwn(dict, code)) return dict[code];
-  return isZh
-    ? '子任务在完成确认前中断，请点击「详情」查看失败码与记录'
-    : 'The delegated task ended before completion could be confirmed. Open Details for the failure code and diagnostic message.';
-}
 
 interface TaskFollowUpFeedback {
   readonly text: string;
@@ -466,6 +426,7 @@ function TaskWorkspace({
     anchorMessageId: originMessageId,
   };
 
+  const failure = taskFailure(i18n, session, matterRun);
   const verificationNotice = !verifying && session.verification?.outcome === 'failed'
     ? (session.verification.summary || (isZh ? '独立核验未通过，可展开核验查看详情或起草重跑请求。' : 'Independent verification failed.'))
     : '';
@@ -488,13 +449,21 @@ function TaskWorkspace({
     void cancellation.cancel({ ...session, title }, i18n).then(finishFocus, () => finishFocus(false));
   } : undefined;
   const model = frozenTaskModel(session, models, i18n);
+  // Work opened from the task list has the bot breadcrumb but no matter route.
+  // The jump only locates the originating message, on the lineage row.
+  const originJump = !matterId && originMessageId ? (
+    <button type="button" className="task-origin-jump" onClick={handleBackFromScene}>
+      <PeerIcon name="chevronLeft" size={12} />
+      {isZh ? '定位发起消息' : 'Jump to origin'}
+    </button>
+  ) : null;
 
   return (
     <div className="bot-task-workspace" role="region" aria-labelledby={titleId} ref={rootRef} data-status={session.status}>
       <div className="bot-task-stage">
-        {matterRun ? <div className="task-branch-lineage"><MatterLineage git={matterRun.git} isZh={isZh} /></div>
+        {matterRun ? <div className="task-branch-lineage"><MatterLineage git={matterRun.git} isZh={isZh} />{originJump}</div>
           : <TaskBranchLineage binding={session.deliveryBinding} workspacePath={workspacePath}
-            i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} />}
+            i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} accessory={originJump} />}
 
         {(pendingApproval || approvalUnreadable) && <section className="bot-task-decision">
           <strong><PeerIcon name="info" size={16} />{isZh ? '待你决定' : 'Your decision'}</strong>
@@ -520,14 +489,12 @@ function TaskWorkspace({
               }
             } catch { setVerifyUnknown(true); }
           }}>{isZh ? '重读状态' : 'Refresh status'}</button></div>}
-        {!matterId && originMessageId && <button type="button" className="matter-text-button" onClick={handleBackFromScene}>
-          <PeerIcon name="back" size={14} />{isZh ? '回到发起消息' : 'Return to originating message'}</button>}
-
-        <div className="bot-task-coordination-facts">
-          <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available={session.status !== 'unavailable'}
-            card={session.coordinationDecision} blockedReason={session.blockedReason} refresh={refreshCoordination} />
-          <CoordinationLog workspaceId={workspaceId} sessionId={sessionId} followUpEpoch={matterRun?.followUpEpoch} i18n={i18n} />
-        </div>
+        {session.status !== 'unavailable' && (session.coordinationDecision || session.blockedReason === 'parent_decision_pending_delivery') ? (
+          <div className="bot-task-coordination-facts">
+            <CoordinationDecision workspaceId={workspaceId} i18n={i18n} available
+              card={session.coordinationDecision} blockedReason={session.blockedReason} refresh={refreshCoordination} />
+          </div>
+        ) : null}
 
         {context?.question && !session.coordinationDecision ? (
           <div className="bot-task-notice" data-tone="warn" role="status">
@@ -538,14 +505,14 @@ function TaskWorkspace({
           </div>
         ) : null}
 
-        {session.status === 'failed' && session.failure ? (
+        {failure ? (
           <div className="bot-task-notice" data-tone="danger" role="status">
             <PeerIcon name="warning" size={14} />
             <span className="bot-task-notice-text">
-              {formatFailureReason(session.failure.code, isZh)}
+              {failure.text}
             </span>
             <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('brief')}>
-              {isZh ? '详情' : 'Details'}
+              {i18n.t('projectAgent.matterFailure.details')}
             </button>
           </div>
         ) : verificationNotice ? (
@@ -659,11 +626,11 @@ function TaskWorkspace({
         overlay={overlayInspector}
         workspaceId={workspaceId}
         session={session}
+        matterRun={matterRun}
         model={model}
         reportState={taskReport.state}
         hasReadReport={Boolean(taskReport.detail)}
         context={context}
-        botName={profile.displayName}
         tab={inspectorTab}
         onSelectTab={onOpenInspectorTab}
         i18n={i18n}

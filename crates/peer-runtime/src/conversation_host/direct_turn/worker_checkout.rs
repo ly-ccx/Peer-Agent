@@ -1,0 +1,346 @@
+use super::*;
+use peer_protocol::project_matter::WorkerCheckoutFailure as Failure;
+use peer_protocol::runtime_harness::RuntimeFrozenIdentity;
+use peer_store::matter::{MatterStore, MatterStoreError};
+
+impl NativeConversationRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn verify_external_worker_checkout(
+        &self,
+        options: &DirectTurnOptions<'_>,
+        workspace: &Path,
+        session: &Value,
+        bot: &Value,
+        identity: &RuntimeFrozenIdentity,
+        workspace_id: &str,
+        matter_id: Option<&str>,
+    ) -> Result<(), Failure> {
+        let managed = self
+            .home
+            .canonicalize()
+            .map_err(|_| Failure::WorktreeRootUnmanaged)?
+            .join("goal-plans/worktrees");
+        if workspace == managed || !workspace.starts_with(&managed) {
+            return Err(Failure::WorktreeRootUnmanaged);
+        }
+        if !workspace
+            .join(".git")
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file())
+        {
+            return Err(Failure::WorktreeGitMissing);
+        }
+        let (dev, ino) =
+            peer_store::path_dev_ino(workspace).map_err(|_| Failure::WorktreeIdentityMismatch)?;
+        if identity.worktree_id.as_deref() != Some(&format!("{dev:x}-{ino:x}")) {
+            return Err(Failure::WorktreeIdentityMismatch);
+        }
+
+        let contract = self
+            .delegated_contract
+            .as_ref()
+            .ok_or(Failure::ScopeMismatch)?;
+        let registered = canonical_workspace(bot).ok_or(Failure::ScopeMismatch)?;
+        if identity.attempt_id != options.turn_id
+            || workspace_id != options.workspace_id
+            || session["role"] != "work_session"
+            || session["workspaceId"] != workspace_id
+            || canonical_workspace(session).as_ref() != Some(&registered)
+            || contract.session_id != options.conversation_id
+            || contract.plan_id.as_deref() != Some(identity.run_id.as_str())
+            || contract.matter_id.as_deref() != matter_id
+        {
+            return Err(Failure::ScopeMismatch);
+        }
+        self.verify_worker_dispatch_parent(workspace_id, session, bot, contract)?;
+        self.delegated_write_scope
+            .as_ref()
+            .ok_or(Failure::ScopeMismatch)?
+            .check_workspace(workspace)
+            .map_err(|_| Failure::ScopeMismatch)
+    }
+
+    fn verify_worker_dispatch_parent(
+        &self,
+        workspace: &str,
+        session: &Value,
+        bot: &Value,
+        contract: &DelegatedTaskContract,
+    ) -> Result<(), Failure> {
+        let parent = session["parentConversationId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(Failure::ParentConversationMissing)?;
+        let root = bot["id"].as_str().ok_or(Failure::ScopeMismatch)?;
+        let parents = ConversationStore::new(&self.home);
+        let parent_meta;
+        let metadata = if parent == root {
+            bot
+        } else {
+            parent_meta = parents
+                .read_metadata(parent)
+                .map_err(|_| Failure::ParentConversationUntrusted)?
+                .metadata
+                .ok_or(Failure::ParentConversationMissing)?;
+            &parent_meta
+        };
+        if metadata["id"] != parent || metadata["workspaceId"] != workspace {
+            return Err(Failure::ParentConversationOwnerMismatch);
+        }
+        if peer_store::is_project_direct_conversation(metadata, workspace, root) {
+            if canonical_workspace(metadata) == canonical_workspace(bot) {
+                return Ok(());
+            }
+            return Err(Failure::ScopeMismatch);
+        }
+        if metadata["role"] == "matter_thread" && metadata["mode"] == "project_agent" {
+            if metadata["parentConversationId"] != root {
+                return Err(Failure::ParentConversationOwnerMismatch);
+            }
+            if contract.matter_id.as_deref() != Some(parent) {
+                return Err(Failure::MatterBindingMismatch);
+            }
+            let bound = MatterStore::new(&self.home).read(workspace, |read| {
+                let run = read.ok_or(MatterStoreError::NotFound)?.run(
+                    parent,
+                    &contract.session_id,
+                    contract.follow_up_epoch,
+                )?;
+                Ok::<_, MatterStoreError>(
+                    run["planId"].as_str() == contract.plan_id.as_deref()
+                        && run["sessionId"] == contract.session_id
+                        && matches!(run["state"].as_str(), Some("queued" | "running")),
+                )
+            });
+            return if matches!(bound, Ok(true)) {
+                Ok(())
+            } else {
+                Err(Failure::MatterBindingMismatch)
+            };
+        }
+        if metadata["role"] == "project_agent"
+            && (!metadata["directConversationRoot"].is_null()
+                && metadata["directConversationRoot"] != root)
+        {
+            return Err(Failure::ParentConversationOwnerMismatch);
+        }
+        Err(Failure::ParentConversationUntrusted)
+    }
+}
+
+fn canonical_workspace(metadata: &Value) -> Option<PathBuf> {
+    std::fs::canonicalize(metadata["workspacePath"].as_str()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
+    use peer_store::NewProjectConversation;
+    use std::fs;
+
+    const WS: &str = "scope";
+    const AT: &str = "2026-12-11T00:00:00Z";
+
+    struct CheckoutFixture {
+        home: tempfile::TempDir,
+        tree: PathBuf,
+        primary: PathBuf,
+        bot: Value,
+        store: ConversationStore,
+        identity: RuntimeFrozenIdentity,
+    }
+
+    impl CheckoutFixture {
+        fn new(kind: RuntimeKind) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let primary = home.path().join("primary");
+            let tree = home.path().join("goal-plans/worktrees/tree");
+            fs::create_dir_all(&primary).unwrap();
+            fs::create_dir_all(&tree).unwrap();
+            fs::write(tree.join(".git"), "gitdir: fixture\n").unwrap();
+            let tree = tree.canonicalize().unwrap();
+            let store = ConversationStore::new(home.path());
+            let bot = store
+                .create_project_conversation(
+                    &NewProjectConversation {
+                        id: Some("root"),
+                        title: "Bot",
+                        workspace_id: WS,
+                        workspace_path: primary.to_str(),
+                        role: "project_agent",
+                        parent_conversation_id: None,
+                        mode: "chat",
+                        created_at: AT,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            let (dev, ino) = peer_store::path_dev_ino(&tree).unwrap();
+            let identity: RuntimeFrozenIdentity = serde_json::from_value(json!({
+                "runRuntimeKind": kind, "runtimeInstanceId": "fixture", "runId":"plan",
+                "turnId":"attempt", "attemptId":"attempt", "worktreeId":format!("{dev:x}-{ino:x}"),
+            }))
+            .unwrap();
+            Self {
+                home,
+                tree,
+                primary,
+                bot,
+                store,
+                identity,
+            }
+        }
+
+        fn conversation(&self, id: &str, workspace: &str, role: &str, parent: Option<&str>) {
+            let input = NewProjectConversation {
+                id: Some(id),
+                title: id,
+                workspace_id: workspace,
+                workspace_path: self.primary.to_str(),
+                role,
+                parent_conversation_id: parent,
+                mode: "project_agent",
+                created_at: AT,
+            };
+            if matches!(id, "handoff" | "forged-root") {
+                let candidate: RuntimeBinding =
+                    serde_json::from_value(json!({"kind":"acp"})).unwrap();
+                self.store
+                    .create_direct_conversation(&input, "root", &candidate, None)
+                    .unwrap();
+            } else {
+                self.store
+                    .create_project_conversation(&input, None, None)
+                    .unwrap();
+            }
+        }
+
+        fn check(
+            &self,
+            parent: Option<&str>,
+            matter: Option<&str>,
+            root: &Path,
+            identity: &RuntimeFrozenIdentity,
+            scope: &str,
+        ) -> Result<(), Failure> {
+            let runtime = NativeConversationRuntime::new(
+                self.home.path(),
+                ConversationAccess::new(LocalAccessLevel::FullLocal),
+            )
+            .with_delegated_contract(DelegatedTaskContract {
+                session_id: "session".into(),
+                plan_id: Some("plan".into()),
+                matter_id: matter.map(str::to_owned),
+                ..Default::default()
+            })
+            .with_verified_delivery_scope(&self.tree, "plan")
+            .unwrap();
+            runtime.verify_external_worker_checkout(
+                &DirectTurnOptions {
+                    workspace_id: scope,
+                    workspace: root,
+                    conversation_id: "session",
+                    turn_id: "attempt",
+                    host_epoch: "host",
+                    holds_lease: &|| true,
+                    allowlist: &[],
+                },
+                root,
+                &json!({"role":"work_session", "workspaceId":scope,
+                    "workspacePath":self.primary, "parentConversationId":parent}),
+                &self.bot,
+                identity,
+                WS,
+                matter,
+            )
+        }
+    }
+
+    #[test]
+    fn trusted_worker_dispatch_sources_and_checkout_failures_are_precise() {
+        for kind in [
+            RuntimeKind::Acp,
+            RuntimeKind::Codex,
+            RuntimeKind::ClaudeCode,
+        ] {
+            let f = CheckoutFixture::new(kind);
+            f.conversation("handoff", WS, "project_agent", None);
+            f.conversation("other-bot", WS, "project_agent", None);
+            f.conversation("foreign", "other-scope", "project_agent", None);
+            f.conversation("bad-role", WS, "matter_thread", Some("other-bot"));
+            f.conversation("forged-root", WS, "group_speaker", None);
+            f.conversation("matter-thread", WS, "matter_thread", Some("root"));
+            let check = |parent, matter| f.check(parent, matter, &f.tree, &f.identity, WS);
+            assert_eq!(check(Some("root"), None), Ok(()));
+            assert_eq!(check(Some("handoff"), None), Ok(()));
+            assert_eq!(
+                check(Some("forged-root"), None),
+                Err(Failure::ParentConversationUntrusted)
+            );
+            assert_eq!(
+                check(Some("missing"), None),
+                Err(Failure::ParentConversationMissing)
+            );
+            assert_eq!(check(None, None), Err(Failure::ParentConversationMissing));
+            assert_eq!(
+                check(Some("other-bot"), None),
+                Err(Failure::ParentConversationUntrusted)
+            );
+            assert_eq!(
+                check(Some("foreign"), None),
+                Err(Failure::ParentConversationOwnerMismatch)
+            );
+            assert_eq!(
+                check(Some("bad-role"), None),
+                Err(Failure::ParentConversationOwnerMismatch)
+            );
+            assert_eq!(
+                check(Some("matter-thread"), None),
+                Err(Failure::MatterBindingMismatch)
+            );
+            let storage = MatterStore::new(f.home.path());
+            storage
+                .write(WS, |tx| {
+                    tx.create("matter-thread", json!({
+                    "title":"Matter","goal":"goal","doneMeans":"done","status":"pending",
+                    "revision":1,"briefRevision":1,"origin":{"kind":"explicit_user","ref":"op"},
+                    "needsYou":false,"cancelSettling":false,"deliveryHistory":[],
+                    "createdAt":AT,"updatedAt":AT,"lastEffectiveChangeAt":AT
+                }))?;
+                    tx.link_run(
+                        "matter-thread",
+                        "session",
+                        0,
+                        &json!({
+                            "role":"worker","executionMode":"write","state":"queued",
+                            "planId":"plan","sessionId":"session","followUpEpoch":0,
+                        }),
+                    )
+                })
+                .unwrap();
+            assert_eq!(check(Some("matter-thread"), Some("matter-thread")), Ok(()));
+            assert_eq!(
+                f.check(Some("root"), None, &f.primary, &f.identity, WS),
+                Err(Failure::WorktreeRootUnmanaged)
+            );
+            assert_eq!(
+                f.check(Some("root"), None, &f.tree, &f.identity, "other-scope"),
+                Err(Failure::ScopeMismatch)
+            );
+            let mut stale = f.identity.clone();
+            stale.worktree_id = Some("stale".into());
+            let failure = f
+                .check(Some("root"), None, &f.tree, &stale, WS)
+                .unwrap_err();
+            assert_eq!(failure, Failure::WorktreeIdentityMismatch);
+            assert_eq!(
+                HostError::from(DirectTurnStartError::from(failure)).0,
+                Failure::CODE
+            );
+            fs::remove_file(f.tree.join(".git")).unwrap();
+            assert_eq!(check(Some("root"), None), Err(Failure::WorktreeGitMissing));
+        }
+    }
+}

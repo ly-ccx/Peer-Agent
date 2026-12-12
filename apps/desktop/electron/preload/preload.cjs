@@ -2,18 +2,34 @@ const { contextBridge, ipcRenderer: electronIpcRenderer } = require('electron');
 
 const channelOverrides = new Map(/* generated from electron/ipc/channels.mjs */ []);
 const resolveChannel = (key) => channelOverrides.get(key) ?? key;
-const listenerChannels = new WeakMap();
+// Every exposed subscription wraps its callback, so even two registrations
+// of the same renderer function have independent lifetimes.
+const subscriptions = new Map();
 const ipcRenderer = Object.freeze({
   invoke: (key, ...args) => electronIpcRenderer.invoke(resolveChannel(key), ...args),
   send: (key, ...args) => electronIpcRenderer.send(resolveChannel(key), ...args),
   sendSync: (key, ...args) => electronIpcRenderer.sendSync(resolveChannel(key), ...args),
   on: (key, listener) => {
-    listenerChannels.set(listener, resolveChannel(key));
-    electronIpcRenderer.on(resolveChannel(key), listener);
+    const channel = resolveChannel(key);
+    let group = subscriptions.get(channel);
+    if (!group) {
+      const listeners = new Set();
+      // Match EventEmitter snapshot semantics during reentrant subscriptions.
+      const dispatch = (...args) => {
+        for (const receive of [...listeners]) receive(...args);
+      };
+      electronIpcRenderer.on(channel, dispatch);
+      group = { listeners, dispatch };
+      subscriptions.set(channel, group);
+    }
+    group.listeners.add(listener);
   },
   removeListener: (key, listener) => {
-    electronIpcRenderer.removeListener(listenerChannels.get(listener) ?? resolveChannel(key), listener);
-    listenerChannels.delete(listener);
+    const channel = resolveChannel(key);
+    const group = subscriptions.get(channel);
+    if (!group?.listeners.delete(listener) || group.listeners.size) return;
+    electronIpcRenderer.removeListener(channel, group.dispatch);
+    subscriptions.delete(channel);
   },
 });
 
@@ -329,6 +345,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentReadAvatar: (params) => ipcRenderer.invoke('project-agent:read-avatar', params),
   projectAgentNewConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', payload),
   projectAgentCreateDirectConversation: (payload) => ipcRenderer.invoke('project-agent:new-conversation', { ...payload, separateThread: true }),
+  projectAgentSetConversationRuntime: (payload) => ipcRenderer.invoke('project-agent:set-conversation-runtime', payload),
   projectConversationHandoffPreview: (payload) => ipcRenderer.invoke('project-agent:conversation-handoff-preview', payload),
   projectConversationHandoffCommit: (payload) => ipcRenderer.invoke('project-agent:conversation-handoff-commit', payload),
   projectAgentEnsureGlobal: () => ipcRenderer.invoke('project-agent:ensure-global'),
@@ -336,6 +353,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentGlobalPreferencesUpdate: (params) => ipcRenderer.invoke('project-agent:global-preferences-update', params),
   resolveChromeEndpoint: mode => ipcRenderer.invoke('project-agent:resolve-chrome-endpoint', mode),
   preparePageCanvas: params => ipcRenderer.invoke('project-agent:prepare-page-canvas', params),
+  readInlineCanvas: params => ipcRenderer.invoke('project-agent:read-inline-canvas', params),
   projectAgentWorkspaceRequest: (method, params) => ipcRenderer.invoke('project-agent:persistent-workspace', { method, params }),
   onProjectAgentGroupChatChanged: (callback) => {
     const listener = (_event, update) => callback(update);
@@ -378,6 +396,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentUpdateProfile: (params) => ipcRenderer.invoke('project-agent:update-profile', params),
   projectAgentRebindFolder: (params) => ipcRenderer.invoke('project-agent:rebind-folder', params),
   projectAgentDelete: (params) => ipcRenderer.invoke('project-agent:delete', params),
+  projectAgentActHandoffCard: (params) => ipcRenderer.invoke('project-agent:act-handoff-card', params),
   projectAgentSubmitInput: (params) => ipcRenderer.invoke('project-agent:submit-input', params),
   inputPredictionRequest: params => ipcRenderer.invoke('input-prediction:request', params),
   inputPredictionCancel: params => ipcRenderer.invoke('input-prediction:cancel', params),
@@ -394,6 +413,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentGitBranches: (params) => ipcRenderer.invoke('project-agent:git-branches', params),
   projectAgentGitSwitchBranch: (params) => ipcRenderer.invoke('project-agent:git-switch-branch', params),
   projectAgentGitCreateBranch: (params) => ipcRenderer.invoke('project-agent:git-create-branch', params),
+  projectAgentGitSetDefaultBase: (params) => ipcRenderer.invoke('project-agent:git-set-default-base', params),
   projectAgentListSessions: (params) => ipcRenderer.invoke('project-agent:list-sessions', params),
   projectAgentGetSession: (params) => ipcRenderer.invoke('project-agent:get-session', params),
   projectAgentReadCoordinationLog: (params) => ipcRenderer.invoke('project-agent:read-coordination-log', params),
@@ -491,6 +511,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   runtimeInstancesProbe: params => ipcRenderer.invoke('runtime:instances:probe', params),
   runtimeList: () => ipcRenderer.invoke('runtime:list'),
   runtimeProbe: params => ipcRenderer.invoke('runtime:probe', params),
+  runtimeInstall: params => ipcRenderer.invoke('runtime:install', params),
   runtimePoolStatus: () => ipcRenderer.invoke('runtime:pool:status'),
   runtimePoolRelease: params => ipcRenderer.invoke('runtime:pool:release', params),
   usageGetSnapshot: query => ipcRenderer.invoke('usage:snapshot', query),
@@ -797,5 +818,23 @@ contextBridge.exposeInMainWorld('peerAgent', {
     const handler = (_event, payload) => listener(payload);
     ipcRenderer.on('runtime:event', handler);
     return () => ipcRenderer.removeListener('runtime:event', handler);
+  },
+  onRuntimeInstallProgress: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('runtime:install-progress', handler);
+    return () => ipcRenderer.removeListener('runtime:install-progress', handler);
+  },
+  traySnapshot: () => ipcRenderer.invoke('tray:snapshot'),
+  trayAct: (action) => ipcRenderer.invoke('tray:act', action),
+  trayLayout: (payload) => ipcRenderer.send('tray:layout', payload),
+  onTraySnapshotChanged: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('tray:snapshot-changed', handler);
+    return () => ipcRenderer.removeListener('tray:snapshot-changed', handler);
+  },
+  onTrayNavigate: (listener) => {
+    const handler = (_event, payload) => listener(payload);
+    ipcRenderer.on('tray:navigate', handler);
+    return () => ipcRenderer.removeListener('tray:navigate', handler);
   },
 });

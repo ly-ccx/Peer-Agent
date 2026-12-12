@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { assembleSystemContext, createPromptSourceRegistry, createInputPredictionPromptSource,
   createProjectInstructionsPromptSource } from '@peer-agent/system-context';
-import { createInputPredictionService, createProviderTextInference, resolveRoleRoute } from '@peer-agent/runtime-node/models';
+import { createInputPredictionService, createProviderTextInference, resolveRoleRoute } from '../host-runtime/models.mjs';
 import { createUsageRequestLog } from '../usage-request-log.mjs';
 import { resolveProviderCredential } from '../provider-credential-resolver.mjs';
 import { resolveChannel } from '../provider-channels.mjs';

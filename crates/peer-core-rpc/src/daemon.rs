@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 const DESCRIPTOR_VERSION: u32 = 1;
 const DESCRIPTOR_FILENAME: &str = "core-daemon.json";
 const DAEMON_LOCK_FILENAME: &str = ".core-daemon.lock";
+#[cfg(unix)]
 const MAX_UNIX_SOCKET_BYTES: usize = 96;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 

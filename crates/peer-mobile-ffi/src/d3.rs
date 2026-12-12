@@ -370,6 +370,10 @@ pub struct MatterProjection {
     pub external_links: Vec<MatterLink>,
     pub active_session_id: Option<String>,
     pub active_attempt_id: Option<String>,
+    pub lifecycle_state: Option<String>,
+    pub waiting_on: Option<String>,
+    pub latest_report_path: Option<String>,
+    pub diff_summary: Option<String>,
 }
 
 impl From<core::MatterProjection> for MatterProjection {
@@ -385,6 +389,10 @@ impl From<core::MatterProjection> for MatterProjection {
             external_links: row.external_links.into_iter().map(Into::into).collect(),
             active_session_id: row.active_session_id,
             active_attempt_id: row.active_attempt_id,
+            lifecycle_state: row.lifecycle_state,
+            waiting_on: row.waiting_on,
+            latest_report_path: row.latest_report_path,
+            diff_summary: row.diff_summary,
         }
     }
 }
