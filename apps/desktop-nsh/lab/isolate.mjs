@@ -18,17 +18,17 @@ export async function isolated(run) {
   let posts = 0;
   let imageOnWire = false;
   const server = createServer(async (req, res) => {
+    if (req.method === 'POST') posts++;
     let raw = '';
     req.setEncoding('utf8');
     for await (const part of req) raw += part;
     if (
       req.url !== '/v1/chat/completions' ||
-      (req.headers.authorization && req.headers.authorization !== 'Bearer fixture-only')
+      req.headers.authorization !== 'Bearer fixture-only'
     ) {
       res.writeHead(404).end();
       return;
     }
-    posts++;
     const body = JSON.parse(raw);
     if (raw.includes('data:image/png')) imageOnWire = true;
     if (imageOnWire) console.log(JSON.stringify({ imageOnWire: true }));
@@ -97,7 +97,12 @@ export async function isolated(run) {
     '.gemini/antigravity-cli/settings.json',
     '.gemini/antigravity-cli/cache',
   ]
-    .map((p) => '(subpath ' + JSON.stringify((process.env.NSH_DENY_HOME || homedir()) + '/' + p) + ')')
+    .map(
+      (p) =>
+        '(subpath ' +
+        JSON.stringify((process.env.NSH_DENY_HOME || homedir()) + '/' + p) +
+        ')',
+    )
     .join(' ');
   const policy =
     '(version 1)(allow default)(deny file-read* file-write* ' +
@@ -136,7 +141,13 @@ export async function isolated(run) {
             : 'inherit',
         ],
       });
-    await run({ root, data, launch, posts:()=>posts, receivedImage: () => imageOnWire });
+    await run({
+      root,
+      data,
+      launch,
+      posts: () => posts,
+      receivedImage: () => imageOnWire,
+    });
   } finally {
     server.closeAllConnections();
     server.close();

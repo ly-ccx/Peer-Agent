@@ -33,10 +33,19 @@ fn theme(s: Session) {
 fn panel(s: Session) {
     s.panel.update(|on| *on = !*on)
 }
+pub fn root() -> nsh_core::element::Root {
+    let policy = if std::env::args().any(|arg| arg == "--no-web") {
+        "{}"
+    } else {
+        r#"{"webview":{"hosts":[]}}"#
+    };
+    nsh_core::element::Root::of::<Peer>().capabilities_json(policy)
+}
 fn dispatch(s: Session, w: Wake) {
     if let Wake::Command(cmd) = w {
         match cmd.as_str() {
             "theme" => theme(s),
+            "task" => s.inspect_task(),
             "diff" | "settings" | "canvas" | "web" | "gate" => s.review.page.set(cmd),
             "home" => s.review.page.set(String::new()),
             "usage" => s.review.usage.update(|v| *v = !*v),
@@ -53,11 +62,15 @@ fn dispatch(s: Session, w: Wake) {
             "external" => s
                 .review
                 .web
-                .load(nsh_core::WebLoad::new("https://example.invalid/", vec![]).unwrap()),
+                .inject_java_script("location.href='https://example.invalid/'"),
             "local-file" => s
                 .review
                 .web
-                .load(nsh_core::WebLoad::new("file:///tmp/peer-nsh-denied.html", vec![]).unwrap()),
+                .inject_java_script("location.href='file:///tmp/peer-nsh-denied.html'"),
+            "verify-page" => s
+                .review
+                .web
+                .inject_java_script("window.nsh.postMessage(location.href+' '+document.title)"),
             "toggle" => s
                 .review
                 .web
@@ -85,6 +98,14 @@ fn dispatch(s: Session, w: Wake) {
                 }
             }
             "ping" => crate::session::heartbeat(),
+            "disconnect" => {
+                crate::session::call("core.shutdown", serde_json::json!({"shutdownDaemon":true}))
+            }
+            "burst" => {
+                for _ in 0..48 {
+                    crate::session::call("core.ping", serde_json::json!({}));
+                }
+            }
             "panel" => panel(s),
             "chat" => {
                 s.draft.set("帮我整理一下原生桌面端的验收清单。".into());

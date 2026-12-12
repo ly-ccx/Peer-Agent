@@ -68,3 +68,31 @@ pub fn neutral_focus(view: &NSView) {
         e.setFocusRingType(NSFocusRingType::None)
     }
 }
+
+// Lab-only attribution. WebKit services are launchd children, invisible to a
+// recursive PPID walk. Never link this diagnostic into a distributable app.
+pub fn web_pids(view: &NSView) -> bool {
+    use nsh_platform_macos::objc2::{runtime::AnyClass, sel};
+    if let Some(class) = AnyClass::get(c"WKWebView")
+        && view.isKindOfClass(class)
+        && [
+            sel!(_webProcessIdentifier),
+            sel!(_networkProcessIdentifier),
+            sel!(_gpuProcessIdentifier),
+        ]
+        .into_iter()
+        .all(|s| view.respondsToSelector(s))
+    {
+        // These diagnostics return pid_t on the measured macOS WebKit.
+        let ids: [i32; 3] = unsafe {
+            [
+                msg_send![view, _webProcessIdentifier],
+                msg_send![view, _networkProcessIdentifier],
+                msg_send![view, _gpuProcessIdentifier],
+            ]
+        };
+        println!("{}", json!({"webkitPids":ids}));
+        return true;
+    }
+    view.subviews().iter().any(|v| web_pids(&v))
+}

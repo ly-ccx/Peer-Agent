@@ -22,17 +22,37 @@ fn content(id: usize) -> String {
 pub(super) fn history(s: Session) -> impl IntoElement {
     let r = s.review;
     let records = stored((0..10000).map(content).collect::<Vec<_>>());
-    nsh_core::element::list(move||10000-r.first.get(),move|at:Position|{
- dynamic(move||{
- let id=at.index()+r.first.get();
- let message=records.with(|v|v.get(id).cloned().unwrap_or_default());
- let item=view().px_6().py_3();
- if id%5==4{return item.child(view().gap_3().rounded(px(14.)).bg(WASH).p_4().child(title(message)).child(label("已提交交付报告，等待审核",14.,SOFT)))}
- item.child(text_view().markdown(Some(SharedString::from(message))).text_color(INK).text_size(px(15.)).line_height(px(22.)))
- })
- }).key_at(move|i|i+r.first.get()).estimated_item_size(px(200.)).initial_scroll_at_end()
- .on_scroll(move|e:&nsh_core::element::ScrollEvent|{r.offset.set(e.offset.y.0);println!("{}",json!({"offset":e.offset.y.0,"height":e.content_size.height.0,"viewport":e.size.height.0}));})
- .element_ref(&s.list).flex_1()
+    let render = move |at: Position| {
+        dynamic(move || {
+            let id = at.index() + r.first.get();
+            let message = records.with(|v| v.get(id).cloned().unwrap_or_default());
+            let item = view().px_6().py_3();
+            if id % 5 == 4 {
+                let card = view()
+                    .gap_3()
+                    .rounded(px(14.))
+                    .bg(WASH)
+                    .p_4()
+                    .child(title(message))
+                    .child(label("已提交交付报告，等待审核", 14., SOFT));
+                return item.child(card);
+            }
+            item.child(
+                text_view()
+                    .markdown(Some(SharedString::from(message)))
+                    .text_color(INK)
+                    .text_size(px(15.))
+                    .line_height(px(22.)),
+            )
+        })
+    };
+    nsh_core::element::list(move||10000-r.first.get(),render)
+        .key_at(move|i|i+r.first.get())
+        .estimated_item_size(px(200.)).initial_scroll_at_end()
+        .on_scroll(move|e:&nsh_core::element::ScrollEvent|{
+            r.offset.set(e.offset.y.0);
+            println!("{}",json!({"offset":e.offset.y.0,"height":e.content_size.height.0,"viewport":e.size.height.0}));
+        }).element_ref(&s.list).flex_1()
 }
 pub(super) fn position(s: Session, cmd: String) {
     let r = s.review;

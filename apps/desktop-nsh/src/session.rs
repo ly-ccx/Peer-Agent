@@ -99,6 +99,15 @@ impl Session {
         let p = self.active.get_untracked();
         json!({"workspaceId":p["workspaceId"],"conversationId":p["agentConversationId"]})
     }
+    pub fn inspect_task(self) {
+        let c = self.card.get_untracked();
+        if c["handoff"].is_object() {
+            call(
+                "project.bot.getSession",
+                json!({"workspaceId":self.scope()["workspaceId"],"sessionId":c["refs"]["sessionId"],"detail":"report"}),
+            );
+        }
+    }
     pub fn select(self, profile: V) {
         if self.waiting.get_untracked()
             || self.deciding.get_untracked()
@@ -106,14 +115,17 @@ impl Session {
         {
             return;
         }
-        self.review.confirm.set(String::new());
-        self.review.gate.set(V::Null);
-        self.review.page.set(String::new());
+        let changed = self.scope()["workspaceId"] != profile["workspaceId"];
+        if changed {
+            self.review.confirm.set(String::new());
+            self.review.gate.set(V::Null);
+            self.review.page.set(String::new());
+            self.draft.set(String::new());
+        }
         self.active.set(profile);
         self.attached.set(false);
         self.card.set(V::Null);
         self.messages.set(vec![]);
-        self.draft.set(String::new());
         self.matters.set(vec![]);
         self.detail.set(V::Null);
         self.status.set(String::new());
@@ -276,6 +288,24 @@ impl Session {
             return;
         }
         match method {
+            "disconnected" => {
+                self.ready.set(false);
+                self.waiting.set(false);
+                self.deciding.set(false);
+                self.review.sending.set(false);
+                self.review.confirm.set(String::new());
+                self.status.set("连接中断，请核对未完成的操作".into());
+            }
+            "project.bot.getSession"
+                if q["sessionId"] == self.card.get_untracked()["refs"]["sessionId"] =>
+            {
+                self.status.set(format!(
+                    "任务详情    {}     {}",
+                    string(&r["session"]["title"]),
+                    string(&r["session"]["status"])
+                ));
+                self.panel.set(true)
+            }
             "core.initialize" if r["protocolVersion"] == 1 => {
                 call("runtime.manifests.list", json!({}));
                 if std::env::var("PEER_CORE_DAEMON").as_deref() == Ok("1") {
@@ -313,7 +343,8 @@ impl Session {
                 bots.sort_by_key(|b| b["kind"] != "global");
                 if let Some(p) = bots
                     .iter()
-                    .find(|p| p["displayName"] == "Peer Desktop")
+                    .find(|p| p["workspaceId"] == self.scope()["workspaceId"])
+                    .or_else(|| bots.iter().find(|p| p["displayName"] == "Peer Desktop"))
                     .or(bots.first())
                 {
                     self.select(p.clone())

@@ -1,40 +1,44 @@
-# Peer NSH · macOS 实验
+# Peer NSH · 隔离桌面实验
 
-独立 Cargo workspace，目标为 Apple Silicon、macOS 14+。使用 NSH 0.9.0 的 Rust 组件和 AppKit AppView。只启用 SVG 和代码高亮。没有 Node UI、QuickJS 或浏览器进程。Node 仅用于实验驱动、样本准备和回环 SSE 服务。
+仅供实验分支。Rust 宿主使用 NSH 0.9.0 原生视图和既有 Peer Core RPC。主工作区、生产代码和协议不参与修改。Node 仅用于临时数据、回环 SSE 和测量。无启动器时请勿直接运行真包。
 
-## 准备和构建
+## 构建与三端冒烟
 
-需要 Xcode Command Line Tools、Rust 1.97+、Node 25、macOS 自带的 sandbox-exec、codesign 和带图形会话的本机。实测 CLT SDK 27.2、Rust 1.98.1、Node 25.9.0。首次构建需访问 crates.io。设置 ELECTRON_APP 为本地 Round 27 签名包的绝对路径，在本目录执行下列命令。
+在本目录使用 Rust 1.97+。Linux 需要 GTK 4.14+、Pango、WebKitGTK 6.0、Xvfb 和 D-Bus。Windows 使用 x64 MSVC。macOS 需要 Command Line Tools 和图形会话。
 
 ```sh
-export PEER_NATIVE="$ELECTRON_APP/Contents/Resources/bin/peer-native"
-export CARGO_TARGET_DIR="$PWD/target"
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked
+```
+
+`--smoke` 自启同一程序的 `--mock-core` 子进程。仅用于 CI，校验模拟 RPC、清单和渲染树。macOS 禁止激活且检查窗口隐藏。Linux 在 Xvfb 内测量实际布局后退出。Windows 工作流只跑编译、链接和测试，管道测试使用本地临时管道。实验应用不带生产安装器。
+
+## macOS 真包离屏复验
+
+需 Node 25、Python 3、Git、sandbox-exec、codesign 和 Round 27 包的临时副本。设置 CORE 指向临时 peer-native、ELECTRON_APP 指向临时签名应用、O 指向空输出目录。先将这三个变量导出为绝对路径。保留宿主原始 HOME 用于沙箱拒绝列表。若外围也运行在临时 HOME，先导出 NSH_DENY_HOME 指向原始 HOME。驱动会为每个样本另建临时 HOME、数据目录、工作区和回环端口。
+
+```sh
+set -eu
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+export CARGO_TARGET_DIR="$T/build" PEER_NATIVE="$CORE"
+mkdir -p "$O"
 ./package.sh
-B="$CARGO_TARGET_DIR/Peer NSH.app/Contents"
-UI="$B/MacOS/peer-nsh"
-CORE="$B/Resources/bin/peer-native"
-cmp "$CORE" "$PEER_NATIVE"
+export UI="$CARGO_TARGET_DIR/Peer NSH.app/Contents/MacOS/peer-nsh"
+export F="$T/fixture/debug/nsh-lab-seed"
+CARGO_TARGET_DIR="$T/fixture" cargo build --manifest-path lab/fixture/Cargo.toml
+node lab/demo.mjs "$UI" "$CORE" "$T/legacy"
+for mode in conflict canvas dirty; do
+  node lab/stage.mjs "$mode"
+done
+LAB_PATCH="$O/review.diff" node lab/bench.mjs "$UI" "$ELECTRON_APP" "$O/bench.json" 3
 ```
 
-只编译可运行 `cargo build --release`。本地生成的子项目锁文件和 target 均忽略，主仓锁文件不参与。打包脚本复制原有 Core，给 UI 包做 ad hoc 签名并执行严格校验。仅供本机实验，未经 Developer ID 签名或公证，不能交付给最终用户。直接双击不会配置临时环境，请使用驱动启动。
-
-## 默认离屏运行
-
-```sh
-node lab/demo.mjs "$UI" "$CORE" "$CARGO_TARGET_DIR/shots"
-node lab/bench.mjs "$UI" "$ELECTRON_APP" "$CARGO_TARGET_DIR/runs.json" 3
-```
-
-两条命令都不显示窗口。demo 在主线程创建禁止激活的隐藏 NSWindow，直接缓存 AppView 内容。输出两套主题、审批和工作现场、流式中间帧、万行末端和回滚画面。内容图不含系统标题栏按钮和 WindowServer 合成的桌面玻璃。窗口状态、RPC、文本组合和滚动偏移打印到标准输出。原生窗口模式只能由操作者显式执行 `node lab/demo.mjs "$UI" "$CORE" --interactive`，以 accessory 和 orderBack 启动，关闭窗口结束实验。
-
-驱动每次创建临时 HOME 和数据目录，不继承调用者的 provider、凭据和环境路径。子进程置于 macOS sandbox-exec 策略下，拒绝访问个人 Peer 目录和钥匙串，模型指向临时 127.0.0.1 端口。seed 通过真实 Core 创建全局 Peer、两个项目、两条事项和询问式本机策略。退出时关闭 Core 和 SSE，删除样本目录。请勿改为个人数据目录或连接生产模型。
-
-bench 每对实验复用同一快照，按轮次交错先后顺序。只适用含 hidden 测试开关的 Round 27 包。Electron 在独立 user-data-dir 中使用临时本机 Node inspector 查询主窗，等待 Peer Desktop 挂载并通过 preload 读取清单，再等一帧。真包自动化服务需要 daemon。由于 Chromium 子沙箱与外层 macOS 策略无法嵌套，**仅在此隔离实验中**禁用 Chromium 内层 sandbox，并将外部代理指向不可用的回环端口。禁止用于日常浏览。NSH 等待真实会话和清单返回，确认原生组件标签已挂载并触发布局、显示。静置 5 秒取进程树 RSS，Electron 额外区分主进程和 Renderer。退出计时包含 IPC、程序善后和采样进程消失检查。
-
-## 可验证边界
-
-- 协议接口在 src/core.rs。业务投影和请求参数集中在 src/session.rs。src/ui.rs 用信号呈现，src/main.rs 管窗口生命周期。src/probe.rs 只向当前隐藏窗口的 NSTextView 发送合成事件。
-- 输入普通文本会得到固定内容的分段 Markdown 回复。输入“检查文件”触发回环模型请求写入临时 check.md，由 Core 发起真实一次性审批。自动化点击等价路径选择拒绝。合回操作只支持暂缓，通过卡片引用和目标版本调用专用 RPC，过期操作只报错。
-- 引擎菜单筛选真实清单。只有 Peer Core 启用，外部引擎仅供预览，选中时禁止发送。发送中锁定 Bot 切换。仅允许驱动预先提供的工作区 sample.png，拒绝任意文件读取。脚本模拟投递入口，未使用 Finder 或系统剪贴板。
-- 工作现场按 Core 指针读 spec.md 和最新报告。当前样本只有规格，摘要使用事项的目标与验收标准。万行测试使用 NSH List 的独立定高样本，不制造一万条 Core 历史。
-- assets 中猫头像由同基线 BotAvatar.tsx 的 CatPortrait 和 botCatParts.ts 的八种毛色静态展开，保留 idle 表情、路径和全局月亮配饰，主题色由原样式表映射。图标取自 PeerIcon.tsx。没有照片、动作和完整配饰编辑器。
+- demo 使用 stdio。stage 和正式对照使用当前进程启动并核验 PID 的 daemon，初始化令牌只在内存中传递。UI 与后台队列有界，空闲仅保留 30 秒协议心跳。断线后最多两次重新握手，不重放变更请求。单窗口、单活动会话。实验输入命令只投递到本程序的隐藏窗口。
+- lab/fixture 是独立样本准备工具，使用仓库的项目库创建隔离工作树，提交真实变更，将测试任务置为完成，执行确定性复验，再预置接受状态。另经 MatterService 生成规格及报告。合回、冲突、卡片处理、拍板和报告回读都由签名包 Core 执行。多文件补丁来自同一工作树的 git diff，由驱动传入。此样本不证明 Matter 的 diff.json 或真实模型生成完整链路。
+- 门协议按题接收 optionId 或 text，多项选择表示为多个独立问题。race 模拟同一版本的另一次提交。额度数字、活动图和重试状态为离线样本。设置列表取自清单，参数为本地预览。历史试验使用 10,000 条合成消息，先显示后 5,000 条，再插入前半段。锚点保存消息序号与行内偏移。
+- Canvas 单独用 --no-web 将 Root capabilities 设为空对象，只运行预编译模板。默认仅授予内联 WebView，hosts 为空，使用固定 CSP 和关闭导航的模板。禁止借此承载不可信 HTML 或任意脚本。XPC 的 PID 通过实验专用 WebKit 诊断选择器读取，发版前须移除。系统 WebKit 和 GTK 不随包分发。
+- bench 对同一快照交替运行。Electron 保留外层 macOS 沙箱，仅在临时回环 inspector 实验中关闭 Chromium 内层沙箱。禁止在个人环境复用这些参数。Electron 冷启和用量窗口使用真实产品，压力数据使用 renderer-control.js 的 DOM、文本补丁和隔离 iframe。它们与原生控件的工作量不同。空白组静置 5 秒，随后以进程 CPU 累计时间差测 10 秒。RSS 包含共享页。
+- 子项目 Cargo.lock 固定三端解析。syntax/ 仅提供 nsh-base 使用的单个加载接口，内含自写 Rust 子集和纯文本。默认语法包和主题资产不进入候选。THIRD_PARTY_NOTICES.md 随实验包复制。签名 Core 的准确 SBOM、操作系统库及最终安装包仍须单独复核。

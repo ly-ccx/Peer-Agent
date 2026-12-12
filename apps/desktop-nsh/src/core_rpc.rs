@@ -49,11 +49,20 @@ fn connect() -> io::Result<(Owned, Reader, Writer, V)> {
         c.arg("--mock-core");
         c
     } else {
-        let root = env::var("HOME").unwrap();
+        let root = std::path::PathBuf::from(env::var_os("HOME").unwrap());
+        #[cfg(unix)]
+        let scratch = std::path::PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let scratch = env::temp_dir();
         assert!(
-            root.starts_with("/tmp/peer-nsh-")
-                && !root[5..].contains('/')
-                && env::var("PEER_AGENT_HOME").unwrap() == format!("{root}/data")
+            root.parent() == Some(scratch.as_path())
+                && root
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| v.starts_with("peer-nsh-"))
+                && env::var_os("PEER_AGENT_HOME").unwrap() == root.join("data")
+                && !root.is_symlink()
+                && !root.join("data").is_symlink()
         );
         let endpoint = env::var("PEER_MODEL_BASE_URL").unwrap();
         assert!(
@@ -197,6 +206,11 @@ impl Core {
                         value: json!({"ok":false,"reason":"连接中断，操作结果未知"}),
                     });
                 }
+                out.push(Event {
+                    method: "disconnected",
+                    request: V::Null,
+                    value: V::Null,
+                });
                 self.close();
                 if self.retries < 2 {
                     self.retries += 1;
@@ -284,8 +298,20 @@ mod tests {
     #[test]
     fn owned_process_is_reaped() {
         let mut c = Command::new(env::current_exe().unwrap());
-        let mut child = Owned(c.arg("--list").stdout(Stdio::null()).spawn().unwrap());
-        assert!(child.0.wait().unwrap().success());
+        let child = Owned(c.arg("--list").stdout(Stdio::null()).spawn().unwrap());
+        let pid = child.0.id();
+        drop(child);
+        #[cfg(unix)]
+        assert!(
+            !Command::new("ps")
+                .args(["-p", &pid.to_string()])
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        #[cfg(windows)]
+        assert!(Command::new("powershell.exe").args(["-NoProfile","-Command",&format!("if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{exit 1}} else {{exit 0}}")]).status().unwrap().success());
     }
     #[cfg(windows)]
     #[test]

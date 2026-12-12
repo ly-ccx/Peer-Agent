@@ -1,8 +1,8 @@
-use nsh_platform_windows::{AppOptions, AppSource, Root, run_app};
+use nsh_platform_windows::{AppOptions, AppSource, run_app};
 
 pub fn run() {
     let _ = run_app(
-        AppSource::Rust(Root::of::<crate::views::Peer>()),
+        AppSource::Rust(crate::views::root()),
         AppOptions {
             app_id: "dev.peer.nsh.experiment".into(),
             title: "Peer Desktop".into(),

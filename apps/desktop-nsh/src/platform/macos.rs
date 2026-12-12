@@ -84,7 +84,7 @@ pub fn run() {
     let view = surface.view();
     view.setFrame(glass.bounds());
     glass.addSubview(&view);
-    surface.load(platform::App::Rust(platform::Root::of::<ui::Peer>()));
+    surface.load(platform::App::Rust(ui::root()));
     if visible {
         window.orderBack(None)
     }
@@ -145,6 +145,15 @@ pub fn run() {
             while let Ok(command) = rx.try_recv() {
                 match command.as_str() {
                     "quit" => return true,
+                    "web-pids" => {
+                        if !probe::web_pids(&view) {
+                            println!("{{\"webkitPids\":[]}}")
+                        }
+                    }
+                    "stats" => println!(
+                        "{}",
+                        json!({"nodes":probe::stats(&view).0,"windowVisible":window.isVisible(),"windowFocused":window.isKeyWindow()})
+                    ),
                     "mark" | "commit" | "shift" | "enter" | "inspect" => {
                         probe::test(&window, &view, &command)
                     }

@@ -53,7 +53,7 @@ pub(super) fn handoff_card(s: Session) -> View {
                 "目标工作区有 {} 处修改、{} 个未跟踪文件",
                 d["modifiedCount"], d["untrackedCount"]
             )))
-            .child(label("请先提交或暂存本地改动，再重新检查。", 14., SOFT));
+            .child(label("请先提交或搁置本地改动，再重新检查。", 14., SOFT));
     } else if reason == "merge_conflict" {
         panel = panel.child(title("Git 已中止合并，目标工作区已恢复。"));
         let mut files = rows(&h["conflictFiles"])
@@ -96,9 +96,7 @@ pub(super) fn handoff_card(s: Session) -> View {
     panel = panel.child(
         actions
             .child(view().flex_1())
-            .child(chip("查看任务", move || {
-                s.review.page.set("diff".into())
-            })),
+            .child(chip("查看任务", move || s.inspect_task())),
     );
     if s.review.confirm.get() == c["cardId"] {
         panel = panel.child(
@@ -199,11 +197,22 @@ pub(super) fn scroll(s: Session, file: &str) {
     }
 }
 pub(super) fn delivery(s: Session) -> View {
-    let mut nav = row().child(title("变更文件"));
-    for name in ["index.rs", "legacy.rs", "ui.rs", "file0", "file1"] {
-        nav = nav.child(chip(name, move || scroll(s, name)))
-    }
     let patch = std::env::var("NSH_LAB_DIFF").unwrap_or_default();
+    let mut nav = row().child(title("变更文件"));
+    for name in patch.lines().filter_map(|line| {
+        line.strip_prefix("diff --git a/")?
+            .split_once(" b/")
+            .map(|(_, v)| v.to_owned())
+    }) {
+        let file = name.clone();
+        nav = nav.child(
+            button("定位文件", move || scroll(s, &file))
+                .bg(WASH)
+                .px_3()
+                .py_2()
+                .child(label(name, 13., INK)),
+        )
+    }
     let mut body = view()
         .flex_1()
         .gap(px(13.))
@@ -229,7 +238,18 @@ pub(super) fn delivery(s: Session) -> View {
                 ),
         );
     if !patch.is_empty() {
-        body=body.child(nav).child(view().flex_1().overflow_hidden().child(diff_view().component_ref(&s.review.diff).patch(SharedString::from(patch)).layout(DiffLayout::Unified).line_numbers(true).on_scroll(|e:&DiffViewEvent|if let DiffViewEvent::Scroll(o,c,v)=e{println!("{}",serde_json::json!({"diffY":o.y.0,"content":c.height.0,"viewport":v.height.0}));}).size_full()));
+        let diff=diff_view().component_ref(&s.review.diff)
+            .patch(SharedString::from(patch))
+            .layout(DiffLayout::Unified)
+            .line_numbers(true)
+            .on_scroll(|event:&DiffViewEvent|{
+                if let DiffViewEvent::Scroll(o,c,v)=event{
+                    println!("{}",serde_json::json!({"diffY":o.y.0,"content":c.height.0,"viewport":v.height.0}));
+                }
+            }).size_full();
+        body = body
+            .child(nav)
+            .child(view().flex_1().overflow_hidden().child(diff));
     }
     body
 }
