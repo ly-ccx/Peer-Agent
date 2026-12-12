@@ -40,7 +40,8 @@ test('full registry retains the CI check calls and active inline assertions', ()
     'BotAttention', 'BotShellDiagnostics',
   ];
   assert.deepEqual([...registry.matchAll(/await check(\w+)\(/g)].map(([, name]) => name), baseline);
-  assert.equal([...registry.matchAll(/\bassert\./g)].length, 18);
+  assert.equal([...registry.matchAll(/\bassert\./g)].length, 19);
+  assert.ok(registry.includes("assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '已归档与历史', exact: true }).count(), 0);"));
 });
 
 test('L2 also executes each original focus-only suite once', () => {
