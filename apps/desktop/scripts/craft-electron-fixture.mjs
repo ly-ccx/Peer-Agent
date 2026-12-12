@@ -31,7 +31,16 @@ async function buildFixture(output, fixture, installFixtureApi) {
 export async function openCraftFixture(t, fixture, installFixtureApi, { width = 1100, height = 760, focusable = true, useContentSize = false } = {}) {
   const shots = process.env.PEER_CRAFT_SCREENSHOTS;
   const output = await mkdtemp(path.join(tmpdir(), 'peer-craft-'));
-  t.after(() => rm(output, { recursive: true, force: true }));
+  let app;
+  // Node runs after hooks in registration order and stops on failure. Close
+  // Chromium's profile writers before removing their directory.
+  t.after(async () => {
+    try {
+      await app?.close();
+    } finally {
+      await rm(output, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 });
+    }
+  });
   await buildFixture(output, fixture, installFixtureApi);
   const launcher = path.join(output, 'main.cjs');
   await writeFile(launcher, `const {app,BrowserWindow}=require('electron');
@@ -39,8 +48,7 @@ export async function openCraftFixture(t, fixture, installFixtureApi, { width = 
     app.setPath('userData',${JSON.stringify(path.join(output, 'profile'))});
     app.whenReady().then(() => createWindow({ width: ${width}, height: ${height}, focusable: ${focusable}, useContentSize: ${useContentSize}, webPreferences: { sandbox: true, contextIsolation: true } })
       .loadFile(${JSON.stringify(path.join(output, 'index.html'))}));`);
-  const app = await launchElectronTest({ args: [launcher], executablePath: require('electron') });
-  t.after(() => app.close());
+  app = await launchElectronTest({ args: [launcher], executablePath: require('electron') });
   const page = await app.firstWindow();
   page.setDefaultTimeout(8_000);
   async function open(view, theme = 'light', lang = 'zh-CN') {
