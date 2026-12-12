@@ -11,6 +11,7 @@ import { ComposerRuntimeCapsule } from './renderer/src/project-agent/conversatio
 import { UnifiedRuntimeModelCapsule } from './renderer/src/project-agent/conversation/UnifiedRuntimeModelCapsule.tsx';
 import { RoutingTargetPicker } from './renderer/src/app/components/settings/RoutingTargetPicker.tsx';
 import './renderer/src/styles.css';
+import './renderer/src/project-agent/styles/bot-list.css';
 import './renderer/src/project-agent/styles/bot-conversation.css';
 import './renderer/src/project-agent/styles/bot-model-controls.css';
 
@@ -134,7 +135,9 @@ test('hidden Electron renders ordered reasoning choices and distinct defaults', 
     return label === '超高' && pill === '超高';
   });
   assert.equal(await pillEffort.textContent(), '超高');
-  await page.getByRole('option', { name: 'gpt-fixture', exact: true }).click();
+  const model = page.getByRole('option', { name: 'gpt-fixture', exact: true });
+  assert.ok(await model.evaluate(node => node.getBoundingClientRect().top >= 0));
+  await model.click();
   if (!(await options.first().isVisible())) await capsule.click();
   await options.first().waitFor();
   assert.deepEqual(await options.allTextContents(), ['默认', '高']);
@@ -162,7 +165,7 @@ test('hidden Electron renders ordered reasoning choices and distinct defaults', 
   await open('acp');
   await capsule.click();
   await options.first().waitFor();
-  assert.deepEqual(await options.allTextContents(), ['默认', '无', '极低', '低', '高', 'ultra']);
+  assert.deepEqual(await options.allTextContents(), ['默认', '无', '极低', '低', '高', '极高']);
   assert.deepEqual(await windowState(), { visible: false, focused: false });
 
   await open('acp-empty');

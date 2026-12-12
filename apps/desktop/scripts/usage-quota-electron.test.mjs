@@ -42,7 +42,11 @@ function installUsageFixture() {
     id, groupId: id, provider: id, channelId: id, name, model: id, enabled: true, apiKeyConfigured: true,
     accountUsageRevision: `renderer-${id}`, authMethod,
   });
-  const providers = quota9 ? [
+  // The no-budget view needs a successful account read with no active
+  // quota. An OAuth provider without observed windows is a failed read.
+  const providers = noBudget ? [
+    { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: false } },
+  ] : quota9 ? [
     provider('DeepSeek', 'deepseek', 'api_key'),
     provider('GLM Coding Plan', 'glm-coding-plan-cn', 'api_key'),
     provider('OpenCode Go', 'opencode-go', 'api_key'),
@@ -52,7 +56,7 @@ function installUsageFixture() {
     provider('Grok', 'grok', 'oauth_grok'),
   ] : [
     provider('Codex', 'codex', 'oauth_chatgpt'), provider('Claude Code', 'claude-code', 'api_key'),
-    { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: !noBudget } },
+    { ...provider('OpenRouter', 'peer', 'api_key'), spendBudget: { enabled: true } },
     provider('DeepSeek', 'deepseek', 'api_key'),
     provider('Test channel', 'empty', 'api_key'),
     { ...provider('DeepSeek', 'deepseek', 'api_key'), id: 'deepseek::second-model' },
@@ -536,6 +540,9 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
 
   await ready('no-budget', 'light');
   await show();
+  await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
+  assert.equal(await modal.locator('.usage-quota-errors').count(), 0);
+  assert.equal(await modal.locator('.quota-channel-card').count(), 0);
   await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Peer Core' }));
   await modal.locator('.usage-quota-refresh[aria-disabled="false"]').waitFor();
   const setup = modal.getByRole('button', { name: '设置月度预算' });
