@@ -582,8 +582,9 @@
   padding-inline: 0;
 }
 
-.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-footer-spacer {
-  min-width: 0;
+/* Keep the six-pixel minimum gap even with a three-digit RC and Restart. */
+:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
+  font-size: min(12px, calc(11px + var(--bot-footer-update-space)));
 }
 
 .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
@@ -599,7 +600,7 @@
 }
 
 .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-upgrade:not(.is-progress, .is-error) {
-  padding-inline: 4px;
+  padding-inline: min(4px, calc(1px + var(--bot-footer-update-space)));
 }
 
 :lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {

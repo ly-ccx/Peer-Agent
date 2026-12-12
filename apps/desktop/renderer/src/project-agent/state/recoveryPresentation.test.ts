@@ -157,6 +157,7 @@ test('agentFailureDetail suppresses raw error codes and duplicates while keeping
   assert.equal(agentFailureDetail({ content: '代理暂时不可用：codex_unauthorized' }, title), null);
   assert.equal(agentFailureDetail({ content: 'INPUT_EXECUTION_FAILED' }, title), null);
   assert.equal(agentFailureDetail({ content: 'HTTP 401 (model_auth_rejected) [failure_phase=Headers]' }, title), null);
+  assert.equal(agentFailureDetail({ content: 'execution_outcome_unknown: fixture result not recorded' }, title), null);
   assert.equal(agentFailureDetail({ content: title }, title), null);
   assert.equal(agentFailureDetail({ content: '主机器人本次回复未完成' }, title), null);
   assert.equal(agentFailureDetail({ content: 'Bearer sk-1234567890abcdef' }, title), null);

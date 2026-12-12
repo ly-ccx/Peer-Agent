@@ -17,6 +17,8 @@ test('registerDesktopProjectAgent converges onto Rust Core without booting a dor
   const coreCalls = [];
   let readyHost = null;
   const handlers = new Map();
+  const sender = {}, owner = {}, report = { schemaVersion: 1, bots: [] };
+  let diagnostics = { ok: true, report };
   const registrations = registerDesktopProjectAgent({
     dataHome: dir,
     enabled: () => true,
@@ -24,7 +26,14 @@ test('registerDesktopProjectAgent converges onto Rust Core without booting a dor
     holdsLease: () => false,
     conversationStore: createConversationStore({ storeDir: path.join(dir, 'conversations') }),
     goalPlanStore: createGoalPlanStore({ storeDir: path.join(dir, 'goal-plans') }),
+    BrowserWindow: { fromWebContents: contents => contents === sender ? owner : null },
+    dialog: { showSaveDialog: async (parent, options) => {
+      assert.equal(parent, owner);
+      assert.equal(options.defaultPath, 'peer-agent-diagnostics.json');
+      return { canceled: true };
+    } },
     classicCoreBridge: {
+      projectBotDiagnostics: async () => diagnostics,
       isAvailable: () => true,
       isProjectBotHostActive: () => true,
       projectBotList: async () => {
@@ -48,6 +57,13 @@ test('registerDesktopProjectAgent converges onto Rust Core without booting a dor
   assert.ok(handlers.has('project-agent:get'));
   assert.ok(handlers.has('project-objectives:list'));
   assert.ok(handlers.has('project-memory:list'));
+
+  const diagnose = payload => handlers.get('project-agent:diagnostics')({ sender }, payload);
+  assert.deepEqual(await diagnose({ action: 'read' }), { ok: true, report });
+  assert.deepEqual(await diagnose({ action: 'export', filePath: '/untrusted' }), { ok: false, code: 'INVALID_INPUT' });
+  assert.deepEqual(await diagnose({ action: 'export' }), { ok: true, saved: false, cancelled: true, report });
+  diagnostics = { ok: false };
+  assert.deepEqual(await diagnose({ action: 'read' }), { ok: false, code: 'DIAGNOSTICS_UNAVAILABLE' });
 
   const listResult = await handlers.get('project-agent:list')({}, {});
   assert.equal(listResult.ok, true);

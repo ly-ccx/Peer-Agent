@@ -144,6 +144,8 @@ export async function checkBotTaskCancellation({ page, until, report, captureDir
   await detail.getByRole('button', { name: '取消任务书', exact: true }).click();
   await detail.getByRole('button', { name: '确认取消', exact: true }).click();
   await detail.locator('.matter-ledger-status[data-status="cancelled"]').waitFor();
+  const timeline = detail.locator('[data-dossier-tab="timeline"]');
+  if (await timeline.count()) await timeline.click();
   await detail.locator('.matter-ledger-feed').getByText('用户手动取消', { exact: true }).waitFor();
   await page.locator('.bot-work-panel .matter-ledger-bar, .ws-matter').getByRole('button', { name: '关闭面板', exact: true }).click();
   const matterArchive = await openWorkHistory(page);

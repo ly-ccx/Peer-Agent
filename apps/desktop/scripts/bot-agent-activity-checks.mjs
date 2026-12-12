@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import {readFileSync, writeFileSync, renameSync} from 'node:fs';
-import {scrollToBotMessage} from './bot-reply-details-checks.mjs';
+import {scrollToBotMessage, wheelBotConversation} from './bot-reply-details-checks.mjs';
 import {closeCompactWorkPanel} from './bot-work-panel-checks.mjs';
 
 /** Actual production renderer and task navigation over explicit isolated host facts. */
@@ -18,7 +18,10 @@ export async function checkBotAgentActivity({page, until, report, captureDirecto
     await page.evaluate(theme => {document.documentElement.dataset.theme = theme;}, appearance);
     // Each stationary row stays at its Agent's first event; later events update it in place.
     const row = page.locator('.bot-agent-activity[data-source-message="rc-message-9980"]');
+    // Release follow-latest before revealing a mounted but off-screen virtual row.
+    await wheelBotConversation(page, -96);
     await scrollToBotMessage(page, row);
+    await until(() => row.innerText(), text => /实现检查.*由主机器人跟进/s.test(text));
     assert.equal(await row.getAttribute('data-agent-session'), 'rc-work-1');
     assert.match(await row.innerText(), /实现检查.*由主机器人跟进/s);
     assert.equal(await page.locator('.bot-agent-activity[data-agent-session="rc-work-1"]').count(),1,'one current state row per Agent');
@@ -50,6 +53,7 @@ export async function checkBotAgentActivity({page, until, report, captureDirecto
     assert.doesNotMatch(await workspace.innerText(), /需要你的选择/);
     await parent.click();
     await workspace.waitFor({ state: 'hidden' });
+    await wheelBotConversation(page, -96);
     await scrollToBotMessage(page, otherRow);
     await until(() => otherRow.innerText(), text => text.includes('已检查 7 项依据'));
     await otherRow.focus(); await page.keyboard.press('Enter');

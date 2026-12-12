@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
 import { createConversationStore } from '@peer-agent/conversation-store';
 import { createGoalPlanStore } from '../electron/main/host-runtime/index.mjs';
 
@@ -34,27 +35,67 @@ function seedStoppedChild({ home, bot }) {
 export async function seedHistoryRecovery({ home, bot }) {
   const child = seedStoppedChild({ home, bot });
   const rootDir = path.join(home, 'project-runtime'), directory = path.join(rootDir, bot.workspaceId);
-  const opts = { rootDir, workspaceId: bot.workspaceId, holdsLease: () => true, leaseEpoch: () => 'fixture-owner' };
-  const legacy = createWorkCoordinationStore(opts);
+  const checkpoints = path.join(directory, 'checkpoints');
+  mkdirSync(checkpoints, { recursive: true });
+  function checkpoint(owner, payload) {
+    const bytes = JSON.stringify(payload);
+    const name = createHash('sha256').update(owner + '\n' + bytes).digest('hex') + '.json';
+    writeFileSync(path.join(checkpoints, name), bytes);
+    return name;
+  }
   const works = historicalWorks.map(([workId, text], index) => {
     const suffix = index ? `-${index}` : '';
     return { workId, workspaceId: bot.workspaceId, parentConversationId: bot.conversationId,
       state: 'runnable', anchorInputIds: [`original-input${suffix}`], sessionIds: [],
-      checkpointRef: legacy.checkpoint(workId, { job: { workId, kind: 'user',
+      checkpointRef: checkpoint(workId, { job: { workId, kind: 'user',
         userInputs: [{ inputId: `original-input${suffix}`, text }] }, outcome: { rounds: [] } }),
       budget: { tokens: 17, observations: { 'saved-receipt': true }, uncertainDispatches: [{ toolCallId: `unknown-write${suffix}` }] } };
   });
-  legacy.saveWork({ workId: 'already-delivered', state: 'delivered', anchorInputIds: ['completed-input'], reportRef: 'fixture://preserved-result' });
-  for (const work of works) legacy.saveWork(work);
-  const revision = legacy.read().revision; legacy.close();
-  const current = createWorkCoordinationStore({ ...opts, formatVersion: 2 }); await current.prepare();
-  for (const work of works) current.saveWork({ ...work, note: 'current branch' });
-  current.close();
-  rmSync(path.join(directory, 'coordination-v2/legacy-seal.json'));
+  // Fork the same v1 baseline under two writers, as in Core's coordination_recovery fixture.
   const source = path.join(directory, 'coordination.jsonl');
+  const baseline = [{ workId: 'already-delivered', state: 'delivered', anchorInputIds: ['completed-input'], reportRef: 'fixture://preserved-result' }, ...works];
+  const revision = baseline.length;
+  writeFileSync(source, baseline.map((work, index) => JSON.stringify({ schemaVersion: 1, epoch: 'fixture-owner',
+    revision: index + 1, kind: 'work', work }) + '\n').join(''));
+  const stat = statSync(source, { bigint: true });
+  const legacyVersion = [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  const current = path.join(directory, 'coordination-v2');
+  mkdirSync(path.join(current, 'segments'), { recursive: true });
+  const generation = randomUUID();
+  let hash = '';
+  const rows = works.map((work, index) => {
+    const entry = { schemaVersion: 1, storageVersion: 2, revision: revision + 1 + index, previousHash: hash,
+      kind: 'work', work: { ...work, note: 'current branch' } };
+    hash = createHash('sha256').update(JSON.stringify(entry)).digest('hex');
+    return JSON.stringify({ ...entry, hash }) + '\n';
+  });
+  writeFileSync(path.join(current, 'segments/000000000001.jsonl'), rows.join(''));
+  writeFileSync(path.join(current, 'manifest.json'), JSON.stringify({ schemaVersion: 2, minimumReaderVersion: 2,
+    minimumWriterVersion: 2, generation, legacyFile: 'coordination.jsonl', legacyVersion }));
+  writeFileSync(path.join(current, 'head.json'), JSON.stringify({ generation, legacyVersion, revision: revision + rows.length,
+    hash, minimumWriterVersion: 2 }));
   appendFileSync(source, works.map((work, index) => JSON.stringify({ schemaVersion: 1, epoch: 'old-writer', revision: revision + 1 + index,
     kind: 'work', work: { ...work, anchorInputIds: [`legacy-input${index ? `-${index}` : ''}`], note: 'legacy branch' } }) + '\n').join(''));
   return { directory, child, sourceHash: createHash('sha256').update(readFileSync(source)).digest('hex') };
+}
+
+// Observe the Core projection, including its generation and committed tail, without a second reducer.
+function readRecoveredCoordination(directory, generation) {
+  const models = path.join(directory, '.read-models');
+  const pointer = JSON.parse(readFileSync(path.join(models, 'coordination-current.json')));
+  const head = JSON.parse(readFileSync(path.join(directory, 'coordination-v2/head.json')));
+  assert.equal(pointer.generation, generation);
+  assert.equal(head.generation, generation);
+  assert.equal(path.basename(pointer.file), pointer.file);
+  const db = new DatabaseSync(path.join(models, pointer.file), { readOnly: true });
+  try {
+    const meta = Object.fromEntries(db.prepare('SELECT id, value FROM meta').all().map(({ id, value }) => [id, JSON.parse(value)]));
+    assert.equal(meta.generation, generation);
+    assert.equal(meta.revision, head.revision);
+    assert.equal(meta.eventHash, head.hash);
+    const rows = db.prepare("SELECT id, value FROM objects WHERE bucket = 'works'").all();
+    return { works: Object.fromEntries(rows.map(({ id, value }) => [id, JSON.parse(value)])), lastRecovery: meta.lastRecovery };
+  } finally { db.close(); }
 }
 
 export async function checkHistoryRecovery({ page, until, report, captureDirectory, bots, histories, readTurns }) {

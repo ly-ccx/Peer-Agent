@@ -242,14 +242,16 @@ export function registerDesktopProjectAgent({
   });
 
   const diagnosticsExport = createDiagnosticsExport({
-    dataHome,
-    listWorkspaces: () => registry.list(),
-    readProfile: workspaceId => profileStore.read(workspaceId),
-    readConversation: conversationId => conversationStore.getPersistedConversationHistory(conversationId),
-    showSaveDialog: async (options) => {
-      if (!dialog || typeof dialog.showSaveDialog !== 'function') return { canceled: true };
-      const parent = typeof BrowserWindow?.getFocusedWindow === 'function' ? BrowserWindow.getFocusedWindow() ?? undefined : undefined;
-      return dialog.showSaveDialog(parent, options);
+    readReport: async () => {
+      const result = await classicCoreBridge.projectBotDiagnostics();
+      if (!result?.ok || !result.report) throw new Error('DIAGNOSTICS_UNAVAILABLE');
+      return result.report;
+    },
+    chooseTarget: async sender => {
+      if (typeof dialog?.showSaveDialog !== 'function') return { canceled: true };
+      const owner = (sender && BrowserWindow?.fromWebContents?.(sender)) ?? BrowserWindow?.getFocusedWindow?.();
+      const options = { defaultPath: 'peer-agent-diagnostics.json', filters: [{ name: 'JSON', extensions: ['json'] }] };
+      return owner ? dialog.showSaveDialog(owner, options) : dialog.showSaveDialog(options);
     },
   });
 
@@ -301,7 +303,7 @@ export function registerDesktopProjectAgent({
     readActivity: workspaceId => classicCoreBridge?.readProjectBotActivity?.(workspaceId) ?? null,
     readRecovery: workspaceId => classicCoreBridge?.readProjectBotRecovery?.(workspaceId) ?? null,
     obligationBinding: workspaceId => classicCoreBridge?.isProjectBotWorkspaceOnline?.(workspaceId) ? 'registered' : 'absent',
-    diagnostics: diagnosticsExport,
+    diagnostics: diagnosticsExport.execute,
     accessAuthority,
     classicCoreBridge,
     draftRootDir: runtimeRoot,
