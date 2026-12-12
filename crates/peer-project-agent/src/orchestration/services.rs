@@ -227,7 +227,7 @@ pub(crate) fn manifests() -> impl Iterator<Item = (String, Value)> {
             ControlTool::MatterCreate => "Create a Matter from this user request.",
             ControlTool::MailInbox => "Read this Bot's inbox without acknowledging deliveries.",
             ControlTool::MailReply => "Acknowledge an open delivery using this recipient's authority.",
-            _ => "Search this project's conversations.",
+            _ => tool.description(),
         };
         let manifest=json!({
             "capabilityId":tool.orchestration_capability(),"displayName":name,

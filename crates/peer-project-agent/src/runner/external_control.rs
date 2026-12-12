@@ -160,6 +160,9 @@ impl CapabilityProvider for ExternalControlProvider {
                 let mut state = state
                     .lock()
                     .map_err(|_| CapabilityError("TURN_UNAVAILABLE"))?;
+                state.holds_lease = host.holds_lease;
+                state.current_input_anchors = host.anchors.clone();
+                state.current_input_id = host.anchors.first().cloned().unwrap_or_default();
                 state.matter.source = host.anchors.first().cloned();
                 state.matter.can_create = host.control == LeadControl::UserRequest
                     && !self.is_global
@@ -3854,6 +3857,9 @@ mod tests {
             ),
             ("wait_show", json!({"wait_id":wait_id})),
             ("wait_list", json!({"limit":3})),
+            ("worker_list", json!({"limit":5})),
+            ("worktree_list", json!({"limit":5})),
+            ("worktree_ps", json!({})),
         ];
         let state = provider.execution_state(None);
         {
@@ -3965,7 +3971,10 @@ mod tests {
             mcp_rpc("initialize",json!({"protocolVersion":"2025-06-18"})).await;
             http_post_json(addr,&token,json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
             let listed=mcp_rpc("tools/list",json!({})).await;
-            assert_eq!(listed["result"]["tools"].as_array().unwrap().len(),cases.len());
+            let names=listed["result"]["tools"].as_array().unwrap().iter().map(|t|t["name"].as_str().unwrap()).collect::<BTreeSet<_>>();
+            assert_eq!(names,peer_runtime::control_mcp::installed().map(|t|t.wire_name()).collect());
+            let forbidden=mcp_rpc("tools/call",json!({"name":"worktree_cleanup_run","arguments":{"worktree_id":"w","preview_id":"p","expected_version":1,"operation_id":"o","force":true}})).await;
+            assert_eq!(forbidden["error"]["message"],"INVALID_ARGUMENTS");
             for ((name,args),original) in cases.iter().zip(expected){
                 let response=mcp_rpc("tools/call",json!({"name":name,"arguments":args})).await;
                 let receipt=parse_tool_payload(&response);

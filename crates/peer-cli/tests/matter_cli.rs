@@ -18,7 +18,17 @@ impl Drop for TestDaemon {
     }
 }
 fn start_daemon(home: &Path) -> TestDaemon {
-    let child = Command::new(env!("CARGO_BIN_EXE_peer-native"))
+    daemon_with_model(home, None)
+}
+fn daemon_with_model(home: &Path, endpoint: Option<String>) -> TestDaemon {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_peer-native"));
+    cmd.env_remove("PEER_MODEL_API_KEY");
+    if let Some(url) = endpoint {
+        cmd.env("PEER_MODEL_API_KEY", "fixture")
+            .env("PEER_MODEL_ID", "fixture")
+            .env("PEER_MODEL_BASE_URL", url);
+    }
+    let child = cmd
         .args(["core", "--daemon"])
         .env("PEER_AGENT_HOME", home)
         .stdout(Stdio::piped())
@@ -38,6 +48,11 @@ fn start_daemon(home: &Path) -> TestDaemon {
 }
 
 fn rpc(home: &Path, method: &str, params: Value) -> Value {
+    let result = rpc_result(home, method, params);
+    assert_eq!(result["ok"], true, "{result}");
+    result
+}
+fn rpc_result(home: &Path, method: &str, params: Value) -> Value {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -52,7 +67,7 @@ fn rpc(home: &Path, method: &str, params: Value) -> Value {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(result["ok"], true, "{result}");
+
             client.disconnect().await.unwrap();
             result
         })
@@ -872,45 +887,8 @@ fn adr160_control_plane_real_daemon() {
             "matter answer M --gate gate:G --expected-version 1 --expected-matter-version 1 --input -",
             json!({"answers":[]}),
         ),
-        (
-            "worker start --matter M --expected-version 1 --input -",
-            json!({"specRef":"spec.md"}),
-        ),
-        (
-            "worker stop worker:R --expected-version 1 --input -",
-            json!({"reason":"done"}),
-        ),
-        (
-            "worker abandon R --expected-version 1 --input -",
-            json!({"reason":"done"}),
-        ),
-        (
-            "worktree ref-add T --expected-version 1 --input -",
-            json!({"kind":"url","url":"https://example.org"}),
-        ),
-        (
-            "worktree ref-rm T --expected-version 1 --input -",
-            json!({"normalizedKey":"url"}),
-        ),
     ] {
         assert_eq!(run(cmd, body, 1)["code"], "UNSUPPORTED_METHOD", "{cmd}");
-    }
-    for cmd in [
-        "worker list",
-        "worker read R",
-        "worker show R",
-        "worktree list",
-        "worktree show T",
-        "worktree ps",
-        "worktree ports T",
-        "worktree cleanup preview --worktree T",
-        "worktree cleanup run --policy test --preview-id P",
-    ] {
-        assert_eq!(
-            run(cmd, Value::Null, 1)["code"],
-            "UNSUPPORTED_METHOD",
-            "{cmd}"
-        );
     }
     let create_wait =
         "wait create --kind timer_once --by 2099-01-01T00:00:00Z --idempotency-key w1";
@@ -982,5 +960,372 @@ fn adr160_control_plane_real_daemon() {
     assert_eq!(
         run("matter list", Value::Null, 4)["code"],
         "PERMISSION_DENIED"
+    );
+}
+fn workbench_repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("data");
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(root.join("file"), "initial").unwrap();
+    git(&["add", "file"]);
+    git(&[
+        "-c",
+        "user.name=Worktree Test",
+        "-c",
+        "user.email=worktree@example.test",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "baseline",
+    ]);
+    (dir, home, root)
+}
+
+fn assert_unused_operation(home: &Path, ws: &str, op: &str) {
+    use peer_store::matter::{MatterStore, control_ops::Admission};
+    let store = MatterStore::new(home);
+    let Admission::Execute(ticket) = store
+        .admit_control(ws, "owner", op, "project.worker.start", None, &json!({}))
+        .unwrap()
+    else {
+        panic!("rejected request consumed {op}")
+    };
+    store.abort_control(ticket).unwrap();
+}
+
+#[test]
+fn adr160_worker_and_worktree_daemon_g04() {
+    let (_dir, home, root) = workbench_repo();
+    let host = NativeProjectHost::new(&home, "test", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(&root, Some("Worktree")).unwrap();
+    host.close();
+    drop(host);
+    // Hold the request locally until cancellation. No account or provider is needed.
+    let pending = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let daemon = daemon_with_model(
+        &home,
+        Some(format!("http://{}/v1", pending.local_addr().unwrap())),
+    );
+    let run = |cmd: &str, body, exit| control(&home, &root, cmd, body, exit);
+    for cmd in ["worker list", "worktree list", "worktree ps"] {
+        assert_eq!(run(cmd, Value::Null, 0)["data"]["items"], json!([]));
+    }
+    let opened = run(
+        "matter create --input - --idempotency-key create",
+        json!({"title":"Check worktree","goal":"Check the existing specification","doneMeans":"Report the check"}),
+        0,
+    );
+    let id = opened["data"]["matterId"].as_str().unwrap();
+    let revision = opened["data"]["revision"].as_u64().unwrap();
+    let start = format!(
+        "worker start --matter {id} --expected-version {revision} --idempotency-key worker1 --input -"
+    );
+    let spec = json!({"specRef":"spec/v1.md"});
+    assert_eq!(
+        run(&start, json!({"specRef":"spec/v99.md"}), 2)["code"],
+        "INVALID_INPUT"
+    );
+    let started = run(&start, spec.clone(), 0);
+    assert_eq!(run(&start, spec, 0)["data"]["replayed"], true);
+    let worker = &started["data"]["worker"];
+    let session = worker["runId"].as_str().unwrap();
+    let tree = worker["worktreeId"].as_str().unwrap();
+    assert_eq!(worker["matterId"], id);
+    let workers = run(&format!("worker list --matter {id}"), Value::Null, 0);
+    assert_eq!(workers["data"]["items"].as_array().unwrap().len(), 1);
+    let shown = run(&format!("worker show worker:{session}"), Value::Null, 0);
+    assert_eq!(shown["data"]["worker"]["generation"], worker["generation"]);
+    let events = run(
+        &format!("worker read {session} --after-seq 0 --limit 1"),
+        Value::Null,
+        0,
+    );
+    assert!(events["data"]["items"].is_array());
+    assert!(!events.to_string().contains("delegationOrigin"));
+    let marker = run(&format!("worktree show {tree}"), Value::Null, 0);
+    let v = marker["data"]["worktree"]["version"].as_u64().unwrap();
+    let add = |expected: u64, op: &str, url: &str| {
+        run(
+            &format!(
+                "worktree ref-add {tree} --expected-version {expected} --input - --idempotency-key {op}"
+            ),
+            json!({"kind":"url","url":url}),
+            0,
+        )
+    };
+    let added = add(v, "ref1", "https://GitHub.com:443/org/repo/pull/7/#files");
+    let repeated = add(v + 1, "ref2", "https://github.com/Org/Repo/pull/7");
+    assert_eq!(added["data"]["ref"], repeated["data"]["ref"]);
+    let ps = run("worktree ps", Value::Null, 0);
+    let item = &ps["data"]["items"][0];
+    assert_eq!(item["worktreeId"], tree);
+    assert_eq!(item["refs"].as_array().unwrap().len(), 1);
+    assert_eq!(item["workers"][0]["runId"], session);
+    assert!(item["ports"].is_array());
+    assert!(run(&format!("worktree ports {tree}"), Value::Null, 0)["data"]["ports"].is_array());
+    let rm = run(
+        &format!(
+            "worktree ref-rm {tree} --expected-version {} --input - --idempotency-key rm",
+            v + 1
+        ),
+        json!({"normalizedKey":added["data"]["ref"]["normalizedKey"]}),
+        0,
+    );
+    assert_eq!(rm["data"]["changed"], true);
+    let latest = run(&format!("worker show {session}"), Value::Null, 0);
+    assert_eq!(
+        latest["data"]["worker"]["disposition"], "active",
+        "{latest}"
+    );
+    let stopped = run(
+        &format!(
+            "worker stop worker:{session} --expected-version 1 --input - --idempotency-key stop"
+        ),
+        json!({"reason":"owner_requested"}),
+        0,
+    );
+    let after = &stopped["data"]["worker"];
+    assert_eq!(after["disposition"], "abandoned");
+    assert_eq!(after["fenced"], true);
+    let version = after["version"].as_u64().unwrap();
+    for (v, code) in [(1, "VERSION_CONFLICT"), (version, "WORKTREE_FENCED")] {
+        assert_eq!(
+            run(
+                &format!(
+                    "worker abandon {session} --expected-version {v} --input - --idempotency-key abandon"
+                ),
+                json!({"reason":"owner_confirmed"}),
+                3
+            )["code"],
+            code
+        );
+    }
+    assert_eq!(
+        run(
+            &format!(
+                "worker stop worker:{session} --expected-version 1 --input - --idempotency-key stop"
+            ),
+            json!({"reason":"owner_requested"}),
+            0
+        )["data"]["replayed"],
+        true
+    );
+    assert_unused_operation(&home, &entry.workspace_id, "abandon");
+    let current = peer_store::matter::MatterStore::new(&home)
+        .read(&entry.workspace_id, |r| r.unwrap().get(id))
+        .unwrap();
+    for (v, code) in [
+        (revision, "VERSION_CONFLICT"),
+        (current["revision"].as_u64().unwrap(), "WORKTREE_FENCED"),
+    ] {
+        assert_eq!(
+            run(
+                &format!(
+                    "worker start --matter {id} --expected-version {v} --idempotency-key denied --input -"
+                ),
+                json!({"specRef":"spec/v1.md"}),
+                3
+            )["code"],
+            code
+        );
+    }
+    assert_unused_operation(&home, &entry.workspace_id, "denied");
+    let another = run(
+        "matter create --input - --idempotency-key create2",
+        json!({"title":"Second tree","goal":"Run an independent check","doneMeans":"Report"}),
+        0,
+    );
+    let second = run(
+        &format!(
+            "worker start --matter {} --expected-version {} --idempotency-key worker2 --input -",
+            another["data"]["matterId"].as_str().unwrap(),
+            another["data"]["revision"]
+        ),
+        json!({"specRef":"spec/v1.md"}),
+        0,
+    );
+    let explicit = run(
+        &format!(
+            "worker abandon {} --expected-version 1 --input - --idempotency-key abandon",
+            second["data"]["worker"]["runId"].as_str().unwrap()
+        ),
+        json!({"reason":"explicit"}),
+        0,
+    );
+    assert_eq!(explicit["data"]["worker"]["disposition"], "abandoned");
+    assert_eq!(explicit["data"]["worker"]["fenced"], true);
+    rpc(&home, "project.bot.hostConfigure", json!({"enabled":false}));
+    drop(daemon);
+    let _again = start_daemon(&home);
+    let fence = run(&format!("worker show {session}"), Value::Null, 0);
+    assert_eq!(fence["data"]["worker"]["fenced"], true);
+    let closure = rpc_result(
+        &home,
+        "project.bot.requestClaimClosure",
+        json!({"workspaceId":entry.workspace_id,"sessionId":session}),
+    );
+    assert_eq!(closure["code"], "OUTCOME_UNKNOWN", "{closure}");
+    let preview = run(
+        &format!("worktree cleanup preview --worktree {tree}"),
+        Value::Null,
+        0,
+    );
+    let target = &preview["data"]["targets"][0];
+    assert_eq!(target["decision"], "blocked");
+    let preview_id = preview["data"]["previewId"].as_str().unwrap();
+    let expected = target["version"].as_u64().unwrap();
+    let denied = run(
+        &format!(
+            "worktree cleanup run --worktree {tree} --expected-version {expected} --preview-id {preview_id} --force --idempotency-key force"
+        ),
+        Value::Null,
+        3,
+    );
+    assert_eq!(denied["code"], "WORKTREE_FENCED");
+    assert_unused_operation(&home, &entry.workspace_id, "force");
+    assert_eq!(
+        std::fs::read_to_string(root.join("file")).unwrap(),
+        "initial"
+    );
+}
+
+#[test]
+fn adr160_daemon_terminal_refusal_drift_and_branch_retention() {
+    use peer_project_agent::{SpawnCriterion, SpawnSessionRequest};
+    let (_dir, home, root) = workbench_repo();
+    let host = NativeProjectHost::new(&home, "test", Some(2)).unwrap();
+    let (entry, profile) = host.bind_workspace(&root, Some("Cleanup")).unwrap();
+    let ws = &entry.workspace_id;
+    host.ensure_lease(ws).unwrap();
+    let sup = host.supervisor();
+    let summary = sup
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: ws.to_owned(),
+                workspace_path: root.clone(),
+                parent_conversation_id: profile.agent_conversation_id.unwrap(),
+                anchor_message_ids: vec!["anchor".into()],
+                input_id: "input".into(),
+                surface: "tui".into(),
+                title: "Check branch".into(),
+                brief: "Check the file".into(),
+                kind: "code".into(),
+                read_only: false,
+                resource_tags: vec![],
+                required_capabilities: vec!["local.file.write".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: None,
+                    kind: "file_exists".into(),
+                    description: "File exists".into(),
+                    command: None,
+                    path: Some("file".into()),
+                    expect: None,
+                }],
+                priority: "normal".into(),
+                depends_on: vec![],
+                supersedes: None,
+                objective_id: None,
+                isolation: "worktree".into(),
+                target_repo: None,
+                base_ref: None,
+                runtime_spec: None,
+                worker_model_selection: json!({}),
+            },
+            true,
+        )
+        .unwrap();
+    let session = summary.session_id;
+    sup.control_session(ws, &session, "cancel", "fixture", true)
+        .unwrap();
+    let plan = sup.read_plan(&summary.plan_id).unwrap();
+    let binding = &plan["deliveryBinding"];
+    let path = Path::new(binding["worktreePath"].as_str().unwrap());
+    let branch = binding["branch"].as_str().unwrap();
+    host.close();
+    drop(host);
+    let _daemon = start_daemon(&home);
+    let run = |cmd: &str, body, exit| control(&home, &root, cmd, body, exit);
+    for (v, code) in [(2, "VERSION_CONFLICT"), (1, "ALREADY_TERMINAL")] {
+        assert_eq!(
+            run(
+                &format!(
+                    "worker stop {session} --expected-version {v} --input - --idempotency-key refusal"
+                ),
+                json!({"reason":"test"}),
+                3
+            )["code"],
+            code
+        );
+        assert_unused_operation(&home, ws, "refusal");
+    }
+    let shown = run(&format!("worker show {session}"), Value::Null, 0);
+    let tree = shown["data"]["worker"]["worktreeId"].as_str().unwrap();
+    let preview = || {
+        let r = run(
+            &format!("worktree cleanup preview --worktree {tree}"),
+            Value::Null,
+            0,
+        );
+        let id = r["data"]["previewId"].as_str().unwrap();
+        let target = &r["data"]["targets"][0];
+        assert_eq!(target["decision"], "remove", "{r}");
+        format!(
+            "worktree cleanup run --worktree {tree} --expected-version {} --preview-id {id} --idempotency-key cleanup",
+            target["version"]
+        )
+    };
+    let old = preview();
+    std::fs::write(path.join("file"), "keep on branch").unwrap();
+    assert_eq!(run(&old, Value::Null, 3)["code"], "VERSION_CONFLICT");
+    assert_unused_operation(&home, ws, "cleanup");
+    assert!(
+        Command::new("git")
+            .current_dir(path)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-am",
+                "keep"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let fresh = preview();
+    let removed = run(&fresh, Value::Null, 0);
+    let target = &removed["data"]["targets"][0];
+    assert_eq!(target["status"], "removed");
+    assert_eq!(target["branchDeleted"], false);
+    assert_eq!(run(&fresh, Value::Null, 0)["data"]["replayed"], true);
+    assert!(!path.exists());
+    let contents = Command::new("git")
+        .current_dir(&root)
+        .args(["show", &format!("{branch}:file")])
+        .output()
+        .unwrap();
+    assert_eq!(contents.stdout, b"keep on branch");
+    assert_eq!(
+        std::fs::read_to_string(root.join("file")).unwrap(),
+        "initial"
     );
 }

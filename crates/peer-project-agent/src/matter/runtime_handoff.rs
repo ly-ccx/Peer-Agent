@@ -83,6 +83,7 @@ impl MatterService {
         doc: &Value,
         target_runtime: &WorkerRuntimeSpec,
     ) -> Result<PreparedHandoff> {
+        crate::orchestration::workbench::guard_matter(tx, id)?;
         require_active(doc)?;
         let latest = tx.runs(id, 0, 1, false)?.pop();
         let runs = tx.runs(id, 0, 101, true)?;

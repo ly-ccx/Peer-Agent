@@ -206,6 +206,7 @@ impl SessionSupervisor {
     }
 
     pub(crate) fn guard_handoff_plan(&self, plan: &Value) -> Result<(), ProjectError> {
+        self.authorize_plan(plan)?;
         let status = super::derive_session_status(plan);
         let origin = &plan["delegationOrigin"];
         if matches!(status.as_str(), "awaiting_outcome" | "interrupted")
@@ -344,12 +345,10 @@ impl SessionSupervisor {
             frozen.instance_config_fingerprint = Some(selection.fingerprint);
             frozen.manifest_id = Some(selection.manifest_id);
         }
-        frozen.attempt_id = if epoch == 0 {
-            origin["initialAttemptId"].as_str().map(str::to_owned)
-        } else {
-            None
-        }
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        frozen.attempt_id = origin["initialAttemptId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         frozen.turn_id = frozen.attempt_id.clone();
         let isolation = &plan["deliveryBinding"];
         if isolation["executionIsolation"] == "worktree" {
@@ -362,6 +361,7 @@ impl SessionSupervisor {
         }
         let _guard = self.transition_lock()?;
         let mut latest = self.read_plan(plan_id)?;
+        self.authorize_plan(&latest)?;
         if !owns()
             || latest["delegationOrigin"]["executionGeneration"] != origin["executionGeneration"]
             || latest["delegationOrigin"]["followUpEpoch"] != origin["followUpEpoch"]

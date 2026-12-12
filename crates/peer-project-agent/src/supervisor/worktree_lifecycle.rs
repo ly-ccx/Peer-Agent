@@ -72,7 +72,7 @@ fn stop(reason: &'static str, detail: &'static str) -> HandoffOutcome {
 }
 
 impl SessionSupervisor {
-    fn worktree_handle_from_plan(
+    pub(crate) fn worktree_handle_from_plan(
         &self,
         plan: &Value,
         require_tree: bool,
@@ -390,6 +390,7 @@ impl SessionSupervisor {
         let mut plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        self.authorize_plan(&plan)?;
         let Some(accepted_at) = plan["resultAcceptance"]["acceptedAt"].as_str() else {
             return Ok(stop(
                 "acceptance_required",
@@ -579,6 +580,7 @@ impl SessionSupervisor {
                 Err(ProjectError::code("NOT_FOUND"))
             };
         };
+        self.authorize_plan(&plan)?;
         let retiring_branch = matter
             .as_ref()
             .is_some_and(|target| target.retire_branch.is_some());
@@ -832,7 +834,16 @@ impl SessionSupervisor {
         if cleanup.force_target.is_some() {
             receipt["forced"] = json!(true);
         }
-        if let Some(target) = &cleanup.matter_target {
+        let retain_branch = operation.operation_id.starts_with("workbench-")
+            && (cleanup.matter_target.is_none() || cleanup.task_head != handle.baseline_commit);
+        if retain_branch {
+            receipt["branchReason"] = json!(if cleanup.task_head != handle.baseline_commit {
+                "branch_has_commits"
+            } else {
+                "branch_retained"
+            });
+        }
+        if !retain_branch && let Some(target) = &cleanup.matter_target {
             let reason = match self.worktrees.cleanup_matter_branch(
                 handle,
                 &plan["deliveryBinding"],
@@ -860,6 +871,9 @@ impl SessionSupervisor {
         workspace_id: &str,
         plan: &mut Value,
     ) -> Result<bool, ProjectError> {
+        if self.authorize_plan(plan).is_err() {
+            return Ok(true);
+        }
         if !plan["worktreeOperation"].is_null() {
             let operation: WorktreeOperation =
                 match serde_json::from_value(plan["worktreeOperation"].clone()) {
@@ -929,6 +943,14 @@ impl SessionSupervisor {
                     }
                 }
                 WorktreeAction::Cleanup { .. } => {
+                    // A still-present checkout may have changed after the
+                    // original owner decision. Never repeat destructive work.
+                    if operation.operation_id.starts_with("workbench-")
+                        && handle.worktree_path.try_exists().unwrap_or(true)
+                    {
+                        self.protect_worktree_operation(plan)?;
+                        return Ok(true);
+                    }
                     if let Err(error) = self.reconcile_cleanup(plan, &handle)
                         && error.code != "worktree_cleanup_reconciliation_required"
                     {
@@ -1000,3 +1022,236 @@ impl SessionSupervisor {
 
 #[cfg(test)]
 mod tests;
+
+impl SessionSupervisor {
+    pub(super) fn fence_closure_lock(&self, plan: &Value) -> Result<std::fs::File, ProjectError> {
+        if self.has_unsettled_conversation_write(plan)?
+            || !plan["worktreeOperation"].is_null()
+            || self.verifying_sessions.lock().map_or(true, |v| {
+                v.contains_key(
+                    plan["delegationOrigin"]["sessionId"]
+                        .as_str()
+                        .unwrap_or_default(),
+                )
+            })
+        {
+            return Err(ProjectError::code("OUTCOME_UNKNOWN"));
+        }
+        let Some(handle) = self.worktree_handle_from_plan(plan, true)? else {
+            return Err(ProjectError::code("OUTCOME_UNKNOWN"));
+        };
+        let common = GoalWorktreeAdapter::canonical_common(&handle)?;
+        let guard = self.worktrees.common_lock(&common)?;
+        worktree::workbench::git_snapshot(&self.worktrees, plan, &handle)?;
+        let blocked = peer_store::ExecutionResourceStore::open_or_initialize(&self.data_home)
+            .and_then(|store| {
+                store.inspect_worktree_cleanup(
+                    &handle.worktree_path,
+                    &handle.repository_root,
+                    &common,
+                )
+            })
+            .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?;
+        if blocked.is_some() || self.other_pending_operation(plan, &common) {
+            return Err(ProjectError::code("OUTCOME_UNKNOWN"));
+        }
+        Ok(guard)
+    }
+    fn cleanup_snapshot(&self, plan: &Value) -> Result<Value, ProjectError> {
+        let mut reasons = Vec::new();
+        if !session_execution_ended(plan) || self.paused_or_unknown_write(plan)? {
+            reasons.push("active_or_unknown");
+        }
+        if !plan["worktreeOperation"].is_null() {
+            reasons.push("pending_operation");
+        }
+        if let Err(e) = self.authorize_plan(plan) {
+            if e.code != "WORKTREE_FENCED" {
+                return Err(e);
+            }
+            reasons.push("WORKTREE_FENCED");
+        }
+        let git = match self.worktree_handle_from_plan(plan, true).and_then(|h| {
+            let handle = h.ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;
+            worktree::workbench::git_snapshot(&self.worktrees, plan, &handle)
+        }) {
+            Ok(git) => git,
+            Err(error) => {
+                reasons.push(error.code);
+                Value::Null
+            }
+        };
+        let decision = if !reasons.is_empty() {
+            "blocked"
+        } else if git["clean"] != true {
+            reasons.push("dirty");
+            "requires_confirmation"
+        } else {
+            "remove"
+        };
+        Ok(
+            json!({"decision":decision,"reasons":reasons,"git":git,"binding":sha256_json(&plan["deliveryBinding"]),"generation":operation_generation(plan),"updatedAt":plan["updatedAt"]}),
+        )
+    }
+    pub(crate) fn preview_tree(
+        &self,
+        ws: &str,
+        principal: &str,
+        revision: u64,
+        tree: &worktree::workbench::Tree,
+    ) -> Result<Value, ProjectError> {
+        let snapshot = self.cleanup_snapshot(&tree.plan)?;
+        self.cleanup_previews
+            .lock()
+            .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?
+            .issue(ws, principal, revision, tree, snapshot)
+    }
+    // An interrupted control write is reconciled by the durable Git operation
+    // ID only. Never create a new preview or replay an unconfirmed discard.
+    pub(crate) fn recover_tree_result(
+        &self,
+        ws: &str,
+        op: &str,
+        id: &str,
+    ) -> Result<Value, ProjectError> {
+        let _lock = self.transition_lock()?;
+        for mut plan in self.list_workspace_plans(ws) {
+            if plan["worktreeOperation"]["operationId"] == op {
+                self.recover_worktree_lifecycle(ws, &mut plan)?;
+            }
+            if let Some(row) = plan["worktreeOperationHistory"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["operationId"] == op))
+            {
+                let receipt = &row["receipt"];
+                let status = match receipt["status"].as_str() {
+                    Some("cleaned") => "removed",
+                    Some("stopped" | "blocked") => "blocked",
+                    _ => return Err(ProjectError::code("OUTCOME_UNKNOWN")),
+                };
+                return Ok(
+                    json!({"targets":[{"worktreeId":id,"status":status,"branchDeleted":receipt["branchDeleted"]==true,"branchReason":receipt["branchReason"],"reason":receipt["reason"]}]}),
+                );
+            }
+        }
+        Err(ProjectError::code("OUTCOME_UNKNOWN"))
+    }
+
+    pub(crate) fn clean_tree(
+        &self,
+        ws: &str,
+        principal: &str,
+        revision: u64,
+        p: &Value,
+        op: &str,
+    ) -> Result<Value, ProjectError> {
+        let conflict = || ProjectError::code("VERSION_CONFLICT");
+        let unknown = || ProjectError::code("OUTCOME_UNKNOWN");
+        let _transition = self.transition_lock()?;
+        let preview = self
+            .cleanup_previews
+            .lock()
+            .map_err(|_| unknown())?
+            .get(ws, principal, revision, p)?;
+        let mut plan = self
+            .list_workspace_plans(ws)
+            .into_iter()
+            .find(|plan| {
+                worktree::workbench::binding_key(plan).is_some()
+                    && sha256_json(&plan["deliveryBinding"]) == preview.snapshot["binding"]
+            })
+            .ok_or_else(conflict)?;
+        let current = self.index_binding(&plan)?.ok_or_else(conflict)?;
+        if current.id != preview.tree_id || current.version != preview.version {
+            return Err(conflict());
+        }
+        self.authorize_plan(&plan)?;
+        let force = p["force"] == true;
+        if force && principal != "owner" {
+            return Err(ProjectError::code("PERMISSION_DENIED"));
+        }
+        if self.cleanup_snapshot(&plan)? != preview.snapshot {
+            return Err(conflict());
+        }
+        if preview.snapshot["decision"] == "blocked"
+            || (preview.snapshot["decision"] == "requires_confirmation" && !force)
+        {
+            return Ok(
+                json!({"targets":[{"worktreeId":preview.tree_id,"status":"blocked","reasons":preview.snapshot["reasons"]}]}),
+            );
+        }
+        let h = self
+            .worktree_handle_from_plan(&plan, true)
+            .map_err(|_| conflict())?
+            .ok_or_else(conflict)?;
+        let common = GoalWorktreeAdapter::canonical_common(&h).map_err(|_| conflict())?;
+        let _common = self.worktrees.common_lock(&common)?;
+        if self.other_pending_operation(&plan, &common) {
+            return Err(conflict());
+        }
+        let binding = self.index_binding(&plan)?.ok_or_else(conflict)?;
+        if binding.id != preview.tree_id
+            || binding.version != preview.version
+            || self.cleanup_snapshot(&plan)? != preview.snapshot
+        {
+            return Err(conflict());
+        }
+        let id = plan["planId"].as_str().ok_or_else(conflict)?;
+        let mut cleanup = self
+            .worktrees
+            .plan_matter_cleanup(&h, id, Some(force), None, None)?;
+        let keep = cleanup.task_head != h.baseline_commit;
+        if force {
+            // Never invoke orphan-directory removal. Even a user-confirmed
+            // discard is confined to a still-registered Git checkout.
+            cleanup.matter_target = None;
+        }
+        let changed_files = self.worktrees.changed_files(&h);
+        let operation = WorktreeOperation {
+            operation_id: op.into(),
+            binding_identity: sha256_json(&plan["deliveryBinding"]),
+            repo_common_dir: common.clone(),
+            generation: operation_generation(&plan),
+            started_at: now_iso(),
+            action: WorktreeAction::Cleanup {
+                cleanup,
+                changed_files,
+            },
+            dispatch_allowed: false,
+            merge_process_stopped: false,
+            verified_receipt: None,
+        };
+        plan["worktreeOperation"] = json!(operation);
+        self.write_plan(&plan).map_err(|_| unknown())?;
+        if !self.reserve_worktree_operation(&plan, &[&h.worktree_path, &common])? {
+            self.finish_worktree_operation(
+                &mut plan,
+                &json!({"status":"blocked","reason":"worktree_resource_busy"}),
+            )?;
+            return Err(conflict());
+        }
+        let mut original = plan.clone();
+        original["worktreeOperation"] = Value::Null;
+        if self.cleanup_snapshot(&original)? != preview.snapshot
+            || self
+                .index_binding(&original)?
+                .is_none_or(|b| b.version != preview.version || b.id != preview.tree_id)
+            || peer_store::PolicyStore::new(&self.data_home)
+                .read_existing(ws)
+                .map_or(true, |policy| policy.revision != revision)
+        {
+            self.finish_worktree_operation(
+                &mut plan,
+                &json!({"status":"blocked","reason":"VERSION_CONFLICT"}),
+            )?;
+            return Err(conflict());
+        }
+        self.allow_worktree_dispatch(&mut plan)
+            .map_err(|_| unknown())?;
+        self.reconcile_cleanup(&mut plan, &h)
+            .map_err(|_| unknown())?;
+        Ok(
+            json!({"targets":[{"worktreeId":preview.tree_id,"status":"removed","branchDeleted":plan["worktreeCleanup"]["branchDeleted"]==true,"branchReason":if keep{json!("branch_has_commits")}else{plan["worktreeCleanup"]["branchReason"].clone()}}]}),
+        )
+    }
+}

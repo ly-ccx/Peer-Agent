@@ -60,6 +60,30 @@ pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<
                 }
             }
         }
+        name if name.starts_with("worker_") || name.starts_with("worktree_") => {
+            if p.get("force").is_some() {
+                return Err(denied());
+            }
+            for (key, field) in [
+                ("runId", "run_id"),
+                ("worktreeId", "worktree_id"),
+                ("afterSeq", "after_seq"),
+                ("revision", "revision"),
+                ("expectedVersion", "expected_version"),
+                ("reason", "reason"),
+                ("specRef", "spec_ref"),
+                ("runtimeSpec", "runtime_spec"),
+                ("url", "url"),
+                ("kind", "kind"),
+                ("normalizedKey", "normalized_key"),
+                ("previewId", "preview_id"),
+                ("policy", "policy"),
+            ] {
+                if let Some(v) = p.get(key) {
+                    args[field] = v.clone()
+                }
+            }
+        }
         "matter_create" => {
             let mut brief = p["brief"].take();
             let done = brief

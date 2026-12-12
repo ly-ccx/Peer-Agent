@@ -272,3 +272,57 @@ async fn platform_snapshot(marker: &str) -> io::Result<Snapshot> {
     .await
     .map_err(io::Error::other)?
 }
+
+pub(super) fn collect_members(
+    root: u32,
+    members: &mut std::collections::BTreeMap<u32, u64>,
+) -> Option<()> {
+    let mut queue = vec![root];
+    while let Some(parent) = queue.pop() {
+        #[cfg(target_os = "macos")]
+        let children =
+            libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByParentProcess {
+                ppid: parent,
+            })
+            // Darwin can report a spurious errno on an empty child list.
+            // Fall back only to this guardian's own process group and
+            // still require the direct parent and creation identity below.
+            .or_else(|_| {
+                libproc::processes::pids_by_type(libproc::processes::ProcFilter::ByProgramGroup {
+                    pgrpid: root,
+                })
+            })
+            .ok()?;
+        #[cfg(target_os = "linux")]
+        let children = {
+            let mut ids = Vec::<u32>::new();
+            for task in std::fs::read_dir(format!("/proc/{parent}/task"))
+                .ok()?
+                .take(1024)
+            {
+                let children = std::fs::read_to_string(task.ok()?.path().join("children")).ok()?;
+                ids.extend(
+                    children
+                        .split_ascii_whitespace()
+                        .filter_map(|s| s.parse::<u32>().ok()),
+                );
+            }
+            ids
+        };
+        for pid in children {
+            if members.len() >= 256 {
+                return None;
+            }
+            let Some((start, ppid)) = super::worker_process_identity(pid) else {
+                continue;
+            };
+            if ppid == parent && start >= members[&parent] && members.insert(pid, start).is_none() {
+                queue.push(pid);
+            }
+        }
+        if super::worker_process_identity(parent)?.0 != members[&parent] {
+            return None;
+        }
+    }
+    Some(())
+}

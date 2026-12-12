@@ -1429,6 +1429,17 @@ pub async fn handle_request_claim_closure(
         }
         return Ok(requested);
     }
+    match host
+        .supervisor()
+        .reconcile_worker_fence(workspace_id, session_id)
+    {
+        Ok(Some(receipt)) => {
+            ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+            return Ok(receipt);
+        }
+        Err(err) => return Ok(ok_fail(err.code)),
+        Ok(None) => {}
+    }
     let inspected = match svc
         .inspect_async(workspace_id, None, &[session_id.to_owned()], &[])
         .await

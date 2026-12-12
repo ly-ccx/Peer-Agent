@@ -72,12 +72,10 @@ impl SessionSupervisor {
         );
         let (dev, ino) = peer_store::path_dev_ino(cwd)
             .map_err(|_| WorkerCheckoutFailure::WorktreeIdentityMismatch)?;
-        let attempt = if epoch == 0 {
-            origin["initialAttemptId"].as_str().map(str::to_owned)
-        } else {
-            None
-        }
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let attempt = origin["initialAttemptId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if crate::session_projection::frozen_runtime_identity(plan).is_some() {
             return self.retain_external_unknown(plan, workspace, session, owns);
         }
@@ -86,6 +84,7 @@ impl SessionSupervisor {
         let mut lease = {
             let _transition = self.transition_lock()?;
             let latest = self.read_plan(plan_id)?;
+            self.authorize_plan(&latest)?;
             Self::check_episode_generation(plan, &latest)?;
             if !owns()
                 || local_cancel.is_cancelled()
@@ -505,8 +504,11 @@ impl SessionSupervisor {
         if let Some(lease) = &mut lease {
             lease.retain();
         }
-        let result = launch
-            .run(transport.run(
+        let observer = self
+            .process_group(plan)
+            .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
+        let result = observer
+            .observe(launch.run(transport.run(
                 &bridge,
                 WorkerEpisode {
                     tools: &mut tools,
@@ -522,7 +524,7 @@ impl SessionSupervisor {
                     freeze: &mut freeze,
                     observe: &mut observe,
                 },
-            ))
+            )))
             .await;
         let receipt = last_frozen
             .as_ref()
@@ -551,6 +553,7 @@ impl SessionSupervisor {
         if lease_lost() {
             return Err(WorkerCheckoutFailure::LeaseChanged.into());
         }
+        self.worker_effects_settled(plan);
         let report_rejected = spec.is_some()
             && (output_exceeded_limit
                 || (!content.trim().is_empty()
@@ -774,7 +777,11 @@ fn spawn_lease_heartbeat(
         let mut ticker = tokio::time::interval_at(first_beat, period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                biased;
+                _=cancel.cancelled()=>break,
+                _=ticker.tick()=>{}
+            }
             if !beat() {
                 lost.cancel();
                 cancel.cancel();

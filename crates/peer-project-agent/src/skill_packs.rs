@@ -371,6 +371,11 @@ pub(crate) fn direct_allowlist(
         .iter()
         .map(|id| (*id).to_owned())
         .collect();
+    local.extend(
+        peer_runtime::control_mcp::installed()
+            .filter(|tool| tool.wire_name().starts_with("work"))
+            .filter_map(|tool| tool.orchestration_capability().map(str::to_owned)),
+    );
     local.sort_unstable();
     capabilities.extend(local);
     let mut extras = if mode == ToolProjectionMode::Full {

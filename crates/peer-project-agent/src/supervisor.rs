@@ -67,6 +67,7 @@ mod external_verifier;
 mod external_worker;
 mod runtime_identity;
 mod verification;
+mod worker_fence;
 mod worktree_lifecycle;
 pub(crate) use worktree_lifecycle::{
     WORKTREE_WRITE_RECONCILIATION, worktree_write_reconciliation_pending,
@@ -700,6 +701,8 @@ pub struct SessionSupervisor {
     worktrees: GoalWorktreeAdapter,
     plan_cache: Mutex<PlanIndexCache>,
     transitions: Arc<Mutex<()>>,
+    worker_episodes: Mutex<HashMap<String, worker_fence::Episode>>,
+    cleanup_previews: Mutex<worktree::workbench::Previews>,
     parent_coordination: Option<Arc<crate::CoordinationHub>>,
     verifying_sessions: Mutex<HashMap<String, verification::ActiveVerification>>,
     interactive_bridge: RwLock<Option<Arc<dyn InteractiveContentBridge>>>,
@@ -1606,6 +1609,8 @@ impl SessionSupervisor {
             data_home: home,
             plan_cache: Mutex::new(PlanIndexCache::default()),
             transitions: Arc::new(Mutex::new(())),
+            worker_episodes: Mutex::default(),
+            cleanup_previews: Mutex::default(),
             parent_coordination: None,
             verifying_sessions: Mutex::new(HashMap::new()),
             interactive_bridge: RwLock::new(None),
@@ -2573,6 +2578,14 @@ impl SessionSupervisor {
         handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let _transition = self.transition_lock()?;
+        peer_store::matter::MatterStore::new(&self.data_home)
+            .read(&req.workspace_id, |r| {
+                crate::orchestration::workbench::guard_matter(
+                    r.ok_or(peer_store::matter::MatterStoreError::NotFound)?,
+                    &binding.matter_id,
+                )
+            })
+            .map_err(crate::matter::MatterError::project_error)?;
         self.spawn_session_impl(
             req,
             None,
@@ -3146,6 +3159,12 @@ impl SessionSupervisor {
         }
         let matter = crate::matter::MatterService::new(&self.data_home);
         let mut all_plans = self.list_workspace_plans(workspace_id);
+        all_plans.retain(|plan| {
+            !matches!(
+                plan["delegationOrigin"]["phase"].as_str(),
+                Some("queued" | "running")
+            ) || self.authorize_plan(plan).is_ok()
+        });
         for plan in &mut all_plans {
             if plan["delegationOrigin"]["phase"] == "queued"
                 && plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
@@ -3164,6 +3183,7 @@ impl SessionSupervisor {
         let at = now_iso();
         for sid in &outcome.start {
             if let Some(mut plan) = self.find_plan_by_session(workspace_id, sid) {
+                self.authorize_plan(&plan)?;
                 plan["delegationOrigin"]["phase"] = json!("running");
                 plan["status"] = json!("executing");
                 plan["updatedAt"] = json!(at);
@@ -3359,6 +3379,11 @@ impl SessionSupervisor {
     fn check_episode_generation(expected: &Value, current: &Value) -> Result<(), ProjectError> {
         let expected = &expected["delegationOrigin"];
         let current = &current["delegationOrigin"];
+        if current["workerAdmissionClosed"].is_string()
+            && current["workerAdmissionClosed"] == expected["executionGeneration"]
+        {
+            return Err(ProjectError::code("WORKTREE_FENCED"));
+        }
         if current["followUpEpoch"] != expected["followUpEpoch"]
             || current["executionGeneration"] != expected["executionGeneration"]
         {
@@ -3578,6 +3603,16 @@ impl SessionSupervisor {
             self.check_execution_isolation(&mut plan)?;
             plan
         };
+        let episode = {
+            let _transition = self.transition_lock()?;
+            let latest = self.read_plan(&plan_id)?;
+            Self::check_episode_generation(&plan, &latest)?;
+            self.authorize_plan(&latest)?;
+            self.register_episode(&latest, cancel)?
+        };
+        let cancel = &episode.0.cancel;
+        let owns_lease =
+            || !episode.0.closed.load(std::sync::atomic::Ordering::Acquire) && owns_lease();
         let registration = crate::bot_bus::worker(&plan, workspace_id, session_id);
         let Some(_host_resource_permit) = self.scheduler.bus()?.register(registration)? else {
             let _transition = self.transition_lock()?;
@@ -5068,6 +5103,7 @@ impl SessionSupervisor {
         let mut plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        self.authorize_plan(&plan)?;
         if revision.is_some_and(|expected| {
             plan["updatedAt"] != expected || derive_session_status(&plan) != "result_ready"
         }) {
@@ -5655,6 +5691,7 @@ impl SessionSupervisor {
                 return Err(ProjectError::code("current_user_required"));
             }
         }
+        self.authorize_plan(&plan)?;
         let current = derive_session_status(&plan);
         let recovery_retain = origin == SessionControlOrigin::HistoryRecovery;
         let cancellation_completed = current == "cancelled"

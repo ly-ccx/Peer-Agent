@@ -421,6 +421,104 @@ fn ensure_concurrency(runs: &[Value], request: &Dispatch) -> Result<()> {
 }
 
 impl MatterService {
+    pub(crate) fn start_existing_worker(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut crate::provider::TurnExecutionState,
+        args: &Value,
+        owner: bool,
+    ) -> Result<Value> {
+        if !state.holds_lease {
+            return Err(MatterError::Rejected("LEASE_REQUIRED"));
+        }
+        let scope = state.workspace_id.clone();
+        let id = args["matterId"].as_str().ok_or_else(invalid)?;
+        let revision = args["revision"].as_u64().ok_or_else(invalid)?;
+        let operation = args["operationId"].as_str().ok_or_else(invalid)?;
+        let spec = args["specRef"].as_str().ok_or_else(invalid)?;
+        let doc = self.read(&scope, |read| {
+            let tx = read.ok_or(MatterStoreError::NotFound)?;
+            let doc = tx.get(id)?;
+            if doc["revision"] != revision {
+                return Err(MatterError::Rejected("VERSION_CONFLICT"));
+            }
+            crate::orchestration::workbench::guard_matter(tx, id)?;
+            require_active(&doc)?;
+            Ok(doc)
+        })?;
+        let versions = current_versions(&doc);
+        let brief = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
+        let registered = spec_files::WorkerSpecification::load(&self.home, &scope, id, brief)
+            .map_err(MatterError::RuntimeRejected)?;
+        let artifact = registered.artifact;
+        if spec != artifact.relative_path
+            && spec != format!("spec/v{brief}.md")
+            && spec != format!("sha256:{}", artifact.sha256)
+        {
+            return Err(invalid());
+        }
+        let bytes = peer_store::MatterFiles::new(&self.home)
+            .read_artifact_slice(
+                id,
+                &format!("spec/v{brief}.md"),
+                0,
+                peer_store::MAX_MATTER_ARTIFACT_BYTES,
+            )
+            .map_err(|_| invalid())?;
+        if crate::sha256_hex(&bytes.bytes) != artifact.sha256
+            || bytes.total_bytes != bytes.bytes.len() as u64
+        {
+            return Err(MatterError::Rejected("VERSION_CONFLICT"));
+        }
+        let instruction = format!(
+            "Follow the registered Matter specification (sha256:{}).",
+            artifact.sha256
+        );
+        let request = Dispatch {
+            execution_mode: ExecutionMode::Write,
+            instruction,
+            resource_tags: vec![],
+            required_capabilities: vec![],
+            session_id: None,
+            expected_epoch: None,
+            review_commit: None,
+            require_independent_verifier: false,
+            isolation: Some("worktree".into()),
+            target_repo: None,
+            base_ref: None,
+            runtime_spec: args.get("runtimeSpec").cloned().map(parse).transpose()?,
+            handoff: None,
+        };
+        supervisor
+            .admit_matter_dispatch(
+                (&scope, &state.workspace_path),
+                "worktree",
+                false,
+                (None, None),
+                request.runtime_spec.as_ref(),
+            )
+            .map_err(MatterError::RuntimeRejected)?;
+        let op = Operation {
+            scope: &scope,
+            id: operation,
+            actor: if owner {
+                Actor::User
+            } else {
+                Actor::MainBot(operation)
+            },
+            memory_refs: &[],
+        };
+        let commit = self.dispatch_bound_run(
+            supervisor,
+            state,
+            &op,
+            id,
+            versions,
+            request,
+            Some(artifact.relative_path),
+        )?;
+        Ok(commit.receipt)
+    }
     pub(super) fn dispatch_run(
         &self,
         supervisor: &SessionSupervisor,
@@ -429,6 +527,19 @@ impl MatterService {
         id: &str,
         versions: MatterVersions,
         request: Dispatch,
+    ) -> Result<MatterCommit> {
+        self.dispatch_bound_run(supervisor, state, op, id, versions, request, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_bound_run(
+        &self,
+        supervisor: &SessionSupervisor,
+        state: &mut crate::provider::TurnExecutionState,
+        op: &Operation<'_>,
+        id: &str,
+        versions: MatterVersions,
+        request: Dispatch,
+        registered_spec: Option<String>,
     ) -> Result<MatterCommit> {
         spec_files::validate_artifact_text(&request.instruction, "instruction")?;
         if request.session_id.is_some() != request.expected_epoch.is_some()
@@ -489,14 +600,19 @@ impl MatterService {
         let current = self.read(op.scope, |read| {
             Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
         })?;
-        let spec_path =
-            spec_files::publish_spec(&self.home, op.scope, &current, &request.instruction)?
-                .relative_path;
+        let spec_path = match registered_spec {
+            Some(path) => path,
+            None => {
+                spec_files::publish_spec(&self.home, op.scope, &current, &request.instruction)?
+                    .relative_path
+            }
+        };
         let mut criteria = Vec::new();
         let mut retry_blocked = false;
         let mut review_repo = None;
         let reserve = self.mutate(op, &json!(["dispatch",id,versions.revision,request]), |tx| {
             let mut doc = checked(tx, id, versions)?;
+            crate::orchestration::workbench::guard_matter(tx,id)?;
             require_active(&doc)?;
             if doc["needsYou"] == true || tx.has_dispatch_intent(id)? {
                 return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
@@ -1921,4 +2037,73 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn adr160_worker_start_only_accepts_the_existing_registered_specification() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    crate::supervisor::isolation_tests::init(&repo);
+    let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(&repo, Some("Worktree")).unwrap();
+    let scope = &entry.workspace_id;
+    let service = MatterService::new(home.path());
+    let opened = service
+        .create_user(
+            scope,
+            "create",
+            Brief {
+                title: "Existing task".into(),
+                goal: "Check registered fixture".into(),
+                constraints: vec![],
+                done_means: DoneMeans::Text("Review result".into()),
+            },
+        )
+        .unwrap();
+    let id = matter_id(&opened.receipt).unwrap();
+    let mut state = crate::provider::TurnExecutionState {
+        workspace_id: scope.clone(),
+        workspace_path: repo,
+        holds_lease: true,
+        conversation_id: id.into(),
+        current_input_id: "worker-start-test".into(),
+        current_input_anchors: vec!["worker-start-test".into()],
+        ..Default::default()
+    };
+    let mut start = |matter: &str, rev: u64, spec: &str| {
+        service.start_existing_worker(
+            host.supervisor(),
+            &mut state,
+            &json!({"operationId":"test-start","matterId":matter,"revision":rev,"specRef":spec}),
+            true,
+        )
+    };
+    assert!(start("missing", 1, "spec/v1.md").is_err());
+    assert!(matches!(
+        start(id, 2, "spec/v1.md"),
+        Err(MatterError::Rejected("VERSION_CONFLICT"))
+    ));
+    assert!(start(id, 1, "../spec.md").is_err());
+    assert!(host.supervisor().list_workspace_plans(scope).is_empty());
+    let run = start(id, 1, "spec/v1.md").unwrap();
+    assert_eq!(run["matterId"], id);
+    assert!(run["run"]["sessionId"].is_string());
+    assert_eq!(host.supervisor().list_workspace_plans(scope).len(), 1);
+    assert!(start(id, 1, "spec/v1.md").is_err());
+    assert_eq!(host.supervisor().list_workspace_plans(scope).len(), 1);
+    // Legacy run-only cancellation cannot manufacture an exit receipt.
+    let cancel =
+        json!({"matterId":id,"operationId":"run-only","reason":"owner","scope":"run_only"});
+    let result = service
+        .cancel_supervised(host.supervisor(), scope, true, &cancel)
+        .unwrap();
+    assert_eq!(result["stoppedLive"], false);
+    assert!(result["cancelledRunId"].is_null());
+    assert_eq!(result["worker"]["disposition"], "abandoned");
+    assert_eq!(result["worker"]["fenced"], true);
+    let replay = service
+        .cancel_supervised(host.supervisor(), scope, true, &cancel)
+        .unwrap();
+    assert_eq!(replay["worker"], result["worker"]);
 }
