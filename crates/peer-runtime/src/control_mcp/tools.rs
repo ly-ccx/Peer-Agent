@@ -54,6 +54,8 @@ pub enum ControlTool {
     MailInbox,
     MailReply,
     ProjectSearch,
+    BusListBots,
+    MailSend,
 }
 
 impl ControlTool {
@@ -65,7 +67,7 @@ impl ControlTool {
             .all(|d| d.availability == Availability::Available)
     }
 
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 43] = [
         Self::WorkspaceRead,
         Self::MemoryRead,
         Self::MemoryPropose,
@@ -107,6 +109,8 @@ impl ControlTool {
         Self::MailInbox,
         Self::MailReply,
         Self::ProjectSearch,
+        Self::BusListBots,
+        Self::MailSend,
     ];
 
     pub fn wire_name(self) -> &'static str {
@@ -134,6 +138,8 @@ impl ControlTool {
             Self::MailInbox => "mail_inbox",
             Self::MailReply => "mail_reply",
             Self::ProjectSearch => "project_search",
+            Self::BusListBots => "bus_list_bots",
+            Self::MailSend => "mail_send",
             Self::WorkspaceRead => "workspace_read",
             Self::MemoryRead => "memory_read",
             Self::MemoryPropose => "memory_propose",
@@ -165,6 +171,7 @@ impl ControlTool {
         matches!(
             self,
             Self::MailInbox
+                | Self::BusListBots
                 | Self::ProjectSearch
                 | Self::WaitList
                 | Self::WaitShow
@@ -189,6 +196,8 @@ impl ControlTool {
         matches!(
             self,
             Self::MatterCreate
+                | Self::MailSend
+                | Self::BusListBots
                 | Self::WaitCreate
                 | Self::WaitList
                 | Self::WaitShow
@@ -220,7 +229,11 @@ impl ControlTool {
     pub fn description(self) -> &'static str {
         match self {
             Self::MatterCreate => "Create a Matter from the current user request.",
-            Self::ProjectSearch => "Search this project's authorized conversations.",
+            Self::ProjectSearch => "Search authorized conversations and project files.",
+            Self::BusListBots => "List visible local peer Bots without reading their messages.",
+            Self::MailSend => {
+                "Send a question or handoff to another local Bot. Delivery grants no authority to act."
+            }
             Self::MailInbox => "Read the current Bot's inbox without acknowledging deliveries.",
             Self::MailReply => "Acknowledge an open delivery using the recipient's authority.",
             Self::WorkerList => "List authorized worker attempts.",
@@ -338,6 +351,8 @@ impl ControlTool {
             | Self::WaitCreate
             | Self::MailInbox
             | Self::MailReply
+            | Self::BusListBots
+            | Self::MailSend
             | Self::ProjectSearch => return self.orchestration_schema(),
             Self::WorkspaceRead => (
                 json!({
@@ -967,7 +982,7 @@ fn mail_call(
 pub(super) fn call(
     tool: ControlTool,
     scope: &McpScopeSpec,
-    input: Value,
+    mut input: Value,
 ) -> Result<ControlCall, ControlError> {
     Ok(match tool {
         ControlTool::MatterCreate
@@ -992,6 +1007,8 @@ pub(super) fn call(
         | ControlTool::WaitCreate
         | ControlTool::MailInbox
         | ControlTool::MailReply
+        | ControlTool::BusListBots
+        | ControlTool::MailSend
         | ControlTool::ProjectSearch => {
             if tool == ControlTool::MatterAsk
                 && !matches!(scope.role, crate::harness::HarnessRole::Direct)
@@ -999,6 +1016,28 @@ pub(super) fn call(
                 return Err(ControlError::ToolNotAllowed);
             }
             tool.validate_orchestration(&input)?;
+            if tool == ControlTool::MailSend {
+                let to = input["to_bot_id"]
+                    .as_str()
+                    .ok_or(ControlError::InvalidArguments)?;
+                let sender = &scope.bot_id;
+                let scope = scope.mail.as_ref().ok_or(ControlError::ToolNotAllowed)?;
+                // Hide recipients outside this frozen mount. The bus rechecks
+                // live visibility and mutes before committing a delivery.
+                if to != sender && !scope.allowed_recipients.contains(to) {
+                    return Err(ControlError::NotFound);
+                }
+                if scope.parent_delivery_id.is_some() {
+                    bot_bus::validate_hops(scope.hop_count.saturating_add(1), scope.max_hops)
+                        .map_err(|_| ControlError::MailLoop)?;
+                }
+                if let Some(parent) = &scope.parent_delivery_id {
+                    if input.get("reply_to").is_some_and(|v| v != parent) {
+                        return Err(ControlError::InvalidArguments);
+                    }
+                    input["reply_to"] = json!(parent);
+                }
+            }
             if tool == ControlTool::MatterAsk
                 && scope
                     .matter_id

@@ -13,7 +13,9 @@ fn matches_field(field: &Value, value: &Value) -> bool {
             field["minimum"].as_u64().is_none_or(|min| n >= min)
                 && field["maximum"].as_u64().is_none_or(|max| n <= max)
         }),
-        Some("boolean") => value.is_boolean(),
+        Some("boolean") => {
+            value.is_boolean() && field["enum"].as_array().is_none_or(|a| a.contains(value))
+        }
         Some("object") => value.is_object(),
         Some("array") => value.is_array(),
         Some("string") => {
@@ -32,6 +34,8 @@ impl ControlTool {
     pub fn orchestration_capability(self) -> Option<&'static str> {
         Some(match self {
             Self::MatterCreate => "local.matter.matter_create",
+            Self::MailSend => "local.bus.mail_send",
+            Self::BusListBots => "local.bus.bus_list_bots",
             Self::MailInbox => "local.bus.mail_inbox",
             Self::MailReply => "local.bus.mail_reply",
             Self::ProjectSearch => "local.bus.project_search",
@@ -46,60 +50,7 @@ impl ControlTool {
         })
     }
     pub fn orchestration_schema(self) -> Value {
-        let fields = match self {
-            Self::MatterCreate => "!brief !operation_id",
-            Self::MailInbox => "cursor limit",
-            Self::MailReply => "!delivery_id !disposition !summary eta_ms !operation_id",
-            Self::ProjectSearch => "!query cursor limit",
-            Self::MatterAsk => "!matter_id !revision !context_md !questions !operation_id",
-            Self::WorkerList => "matter_id cursor limit",
-            Self::WorkerShow => "!run_id",
-            Self::WorkerRead => "!run_id after_seq limit",
-            Self::WorkerStart => "!matter_id !revision !spec_ref runtime_spec !operation_id",
-            Self::WorkerStop | Self::WorkerAbandon => {
-                "!run_id !expected_version !reason !operation_id"
-            }
-            Self::WorktreeList | Self::WorktreePs => "cursor limit",
-            Self::WorktreeShow | Self::WorktreePorts => "!worktree_id",
-            Self::WorktreeRefAdd => "!worktree_id !expected_version !kind !url !operation_id",
-            Self::WorktreeRefRm => "!worktree_id !expected_version !normalized_key !operation_id",
-            Self::WorktreeCleanupPreview => "worktree_id policy",
-            Self::WorktreeCleanupRun => {
-                "worktree_id policy !preview_id expected_version !operation_id"
-            }
-            Self::WaitList => "matter_id status cursor limit",
-            Self::WaitShow => "!wait_id",
-            Self::WaitCancel => "!wait_id !expected_version !operation_id",
-            Self::WaitCreate => {
-                "!kind !filter_json matter_id conversation_id once deadline_at revision !operation_id"
-            }
-            _ => return Value::Null,
-        };
-        let mut required = vec![];
-        let mut properties = json!({});
-        for field in fields.split_whitespace() {
-            let k = field.trim_start_matches('!');
-            if field.starts_with('!') {
-                required.push(k);
-            }
-            properties[k] = match k {
-                "brief" => {
-                    json!({"type":"object","required":["title","goal","done_means"],"additionalProperties":false,"properties":{"title":{"type":"string"},"goal":{"type":"string"},"constraints":{"type":"array","items":{"type":"string"}},"done_means":{"type":"string"}}})
-                }
-                "disposition" => {
-                    json!({"type":"string","enum":["accepted_immediate","yielding_with_eta","busy_cannot_yield","answered","declined_policy"]})
-                }
-                "limit" => json!({"type":"integer","minimum":1,"maximum":100}),
-                "after_seq" | "eta_ms" | "revision" | "expected_version" => {
-                    json!({"type":"integer","minimum":0})
-                }
-                "once" => json!({"type":"boolean"}),
-                "filter_json" | "runtime_spec" => json!({"type":"object"}),
-                "questions" => super::gates::questions_schema(),
-                _ => json!({"type":"string","minLength":1}),
-            }
-        }
-        json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
+        peer_protocol::orchestration::tool_schema(self.wire_name())
     }
     pub fn validate_orchestration(self, input: &Value) -> Result<(), ControlError> {
         let bad = ControlError::InvalidArguments;
@@ -120,10 +71,9 @@ impl ControlTool {
         for (k, v) in obj {
             let field = schema["properties"].get(k).ok_or(bad)?;
             let ok = match k.as_str() {
-                "operation_id" => v.as_str().is_some_and(valid_operation),
+                "operation_id" | "idempotency_key" => v.as_str().is_some_and(valid_operation),
                 "limit" => v.as_u64().is_some_and(|n| (1..=100).contains(&n)),
-                "eta_ms" => v.is_u64(),
-                "revision" if self == Self::MatterAsk => v.as_u64().is_some_and(|r| r > 0),
+
                 "questions" => v
                     .as_array()
                     .is_some_and(|q| (1..=8).contains(&q.len()) && q.iter().all(Value::is_object)),
@@ -142,6 +92,39 @@ impl ControlTool {
             if !ok {
                 return Err(bad);
             }
+        }
+        if self == Self::WaitCreate {
+            let variant =
+                peer_protocol::orchestration::wait_variant(input["kind"].as_str().ok_or(bad)?);
+            let filter = &variant["properties"]["filter_json"];
+            let has = |s: &Value| {
+                s["required"].as_array().is_none_or(|keys| {
+                    keys.iter()
+                        .all(|k| input["filter_json"].get(k.as_str().unwrap()).is_some())
+                })
+            };
+            if obj.contains_key("matter_id") != obj.contains_key("revision")
+                || !obj.contains_key(variant["required"][0].as_str().unwrap())
+                || !has(filter)
+                || filter.get("if").is_some_and(|condition| {
+                    !has(if has(condition) {
+                        &filter["then"]
+                    } else {
+                        &filter["else"]
+                    })
+                })
+                || obj.get("once").is_some_and(|v| v != true)
+                || input["kind"] == "timer_once"
+                    && obj.get("filter_json").is_some_and(|v| v != &json!({}))
+            {
+                return Err(bad);
+            }
+        }
+        if self == Self::MailReply
+            && input["disposition"] == "yielding_with_eta"
+            && !obj.contains_key("eta_ms")
+        {
+            return Err(bad);
         }
         Ok(())
     }
@@ -198,7 +181,8 @@ pub async fn request_managed(name: &str, arguments: Value) -> Result<Value, Valu
         if let Some(code) = result["error"]["message"].as_str() {
             return Err(match code {
                 "INVALID_ARGUMENTS" => failure("INVALID_INPUT"),
-                "UNSUPPORTED_METHOD" | "BUS_RATE_LIMITED" | "OUTCOME_UNKNOWN" => failure(code),
+                "FORBIDDEN" | "NOT_FOUND" | "UNSUPPORTED_METHOD" | "BUS_RATE_LIMITED"
+                | "OUTCOME_UNKNOWN" => failure(code),
                 _ => denied(),
             });
         }
@@ -215,6 +199,13 @@ pub async fn request_managed(name: &str, arguments: Value) -> Result<Value, Valu
                 .unwrap_or("PERMISSION_DENIED"),
         ));
     }
+    if data["output"]["ok"] == true {
+        let mut output = data["output"].take();
+        if let Some(evidence) = data.get("evidenceRef") {
+            output["evidenceRef"] = evidence.clone();
+        }
+        return Ok(output);
+    }
     if let Some(op) = arguments
         .get("operation_id")
         .or_else(|| arguments.get("idempotency_key"))
@@ -228,6 +219,95 @@ pub async fn request_managed(name: &str, arguments: Value) -> Result<Value, Valu
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn installed_schemas_and_dispatch_reject_the_same_missing_and_invalid_fields() {
+        for tool in installed() {
+            let schema = tool.orchestration_schema();
+            let mut input = json!({});
+            for key in schema["required"].as_array().unwrap() {
+                let name = key.as_str().unwrap();
+                let field = &schema["properties"][name];
+                input[name] = match name {
+                    "brief" => json!({"title":"a","goal":"b","done_means":"c"}),
+                    "questions" => {
+                        json!([{"question_id":"q","prompt":"Choose","options":[{"id":"a","label":"A","recommended":true},{"id":"b","label":"B"}]}])
+                    }
+                    "kind" if tool == ControlTool::WaitCreate => json!("timer_once"),
+                    _ if field["type"] == "integer" => json!(1),
+                    _ if field["enum"].is_array() => field["enum"][0].clone(),
+                    _ => json!("x"),
+                };
+            }
+            if tool == ControlTool::WaitCreate {
+                input["deadline_at"] = json!("2030-01-01T00:00:00Z");
+            }
+            assert_eq!(tool.validate_orchestration(&input), Ok(()), "{tool:?}");
+            for key in schema["required"].as_array().unwrap() {
+                let mut bad = input.clone();
+                bad.as_object_mut().unwrap().remove(key.as_str().unwrap());
+                assert!(tool.validate_orchestration(&bad).is_err(), "{tool:?} {key}");
+            }
+            for (name, field) in schema["properties"].as_object().unwrap() {
+                let mut bad = input.clone();
+                bad[name] = Value::Null;
+                assert!(
+                    tool.validate_orchestration(&bad).is_err(),
+                    "{tool:?} {name}"
+                );
+                if field["enum"].is_array() {
+                    bad[name] = json!("unsupported");
+                    assert!(
+                        tool.validate_orchestration(&bad).is_err(),
+                        "{tool:?} {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wait_and_mail_conditionals_are_enforced() {
+        for (mut input, key, value) in [
+            (
+                json!({"kind":"timer_once","operation_id":"op"}),
+                "deadline_at",
+                json!("2030-01-01T00:00:00Z"),
+            ),
+            (
+                json!({"kind":"pr","operation_id":"op"}),
+                "filter_json",
+                json!({"repo":"a/b","pr":1,"events":["merged"]}),
+            ),
+            (
+                json!({"kind":"process_exit","operation_id":"op"}),
+                "filter_json",
+                json!({"runId":"r","attemptId":"a","processRef":"p"}),
+            ),
+        ] {
+            let validate = |v: &Value| ControlTool::WaitCreate.validate_orchestration(v);
+            assert!(validate(&input).is_err());
+            input[key] = value;
+            assert_eq!(validate(&input), Ok(()));
+            input["matter_id"] = "m".into();
+            assert!(validate(&input).is_err());
+            input["revision"] = 1.into();
+            assert_eq!(validate(&input), Ok(()));
+            input["once"] = false.into();
+            assert!(validate(&input).is_err());
+        }
+        let mut reply = json!({"delivery_id":"d","summary":"s","disposition":"yielding_with_eta","operation_id":"op"});
+        assert!(
+            ControlTool::MailReply
+                .validate_orchestration(&reply)
+                .is_err()
+        );
+        reply["eta_ms"] = 1000.into();
+        assert_eq!(
+            ControlTool::MailReply.validate_orchestration(&reply),
+            Ok(())
+        );
+    }
 
     #[test]
     fn schema_types_are_checked_without_string_coercion() {
@@ -325,4 +405,20 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn adr160_round27_contract() {
+    let preview = ControlTool::WorktreeCleanupPreview;
+    assert_eq!(
+        preview.orchestration_schema()["required"],
+        json!(["worktree_id"])
+    );
+    assert!(preview.validate_orchestration(&json!({})).is_err());
+    for name in ["bus_list_bots", "mail_send"] {
+        assert!(ControlTool::from_wire_name(name).unwrap().is_lead_only());
+    }
+    assert!(
+        ControlTool::WaitCreate.orchestration_schema()["properties"]["kind"]["enum"].is_array()
+    );
 }

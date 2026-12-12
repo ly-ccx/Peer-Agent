@@ -25,9 +25,48 @@ fn dispatch(ctx: &ServerContext, p: Value) -> Result<Value, Value> {
         _ => return Err(failure("INVALID_INPUT")),
     };
     allowed.sort();
+    let mut files = Vec::new();
+    if let Some(ws) = p["workspaceId"].as_str() {
+        let query = p["query"]
+            .as_str()
+            .ok_or_else(|| failure("INVALID_INPUT"))?;
+        let home = ctx.project_host.host().data_home().to_owned();
+        let revision = admission::authorize(ctx, ws, false)?;
+        let root = ctx
+            .project_host
+            .host()
+            .registry()
+            .get(ws)
+            .map_err(|_| failure("SOURCE_UNAVAILABLE"))?
+            .ok_or_else(|| failure("PERMISSION_DENIED"))?
+            .real_path;
+        let policy = peer_store::PolicyStore::new(&home);
+        let id = ws.to_owned();
+        let cancel = peer_runtime::CancellationToken::new();
+        let (port, monitor) = peer_runtime::providers::EffectAdmission::spawn_read_only_host(
+            cancel.clone(),
+            move || {
+                policy
+                    .read_existing(&id)
+                    .is_ok_and(|p| p.revision == revision)
+            },
+        );
+        let result = tokio::runtime::Handle::current().block_on(
+            peer_project_agent::orchestration::services::file_matches(
+                &home,
+                ws,
+                std::path::Path::new(&root),
+                query,
+                port,
+                cancel,
+            ),
+        );
+        monitor.abort();
+        files = result.map_err(|e| failure(e.code))?;
+    }
     let mut engine = ctx
         .bot_search
         .lock()
         .map_err(|_| failure("SOURCE_UNAVAILABLE"))?;
-    peer_project_agent::orchestration::services::search(&mut engine, &allowed, "owner", &p)
+    peer_project_agent::orchestration::services::search(&mut engine, &allowed, "owner", &p, files)
 }

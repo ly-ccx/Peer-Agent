@@ -191,6 +191,38 @@ impl BotBus {
         }
         Ok(())
     }
+    /// Project only public peer identity and activity. No worker titles, team
+    /// metadata, filesystem paths or inbox reads are needed for discovery.
+    pub(crate) fn peers(&self, sender: &str, status: Option<&str>) -> Result<Vec<Value>> {
+        let catalog = Arc::clone(&self.index()?.0);
+        let routing = self.store.transaction(|tx| self.routing(tx))?;
+        let mut peers = Vec::new();
+        for bot in catalog.bots.values() {
+            let id = &bot.sender.bot_id;
+            let activity = if routing.workers.get(id).is_empty() {
+                "idle"
+            } else {
+                "busy"
+            };
+            if id == sender || status.is_some_and(|s| s != activity) {
+                continue;
+            }
+            let global = bot.sender.bot_kind == wire::SenderBotKind::Global;
+            let name = &bot.sender.display_name;
+            let safe_name = if crate::memory_secret_reason(name).is_some() {
+                "Bot".to_owned()
+            } else {
+                crate::redact_shell_output(name)
+            };
+            peers.push(json!({
+                "botId":id,"name":safe_name,"role":if global{"global"}else{"project"},
+                "status":activity,"isGlobal":global,
+                "workspaceSummary":if global{"Global Bot"}else{"Local project"}
+            }));
+        }
+        peers.sort_by(|a, b| a["botId"].as_str().cmp(&b["botId"].as_str()));
+        Ok(peers)
+    }
     pub fn list(&self) -> Result<Value> {
         let catalog = Arc::clone(&self.index()?.0);
         let routing = self.store.transaction(|tx| self.routing(tx))?;

@@ -94,7 +94,8 @@ async fn check(restart: bool, workbench: bool) {
         "-----BEGIN PRIVATE KEY-----\nSYNTHETIC_KEY_MATERIAL\n-----END PRIVATE KEY-----\n",
     )
     .unwrap();
-    git(repo, &["add", "fixture-credential.txt"]);
+    fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    git(repo, &["add", "fixture-credential.txt", ".gitignore"]);
     git(
         repo,
         &[
@@ -182,6 +183,11 @@ async fn check(restart: bool, workbench: bool) {
         )
         .await;
     let tree = &list["items"][0]["worktreeId"];
+    if workbench {
+        // A delivered Matter retains the reviewed branch without merging it.
+        fs::create_dir_all(checkout.join("target")).unwrap();
+        fs::write(checkout.join("target/build.out"), "build").unwrap();
+    }
     let preview = daemon
         .rpc(
             "project.worktree.cleanup_preview",
@@ -189,6 +195,11 @@ async fn check(restart: bool, workbench: bool) {
         )
         .await;
     let target = &preview["targets"][0];
+    assert_eq!(target["head"], head.trim(), "{preview}");
+    if workbench {
+        assert_eq!(target["ignoredFilesCount"], 1);
+        assert_eq!(target["willRemoveIgnoredFiles"], true);
+    }
     assert_eq!(target["branchWillBeRetained"], true, "{list} {preview}");
     assert_eq!(target["branchReason"], "branch_has_commits");
     assert_eq!(target["decision"], "remove", "{preview}");

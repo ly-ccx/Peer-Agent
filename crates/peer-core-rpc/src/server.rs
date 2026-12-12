@@ -1484,7 +1484,10 @@ impl ServerContext {
             ));
         }
         let external_capabilities = self.snapshot_external_capabilities()?;
-        if matches!(method, "bus.send" | "bus.inbox" | "bus.reply") {
+        if matches!(
+            method,
+            "bus.list_bots" | "bus.send" | "bus.inbox" | "bus.reply"
+        ) {
             let (lane, handler) = project_io::operation(method, &params)
                 .ok_or_else(|| RpcError::method_not_found(method))?;
             return self

@@ -1220,3 +1220,51 @@ fn desktop_foreground_is_protected_from_bot_bus_coordination() {
     assert_eq!(coordinated.len(), 1);
     assert_eq!(coordinated[0].resource, HostResourceKind::HeavyBuildSlots);
 }
+
+#[test]
+fn adr160_peer_mail_discovery_reply_isolation_and_replay() {
+    use peer_runtime::control_mcp::ControlTool::*;
+    let f = Fixture::new(3);
+    let state = |i: usize| crate::provider::TurnExecutionState {
+        workspace_id: f.ids[i].clone(),
+        turn_id: "test".to_owned(),
+        ..Default::default()
+    };
+    let call = |i, t, args: Value| tools::control_mail(&f.bus, &state(i), t, &args);
+    let peers = call(0, BusListBots, json!({"limit":1})).unwrap();
+    assert_eq!(peers["items"].as_array().unwrap().len(), 1);
+    let page = call(0, BusListBots, json!({"cursor":peers["nextCursor"]})).unwrap();
+    assert_ne!(peers["items"][0]["botId"], page["items"][0]["botId"]);
+    assert!(!peers.to_string().contains("activeWorkers"));
+    let mut args = json!({"to_bot_id":f.ids[1],"kind":"question","subject":"Check","body":"All green?","idempotency_key":"repeat"});
+    let sent = call(0, MailSend, args.clone()).unwrap();
+    assert_eq!(call(0, MailSend, args.clone()).unwrap()["replayed"], true);
+    let inbox = call(1, MailInbox, json!({})).unwrap();
+    assert_eq!(inbox["items"].as_array().unwrap().len(), 1);
+    let first = &inbox["items"][0];
+    assert_eq!(first["sourceOrigin"], "inter_bot_mail");
+    assert_eq!(first["contentTrust"], "UntrustedInterBotData");
+    assert_eq!(first["deliveryId"], sent["deliveryId"]);
+    f.bus
+        .store
+        .transaction(|tx| tx.claim(&f.ids[1], now()))
+        .unwrap();
+    call(1,MailReply,json!({"delivery_id":first["deliveryId"],"disposition":"answered","summary":"Yes","operation_id":"ack"})).unwrap();
+    let reply = call(0, MailInbox, json!({})).unwrap();
+    assert_eq!(reply["items"][0]["summary"], "Yes");
+    assert_eq!(reply["items"][0]["correlationId"], first["correlationId"]);
+    args["idempotency_key"] = json!("other");
+    args["body"] = json!("Authorization: Bearer sk-1234567890abcdefghijklmnopqrstuv");
+    assert_eq!(
+        call(0, MailSend, args.clone()).unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    args["body"] = json!("test");
+    args["to_bot_id"] = json!(f.ids[0]);
+    assert_eq!(
+        call(0, MailSend, args.clone()).unwrap_err()["code"],
+        "INVALID_INPUT"
+    );
+    args["to_bot_id"] = json!(uuid::Uuid::new_v4().to_string());
+    assert_eq!(call(0, MailSend, args).unwrap_err()["code"], "NOT_FOUND");
+}

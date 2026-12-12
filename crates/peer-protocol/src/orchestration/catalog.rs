@@ -1,4 +1,4 @@
-use super::{ERROR_CODES, MAX_INPUT_BYTES, MAX_SAFE};
+use super::{ERROR_CODES, MAX_INPUT_BYTES, MAX_SAFE, schema::*};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -33,6 +33,8 @@ pub struct Descriptor {
     pub positionals: Vec<Argument>,
     pub flags: Vec<Argument>,
     pub input_schema: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub mcp_input_schema: Value,
     pub result_schema: Value,
     pub error_codes: &'static [&'static str],
     pub selector_kinds: Vec<&'static str>,
@@ -85,14 +87,9 @@ fn argument(word: &str, flag: bool) -> Argument {
     let choices = match name {
         "scope" => vec!["workspace", "all"],
         "input" => vec!["-"],
-        "kind" => vec![
-            "pr",
-            "workflow_run",
-            "webhook",
-            "process_exit",
-            "timer_once",
-        ],
-        "status" => vec!["armed", "fired", "expired", "cancelled", "failed"],
+        "kind" => WAIT_KINDS.to_vec(),
+        "status" => WAIT_STATUSES.to_vec(),
+        "policy" => CLEANUP_POLICIES.to_vec(),
         "shell" => vec!["bash", "zsh", "fish"],
         "target-kind" => vec!["bot", "group"],
         "misfire" => vec!["skip", "coalesce"],
@@ -100,8 +97,6 @@ fn argument(word: &str, flag: bool) -> Argument {
         _ => vec![],
     };
     let conflicts = match name {
-        "policy" => vec!["--worktree"],
-        "worktree" => vec!["--policy"],
         "gate" | "expected-matter-version" => vec!["--decision-id", "--revision", "--input-id"],
         "text" => vec!["--text-file", "--option-id"],
         "text-file" => vec!["--text", "--option-id"],
@@ -130,6 +125,7 @@ fn argument(word: &str, flag: bool) -> Argument {
         default: match name {
             "limit" => json!(50),
             "scope" => json!("workspace"),
+            "policy" => json!(SAFE),
             "once" => json!(true),
             "after-seq" => json!(0),
             "idempotency-key" => json!("uuid-v4"),
@@ -157,6 +153,9 @@ fn descriptor(path: &'static str, pos: &str, flags: &str, write: bool, daemon: b
         .map(|s| argument(s, true))
         .collect();
     for f in &mut flags {
+        if path == ["bus", "list-bots"] && f.name == "--status" {
+            f.choices = BOT_STATUSES.to_vec();
+        }
         if path.first() == Some(&"page") && f.name == "--kind" {
             f.choices = vec!["all", "matter", "doc", "canvas"];
         }
@@ -192,6 +191,7 @@ fn descriptor(path: &'static str, pos: &str, flags: &str, write: bool, daemon: b
         aliases,
         positionals: pos.split_whitespace().map(|s| argument(s, false)).collect(),
         flags,
+        mcp_input_schema: Value::Null,
         input_schema: json!({"type":"object"}),
         result_schema: json!({}),
         error_codes: &[],
@@ -224,16 +224,18 @@ fn schema(fields: &str) -> Value {
             "patch" => json!({"type":"object","additionalProperties":false,"properties":{
                 "brief":schema("brief")["properties"]["brief"],"waiting":{},"status":{"type":"string"},"decision":{"type":"object"},
                 "userReceiptRef":{"type":"string"},"delivery":{"type":"object"},"review":{"type":"object"},"linkPr":{"type":"object"}}}),
-            "events" => json!({"type":"array","items":{"type":"string"}}),
+            "events" => json!({"type":"array","items":{"type":"string","enum":PR_EVENTS}}),
             "number" | "runAttempt" => json!({"type":"integer","minimum":1}),
             "questions" | "answers" | "constraints" | "artifactRefs" => json!({"type":"array"}),
             "etaMs" | "replyDeadlineMs" => json!({"type":"integer"}),
             "kind" if fields.contains("url") => {
-                json!({"type":"string","enum":["pr","issue","url"]})
+                json!({"type":"string","enum":REF_KINDS})
             }
-            "kind" => json!({"type":"string","enum":["question","handoff","status"]}),
+            "kind" => {
+                json!({"type":"string","enum":SEND_KINDS.iter().copied().chain(["status"]).collect::<Vec<_>>()})
+            }
             "disposition" => {
-                json!({"type":"string","enum":["accepted_immediate","yielding_with_eta","busy_cannot_yield","answered","declined_policy"]})
+                json!({"type":"string","enum":DISPOSITIONS})
             }
             _ => json!({"type":"string","minLength":1}),
         };
@@ -308,6 +310,7 @@ fn control(
     }
     d.exit_profile = "control";
     d.input_schema = schema(fields);
+    d.mcp_input_schema = tool_schema(mcp);
     d.error_codes = ERROR_CODES;
     let keys = match path {
         "agent-context" => vec![
@@ -514,7 +517,7 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "project.worktree.cleanup_preview",
             "worktree_cleanup_preview",
             "",
-            "worktree policy",
+            "!worktree policy",
             "",
         ),
         control(
@@ -522,7 +525,7 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "project.worktree.cleanup_run",
             "worktree_cleanup_run",
             "",
-            "write worktree policy expected-version !preview-id force",
+            "write !worktree !expected-version !preview-id force",
             "",
         ),
         control(
@@ -567,12 +570,20 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "",
         ),
         control(
+            "bus list-bots",
+            "bus.list_bots",
+            "bus_list_bots",
+            "",
+            "page status",
+            "",
+        ),
+        control(
             "mail send",
             "bus.send",
-            "inter_bot_mail",
+            "mail_send",
             "",
             "write !input",
-            "!recipientBotId !kind !title !summary replyDeadlineMs",
+            "!recipientBotId !kind !title !summary replyDeadlineMs matterId replyTo",
         ),
         control("mail inbox", "bus.inbox", "mail_inbox", "", "page", ""),
         control(

@@ -31,7 +31,15 @@ impl Previews {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let keep = snapshot["git"]["branchWillBeRetained"] == true;
-        let target = json!({"branchWillBeRetained":keep,"branchReason":keep.then_some("branch_has_commits"),"worktreeId":tree.binding.id,"version":tree.binding.version,"head":snapshot["git"]["commit"],"decision":snapshot["decision"],"reasons":snapshot["reasons"]});
+        let count = snapshot["git"]["ignoredFilesCount"]
+            .as_u64()
+            .unwrap_or_default();
+        let mut target = json!({"ignoredFilesCount":count,"willRemoveIgnoredFiles":count>0 && snapshot["decision"]=="remove","branchWillBeRetained":keep,"branchReason":keep.then_some("branch_has_commits"),"worktreeId":tree.binding.id,"version":tree.binding.version,"head":snapshot["git"]["commit"],"decision":snapshot["decision"],"reasons":snapshot["reasons"]});
+        if snapshot["reasons"] == json!(["ignored_files"])
+            && snapshot["policy"] == peer_protocol::orchestration::STRICT
+        {
+            target["suggestedPolicy"] = json!(peer_protocol::orchestration::SAFE);
+        }
         self.0.insert(
             id.clone(),
             Preview {
@@ -104,7 +112,22 @@ pub(crate) fn git_snapshot(
     )
     .ok_or_else(invalid)?;
     let mut git = candidate_worktree_revision(&plan["deliveryBinding"]).ok_or_else(invalid)?;
-    let ignored = local_checkout_git(
+    let (count, digest) = ignored_output(path)?;
+    git["ignoredFilesCount"] = json!(count);
+    git["ignoredDigest"] = json!(digest);
+    git["dirty"] = json!(lifecycle::dirty_summary(path)?);
+    git["merged"] = json!(run_git(path, &["merge-base", "--is-ancestor", "HEAD", &tip]).is_ok());
+    let intent = adapter.plan_matter_cleanup(handle, id, Some(true), None, None, None)?;
+    if git["commit"] != intent.task_head {
+        return Err(invalid());
+    }
+    git["branchWillBeRetained"] = json!(intent.has_task_commits(handle));
+    git["targetTip"] = json!(tip);
+    Ok(git)
+}
+
+pub(in crate::worktree) fn ignored_output(path: &Path) -> Result<(usize, String), ProjectError> {
+    let raw = local_checkout_git(
         path,
         &[
             "ls-files",
@@ -113,16 +136,71 @@ pub(crate) fn git_snapshot(
             "--exclude-standard",
             "-z",
         ],
-    )
-    .map_err(|_| invalid())?;
-    if !ignored.is_empty() {
-        return Err(ProjectError::code("ignored_files"));
+    )?;
+    Ok((
+        raw.split_terminator('\0').count(),
+        crate::sha256_hex(raw.as_bytes()),
+    ))
+}
+
+/// A Matter can be delivered with its reviewed branch retained. Require the
+/// authoritative receipt for this exact run, never just a terminal plan state.
+pub(crate) fn delivered_head(home: &Path, plan: &Value) -> Option<String> {
+    let handoff = &plan["deliveryHandoff"];
+    if handoff["status"] == "delivered"
+        && let Some(sha) = handoff["commitSha"].as_str().filter(|s| valid_oid(s))
+    {
+        return Some(sha.to_owned());
     }
-    let intent = adapter.plan_matter_cleanup(handle, id, Some(true), None, None)?;
-    if git["commit"] != intent.task_head {
-        return Err(invalid());
+    let origin = &plan["delegationOrigin"];
+    let ws = origin["workspaceId"].as_str()?;
+    let id = origin["matterId"].as_str()?;
+    let session = origin["sessionId"].as_str()?;
+    let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
+    let doc = MatterStore::new(home)
+        .read(ws, |r| r.ok_or(MatterStoreError::NotFound)?.get(id))
+        .ok()?;
+    let receipt = &doc["delivery"];
+    if doc["status"] != "delivered"
+        || receipt["trust"] != "verified"
+        || receipt["sessionId"] != session
+        || receipt["followUpEpoch"] != epoch
+    {
+        return None;
     }
-    git["branchWillBeRetained"] = json!(intent.has_task_commits(handle));
-    git["targetTip"] = json!(tip);
-    Ok(git)
+    receipt["commit"]
+        .as_str()
+        .filter(|s| valid_oid(s))
+        .map(String::from)
+}
+
+/// Detached or dirty checkouts can report their HEAD without becoming eligible
+/// for cleanup. Never follow a substituted checkout or a parent repository.
+pub(crate) fn observed_head(
+    home: &Path,
+    supervisor: &SessionSupervisor,
+    plan: &Value,
+) -> Option<String> {
+    let h = supervisor.worktree_handle_from_plan(plan, false).ok()??;
+    let path = &h.worktree_path;
+    if let Err(e) = std::fs::symlink_metadata(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return None;
+        }
+        return delivered_head(home, plan).or_else(|| {
+            plan["worktreeCleanup"]["taskHead"]
+                .as_str()
+                .filter(|s| valid_oid(s))
+                .map(String::from)
+        });
+    }
+    let common = git_path(&h.repository_root, "--git-common-dir")?;
+    if path.canonicalize().ok()?.as_path() != path
+        || git_path(path, "--show-toplevel")? != *path
+        || git_path(path, "--git-common-dir")? != common
+        || git_path(path, "--absolute-git-dir")?.parent()? != common.join("worktrees")
+    {
+        return None;
+    }
+    resolve_commit(path, "HEAD")
 }

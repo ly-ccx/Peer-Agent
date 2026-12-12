@@ -24,6 +24,8 @@ pub(crate) struct DeliverySnapshot {
 pub(crate) struct CleanupIntent {
     pub task_head: String,
     pub discard: bool,
+    #[serde(default)]
+    pub allow_ignored: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_target: Option<CleanupTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +43,9 @@ impl CleanupIntent {
 pub(crate) struct CleanupTarget {
     pub plan_id: String,
     directory_identity: Option<String>,
+    // Only a revalidated ADR 160 preview may authorize ignored output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ignored_digest: Option<String>,
 }
 
 fn status(path: &Path, include_ignored: bool) -> Result<bool, ProjectError> {
@@ -94,7 +99,7 @@ pub(super) fn metadata_idle(path: &Path) -> Result<bool, ProjectError> {
     Ok(unfinished_operation(path)?.is_none())
 }
 
-fn dirty_summary(path: &Path) -> Result<Option<Value>, ProjectError> {
+pub(super) fn dirty_summary(path: &Path) -> Result<Option<Value>, ProjectError> {
     let operation = unfinished_operation(path)?;
     let raw = safe_git(
         path,
@@ -547,6 +552,7 @@ impl GoalWorktreeAdapter {
         }
         Ok(branch_tip(handle).map(|task_head| CleanupIntent {
             task_head,
+            allow_ignored: false,
             discard,
             force_target: None,
             matter_target: None,
@@ -605,6 +611,7 @@ impl GoalWorktreeAdapter {
         retire_branch: Option<bool>,
         recorded_identity: Option<&str>,
         previous_tip: Option<&str>,
+        ignored_digest: Option<String>,
     ) -> Result<CleanupIntent, ProjectError> {
         let force = retire_branch == Some(true);
         self.check_matter_cleanup_path(handle, plan_id)?;
@@ -625,7 +632,7 @@ impl GoalWorktreeAdapter {
             } else {
                 return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
             }
-            if !force && !clean(&handle.worktree_path, true)? {
+            if !force && !clean(&handle.worktree_path, ignored_digest.is_none())? {
                 return Err(ProjectError::code("worktree_cleanup_dirty"));
             }
         }
@@ -645,9 +652,11 @@ impl GoalWorktreeAdapter {
         let target = CleanupTarget {
             plan_id: plan_id.to_owned(),
             directory_identity,
+            ignored_digest,
         };
         Ok(CleanupIntent {
             task_head,
+            allow_ignored: false,
             discard: true,
             force_target: force.then(|| target.clone()),
             matter_target: retire_branch.map(|_| target),
@@ -767,12 +776,22 @@ impl GoalWorktreeAdapter {
         }
         if !missing
             && (!verify_handle_for_cleanup(handle, &common)
-                || !force && !clean(&handle.worktree_path, true)?)
+                || !force && !clean(&handle.worktree_path, !intent.allow_ignored)?)
         {
             return Ok(false);
         }
         let path = git_path_arg(&handle.worktree_path)
             .ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;
+        if !missing
+            && let Some(target) = intent
+                .matter_target
+                .as_ref()
+                .or(intent.force_target.as_ref())
+            && let Some(expected) = &target.ignored_digest
+            && workbench::ignored_output(&handle.worktree_path)?.1 != *expected
+        {
+            return Ok(false);
+        }
         // Targeted remove also handles a missing checkout with intact Git
         // registration. Repository-wide prune could remove unrelated entries.
         let mut args = vec!["worktree", "remove"];

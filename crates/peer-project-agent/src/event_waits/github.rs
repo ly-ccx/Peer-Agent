@@ -59,10 +59,8 @@ fn events(v: &Value) -> Result<Value, Value> {
     if list.is_empty()
         || list.len() > 6
         || list.iter().any(|v| {
-            !matches!(
-                v.as_str(),
-                Some("ci_completed" | "conflict" | "merged" | "closed" | "review" | "comment")
-            )
+            !v.as_str()
+                .is_some_and(|s| peer_protocol::orchestration::PR_EVENTS.contains(&s))
         })
     {
         return Err(invalid());

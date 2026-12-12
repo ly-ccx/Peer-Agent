@@ -1014,7 +1014,19 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         if capability == "local.matter.matter_read" {
             crate::matter::normalize_matter_read_offsets(&mut args);
         }
+        let search_root = if capability == "local.bus.project_search" {
+            Some(
+                self.state
+                    .lock()
+                    .map_err(|_| HostError("TURN_UNAVAILABLE"))?
+                    .workspace_path
+                    .clone(),
+            )
+        } else {
+            None
+        };
         Ok(Box::new(PreparedProjectEffect {
+            search_root,
             capability: capability.to_owned(),
             args,
             data_home: self.data_home.clone(),
@@ -1030,6 +1042,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
 }
 
 struct PreparedProjectEffect {
+    search_root: Option<PathBuf>,
     capability: String,
     args: Value,
     data_home: PathBuf,
@@ -1079,6 +1092,10 @@ impl PreparedEffect for PreparedProjectEffect {
         }
     }
 
+    fn read_scope(&self) -> Result<Option<&std::path::Path>, HostError> {
+        Ok(self.search_root.as_deref())
+    }
+
     fn permission(&self) -> ProviderPermission {
         if crate::orchestration::services::tool_for(&self.capability)
             .is_some_and(|t| t.is_read_only())
@@ -1119,6 +1136,30 @@ impl PreparedEffect for PreparedProjectEffect {
                     not_dispatched: true,
                 };
             }
+            let files = if let Some(root) = &self.search_root {
+                let Some(port) = self.admission.clone() else {
+                    return EffectOutcome::not_dispatched("PERMISSION_DENIED");
+                };
+                let ws = match self.state.lock() {
+                    Ok(s) => s.workspace_id.clone(),
+                    Err(_) => return EffectOutcome::not_dispatched("TURN_UNAVAILABLE"),
+                };
+                match crate::orchestration::services::file_matches(
+                    &self.data_home,
+                    &ws,
+                    root,
+                    self.args["query"].as_str().unwrap_or_default(),
+                    port,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(rows) => rows,
+                    Err(e) => return EffectOutcome::failed(e.code),
+                }
+            } else {
+                Vec::new()
+            };
             let lease_changed = self.capability.starts_with("local.matter.")
                 && self.lease_epoch.as_deref().is_some_and(|epoch| {
                     self.state.lock().map_or(true, |state| {
@@ -1150,6 +1191,7 @@ impl PreparedEffect for PreparedProjectEffect {
                         &mut state,
                         tool,
                         &self.args,
+                        files,
                     )
                 })()
                 .map_err(Into::into)

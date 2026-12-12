@@ -4,7 +4,8 @@ use peer_store::matter::{
     MatterStore, MatterStoreError, matter_directory_identity, worktree_fences::Binding,
 };
 mod cleanup;
-pub(crate) use cleanup::{Previews, git_snapshot};
+pub(super) use cleanup::ignored_output;
+pub(crate) use cleanup::{Previews, delivered_head, git_snapshot, observed_head};
 pub(crate) mod ports;
 mod refs;
 
@@ -121,7 +122,8 @@ impl Tree {
             Err(_) if !self.plan["delegationOrigin"]["executionGeneration"].is_string() => vec![],
             Err(e) => return Err(e),
         };
-        let mut result = json!({"worktreeId":self.binding.id,"version":self.binding.version,"repo":b["repoKey"],"branch":b["branch"],"baseSha":b["baselineCommit"],"matterIds":matter,"workers":workers,"refs":refs,"dirty":dirty,"lastActiveAt":self.plan["updatedAt"],"ports":ports["ports"]});
+        let head = observed_head(home, supervisor, &self.plan);
+        let mut result = json!({"head":head,"worktreeId":self.binding.id,"version":self.binding.version,"repo":b["repoKey"],"branch":b["branch"],"baseSha":b["baselineCommit"],"matterIds":matter,"workers":workers,"refs":refs,"dirty":dirty,"lastActiveAt":self.plan["updatedAt"],"ports":ports["ports"]});
         if ports["diagnostic"].is_string() {
             result["portDiagnostic"] = ports["diagnostic"].clone();
         }

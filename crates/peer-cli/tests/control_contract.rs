@@ -70,6 +70,7 @@ fn offline_contract_and_public_roots_are_bidirectional() {
         ("worktree", "list show ps ports ref-add ref-rm"),
         ("worktree cleanup", "preview run"),
         ("wait", "list show create watch-pr watch-run cancel"),
+        ("bus", "list-bots"),
         ("mail", "send inbox reply"),
     ] {
         for action in actions.split_whitespace() {
