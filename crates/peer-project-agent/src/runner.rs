@@ -6208,6 +6208,26 @@ impl ProjectAgentRunner {
         if let Some(code) = usage_write_error {
             meta["usageSettlementError"] = json!(code);
         }
+        if thread.is_none()
+            && opts.kind == "wake"
+            && !cancel.is_cancelled()
+            && matches!(
+                final_end,
+                TurnEndKind::ReplyCommitted { .. }
+                    | TurnEndKind::QuietSettled { .. }
+                    | TurnEndKind::AwaitingChildren { .. }
+            )
+        {
+            let markers: Vec<_> = opts
+                .wake_events
+                .iter()
+                .filter(|e| e["botWaitId"].is_string())
+                .filter_map(|e| e["eventId"].as_str())
+                .collect();
+            if !markers.is_empty() {
+                meta["wakeEventIds"] = json!(markers);
+            }
+        }
         let matter_wake = thread.is_some() && opts.kind == "wake";
         if matter_wake {
             if cancel.is_cancelled()

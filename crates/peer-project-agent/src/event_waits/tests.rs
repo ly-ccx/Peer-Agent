@@ -1,0 +1,449 @@
+use super::*;
+use crate::{
+    NativeProjectHost,
+    matter::{DetailPage, MatterService},
+};
+use std::sync::Arc;
+use tempfile::TempDir;
+const CREATE: &str = "project.wait.create";
+const CANCEL: &str = "project.wait.cancel";
+struct Fake(i64);
+impl Clock for Fake {
+    fn now_ms(&self) -> i64 {
+        self.0
+    }
+}
+struct Fixture {
+    _data: TempDir,
+    _repo: TempDir,
+    host: Arc<NativeProjectHost>,
+    ws: String,
+    conversation: String,
+}
+impl Fixture {
+    fn new() -> Self {
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let host = Arc::new(NativeProjectHost::new(data.path(), "wait-fixture", Some(1)).unwrap());
+        let (record, profile) = host
+            .bind_workspace(repo.path(), Some("Wait fixture"))
+            .unwrap();
+        let ws = record.workspace_id;
+        host.ensure_lease(&ws).unwrap();
+        Self {
+            _data: data,
+            _repo: repo,
+            host,
+            ws,
+            conversation: profile.agent_conversation_id.unwrap(),
+        }
+    }
+    fn home(&self) -> &Path {
+        self.host.data_home()
+    }
+    fn run(&self, method: &str, p: &Value, ms: i64) -> Reply {
+        command(self.home(), &self.ws, "owner", method, p, &Fake(ms))
+    }
+    fn wait(&self, id: &str) -> EventWait {
+        store(self.home())
+            .read(&self.ws, |tx| tx.unwrap().wait(id))
+            .unwrap()
+    }
+    fn wakes(&self) -> Vec<Value> {
+        store(self.home())
+            .read(&self.ws, |tx| tx.unwrap().bot_wakes())
+            .unwrap()
+    }
+    fn timer(&self, op: &str) -> Value {
+        json!({"operationId":op,"kind":"timer_once","deadlineAt":iso(2000)})
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.host.close();
+    }
+}
+#[test]
+fn adr160_deadline_equality_races_cancel_and_restart_without_duplicate_wakes() {
+    let f = Fixture::new();
+    let request = f.timer("start");
+    let receipt = f.run(CREATE, &request, 1000).unwrap();
+    let id = receipt["wait"]["waitId"].as_str().unwrap();
+    assert_eq!(
+        recovery::reconcile(f.home(), &f.ws, true, &Fake(1999)).unwrap(),
+        Some(2000)
+    );
+    assert!(f.wakes().is_empty());
+    let cancel = json!({"operationId":"cancel","waitId":id,"expectedVersion":1});
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let v = f.run(CANCEL, &cancel, 2000);
+            match v {
+                Ok(r) => assert_eq!(r["wait"]["status"], "expired"),
+                Err(e) => assert_eq!(e["code"], "VERSION_CONFLICT"),
+            }
+        });
+        s.spawn(|| recovery::reconcile(f.home(), &f.ws, true, &Fake(2000)).unwrap());
+    });
+    let w = f.wait(id);
+    assert_eq!(w.version, 2);
+    assert_eq!(w.status, "expired");
+    assert_eq!(w.outcome_json.unwrap()["reason"], "timer_elapsed");
+    assert_eq!(f.wakes().len(), 1);
+    assert_eq!(
+        f.run(CREATE, &request, 2500).unwrap()["wait"],
+        receipt["wait"]
+    );
+    assert_eq!(
+        f.run(
+            CREATE,
+            &json!({"operationId":"start","kind":"timer_once","by":iso(5000)}),
+            2500
+        )
+        .unwrap_err()["code"],
+        "IDEMPOTENCY_CONFLICT"
+    );
+    let event = f.wakes().pop().unwrap();
+    f.host
+        .inbox()
+        .append(&f.ws, std::slice::from_ref(&event))
+        .unwrap();
+    assert!(recovery::dispatch(&f.host, &f.ws).unwrap());
+    assert_eq!(f.host.inbox().list_recent(&f.ws, 10).len(), 1);
+    let at = crate::now_iso();
+    f.host.conversations().append_message_idempotent(&f.conversation,&json!({"id":"turn-w","kind":"agent_turn","role":"assistant","turnId":"turn-w","content":"","createdAt":at,"meta":{"wakeEventIds":[event["eventId"]]}}),&at,None).unwrap();
+    assert!(!recovery::dispatch(&f.host, &f.ws).unwrap());
+    assert!(f.wakes().is_empty());
+    let mut batch = vec![event];
+    recovery::recheck(f.home(), &f.ws, &f.conversation, &mut batch).unwrap();
+    assert!(batch.is_empty());
+}
+#[test]
+fn adr160_parent_revision_history_cancellation_and_suppression() {
+    let f = Fixture::new();
+    let service = MatterService::new(f.home());
+    let brief =
+        serde_json::from_value(json!({"title":"Test","goal":"Wait","doneMeans":"Done"})).unwrap();
+    let doc = service.create_user(&f.ws, "seed", brief).unwrap();
+    let id = doc.receipt["matterId"].as_str().unwrap();
+    let mut p = f.timer("a");
+    p["matterId"] = "#1".into();
+    p["revision"] = 1.into();
+    let one = f.run(CREATE, &p, 1000).unwrap();
+    assert_eq!(one["matterRevision"], 2);
+    p["operationId"] = "b".into();
+    assert_eq!(
+        f.run(CREATE, &p, 1000).unwrap_err()["code"],
+        "VERSION_CONFLICT"
+    );
+    p["revision"] = 2.into();
+    p["deadlineAt"] = iso(5000).into();
+    f.run(CREATE, &p, 1000).unwrap();
+    let armed = || {
+        store(f.home())
+            .read(&f.ws, |r| r.unwrap().armed_wait_count(id))
+            .unwrap()
+    };
+    assert_eq!(armed(), 2);
+    let detail = || service.get(&f.ws, id, &DetailPage::default()).unwrap()["matter"].clone();
+    assert_eq!(detail()["status"], "pending");
+    assert_eq!(detail()["waitLinks"].as_array().unwrap().len(), 2);
+    assert!(detail()["waitLinks"][0].get("url").is_none());
+    recovery::reconcile(f.home(), &f.ws, true, &Fake(2000)).unwrap();
+    let mut events = service.wake_events(&f.ws).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "wait_expired");
+    assert_eq!(detail()["revision"], 4);
+    service
+        .cancel(
+            &f.ws,
+            "close",
+            id,
+            MatterVersions {
+                revision: 4,
+                brief_revision: None,
+            },
+            "stop",
+        )
+        .unwrap();
+    assert_eq!(armed(), 0);
+    let history = detail();
+    assert_eq!(history["waitLinks"][0]["state"], "cancelled");
+    assert_eq!(history["waitLinks"][1]["state"], "expired");
+    assert!(service.wake_events(&f.ws).unwrap().is_empty());
+    recovery::recheck(f.home(), &f.ws, id, &mut events).unwrap();
+    assert!(events.is_empty());
+}
+#[test]
+fn adr160_refuse_pid_and_require_exact_generation() {
+    let f = Fixture::new();
+    let mut p = json!({"operationId":"proc","kind":"process_exit","filterJson":{"pid":1}});
+    assert_eq!(f.run(CREATE, &p, 1).unwrap_err()["code"], "INVALID_INPUT");
+    p["filterJson"] = json!({"processRef":"managed-run","runId":"run","attemptId":"a"});
+    assert_eq!(
+        f.run(CREATE, &p, 1).unwrap_err()["code"],
+        "SOURCE_UNAVAILABLE"
+    );
+    let first = process::started(f.home(), &f.ws, "run", "a");
+    let wait = f.run(CREATE, &p, 1).unwrap();
+    let second = process::started(f.home(), &f.ws, "run", "b");
+    second(true);
+    let id = wait["wait"]["waitId"].as_str().unwrap();
+    assert_eq!(f.wait(id).status, "armed");
+    first(true);
+    assert_eq!(f.wait(id).status, "fired");
+    assert_eq!(f.wakes().len(), 1);
+    let lost = process::started(f.home(), &f.ws, "run", "a");
+    p["operationId"] = "lost".into();
+    let unknown = f.run(CREATE, &p, 1).unwrap();
+    lost(false);
+    assert_eq!(
+        f.wait(unknown["wait"]["waitId"].as_str().unwrap()).status,
+        "failed"
+    );
+    assert_eq!(f.wakes().len(), 1);
+}
+#[test]
+fn adr160_reject_invalid_and_repeated_timer_inputs() {
+    let f = Fixture::new();
+    for (key, value) in [
+        ("once", json!(false)),
+        ("deadlineAt", json!("2027-01-01T00:00:00")),
+        ("deadlineAt", json!(iso(1000))),
+        ("filterJson", json!({"interval":5000})),
+        ("revision", json!(1)),
+    ] {
+        let mut p = f.timer("invalid");
+        p[key] = value;
+        assert_eq!(
+            f.run(CREATE, &p, 1000).unwrap_err()["code"],
+            "INVALID_INPUT"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn adr160_real_loopback_signed_push_and_exact_github_recovery() {
+    use peer_runtime::{CancellationToken, credentials::HelperClient};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = Fixture::new();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/demo/core.git",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(f._repo.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        )
+    }
+    let helper = f.home().join("fixture-helper");
+    std::fs::write(&helper,"#!/bin/sh\ncat >/dev/null\nprintf '{\"version\":1,\"ok\":true,\"data\":{\"secret\":\"%032d\"}}' 0 | tr '0' 'q'\n").unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let phase = Arc::new(AtomicUsize::new(0));
+    let probes = calls.clone();
+    let state = phase.clone();
+    let repo = github::Repository {
+        name: "demo/core".into(),
+        id: 42,
+        git_binding: json!({"repoRoot":f._repo.path(),"repoCommonDir":f._repo.path().join(".git").canonicalize().unwrap()}),
+        read: Arc::new(move |url| {
+            probes.fetch_add(1, Ordering::Relaxed);
+            let n = state.load(Ordering::Relaxed);
+            let head = if n < 2 { "a" } else { "b" }.repeat(40);
+            let object = if url.ends_with("/pulls/21") {
+                json!({"id":7,"number":21,"head":{"sha":head},"base":{"repo":{"id":42,"full_name":"demo/core"}},"merged":n==5,"state":if n==5{"closed"}else{"open"},"mergeable":true})
+            } else {
+                assert!(url.ends_with("/actions/runs/9/attempts/1"));
+                json!({"id":9,"run_attempt":if n==6{2}else{1},"workflow_id":if n==7{99}else{8},"head_sha":head,"repository":{"id":42},"head_repository":{"id":if n==8{13}else{42}},"status":if n>=5{"completed"}else{"in_progress"},"conclusion":"success"})
+            };
+            let checks = vec![
+                github::Check {
+                    name: "test".into(),
+                    head: head.clone(),
+                    attempt: 1,
+                    conclusion: Some("failure".into()),
+                },
+                github::Check {
+                    name: "build".into(),
+                    head: if n == 3 { "a".repeat(40) } else { head },
+                    attempt: 1,
+                    conclusion: (!matches!(n, 1 | 2)).then(|| "success".into()),
+                },
+            ];
+            Some(github::Snapshot {
+                object,
+                checks,
+                status: 200,
+                truncated: false,
+                requested_url: url.into(),
+                final_url: url.into(),
+                content_type: "application/json".into(),
+                latest_comment: 1,
+                latest_review: 1,
+            })
+        }),
+    };
+    let cancel = CancellationToken::new();
+    let addr = webhook::listen(
+        webhook::Registration {
+            host: f.host.clone(),
+            workspace: f.ws.clone(),
+            source_id: "github".into(),
+            generation: uuid::Uuid::new_v4(),
+            helper: Arc::new(HelperClient::new(&helper, f.home(), Duration::from_secs(2)).unwrap()),
+            github: Some(Arc::new(repo)),
+        },
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let create = |op: &str, events: &str| {
+        f.run(
+            CREATE,
+            &json!({"kind":"pr","repo":"demo/core","pr":21,"events":events,"operationId":op}),
+            1000,
+        )
+        .unwrap()["wait"]["waitId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for name in ["demo/fork", "other/core"] {
+        assert_eq!(f.run(CREATE,&json!({"kind":"pr","repo":name,"pr":21,"events":"merged","operationId":"wrong-repo"}),1000).unwrap_err()["code"],"SOURCE_UNAVAILABLE");
+    }
+    let ci = create("ci", "ci_completed");
+    let merge = create("merge", "merged,closed");
+    let mut sample = f.wait(&merge);
+    sample.filter_json["events"] = json!(["conflict", "comment", "review"]);
+    let filter = sample.filter_json.clone();
+    let mut next = sample.cursor.clone();
+    next["mergeable"] = Value::Null;
+    assert!(github::advance(&mut sample, filter.clone(), next.clone()).is_none());
+    next["mergeable"] = false.into();
+    assert_eq!(
+        github::advance(&mut sample, filter.clone(), next.clone()).unwrap()["reason"],
+        "conflict"
+    );
+    for field in ["review", "comment"] {
+        next[field] = 2.into();
+        assert_eq!(
+            github::advance(&mut sample, filter.clone(), next.clone()).unwrap()["reason"],
+            field
+        );
+        assert!(github::advance(&mut sample, filter.clone(), next.clone()).is_none());
+    }
+    let watch = |op: &str| {
+        f.run(CREATE,&json!({"kind":"workflow_run","repo":"demo/core","runId":"9","attempt":1,"operationId":op}),1000)
+    };
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    for n in 0..4 {
+        phase.store(n, Ordering::Relaxed);
+        recovery::reconcile(f.home(), &f.ws, true, &HostClock).unwrap();
+        assert_eq!(f.wait(&ci).status, "armed");
+    }
+    phase.store(4, Ordering::Relaxed);
+    let post = |delivery: &'static str| async move {
+        let body = r#"{"repository":{"id":42},"action":"completed"}"#;
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-GitHub-Delivery: {delivery}\r\nX-GitHub-Event: check_run\r\nX-Hub-Signature-256: sha256=a61c07760eb9f3d392b29267ba4ae363bc3390a57cdc0976d3c457db26f25f9d\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        reply
+    };
+    let fault =
+        rusqlite::Connection::open(f.home().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    fault.execute_batch("CREATE TRIGGER inject_power_loss BEFORE INSERT ON bot_wait_outbox BEGIN SELECT RAISE(ABORT,'fixture'); END").unwrap();
+    assert!(post("delivery").await.starts_with("HTTP/1.1 400"));
+    assert_eq!(f.wait(&ci).status, "armed");
+    assert!(f.wakes().is_empty());
+    fault
+        .execute_batch("DROP TRIGGER inject_power_loss")
+        .unwrap();
+    drop(fault);
+    assert!(post("delivery").await.starts_with("HTTP/1.1 204"));
+    assert_eq!(f.wait(&ci).status, "fired");
+    assert_eq!(f.wait(&ci).filter_json["headSha"], "b".repeat(40));
+    let again = create("retry", "ci_completed");
+    let run = watch("run").unwrap()["wait"]["waitId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    phase.store(5, Ordering::Relaxed);
+    let before = calls.load(Ordering::Relaxed);
+    for id in ["delivery", "changed-id"] {
+        assert!(post(id).await.starts_with("HTTP/1.1 204"));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), before);
+    assert_eq!(f.wait(&merge).status, "armed");
+    phase.store(7, Ordering::Relaxed);
+    recovery::reconcile(f.home(), &f.ws, true, &HostClock).unwrap();
+    assert_eq!(f.wait(&run).status, "armed");
+    for n in [6, 8] {
+        phase.store(n, Ordering::Relaxed);
+        assert_eq!(watch("wrong").unwrap_err()["code"], "SOURCE_UNAVAILABLE");
+    }
+    phase.store(5, Ordering::Relaxed);
+    recovery::reconcile(f.home(), &f.ws, true, &HostClock).unwrap();
+    assert_eq!(f.wait(&run).status, "fired");
+    assert_eq!(f.wait(&merge).outcome_json.unwrap()["reason"], "merged");
+    assert_eq!(f.wait(&again).status, "armed");
+    assert_eq!(watch("terminal").unwrap_err()["code"], "ALREADY_TERMINAL");
+    assert_eq!(f.wakes().len(), 3);
+    let raw = std::fs::read(f.home().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    assert!(!raw.windows(32).any(|w| w == [b'q'; 32]));
+    assert!(!raw.windows(14).any(|w| w == br#""repository":{"#));
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn adr160_host_only_runs_model_once_for_a_due_wait() {
+    use crate::test_model::{mock_model, sse_text, start_mock_server};
+    let f = Fixture::new();
+    let server = start_mock_server(vec![Box::new(|_| sse_text("Wait processed"))]);
+    let model = mock_model(&server.endpoint);
+    let cancel = peer_runtime::CancellationToken::new();
+    let tick = || f.host.tick_foreground(&f.ws, &model, json!({}), &cancel);
+    f.run(CREATE, &f.timer("model"), 1000).unwrap();
+    recovery::reconcile(f.home(), &f.ws, true, &Fake(1999)).unwrap();
+    assert!(!recovery::dispatch(&f.host, &f.ws).unwrap());
+    assert!(tick().await.unwrap().last_turn.is_none());
+    assert!(server.requests.lock().unwrap().is_empty());
+    recovery::reconcile(f.home(), &f.ws, true, &Fake(2000)).unwrap();
+    assert!(recovery::dispatch(&f.host, &f.ws).unwrap());
+    let event = f.wakes().pop().unwrap();
+    assert!(tick().await.unwrap().last_turn.is_some());
+    assert!(f.wakes().is_empty());
+    assert!(!recovery::dispatch(&f.host, &f.ws).unwrap());
+    f.host.inbox().append(&f.ws, &[event]).unwrap();
+    assert!(tick().await.unwrap().last_turn.is_none());
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]["messages"]
+            .to_string()
+            .contains("timer_elapsed")
+    );
+}

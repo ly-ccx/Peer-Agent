@@ -189,6 +189,10 @@ impl ControlTool {
         matches!(
             self,
             Self::MatterCreate
+                | Self::WaitCreate
+                | Self::WaitList
+                | Self::WaitShow
+                | Self::WaitCancel
                 | Self::ProjectSearch
                 | Self::MatterList
                 | Self::MatterDispatch
@@ -218,11 +222,13 @@ impl ControlTool {
             | Self::WorktreeRefAdd
             | Self::WorktreeRefRm
             | Self::WorktreeCleanupPreview
-            | Self::WorktreeCleanupRun
-            | Self::WaitList
-            | Self::WaitShow
-            | Self::WaitCancel
-            | Self::WaitCreate => "Unavailable in this build.",
+            | Self::WorktreeCleanupRun => "Unavailable in this build.",
+            Self::WaitList => "List one-shot waits in this project.",
+            Self::WaitShow => "Read a wait and its current version.",
+            Self::WaitCancel => "Cancel an armed wait by ID and version.",
+            Self::WaitCreate => {
+                "Create a one-shot wait. Supply revision for a Matter, and a future RFC 3339 deadline_at for timer_once."
+            }
             Self::WorkspaceRead => "Read a file within the current workspace.",
             Self::MemoryRead => "Search memory admitted for this run.",
             Self::MemoryPropose => "Submit an external memory candidate for review.",

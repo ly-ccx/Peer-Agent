@@ -7,6 +7,22 @@ fn nonblank(value: &Value) -> bool {
     value.as_str().is_some_and(|s| !s.trim().is_empty())
 }
 
+fn matches_field(field: &Value, value: &Value) -> bool {
+    match field["type"].as_str() {
+        Some("integer") => value.as_u64().is_some_and(|n| {
+            field["minimum"].as_u64().is_none_or(|min| n >= min)
+                && field["maximum"].as_u64().is_none_or(|max| n <= max)
+        }),
+        Some("boolean") => value.is_boolean(),
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("string") => {
+            nonblank(value) && field["enum"].as_array().is_none_or(|a| a.contains(value))
+        }
+        _ => false,
+    }
+}
+
 pub fn installed() -> impl Iterator<Item = ControlTool> {
     ControlTool::ALL
         .into_iter()
@@ -117,7 +133,7 @@ impl ControlTool {
                             items.as_array().is_some_and(|a| a.iter().all(nonblank))
                         })
                 }),
-                _ => nonblank(v) && field["enum"].as_array().is_none_or(|a| a.contains(v)),
+                _ => matches_field(field, v),
             };
             if !ok {
                 return Err(bad);
@@ -210,6 +226,37 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn schema_types_are_checked_without_string_coercion() {
+        for (schema, valid, invalid) in [
+            (
+                json!({"type":"integer","minimum":1,"maximum":3}),
+                json!([1, 2, 3]),
+                json!([0, 4, -1, 1.1, "2", null]),
+            ),
+            (
+                json!({"type":"boolean"}),
+                json!([false, true]),
+                json!([0, 1, "true"]),
+            ),
+            (json!({"type":"object"}), json!([{}]), json!([[], "{}"])),
+            (json!({"type":"array"}), json!([[]]), json!([{}, "[]"])),
+            (
+                json!({"type":"string","enum":["a"," "]}),
+                json!(["a"]),
+                json!(["b", " ", 1]),
+            ),
+            (json!({}), json!([]), json!(["unknown"])),
+        ] {
+            for value in valid.as_array().unwrap() {
+                assert!(matches_field(&schema, value));
+            }
+            for value in invalid.as_array().unwrap() {
+                assert!(!matches_field(&schema, value));
+            }
+        }
+    }
+
+    #[test]
     fn matter_create_requires_nonblank_brief_fields_and_constraints() {
         let tool = ControlTool::MatterCreate;
         let mut args = json!({"operation_id":"op","brief":{"title":"Build","goal":"Compile","done_means":"Checks pass"}});
@@ -260,7 +307,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 19);
+        assert_eq!(count, 15);
         for t in installed() {
             assert!(t.mounted());
             let schema = t.orchestration_schema();

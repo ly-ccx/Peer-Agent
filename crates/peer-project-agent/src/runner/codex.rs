@@ -250,6 +250,12 @@ impl ProjectAgentRunner {
                 let kind = event["kind"].as_str().unwrap_or("event");
                 let session_id = crate::wake_envelope::wake_event_session_id(event);
                 let mut parts = vec![format!("event={kind}")];
+                if matches!(kind, "wait_fired" | "wait_expired")
+                    && let Some(id) = event["payload"]["waitId"].as_str()
+                {
+                    parts.push(format!("waitId={id}"));
+                    parts.push(format!("outcome={}", event["payload"]["outcome"]));
+                }
                 if let Some(sid) = session_id {
                     parts.push(format!("sessionId={sid}"));
                     if let Ok(report) = self.supervisor.read_report(opts.workspace_id, sid) {

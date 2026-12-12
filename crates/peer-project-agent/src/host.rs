@@ -2323,6 +2323,12 @@ impl NativeProjectHost {
         if failed.is_none() {
             events.extend(coordination_events);
         }
+        crate::orchestration::services::event_waits::recovery::recheck(
+            &self.data_home,
+            workspace_id,
+            conv_id,
+            &mut events,
+        )?;
         if events.is_empty()
             || (!matter_thread && failed.is_none() && is_routine_host_wake_wait(&events, &sessions))
         {
@@ -2510,6 +2516,14 @@ impl NativeProjectHost {
             }
             self.pump_matter(workspace_id, parent_id);
             return Ok(Some(outcome));
+        }
+        if events.iter().any(|event| event["botWaitId"].is_string()) {
+            crate::orchestration::services::event_waits::recovery::recheck(
+                &self.data_home,
+                workspace_id,
+                conv_id,
+                &mut events,
+            )?;
         }
         let finished_ms = parse_iso_ms(&now_iso()).unwrap_or(now_ms);
         self.reconcile_deliveries(workspace_id, conv_id, finished_ms, false, &[])?;
