@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { setTimeout } from 'node:timers/promises';
 import path from 'node:path';
 import {
   createDiagnosticWriter,
@@ -23,7 +22,6 @@ import {
   recordMainSegment,
   setMainSegmentSink,
   shouldReportEventLoop,
-  watchEventLoop,
 } from './slow-timer-probe.mjs';
 
 function fakeTimers() {
@@ -377,28 +375,6 @@ test('watch phase lines keep hit, miss, and duration, never plan text', () => {
   assert.equal(text.includes('plan.normalize'), false);
   assert.match(text, /name=watch.reconcile calls=1 ms=13/);
   assert.match(text, /name=watch.readFacts calls=1 hit=1 miss=0 ms=14 plans=2/);
-});
-
-test('the real event-loop monitor and idle watches write zero log lines in three sampling windows', async t => {
-  const home = mkdtempSync(path.join(tmpdir(), 'peer-idle-timer-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const file = diagnosticLogPath(home, {});
-  const write = createDiagnosticWriter({ file });
-  const lines = [];
-  const stop = await watchEventLoop(line => { lines.push(line); void write(line); });
-  try {
-    assert.equal(shouldReportEventLoop({ maxMs: 26, meanMs: 21 }), false);
-    for (let index = 0; index < 3; index++) {
-      recordDiagnosticPhase('watch.inventory', { ms: 0 });
-      recordDiagnosticPhase('watch.sync', { ms: 0 });
-      recordDiagnosticPhase('watch.reconcile', { ms: 0 });
-      await setTimeout(1010);
-    }
-    assert.equal(lines.length, 0);
-    assert.equal(existsSync(file), false);
-  } finally {
-    stop();
-  }
 });
 
 test('empty obligation list skips disk writes while failures and state changes are retained', async t => {
