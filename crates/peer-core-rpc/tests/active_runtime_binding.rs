@@ -215,7 +215,7 @@ async fn project_bot_list_and_get_return_the_live_thread_engine() {
 }
 
 #[tokio::test]
-async fn submit_input_passes_through_specific_attachment_rejection_codes_without_collapsing() {
+async fn submit_input_preserves_attachment_reasons_and_public_runtime_code() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let ws_path = dir.path().join("ws-att-rpc");
@@ -324,7 +324,7 @@ async fn submit_input_passes_through_specific_attachment_rejection_codes_without
         "{bad_bin}"
     );
 
-    // 3. Engine with cached supportsImageInput=false -> CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED
+    // 3. A cached negative capability maps to the canonical recovery code and retains the precise reason.
     let frozen = peer_runtime::manifest::FrozenRuntimeInstance {
         revision: upserted.revision,
         instance: upserted.instance,
@@ -353,8 +353,9 @@ async fn submit_input_passes_through_specific_attachment_rejection_codes_without
         .clone();
     peer_runtime::harness::record_image_input_support(&frozen, Some(true));
     assert_eq!(no_img["ok"], false, "{no_img}");
+    assert_eq!(no_img["code"], "RUNTIME_ATTACHMENT_UNSUPPORTED", "{no_img}");
     assert_eq!(
-        no_img["code"], "CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED",
+        no_img["message"], "CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED",
         "{no_img}"
     );
 
