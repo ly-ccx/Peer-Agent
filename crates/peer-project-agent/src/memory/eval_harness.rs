@@ -366,7 +366,7 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
         #[cfg(unix)]
         let initializer = fs::File::open(home.path().join("project-runtime")).unwrap();
         #[cfg(unix)]
-        initializer.try_lock().unwrap();
+        fs2::FileExt::try_lock_exclusive(&initializer).unwrap();
         assert!(
             current(),
             "a published reference must survive initializer contention"

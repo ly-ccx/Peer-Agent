@@ -21,18 +21,60 @@ struct Snapshot {
     marked: HashSet<i32>,
 }
 
+#[derive(Clone)]
+pub(super) struct Marker {
+    value: String,
+    #[cfg(target_os = "macos")]
+    prior: std::sync::Arc<HashSet<(u32, u64, u64)>>,
+}
+
+impl Marker {
+    #[cfg(target_os = "macos")]
+    fn needs_marker_scan(&self, identity: Option<(u32, u64, u64)>) -> bool {
+        identity.is_none_or(|id| !self.prior.contains(&id))
+    }
+
+    pub(super) async fn before_spawn(value: &str) -> Self {
+        Self {
+            value: format!("{CONTAINMENT_ID}={value}"),
+            #[cfg(target_os = "macos")]
+            prior: tokio::task::spawn_blocking(|| {
+                use libproc::processes::{ProcFilter, pids_by_type};
+                let owned = pids_by_type(ProcFilter::ByUID {
+                    uid: getuid().as_raw(),
+                });
+                owned
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(process_identity)
+                    .collect::<HashSet<_>>()
+            })
+            .await
+            .unwrap_or_default()
+            .into(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_identity(pid: u32) -> Option<(u32, u64, u64)> {
+    use libproc::{bsd_info::BSDInfo, proc_pid::pidinfo};
+    let info = pidinfo::<BSDInfo>(pid as i32, 1).ok()?;
+    (info.pbi_pid == pid).then_some((pid, info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
 pub(super) struct Tree {
     leader: i32,
-    marker: String,
+    marker: Marker,
     tracked: HashMap<i32, String>,
     initial_scan_failed: bool,
 }
 
 impl Tree {
-    pub(super) async fn new(leader: u32, marker: &str, deadline: Instant) -> Self {
+    pub(super) async fn new(leader: u32, marker: &Marker, deadline: Instant) -> Self {
         let mut tree = Self {
             leader: leader as i32,
-            marker: format!("{CONTAINMENT_ID}={marker}"),
+            marker: marker.clone(),
             tracked: HashMap::new(),
             initial_scan_failed: false,
         };
@@ -108,14 +150,14 @@ impl Tree {
     }
 }
 
-async fn snapshot(marker: &str, deadline: Instant) -> io::Result<Snapshot> {
+async fn snapshot(marker: &Marker, deadline: Instant) -> io::Result<Snapshot> {
     timeout_at(deadline, platform_snapshot(marker))
         .await
         .map_err(|_| io::Error::other("runtime descendant scan timed out"))?
 }
 
 #[cfg(target_os = "macos")]
-async fn platform_snapshot(marker: &str) -> io::Result<Snapshot> {
+async fn platform_snapshot(marker: &Marker) -> io::Result<Snapshot> {
     use libproc::{
         bsd_info::BSDInfo,
         proc_pid::pidinfo,
@@ -129,7 +171,15 @@ async fn platform_snapshot(marker: &str) -> io::Result<Snapshot> {
     tokio::task::spawn_blocking(move || {
         let uid = getuid().as_raw();
         let owned = pids_by_type(ProcFilter::ByUID { uid })?;
-        let ids: Vec<_> = owned.iter().copied().map(SystemPid::from_u32).collect();
+        // An identity already alive before the guardian spawned cannot be
+        // its detached descendant. Keep all ancestry and process group checks.
+        // Unknown identities and reused PIDs still require a marker scan.
+        let ids: Vec<_> = owned
+            .iter()
+            .copied()
+            .filter(|&pid| marker.needs_marker_scan(process_identity(pid)))
+            .map(SystemPid::from_u32)
+            .collect();
         let mut system = System::new();
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&ids),
@@ -155,7 +205,7 @@ async fn platform_snapshot(marker: &str) -> io::Result<Snapshot> {
                             && process
                                 .environ()
                                 .iter()
-                                .any(|entry| entry == marker.as_str())
+                                .any(|entry| entry == marker.value.as_str())
                     })
             {
                 marked.insert(pid as i32);
@@ -178,6 +228,19 @@ async fn platform_snapshot(marker: &str) -> io::Result<Snapshot> {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_prelaunch_identities_skip_the_marker_scan() {
+        let marker = Marker {
+            value: "fixture".into(),
+            prior: HashSet::from([(7, 42, 30)]).into(),
+        };
+        assert!(!marker.needs_marker_scan(Some((7, 42, 30))));
+        assert!(marker.needs_marker_scan(Some((7, 42, 31))));
+        assert!(marker.needs_marker_scan(Some((7, 43, 30))));
+        assert!(marker.needs_marker_scan(Some((8, 42, 30))));
+        assert!(marker.needs_marker_scan(None));
+    }
 
     #[tokio::test]
     async fn seatbelt_snapshot_observes_process_groups_and_containment_markers() {
@@ -208,9 +271,9 @@ mod tests {
 }
 
 #[cfg(target_os = "linux")]
-async fn platform_snapshot(marker: &str) -> io::Result<Snapshot> {
+async fn platform_snapshot(marker: &Marker) -> io::Result<Snapshot> {
     use std::{fs, io::Read, os::unix::fs::MetadataExt};
-    let marker = marker.as_bytes().to_owned();
+    let marker = marker.value.as_bytes().to_owned();
     tokio::task::spawn_blocking(move || {
         let uid = getuid().as_raw();
         let mut processes = Vec::new();

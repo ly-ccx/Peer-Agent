@@ -82,7 +82,7 @@ pub(super) struct ManagedCli {
     #[cfg(unix)]
     pid: u32,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    marker: String,
+    marker: tree::Marker,
     observation: Option<(WorkerProcesses, usize)>,
     stopped: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -358,6 +358,8 @@ impl ManagedCli {
         cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
         #[cfg(windows)]
         cmd.wrap(process_wrap::tokio::JobObject);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let marker = tree::Marker::before_spawn(&marker).await;
         let mut child = cmd.spawn()?;
         let output = BufReader::new(
             child

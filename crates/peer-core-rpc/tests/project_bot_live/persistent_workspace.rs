@@ -785,7 +785,7 @@ async fn phase1a_daemon_private_memory_with_global_rules() {
     #[cfg(unix)]
     let initializer = fs::File::open(home.path().join("project-runtime")).unwrap();
     #[cfg(unix)]
-    initializer.try_lock().unwrap();
+    fs2::FileExt::try_lock_exclusive(&initializer).unwrap();
     let summary = daemon.rpc("vault.summary", json!({})).await;
     #[cfg(unix)]
     drop(initializer);
