@@ -237,8 +237,16 @@ impl SessionSupervisor {
             )
             || plan["deliveryHandoff"]["status"] == "reconciling"
         {
-            return Err(ProjectError::code(
+            let reason = if unsettled {
+                "Worker or verifier execution has no confirmed stop or still has unresolved writes."
+            } else if plan["deliveryHandoff"]["status"] == "reconciling" {
+                "The host is still reconciling delivery."
+            } else {
+                "Cancellation or takeover has not confirmed the previous writer stopped."
+            };
+            return Err(ProjectError::new(
                 "worktree_cleanup_reconciliation_required",
+                reason,
             ));
         }
         Ok(pending || stale_scope_failure || stopped_interruption)
@@ -1177,7 +1185,7 @@ impl SessionSupervisor {
             || (preview.snapshot["decision"] == "requires_confirmation" && !force)
         {
             return Ok(
-                json!({"targets":[{"worktreeId":preview.tree_id,"status":"blocked","reasons":preview.snapshot["reasons"]}]}),
+                json!({"status":"blocked","removed":0,"targets":[{"worktreeId":preview.tree_id,"status":"blocked","reasons":preview.snapshot["reasons"]}]}),
             );
         }
         let h = self
@@ -1200,7 +1208,7 @@ impl SessionSupervisor {
         let mut cleanup = self
             .worktrees
             .plan_matter_cleanup(&h, id, Some(force), None, None)?;
-        let keep = cleanup.task_head != h.baseline_commit;
+        let keep = cleanup.has_task_commits(&h);
         if force {
             // Never invoke orphan-directory removal. Even a user-confirmed
             // discard is confined to a still-registered Git checkout.

@@ -624,6 +624,8 @@ impl SessionSupervisor {
                     ) {
                         latest["delegationOrigin"]["diffError"] = json!(reason);
                     }
+                    // Release the old epoch before the parent can queue its reply.
+                    drop(lease);
                     // matter_post already owns the one wake for this question.
                     self.write_plan(&latest)?;
                     result.status = "waiting_agent";

@@ -1666,6 +1666,13 @@ async fn decide_approval_legacy(
     {
         return Ok(ok_fail("INVALID_INPUT"));
     }
+    if direct
+        && params
+            .get("duration")
+            .is_some_and(|value| value != "once" && value != "task")
+    {
+        return Ok(ok_fail("INVALID_APPROVAL_DURATION"));
+    }
     if direct && duration == "task" {
         return Ok(ok_fail("INVALID_INPUT"));
     }

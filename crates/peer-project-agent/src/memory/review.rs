@@ -168,6 +168,10 @@ pub fn list(home: &Path, policy: &EffectiveMemoryPolicy) -> Result<Value, Projec
             let ids = r.refs.iter().map(|reference| reference.id.as_str()).collect::<Vec<_>>();
             return Some(json!({"id":r.id,"revision":r.revision,"action":p["action"],"text":ids.join(", ")}));
         }
+        if p["sourceKind"]=="topic_conflict" && !r.refs.is_empty()
+            && r.refs.iter().all(|reference| reference.scope_key == scope) {
+            return Some(json!({"id":r.id,"revision":r.revision,"action":"conflict","text":p["text"]}));
+        }
         r.preference_key.as_ref()?;
         matches!(p["sourceKind"].as_str(), Some("preference_observations" | "explicit_promotion"))
             .then(|| json!({"id":r.id,"revision":r.revision,"text":p["text"]}))
@@ -197,7 +201,10 @@ pub fn resolve(
         .payload
         .as_ref()
         .ok_or_else(|| ProjectError::code("not_eligible"))?;
-    if payload["sourceKind"] == "consolidation" {
+    if matches!(
+        payload["sourceKind"].as_str(),
+        Some("consolidation" | "topic_conflict")
+    ) {
         if r.state != CandidateState::Pending
             || params["revision"].as_u64() != Some(r.revision)
             || params["choice"] != "ignore"

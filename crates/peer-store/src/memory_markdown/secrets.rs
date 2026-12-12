@@ -71,7 +71,7 @@ pub fn redact_credential_text(raw: &str) -> String {
             (r"(?-u:\b)(?:gh[porsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35})".to_owned(), "[REDACTED]"),
             (format!(r"((?i-u:Bearer)[{WS}]+)[A-Za-z0-9._~+/=-]+"), "${1}[REDACTED_TOKEN]"),
             (format!(
-                r"((?-u:\b)(?i-u:[A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY))=)[^{WS}]+"
+                r"((?-u:\b)(?i-u:[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY))=)[^{WS}]+"
             ), "${1}[REDACTED]"),
             (r"(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?:.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|.*\z)".to_owned(), "[REDACTED]"),
         ]

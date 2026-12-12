@@ -198,6 +198,11 @@ pub(super) fn list(path: &Path, workspace: &Path, run: &RunGuard) -> Result<Valu
     let mut entries = Vec::new();
     visit_entries(path, run, |name, kind| {
         let target = path.join(&name);
+        if crate::harness::permissions::protected_runtime_path(
+            target.strip_prefix(workspace).unwrap_or(&target),
+        ) {
+            return Ok(());
+        }
         budget.path(&target)?;
         let name = name
             .into_string()
@@ -257,7 +262,15 @@ pub(super) fn files(path: &Path, run: &RunGuard, batched: bool) -> Result<Vec<Pa
             {
                 return Ok(());
             }
-            let path = dir.join(&name);
+            let entry = dir.join(&name);
+            if crate::harness::permissions::protected_runtime_path(
+                entry.strip_prefix(path).unwrap_or(&entry),
+            ) || (name.eq_ignore_ascii_case("hosts.yml")
+                && crate::harness::permissions::protected_runtime_path(&entry))
+            {
+                return Ok(());
+            }
+            let path = entry;
             budget.path(&path)?;
             if path.to_str().is_none() {
                 return Err(HostError("file_path_encoding"));

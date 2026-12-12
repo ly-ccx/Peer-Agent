@@ -62,6 +62,7 @@ pub use direct_turn::{
 };
 mod runner;
 mod tool;
+mod tool_security;
 mod user_input;
 mod verifier;
 use permission::ToolGrant;

@@ -752,3 +752,49 @@ fn health_count_includes_reviewable_candidates_beyond_the_first_page() {
     assert_eq!(result["pendingCount"], 130);
     assert_eq!(result["candidates"].as_array().unwrap().len(), 128);
 }
+
+#[test]
+fn published_proposals_supersede_only_the_matching_topic() {
+    let home = tempfile::tempdir().unwrap();
+    let path = tempfile::tempdir().unwrap();
+    migration::migrate_rc46(home.path(), &|_| Ok(())).unwrap();
+    let policy = policy::effective_memory_policy(home.path(), "lab");
+    let add = |key: &str, value: &str, text: &str| {
+        proposal::propose(
+            home.path(),
+            path.path(),
+            &policy,
+            &format!("input-{value}"),
+            text,
+            &json!({"kind":"fact","text":text,"topicKey":key,"topicValue":value}),
+        )
+        .unwrap()
+    };
+    let first = add("qa-build", "arm64", "QA build target is arm64.");
+    let color = add("qa-color", "blue", "QA color is blue.");
+    let next = add("qa-build", "x86", "QA build target is x86.");
+    assert_eq!(
+        add("qa-build", "x86", "QA build target is x86.")["noop"],
+        true
+    );
+    let active = |result: &Value| {
+        proposal::refs_current(
+            home.path(),
+            "lab",
+            path.path(),
+            &[serde_json::from_value(result["learned"].clone()).unwrap()],
+        )
+    };
+    assert!(!active(&first));
+    assert!(active(&color));
+    assert!(active(&next));
+    let narrow = "QA build target is s390.";
+    let pending = proposal::propose(home.path(),path.path(),&policy,"input-s390",narrow,
+        &json!({"kind":"fact","text":narrow,"topicKey":"qa-build","topicValue":"s390","applicability":{"paths":["src"]}})).unwrap();
+    assert_eq!(pending["state"], "pending", "{pending}");
+    assert_eq!(
+        review::list(home.path(), &policy).unwrap()["candidates"][0]["id"],
+        pending["candidateId"]
+    );
+    assert!(active(&next));
+}

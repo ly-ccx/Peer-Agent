@@ -512,7 +512,7 @@ pub(crate) fn contains_high_confidence_secret(value: &str) -> bool {
             r"(?i)(?-u:\b)(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}",
             r"|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}",
             r"|akia[a-z0-9]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,})",
-            r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
+            r"|sk-[a-z0-9_-]{20,}|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
         ))
         .expect("credential value formats")
     });
@@ -529,7 +529,8 @@ pub(crate) fn contains_high_confidence_secret(value: &str) -> bool {
         .expect("credential assignments")
     });
 
-    FORMATS.is_match(value)
+    peer_store::memory_markdown::credential_kind(value).is_some()
+        || FORMATS.is_match(value)
         || BEARER
             .captures_iter(value)
             .any(|candidate| opaque_credential(&candidate[1]))

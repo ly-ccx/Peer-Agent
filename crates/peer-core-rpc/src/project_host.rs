@@ -307,6 +307,7 @@ pub(crate) enum OrphanSignal {
 pub struct ProjectHostRuntime {
     data_home: PathBuf,
     host: Arc<NativeProjectHost>,
+    webhook_sources: Vec<peer_runtime::credentials::WebhookSource>,
     peer: RpcPeer,
     spawner: LocalBackgroundSpawner,
     model_loader: Option<ModelLoader>,
@@ -346,7 +347,12 @@ impl ProjectHostRuntime {
         peer: RpcPeer,
         spawner: LocalBackgroundSpawner,
         model_loader: Option<ModelLoader>,
+        daemon: bool,
     ) -> Result<Self, ProjectError> {
+        let webhook_sources = daemon
+            .then(|| peer_runtime::credentials::webhook_sources(&data_home))
+            .flatten()
+            .unwrap_or_default();
         let host = Arc::new(NativeProjectHost::new_for_surface(
             &data_home,
             HostSurface::Desktop,
@@ -410,6 +416,7 @@ impl ProjectHostRuntime {
             wakes: Mutex::new(WorkspaceWakes::default()),
             heartbeat_paused_inputs: Mutex::new(HashMap::new()),
             yielded_until: Mutex::new(HashMap::new()),
+            webhook_sources,
             loop_cancel: Mutex::new(None),
             interactive_catalog,
             presence: presence::Presence::new(),
@@ -1104,6 +1111,18 @@ impl ProjectHostRuntime {
         };
         if !acquired {
             return false;
+        }
+        if !self.webhook_sources.is_empty() {
+            let token = self.loop_cancel.lock().ok().and_then(|slot| slot.clone());
+            if let Some(token) = token {
+                peer_project_agent::orchestration::services::event_waits::webhook::activate(
+                    &self.host,
+                    &self.webhook_sources,
+                    workspace_id,
+                    &token,
+                )
+                .await;
+            }
         }
         self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Lease]);
         if let PendingProbe::Blocked { code } = self.host.inputs().pending_probe(workspace_id) {

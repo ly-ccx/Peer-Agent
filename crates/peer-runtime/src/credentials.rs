@@ -520,3 +520,105 @@ async fn read_bounded(
         bytes.extend_from_slice(&chunk[..read]);
     }
 }
+
+/// A daemon-only, startup snapshot. Never accept a caller-supplied file name,
+/// bind address or credential through a tool or control request.
+pub struct WebhookSource {
+    pub workspace_id: String,
+    pub source_id: String,
+    pub generation: uuid::Uuid,
+    pub port: u16,
+    pub secret: std::sync::Arc<Secret>,
+}
+
+#[cfg(unix)]
+pub fn webhook_sources(home: &Path) -> Option<Vec<WebhookSource>> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Entry {
+        workspace_id: String,
+        source_id: String,
+        generation: String,
+        port: u16,
+        secret: String,
+    }
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let dir = flags | OFlags::DIRECTORY;
+    let root = open(home, dir, Mode::empty()).ok()?;
+    let runtime = openat(root, "project-runtime", dir, Mode::empty()).ok()?;
+    let file =
+        std::fs::File::from(openat(runtime, "webhook-sources.json", flags, Mode::empty()).ok()?);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.nlink() != 1
+        || meta.mode() & 0o7777 != 0o600
+    {
+        return None;
+    }
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(65537).read_to_end(&mut raw).ok()?;
+    if raw.len() > 65536 {
+        return None;
+    }
+    let entries: Vec<Entry> = serde_json::from_slice(&raw).ok()?;
+    if entries.len() > 32 {
+        return None;
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut ports = std::collections::HashSet::new();
+    entries
+        .into_iter()
+        .map(|e| {
+            let secret = Secret::from_string(e.secret).ok()?;
+            let generation = uuid::Uuid::parse_str(&e.generation).ok()?;
+            if secret.expose().len() < 32
+                || generation.get_version_num() != 4
+                || e.port < 1024
+                || !ports.insert(e.port)
+                || !ids.insert((e.workspace_id.clone(), e.source_id.clone()))
+            {
+                return None;
+            }
+            Some(WebhookSource {
+                workspace_id: e.workspace_id,
+                source_id: e.source_id,
+                generation,
+                port: e.port,
+                secret: std::sync::Arc::new(secret),
+            })
+        })
+        .collect()
+}
+
+// A POSIX mode cannot establish a Windows ACL. Keep helper registrations
+// available but do not trust a plaintext source file without equivalent proof.
+#[cfg(not(unix))]
+pub fn webhook_sources(_: &Path) -> Option<Vec<WebhookSource>> {
+    None
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn daemon_sources_require_an_owned_private_regular_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("project-runtime");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("webhook-sources.json");
+    let load = || webhook_sources(root.path());
+    assert!(load().is_none());
+    std::fs::write(&file, "[]").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(load().is_none());
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(load().unwrap().is_empty());
+    let alias = dir.join("alias");
+    std::fs::hard_link(&file, &alias).unwrap();
+    assert!(load().is_none());
+    std::fs::remove_file(&file).unwrap();
+    symlink(&alias, &file).unwrap();
+    assert!(load().is_none());
+}

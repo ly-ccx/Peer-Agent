@@ -1047,6 +1047,14 @@ fn adr160_control_plane_real_daemon() {
     );
     assert_eq!(run(&cancel, Value::Null, 0)["data"]["replayed"], true);
     assert_eq!(run(&show, Value::Null, 0)["data"]["wait"]["version"], 2);
+    assert_eq!(
+        run(
+            "wait create --kind webhook --input -",
+            json!({"sourceId":"ci","eventType":"build","subjectId":"r24"}),
+            1
+        )["code"],
+        "SOURCE_UNAVAILABLE"
+    );
     for cmd in [
         "wait watch-pr --repo demo/core --pr 21 --events merged",
         "wait watch-run --repo demo/core --run-id 123 --attempt 1",
@@ -1409,7 +1417,7 @@ fn adr160_daemon_terminal_refusal_drift_and_branch_retention() {
     }
     let shown = run(&format!("worker show {session}"), Value::Null, 0);
     let tree = shown["data"]["worker"]["worktreeId"].as_str().unwrap();
-    let preview = || {
+    let preview = |keep: bool| {
         let r = run(
             &format!("worktree cleanup preview --worktree {tree}"),
             Value::Null,
@@ -1418,12 +1426,16 @@ fn adr160_daemon_terminal_refusal_drift_and_branch_retention() {
         let id = r["data"]["previewId"].as_str().unwrap();
         let target = &r["data"]["targets"][0];
         assert_eq!(target["decision"], "remove", "{r}");
+        assert_eq!(target["branchWillBeRetained"], keep);
+        if keep {
+            assert_eq!(target["branchReason"], "branch_has_commits");
+        }
         format!(
             "worktree cleanup run --worktree {tree} --expected-version {} --preview-id {id} --idempotency-key cleanup",
             target["version"]
         )
     };
-    let old = preview();
+    let old = preview(false);
     std::fs::write(path.join("file"), "keep on branch").unwrap();
     assert_eq!(run(&old, Value::Null, 3)["code"], "VERSION_CONFLICT");
     assert_unused_operation(&home, ws, "cleanup");
@@ -1445,7 +1457,7 @@ fn adr160_daemon_terminal_refusal_drift_and_branch_retention() {
             .unwrap()
             .success()
     );
-    let fresh = preview();
+    let fresh = preview(true);
     let removed = run(&fresh, Value::Null, 0);
     let target = &removed["data"]["targets"][0];
     assert_eq!(target["status"], "removed");
@@ -1462,4 +1474,86 @@ fn adr160_daemon_terminal_refusal_drift_and_branch_retention() {
         std::fs::read_to_string(root.join("file")).unwrap(),
         "initial"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn adr160_trusted_webhook_daemon_verifies_and_rejects_replays() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        os::unix::fs::PermissionsExt,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("data");
+    let root = dir.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let host = NativeProjectHost::new(&home, "test", None).unwrap();
+    let (entry, _) = host.bind_workspace(&root, Some("Webhook")).unwrap();
+    host.close();
+    drop(host);
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let path = home.join("project-runtime/webhook-sources.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let key = "01234567890123456789012345678901";
+    std::fs::write(&path,json!([{"workspaceId":entry.workspace_id,"sourceId":"ci","generation":uuid::Uuid::new_v4().to_string(),"port":port,"secret":key}]).to_string()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let _daemon = start_daemon(&home);
+    let create = |source: &str, exit| {
+        control(
+            &home,
+            &root,
+            "wait create --kind webhook --input -",
+            json!({"sourceId":source,"eventType":"build","subjectId":"r24"}),
+            exit,
+        )
+    };
+    assert_eq!(create("unregistered", 1)["code"], "SOURCE_UNAVAILABLE");
+    let wait = create("ci", 0);
+    assert!(!wait.to_string().contains(key));
+    let id = wait["data"]["wait"]["waitId"].as_str().unwrap();
+    let show = || {
+        control(
+            &home,
+            &root,
+            &format!("wait show wait:{id}"),
+            Value::Null,
+            0,
+        )["data"]["wait"]
+            .clone()
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let body = r#"{"eventType":"build","subjectId":"r24"}"#;
+    let input = format!("v1\nci\n{ts}\nnonce-0123456789\n{body}");
+    let output = Command::new("python3").args(["-c","import hmac,sys; print(hmac.digest(sys.argv[1].encode(),sys.argv[2].encode(),'sha256').hex())",key,&input]).output().unwrap();
+    assert!(output.status.success());
+    let sig = String::from_utf8(output.stdout).unwrap();
+    let post = |signature: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(stream,"POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Peer-Source: ci\r\nX-Peer-Timestamp: {ts}\r\nX-Peer-Nonce: nonce-0123456789\r\nX-Peer-Signature-256: sha256={signature}\r\n\r\n{body}",body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert!(post(&"0".repeat(64)).starts_with("HTTP/1.1 403"));
+    assert_eq!(show()["status"], "armed");
+    assert!(post(sig.trim()).starts_with("HTTP/1.1 204"));
+    assert_eq!(show()["status"], "fired");
+    assert!(post(sig.trim()).starts_with("HTTP/1.1 409"));
+    let wakes = peer_store::matter::MatterStore::new(&home)
+        .read(&entry.workspace_id, |read| read.unwrap().bot_wakes())
+        .unwrap();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0]["kind"], "wait_fired");
+    assert_eq!(wakes[0]["payload"]["waitId"], id, "{wakes:?}");
 }

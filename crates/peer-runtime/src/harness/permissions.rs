@@ -277,44 +277,69 @@ pub(super) fn is_env_template_name(lower_name: &str) -> bool {
     matches!(lower_name, ".env.example" | ".env.sample" | ".env.template")
 }
 
-pub(super) fn protected_runtime_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        let Component::Normal(name) = component else {
-            return false;
-        };
-        let name = name.to_string_lossy().to_ascii_lowercase();
-        if is_env_template_name(&name) {
-            return false;
-        }
-        matches!(
-            name.as_str(),
-            ".git"
-                | ".claude"
-                | ".peer-agent"
-                | ".ssh"
-                | "credentials"
-                | "credentials.json"
-                | "credentials.vault.json"
-                | ".git-credentials"
-                | ".netrc"
-                | ".aws"
-                | "id_rsa"
-        ) || name.starts_with(".env")
-            || name.starts_with("id_rsa.")
-    })
+pub(crate) fn protected_runtime_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .ends_with(".config/gh/hosts.yml")
+        || path.components().any(|component| {
+            let Component::Normal(name) = component else {
+                return false;
+            };
+            let name = name.to_string_lossy().to_ascii_lowercase();
+            if is_env_template_name(&name) {
+                return false;
+            }
+            matches!(
+                name.as_str(),
+                ".git"
+                    | ".claude"
+                    | ".peer-agent"
+                    | ".ssh"
+                    | "credentials"
+                    | "credentials.json"
+                    | "credentials.vault.json"
+                    | ".git-credentials"
+                    | ".netrc"
+                    | ".aws"
+                    | ".gnupg"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | ".docker"
+                    | ".kube"
+                    | "webhook-sources.json"
+                    | "id_rsa"
+            ) || name.starts_with(".env")
+                || name.starts_with("id_rsa.")
+        })
 }
 
-pub(super) fn command_accesses_protected_resource(command: &str) -> bool {
+pub(crate) fn command_accesses_protected_resource(command: &str) -> bool {
     if crate::manifest::contains_high_confidence_secret(command) {
         return true;
     }
     let lower = command.to_ascii_lowercase();
+    // Adjacent shell fragments may form one protected path after quote removal.
+    let joined = lower.replace(['\'', '"', '\\'], "");
+    if joined != lower && command_accesses_protected_resource(&joined) {
+        return true;
+    }
     if [
         ".ssh",
         "credentials.json",
         "credentials.vault.json",
         ".git-credentials",
         ".aws",
+        ".gnupg",
+        ".npmrc",
+        ".pypirc",
+        ".docker/",
+        ".docker\\",
+        ".kube/",
+        ".kube\\",
+        "gh/hosts.yml",
+        "gh\\hosts.yml",
+        "webhook-sources.json",
         ".peer-agent",
         ".netrc",
         "id_rsa",

@@ -4682,6 +4682,11 @@ async fn check_adr145_desktop_direct_approval(
         work["sessions"].as_array().is_some_and(Vec::is_empty),
         "{work}"
     );
+    let refused = client.call("project.bot.decideApproval",json!({
+        "workspaceId":workspace,"approvalId":approval_id,"decision":"approve","duration":"always"
+    })).await;
+    assert_eq!(refused["code"], "INVALID_APPROVAL_DURATION", "{refused}");
+    assert!(!checkout.join("direct.txt").exists());
     let receipt = client.call("project.bot.decideApproval", json!({
         "workspaceId":workspace,"approvalId":approval_id,"decision":decision,"duration":"once",
     })).await;
@@ -5258,6 +5263,8 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
 
 #[path = "project_bot_live/matter_dossier.rs"]
 mod matter_dossier;
+#[path = "project_bot_live/security.rs"]
+mod security;
 
 #[path = "project_bot_live/persistent_workspace.rs"]
 mod persistent_workspace;

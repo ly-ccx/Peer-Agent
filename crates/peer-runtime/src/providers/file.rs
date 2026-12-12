@@ -292,6 +292,11 @@ impl CapabilityProvider for FileProvider {
                 Err(error) => return Err(error.into()),
             }
         };
+        if crate::harness::permissions::protected_runtime_path(
+            path.strip_prefix(&canonical_workspace).unwrap_or(&path),
+        ) {
+            return Err(HostError("protected_tool_target_denied").into());
+        }
         if operation.write()
             && let Some(root) = &self.matter_root
             && (path.starts_with(root) || other_matter(root, &path))

@@ -3882,16 +3882,35 @@ impl ProjectAgentRunner {
             let ws = opts.workspace_id.to_owned();
             let msgs = selected.model_rows;
             let conversation = opts.conversation_id.to_owned();
-            tokio::task::spawn_blocking(move || load_bot_history(&home, &ws, &conversation, &msgs))
-                .await
-                .unwrap_or(LoadedBotHistory {
+            let workspace = opts.workspace_path.to_owned();
+            let anchors = current_input_anchors.clone();
+            tokio::task::spawn_blocking(move || {
+                if !selected.foreign_runtime {
+                    return load_bot_history(&home, &ws, &conversation, &msgs);
+                }
+                let bridge = history::bridge_peer_history(&workspace, &msgs, &anchors);
+                let live_messages: Vec<_> = bridge
+                    .into_iter()
+                    .map(|content| json!({"role":"user","content":content}))
+                    .collect();
+                LoadedBotHistory {
                     continuity_summary: None,
                     continuity_memory_free: false,
                     continuity_refs: Vec::new(),
                     compaction_epoch: 0,
-                    live_messages: Vec::new(),
-                    committed_message_ids: Vec::new(),
-                })
+                    committed_message_ids: vec![None; live_messages.len()],
+                    live_messages,
+                }
+            })
+            .await
+            .unwrap_or(LoadedBotHistory {
+                continuity_summary: None,
+                continuity_memory_free: false,
+                continuity_refs: Vec::new(),
+                compaction_epoch: 0,
+                live_messages: Vec::new(),
+                committed_message_ids: Vec::new(),
+            })
         };
 
         if let Some(history) = isolated.and_then(|context| context.public_history.as_ref()) {
@@ -5436,6 +5455,20 @@ impl ProjectAgentRunner {
                 {
                     provider_checkpoint = None;
                 }
+                // Never echo rejected credential payloads into assistant call replay.
+                let native_args = if result["status"] == "denied"
+                    && (matches!(
+                        cap_id.as_str(),
+                        "local.file.write" | "local.file.edit" | "local.shell.exec"
+                    ) || memory_secret_reason(&native_args).is_some()
+                        || peer_store::memory_markdown::redact_credential_text(&native_args)
+                            != native_args
+                        || tool_preview::redact_text(&native_args) != native_args)
+                {
+                    "{}".to_owned()
+                } else {
+                    native_args
+                };
                 let content = serde_json::to_string(&tool_output).expect("JSON tool result");
                 native_calls.push(json!({"id": native_id, "type": "function", "function": {"name": call_name, "arguments": native_args}}));
                 native_results.push(provider_checkpoint::checkpoint_result(

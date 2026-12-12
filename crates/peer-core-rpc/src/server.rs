@@ -869,6 +869,7 @@ impl CoreEngine {
                 shared_peer,
                 spawner,
                 config.model_loader.clone(),
+                daemon_meta.is_some(),
             )
             .map_err(|err| io::Error::other(err.detail))?,
         );
