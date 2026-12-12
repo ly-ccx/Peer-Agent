@@ -64,10 +64,11 @@ export interface BotChatCard {
   readonly matterRunFailure?: import('@peer-agent/protocol').MatterRunFailureReceipt;
   readonly matterCandidateReview?: import('@peer-agent/protocol').MatterCandidateReviewReceipt;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
+  readonly handoff?: import('@peer-agent/protocol').HandoffCard;
   readonly completionReview?: import('@peer-agent/protocol').SessionCompletionReview;
   readonly resolvedState?: 'open' | 'resolved';
   readonly actions?: readonly BotChatCardAction[];
-  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly conversationId?: string; readonly turnId?: string; readonly toolCallId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly errorCode?: string; readonly deadlineAt?: string };
+  readonly refs?: { readonly approvalId?: string; readonly sessionId?: string; readonly questionId?: string; readonly conversationId?: string; readonly turnId?: string; readonly toolCallId?: string; readonly capabilityId?: string; readonly decisionReason?: string; readonly errorCode?: string; readonly deadlineAt?: string };
   readonly resolution?: { readonly state: string };
   readonly recovery?: ProjectWorkRecovery;
   readonly recoveryWorkState?: ProjectWorkState;
@@ -879,6 +880,9 @@ export function readBotCards(value: unknown): BotChatCard[] {
       ...(matterCandidateReview ? { matterCandidateReview } : {}),
       ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)
         ? { matterDelivery: { matterId: readString(record.matterId), activityId: readString(record.activityId) } } : {}),
+      ...(record.handoff && typeof record.handoff === 'object' && 'title' in record.handoff
+        && typeof record.handoff.title === 'string' && 'actions' in record.handoff && Array.isArray(record.handoff.actions)
+        ? { handoff: record.handoff as import('@peer-agent/protocol').HandoffCard } : {}),
       ...(readCompletionReview(record.completionReview) ? { completionReview: readCompletionReview(record.completionReview)! } : {}),
       ...(resolved ? { resolvedState: resolved } : {}),
       ...(readRecovery(record.recovery) ? { recovery: readRecovery(record.recovery)! } : {}),
@@ -888,6 +892,7 @@ export function readBotCards(value: unknown): BotChatCard[] {
       actions: readActions(record.actions),
       ...(record.refs && typeof record.refs === 'object' ? { refs: {
         ...(readString((record.refs as Record<string, unknown>).approvalId) ? { approvalId: readString((record.refs as Record<string, unknown>).approvalId) } : {}),
+        questionId: readString((record.refs as Record<string, unknown>).questionId),
         sessionId: readString((record.refs as Record<string, unknown>).sessionId),
         conversationId: readString((record.refs as Record<string, unknown>).conversationId),
         turnId: readString((record.refs as Record<string, unknown>).turnId),

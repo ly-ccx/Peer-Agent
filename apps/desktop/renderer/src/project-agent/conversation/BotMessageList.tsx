@@ -406,7 +406,7 @@ function SystemCard({
     : [{ cardId: message.id, kind: 'system_card', content: message.content, actions: [] }];
   const retired = isRetiredRecovery(cards);
   return (
-    <div className={`bot-system${welcome ? ' bot-system-welcome' : ''}${highlighted ? ' is-anchored' : ''}`} id={`bot-msg-${message.id}`}>
+    <div className={`bot-system${message.cards.some(card => card.handoff) ? ' bot-system-handoff' : ''}${welcome ? ' bot-system-welcome' : ''}${highlighted ? ' is-anchored' : ''}`} id={`bot-msg-${message.id}`}>
       {welcome ? <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood}
         executorKind={executorKind} runtimeManifestId={runtimeManifestId} /> : null}
       <ReplyAnchors ids={referenceIds} anchors={anchors} i18n={i18n} onJump={onJump} />

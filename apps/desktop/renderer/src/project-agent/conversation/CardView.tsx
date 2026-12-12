@@ -1,3 +1,4 @@
+import { HandoffCardView } from './HandoffCardView';
 import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { ApprovalRuleLink, VaultApproval } from '../workspace/VaultApproval';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt';
@@ -190,6 +191,11 @@ function CardItem({
   const dismissal = useQuestionDismissal(question && resolved, onClosed, node =>
     node.closest('.bot-convo')?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)') ?? null);
   if (retired?.key === key && retired.source === sourceCard || question && !dismissal.present) return null;
+  if (question && (card.handoff || /^card:question:(?!reply:|objective:)[^:]+:handoff/.test(card.cardId))) {
+    if (resolved) return null;
+    return <HandoffCardView key={key} workspaceId={workspaceId} card={card} i18n={i18n} disabled={decisionDisabled}
+      onOpenWork={onOpenWork} refresh={refreshFacts} />;
+  }
   if (!projectCreation && directApproval && sourceCard.allowedDecisions && sourceCard.policyRevision != null) {
     return <VaultApproval key={JSON.stringify([workspaceId,card.cardId,card.policyRevision,card.ruleScope])} card={card} workspaceId={workspaceId} workspacePath={workspacePath} ready={actionsReady} i18n={i18n} />;
   }
@@ -368,15 +374,13 @@ function approvalActionOrder(id: string) {
 // These native answers are also routing values. Keep the submitted payload in its original language.
 const nativeAnswerLabels: Readonly<Record<string, string>> = {
   '取消这个任务': 'Cancel task', '重新安排任务': 'Reschedule task',
-  '让任务自己解决': 'Let the task resolve it', '我来处理': 'I’ll handle it',
-  '放弃这次改动': 'Discard these changes', '合回改动': 'Merge changes', '暂不合回': 'Merge later',
   '开始': 'Start', '暂不': 'Not now',
 };
 
 function actionLabel(action: BotChatCardAction, i18n: I18nRuntime, cardId: string): string {
   const text = typeof action.payload?.text === 'string' ? action.payload.text.trim() : '';
   if (text && i18n.locale === 'en-US' && action.id === 'answer'
-    && (cardId.startsWith('card:question:objective:') || /:(?:dependency|handoff(?:_conflict)?-[a-f0-9]{16})$/.test(cardId))) {
+    && (cardId.startsWith('card:question:objective:') || /:dependency$/.test(cardId))) {
     return nativeAnswerLabels[text] ?? text;
   }
   if (text) return text;

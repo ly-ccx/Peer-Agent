@@ -45,6 +45,7 @@ pub(crate) struct CleanupTarget {
 
 fn status(path: &Path, include_ignored: bool) -> Result<bool, ProjectError> {
     let mut args = vec![
+        "--no-optional-locks",
         "status",
         "--porcelain=v1",
         "--untracked-files=all",
@@ -68,7 +69,7 @@ fn absent(path: &Path) -> Result<bool, ProjectError> {
     }
 }
 
-pub(super) fn metadata_idle(path: &Path) -> Result<bool, ProjectError> {
+fn unfinished_operation(path: &Path) -> Result<Option<&'static str>, ProjectError> {
     let git_dir = git_path(path, "--absolute-git-dir")
         .ok_or_else(|| ProjectError::code("worktree_state_unavailable"))?;
     for marker in [
@@ -83,10 +84,84 @@ pub(super) fn metadata_idle(path: &Path) -> Result<bool, ProjectError> {
         "index.lock",
     ] {
         if !absent(&git_dir.join(marker))? {
-            return Ok(false);
+            return Ok(Some(marker));
         }
     }
-    Ok(true)
+    Ok(None)
+}
+
+pub(super) fn metadata_idle(path: &Path) -> Result<bool, ProjectError> {
+    Ok(unfinished_operation(path)?.is_none())
+}
+
+fn dirty_summary(path: &Path) -> Result<Option<Value>, ProjectError> {
+    let operation = unfinished_operation(path)?;
+    let raw = safe_git(
+        path,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if raw.is_empty() && operation.is_none() {
+        return Ok(None);
+    }
+    let mut modified = 0;
+    let mut untracked = 0;
+    let mut rows = raw.split_terminator('\0');
+    while let Some(row) = rows.next() {
+        if row.starts_with("?? ") {
+            untracked += 1;
+        } else {
+            modified += 1;
+            // A rename/copy has an extra NUL-delimited source path.
+            if row
+                .as_bytes()
+                .iter()
+                .take(2)
+                .any(|b| matches!(b, b'R' | b'C'))
+            {
+                rows.next();
+            }
+        }
+    }
+    Ok(Some(
+        json!({"modifiedCount":modified,"untrackedCount":untracked,"unfinishedGitOp":operation}),
+    ))
+}
+
+fn conflict_paths(path: &Path) -> Value {
+    let paths = safe_git(
+        path,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--diff-filter=U",
+            "-z",
+            "--",
+        ],
+    );
+    summarize_conflicts(paths)
+}
+
+fn summarize_conflicts(paths: Result<String, ProjectError>) -> Value {
+    match paths {
+        Ok(raw) => {
+            let paths = raw
+                .split_terminator('\0')
+                .collect::<std::collections::BTreeSet<_>>();
+            json!({"conflictFiles":paths.iter().take(20).collect::<Vec<_>>(),"conflictFilesTotal":paths.len(),"conflictFilesTruncated":paths.len()>20})
+        }
+        Err(_) => {
+            json!({"conflictFiles":null,"conflictFilesTotal":null,"conflictFilesTruncated":null,"conflictFilesUnknown":true})
+        }
+    }
 }
 
 fn clean(path: &Path, include_ignored: bool) -> Result<bool, ProjectError> {
@@ -112,6 +187,7 @@ fn stopped(reason: &'static str, detail: &str) -> HandoffOutcome {
     HandoffOutcome::Stopped {
         reason,
         detail: detail.to_owned(),
+        diagnostics: Value::Null,
     }
 }
 
@@ -221,11 +297,13 @@ impl GoalWorktreeAdapter {
                 "The target branch tip changed after binding.",
             )));
         }
-        if !clean(&handle.repository_root, false)? {
-            return Ok(Some(stopped(
-                "target_workspace_dirty",
-                "The target checkout has local changes or an unfinished Git operation.",
-            )));
+        if let Some(summary) = dirty_summary(&handle.repository_root)? {
+            return Ok(Some(HandoffOutcome::Stopped {
+                reason: "target_workspace_dirty",
+                detail: "The target checkout has local changes or an unfinished Git operation."
+                    .into(),
+                diagnostics: json!({"dirtySummary":summary}),
+            }));
         }
         Ok(None)
     }
@@ -248,7 +326,7 @@ impl GoalWorktreeAdapter {
     ) -> Result<String, ProjectError> {
         let tip = resolve_commit(&handle.repository_root, "HEAD")
             .ok_or_else(|| ProjectError::code("target_tip_changed"))?;
-        if let Some(HandoffOutcome::Stopped { reason, detail }) =
+        if let Some(HandoffOutcome::Stopped { reason, detail, .. }) =
             self.verify_target_tip(handle, &tip)?
         {
             return Err(ProjectError::new(reason, detail));
@@ -414,16 +492,25 @@ impl GoalWorktreeAdapter {
         {
             return uncertain();
         }
+        let diagnostics = conflict_paths(&handle.repository_root);
         before_abort();
         if safe_git(&handle.repository_root, &["merge", "--abort"]).is_err()
             || clean_target(handle, &intent.before) != Ok(true)
         {
-            return uncertain();
+            return HandoffOutcome::Stopped {
+                reason: "handoff_reconciliation_required",
+                detail: "The host could not verify restoration after abort.".into(),
+                diagnostics,
+            };
         }
-        stopped(
-            "merge_conflict",
-            "Git reported a conflict and the host verified that the target checkout was restored.",
-        )
+        if diagnostics["conflictFilesTotal"] == 0 {
+            return stopped("git_merge_failed", "Git did not report any unmerged files.");
+        }
+        HandoffOutcome::Stopped {
+            reason:"merge_conflict",
+            detail:"Git reported a conflict and the host verified that the target checkout was restored.".into(),
+            diagnostics,
+        }
     }
 
     pub(crate) fn observed_merge(
@@ -734,6 +821,24 @@ fn check_orphaned_worktree(handle: &WorktreeHandle, common: &Path) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_paths_are_sorted_unique_bounded_and_unavailable_is_not_empty() {
+        let raw = (0..24)
+            .rev()
+            .chain([0, 4])
+            .map(|n| format!("src/file {n:02}\0"))
+            .collect::<String>();
+        let summary = summarize_conflicts(Ok(raw));
+        assert_eq!(summary["conflictFilesTotal"], 24);
+        assert_eq!(summary["conflictFilesTruncated"], true);
+        assert_eq!(summary["conflictFiles"].as_array().unwrap().len(), 20);
+        assert_eq!(summary["conflictFiles"][0], "src/file 00");
+        assert_eq!(summary["conflictFiles"][19], "src/file 19");
+        let unknown = summarize_conflicts(Err(ProjectError::code("GIT_ERROR")));
+        assert!(unknown["conflictFiles"].is_null());
+        assert_eq!(unknown["conflictFilesUnknown"], true);
+    }
 
     #[test]
     fn adr144_abort_failure_preserves_a_real_conflict_and_task_branch() {

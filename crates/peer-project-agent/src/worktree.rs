@@ -51,6 +51,7 @@ pub enum HandoffOutcome {
     Stopped {
         reason: &'static str,
         detail: String,
+        diagnostics: Value,
     },
 }
 
@@ -1046,6 +1047,12 @@ impl GoalWorktreeAdapter {
         binding["mainTreeDirty"] = json!(dirty);
         if binding["targetBranch"].is_string() {
             let tip = json!(resolve_commit(&repo.root, "HEAD"));
+            if let (Some(base), Some(target)) = (binding["baseCommit"].as_str(), tip.as_str())
+                && base != target
+                && let Ok(common) = local_checkout_git(&repo.root, &["merge-base", base, target])
+            {
+                binding["baseDiverged"] = json!(common != base && common != target);
+            }
             binding["targetTip"] = tip.clone();
             binding["expectedTargetTip"] = tip;
         }
@@ -1321,6 +1328,7 @@ impl GoalWorktreeAdapter {
     ) -> Result<HandoffOutcome, ProjectError> {
         if handle.target_branch.is_empty() {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "target_branch_unbound",
                 detail: "a named target branch is required".to_owned(),
             });
@@ -1341,6 +1349,7 @@ impl GoalWorktreeAdapter {
         let wt_dirty = local_checkout_git(&handle.worktree_path, &["status", "--porcelain"])?;
         if !wt_dirty.is_empty() {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "worktree_dirty",
                 detail: "task worktree has uncommitted changes".to_owned(),
             });
@@ -1352,6 +1361,7 @@ impl GoalWorktreeAdapter {
         let target_dirty = local_checkout_git(&handle.repository_root, &["status", "--porcelain"])?;
         if !target_dirty.is_empty() || recovery::merge_pending(&handle.repository_root)? {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "target_workspace_dirty",
                 detail: "target workspace has uncommitted changes".to_owned(),
             });
@@ -1363,6 +1373,7 @@ impl GoalWorktreeAdapter {
         .unwrap_or_default();
         if current_branch != handle.target_branch {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "target_branch_changed",
                 detail: format!(
                     "expected branch {}, currently on {}",
@@ -1376,6 +1387,7 @@ impl GoalWorktreeAdapter {
         }
         if before != expected_tip {
             return Ok(HandoffOutcome::Stopped {
+                diagnostics: Value::Null,
                 reason: "target_tip_changed",
                 detail: "target tip no longer matches the bound target".into(),
             });
@@ -1424,8 +1436,9 @@ impl GoalWorktreeAdapter {
                     return Err(ProjectError::new("execution_outcome_unknown", err.detail));
                 }
                 Ok(HandoffOutcome::Stopped {
+                    diagnostics: Value::Null,
                     reason: "merge_conflict",
-                    detail: err.detail,
+                    detail: "Git reported a merge conflict.".into(),
                 })
             }
         }

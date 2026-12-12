@@ -6,6 +6,12 @@ const isReplyAttemptCard = (card: Readonly<Record<string, unknown>>) => card.kin
 export function mergeConversationCards(messages: readonly BotChatMessage[], cards: readonly Record<string, unknown>[]): BotChatMessage[] {
   const byId = new Map(cards.filter(card => typeof card.cardId === 'string').map(card => [card.cardId, card]));
   const attached = new Set<string>();
+  // Handoff questions are ephemeral plan projections. Retire an old version
+  // only when the host has supplied its replacement for this exact task.
+  const handoffs = new Map(cards.flatMap(card => {
+    const session = (card.refs as { sessionId?: string } | undefined)?.sessionId;
+    return card.handoff && session ? [[session, card] as const] : [];
+  }));
   const result = messages.map(message => {
     const linked = cards.filter(card => {
       const refs = card.refs as { replyMessageId?: string; turnId?: string } | undefined;
@@ -13,7 +19,12 @@ export function mergeConversationCards(messages: readonly BotChatMessage[], card
         && Boolean(message.turnId) && refs?.turnId === message.turnId
         && (!message.cards.length || message.cards.some(existing => existing.kind === card.kind));
     });
-    const combined = [...new Map([...message.cards.map(card => [card.cardId, byId.get(card.cardId) || card] as const),
+    const existing = message.cards.map(card => {
+      const current = card.handoff && card.refs?.sessionId ? handoffs.get(card.refs.sessionId) : undefined;
+      const next = current ?? byId.get(card.cardId) ?? card;
+      return [String(next.cardId), next] as const;
+    });
+    const combined = [...new Map([...existing,
       ...linked.map(card => [String(card.cardId), card] as const)]).values()];
     for (const card of combined) attached.add(String(card.cardId));
     if (JSON.stringify(combined) === JSON.stringify(message.cards)) return message;

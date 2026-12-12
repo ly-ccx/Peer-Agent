@@ -18,6 +18,7 @@ const CHANNELS = [
   'project-agent:update-profile',
   'project-agent:rebind-folder',
   'project-agent:delete',
+  'project-agent:act-handoff-card',
   'project-agent:submit-input',
   'project-agent:read-input-draft',
   'project-agent:write-input-draft',
@@ -71,6 +72,7 @@ function harness() {
       updateProfile: port('update-profile'),
       rebindFolder: port('rebind-folder'),
       deleteBot: port('delete'),
+      actHandoffCard: port('act-handoff-card'),
       submitInput: port('submit-input'),
       readInputDraft: port('read-input-draft'),
       writeInputDraft: port('write-input-draft'),
@@ -137,6 +139,7 @@ test('每个通道把载荷交给应用服务，创建和改档案带上发送�
   assert.deepEqual(calls.find(row => row[0] === 'update-profile'), ['update-profile', { channel: 'project-agent:update-profile' }, sender]);
   assert.deepEqual(calls.find(row => row[0] === 'rebind-folder'), ['rebind-folder', { channel: 'project-agent:rebind-folder' }, sender]);
   assert.ok(calls.some(row => row[0] === 'list' && row[1].channel === 'project-agent:list'));
+  assert.equal(calls.some((call) => call[0] === 'act-handoff-card'), true);
   assert.equal(calls.some((call) => call[0] === 'submit-input'), true);
   assert.equal(calls.some((call) => call[0] === 'decide-approval'), true);
   assert.deepEqual(calls.at(-1), ['diagnostics', { channel: 'project-agent:diagnostics' }, sender]);

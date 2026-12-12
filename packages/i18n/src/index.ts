@@ -370,6 +370,35 @@ export type TranslationKey =
   | 'projectAgent.chat.empty'
   | 'projectAgent.chat.loading'
   | 'projectAgent.chat.loadFailed'
+  | 'projectAgent.handoff.ready'
+  | 'projectAgent.handoff.paused'
+  | 'projectAgent.handoff.conflict'
+  | 'projectAgent.handoff.target'
+  | 'projectAgent.handoff.base'
+  | 'projectAgent.handoff.unknownTarget'
+  | 'projectAgent.handoff.merge_now'
+  | 'projectAgent.handoff.defer'
+  | 'projectAgent.handoff.later'
+  | 'projectAgent.handoff.recheck_target'
+  | 'projectAgent.handoff.resolve_conflict_in_task'
+  | 'projectAgent.handoff.handle_manually'
+  | 'projectAgent.handoff.discard_changes'
+  | 'projectAgent.handoff.confirm'
+  | 'projectAgent.handoff.discard'
+  | 'projectAgent.handoff.view'
+  | 'projectAgent.handoff.dirty'
+  | 'projectAgent.handoff.counts'
+  | 'projectAgent.handoff.operation'
+  | 'projectAgent.handoff.both'
+  | 'projectAgent.handoff.files'
+  | 'projectAgent.handoff.unknownFiles'
+  | 'projectAgent.handoff.more'
+  | 'projectAgent.handoff.changed'
+  | 'projectAgent.handoff.worktree'
+  | 'projectAgent.handoff.evidence'
+  | 'projectAgent.handoff.failed'
+  | 'projectAgent.handoff.unknown'
+  | 'projectAgent.handoff.unavailable'
   | 'projectAgent.chat.cardsUnavailable'
   | 'projectAgent.chat.recoveryDiagnostics'
   | 'projectAgent.chat.recoveryBlocked'
@@ -2697,6 +2726,35 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.empty': '还没有对话。说一句，机器人会接着做。',
     'projectAgent.chat.loading': '正在读取对话',
     'projectAgent.chat.loadFailed': '对话没有加载出来',
+    'projectAgent.handoff.ready': '待合回改动',
+    'projectAgent.handoff.paused': '合回已暂停',
+    'projectAgent.handoff.conflict': '存在合并冲突',
+    'projectAgent.handoff.target': '目标分支',
+    'projectAgent.handoff.base': '任务基线',
+    'projectAgent.handoff.unknownTarget': '未确认目标分支',
+    'projectAgent.handoff.merge_now': '合回改动',
+    'projectAgent.handoff.defer': '暂不合回',
+    'projectAgent.handoff.later': '稍后处理',
+    'projectAgent.handoff.recheck_target': '重新检查',
+    'projectAgent.handoff.resolve_conflict_in_task': '让任务解决冲突',
+    'projectAgent.handoff.handle_manually': '我自己处理',
+    'projectAgent.handoff.discard_changes': '放弃这次改动',
+    'projectAgent.handoff.confirm': '确认放弃未合回改动？',
+    'projectAgent.handoff.discard': '确认放弃',
+    'projectAgent.handoff.view': '查看任务',
+    'projectAgent.handoff.dirty': '目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。',
+    'projectAgent.handoff.counts': '目标工作区有未提交改动（{modified} 处修改、{untracked} 个未跟踪文件），尚未开始合并。',
+    'projectAgent.handoff.operation': '目标工作区有未完成的 Git 操作（{operation}），尚未开始合并。',
+    'projectAgent.handoff.both': '目标工作区有 {modified} 处修改、{untracked} 个未跟踪文件和未完成的 Git 操作（{operation}），尚未开始合并。',
+    'projectAgent.handoff.files': '以下文件存在合并冲突，目标工作区已恢复。',
+    'projectAgent.handoff.unknownFiles': '目标工作区已恢复，暂时无法获取冲突文件列表。',
+    'projectAgent.handoff.more': '+{count} 个文件',
+    'projectAgent.handoff.changed': '目标分支或提交已变化，请核对原目标后重新检查。',
+    'projectAgent.handoff.worktree': '任务工作树有未提交改动或未完成的 Git 操作。',
+    'projectAgent.handoff.evidence': '缺少候选提交的核验证据，暂时无法合回。',
+    'projectAgent.handoff.failed': 'Git 合并失败，请核对目标分支和任务状态。',
+    'projectAgent.handoff.unknown': '暂时无法合回，请查看任务详情。',
+    'projectAgent.handoff.unavailable': '卡片状态已变化或操作不可用，请刷新后重试。',
     'projectAgent.chat.cardsUnavailable': '任务状态暂不可用，已有对话仍可阅读。',
     'projectAgent.chat.recoveryDiagnostics': '诊断详情',
     'projectAgent.chat.recoveryBlocked': '机器人恢复受阻，暂未开始回复；已接收的消息会保留。',
@@ -4735,6 +4793,35 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.empty': 'No messages yet. Say something and the bot will continue.',
     'projectAgent.chat.loading': 'Reading the conversation',
     'projectAgent.chat.loadFailed': 'The conversation did not load',
+    'projectAgent.handoff.ready': 'Ready to merge',
+    'projectAgent.handoff.paused': 'Merge paused',
+    'projectAgent.handoff.conflict': 'Merge conflict',
+    'projectAgent.handoff.target': 'Target branch',
+    'projectAgent.handoff.base': 'Task baseline',
+    'projectAgent.handoff.unknownTarget': 'Unconfirmed target branch',
+    'projectAgent.handoff.merge_now': 'Merge changes',
+    'projectAgent.handoff.defer': 'Defer merge',
+    'projectAgent.handoff.later': 'Handle later',
+    'projectAgent.handoff.recheck_target': 'Recheck',
+    'projectAgent.handoff.resolve_conflict_in_task': 'Let the task resolve conflicts',
+    'projectAgent.handoff.handle_manually': 'I’ll handle it',
+    'projectAgent.handoff.discard_changes': 'Discard changes',
+    'projectAgent.handoff.confirm': 'Discard unmerged changes?',
+    'projectAgent.handoff.discard': 'Confirm discard',
+    'projectAgent.handoff.view': 'View task',
+    'projectAgent.handoff.dirty': 'The target checkout has local changes or an unfinished Git operation. The merge has not started.',
+    'projectAgent.handoff.counts': 'The target checkout has local changes ({modified} modified, {untracked} untracked). The merge has not started.',
+    'projectAgent.handoff.operation': 'An unfinished Git operation ({operation}) prevented the merge from starting.',
+    'projectAgent.handoff.both': 'The target has {modified} modified files, {untracked} untracked files and an unfinished Git operation ({operation}). The merge has not started.',
+    'projectAgent.handoff.files': 'These files conflict. The target checkout has been restored.',
+    'projectAgent.handoff.unknownFiles': 'The target checkout has been restored. The list of conflicting files is unavailable.',
+    'projectAgent.handoff.more': '+{count} more files',
+    'projectAgent.handoff.changed': 'The target branch or commit changed. Verify the original target and recheck.',
+    'projectAgent.handoff.worktree': 'The task worktree has local changes or an unfinished Git operation.',
+    'projectAgent.handoff.evidence': 'Review evidence for the candidate commit is missing.',
+    'projectAgent.handoff.failed': 'Git could not merge the changes. Check the target branch and task status.',
+    'projectAgent.handoff.unknown': 'Merge paused. Check the task details.',
+    'projectAgent.handoff.unavailable': 'The card has changed or the action is unavailable. Refresh and try again.',
     'projectAgent.chat.cardsUnavailable': 'Task status is unavailable. Your conversation is still readable.',
     'projectAgent.chat.recoveryDiagnostics': 'Diagnostic details',
     'projectAgent.chat.recoveryBlocked': 'Bot recovery is blocked; no reply has started. Received messages are preserved.',

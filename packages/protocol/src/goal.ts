@@ -1,3 +1,4 @@
+import { handoffReason, handoffTarget, type HandoffSnapshot } from './handoff-card.ts';
 /**
  * Goal 模式协议类型 —— 见 Goal 模式设计。
  *
@@ -51,7 +52,7 @@ export type GoalExecutionIsolation = 'none' | 'worktree';
  * 有代码副作用的 Goal 才建立的交付绑定。
  * 入口/上下文仓库 ≠ 交付仓库；知识仓分支不能推断代码仓目标分支。
  */
-export interface GoalDeliveryBinding {
+export interface GoalDeliveryBinding extends HandoffSnapshot {
   readonly repoId: string;
   readonly targetWorkspacePath?: string;
   readonly targetBranch: string;
@@ -130,33 +131,20 @@ function handoffTargetLabel(handoff: GoalDeliveryHandoff): string | undefined {
   return undefined;
 }
 
-function compactBranchName(value: string | null | undefined): string | undefined {
-  const branch = typeof value === 'string' ? value.trim() : '';
-  if (!branch) return undefined;
-  return branch.replace(/^PeerAgent\//, '') || branch;
-}
-
-function compactHandoffBranch(handoff: GoalDeliveryHandoff): string | undefined {
-  return compactBranchName(handoff.targetBranch);
-}
-
-function handoffStoppedReasonLabel(
-  reason: string | undefined,
-  locale: 'zh' | 'en',
-  branch?: string,
-): string {
-  const dest = branch || (locale === 'zh' ? '源头' : 'the source line');
+function handoffStoppedReasonLabel(reason: string | undefined, locale: 'zh' | 'en', branch?: string): string {
+  const dest = branch || (locale === 'zh' ? '未确认目标分支' : 'unconfirmed target branch');
+  const label = (cn: string, en: string) => locale === 'zh' ? `${dest}：${cn}` : `${dest}: ${en}`;
+  switch (handoffReason(reason)) {
+    case 'dirty': return label('目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。', 'Local changes or an unfinished Git operation prevented the merge from starting.');
+    case 'changed': return label('目标分支或提交已变化。', 'The target branch or commit changed.');
+    case 'conflict': return label('存在合并冲突。', 'Merge conflicts detected.');
+    case 'worktree': return label('任务工作树有未提交改动或未完成的 Git 操作。', 'The task worktree is not clean.');
+    case 'evidence': return label('缺少候选提交的核验证据。', 'Candidate review evidence is missing.');
+    case 'failed': return label('Git 合并失败。', 'Git merge failed.');
+    case 'ready': return label('待合回改动', 'Ready to merge');
+  }
   switch (reason) {
-    case 'target_branch_moved':
-      return locale === 'zh' ? `${dest} 已更新` : 'target branch moved';
-    case 'same_target_busy':
-      return locale === 'zh' ? `同一目标正在合进 ${dest}` : 'same target is merging';
-    case 'merge_conflict':
-      return locale === 'zh' ? `合并进 ${dest} 时发生冲突` : 'merge into source conflicted';
-    case 'target_checkout_dirty':
-      return locale === 'zh'
-        ? `你正在 ${dest} 上改别的东西，还没提交。没法把这条任务合进去。`
-        : `You still have uncommitted work on ${dest}, so this task cannot merge in.`;
+    case 'same_target_busy': return label('目标分支正在合并。', 'A merge is in progress.');
     case 'git_timeout':
       return locale === 'zh' ? `合并进 ${dest} 超时，可重试` : 'merge timed out; retry available';
     case 'git_lock':
@@ -174,7 +162,7 @@ function handoffStoppedReasonLabel(
         ? '找不到这条任务的隔离现场，没法合并。'
         : 'the isolated worktree is missing, so this cannot merge';
     default:
-      return locale === 'zh' ? `合不进 ${dest}` : `cannot merge into ${dest}`;
+      return label('合回已暂停。', 'Merge paused.') + (reason ? ` (${reason})` : '');
   }
 }
 
@@ -202,24 +190,23 @@ export function formatGoalDeliveryHandoff(
   if (!hasDeliveryLine(input)) return undefined;
   const handoff = input.deliveryHandoff;
   if (!handoff?.status || handoff.status === 'idle') return undefined;
-  const target = handoffTargetLabel(handoff);
-  const branch = compactHandoffBranch(handoff)
-    ?? compactBranchName(input.deliveryBinding?.targetBranch);
+  const branch = handoffTarget(handoff, input.deliveryBinding);
+  const target = handoffTargetLabel({ ...handoff, targetBranch: branch });
   if (handoff.status === 'delivering') {
     return locale === 'zh'
-      ? (branch ? `正在合进 ${branch}` : '正在合进源头')
-      : (branch ? `merging into ${branch}` : 'merging into source');
+      ? (branch ? `正在合回至${branch}` : '正在合回（未确认目标分支）')
+      : (branch ? `merging into ${branch}` : 'merging (unconfirmed target branch)');
   }
   if (handoff.status === 'delivered') {
     // ADR 68：direct 交付没有「合」的动作，用词区分，避免暗示存在合并。
     if (handoff.deliveryMode === 'direct') {
       return target
         ? (locale === 'zh' ? `已随 ${target} 交付` : `delivered with ${target}`)
-        : (locale === 'zh' ? '已随源头交付' : 'delivered with source');
+        : (locale === 'zh' ? '已交付（未确认目标分支）' : 'delivered (unconfirmed target branch)');
     }
     return target
       ? (locale === 'zh' ? `已合进 ${target}` : `merged into ${target}`)
-      : (locale === 'zh' ? '已合进源头' : 'merged into source');
+      : (locale === 'zh' ? '已合回（未确认目标分支）' : 'merged (unconfirmed target branch)');
   }
   if (handoff.status === 'stopped') {
     if (
@@ -233,7 +220,7 @@ export function formatGoalDeliveryHandoff(
   return undefined;
 }
 
-/** 灯条用的短合回状态：合不进 / 还没归档 / 已归档到源头。 */
+/** 灯条用的短合回状态：合不进 / 还没归档 / 已归档到目标分支。 */
 export function formatGoalDeliveryHandoffLamp(
   input: {
     readonly deliveryHandoff?: GoalDeliveryHandoff | null;
@@ -245,9 +232,8 @@ export function formatGoalDeliveryHandoffLamp(
 ): string | undefined {
   const locale = options?.locale === 'en' ? 'en' : 'zh';
   if (!hasDeliveryLine(input)) return undefined;
-  const dest = compactBranchName(input.deliveryHandoff?.targetBranch)
-    ?? compactBranchName(input.deliveryBinding?.targetBranch)
-    ?? (locale === 'zh' ? '源头' : 'source');
+  const dest = handoffTarget(input.deliveryHandoff, input.deliveryBinding)
+    ?? (locale === 'zh' ? '未确认目标分支' : 'unconfirmed target branch');
   const handoff = input.deliveryHandoff;
   if (!handoff?.status || handoff.status === 'idle') {
     // ADR 68：非隔离计划（无交付线语义）不显示「还没进」——它的完成即交付，没有待合回的工作。
@@ -255,18 +241,18 @@ export function formatGoalDeliveryHandoffLamp(
     const directCandidate = !isolated && input.status === 'completed';
     if (directCandidate) return undefined;
     if (input.status === 'completed') {
-      return locale === 'zh' ? `还没进 ${dest}` : `not on ${dest}`;
+      return locale === 'zh' ? `尚未合回至${dest}` : `not on ${dest}`;
     }
     return undefined;
   }
   if (handoff.status === 'delivering') {
-    return locale === 'zh' ? `正在合进 ${dest}` : `merging into ${dest}`;
+    return locale === 'zh' ? `正在合回至${dest}` : `merging into ${dest}`;
   }
   if (handoff.status === 'delivered') {
     if (handoff.deliveryMode === 'direct') {
       return locale === 'zh' ? `已随 ${dest} 交付` : `delivered with ${dest}`;
     }
-    return locale === 'zh' ? `已归档到 ${dest}` : `archived to ${dest}`;
+    return locale === 'zh' ? `已归档到${dest}` : `archived to ${dest}`;
   }
   if (handoff.status === 'stopped') {
     if (
@@ -274,11 +260,11 @@ export function formatGoalDeliveryHandoffLamp(
       && !isQualityReviewBlockingMerge(input)
     ) {
       if (input.status === 'completed') {
-        return locale === 'zh' ? `还没进 ${dest}` : `not on ${dest}`;
+        return locale === 'zh' ? `尚未合回至${dest}` : `not on ${dest}`;
       }
       return undefined;
     }
-    return locale === 'zh' ? `合不进 ${dest}` : `blocked from ${dest}`;
+    return handoffStoppedReasonLabel(handoff.stoppedReason, locale, dest);
   }
   return undefined;
 }
@@ -572,7 +558,7 @@ export type GoalDeliveryHandoffStatus = 'idle' | 'delivering' | 'delivered' | 's
  */
 export type GoalDeliveryMode = 'merge' | 'direct';
 
-export interface GoalDeliveryHandoff {
+export interface GoalDeliveryHandoff extends HandoffSnapshot {
   readonly status: GoalDeliveryHandoffStatus;
   /** 交付模式；缺省 'merge'。 */
   readonly deliveryMode?: GoalDeliveryMode;

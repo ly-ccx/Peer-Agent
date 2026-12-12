@@ -180,7 +180,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '正在合进 0.0.4',
+    '正在合回至PeerAgent/0.0.4',
   );
   assert.equal(
     formatGoalDeliveryHandoff({
@@ -216,7 +216,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '0.0.4 已更新',
+    'PeerAgent/0.0.4：目标分支或提交已变化。',
   );
   assert.equal(
     formatGoalDeliveryHandoff({
@@ -228,7 +228,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '你正在 0.0.4 上改别的东西，还没提交。没法把这条任务合进去。',
+    'PeerAgent/0.0.4：目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。',
   );
   assert.equal(
     formatGoalDeliveryHandoffLamp({
@@ -240,7 +240,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '合不进 0.0.4',
+    'PeerAgent/0.0.4：目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。',
   );
   assert.equal(
     formatGoalDeliveryHandoffLamp({
@@ -252,7 +252,7 @@ test('formatGoalDeliveryHandoff 有交付线即可展示合回状态，不必先
         updatedAt: '2026-08-14T01:01:00.000Z',
       },
     }),
-    '还没进 0.0.4',
+    '尚未合回至PeerAgent/0.0.4',
   );
   assert.equal(
     formatGoalDeliveryHandoff({
@@ -341,7 +341,7 @@ test('ADR 68：direct 交付的灯条与标签用交付语义，不出现「还�
       status: 'completed',
       deliveryBinding: { ...binding, executionIsolation: 'worktree' },
     }),
-    '还没进 0.0.9',
+    '尚未合回至0.0.9',
   );
 
   // merge 模式 delivered（缺省 deliveryMode）：灯条说「已归档到」。
@@ -354,7 +354,7 @@ test('ADR 68：direct 交付的灯条与标签用交付语义，不出现「还�
         updatedAt: '2026-08-26T07:00:00.000Z',
       },
     }),
-    '已归档到 0.0.9',
+    '已归档到0.0.9',
   );
 });
 
@@ -403,6 +403,27 @@ test('isQualityReviewBlockingMerge ignores stale quality_review_pending after re
       qualityReview: { status: 'passed' },
       deliveryHandoff: pendingHandoff,
     }),
-    '还没进 0.0.4',
+    '尚未合回至PeerAgent/0.0.4',
   );
+});
+
+test('handoff reasons, legacy target fallback and actions agree with native and desktop projection', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { handoffReason, handoffActions } = await import('./handoff-card.ts');
+  const fixtures = JSON.parse(readFileSync(new URL('../test-fixtures/handoff-reasons.json', import.meta.url), 'utf8'));
+  for (const [stoppedReason, category, label, action] of fixtures) {
+    const deliveryBinding: GoalDeliveryBinding = { executionIsolation: 'worktree', repoId: 'r',
+      targetBranch: 'PeerAgent/settings', targetBranchSource: 'workspace_head', boundAt: 't' };
+    const deliveryHandoff = { status: 'stopped' as const, stoppedReason, updatedAt: 't' };
+    assert.equal(handoffReason(stoppedReason), category);
+    assert.equal(handoffActions('stopped', stoppedReason)[0], action);
+    for (const format of [formatGoalDeliveryHandoff, formatGoalDeliveryHandoffLamp]) {
+      const result = format({ deliveryBinding, deliveryHandoff })!;
+      assert.ok(result.includes(label) && result.includes('PeerAgent/settings'), result);
+      assert.match(format({ deliveryBinding, deliveryHandoff: { ...deliveryHandoff, targetBranch: 'attempt' } })!, /attempt/);
+      const unknown = { deliveryBinding: { ...deliveryBinding, targetBranch: '' }, deliveryHandoff };
+      assert.match(format(unknown)!, /未确认目标分支/);
+      assert.match(format(unknown, { locale: 'en' })!, /unconfirmed target branch/);
+    }
+  }
 });

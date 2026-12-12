@@ -802,7 +802,40 @@ fn submit_input_error_code(code: &'static str) -> &'static str {
     }
 }
 
+pub fn handle_handoff_card(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let Ok(request) =
+        serde_json::from_value::<peer_project_agent::acceptance::HandoffCardRequest>(params)
+    else {
+        return Ok(
+            json!({"ok":false,"handled":false,"status":"rejected","reason":"INVALID_INPUT"}),
+        );
+    };
+    if !is_valid_workspace_id(&request.workspace_id) || !is_valid_workspace_id(&request.session_id)
+    {
+        return Ok(
+            json!({"ok":false,"handled":false,"status":"rejected","reason":"INVALID_INPUT"}),
+        );
+    }
+    let result = ctx.project_host.host().act_handoff_card(&request);
+    if result["status"] == "repairing" && result["replayed"] != true {
+        ctx.project_host
+            .spawn_worker_session(&request.workspace_id, &request.session_id);
+    }
+    ctx.project_host
+        .emit_conversation_changed(&request.workspace_id, None);
+    ctx.project_host.emit_changed(vec![request.workspace_id]);
+    Ok(result)
+}
+
 pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    if params["answerTo"]
+        .as_str()
+        .is_some_and(peer_project_agent::input_queue::is_handoff_answer)
+    {
+        return Ok(
+            json!({"ok":false,"handled":false,"status":"rejected","reason":"HANDOFF_ACTION_REQUIRED","code":"HANDOFF_ACTION_REQUIRED"}),
+        );
+    }
     let workspace_id = params
         .get("workspaceId")
         .and_then(Value::as_str)
@@ -1058,47 +1091,14 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
 
     let answer_str = answer_to.as_deref().unwrap_or("");
     let sid = session_id_from_answer(answer_str);
-    let handoff = if !answer_str.is_empty() && !sid.is_empty() {
-        host.handle_handoff_answer(workspace_id, sid, answer_str, &input.text)
-            .ok()
-    } else {
-        None
-    };
-
     let mut delivery = "queued";
-    let handoff_handled = handoff
-        .as_ref()
-        .is_some_and(|h| h["handled"].as_bool() == Some(true));
-    if let Some(err_str) = handoff
-        .as_ref()
-        .and_then(|h| h["error"].as_str())
-        .filter(|s| !s.is_empty())
+    if ctx.project_host.is_enabled()
+        && (host.holds_lease(workspace_id)
+            || (!ctx.project_host.is_yield_cooled_down(workspace_id)
+                && host.leases_status_readonly(workspace_id).is_none()))
     {
-        ctx.project_host
-            .emit_conversation_changed(workspace_id, None);
-        ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
-        return Ok(json!({
-            "ok": false,
-            "code": "HANDOFF_FAILED",
-            "input": input,
-            "message": format!("未能清理任务工作区，改动仍已保留，请重试 ({err_str})。"),
-        }));
-    }
-
-    if ctx.project_host.is_enabled() && host.holds_lease(workspace_id) {
-        if handoff_handled && handoff.as_ref().is_some_and(|h| h["repairing"] == true) {
-            ctx.project_host.spawn_worker_session(workspace_id, sid);
-        }
         ctx.project_host.wake_workspace_for_user_input(workspace_id);
-    } else if ctx.project_host.is_enabled()
-        && !ctx.project_host.is_yield_cooled_down(workspace_id)
-        && host.leases_status_readonly(workspace_id).is_none()
-    {
-        if handoff_handled && handoff.as_ref().is_some_and(|h| h["repairing"] == true) {
-            ctx.project_host.spawn_worker_session(workspace_id, sid);
-        }
-        ctx.project_host.wake_workspace_for_user_input(workspace_id);
-    } else if !handoff_handled && !answer_str.is_empty() && !sid.is_empty() {
+    } else if !answer_str.is_empty() && !sid.is_empty() {
         match host.deliver_offline_answer(workspace_id, sid, &input.text) {
             Ok(res) if res["error"] == "workspace_mismatch" => {
                 return Ok(json!({

@@ -1128,6 +1128,7 @@ export interface BootstrapPreloadApi {
   readonly projectAgentWriteInputDraft: (params: import('@peer-agent/protocol').ProjectInputDraftWriteRequest) => Promise<import('@peer-agent/protocol').ProjectInputDraftWriteResult>;
   readonly projectMatter: import('@peer-agent/protocol').ProjectMatterRpc;
   readonly onProjectMatterChanged: (listener: (event: import('@peer-agent/protocol').MatterChanged) => void) => () => void;
+  readonly projectAgentActHandoffCard: (params: import('@peer-agent/protocol').HandoffCardRequest) => Promise<import('@peer-agent/protocol').HandoffCardResult>;
   readonly projectAgentSubmitInput: (params: {
     runtimeOverride?: import('@peer-agent/protocol').RuntimeBinding;
     workspaceId: string;

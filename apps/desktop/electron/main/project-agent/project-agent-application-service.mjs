@@ -434,6 +434,13 @@ export function createProjectAgentApplicationService({
     return classicCoreBridge.projectMatter(payload);
   }
 
+  async function actHandoffCard(payload) {
+    if (!open() || !rustBotHostActive()) {
+      return { ok: false, handled: false, status: 'rejected', reason: 'peer_core_not_ready' };
+    }
+    return classicCoreBridge.projectBotActHandoffCard(payload);
+  }
+
   async function submitInput(payload = {}) {
     if (!open()) return disabled();
     if (!rustBotHostActive()) return { ok: false, code: 'peer_core_not_ready' };
@@ -997,6 +1004,7 @@ export function createProjectAgentApplicationService({
     updateProfile,
     rebindFolder,
     deleteBot,
+    actHandoffCard,
     submitInput,
     readInputDraft: payload => draftRequest(payload, 'read'),
     writeInputDraft: payload => draftRequest(payload, 'write'),

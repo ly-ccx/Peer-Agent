@@ -5551,3 +5551,6 @@ async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
     assert_eq!(worker["generation"], receipt["generation"]);
     client.shutdown(handle).await;
 }
+
+#[path = "project_bot_live/handoff_card.rs"]
+mod handoff_card;
