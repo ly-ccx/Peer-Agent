@@ -55,7 +55,8 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
     if (width === 292) await resizer.dblclick();
     else {
       await resizer.focus();
-      await resizer.press(width === 240 ? 'Home' : 'End');
+      await resizer.press(width === 360 ? 'End' : 'Home');
+      if (width === 248) await resizer.press('ArrowRight');
     }
     await page.waitForFunction(expected => (
       Math.round(document.querySelector('.bot-column')?.getBoundingClientRect().width) === expected
@@ -277,7 +278,7 @@ export async function checkBotShellUpdater({ page, app, emitUpdaterEvent, until,
     await footer.getByRole('button', { name: settingsLabel, exact: true }).waitFor();
     for (const theme of ['light', 'dark']) {
       await setBotTheme(page, theme);
-      for (const width of [240, 292, 360]) {
+      for (const width of [240, 248, 292, 360]) {
         await resize(width);
         await emitUpdaterEvent(idleEvent);
         await upgrade.waitFor({ state: 'detached' });

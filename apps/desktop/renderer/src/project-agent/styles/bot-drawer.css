@@ -623,7 +623,8 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 
 .bot-memory-setting-row > div { min-width: 0; }
 .bot-memory-setting-row .bot-drawer-note { margin: 0; font-size: var(--ui-font-meta); }
-.bot-drawer-body .bot-memory-policy .bot-memory-setting-row .peer-switch { flex: 0 0 auto; min-height: 24px; }
+.bot-drawer-body .bot-memory-setting-row .peer-switch { flex: 0 0 auto; }
+.bot-drawer-body .bot-memory-policy .bot-memory-setting-row .peer-switch { min-height: 24px; }
 @media (forced-colors: active) {
   .bot-drawer-body .bot-memory-setting-row .peer-switch[data-state] .peer-switch-thumb {
     forced-color-adjust: none;
