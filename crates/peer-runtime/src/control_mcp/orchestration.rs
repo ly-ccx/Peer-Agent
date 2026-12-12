@@ -95,7 +95,7 @@ impl ControlTool {
                 }
                 "once" => json!({"type":"boolean"}),
                 "filter_json" | "runtime_spec" => json!({"type":"object"}),
-                "questions" => json!({"type":"array","items":{"type":"object"}}),
+                "questions" => super::gates::questions_schema(),
                 _ => json!({"type":"string","minLength":1}),
             }
         }
@@ -123,6 +123,10 @@ impl ControlTool {
                 "operation_id" => v.as_str().is_some_and(valid_operation),
                 "limit" => v.as_u64().is_some_and(|n| (1..=100).contains(&n)),
                 "eta_ms" => v.is_u64(),
+                "revision" if self == Self::MatterAsk => v.as_u64().is_some_and(|r| r > 0),
+                "questions" => v
+                    .as_array()
+                    .is_some_and(|q| (1..=8).contains(&q.len()) && q.iter().all(Value::is_object)),
                 "brief" => v.as_object().is_some_and(|b| {
                     b.keys().all(|k| {
                         matches!(k.as_str(), "title" | "goal" | "constraints" | "done_means")
@@ -307,8 +311,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 1);
-        assert!(!ControlTool::MatterAsk.mounted());
+        assert_eq!(count, 0);
+        assert!(ControlTool::MatterAsk.mounted());
         for t in installed() {
             assert!(t.mounted());
             let schema = t.orchestration_schema();

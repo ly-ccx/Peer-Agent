@@ -1,3 +1,5 @@
+import { MatterWaitLinks } from './MatterWaitLinks';
+import { DecisionGateView, MatterAttentionStrip } from './DecisionGateCard';
 import { MatterEvidence, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
 import { filterHumanTimelineEvidenceRefs } from './timelineEvidence';
 import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards';
@@ -96,12 +98,21 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const decisionCard = useRef<HTMLDivElement>(null);
   const focusedRequest = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
+    const gate = matter?.openGate;
+    if (!hidden && focusDecision && gate && focusedRequest.current !== gate.gateId) {
+      const title = scroll.current?.querySelector<HTMLElement>('.decision-gate-question h3');
+      if (title) {
+        focusedRequest.current = gate.gateId;
+        title.scrollIntoView({ block: 'nearest' });
+        title.focus({ preventScroll: true });
+      }
+    }
     if (!hidden && focusDecision && decision && decisionCard.current && focusedRequest.current === undefined) {
       focusedRequest.current = decision.requestId;
       decisionCard.current?.scrollIntoView({ block: 'nearest' });
       decisionCard.current?.focus({ preventScroll: true });
     }
-  }, [hidden, focusDecision, decision]);
+  }, [hidden, focusDecision, decision, matter?.openGate]);
 
   useLayoutEffect(() => {
     if (hidden || !focusRestore.current || !scroll.current) return;
@@ -182,7 +193,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const botReview = presented?.display === 'review';
   const reviewPhase = matter?.candidateReview?.phase;
   const awaitingConfirmation = reviewPhase === 'awaiting_confirmation';
-  const ownerWait = presented?.display === 'attention';
+  const ownerWait = presented?.display === 'attention' && (!matter?.openGate || awaitingConfirmation);
   const delivered = presented?.display === 'delivered';
   const failedRun = matter ? latestMatterRunFailure(matter, detail?.runs ?? []) : undefined;
   const stalled = Boolean(failedRun) || ((detail?.runs.length ?? 0) === 0
@@ -496,6 +507,10 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, 
         {action}
       </div>
     </header>
+    <MatterAttentionStrip attention={matter.attention} i18n={i18n} />
+    <MatterWaitLinks links={matter.waitLinks} isZh={isZh} />
+    {(matter.openGate || matter.lastGate) && <DecisionGateView surface="detail" i18n={i18n}
+      reference={(matter.openGate ?? matter.lastGate)!} initial={matter.openGate ?? matter.lastGate} />}
     {notice}
     <div className="matter-frost-card">
       <details className="matter-fold matter-card-fold" open={criteriaExpanded} onToggle={event => setCriteriaExpanded(event.currentTarget.open)}>

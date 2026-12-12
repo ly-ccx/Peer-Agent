@@ -250,3 +250,49 @@ test('Matter failure receipts keep the task label in read-only views and show a 
   const actionable = renderToStaticMarkup(React.createElement(MatterFailureReceipt, { ...props, onOpen: () => {} }));
   assert.match(actionable, /<button[^>]*>.*View Matter.*#10.*Fix reply filters.*data-peer-icon="chevronRight"/);
 });
+
+test('Decision Gate references survive chat normalization, never entering the legacy decision ledger', () => {
+  const { normalizeBotMessage, visibleBotMessages } = load(join(rendererSrc, 'project-agent/state/botConversationState.ts')) as
+    typeof import('../state/botConversationState');
+  const ref = { workspaceId: 'ws', matterId: 'release', gateId: 'gate' };
+  const card = { cardId: 'card', kind: 'decision_gate', actions: [{ id: 'open_matter', payload: ref }] };
+  const message = normalizeBotMessage({ id: 'card', kind: 'system_card', role: 'assistant', content: '', cards: [card] });
+  assert.ok(message);
+  assert.equal(visibleBotMessages([message])[0]?.cards[0]?.actions?.[0]?.payload, ref);
+  const { matterLedgerDecisions } = load(join(rendererSrc, 'project-agent/matter/MatterLedgerDecision.tsx')) as
+    typeof import('./MatterLedgerDecision');
+  const asked: MatterActivity = { ...blankSpamActivities[0]!, kind: 'decision_asked', payload: { requestId: 'legacy' } };
+  const gate = { ...asked, payload: { gateId: 'gate', requestId: 'other' } };
+  const cards = matterLedgerDecisions([asked, gate, { ...gate, kind: 'decision_answered' }]);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]?.[0], 'legacy');
+});
+
+test('Decision Gate renders inert Markdown and never exposes options for retired or cross-workspace references', () => {
+  const { DecisionGateCard, ChatGate } = load(join(rendererSrc, 'project-agent/matter/DecisionGateCard.tsx')) as
+    Record<string, React.ComponentType<Record<string, unknown>>>;
+  const i18n = { t: (key: string) => key };
+  const gate = { gateId: 'gate', matterId: 'release', workspaceId: 'ws', contextMd: '**Ready** <script>run()</script>',
+    questions: [{ questionId: 'q', prompt: 'Release?', allowFreeText: false,
+      options: [{ id: 'yes', label: 'Yes', recommended: true }, { id: 'no', label: 'No' }] }] };
+  const render = (status: string) => renderToStaticMarkup(React.createElement(DecisionGateCard!, {
+    surface: 'detail', i18n, draft: new Map(), gate: { ...gate, status },
+  }));
+  const open = render('open');
+  assert.match(open, /<strong>Ready<\/strong> &lt;script&gt;/);
+  assert.equal((open.match(/aria-pressed=/g) ?? []).length, 2);
+  assert.doesNotMatch(open, /<textarea|gate.reply/);
+  for (const state of ['cancelled', 'superseded', 'answered']) {
+    assert.doesNotMatch(render(state), /<button|<textarea|Release\?/);
+  }
+  assert.equal(renderToStaticMarkup(React.createElement(ChatGate!, { workspaceId: 'other', payload: gate, i18n })), '');
+});
+
+test('Decision Gate free text is nonempty and scoped to 2048 UTF-8 bytes per answer', () => {
+  const { validGateAnswer } = load(join(rendererSrc, 'project-agent/state/useDecisionGate.ts')) as
+    typeof import('../state/useDecisionGate');
+  const valid = (text: string) => validGateAnswer({ questionId: 'q', text });
+  assert.equal(valid(' '), false);
+  assert.equal(valid('界'.repeat(682) + 'xx'), true);
+  assert.equal(valid('界'.repeat(683)), false);
+});

@@ -207,6 +207,7 @@ impl ControlTool {
                 | Self::WorktreeRefRm
                 | Self::WorktreeCleanupPreview
                 | Self::WorktreeCleanupRun
+                | Self::MatterAsk
                 | Self::ProjectSearch
                 | Self::MatterList
                 | Self::MatterDispatch
@@ -238,7 +239,7 @@ impl ControlTool {
             Self::WorktreeRefRm => "Detach a local reference without changing the remote.",
             Self::WorktreeCleanupPreview => "Preview cleanup of a managed worktree.",
             Self::WorktreeCleanupRun => "Run a previously authorized clean worktree removal.",
-            Self::MatterAsk => "Unavailable in this build.",
+            Self::MatterAsk => "Ask the owner for a structured decision on the current Matter.",
             Self::WaitList => "List one-shot waits in this project.",
             Self::WaitShow => "Read a wait and its current version.",
             Self::WaitCancel => "Cancel an armed wait by ID and version.",
@@ -992,7 +993,20 @@ pub(super) fn call(
         | ControlTool::MailInbox
         | ControlTool::MailReply
         | ControlTool::ProjectSearch => {
+            if tool == ControlTool::MatterAsk
+                && !matches!(scope.role, crate::harness::HarnessRole::Direct)
+            {
+                return Err(ControlError::ToolNotAllowed);
+            }
             tool.validate_orchestration(&input)?;
+            if tool == ControlTool::MatterAsk
+                && scope
+                    .matter_id
+                    .as_deref()
+                    .is_some_and(|id| input["matter_id"] != id)
+            {
+                return Err(ControlError::InvalidArguments);
+            }
             ControlCall::Orchestration {
                 tool,
                 arguments: input,
@@ -1917,6 +1931,7 @@ mod host_binding {
     fn direct_and_worker_roles_enforce_matter_call_boundaries() {
         let worker = scope();
         for lead_tool in [
+            ControlTool::MatterAsk,
             ControlTool::MatterList,
             ControlTool::MatterDispatch,
             ControlTool::MatterCancel,

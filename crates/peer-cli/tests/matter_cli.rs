@@ -597,6 +597,15 @@ fn workspace_actions_use_device_daemon_and_report_host_failures() {
 }
 
 fn control(home: &Path, project: &Path, args: &str, body: Value, expected: i32) -> Value {
+    control_with_exits(home, project, args, body, &[expected])
+}
+fn control_with_exits(
+    home: &Path,
+    project: &Path,
+    args: &str,
+    body: Value,
+    exits: &[i32],
+) -> Value {
     use std::io::Write;
     let mut child = Command::new(env!("CARGO_BIN_EXE_peer-native"))
         .env("PEER_AGENT_HOME", home)
@@ -627,7 +636,8 @@ fn control(home: &Path, project: &Path, args: &str, body: Value, expected: i32) 
     assert_eq!(out.stdout.iter().filter(|b| **b == b'\n').count(), 1);
     assert!(!out.stdout.contains(&27));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(out.status.code(), Some(expected), "{args}: {v}");
+    let expected = out.status.code().unwrap();
+    assert!(exits.contains(&expected), "{args}: {v}, exit {expected}");
     assert_eq!(v["schemaVersion"], 1);
     assert_eq!(v["ok"], expected == 0);
     v
@@ -878,17 +888,141 @@ fn adr160_control_plane_real_daemon() {
         );
         assert_eq!(ack["data"]["replayed"], replay);
     }
-    for (cmd, body) in [
-        (
-            "matter ask M --expected-version 1 --input -",
-            json!({"contextMd":"q","questions":[]}),
-        ),
-        (
-            "matter answer M --gate gate:G --expected-version 1 --expected-matter-version 1 --input -",
-            json!({"answers":[]}),
-        ),
-    ] {
-        assert_eq!(run(cmd, body, 1)["code"], "UNSUPPORTED_METHOD", "{cmd}");
+    {
+        let created = run(
+            "matter create --input - --idempotency-key gate-new",
+            json!({"title":"Release","goal":"Publish","doneMeans":"Tests pass"}),
+            0,
+        );
+        let matter = created["data"]["matterId"].as_str().unwrap();
+        let ask = format!(
+            "matter ask {matter} --expected-version 1 --input - --idempotency-key gate-ask"
+        );
+        let q = json!({"contextMd":"Release","questions":[{"questionId":"q","prompt":"Which version?",
+            "options":[{"id":"a","label":"Stable","recommended":true},{"id":"b","label":"Preview"}]}]});
+        assert_eq!(
+            run(&ask, json!({"contextMd":"","questions":[]}), 2)["code"],
+            "INVALID_INPUT"
+        );
+        let asked = run(&ask, q.clone(), 0);
+        assert_eq!(run(&ask, q, 0)["data"]["replayed"], true);
+        let gate = asked["data"]["gate"]["gateId"].as_str().unwrap();
+        assert_eq!(
+            run(&format!("matter show {matter}"), Value::Null, 0)["data"]["matter"]["openGate"]["gateId"],
+            gate
+        );
+        let answer = format!(
+            "matter answer {matter} --gate gate:{gate} --expected-version 1 --expected-matter-version 2 --input -"
+        );
+        let answers = json!({"answers":[{"questionId":"q","text":"Later"}]});
+        for replay in [false, true] {
+            let reply = run(
+                &format!("{answer} --idempotency-key gate-reply"),
+                answers.clone(),
+                0,
+            );
+            assert_eq!(reply["data"]["replayed"], replay);
+            assert_eq!(reply["data"]["gate"]["status"], "answered");
+        }
+        let stale = run(
+            &format!("{answer} --idempotency-key gate-stale"),
+            answers,
+            3,
+        );
+        assert_eq!(stale["code"], "VERSION_CONFLICT");
+        assert_eq!(stale["details"]["handle"], format!("gate:{gate}"));
+        assert_eq!(stale["details"]["status"], "answered");
+        let cancel = format!("matter cancel {matter} --expected-version 3 --input -");
+        run(&cancel, json!({"reason":"complete test"}), 0);
+        for (revision, code) in [(3, "VERSION_CONFLICT"), (4, "ALREADY_TERMINAL")] {
+            let cmd = format!(
+                "matter ask {matter} --expected-version {revision} --input - --idempotency-key closed-ask"
+            );
+            assert_eq!(
+                run(
+                    &cmd,
+                    json!({"contextMd":"Release","questions":asked["data"]["gate"]["questions"]}),
+                    3
+                )["code"],
+                code
+            );
+            let cmd = format!(
+                "matter answer {matter} --gate {gate} --expected-version 2 --expected-matter-version {revision} --input - --idempotency-key closed-answer"
+            );
+            assert_eq!(
+                run(
+                    &cmd,
+                    json!({"answers":[{"questionId":"q","optionId":"a"}]}),
+                    3
+                )["code"],
+                code
+            );
+        }
+    }
+    {
+        let created = run(
+            "matter create --input - --idempotency-key race-new",
+            json!({"title":"Race","goal":"Verify","doneMeans":"One receipt"}),
+            0,
+        );
+        let id = created["data"]["matterId"].as_str().unwrap();
+        let q = json!({"contextMd":"Release","questions":[{"questionId":"q","prompt":"Which version?",
+            "options":[{"id":"a","label":"Stable","recommended":true},{"id":"b","label":"Preview"}]}]});
+        let ask =
+            format!("matter ask {id} --expected-version 1 --input - --idempotency-key race-ask");
+        let asked = run(&ask, q, 0);
+        let gate = asked["data"]["gate"]["gateId"].as_str().unwrap();
+        let barrier = std::sync::Barrier::new(3);
+        let send = |n| {
+            barrier.wait();
+            if n == 2 {
+                return control_with_exits(
+                    &home,
+                    &a,
+                    &format!(
+                        "matter answer {id} --gate {gate} --expected-version 1 --expected-matter-version 2 --input - --idempotency-key race-cli"
+                    ),
+                    json!({"answers":[{"questionId":"q","text":"Later"}]}),
+                    &[0, 3],
+                );
+            }
+            rpc_result(
+                &home,
+                "project.matter.answer_gate",
+                json!({"version":1,"workspaceId":one.workspace_id,
+                "operationId":format!("race-window-{n}"),"matterId":id,"gateId":gate,"expectedVersion":1,
+                "expectedMatterVersion":2,"answers":[{"questionId":"q","optionId":if n==0 {"a"}else{"b"}}]}),
+            )
+        };
+        let results = std::thread::scope(|scope| {
+            let left = scope.spawn(|| send(0));
+            let right = scope.spawn(|| send(1));
+            [send(2), left.join().unwrap(), right.join().unwrap()]
+        });
+        assert_eq!(
+            results.iter().filter(|r| r["ok"] == true).count(),
+            1,
+            "{results:?}"
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| r["code"] == "VERSION_CONFLICT")
+                .count(),
+            2,
+            "{results:?}"
+        );
+        let snapshot = run(&format!("matter show {id}"), Value::Null, 0);
+        assert_eq!(snapshot["data"]["matter"]["lastGate"]["status"], "answered");
+        assert_eq!(
+            snapshot["data"]["activities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|a| a["kind"] == "decision_answered")
+                .count(),
+            1
+        );
     }
     let create_wait =
         "wait create --kind timer_once --by 2099-01-01T00:00:00Z --idempotency-key w1";

@@ -37,7 +37,7 @@ const DIRECT_LOCAL_EXTRAS: [&str; 14] = [
     "local.wait.wait_cancel",
     "local.wait.wait_list",
     "local.wait.wait_show",
-    "local.matter.matter_create",
+    "local.matter.matter_ask",
     "local.bus.project_search",
     "local.bus.mail_inbox",
     "local.bus.mail_reply",
@@ -378,6 +378,9 @@ pub(crate) fn direct_allowlist(
     );
     local.sort_unstable();
     capabilities.extend(local);
+    // The runner removes this user-request-only tool on Matter threads.
+    // Append it after the shared definitions to preserve the ADR 145 prefix.
+    capabilities.push("local.matter.matter_create".to_owned());
     let mut extras = if mode == ToolProjectionMode::Full {
         let mut tools = registered_project_tools.to_vec();
         tools.sort_unstable();
@@ -544,11 +547,8 @@ mod tests {
         // including nine browser tools. Routines stay resident (ADR 152 first-turn calls).
         let allow = direct_allowlist(ToolProjectionMode::Progressive, &[], &[], &[], true);
         assert_eq!(CORE_CAPABILITIES.len(), 28);
-        assert_eq!(
-            allow.len(),
-            CORE_CAPABILITIES.len() + DIRECT_LOCAL_EXTRAS.len(),
-            "{allow:?}"
-        );
+        // 28 core + 14 shared local + 14 worker/worktree + user-only creation.
+        assert_eq!(allow.len(), 57, "{allow:?}");
         for gone in [
             "local.delegation.spawn_session",
             "local.delegation.list_sessions",
@@ -572,6 +572,7 @@ mod tests {
             "local.web.search",
             crate::matter::tools::CANCEL_CAPABILITY,
             "local.matter.matter_dispatch",
+            "local.matter.matter_ask",
             "local.routine.create",
         ] {
             assert!(allow.iter().any(|id| id == kept), "missing {kept}");

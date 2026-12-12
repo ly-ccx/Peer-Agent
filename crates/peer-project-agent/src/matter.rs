@@ -18,7 +18,9 @@ mod activity;
 #[cfg(test)]
 pub(crate) mod cancel_cleanup_tests;
 mod candidate_review;
+pub(crate) mod decision_gate;
 mod ledger;
+pub mod orphan;
 pub use ledger::CloseInput;
 mod deliverables;
 mod execution;
@@ -863,6 +865,7 @@ impl MatterService {
                     }
                     let fields = next.as_object().expect("brief object");
                     if fields.iter().any(|(key, value)| doc[key] != *value) {
+                        decision_gate::brief_changed(tx, id, &mut doc)?;
                         doc.as_object_mut()
                             .expect("matter object")
                             .extend(fields.clone());
@@ -882,7 +885,7 @@ impl MatterService {
                     }
                 }
                 if let Some(draft) = &input.decision {
-                    if unresolved_decision(&doc) {
+                    if unresolved_decision(&doc) || doc["openGateId"].is_string() {
                         return Err(MatterError::Rejected("DECISION_PENDING"));
                     }
                     let card = prepare_decision(draft, &doc)?;
@@ -1216,6 +1219,7 @@ impl MatterService {
                 return Err(MatterError::Rejected("MATTER_CANCEL_REQUIRES_USER"));
             }
             let versions = current_versions(&doc);
+            decision_gate::clear_marker(&mut doc);
             doc["cancelReason"] = json!(reason);
             finalize_cancel(&mut doc)?;
             let activity = op.record(
@@ -1265,6 +1269,7 @@ impl MatterService {
                 require_active(&doc)?;
                 tx.settle_matter_wakes(id)?;
                 let settling = tx.has_unsettled_execution(id)?;
+                decision_gate::clear_marker(&mut doc);
                 doc["cancelReason"] = json!(reason);
                 doc["cancelSettling"] = json!(settling);
                 let activity = if settling {

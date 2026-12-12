@@ -470,7 +470,10 @@ function BotConversationContent({
             return result;
           }}
           onLocateSession={onLocateSession}
-          onOpenMatter={onOpenMatter}
+          onOpenMatter={target => {
+            if (target.focusDecision && coverWorkPanel) onRevealWorkPanel?.();
+            onOpenMatter(target);
+          }}
           onOpenMatterEvidence={openEvidence}
           expandedReplyId={expandedReplyId}
           onOpenDetails={onInspect ? (replyId) => {

@@ -1,0 +1,108 @@
+.decision-gate-card, .matter-attention-strip {
+  color: var(--gate-primary);
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.decision-gate-card {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--ui-radius-inset);
+  background: var(--gate-paper);
+  border: 1px solid var(--gate-stroke);
+  box-shadow: var(--gate-shadow);
+  font: 13px/1.45 var(--font-sans, system-ui);
+}
+.decision-gate-card[data-surface="detail"] { border-radius: var(--ui-radius-control); padding: 12px 14px; }
+.decision-gate-header, .matter-attention-strip, .decision-gate-conflict {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.decision-gate-header { font-size: 12px; font-weight: 600; letter-spacing: .01em; }
+.decision-gate-dot { width: 6px; height: 6px; border-radius: var(--ui-radius-circle); background: var(--gate-amber); flex: none; }
+.decision-gate-card:not([data-status="open"]) .decision-gate-dot { background: var(--gate-secondary); }
+.decision-gate-card[data-status="answered"] .decision-gate-dot { background: var(--gate-green); }
+.decision-gate-card:not([data-status="open"]) .decision-gate-label {
+  flex: 1;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  color: var(--gate-secondary);
+}
+.decision-gate-progress { font-size: 11.5px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--gate-secondary); }
+.decision-gate-context { line-height: 1.55; color: var(--gate-secondary); white-space: pre-wrap; }
+.decision-gate-question, .decision-gate-options { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.decision-gate-options { gap: 6px; }
+.decision-gate-question h3 { margin: 0; font: 600 13.5px/1.45 var(--font-sans, system-ui); color: var(--gate-primary); }
+.decision-gate-card :is(button, textarea) {
+  font: inherit;
+  border: none;
+  box-shadow: none;
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--gate-fill);
+  color: inherit;
+  padding: 8px 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+.decision-gate-card button { cursor: pointer; white-space: nowrap; }
+.decision-gate-card button:disabled { cursor: default; opacity: 1; color: var(--gate-secondary); }
+.decision-gate-card .decision-gate-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  width: 100%;
+  text-align: left;
+}
+.decision-gate-option > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.decision-gate-option small {
+  flex: none;
+  border-radius: var(--ui-radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--gate-tag);
+  color: var(--gate-tag-ink);
+  padding: 2px 7px;
+}
+.decision-gate-card button:enabled:hover { background: var(--gate-hover); transition: background-color 120ms ease; }
+.decision-gate-card .decision-gate-submit {
+  align-self: flex-end;
+  height: 34px;
+  font-weight: 500;
+  padding: 0 14px;
+}
+.decision-gate-card :is(.decision-gate-option[aria-pressed="true"], .decision-gate-submit:enabled),
+.decision-gate-card :is(.decision-gate-option[aria-pressed="true"], .decision-gate-submit):enabled:hover {
+  transition: none;
+  background: var(--gate-solid);
+  color: var(--gate-on-solid);
+}
+.decision-gate-card .decision-gate-link {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 2px 0;
+  background: transparent;
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--gate-secondary);
+}
+.decision-gate-header .decision-gate-link, .decision-gate-conflict .decision-gate-link { margin-left: auto; }
+.decision-gate-card textarea { resize: none; min-height: 56px; overflow-y: auto; box-sizing: border-box; width: 100%; }
+.decision-gate-card[data-surface] :is(button, textarea, h3):focus-visible { outline: 2px solid var(--gate-focus); outline-offset: 2px; }
+.decision-gate-conflict, .matter-attention-strip { background: var(--gate-warm); padding: 9px 12px; border-radius: var(--ui-radius-control-compact); }
+.matter-attention-strip { padding: 8px 12px; font-size: 12.5px; font-weight: 500; }
+@media (prefers-reduced-motion: reduce) {
+  .decision-gate-card :is(button, textarea) { transition-property: none; }
+}
