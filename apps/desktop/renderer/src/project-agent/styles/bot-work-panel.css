@@ -124,7 +124,12 @@
   .bot-work-panel-scrim[data-motion-open="true"] { opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .bot-work-primary, .bot-work-panel, .bot-work-panel-scrim, .bot-work-panel-view, .bot-work-panel :is(button, summary > svg) {
+  .bot-work-primary,
+  .bot-work-panel,
+  .bot-work-panel-scrim,
+  .bot-work-panel-view,
+  .bot-work-panel :is(button, summary > svg, .bot-work-panel-row, .bot-work-panel-row::before, .bot-work-panel-link::before, .bot-work-history-attempt::before, .bot-work-history-chain::before, .bot-work-matter-chevron),
+  .bot-work-history :is(button, .bot-work-panel-row, .bot-work-matter-chevron) {
     transition-duration: 0ms !important;
   }
 }
@@ -285,16 +290,25 @@
 .bot-work-history > .bot-work-panel-rows { overflow: auto; }
 .bot-work-history .bot-work-panel-row:hover { background: var(--paper-hover); }
 .bot-work-panel-row[aria-current="true"] { background: var(--paper-active); }
-.bot-work-matter-row { position: relative; padding: 0; cursor: default; }
+.bot-work-matter-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  padding: 0;
+  cursor: default;
+}
 .bot-work-matter-row > .bot-work-panel-row-main {
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 8px;
   flex: 1;
   min-width: 0;
   min-height: 32px;
-  padding: 5px 30px 5px 8px;
+  padding: 5px 8px;
   border: 0;
+  border-radius: inherit;
   background: transparent;
   color: inherit;
   font: inherit;
@@ -302,34 +316,99 @@
   font-weight: inherit;
   text-align: start;
   cursor: pointer;
+  transition: padding-inline-end var(--za-motion-fast) var(--za-ease-standard);
+}
+.bot-work-matter-row:is(:hover, :focus-within) > .bot-work-panel-row-main {
+  padding-inline-end: 6px;
+}
+.bot-work-matter-chevron {
+  flex: none;
+  width: 12px;
+  transition: width var(--za-motion-fast) var(--za-ease-standard),
+    margin-inline-start var(--za-motion-fast) var(--za-ease-standard),
+    opacity var(--za-motion-fast) var(--za-ease-standard);
+}
+.bot-work-matter-row:is(:hover, :focus-within) .bot-work-matter-chevron {
+  width: 0;
+  margin-inline-start: calc(-1 * var(--space-1));
+  opacity: 0;
 }
 .bot-work-matter-close {
-  position: absolute;
-  inset-inline-end: 6px;
-  inset-block-start: 5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 0;
+  height: 24px;
+  margin-inline: 0;
   padding: 0;
   border: 0;
   border-radius: var(--ui-radius-control-compact);
   background: transparent;
-  color: var(--graphite-base);
+  color: var(--graphite-soft);
   opacity: 0;
+  overflow: hidden;
   pointer-events: none;
   cursor: pointer;
+  transition: width var(--za-motion-fast) var(--za-ease-standard),
+    margin-inline-end var(--za-motion-fast) var(--za-ease-standard),
+    opacity var(--za-motion-fast) var(--za-ease-standard),
+    background-color var(--za-motion-fast) var(--za-ease-standard),
+    color var(--za-motion-fast) var(--za-ease-standard);
 }
-.bot-work-matter-row:hover > .bot-work-matter-close,
-.bot-work-matter-row:focus-within > .bot-work-matter-close { opacity: 1; pointer-events: auto; background: var(--paper-active); }
-.bot-work-matter-row:has(.bot-work-matter-confirm) { display: flex; align-items: center; }
+.bot-work-matter-close > svg { flex: none; }
+.bot-work-matter-row:is(:hover, :focus-within) > .bot-work-matter-close,
+.bot-work-matter-close:focus-visible {
+  width: 24px;
+  margin-inline-end: 6px;
+  opacity: 1;
+  overflow: visible;
+  pointer-events: auto;
+}
+.bot-work-matter-row > .bot-work-matter-close:hover,
+.bot-work-matter-row > .bot-work-matter-close:focus-visible {
+  background: var(--control-fill-hover);
+  color: var(--graphite-base);
+}
+.bot-work-matter-row > .bot-work-matter-close:active {
+  background: var(--control-fill-active);
+  color: var(--graphite-base);
+}
+.bot-work-panel .bot-work-matter-close:focus-visible,
+.bot-work-history .bot-work-matter-close:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: 1px;
+}
+.bot-work-matter-row:has(.bot-work-matter-confirm) {
+  display: flex;
+  align-items: center;
+  background: var(--paper-hover);
+}
 .bot-work-matter-row:has(.bot-work-matter-confirm) > .bot-work-panel-row-main { display: none; }
-.bot-work-matter-confirm { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; width: 100%; min-height: 32px; padding: 4px 8px; font-size: 12px; white-space: nowrap; }
-.bot-work-matter-confirm > span { margin-inline-end: auto; }
+.bot-work-matter-confirm {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.bot-work-matter-confirm > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .bot-work-matter-confirm button {
+  flex: none;
   border: 0;
-  min-height: 22px;
+  min-height: 24px;
   padding: 0 8px;
   border-radius: var(--ui-radius-control-compact);
   background: transparent;
@@ -337,6 +416,14 @@
   font: inherit;
   font-size: 12px;
   cursor: pointer;
+  transition: background-color var(--za-motion-fast) var(--za-ease-standard);
+}
+.bot-work-matter-confirm button:not(.is-confirm, :disabled):hover {
+  background: var(--control-fill-hover);
+}
+.bot-work-matter-confirm button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .bot-work-matter-confirm .is-confirm { background: var(--state-danger); color: var(--chrome-keycap-fg); }
 .bot-work-panel-tree { margin: 0; padding: 0; list-style: none; }
@@ -428,40 +515,87 @@
   line-height: 1.5;
 }
 .bot-work-panel-scroll :is(.bot-work-panel-row, .bot-work-panel-link) {
+  position: relative;
   box-sizing: border-box;
-  width: 100%;
-  max-width: 100%;
+  width: calc(100% + 12px);
+  max-width: none;
   min-width: 0;
   min-height: 42px;
-  margin: 0;
-  padding: 8px 2px;
+  margin-block: 0;
+  margin-inline: -6px;
+  padding: 8px;
   border: 0;
-  border-radius: 0;
-  background: transparent;
+  border-radius: var(--ui-radius-row);
+}
+.bot-work-panel-scroll :is(.bot-work-panel-row, .bot-work-panel-link):is(:hover, :focus-within) {
+  z-index: 1;
+}
+.bot-work-panel-scroll .bot-work-history-chain .bot-work-panel-row {
+  width: 100%;
+  margin-inline: 0;
 }
 .bot-work-panel-scroll .bot-work-matter-row { padding: 0; }
 .bot-work-panel-scroll .bot-work-matter-row > .bot-work-panel-row-main {
   box-sizing: border-box;
-  width: 100%;
   min-height: 42px;
-  padding: 8px 2px;
+  padding: 8px;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--ui-radius-row);
+}
+.bot-work-panel-scroll .bot-work-matter-row:is(:hover, :focus-within) > .bot-work-panel-row-main {
+  padding-inline-end: 6px;
+}
+.bot-work-panel-scroll .bot-work-matter-confirm {
+  min-height: 42px;
+  padding: 6px 8px;
 }
 .bot-work-panel-scroll .bot-work-panel-rows { gap: 0; margin: 0; }
 .bot-work-panel-scroll .bot-work-panel-row-title { font-size: 12.5px; font-weight: 560; }
 .bot-work-panel-scroll .bot-work-matter-status,
 .bot-work-panel-scroll .bot-work-panel-link { white-space: nowrap; }
 .bot-work-panel-scroll :is(
+  .bot-work-panel-rows > .bot-work-history-attempt,
+  .bot-work-panel-rows > .bot-work-history-chain
+) {
+  position: relative;
+}
+.bot-work-panel-scroll :is(
   .bot-work-panel-rows > .bot-work-panel-row + .bot-work-panel-row,
+  .bot-work-panel-foundation > .bot-work-panel-link + .bot-work-panel-link
+)::before {
+  content: '';
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 8px;
+  height: 1px;
+  background: color-mix(in srgb, var(--chrome-hairline) 75%, transparent);
+  pointer-events: none;
+  transition: opacity var(--za-motion-fast) var(--za-ease-standard);
+}
+.bot-work-panel-scroll :is(
   .bot-work-panel-rows > .bot-work-history-attempt + .bot-work-history-attempt,
   .bot-work-panel-rows > .bot-work-history-chain + .bot-work-history-chain,
   .bot-work-panel-rows > .bot-work-history-attempt + .bot-work-history-chain,
-  .bot-work-panel-rows > .bot-work-history-chain + .bot-work-history-attempt,
-  .bot-work-panel-foundation > .bot-work-panel-link + .bot-work-panel-link
-) {
-  border-top: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent);
-  border-radius: 0;
+  .bot-work-panel-rows > .bot-work-history-chain + .bot-work-history-attempt
+)::before {
+  content: '';
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 2px;
+  height: 1px;
+  background: color-mix(in srgb, var(--chrome-hairline) 75%, transparent);
+  pointer-events: none;
+  transition: opacity var(--za-motion-fast) var(--za-ease-standard);
+}
+.bot-work-panel-scroll :is(
+  .bot-work-panel-rows > .bot-work-panel-row + .bot-work-panel-row:is(:hover, :focus-within, [aria-current="true"], :has(.bot-work-matter-confirm)),
+  .bot-work-panel-rows > .bot-work-panel-row:is(:hover, :focus-within, [aria-current="true"], :has(.bot-work-matter-confirm)) + .bot-work-panel-row,
+  .bot-work-panel-foundation > .bot-work-panel-link + .bot-work-panel-link:is(:hover, :focus-visible, [aria-current="true"]),
+  .bot-work-panel-foundation > .bot-work-panel-link:is(:hover, :focus-visible, [aria-current="true"]) + .bot-work-panel-link,
+  .bot-work-panel-rows > :is(.bot-work-history-attempt, .bot-work-history-chain) + :is(.bot-work-history-attempt, .bot-work-history-chain):is(:hover, :focus-within),
+  .bot-work-panel-rows > :is(.bot-work-history-attempt, .bot-work-history-chain):is(:hover, :focus-within) + :is(.bot-work-history-attempt, .bot-work-history-chain)
+)::before {
+  opacity: 0;
 }
 .bot-work-matter-status { display: flex; align-items: center; gap: var(--space-1); flex: none; font-size: 11px; color: var(--graphite-soft); }
 .bot-work-status-dot { width: 6px; height: 6px; flex: none; border-radius: var(--ui-radius-circle); background: var(--graphite-soft); box-sizing: border-box; }

@@ -75,7 +75,7 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
     </svg>}
     <span className="bot-work-panel-row-title"><FrozenExecutorBadge identity={row.session?.runtimeIdentity} />{title}</span>
     {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={presented?.display ?? row.status} data-lifecycle={presented?.lifecycle} aria-hidden="true" />
-      {matterStatus}{matterHint ? <span className="matter-lifecycle-hint">{matterHint}</span> : null}<PeerIcon name="chevronRight" size={12} /></span>
+      {matterStatus}{matterHint ? <span className="matter-lifecycle-hint">{matterHint}</span> : null}<PeerIcon className="bot-work-matter-chevron" name="chevronRight" size={12} /></span>
       : row.status === 'attention' ? <span className="bot-work-panel-pending">{status}</span>
       : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}
     {!isMatter && relative ? <time dateTime={row.timestamp} title={new Date(row.timestamp).toLocaleString(i18n.locale)}>{stamp}</time> : null}
