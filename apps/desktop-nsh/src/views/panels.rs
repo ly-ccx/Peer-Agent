@@ -1,6 +1,6 @@
 use super::*;
 use nsh_base::{SliderValue, slider, switch};
-use nsh_core::element::{Painter, canvas, web_view_html};
+use nsh_core::element::{Painter, canvas};
 const GREEN: AdaptiveColor = tone(0x346853, 0xa5d1b4);
 
 fn bars(active: Signal<bool>, wide: bool) -> View {
@@ -66,6 +66,25 @@ pub(super) fn chart(s: Session) -> View {
         ))
 }
 pub(super) fn usage(s: Session) -> View {
+    use nsh_core::{keyboard::KeyCapture, keymap::Keystroke};
+    let stops = [element_ref(), element_ref(), element_ref(), element_ref()];
+    let index = signal(0usize);
+    let stop = move |v: View, i: usize| {
+        v.element_ref(&stops[i]).on_focus(move || {
+            index.set(i);
+            println!("usage focus {i}");
+        })
+    };
+    spawn(async move {
+        timer(Duration::from_millis(20)).await;
+        if s.review.usage.get_untracked() {
+            stops[0].focus();
+        }
+    });
+    let close = move || {
+        s.review.usage.set(false);
+        s.review.trigger.focus();
+    };
     let active = signal(false);
     let retry = signal(false);
     let mut nav = view()
@@ -74,11 +93,11 @@ pub(super) fn usage(s: Session) -> View {
         .gap(px(16.))
         .bg(WASH)
         .child(heading("额度与用量"))
-        .child(chip("用量总览", move || active.set(false)))
-        .child(chip("每日活动", move || active.set(true)))
+        .child(stop(chip("用量总览", move || active.set(false)), 0))
+        .child(stop(chip("每日活动", move || active.set(true)), 1))
         .child(view().flex_1())
         .child(label("本机演示数据", 13., SOFT));
-    nav = nav.child(chip("关闭", move || s.review.usage.set(false)));
+    nav = nav.child(stop(chip("关闭", close), 2));
     let mut body = view()
         .flex_1()
         .p_6()
@@ -134,7 +153,7 @@ pub(super) fn usage(s: Session) -> View {
                     .text_color(SOFT),
                 )
                 .child(view().flex_1())
-                .child(chip("重试", move || retry.set(true))),
+                .child(stop(chip("重试", move || retry.set(true)), 3)),
         )
         .child(title("每日活动"))
         .child(bars(active, false));
@@ -144,6 +163,16 @@ pub(super) fn usage(s: Session) -> View {
         .items_center()
         .justify_center()
         .bg(rgba(0x0a0a104a))
+        .capture_keys(KeyCapture::keys(["tab", "shift+tab", "escape"].map(|v| {
+            Keystroke::parse_with(v, cfg!(target_os = "macos")).unwrap()
+        })))
+        .on_key_down(move |e: &KeyEvent| match e.key.as_str() {
+            "Escape" => close(),
+            "Tab" => {
+                stops[(index.get_untracked() + if e.modifiers.shift { 3 } else { 1 }) % 4].focus()
+            }
+            _ => {}
+        })
         .child(
             sheet()
                 .overflow_hidden()
@@ -182,6 +211,7 @@ pub(super) fn settings(s: Session) -> View {
             row().child(segmented).child(view().flex_1()).child(
                 view().rounded(px(12.)).w(px(260.)).p_3().bg(WASH).child(
                     input()
+                        .focus_within(keyboard_ring)
                         .placeholder("搜索执行引擎")
                         .placeholder_color(|| color(SOFT))
                         .text_color(INK)
@@ -218,6 +248,7 @@ pub(super) fn settings(s: Session) -> View {
                 .child(view().flex_1())
                 .child(
                     switch()
+                        .focus_visible(keyboard_ring)
                         .checked(move || enabled.get())
                         .on_change(move |v: &bool| enabled.set(*v))
                         .track_style(|v| {
@@ -238,6 +269,7 @@ pub(super) fn settings(s: Session) -> View {
                 .child(view().flex_1())
                 .child(
                     slider()
+                        .focus_visible(keyboard_ring)
                         .min(1.)
                         .max(8.)
                         .step(1.)
@@ -254,17 +286,4 @@ pub(super) fn settings(s: Session) -> View {
                 )
                 .child(text(move || format!("{:.0}", limit.get())).text_color(INK)),
         )
-}
-pub(super) fn dashboard(s: Session) -> View {
-    let html = include_str!("dashboard.html")
-        .replace("THEME", if s.dark.get() { "dark" } else { "light" });
-    view().flex_1().p_6().child(
-        web_view_html(html, None)
-            .allow_navigation(Vec::<String>::new())
-            .element_ref(&s.review.web)
-            .on_load(|_: &nsh_core::element::WebNavigation| println!("{{\"webLoaded\":true}}"))
-            .on_message(|v: &str| println!("{}", serde_json::json!({"webMessage":v})))
-            .on_error(|e: &str| println!("{}", serde_json::json!({"webError":e})))
-            .flex_1(),
-    )
 }

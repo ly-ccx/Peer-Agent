@@ -2,7 +2,7 @@ use super::probe;
 use crate::views as ui;
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, rc::autoreleasepool, runtime::AnyObject},
+    objc2::{AnyThread, MainThreadMarker, MainThreadOnly, rc::autoreleasepool, runtime::AnyObject},
     objc2_app_kit::*,
     objc2_foundation::*,
 };
@@ -20,6 +20,19 @@ fn capture(view: &NSView, name: &str) {
     view.layoutSubtreeIfNeeded();
     view.displayIfNeeded();
     let rep = view.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
+    let rep = if rep.pixelsWide() == 2560 {
+        rep
+    } else {
+        // Request a 2x backing store on 1x CI displays. AppKit draws into
+        // this bitmap at the requested resolution without scaling a screenshot.
+        let bitmap = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(), std::ptr::null_mut(),2560,1720,8,4,true,false,NSDeviceRGBColorSpace,0,0
+            ).unwrap()
+        };
+        bitmap.setSize(bounds.size);
+        bitmap
+    };
     view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
     let (nodes, labels) = probe::stats(view);
     let props = NSDictionary::<NSBitmapImageRepPropertyKey, AnyObject>::new();
@@ -103,6 +116,8 @@ pub fn run() {
     }
     let start = Instant::now();
     let mut ready = false;
+    let mut sampling = None::<Instant>;
+    let mut max_gap = Duration::ZERO;
     loop {
         if visible && !window.isVisible() {
             break;
@@ -114,7 +129,17 @@ pub fn run() {
             }
         }
         let quit = autoreleasepool(|_| {
-            let until = NSDate::dateWithTimeIntervalSinceNow(if ready { 240. } else { 0.02 });
+            if let Some(t) = sampling.as_mut() {
+                max_gap = max_gap.max(t.elapsed());
+                *t = Instant::now();
+            }
+            let until = NSDate::dateWithTimeIntervalSinceNow(if sampling.is_some() {
+                0.001
+            } else if ready {
+                240.
+            } else {
+                0.02
+            });
             if visible {
                 if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
                     NSEventMask::Any,
@@ -145,11 +170,29 @@ pub fn run() {
             while let Ok(command) = rx.try_recv() {
                 match command.as_str() {
                     "quit" => return true,
-                    "web-pids" => {
-                        if !probe::web_pids(&view) {
-                            println!("{{\"webkitPids\":[]}}")
-                        }
+                    "local-file" if env::args().any(|v| v == "--lab") => {
+                        assert!(probe::local_navigation(&view))
                     }
+                    "monitor" => {
+                        sampling = Some(Instant::now());
+                        max_gap = Duration::ZERO;
+                        println!("monitor started");
+                    }
+                    "gap" => {
+                        sampling = None;
+                        println!("{}", json!({"maxGapMs":max_gap.as_secs_f64()*1000.}));
+                    }
+                    "frame" => {
+                        view.layoutSubtreeIfNeeded();
+                        let rect = view.bounds();
+                        let bitmap = view.bitmapImageRepForCachingDisplayInRect(rect).unwrap();
+                        view.cacheDisplayInRect_toBitmapImageRep(rect, &bitmap);
+                        println!(
+                            "{}",
+                            json!({"frameWidth":bitmap.pixelsWide(),"nodes":probe::stats(&view).0})
+                        );
+                    }
+                    "tab" | "backtab" | "esc" => probe::key(&window, &command),
                     "stats" => println!(
                         "{}",
                         json!({"nodes":probe::stats(&view).0,"windowVisible":window.isVisible(),"windowFocused":window.isKeyWindow()})

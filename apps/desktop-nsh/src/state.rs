@@ -18,8 +18,10 @@ pub struct Review {
     pub saved: Signal<f32>,
     pub anchor: Signal<usize>,
     pub usage: Signal<bool>,
+    pub trigger: ElementRef,
     pub manifests: Signal<Vec<V>>,
     pub web: ElementRef,
+    pub editor: ElementRef,
 }
 impl Review {
     pub fn new() -> Self {
@@ -37,8 +39,10 @@ impl Review {
             saved: signal(0.),
             anchor: signal(0),
             usage: signal(false),
+            trigger: element_ref(),
             manifests: signal(vec![]),
             web: element_ref(),
+            editor: element_ref(),
         }
     }
 }

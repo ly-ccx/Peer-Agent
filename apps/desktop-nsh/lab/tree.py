@@ -1,4 +1,4 @@
-"""WebKit XPC services are parented by launchd. Attribute via WKWebView PID probes."""
+"""Public ps observations only. Launchd WebKit services require separate attribution."""
 
 import json
 import subprocess

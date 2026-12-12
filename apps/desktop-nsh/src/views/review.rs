@@ -149,6 +149,7 @@ pub(super) fn decision(s: Session) -> View {
         .child(
             view().rounded(px(14.)).bg(WASH).p_4().child(
                 input()
+                    .focus_within(keyboard_ring)
                     .multiline(true)
                     .placeholder("补充说明将替代附加条件选项")
                     .placeholder_color(|| color(SOFT))

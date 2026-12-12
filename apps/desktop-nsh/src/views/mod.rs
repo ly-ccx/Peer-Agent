@@ -15,7 +15,9 @@ use crate::core_rpc::{BUS, Wake};
 static READY: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 pub fn command(s: String) {
-    let _ = BUS.0.send_blocking(Wake::Command(s));
+    if BUS.0.try_send(Wake::Command(s)).is_err() {
+        eprintln!("command Overloaded");
+    }
 }
 #[cfg(target_os = "macos")]
 pub fn ready() -> bool {
@@ -36,6 +38,10 @@ fn panel(s: Session) {
 pub fn root() -> nsh_core::element::Root {
     let policy = if std::env::args().any(|arg| arg == "--no-web") {
         "{}"
+    } else if cfg!(windows)
+        && (crate::core_rpc::smoke() || std::env::args().any(|arg| arg == "--lab"))
+    {
+        r#"{"application":true,"webview":{"hosts":[]}}"#
     } else {
         r#"{"webview":{"hosts":[]}}"#
     };
@@ -45,6 +51,15 @@ fn dispatch(s: Session, w: Wake) {
     if let Wake::Command(cmd) = w {
         match cmd.as_str() {
             "theme" => theme(s),
+            #[cfg(target_os = "linux")]
+            "quit" => crate::platform::finish_smoke(),
+            #[cfg(windows)]
+            "quit" => nsh_core::element::desktop::quit(),
+            "focus-editor" => s.review.editor.focus(),
+            "inspect-editor" => println!(
+                "{}",
+                serde_json::json!({"draft":s.draft.get_untracked(),"marked":s.composing.get_untracked()})
+            ),
             "task" => s.inspect_task(),
             "diff" | "settings" | "canvas" | "web" | "gate" => s.review.page.set(cmd),
             "home" => s.review.page.set(String::new()),
@@ -59,23 +74,16 @@ fn dispatch(s: Session, w: Wake) {
             | "resolve_conflict_in_task"
             | "defer" => s.handoff(&cmd),
             "index.rs" | "ui.rs" | "legacy.rs" | "middle" => review::scroll(s, &cmd),
-            "external" => s
-                .review
-                .web
-                .inject_java_script("location.href='https://example.invalid/'"),
-            "local-file" => s
-                .review
-                .web
-                .inject_java_script("location.href='file:///tmp/peer-nsh-denied.html'"),
-            "verify-page" => s
-                .review
-                .web
-                .inject_java_script("window.nsh.postMessage(location.href+' '+document.title)"),
+            "external" | "local-file" | "verify-page" | "web-attacks" => web::probe(s, &cmd),
             "toggle" => s
                 .review
                 .web
                 .inject_java_script("document.getElementById('toggle').click()"),
-            "variable" => s.review.page.set(cmd),
+            "variable" => {
+                s.review.usage.set(false);
+                s.review.page.set(cmd);
+                println!("history state committed");
+            }
             "up" => s.list.scroll_to_index(12, percentage(0.), px(-9.), false),
             "prepend" | "save" | "inspect-position" => history::position(s, cmd),
             "restore" => history::restore(s),
@@ -100,6 +108,20 @@ fn dispatch(s: Session, w: Wake) {
             "ping" => crate::session::heartbeat(),
             "disconnect" => {
                 crate::session::call("core.shutdown", serde_json::json!({"shutdownDaemon":true}))
+            }
+            "saturate" => {
+                for _ in 0..384 {
+                    crate::session::call("project.bot.listApprovals", s.scope())
+                }
+                crate::session::heartbeat();
+                crate::session::call(
+                    "project.bot.cancelSession",
+                    serde_json::json!({"workspaceId":s.scope()["workspaceId"],"sessionId":"nonexistent-stage0"}),
+                );
+            }
+            "hold-write" => {
+                s.probe_stale();
+                println!("queued stale write");
             }
             "burst" => {
                 for _ in 0..48 {
@@ -144,6 +166,7 @@ macro_rules! peer_svg {
 mod history;
 mod panels;
 mod review;
+mod web;
 fn heading(t: impl Into<SharedString>) -> impl IntoElement {
     text(t.into())
         .text_color(INK)
@@ -224,10 +247,10 @@ fn button(label: &'static str, press: impl Fn() + 'static) -> View {
         .rounded(px(9.))
         .justify_center()
         .focusable(true)
+        .focus_visible(keyboard_ring)
         .role(AccessibilityRole::Button)
         .label(label)
         .hover(|s| s.bg(WASH))
-        .focus_visible(|s| s.bg(LINE))
         .on_press(press)
 }
 fn label(s: impl Into<SharedString>, size: f32, color: AdaptiveColor) -> impl IntoElement {
@@ -259,10 +282,10 @@ fn sidebar(s: Session) -> View {
                         .rounded(px(12.))
                         .role(AccessibilityRole::Button)
                         .focusable(true)
+                        .focus_visible(keyboard_ring)
                         .label(name.clone())
                         .style_when(active, |i| i.bg(WASH))
                         .hover(|i| i.bg(WASH))
-                        .focus_visible(|i| i.bg(LINE))
                         .on_press(move || s.select(p.clone()))
                         .child(avatar)
                         .child(view().flex_1().child(title(name)))
@@ -338,6 +361,7 @@ fn matter(s: Session) -> View {
                 col = col.child(
                     row()
                         .focusable(true)
+                        .focus_visible(keyboard_ring)
                         .role(AccessibilityRole::Button)
                         .label(name.clone())
                         .on_press(move || s.open(m.clone()))
@@ -507,6 +531,8 @@ fn composer(s: Session) -> View {
         ))
         .child(
             input()
+                .element_ref(&s.review.editor)
+                .focus_within(keyboard_ring)
                 .multiline(true)
                 .value(move || s.draft.get())
                 .placeholder("给 Peer 发消息")
@@ -580,23 +606,32 @@ fn composer(s: Session) -> View {
 #[component]
 pub fn Peer() -> impl IntoElement {
     let s = Session::new();
+    s.mount();
     let mount = element_ref();
-    #[cfg(not(target_os = "macos"))]
-    if crate::core_rpc::smoke() {
-        let _ = BUS.0.try_send(Wake::Command("home".into()));
-    }
+
     spawn(async move {
+        #[cfg(not(target_os = "macos"))]
+        let mut reported = false;
         while let Ok(w) = BUS.1.recv().await {
             dispatch(s, w);
             if s.ready.get_untracked() && !s.engines.get_untracked().is_empty() {
                 #[cfg(target_os = "macos")]
                 READY.store(true, Ordering::Release);
                 #[cfg(not(target_os = "macos"))]
-                if crate::core_rpc::smoke() {
+                if !reported && (crate::core_rpc::smoke() || std::env::args().any(|v| v == "--lab"))
+                {
+                    reported = true;
                     timer(Duration::from_millis(500)).await;
                     let layout = mount.measure().await.unwrap();
                     assert!(layout.frame.size.width.0 > 0.0);
                     println!("NSH root mounted, Core RPC ready");
+                    println!(
+                        "{}",
+                        serde_json::json!({"ready":true,"width":layout.frame.size.width.0,"height":layout.frame.size.height.0})
+                    );
+                    if !crate::core_rpc::smoke() {
+                        continue;
+                    }
                     #[cfg(target_os = "linux")]
                     crate::platform::finish_smoke();
                     #[cfg(windows)]
@@ -604,12 +639,6 @@ pub fn Peer() -> impl IntoElement {
                     return;
                 }
             }
-        }
-    });
-    spawn(async {
-        loop {
-            timer(Duration::from_secs(30)).await;
-            crate::session::heartbeat();
         }
     });
     let top = row()
@@ -639,7 +668,11 @@ pub fn Peer() -> impl IntoElement {
     ] {
         top = top.child(chip(name, move || s.review.page.set(page.into())));
     }
-    let top = top.child(chip("额度", move || s.review.usage.set(true)));
+    let top = top.child(
+        chip("额度", move || s.review.usage.set(true))
+            .element_ref(&s.review.trigger)
+            .on_focus(|| println!("usage trigger focused")),
+    );
     let transcript = move || {
         when(
             move || s.stress.get(),
@@ -674,7 +707,8 @@ pub fn Peer() -> impl IntoElement {
             .child(dynamic(move || match s.review.page.get().as_str() {
                 "settings" => panels::settings(s),
                 "canvas" => panels::chart(s),
-                "web" => panels::dashboard(s),
+                "web" if !s.review.usage.get() => web::dashboard(s),
+                "web" => view().flex_1(),
                 "gate" => review::decision(s),
                 "diff" => review::delivery(s),
                 "variable" => view().flex_1().child(history::history(s)),

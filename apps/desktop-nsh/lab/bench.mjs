@@ -283,9 +283,6 @@ async function measure(box, kind) {
         await send('home');
         sample('beforeWeb');
         await send('web', 1300);
-        await send('web-pids', 200);
-        ids = events.findLast((v) => v.webkitPids)?.webkitPids || [];
-        assert.ok(ids.length === 3 && ids.every((id) => id > 1));
         sample('web');
         await send('home', 1000);
         sample('after1s');
@@ -293,7 +290,7 @@ async function measure(box, kind) {
         sample('after5s');
         await send('stats', 150);
         record.probes = events.filter(
-          (v) => v.nodes || v.webkitPids || v.webLoaded || v.position,
+          (v) => v.nodes || v.webLoaded || v.position,
         );
       } else {
         // A separate, explicitly synthetic DOM control in the signed renderer.

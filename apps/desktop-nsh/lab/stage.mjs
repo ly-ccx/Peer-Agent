@@ -55,7 +55,6 @@ await isolated(async (box) => {
       execFileSync('/usr/bin/python3', [
         'lab/tree.py',
         String(child.pid),
-        ...events.flatMap((e) => e.webkitPids ?? []).map(String),
       ]),
     );
     rss.push({ name, ...data });
@@ -103,7 +102,6 @@ await isolated(async (box) => {
       await send('canvas', 750);
       await pair('canvas');
       await send('web', 800);
-      await send('web-pids');
       assert.ok(events.some((e) => e.webError?.includes('not granted')));
       return;
     }
@@ -189,7 +187,6 @@ await isolated(async (box) => {
         sample('before');
       }
       await send(page, page === 'web' ? 2600 : 650);
-      if (page === 'web') await send('web-pids');
       sample(page);
       if (page !== 'canvas') await pair(page);
       if (page === 'diff') {
@@ -204,14 +201,15 @@ await isolated(async (box) => {
       if (page === 'usage') await send('usage');
       if (page === 'web') {
         await send('toggle');
+        await send('toggle');
         await send('external', 400);
         await send('verify-page');
-        await send('local-file', 650);
+        await send('external', 650);
         await send('verify-page');
-        assert.ok(events.some((v) => v.webError?.includes('example.invalid')));
+        assert.ok(events.some((v) => v.webError?.includes('example.com')));
         assert.equal(
           events.filter(
-            (v) => v.webMessage === 'about:blank Peer local dashboard',
+            (v) => v.webMessage === 'Intact',
           ).length,
           2,
         );

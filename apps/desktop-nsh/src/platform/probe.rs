@@ -69,30 +69,40 @@ pub fn neutral_focus(view: &NSView) {
     }
 }
 
-// Lab-only attribution. WebKit services are launchd children, invisible to a
-// recursive PPID walk. Never link this diagnostic into a distributable app.
-pub fn web_pids(view: &NSView) -> bool {
-    use nsh_platform_macos::objc2::{runtime::AnyClass, sel};
+pub fn key(w: &NSWindow, cmd: &str) {
+    let flags = if cmd == "backtab" {
+        NSEventModifierFlags::Shift
+    } else {
+        NSEventModifierFlags::empty()
+    };
+    let (code, chars) = if cmd == "esc" {
+        (53, "\x1b")
+    } else {
+        (48, "\t")
+    };
+    let key = NSString::from_str(chars);
+    let event=NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(NSEventType::KeyDown,NSPoint::ZERO,flags,NSProcessInfo::processInfo().systemUptime(),w.windowNumber(),None,&key,&key,false,code).unwrap();
+    w.sendEvent(&event);
+}
+
+// Force a navigation decision even when WebKit rejects location.href before
+// calling its delegate. Only the test's own sacrificial file may be requested.
+pub fn local_navigation(view: &NSView) -> bool {
+    use nsh_platform_macos::objc2::runtime::{AnyClass, AnyObject};
     if let Some(class) = AnyClass::get(c"WKWebView")
         && view.isKindOfClass(class)
-        && [
-            sel!(_webProcessIdentifier),
-            sel!(_networkProcessIdentifier),
-            sel!(_gpuProcessIdentifier),
-        ]
-        .into_iter()
-        .all(|s| view.respondsToSelector(s))
     {
-        // These diagnostics return pid_t on the measured macOS WebKit.
-        let ids: [i32; 3] = unsafe {
-            [
-                msg_send![view, _webProcessIdentifier],
-                msg_send![view, _networkProcessIdentifier],
-                msg_send![view, _gpuProcessIdentifier],
-            ]
-        };
-        println!("{}", json!({"webkitPids":ids}));
+        let path =
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("forbidden.html");
+        assert!(path.is_file() && std::env::args().any(|v| v == "--lab"));
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()));
+        // SAFETY: public NSURLRequest and WKWebView API on the AppKit thread.
+        unsafe {
+            let request: Retained<AnyObject> =
+                msg_send![AnyClass::get(c"NSURLRequest").unwrap(),requestWithURL:&*url];
+            let _: Option<Retained<AnyObject>> = msg_send![view,loadRequest:&*request];
+        }
         return true;
     }
-    view.subviews().iter().any(|v| web_pids(&v))
+    view.subviews().iter().any(|v| local_navigation(&v))
 }

@@ -21,11 +21,11 @@ fn content(id: usize) -> String {
 }
 pub(super) fn history(s: Session) -> impl IntoElement {
     let r = s.review;
-    let records = stored((0..10000).map(content).collect::<Vec<_>>());
+    // NSH virtualizes the list. Build markdown only for requested positions.
     let render = move |at: Position| {
         dynamic(move || {
             let id = at.index() + r.first.get();
-            let message = records.with(|v| v.get(id).cloned().unwrap_or_default());
+            let message = content(id);
             let item = view().px_6().py_3();
             if id % 5 == 4 {
                 let card = view()
@@ -70,6 +70,7 @@ pub(super) fn position(s: Session, cmd: String) {
                     r.first.set(0);
                     timer(Duration::from_millis(20)).await;
                     restore(s);
+                    println!("restore issued");
                 }
             }
         }
