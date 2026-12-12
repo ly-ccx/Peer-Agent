@@ -547,7 +547,7 @@ fn ts_rust_parity_memory_conflict_and_watchdog_same_cause() {
             Some(("editor", "vim")),
         ),
     ];
-    let probe_items = vec![
+    let probe_items = [
         mem_fixture(
             "new-proj-stated",
             "project",
@@ -710,7 +710,7 @@ fn ts_rust_parity_memory_conflict_and_watchdog_same_cause() {
         verdict_outcome: None,
         verdict_evidence_refs: vec![],
     };
-    let failure_samples = vec![
+    let failure_samples = [
         "request timed out after 30s",
         "连接超时",
         "ECONNRESET socket hang up",
