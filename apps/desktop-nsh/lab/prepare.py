@@ -126,6 +126,25 @@ def prepare():
             "                Command::InjectJavaScript(js) => webview.ExecuteScript(&HSTRING::from(js), none),",
         },
     )
+    # RichEdit is windowless. NSH emits CompositionChange only for nonempty
+    # preedit text. Observe the actual guard in its WM_IME and VK_RETURN
+    # paths, including empty preedit, without modifying editor state.
+    dispatch = "let (result, handled) = input.send(msg, wparam.0, lparam.0);"
+    enter = "_ if vk == VK_RETURN.0 => {"
+    patch(
+        trees["nsh-platform-windows"] / "src/text_input.rs",
+        {
+            dispatch: dispatch + """
+    if matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION)
+        && std::env::args().any(|v| v == "--lab") {
+        println!(r#"{{"imeDispatch":[{},{},{}]}}"#, hwnd.0 as usize, msg, input.is_composing());
+    }""",
+            enter: enter + """
+            if std::env::args().any(|v| v == "--lab") {
+                println!(r#"{{"imeReturn":[{},{}]}}"#, input.is_composing(), m.shift);
+            }""",
+        },
+    )
     # NSH exits the process with its graphics thread parked to avoid
     # driver teardown under the loader lock. Join Core on the waiting
     # thread after the UI loop ends and before the same ExitProcess.

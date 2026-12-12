@@ -1,4 +1,4 @@
-"""Audit opaque glyph interiors and actual row fills in AppKit backing PNGs."""
+"""Audit real glyph cores and row fills, including antialiased AppKit captures."""
 
 from collections import Counter
 from io import BytesIO
@@ -12,24 +12,54 @@ root = Path(sys.argv[1])
 
 def load(name):
     im = Image.open(root / ("shot-" + name + ".png"))
-    assert im.size == (2560, 1720)
+    assert im.width >= 1280 and im.width * 860 == im.height * 1280, im.size
+    profile = "untagged, treated as sRGB"
     if "icc_profile" in im.info:
         icc = ImageCms.ImageCmsProfile(BytesIO(im.info["icc_profile"]))
-        return ImageCms.profileToProfile(
+        profile = ImageCms.getProfileName(icc).strip()
+        im = ImageCms.profileToProfile(
             im, icc, ImageCms.createProfile("sRGB"), outputMode="RGB"
         )
-    return im.convert("RGB")
+    return im.convert("RGB"), profile
 
 
-def sample(colors, target, minimum):
+def region(im, box):
+    # Coordinates refer to the 2x design. Never resample actual glyph pixels.
+    bounds = tuple(round(c * scale) for c, scale in zip(
+        box, (im.width / 2560, im.height / 1720) * 2
+    ))
+    return Counter(im.crop(bounds).getdata())
+
+
+def sample(colors, target, minimum, tolerance=4, rows=None):
     rgb = bytes.fromhex(target)
-    count, value = max(
-        (n, c)
-        for c, n in colors.items()
-        if max(abs(x - y) for x, y in zip(c, rgb)) <= 4
-    )
-    assert count >= minimum, (target, count)
-    return {"target": target, "sample": bytes(value).hex(), "pixels": count}
+    hits = [
+        (n, value) for value, n in colors.items()
+        if max(abs(x - y) for x, y in zip(value, rgb)) <= tolerance
+    ]
+    count = sum(n for n, _ in hits)
+    assert count >= minimum, (target, count, minimum, tolerance)
+    if rows:
+        # On a 1x display, even a 2x bitmap can have antialiased glyph
+        # interiors. Test the LOWEST contrast of all matched real pixels,
+        # never the palette value or a reconstructed foreground.
+        ratios, value = min(
+            ((contrast(value, rows), value) for _, value in hits),
+            key=lambda pair: min(pair[0]),
+        )
+        assert min(ratios) >= 4.5, (target, value, ratios)
+    else:
+        _, value = max(hits)
+    result = dict(target=target, sample=bytes(value).hex(), pixels=colors[value],
+                  matchedPixels=count, channelTolerance=tolerance)
+    if rows:
+        result["ratios"] = [round(v, 4) for v in ratios]
+    return result
+
+
+def contrast(value, rows):
+    a = lum(value)
+    return [(max(a, b) + 0.05) / (min(a, b) + 0.05) for b in rows]
 
 
 def lum(sample):
@@ -39,7 +69,7 @@ def lum(sample):
 
     return sum(
         linear(c) * w
-        for c, w in zip(bytes.fromhex(sample["sample"]), (0.2126, 0.7152, 0.0722))
+        for c, w in zip(sample, (0.2126, 0.7152, 0.0722))
     )
 
 
@@ -58,29 +88,29 @@ for theme, bg, fg, ring in [
         "95979b",
     ),
 ]:
-    diff = load(theme + "-diff-fixed")
-    colors = Counter(diff.crop((560, 370, 2480, 1660)).getdata())
+    diff, profile = load(theme + "-diff-fixed")
+    colors = region(diff, (560, 370, 2480, 1660))
     rows = [sample(colors, c, 10000) for c in bg.split()]
+    backgrounds = [lum(bytes.fromhex(row["sample"])) for row in rows]
     tokens = {}
     for role, c in zip(
         "added removed keyword comment function string number body lineNumber addedStat removedStat".split(),
         fg.split() + [fg.split()[3]] + fg.split()[:2],
     ):
-        region = {
-            "lineNumber": (560, 540, 755, 1660),
-            "addedStat": (560, 370, 2480, 470),
-            "removedStat": (560, 370, 2480, 470),
-        }.get(role)
-        token = sample(
-            Counter(diff.crop(region).getdata()) if region else colors, c, 10
-        )
-        a = lum(token)
-        token["ratios"] = [
-            round((max(a, lum(b)) + 0.05) / (min(a, lum(b)) + 0.05), 4) for b in rows
-        ]
-        assert min(token["ratios"]) >= 4.5, token
+        if role in ("addedStat", "removedStat"):
+            # Only the digits in the first two file headers, excluding
+            # the full-coverage green/red bars down the left margin.
+            headers = [
+                sample(region(diff, box), c, 2, 12, backgrounds)
+                for box in [(2270, 370, 2480, 470), (2270, 930, 2480, 1020)]
+            ]
+            token = dict(min(headers, key=lambda h: min(h["ratios"])), headers=headers)
+        else:
+            area = region(diff, (560, 540, 755, 1660)) if role == "lineNumber" else colors
+            token = sample(area, c, 10, 6, backgrounds)
         tokens[role] = token
-    focus = load(theme + "-focus")
+    focus, focus_profile = load(theme + "-focus")
+    assert focus.size == diff.size and focus_profile == profile
     blue = sum(
         n
         for (r, g, b), n in Counter(focus.getdata()).items()
@@ -88,9 +118,11 @@ for theme, bg, fg, ring in [
     )
     assert blue == 0, blue
     result[theme] = dict(
+        dimensions=diff.size,
+        sourceProfile=profile,
         rows=rows,
         tokens=tokens,
         blueFocusPixels=blue,
-        ring=sample(Counter(focus.crop((460, 210, 830, 725)).getdata()), ring, 1000),
+        ring=sample(region(focus, (460, 210, 830, 725)), ring, 1000),
     )
 (root / "contrast-audit.json").write_text(json.dumps(result, indent=2) + "\n")

@@ -261,6 +261,28 @@ def ime(pid, send, until, events, watched):
     if win:
         u = ctypes.windll.user32
 
+        from ctypes import wintypes as wt
+
+        # The top-level NSH WndProc routes to a windowless RichEdit via
+        # text_input::ime. Verify the focused HWND and native guard on receipt.
+        class GuiThreadInfo(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wt.DWORD), ("flags", wt.DWORD),
+                ("active", wt.HWND), ("focus", wt.HWND), ("capture", wt.HWND),
+                ("menu", wt.HWND), ("move", wt.HWND), ("caret", wt.HWND),
+                ("rect", wt.RECT),
+            ]
+
+        info = GuiThreadInfo()
+        info.cbSize = ctypes.sizeof(info)
+        tid = u.GetWindowThreadProcessId(hwnd, None)
+        if not u.GetGUIThreadInfo(tid, ctypes.byref(info)):
+            raise ctypes.WinError()
+        print("IME thread", tid, "active", info.active, "focus", info.focus)
+        assert info.focus == hwnd, (info.focus, hwnd)
+        u.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.SendMessageW.restype = ctypes.c_ssize_t
+
         def msg(code, value=0, param=0):
             result = u.SendMessageW(hwnd, code, value, param)
             print(
@@ -276,8 +298,13 @@ def ime(pid, send, until, events, watched):
             msg(0x100, 13, 0x1C0001)
             msg(0x101, 13, -1071906815)
 
-        msg(0x10D)
-        msg(0x10F, 0, 8)
+        def dispatch(code, composing, flags=0):
+            msg(code, 0, flags)
+            actual = until("imeDispatch")
+            assert actual == [hwnd, code, composing], actual
+
+        dispatch(0x10D, True)
+        dispatch(0x10F, True, 8)
     else:
 
         def key(*keys):
@@ -289,12 +316,14 @@ def ime(pid, send, until, events, watched):
             key("Return")
 
         key("ctrl+shift+u", "4", "f", "6", "0")
-    until("composing", True)
+        until("composing", True)
     enter()
+    if win:
+        assert until("imeReturn") == [True, False]
     time.sleep(0.35)
     assert not any(v.get("rpc") == "project.bot.submitInput" for v in events)
     if win:
-        msg(0x10E)
+        dispatch(0x10E, False)
         for c in "你好":
             msg(0x102, ord(c), 1)
         assert u.GetForegroundWindow() == hwnd
@@ -302,6 +331,7 @@ def ime(pid, send, until, events, watched):
         try:
             time.sleep(0.12)
             enter()
+            assert until("imeReturn") == [False, True]
         finally:
             u.keybd_event(16, 0, 2, 0)
     else:
@@ -309,8 +339,10 @@ def ime(pid, send, until, events, watched):
     time.sleep(0.3)
     send("inspect-editor")
     draft = until("draft")
-    assert "你" in draft and draft.endswith("\n"), repr(draft)
+    assert draft == ("你好\n" if win else "你\n"), repr(draft)
     enter()
+    if win:
+        assert until("imeReturn") == [False, False]
     until("rpc", "project.bot.submitInput")
     time.sleep(0.3)
     assert sum(v.get("rpc") == "project.bot.submitInput" for v in events) == 1
