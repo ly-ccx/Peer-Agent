@@ -170,7 +170,9 @@ fn headers(
 fn descriptor(flat: &Value) -> Result<(&str, &'static Value), ModelError> {
     let provider = text(flat, "channelId")
         .unwrap_or_else(|| {
-            if flat["provider"] == "anthropic" {
+            if flat["providerType"] == "openai" && flat["authMethod"] == "oauth_chatgpt" {
+                "openai"
+            } else if flat["provider"] == "anthropic" {
                 "anthropic"
             } else {
                 "openai-compatible"
@@ -329,6 +331,11 @@ pub(super) fn resolve(flat: &Value, selected: &Value) -> Result<Channel, ModelEr
         reasoning["supported"] = json!(style != "none");
     }
     let effort = selected["reasoningEffort"].as_str().unwrap_or("default");
+    // A configured subscription model can be newer than the bundled registry.
+    // Its identifier is data, never a URL component or a lookup-based admission rule.
+    if auth == "oauth_chatgpt" && flat["model"].as_str() != Some(model) {
+        return Err(ModelError::new("model_selection_invalid"));
+    }
     if effort.len() > 64 {
         return Err(ModelError::new("model_generation_invalid"));
     }
@@ -404,6 +411,23 @@ mod tests {
             value["wireOverride"] = json!(wire);
         }
         value
+    }
+
+    #[test]
+    fn chatgpt_unknown_safe_ids_keep_their_model_effort_and_fixed_origin() {
+        let mut row = flat("gpt-6.9-future", Some("https://untrusted.invalid"), None);
+        row["authMethod"] = json!("oauth_chatgpt");
+        let result = resolve(&row, &json!({"reasoningEffort":"persistent"})).unwrap();
+        assert_eq!(
+            result.endpoint,
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(result.context_window_override, Some(128000));
+        assert_eq!(result.generation.effort, "persistent");
+        for id in ["bad/name", "bad id", "../bad", "bad\n"] {
+            row["model"] = json!(id);
+            assert!(resolve(&row, &json!({})).is_err());
+        }
     }
 
     #[test]

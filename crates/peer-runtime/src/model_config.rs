@@ -293,6 +293,19 @@ pub async fn load_session_model(
                 .unwrap(),
         )?
         .0;
+        if resolved.auth_method == "oauth_chatgpt"
+            && let Some(entry) =
+                crate::subscription_catalog::cached_model(home, &oauth, &resolved.model).await
+        {
+            resolved.context_window = entry.context_window.or(resolved.context_window);
+            resolved.generation.supports_vision = entry.supports_vision;
+            resolved.generation.supports_reasoning = entry.supports_reasoning;
+            if resolved.generation.effort == "default"
+                && let Some(default) = entry.reasoning_default_effort
+            {
+                resolved.generation.effort = default;
+            }
+        }
         resolved.endpoint = format!("{base}/responses");
         Some(oauth)
     } else {

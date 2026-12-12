@@ -10,19 +10,7 @@ import {
   DEEPSEEK_OPENAI_BASE_URL,
 } from '../provider-channels.mjs';
 
-// OpenAI 订阅(ChatGPT OAuth)模型目录(ADR 28)。
-//
-// 端点事实(参考 cline / opencode 的订阅实现):
-// - 订阅对话只走 https://chatgpt.com/backend-api/codex/responses。
-// - 该 codex 平面**没有列模型接口**,订阅可用模型由内置目录维护。
-// - 历史上曾用订阅 token 去打 https://api.openai.com/v1/models(按量计费平面):
-//   要么 401,要么(本机网络)直接 ECONNRESET,且即便成功也只会混进订阅用不了的
-//   API-only 模型。因此**不再发起这次注定失败的请求**——内置清单即权威目录。
-//
-// 入参 tokens 形如 { access, accountId },仅用于登录态判定,不参与列模型。
-
-// 订阅(codex 平面)权威模型清单。按"新→旧"排列,第一项即默认"最新"。
-// label 用 ChatGPT 客户端展示名,id 用 codex 端点接受的小写标识。
+// ADR 28 · 仅离线无缓存时使用。在线订阅目录与凭据由 Core 管理。
 const SUBSCRIPTION_CONTEXT_OPTIONS = Object.freeze([
   Object.freeze({
     id: 'contextTier',
@@ -36,18 +24,21 @@ const SUBSCRIPTION_CONTEXT_OPTIONS = Object.freeze([
   }),
 ]);
 
-function withSubscriptionContextOptions(metadata) {
-  return {
-    ...metadata,
-    contextWindow: SUBSCRIPTION_CONTEXT_OPTIONS[0].defaultValue,
-    modelOptions: SUBSCRIPTION_CONTEXT_OPTIONS,
-  };
-}
+const legacyContext = { contextWindow: 400_000, modelOptions: SUBSCRIPTION_CONTEXT_OPTIONS };
 
 const SUBSCRIPTION_CATALOG = [
-  // ChatGPT OAuth 订阅统一提供 400K / 1M 两档；模型自身输出上限仍独立保留。
+  {
+    id: 'gpt-6.3-astra',
+    label: 'GPT-6.3 Astra',
+    contextWindow: 272_000,
+    supportsVision: true,
+    supportsReasoning: true,
+    reasoningDefaultEffort: 'medium',
+    reasoningEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+  },
   {
     // https://developers.openai.com/api/docs/models/gpt-6.2-astra
+    ...legacyContext,
     id: 'gpt-6.2-astra',
     label: 'GPT-6.2 Astra',
     maxOutputTokens: 128_000,
@@ -65,6 +56,7 @@ const SUBSCRIPTION_CATALOG = [
   },
   {
     // https://developers.openai.com/api/docs/models/gpt-6.2-sol
+    ...legacyContext,
     id: 'gpt-6.2-sol',
     label: 'GPT-6.2 Sol',
     maxOutputTokens: 128_000,
@@ -81,9 +73,9 @@ const SUBSCRIPTION_CATALOG = [
     reasoningEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
   },
   {
+    ...legacyContext,
     id: 'gpt-6-astra',
     label: 'GPT-6 Astra',
-    contextWindow: 272_000,
     maxOutputTokens: 128_000,
     inputPrice: 10,
     outputPrice: 50,
@@ -95,6 +87,7 @@ const SUBSCRIPTION_CATALOG = [
   },
   {
     // https://developers.openai.com/api/docs/models/gpt-6.1-sol
+    ...legacyContext,
     id: 'gpt-6.1-sol',
     label: 'GPT-6.1 Sol',
     maxOutputTokens: 128_000,
@@ -114,6 +107,7 @@ const SUBSCRIPTION_CATALOG = [
     // https://developers.openai.com/api/docs/models/gpt-6.1-terra (2026-11-02)
     // OAuth reuses Peer's existing local context tiers, not the public API window.
     // Codex advertises low..max; API-only none and delegated ultra are not mapped here.
+    ...legacyContext,
     id: 'gpt-6.1-terra',
     label: 'GPT-6.1 Terra',
     maxOutputTokens: 128_000,
@@ -130,9 +124,9 @@ const SUBSCRIPTION_CATALOG = [
     reasoningEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
   },
   {
+    ...legacyContext,
     id: 'gpt-6-sol',
     label: 'GPT-6 Sol',
-    contextWindow: 272_000,
     maxOutputTokens: 128_000,
     inputPrice: 2,
     outputPrice: 10,
@@ -143,9 +137,9 @@ const SUBSCRIPTION_CATALOG = [
     reasoningEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
   },
   {
+    ...legacyContext,
     id: 'gpt-6-luna',
     label: 'GPT-6 Luna',
-    contextWindow: 272_000,
     maxOutputTokens: 128_000,
     inputPrice: 0.1,
     outputPrice: 0.5,
@@ -159,11 +153,11 @@ const SUBSCRIPTION_CATALOG = [
   // Codex 原生强度包含 xhigh/max 等值；GPT-5.6 完整暴露五档，避免将 xhigh 与 max 压缩为同一产品档位。
   // ChatGPT OAuth 订阅可用上下文窗口为 272k tokens；价格与 cached-input 能力来自 OpenAI 模型目录。
   // 注: gpt-5.5 已被上游 codex 端点下线(404 model_not_found)，不再进入内置目录；
-  // 历史遗留的 gpt-5.5 记录由 llm-config-store 迁移逻辑自愈为默认模型。
+  // 仅修复 label 唯一对应已知别名的旧记录。
   {
+    ...legacyContext,
     id: 'gpt-5.6-sol',
     label: 'GPT-5.6 Sol',
-    contextWindow: 272_000,
     maxOutputTokens: 128_000,
     inputPrice: 5,
     outputPrice: 30,
@@ -174,9 +168,9 @@ const SUBSCRIPTION_CATALOG = [
     reasoningEffortLevels: ['low', 'default', 'high', 'xhigh', 'max'],
   },
   {
+    ...legacyContext,
     id: 'gpt-5.6-terra',
     label: 'GPT-5.6 Terra',
-    contextWindow: 272_000,
     maxOutputTokens: 128_000,
     inputPrice: 2.5,
     outputPrice: 15,
@@ -187,9 +181,9 @@ const SUBSCRIPTION_CATALOG = [
     reasoningEffortLevels: ['low', 'default', 'high', 'xhigh', 'max'],
   },
   {
+    ...legacyContext,
     id: 'gpt-5.6-luna',
     label: 'GPT-5.6 Luna',
-    contextWindow: 272_000,
     maxOutputTokens: 128_000,
     inputPrice: 1,
     outputPrice: 6,
@@ -200,9 +194,9 @@ const SUBSCRIPTION_CATALOG = [
     reasoningEffortLevels: ['low', 'default', 'high', 'xhigh', 'max'],
   },
   {
+    ...legacyContext,
     id: 'gpt-5.4',
     label: 'GPT-5.4',
-    contextWindow: 272_000,
     maxOutputTokens: 128_000,
     inputPrice: 2.5,
     outputPrice: 15,
@@ -218,25 +212,20 @@ const SUBSCRIPTION_CATALOG = [
     },
   },
   {
+    ...legacyContext,
     id: 'gpt-5.4-mini',
     label: 'GPT-5.4-Mini',
-    contextWindow: 400_000,
     maxOutputTokens: 128_000,
     inputPrice: 0.75,
     outputPrice: 4.5,
     cacheReadPrice: 0.075,
   },
-  { id: 'gpt-5.3-codex-spark', label: 'GPT-5.3-Codex-Spark' },
+  { ...legacyContext, id: 'gpt-5.3-codex-spark', label: 'GPT-5.3-Codex-Spark' },
 ];
 
 // 订阅默认模型(新建订阅 / 迁移旧值时落到此)。
 const DEFAULT_SUBSCRIPTION_MODEL = 'gpt-6.2-astra';
 
-for (let index = 0; index < SUBSCRIPTION_CATALOG.length; index += 1) {
-  SUBSCRIPTION_CATALOG[index] = withSubscriptionContextOptions(SUBSCRIPTION_CATALOG[index]);
-}
-
-// 合法订阅模型 id 集合,用于迁移时判定旧值是否仍有效。
 const SUBSCRIPTION_MODEL_IDS = new Set(SUBSCRIPTION_CATALOG.map((m) => m.id));
 const SUBSCRIPTION_MODEL_METADATA = new Map(SUBSCRIPTION_CATALOG.map((m) => [m.id, m]));
 
@@ -282,7 +271,7 @@ function rewriteDeepSeekCatalogRequest({ baseUrl, wire, headers = {}, apiKey } =
   return { root: openaiRoot, wire: 'openai-chat', headers: nextHeaders };
 }
 
-// 订阅 codex 端点仅允许权威内置目录中的模型。
+// Legacy offline membership check only.
 function isSubscriptionUsableModel(id) {
   if (typeof id !== 'string') return false;
   return SUBSCRIPTION_MODEL_IDS.has(id);
@@ -318,15 +307,7 @@ function resolveSubscriptionContextWindow(metadata, values = {}) {
   return choice?.contextWindow ?? metadata?.contextWindow;
 }
 
-/**
- * 列出订阅(ChatGPT OAuth)可用模型。
- *
- * codex 订阅平面无列模型接口,内置清单即权威目录,因此直接返回静态清单,
- * source='builtin'(表示"内置权威目录",而非"远程失败后的兜底")。
- *
- * @param {{ access?: string, accountId?: string }} _tokens 仅占位,不参与列模型。
- * @returns {Promise<{ models: Array<{id:string,label:string}>, source: 'builtin' }>}
- */
+// Offline fallback for callers without Core.
 export async function listSubscriptionModels(_tokens) {
   return { models: [...SUBSCRIPTION_CATALOG], source: 'builtin' };
 }
@@ -491,19 +472,30 @@ export async function listOpenAICompatibleModels({
     url = `${root}/models`;
   }
 
-  const res = await doFetch(url, {
-    method: 'GET',
-    headers: reqHeaders,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`models list failed: HTTP ${res.status} ${text.slice(0, 200)}`);
+  const seen = new Set();
+  const rows = new Map();
+  const signal = AbortSignal.timeout(timeoutMs);
+  let next = url;
+  while (next) {
+    if (seen.size >= 64 || seen.has(next)) throw new Error('models_pagination_invalid');
+    seen.add(next);
+    const res = await doFetch(next, { method: 'GET', headers: reqHeaders, signal });
+    if (!res.ok) throw new Error(`models list failed: HTTP ${res.status}`);
+    const data = await res.json();
+    for (const model of normalizeApiModelList(data, catalogWire)) {
+      if (isLikelyChatModel(model.id) && !rows.has(model.id)) rows.set(model.id, model);
+    }
+    next = '';
+    const gemini = catalogWire === 'gemini';
+    if (gemini ? data.nextPageToken : catalogWire === 'anthropic-messages' && data.has_more) {
+      const cursor = gemini ? data.nextPageToken : (data.last_id ?? data.data?.at(-1)?.id);
+      if (typeof cursor !== 'string' || !cursor.trim() || cursor.length > 4096) throw new Error('models_cursor_invalid');
+      const page = new URL(url);
+      page.searchParams.set(gemini ? 'pageToken' : 'after_id', cursor);
+      next = page.href;
+    }
   }
-  const data = await res.json();
-  const providerModels = sortNewestFirst(
-    normalizeApiModelList(data, catalogWire).filter((m) => isLikelyChatModel(m.id)),
-  );
+  const providerModels = sortNewestFirst([...rows.values()]);
   // A provider fetch mock should not accidentally become the registry transport too.
   // Production enrichment uses the bundled pricing catalog.
   const registry = fetchImpl && !registryFetchImpl

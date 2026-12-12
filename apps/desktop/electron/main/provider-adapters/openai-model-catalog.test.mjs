@@ -38,10 +38,10 @@ test('sortNewestFirst orders by created desc, missing last', () => {
   assert.deepEqual(sorted.map((m) => m.id), ['c', 'd', 'a', 'b']);
 });
 
-test('subscription catalog: default is newest (gpt-6.2-astra) and first entry', () => {
+test('subscription catalog: default is independent of catalog order', () => {
   assert.equal(DEFAULT_SUBSCRIPTION_MODEL, 'gpt-6.2-astra');
-  assert.equal(SUBSCRIPTION_CATALOG[0].id, 'gpt-6.2-astra');
-  assert.equal(SUBSCRIPTION_CATALOG[1].id, 'gpt-6.2-sol');
+  assert.equal(SUBSCRIPTION_CATALOG[1].id, 'gpt-6.2-astra');
+  assert.equal(SUBSCRIPTION_CATALOG[2].id, 'gpt-6.2-sol');
   // FALLBACK_MODELS 是同一份清单的兼容别名。
   assert.equal(FALLBACK_MODELS, SUBSCRIPTION_CATALOG);
 });
@@ -161,7 +161,7 @@ test('GPT-6.1 Terra is selectable independently of Sol with subscription reasoni
   assert.equal(DEFAULT_SUBSCRIPTION_MODEL, 'gpt-6.2-astra');
 });
 
-test('GPT-5.6 subscription models expose cache pricing and max reasoning', () => {
+test('GPT-5.6 legacy subscription models expose cache pricing and max reasoning', () => {
   const expected = new Map([
     ['gpt-5.6-sol', { inputPrice: 5, cacheReadPrice: 0.5, outputPrice: 30 }],
     ['gpt-5.6-terra', { inputPrice: 2.5, cacheReadPrice: 0.25, outputPrice: 15 }],
@@ -180,7 +180,7 @@ test('GPT-5.6 subscription models expose cache pricing and max reasoning', () =>
 });
 
 test('subscription models expose 400K and 1M context tiers', () => {
-  for (const model of SUBSCRIPTION_CATALOG) {
+  for (const model of SUBSCRIPTION_CATALOG.slice(1)) {
     const contextOption = model.modelOptions?.find((option) => option.id === 'contextTier');
     assert.ok(contextOption, `${model.id} should expose contextTier`);
     assert.equal(contextOption.defaultValue, 400_000);
@@ -217,17 +217,17 @@ test('subscription model id set covers the catalog, excludes API-only ids', () =
   assert.equal(SUBSCRIPTION_MODEL_IDS.has('gpt-5-codex'), false);
 });
 
-test('listSubscriptionModels returns built-in authoritative catalog (no network)', async () => {
-  // codex 订阅平面无列模型接口:内置清单即权威目录,source='builtin',永不发起请求。
+test('listSubscriptionModels returns offline catalog (no network)', async () => {
   const res = await listSubscriptionModels({ access: 'tok', accountId: 'acct' });
   assert.equal(res.source, 'builtin');
   assert.equal(res.error, undefined);
-  assert.equal(res.models[0].contextWindow, 400_000);
-  assert.equal(res.models[0].inputPrice, 8);
-  assert.equal(res.models[0].outputPrice, 40);
+  assert.equal(res.models[0].contextWindow, 272_000);
+  assert.equal(res.models[0].inputPrice, undefined);
+  assert.equal(res.models[0].outputPrice, undefined);
   assert.deepEqual(
     res.models.map((m) => m.id),
     [
+      'gpt-6.3-astra',
       'gpt-6.2-astra',
       'gpt-6.2-sol',
       'gpt-6-astra',
@@ -248,7 +248,7 @@ test('listSubscriptionModels returns built-in authoritative catalog (no network)
 test('listSubscriptionModels returns a copy (caller cannot mutate catalog)', async () => {
   const res = await listSubscriptionModels({});
   res.models.push({ id: 'x', label: 'x' });
-  assert.equal(SUBSCRIPTION_CATALOG.length, 13);
+  assert.equal(SUBSCRIPTION_CATALOG.length, 14);
 });
 
 test('isSubscriptionUsableModel keeps catalog models, drops API-only models', () => {
@@ -458,7 +458,7 @@ test('listOpenAICompatibleModels throws clear HTTP error', async () => {
       baseUrl: 'https://example.test/v1',
       fetchImpl: async () => ({ ok: false, status: 401, text: async () => 'bad key' }),
     }),
-    /models list failed: HTTP 401 bad key/,
+    /models list failed: HTTP 401/,
   );
 });
 
@@ -529,7 +529,7 @@ for (const fallbackCatalog of [undefined, [{ id: 'deepseek-chat' }]]) {
         baseUrl: 'https://api.deepseek.com', fallbackCatalog,
       },
       fetchImpl: async () => ({ ok: false, status: 404, text: async () => 'not found' }),
-    }), /models list failed: HTTP 404 not found/);
+    }), /models list failed: HTTP 404/);
   });
 }
 
@@ -560,6 +560,32 @@ test('listModelCatalogForChannel keeps plain remote failure for channels without
       baseUrl: 'https://example.test/v1',
       fetchImpl: async () => ({ ok: false, status: 500, text: async () => 'boom' }),
     }),
-    /models list failed: HTTP 500 boom/,
+    /models list failed: HTTP 500/,
   );
 });
+
+test('offline registry and explicit CLI default match desktop definitions', async () => {
+  const { readFileSync } = await import('node:fs');
+  const registry = JSON.parse(readFileSync(new URL('../../../../../packages/protocol/contracts/native-cli/model-oauth-registry.json', import.meta.url)));
+  assert.deepEqual(registry.subscriptionCatalog, SUBSCRIPTION_CATALOG);
+  assert.equal(registry.defaultSubscriptionModel, DEFAULT_SUBSCRIPTION_MODEL);
+  assert.deepEqual(SUBSCRIPTION_CATALOG[0].reasoningEffortLevels, ['low','medium','high','xhigh','max','ultra','persistent']);
+});
+
+for (const wire of ['gemini', 'anthropic-messages']) {
+  test(wire + ' follows pages and rejects repeated cursors', async () => {
+    const gemini = wire === 'gemini';
+    const urls = [];
+    const config = { wire, baseUrl: 'https://example.test', fetchImpl: async url => {
+      urls.push(new URL(url));
+      const id = 'model-' + urls.length;
+      return { ok: true, json: async () => gemini
+        ? { models: [{ name: 'models/' + id, supportedGenerationMethods: ['generateContent'] }], nextPageToken: urls.length === 2 ? null : 'a/b' }
+        : { data: [{ id }], has_more: urls.length !== 2, last_id: 'a/b' } };
+    } };
+    const result = await listOpenAICompatibleModels(config);
+    assert.equal(result.models.length, 2);
+    assert.equal(urls[1].searchParams.get(gemini ? 'pageToken' : 'after_id'), 'a/b');
+    await assert.rejects(listOpenAICompatibleModels(config), /models_pagination_invalid/);
+  });
+}

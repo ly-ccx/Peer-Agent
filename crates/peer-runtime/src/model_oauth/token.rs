@@ -396,17 +396,12 @@ mod tests {
                 case["expected"].as_u64()
             );
         }
-        for rejected in ["gpt-4o", "unknown", "gpt-5.5"] {
+        for rejected in ["", "bad model", "../bad", "id\n"] {
             assert!(context_window("oauth_chatgpt", rejected, &json!({})).is_err());
         }
         let values: Value = serde_json::from_str("{\"contextTier\":1e6}").unwrap();
         assert_eq!(
-            context_window(
-                "oauth_chatgpt",
-                data["contextCases"][0]["model"].as_str().unwrap(),
-                &values
-            )
-            .unwrap(),
+            context_window("oauth_chatgpt", "gpt-6.2-astra", &values).unwrap(),
             Some(1_000_000)
         );
     }

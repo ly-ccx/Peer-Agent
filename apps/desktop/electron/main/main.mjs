@@ -1,4 +1,4 @@
-import { readRoutingRuntimeDirectory, recordRoutingRuntimeProbes } from './routing-runtime-directory.mjs';
+import { readRoutingRuntimeDirectory, recordRoutingRuntimeProbes, markRoutingProbeFailure } from './routing-runtime-directory.mjs';
 import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
 import { createComputerUseHotkey } from './computer-use-hotkey.mjs';
@@ -407,7 +407,11 @@ const MCP_OAUTH_CALLBACK_URL = mcpOAuthCallback.url;
 const closeMcpOAuthCallback = mcpOAuthCallback.dispose;
 const waitForMcpOAuthCallback = mcpOAuthCallback.wait;
 
-const llmConfigStore = createLlmConfigStore();
+const llmConfigStore = createLlmConfigStore({
+  invalidateCatalog: id => {
+    if (classicCoreBridge.isAvailable()) void classicCoreBridge.subscriptionModels({ id, invalidate: true }).catch(() => {});
+  },
+});
 const conversationStore = createConversationStore();
 const readNotificationMessages = createConversationNotificationReader(conversationStore);
 const classicAdapter = createClassicJsonlAdapter(conversationStore);
@@ -1506,6 +1510,7 @@ function getOrdinaryBrowserContents(id) {
 }
 
 const providerAccessApplicationService = createProviderAccessApplicationService({
+  listAccountModels: params => classicCoreBridge.subscriptionModels(params),
   fetchQuota: (id, force) => fetchProviderSubscriptionQuota({
     providerId: id,
     llmConfigStore,
@@ -2409,8 +2414,13 @@ function registerDesktopIpcHost() {
       runtime: {
         ...classicCoreBridge,
         runtimeInstancesProbe: async (params) => {
-          const observations = await classicCoreBridge.runtimeInstancesProbe(params);
-          return recordRoutingRuntimeProbes(classicCoreBridge, observations);
+          try {
+            const observations = await classicCoreBridge.runtimeInstancesProbe(params);
+            return recordRoutingRuntimeProbes(classicCoreBridge, observations);
+          } catch (error) {
+            markRoutingProbeFailure(classicCoreBridge, params);
+            throw error;
+          }
         },
       },
       usage: {

@@ -24,7 +24,7 @@ describe('effortLabel', () => {
     assert.equal(effortLabel('max', true), '最大');
     assert.equal(effortLabel('none', true), '无');
     assert.equal(effortLabel('minimal', false), 'Minimal');
-    assert.equal(effortLabel('ultra', true), 'ultra');
+    assert.equal(effortLabel('ultra', true), '极高');
     assert.equal(effortLabel('extended', false), 'extended');
     assert.notEqual(effortLabel('xhigh', false), effortLabel('max', false));
   });
@@ -38,7 +38,7 @@ describe('effortShortLabel', () => {
     assert.equal(effortShortLabel('off', true), '关闭');
     assert.equal(effortShortLabel('none', false), 'None');
     assert.equal(effortShortLabel('xhigh', true), '超高');
-    assert.equal(effortShortLabel('ultra', false), 'ultra');
+    assert.equal(effortShortLabel('ultra', false), 'Ultra');
   });
 });
 

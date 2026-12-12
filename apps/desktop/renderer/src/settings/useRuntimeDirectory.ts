@@ -85,7 +85,8 @@ export function refreshRuntimeDirectory() {
 /** Core runs the all-instance probe with bounded concurrency and returns its revision. */
 export async function probeRuntimeDirectory(ids: readonly string[], all = false) {
   if (!ids.length || (all && state.checking.size > 0)) return;
-  const requested = ids.filter(id => !state.checking.has(id));
+  const requested = [...new Set(ids)].filter(id => !state.checking.has(id));
+  const requestedRevision = state.snapshot?.revision;
   if (!requested.length) return;
   publish({ checking: new Set([...state.checking, ...requested]), error: undefined });
   try {
@@ -99,7 +100,13 @@ export async function probeRuntimeDirectory(ids: readonly string[], all = false)
     return results.filter(result => result.revision === state.snapshot?.revision)
       .flatMap(result => result.probes);
   } catch {
-    publish({ error: 'runtime_probe_unavailable' });
+    if (requestedRevision !== state.snapshot?.revision) return;
+    const probes = { ...state.probes };
+    for (const id of requested) {
+      const prior = probes[id];
+      if (prior) probes[id] = { ...prior, admitted: false, diagnostic: 'runtime_probe_unavailable' };
+    }
+    publish({ probes, error: 'runtime_probe_unavailable' });
   } finally {
     publish({ checking: new Set([...state.checking].filter(id => !requested.includes(id))) });
   }

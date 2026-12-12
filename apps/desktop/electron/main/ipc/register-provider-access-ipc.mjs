@@ -26,7 +26,7 @@ export function createProviderAccessIpcRegistrations({ providers } = {}) {
         ipc.handle('llm:oauth:start', (event, params) => ports.startOAuth(event.sender, params));
         ipc.handle('llm:oauth:open-pending', () => ports.openPendingOAuth());
         ipc.handle('llm:oauth:cancel', () => ports.cancelOAuth());
-        ipc.handle('llm:models:list', (_event, { id } = {}) => ports.listModels(id));
+        ipc.handle('llm:models:list', (_event, { id, force } = {}) => force === true ? ports.listModels(id, true) : ports.listModels(id));
         ipc.handle('llm:models:fetch', (_event, config) => ports.fetchModels(config));
         return () => ports.dispose();
       },

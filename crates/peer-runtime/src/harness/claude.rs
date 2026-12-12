@@ -343,14 +343,8 @@ impl ClaudeStreamJsonDriver {
             }
             config
         };
-        if ["HOME", "USERPROFILE"].iter().any(|name| {
-            std::env::var_os(name)
-                .and_then(|home| Path::new(&home).join(".claude").canonicalize().ok())
-                .is_some_and(|default| default == config)
-        }) {
-            return Err("runtime_config_dir_requires_isolation");
-        }
-        // Default discovery never reads or mutates the user's ordinary Claude account.
+        // Only configured BYOS instances receive a native config override.
+        // Keep the private HOME and protected paths for all tool execution.
         launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), config.clone()));
         Self::spawn(
             launch,

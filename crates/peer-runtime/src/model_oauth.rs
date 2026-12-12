@@ -9,6 +9,7 @@ use crate::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::OnceLock, time::Duration};
+pub mod catalog;
 pub(crate) mod projection;
 #[cfg(test)]
 mod tests;
@@ -39,12 +40,17 @@ pub(crate) fn context_window(
     if auth != "oauth_chatgpt" {
         return Ok(None);
     }
-    let metadata = registry()["subscriptionCatalog"]
+    if !catalog::safe_id(model) {
+        return Err(ModelError::new("model_selection_invalid"));
+    }
+    let Some(metadata) = registry()["subscriptionCatalog"]
         .as_array()
         .unwrap()
         .iter()
         .find(|v| v["id"] == model)
-        .ok_or(ModelError::new("model_subscription_unavailable"))?;
+    else {
+        return Ok(Some(128_000));
+    };
     let definition = metadata["modelOptions"]
         .as_array()
         .into_iter()
@@ -205,6 +211,13 @@ impl ModelOAuth {
         })
     }
     pub(crate) async fn access(&self, cancel: &CancellationToken) -> Result<Access, ModelError> {
+        self.access_inner(cancel, false).await
+    }
+    async fn access_inner(
+        &self,
+        cancel: &CancellationToken,
+        force: bool,
+    ) -> Result<Access, ModelError> {
         let mut expected = tokio::select! { biased; _=cancel.cancelled()=>return Err(ModelError::new("CANCELLED")), state=self.state.lock()=>state };
         let guard = self.binding.transaction(cancel).await?;
         let (secret, revision) = if self.cas {
@@ -230,7 +243,7 @@ impl ModelOAuth {
         let mut token = Token::parse(secret.expose())?;
         token.validate_provider(&self.auth)?;
         token.ensure_ready()?;
-        if !token.current(now_ms()?) {
+        if force || !token.current(now_ms()?) {
             if !self.cas
                 || !self
                     .helper

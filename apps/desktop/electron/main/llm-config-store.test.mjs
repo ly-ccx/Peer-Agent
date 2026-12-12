@@ -470,7 +470,7 @@ test('subscription migration self-heals label/model mismatched records from buil
   assert.equal(persisted.model, 'gpt-6-astra');
 }));
 
-test('subscription migration falls back to default when mismatched label has no unique catalog match', () => withStore(({ configFile }) => {
+test('subscription migration preserves configured IDs when mismatched label has no unique catalog match', () => withStore(({ configFile }) => {
   const dirty = {
     id: '32ddcdf4-9cbd-4ca6-87b1-f3d596cc25d9',
     groupId: '32ddcdf4-9cbd-4ca6-87b1-f3d596cc25d9',
@@ -487,9 +487,8 @@ test('subscription migration falls back to default when mismatched label has no 
   const healed = restored.find((item) => item.id === dirty.id);
 
   assert.ok(healed, 'provider should be restored');
-  // label 与目录条目不再对应，回退到权威默认模型，label 同步为默认模型的展示名。
-  assert.equal(healed.model, 'gpt-6.2-astra');
-  assert.equal(healed.modelLabel, 'GPT-6.2 Astra');
+  assert.equal(healed.model, dirty.model);
+  assert.equal(healed.modelLabel, dirty.modelLabel);
 }));
 
 test('subscription context tiers project through creation, update, and reload', () => withStore(({ configFile }) => {
@@ -2271,4 +2270,19 @@ test('completePrompt drops a rejected temperature on one retry and still redacts
   assert.equal(calls.length, 2);
   assert.equal(calls[1].temperature, undefined);
   assert.equal(calls[1].max_tokens, calls[0].max_tokens);
+}));
+
+test('ChatGPT imported and manual models survive reload without replacing the default', () => withStore(({ configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const head = store.addProvider({ provider:'openai', authMethod:'oauth_chatgpt' });
+  const group = head.groupId ?? head.id;
+  const levels = ['low','medium','high','xhigh','max','ultra','persistent'];
+  store.addModel(group,{model:'gpt-6.3-astra',metadataSource:'remote',contextWindow:333333,reasoningEffortValues:levels,reasoningDefaultEffort:'medium'});
+  store.addModel(group,{model:'gpt-6.9-future',metadataSource:'manual'});
+  const rows = createLlmConfigStore({configFile}).listProviders();
+  assert.equal(rows.find(m=>m.isDefault).model,'gpt-6.2-astra');
+  const remote=rows.find(m=>m.model==='gpt-6.3-astra');
+  assert.equal(remote.contextWindow,333333);
+  assert.deepEqual(remote.reasoningEffortValues,levels);
+  assert.equal(rows.find(m=>m.model==='gpt-6.9-future').metadataSource,'manual');
 }));

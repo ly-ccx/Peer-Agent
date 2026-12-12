@@ -970,7 +970,7 @@
   padding: calc(var(--space-3) + 1px);
   border: 0;
   border-radius: var(--ui-radius-control);
-  background: var(--paper-sheet);
+  background: transparent;
   cursor: pointer;
   transition: background var(--za-motion-fast);
 }
@@ -1004,8 +1004,7 @@
 }
 
 .llm-catalog-item.is-configured {
-  opacity: 0.62;
-  cursor: default;
+  opacity: 1;
 }
 
 .llm-catalog-item-main {
@@ -1033,8 +1032,22 @@
   line-height: 1.45;
 }
 
-.llm-catalog-status.is-configured {
-  color: var(--state-success);
+.llm-catalog-dialog.pa-overlay-panel {
+  background: var(--paper-base);
+}
+
+.llm-catalog-dialog .llm-dialog-header,
+.llm-catalog-dialog .llm-dialog-footer {
+  border: 0;
+}
+
+.llm-catalog-dialog .llm-dialog-header p,
+.llm-catalog-dialog .llm-catalog-summary,
+.llm-catalog-dialog .llm-catalog-item-main code,
+.llm-catalog-dialog .llm-catalog-item-main small,
+.llm-catalog-dialog .llm-catalog-manual small,
+.llm-catalog-dialog .llm-catalog-status {
+  color: var(--graphite-soft);
 }
 
 .llm-catalog-manual {
@@ -1043,10 +1056,7 @@
   justify-content: space-between;
   gap: var(--space-4);
   margin: 0 var(--space-5) var(--space-3);
-  padding: var(--space-3);
-  border: 1px solid transparent;
-  border-radius: var(--ui-radius-control);
-  background: var(--chrome-sunken);
+  padding-block: var(--space-2);
 }
 
 .llm-catalog-manual > div:first-child {

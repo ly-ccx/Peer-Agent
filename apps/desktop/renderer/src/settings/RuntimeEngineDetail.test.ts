@@ -1,3 +1,4 @@
+import { extendedEffortLabels } from '@peer-agent/i18n';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -32,6 +33,7 @@ function loadDetail() {
   runInNewContext(compiled, {
     exports,
     require(id: string) {
+      if (id === '@peer-agent/i18n') return { extendedEffortLabels };
       if (id === 'react') return react;
       if (id === 'react/jsx-runtime') return jsxRuntime;
       if (id.startsWith('./runtimeCatalog')) return runtimeCatalog;
@@ -61,7 +63,7 @@ test('reasoning efforts stay in fixed order and use short Chinese labels', () =>
   assert.equal(formatReasoningEfforts(['custom', 'high', 'low'], false), 'Low · High · custom');
   assert.equal(formatReasoningEfforts(['high', 'low', 'medium', 'xhigh'], true), '低 · 中 · 高 · 超高');
   assert.equal(formatReasoningEfforts(['high', 'default', 'low', 'off', 'none'], false), 'Off · None · Low · Default · High');
-  assert.equal(formatReasoningEfforts(['ultra', 'off', 'minimal'], true), '关闭 · 极低 · ultra');
+  assert.equal(formatReasoningEfforts(['ultra', 'off', 'minimal'], true), '关闭 · 极低 · 极高');
 });
 
 test('runtime detail shows ordered Chinese reasoning efforts', () => {

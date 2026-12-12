@@ -383,7 +383,7 @@ impl CodexLease {
             blockers: vec![],
         };
         let resolution_denied = |code| denied(code).with_probe_failure(Some(code), false);
-        let launch = resolve_instance(instance, None)
+        let launch = resolve_instance(instance)
             .await
             .map_err(resolution_denied)?;
         let variant = serde_json::json!([

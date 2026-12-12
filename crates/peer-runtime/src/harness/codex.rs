@@ -47,15 +47,13 @@ pub(super) async fn handshake(
     // A cold authenticated app-server may fetch its catalog upstream before responding.
     let models = tokio::time::timeout(Duration::from_secs(12), driver.models())
         .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+        .unwrap_or(Err("runtime_model_catalog_timeout"));
     driver
         .cli
         .stop_with_budget(PROBE_CLEANUP_BUDGET)
         .await
         .map_err(|_| "runtime_stop_unconfirmed")?;
-    Ok(models)
+    models
 }
 
 pub(super) async fn inspect(
@@ -574,11 +572,13 @@ impl CodexAppServerHarness {
         self.attempt.as_ref()
     }
     async fn frame(&mut self) -> Result<Value, &'static str> {
-        let bytes = self
-            .cli
-            .line(128 * 1024)
-            .await
-            .map_err(|_| "runtime_disconnected")?;
+        let bytes = self.cli.line(128 * 1024).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                "runtime_frame_limit"
+            } else {
+                "runtime_disconnected"
+            }
+        })?;
         serde_json::from_slice(&bytes).map_err(|_| "runtime_invalid_frame")
     }
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, &'static str> {
@@ -611,7 +611,10 @@ impl CodexAppServerHarness {
                 if let Some(error) = frame.get("error") {
                     let message = error["message"].as_str().unwrap_or("");
                     let lower = message.to_ascii_lowercase();
-                    if lower.contains("unauthorized")
+                    if error["code"] == 401
+                        || error["code"] == 403
+                        || lower.contains("forbidden")
+                        || lower.contains("unauthorized")
                         || lower.contains("authentication")
                         || lower.contains("invalid api key")
                         || lower.contains("invalid_api_key")
@@ -647,7 +650,8 @@ impl CodexAppServerHarness {
         let mut models = BTreeSet::new();
         let mut routing_models = std::collections::BTreeMap::new();
         let mut shared_efforts: Option<Vec<String>> = None;
-        for _ in 0..4 {
+        // 64 pages x 128 KiB per response, also bounded by the handshake deadline.
+        for _ in 0..64 {
             let reply = self
                 .request(
                     "model/list",
@@ -660,7 +664,11 @@ impl CodexAppServerHarness {
                 if row.model.is_empty() || row.model.len() > 256 {
                     return Err("runtime_invalid_frame");
                 }
-                models.insert(row.model.clone());
+                if !super::instance::safe_catalog_id(&row.model)
+                    || !models.insert(row.model.clone())
+                {
+                    continue;
+                }
                 let supported = sort_reasoning_efforts(
                     row.supported_reasoning_efforts
                         .into_iter()
@@ -691,16 +699,19 @@ impl CodexAppServerHarness {
                     });
                 }
                 Some(next)
-                    if !next.is_empty()
+                    if !next.trim().is_empty()
                         && next.len() <= 256
                         && seen_cursors.insert(next.clone()) =>
                 {
                     cursor = Some(next)
                 }
-                Some(_) => return Err("runtime_invalid_frame"),
+                Some(next) if next.trim().is_empty() || next.len() > 256 => {
+                    return Err("runtime_catalog_invalid_cursor");
+                }
+                Some(_) => return Err("runtime_catalog_cursor_loop"),
             }
         }
-        Err("runtime_message_limit")
+        Err("runtime_catalog_page_limit")
     }
 
     async fn open(

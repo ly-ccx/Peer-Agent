@@ -51,7 +51,7 @@ export function BotRuntimeBinding({ profile, zh, busy, onProfile, children }: {
     {kind === 'peer' ? children : row && <div className="bot-settings-row bot-model-settings-row">
       <span>{zh ? '模型与强度' : 'Model and effort'}</span>
       <RuntimeModelPicker binding={binding ?? bindingForRuntime(row)} name={runtimeDisplayName(row, zh)}
-        capabilities={row.probe?.capabilities} zh={zh} saving={saving}
+        capabilities={row.probe?.capabilities} routingModels={row.probe?.routingModels} zh={zh} saving={saving}
         disabled={disabled || !runtimeSelectable(row) || !binding} onChange={save} />
     </div>}
     {error && <div className="bot-runtime-rejection" role="alert"><p>{runtimeReason(error, zh)}</p></div>}

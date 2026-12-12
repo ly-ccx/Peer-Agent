@@ -210,7 +210,7 @@ async fn configured_probe_and_profile_denial_preserve_version_and_catalog_failur
             &catalog,
             "model_catalog",
             "runtime_model_catalog_timeout",
-            "runtime_capability_mismatch",
+            "runtime_model_catalog_timeout",
         ),
     ] {
         write_executable(&bin, script);

@@ -301,19 +301,23 @@ export function LlmSettingsPanel({
   }, []);
 
   // 显式读取远程模型目录。目录结果只用于导入，不会自动替换或删除已配置模型。
-  const loadCatalog = useCallback(async (id: string) => {
+  const catalogGeneration = useRef(0);
+  const loadCatalog = useCallback(async (id: string, force = false) => {
+    const generation = ++catalogGeneration.current;
     setCatalogLoading(true);
     setCatalogResult({ success: true, models: [] });
     try {
-      setCatalogResult(await clientApi.llmListModels({ id }));
+      const next = await clientApi.llmListModels({ id, force });
+      if (generation === catalogGeneration.current) setCatalogResult(next);
     } catch (error: unknown) {
-      setCatalogResult({ success: false, models: [], error: error instanceof Error ? error.message : 'models_list_failed' });
+      if (generation === catalogGeneration.current) setCatalogResult({ success: false, models: [], error: error instanceof Error ? error.message : 'models_list_failed' });
     } finally {
-      setCatalogLoading(false);
+      if (generation === catalogGeneration.current) setCatalogLoading(false);
     }
   }, []);
 
   const loadPendingCatalog = useCallback(async (draft: PendingProviderDraft) => {
+    ++catalogGeneration.current;
     setCatalogLoading(true);
     setCatalogResult({ success: true, models: [] });
     try {
@@ -1191,7 +1195,10 @@ export function LlmSettingsPanel({
             loading={catalogLoading}
             error={catalogResult.error}
             selectionMode="multiple"
-            onRefresh={() => void loadCatalog(target.id)}
+            allowManualModel={target.authMethod === 'oauth_chatgpt'}
+            fetchedAt={catalogResult.fetchedAt}
+            stale={catalogResult.stale}
+            onRefresh={() => void loadCatalog(target.id, true)}
             onImport={handleImportModels}
             onClose={() => setCatalogTargetId(null)}
             onAppliedClose={() => setCatalogTargetId(null)}

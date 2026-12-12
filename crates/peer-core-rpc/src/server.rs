@@ -1691,6 +1691,9 @@ impl ServerContext {
             "classic.mcp.setToolVisibility" => {
                 classic_mcp::handle_set_tool_visibility(self, params)
             }
+            "classic.llm.subscriptionModels" => {
+                classic_llm::handle_subscription_models(self, params).await
+            }
             "classic.llm.catalog" => classic_llm::handle_catalog(self),
             "classic.llm.complete" => classic_llm::handle_complete(self, params).await,
             "classic.llm.quota" => classic_llm::handle_quota(self, params).await,

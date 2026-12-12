@@ -12,7 +12,7 @@ use ratatui::{
     text::Line,
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -366,13 +366,7 @@ async fn connect(home: &Path, authorization: Authorization, cancel: &Cancellatio
             Some(endpoint),
         ),
         Authorization::ChatGpt => {
-            let registry: Value = serde_json::from_str(include_str!(
-                "../../../../../packages/protocol/contracts/native-cli/model-oauth-registry.json"
-            ))
-            .map_err(|_| "model_config_invalid")?;
-            let model = registry["subscriptionCatalog"][0]["id"]
-                .as_str()
-                .ok_or("model_config_invalid")?;
+            let model = peer_runtime::subscription_catalog::default_model();
             (
                 "openai",
                 "ChatGPT",
@@ -387,6 +381,9 @@ async fn connect(home: &Path, authorization: Authorization, cancel: &Cancellatio
         "id": provider, "name": name, "displayName": name, "providerType": family,
         "authMethod": auth, "enabled": true, "apiKeyConfigured": key.is_some(),
     });
+    if auth == "oauth_chatgpt" {
+        channel["channelId"] = json!("openai");
+    }
     if let Some(base) = endpoint {
         channel["baseUrl"] = json!(base);
     }
@@ -474,6 +471,7 @@ async fn connect(home: &Path, authorization: Authorization, cancel: &Cancellatio
         })
         .await
         .map_err(|error| error.code)?;
+        let _ = peer_runtime::subscription_catalog::list(home, &provider, false, cancel).await;
     }
     peer_runtime::model_config::load_model(home, &selection, cancel)
         .await

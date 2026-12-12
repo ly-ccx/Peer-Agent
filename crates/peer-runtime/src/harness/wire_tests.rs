@@ -574,7 +574,7 @@ fi
         super::codex::handshake(&slow, &home),
         super::codex::schema(&slow, &home)
     );
-    handshake.unwrap();
+    assert_eq!(handshake.unwrap_err(), "runtime_disconnected");
     assert!(schema.unwrap().supports_direct_chat);
 
     let stalled_home = home.join("stalled");

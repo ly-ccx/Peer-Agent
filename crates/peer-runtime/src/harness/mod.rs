@@ -139,7 +139,7 @@ impl RuntimeCatalog {
             diagnostic: None,
             admission_blockers: vec![],
         };
-        let probe = async {
+        let probe: Result<(), &'static str> = async {
             let launch = cli_resolve::resolve(engine.ok_or("runtime_kind_reserved")?).await?;
             let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
             if kind == RuntimeKind::Codex {
@@ -162,28 +162,20 @@ impl RuntimeCatalog {
                 .find(|part| is_semver(part))
                 .ok_or("runtime_invalid_version")?;
             result.version = Some(version.to_owned());
+            result.protocol = Some(protocol.into());
             match kind {
                 RuntimeKind::Codex => {
-                    let (handshake, schema) = tokio::join!(
-                        codex::handshake(&launch, dir.path()),
-                        codex::schema(&launch, dir.path())
-                    );
-                    let catalog = handshake?;
-                    result.protocol = Some(protocol.into());
-                    let mut capabilities = schema?;
-                    capabilities.models = catalog.models;
-                    capabilities.efforts = catalog.shared_efforts;
-                    result.capabilities = Some(capabilities);
+                    // No saved instance was supplied. A blank account directory
+                    // must not be reported as the user's available models.
+                    codex::schema(&launch, dir.path()).await?;
+                    Err("runtime_account_unverified")
                 }
                 RuntimeKind::ClaudeCode => {
                     claude::verify_version(version)?;
-                    claude::handshake(&launch, dir.path()).await?;
-                    result.capabilities = Some(claude::capabilities());
+                    Err("runtime_account_unverified")
                 }
                 _ => unreachable!(),
             }
-            result.protocol = Some(protocol.into());
-            Ok(())
         }
         .await;
         result.diagnostic = probe.err().map(str::to_owned);
