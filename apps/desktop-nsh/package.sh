@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 : "${CARGO_TARGET_DIR:=$PWD/target}"
 export CARGO_TARGET_DIR
 test -x "$PEER_NATIVE"
+python3 lab/prepare.py
 cargo build --release --locked
 bundle="$CARGO_TARGET_DIR/Peer NSH.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/bin"

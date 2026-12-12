@@ -1,2 +1,5 @@
 /target
 /lab/fixture/Cargo.lock
+/.upstream
+/lab/__pycache__
+/artifacts

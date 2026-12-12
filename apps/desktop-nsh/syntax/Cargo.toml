@@ -1,12 +1,9 @@
-# Private API-compatible replacement for nsh-base's single grammar loader.
 [package]
-name = "two-face"
-version = "0.4.5"
+name = "peer-nsh-syntax"
+version = "0.1.0"
+license = "MIT"
 edition = "2024"
 publish = false
-
-[features]
-syntect-fancy = []
 
 [dependencies]
 syntect = { version = "5.3", default-features = false, features = ["yaml-load", "regex-fancy"] }

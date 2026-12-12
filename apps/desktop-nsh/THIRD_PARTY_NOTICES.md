@@ -16,15 +16,25 @@ separately installed WebView2 Runtime are not redistributed here.
 The Apache-2.0 NSH libraries are copyright 2026 Longbridge. The MIT notice
 for the objc2 family uses the standard MIT terms and project attribution from
 [upstream](https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md).
-The mac crate uses its Apache alternative. The two-face package name in this
-lockfile resolves only to local code. It contains an original limited Rust
-grammar and no upstream two-face data. Syntect default syntax and theme dumps
-are disabled. The system font is not bundled.
+The mac crate uses its Apache alternative. The syntax loader is first-party.
+Upstream NSH source archive hashes and local edits are in lab/prepare.py.
+The source lock SHA-256 is `b284f36a7d0ae33614d7693f3a1789ddb8a5e85b498d57cbf485fb67b7e4e4c9`.
+
+| Platform | System and distribution boundary |
+|---|---|
+| macOS | AppKit, WebKit and system fonts remain on the OS. The objc2 MIT attribution is L002, Mads Marquart and contributors. |
+| Windows | Edge WebView2 Runtime and VC runtime are external. The linked SDK 1.0.3800.47 x64 static loader has SHA-256 `89c6b872783b8f6c3cedbff618adb42082d455c615453ae10cfc753f1e8f25d8`, with separate terms L373 and L374. |
+| Linux | GTK4, Pango and WebKitGTK are dynamically resolved system packages. No system library redistribution is covered. |
+
+MPL-2.0, if present, requires file-level review and source availability for covered files.
+The allowlist covers Rust packages. SDK hashes and attached notices are checked independently.
+This inventory makes no installation or distribution approval.
 
 ## Component index
 
 | Component | Version | Targets | Declared license | Text |
 |---|---|---|---|---|
+| Microsoft.Web.WebView2 static loader | 1.0.3800.47 | UW | Microsoft SDK license and notices | L373, L374 |
 | adler2 | 2.0.1 | CL CM CW UL UM UW | 0BSD OR MIT OR Apache-2.0 | L003, L004, L005 |
 | aead | 0.5.2 | CL CM CW | MIT OR Apache-2.0 | L006, L007 |
 | aead | 0.6.1 | CL CM CW | MIT OR Apache-2.0 | L006, L008 |
@@ -213,7 +223,7 @@ are disabled. The system font is not bundled.
 | gdk4-sys | 0.11.5 | UL | MIT | L058 |
 | generic-array | 0.14.7 | CL CM CW | MIT | L146 |
 | getrandom | 0.2.17 | CL CM CW | MIT OR Apache-2.0 | L147, L148 |
-| getrandom | 0.3.4 | CL CM CW | MIT OR Apache-2.0 | L147, L149 |
+| getrandom | 0.3.4 | CL CM CW UL UM UW | MIT OR Apache-2.0 | L147, L149 |
 | getrandom | 0.4.3 | CL CM CW | MIT OR Apache-2.0 | L147, L150 |
 | gif | 0.14.2 | UL UM UW | MIT OR Apache-2.0 | L016, L151 |
 | gio | 0.22.11 | UL | MIT | L057, L058 |
@@ -698,7 +708,6 @@ are disabled. The system font is not bundled.
 | zopfli | 0.8.3 | CL CM CW | Apache-2.0 | L370 |
 | zune-core | 0.5.4 | UL UM UW | MIT OR Apache-2.0 OR Zlib | L021, L371, L372 |
 | zune-jpeg | 0.5.15 | UL UM UW | MIT OR Apache-2.0 OR Zlib | L021, L371, L372 |
-| Microsoft.Web.WebView2 static loader | 1.0.3800.47 | UW | Microsoft SDK license and notices | L373, L374 |
 
 ## License texts and attributions
 
