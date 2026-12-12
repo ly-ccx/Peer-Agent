@@ -4,9 +4,22 @@ import { interactionLayers } from '../../app/components/interactionLayers';
 import { isImeKey } from '../../chat/state/compositionGuard';
 
 /** A dock is a peer reading surface, so Tab can move between it and the resource pane. */
-export function useBotDrawerFocus(active: boolean, body: RefObject<HTMLElement | null>, trigger: RefObject<HTMLElement | null>, onClose: () => void) {
+export function useBotDrawerFocus(active: boolean, body: RefObject<HTMLElement | null>, trigger: RefObject<HTMLElement | null>, onClose: () => void, dismissOutside: boolean) {
   const close = useRef(onClose); close.current = onClose;
   useFocusScope(body, active, { trap: false, restore: trigger, ownsScope: () => !interactionLayers.topInteractive() });
+  useEffect(() => {
+    if (!active || !dismissOutside) return;
+    const outside = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node) || body.current?.contains(target) || trigger.current?.contains(target)
+        || interactionLayers.topInteractive()) return;
+      // Keep native pointer focus from undoing the scope's return to the opener.
+      event.preventDefault();
+      close.current();
+    };
+    document.addEventListener('pointerdown', outside, true);
+    return () => document.removeEventListener('pointerdown', outside, true);
+  }, [active, dismissOutside, body, trigger]);
   useEffect(() => {
     if (!active) return;
     const escape = (event: KeyboardEvent) => {

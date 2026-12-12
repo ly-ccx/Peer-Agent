@@ -109,6 +109,12 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
   min-width: var(--pa-drawer-width);
 }
 
+.bot-drawer-dock-frame[data-drawer-cover='true'] > .bot-drawer-dock.is-open {
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-sheet);
+  box-shadow: var(--glass-edge-highlight), var(--shadow-popover);
+}
+
 /* Leave the conversation and its controls legible behind the modal scrim.
    The whole viewport remains a dismiss target, including the composer. */
 .pa-overlay-backdrop--drawer:has(> .bot-drawer-panel) {

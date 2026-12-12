@@ -1669,7 +1669,7 @@ async fn decide_approval_legacy(
     if direct
         && params
             .get("duration")
-            .is_some_and(|value| value != "once" && value != "task")
+            .is_some_and(|value| !value.is_null() && value != "once" && value != "task")
     {
         return Ok(ok_fail("INVALID_APPROVAL_DURATION"));
     }

@@ -116,6 +116,8 @@ export function BotProfileDrawer({
   const [rebinding, setRebinding] = useState(false);
   const [rebindFeedback, setRebindFeedback] = useState<{ readonly kind: 'error' | 'success'; readonly message: string } | null>(null);
   const layout = drawerLayout(width, sidebarWidth, memory.width);
+  const resourceCover = independent && layout === 'cover';
+  const docked = !embedded && (independent || layout === 'push');
   const reserveProfileWidth = resources?.reserveProfileWidth;
   useEffect(() => {
     reserveProfileWidth?.(independent && memory.open && layout === 'push' ? (memory.width ?? DRAWER_WIDTH) : 0);
@@ -194,7 +196,7 @@ export function BotProfileDrawer({
     });
   };
   // A closed dock has no focus root until the entry transition mounts its body.
-  useBotDrawerFocus(!embedded && layout === 'push' && memory.open && dockPhase === 'on', bodyRef, triggerRef, close);
+  useBotDrawerFocus(docked && memory.open && dockPhase === 'on', bodyRef, triggerRef, close, resourceCover);
   useEffect(() => {
     const onResize = () => setWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
@@ -202,7 +204,7 @@ export function BotProfileDrawer({
   }, []);
 
   useEffect(() => {
-    if (embedded || layout !== 'push') return undefined;
+    if (!docked) return undefined;
     if (memory.open) {
       if (!motionEnabled) {
         setDockPhase('on');
@@ -224,7 +226,7 @@ export function BotProfileDrawer({
     }
     setDockPhase((current) => (current === 'off' ? 'off' : 'out'));
     return undefined;
-  }, [embedded, layout, memory.open, motionEnabled]);
+  }, [docked, memory.open, motionEnabled]);
 
   useEffect(() => {
     if (dockPhase !== 'out') return undefined;
@@ -312,7 +314,7 @@ export function BotProfileDrawer({
   );
 
   // When the profile drawer is fully closed (off), never render heavy settings/objectives/policy tabs.
-  if (!embedded && (layout === 'cover' ? !memory.open : dockPhase === 'off')) return null;
+  if (!embedded && (docked ? dockPhase === 'off' : !memory.open)) return null;
 
   const utilityTitle = memory.tab === 'watch' ? i18n.t('projectAgent.drawer.watchDetail')
     : memory.tab === 'timeline' ? i18n.t('projectAgent.drawer.leaseTimeline') : null;
@@ -323,7 +325,7 @@ export function BotProfileDrawer({
     onMemory({ ...memory, open: true, tab, sessionId: null, objectiveId: undefined });
   };
   const body = (requestClose = close) => (
-    <div className="bot-drawer-body" ref={bodyRef}>
+    <div className={resourceCover ? 'bot-drawer-body bot-drawer-panel' : 'bot-drawer-body'} ref={bodyRef}>
       <div className={`bot-drawer-chrome${!inspect ? ' bot-drawer-chrome--bar' : ''}`} hidden={embedded && !!inspect?.replyId && !inspect.evidence}>
         {!embedded && inspect ? <header className="bot-drawer-head">
           <p>{i18n.t(inspect.evidence ? 'projectAgent.evidence.title' : inspect.replyId ? 'projectAgent.chat.context.title' : 'projectAgent.chat.openProcess')}</p>
@@ -416,7 +418,7 @@ export function BotProfileDrawer({
     <BotDocumentPreview workspaceId={workspaceId} i18n={i18n} fromDetail={workspace.detail?.target}>{body()}</BotDocumentPreview>, workspace.detailTarget,
   ) : null;
 
-  if (layout === 'cover') {
+  if (!independent && layout === 'cover') {
     return (
       <Drawer
         onClose={close}
@@ -431,7 +433,7 @@ export function BotProfileDrawer({
 
   return (
     <div className={`bot-drawer-dock-frame${dockPhase === 'on' ? ' is-open' : ''}`} inert={!memory.open}
-      aria-hidden={!memory.open}>
+      aria-hidden={!memory.open} data-drawer-cover={resourceCover}>
       <BotDrawerResizer
         enabled={memory.open && dockPhase === 'on' && layout === 'push'}
         width={memory.width}

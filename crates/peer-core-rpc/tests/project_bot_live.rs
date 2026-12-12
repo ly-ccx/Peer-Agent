@@ -4520,16 +4520,22 @@ async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() 
 
 #[tokio::test]
 async fn adr145_direct_approval_waits_for_desktop_decision_and_stays_out_of_work_cards() {
-    check_adr145_desktop_direct_approval("approve", "approved", false).await;
+    check_adr145_desktop_direct_approval("approve", Some("once"), "approved", false).await;
+}
+
+#[tokio::test]
+async fn adr145_direct_approval_accepts_reject_with_null_duration_without_writing() {
+    check_adr145_desktop_direct_approval("reject", None, "denied", false).await;
 }
 
 #[tokio::test]
 async fn adr145_legacy_desktop_bot_denial_does_not_dispatch_the_write() {
-    check_adr145_desktop_direct_approval("deny", "denied", true).await;
+    check_adr145_desktop_direct_approval("deny", Some("once"), "denied", true).await;
 }
 
 async fn check_adr145_desktop_direct_approval(
     decision: &'static str,
+    duration: Option<&str>,
     expected_state: &str,
     legacy_bot: bool,
 ) {
@@ -4688,8 +4694,9 @@ async fn check_adr145_desktop_direct_approval(
     assert_eq!(refused["code"], "INVALID_APPROVAL_DURATION", "{refused}");
     assert!(!checkout.join("direct.txt").exists());
     let receipt = client.call("project.bot.decideApproval", json!({
-        "workspaceId":workspace,"approvalId":approval_id,"decision":decision,"duration":"once",
+        "workspaceId":workspace,"approvalId":approval_id,"decision":decision,"duration":duration,
     })).await;
+    assert_eq!(receipt["ok"], true, "{receipt}");
     assert_eq!(receipt["approval"]["state"], expected_state, "{receipt}");
     assert!(receipt["approval"]["planId"].is_null() && receipt["approval"]["sessionId"].is_null());
 
