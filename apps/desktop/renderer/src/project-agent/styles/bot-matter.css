@@ -900,6 +900,16 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-fold > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; list-style: none; cursor: pointer; color: var(--graphite-base); font-size: 12.5px; font-weight: 600; user-select: none; }
 .matter-fold > summary::-webkit-details-marker { display: none; }
 .matter-card-fold > summary { padding: 11px 14px; min-height: 38px; }
+/* The rounded card clips an outside focus ring down to its bottom stroke.
+   Keep keyboard focus on the disclosure label inside the card. */
+.matter-detail .matter-card-fold > summary:focus-visible {
+  outline: none;
+}
+.matter-detail .matter-card-fold > summary:focus-visible .matter-fold-label {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: 3px;
+  border-radius: var(--ui-radius-control-compact);
+}
 .matter-card-fold > summary:hover { background: var(--paper-hover); }
 .matter-card-fold-body { display: flex; flex-direction: column; gap: 10px; padding: 0 14px 12px; }
 .matter-fold-label { display: inline-flex; align-items: center; gap: 7px; }

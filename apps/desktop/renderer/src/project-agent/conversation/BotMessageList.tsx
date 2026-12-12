@@ -69,7 +69,7 @@ export function BotMessageList({
   ready, locateMessage,
   hasOlder = false,
   olderError = false,
-  onLoadOlder,
+  onLoadOlder, onLoadNewer,
   highlightedId,
   highlightRequestId = 0,
   i18n,
@@ -112,6 +112,7 @@ export function BotMessageList({
   readonly onReload?: () => void;
   readonly hasOlder?: boolean;
   readonly olderError?: boolean;
+  readonly onLoadNewer?: () => Promise<void>;
   readonly onLoadOlder?: () => Promise<void>;
   readonly highlightedId: string | null;
   readonly highlightRequestId?: number;
@@ -145,7 +146,7 @@ export function BotMessageList({
   const previousRows = useRef({ keys: rowKeys, followRequestId });
   const followingNewInput = previousRows.current.followRequestId !== followRequestId;
   useLayoutEffect(() => { previousRows.current = { keys: rowKeys, followRequestId }; }, [rowKeys, followRequestId]);
-  const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest, preserveMessageId: expandedReplyId });
+  const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest, onLoadNewer, preserveMessageId: expandedReplyId });
   const focusedRequest = useRef<{ key: string; epoch: number; done: boolean } | null>(null);
   const focusKey = focusTaskRequest?.messageId ? `${workspaceId}:${focusTaskRequest.id}:${focusTaskRequest.messageId}:${focusTaskRequest.cardId}` : null;
   if (focusKey && focusedRequest.current?.key !== focusKey) focusedRequest.current = { key: focusKey, epoch: scroll.navigationEpoch, done: false };

@@ -341,3 +341,37 @@ test('rebuilding and version changes stay transient while a damaged read is a ha
     return true;
   });
 });
+
+test('three older pages, switch away and back, then scroll down through 9871 to 9999 without a gap', async () => {
+  const rows = Array.from({ length: 10_000 }, (_, i) => ({ id: String(i), role: 'user', content: String(i), createdAt: '2026-12-12' }));
+  let ids: string[] = [], detached = false, reads = 0;
+  const ports = {
+    read: async ({ before, limit }: { before?: string; limit: number }) => {
+      reads++;
+      const end = before ? Number(before) : rows.length;
+      const start = Math.max(0, end - limit);
+      return { ok: true, messages: rows.slice(start, end), nextCursor: start ? String(start) : null };
+    },
+    publish(snapshot: { messages: readonly { id: string }[]; detached: boolean }) {
+      ids = snapshot.messages.map(message => message.id);
+      detached = snapshot.detached;
+    },
+  };
+  const first = createConversationPager(ports);
+  await first.refresh();
+  for (let n = 0; n < 3; n++) await first.older();
+  const seed = first.windowFor('9847')!;
+  first.stop();
+  const resumed = createConversationPager({ ...ports, seed });
+  await resumed.refresh();
+  assert.equal(detached, true);
+  assert.equal(ids.at(-1), '9871');
+  const before = reads;
+  await Promise.all([resumed.newer(), resumed.newer()]);
+  assert.equal(reads - before, 2);
+  assert.equal(detached, false);
+  assert.deepEqual(ids, rows.slice(9822).map(row => row.id));
+  await resumed.older();
+  assert.deepEqual(ids, rows.slice(9800).map(row => row.id));
+  assert.equal(ids.at(-1), '9999');
+});

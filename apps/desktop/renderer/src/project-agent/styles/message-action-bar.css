@@ -17,14 +17,14 @@
 .bot-user > .bot-message-actions { margin-top: -1px; align-self: flex-end; }
 
 .bot-message-actions[data-latest="true"] {
-  opacity: 0.78;
+  opacity: 1;
   transform: none;
   pointer-events: auto;
 }
 
 @media (hover: none), (forced-colors: active) {
   .bot-message-actions {
-    opacity: 0.78;
+    opacity: 1;
     transform: none;
     pointer-events: auto;
   }
@@ -139,7 +139,7 @@
 }
 
 .bot-message-actions > .bot-message-action-details {
-  min-width: 0;
+  flex: none;
   padding-inline: 8px;
   color: var(--graphite-fade);
   font-size: 11.5px;

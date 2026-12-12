@@ -9,7 +9,7 @@ import { resolveThreadFollowAfterScroll } from '../../chat/state/threadScrollPol
 import { createStreamingScrollScheduler } from '../../chat/state/streamingScrollScheduler.ts';
 import { isImeKey } from '../../chat/state/compositionGuard.ts';
 
-function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot, geometry?: { skipped?: boolean; rowHeight?: number }) {
+function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot, geometry?: { skipped?: boolean; rowHeight?: number; onLoadNewer?: () => Promise<void> }) {
   const effects: (() => void | (() => void))[] = [];
   const layoutEffects: (() => void | (() => void))[] = [];
   const frames = new Map<number, () => void>();
@@ -67,7 +67,7 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot, geo
     require(id: string) { if (id in modules) return modules[id]; throw Error('Unexpected dependency: ' + id); },
   });
   const view = exports.useConversationWindow(rows, null, 0, 0,
-    { identity: 'clicked-bot', ready: true, hasOlder: false, locateMessage: async () => false });
+    { identity: 'clicked-bot', ready: true, hasOlder: false, detached: Boolean(geometry?.onLoadNewer), onLoadNewer: geometry?.onLoadNewer, locateMessage: async () => false });
   let scrollTop = 0;
   const nativeScroll = new Set<() => void>();
   const scroller = {
@@ -320,5 +320,27 @@ test('a rendered conversation row publishes its border-box height', () => {
   const rows = Array.from({ length: 4 }, (_, index) => ({ type: 'message', message: { id: `m${index}`, kind: 'user_input' } }));
   const mounted = mountConversation(rows, undefined, { skipped: false, rowHeight: 240 });
   assert.equal(mounted.view.rowBlockSize('m0'), 240);
+  mounted.dispose();
+});
+
+test('only downward intent near a detached edge requests newer rows, even when wheel cannot move', async () => {
+  let calls = 0;
+  const mounted = mountConversation([], undefined, { onLoadNewer: async () => { calls++; } });
+  const { view, scroller } = mounted;
+  scroller.scrollTop = 720;
+  view.onScroll();
+  view.onWheel({ deltaY: -100 });
+  view.onScroll();
+  scroller.scrollTop = 100;
+  view.onWheel({ deltaY: 1200 });
+  assert.equal(calls, 0);
+  scroller.scrollTop = 720;
+  view.onScroll();
+  view.onWheel({ deltaY: 1200 });
+  assert.equal(calls, 1);
+  assert.equal(mounted.following, false);
+  await Promise.resolve();
+  view.onWheel({ deltaY: 1200 });
+  assert.equal(calls, 2);
   mounted.dispose();
 });

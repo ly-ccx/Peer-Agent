@@ -21,6 +21,7 @@ import { useResourceRead } from '../../ui/resources/useResourceState';
 import { EvidenceView } from './EvidenceView';
 import { PeerIcon } from '../../ui/icons';
 import {
+  DRAWER_WIDTH,
   drawerLayout,
   readMemoryItems,
   resizeDrawer,
@@ -50,6 +51,7 @@ export function BotProfileDrawer({
   workspaceId,
   profile,
   activeRuntimeBinding = null,
+  sidebarWidth,
   modelControls,
   capabilities,
   memory,
@@ -78,6 +80,7 @@ export function BotProfileDrawer({
   readonly activeRuntimeBinding?: RuntimeBinding | null;
   readonly modelControls: BotModelsControlState;
   readonly capabilities: BotCapabilitiesState;
+  readonly sidebarWidth: number;
   readonly memory: DrawerMemory;
   readonly inspect?: BotInspect | null;
   readonly onRestoreInspect: (inspect: BotInspect) => void;
@@ -112,10 +115,10 @@ export function BotProfileDrawer({
   const [pathExists, setPathExists] = useState(modelControls.pathExists);
   const [rebinding, setRebinding] = useState(false);
   const [rebindFeedback, setRebindFeedback] = useState<{ readonly kind: 'error' | 'success'; readonly message: string } | null>(null);
-  const layout = drawerLayout(width);
+  const layout = drawerLayout(width, sidebarWidth, memory.width);
   const reserveProfileWidth = resources?.reserveProfileWidth;
   useEffect(() => {
-    reserveProfileWidth?.(independent && memory.open && layout === 'push' ? (memory.width ?? 414) : 0);
+    reserveProfileWidth?.(independent && memory.open && layout === 'push' ? (memory.width ?? DRAWER_WIDTH) : 0);
     return () => reserveProfileWidth?.(0);
   }, [reserveProfileWidth, independent, memory.open, memory.width, layout]);
   const [dockPhase, setDockPhase] = useState<'off' | 'in' | 'on' | 'out'>(!memory.open ? 'off' : replayEntrance ? 'in' : 'on');
@@ -191,7 +194,7 @@ export function BotProfileDrawer({
     });
   };
   // A closed dock has no focus root until the entry transition mounts its body.
-  useBotDrawerFocus(!embedded && (independent || layout === 'push') && memory.open && dockPhase === 'on', bodyRef, triggerRef, close);
+  useBotDrawerFocus(!embedded && layout === 'push' && memory.open && dockPhase === 'on', bodyRef, triggerRef, close);
   useEffect(() => {
     const onResize = () => setWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
@@ -199,7 +202,7 @@ export function BotProfileDrawer({
   }, []);
 
   useEffect(() => {
-    if (embedded || !independent && layout !== 'push') return undefined;
+    if (embedded || layout !== 'push') return undefined;
     if (memory.open) {
       if (!motionEnabled) {
         setDockPhase('on');
@@ -221,7 +224,7 @@ export function BotProfileDrawer({
     }
     setDockPhase((current) => (current === 'off' ? 'off' : 'out'));
     return undefined;
-  }, [embedded, independent, layout, memory.open, motionEnabled]);
+  }, [embedded, layout, memory.open, motionEnabled]);
 
   useEffect(() => {
     if (dockPhase !== 'out') return undefined;
@@ -413,7 +416,7 @@ export function BotProfileDrawer({
     <BotDocumentPreview workspaceId={workspaceId} i18n={i18n} fromDetail={workspace.detail?.target}>{body()}</BotDocumentPreview>, workspace.detailTarget,
   ) : null;
 
-  if (!independent && layout === 'cover') {
+  if (layout === 'cover') {
     return (
       <Drawer
         onClose={close}
@@ -428,7 +431,7 @@ export function BotProfileDrawer({
 
   return (
     <div className={`bot-drawer-dock-frame${dockPhase === 'on' ? ' is-open' : ''}`} inert={!memory.open}
-      aria-hidden={!memory.open} data-drawer-cover={independent && layout === 'cover'}>
+      aria-hidden={!memory.open}>
       <BotDrawerResizer
         enabled={memory.open && dockPhase === 'on' && layout === 'push'}
         width={memory.width}

@@ -113,6 +113,7 @@
 @container composer (max-width: 500px) {
   .bot-composer-bar .bot-composer-actions .bot-model-toolbar:has(.unified-runtime-anchor) {
     justify-content: flex-end;
+    min-width: min(136px, 100%);
   }
 
   .bot-composer-bar .bot-model-toolbar .unified-runtime-anchor,

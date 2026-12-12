@@ -40,7 +40,7 @@
 
   .appearance-panel-header span {
     @apply text-[11px] font-normal;
-    color: var(--graphite-mute);
+    color: var(--graphite-soft);
   }
 
   /* —— 双栏实时预览 —— */
@@ -57,7 +57,7 @@
 
   .appearance-live-preview-caption {
     @apply px-1 text-[10px] font-medium uppercase tracking-[0.04em];
-    color: var(--graphite-mute);
+    color: var(--graphite-soft);
   }
 
   .appearance-live-code,
@@ -81,7 +81,7 @@
   }
 
   .appearance-live-code .tok-comment {
-    color: color-mix(in srgb, var(--preview-fg, var(--graphite-base)) 45%, transparent);
+    color: color-mix(in srgb, var(--preview-fg, var(--graphite-base)) 75%, transparent);
     font-style: italic;
   }
 
@@ -90,7 +90,7 @@
   }
 
   .appearance-live-code .tok-string {
-    color: color-mix(in srgb, var(--preview-accent, var(--azure-seal)) 70%, var(--preview-code-string));
+    color: color-mix(in srgb, var(--preview-accent, var(--azure-seal)) 50%, var(--preview-fg, var(--graphite-base)));
   }
 
   .appearance-live-diff {
@@ -105,7 +105,7 @@
 
   .appearance-live-diff-row .sign {
     @apply w-3 text-center font-semibold;
-    color: color-mix(in srgb, var(--preview-fg, var(--graphite-base)) 55%, transparent);
+    color: color-mix(in srgb, var(--preview-fg, var(--graphite-base)) 75%, transparent);
   }
 
   .appearance-live-diff-row.is-add {
@@ -129,7 +129,7 @@
   }
 
   .appearance-live-diff-row:not(.is-add):not(.is-del) .line {
-    color: var(--preview-accent, var(--azure-seal));
+    color: color-mix(in srgb, var(--preview-accent, var(--azure-seal)) 50%, var(--preview-fg, var(--graphite-base)));
   }
 
   /* 统一 settings list 卡 */
@@ -162,7 +162,7 @@
 
   .appearance-settings-row-value {
     @apply text-[10px];
-    color: var(--graphite-mute);
+    color: var(--graphite-soft);
     font-family: var(--font-mono);
   }
 

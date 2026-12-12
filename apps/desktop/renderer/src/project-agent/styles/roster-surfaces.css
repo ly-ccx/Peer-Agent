@@ -291,7 +291,7 @@
 
 .roster-peek-hint {
   flex: none;
-  color: color-mix(in srgb, var(--graphite-soft) 72%, transparent);
+  color: var(--graphite-soft);
 }
 
 .roster-notice {

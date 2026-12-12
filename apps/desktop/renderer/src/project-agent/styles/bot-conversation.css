@@ -1706,6 +1706,15 @@
   .bot-composer > .bot-composer-bar,
   .bot-composer > .bot-composer-bar > :is(.bot-composer-leading, .bot-composer-actions),
   .bot-composer > .bot-composer-bar .bot-model-toolbar { flex-wrap: nowrap; }
-  .bot-composer-actions .bot-model-toolbar { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  .bot-composer-leading > * { flex: none; }
+  .bot-composer-bar .bot-composer-actions .bot-model-toolbar { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  /* Reserve room for the capsule and fixed send/stop controls. If the
+     container cannot fit both groups, move the whole trailing group down. */
+  .bot-composer > .bot-composer-bar:has(.unified-runtime-anchor) { flex-wrap: wrap; }
+  .bot-composer-bar .bot-composer-actions:has(.unified-runtime-anchor) {
+    flex: 1 1 174px;
+    min-width: min(174px, 100%);
+    flex-wrap: wrap;
+  }
   .bot-composer-actions > button { flex: none; }
 }

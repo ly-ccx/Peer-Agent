@@ -98,7 +98,7 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 
 .bot-drawer-resizer:hover::after,
 .bot-drawer-resizer[data-active='true']::after {
-  background: var(--azure-seal);
+  background: color-mix(in srgb, var(--graphite-base) 30%, transparent);
 }
 .bot-drawer-resizer:focus-visible::after {
   width: var(--ui-focus-width);
@@ -107,6 +107,18 @@ html:not([data-vibrancy='true']) .bot-drawer-resizer {
 
 .bot-drawer-dock .bot-drawer-body {
   min-width: var(--pa-drawer-width);
+}
+
+/* Leave the conversation and its controls legible behind the modal scrim.
+   The whole viewport remains a dismiss target, including the composer. */
+.pa-overlay-backdrop--drawer:has(> .bot-drawer-panel) {
+  --glass-modal-filter: none;
+  background: color-mix(in srgb, var(--chrome-canvas) 16%, transparent);
+  padding: 10px 10px min(156px, 22vh);
+}
+
+.pa-overlay-backdrop--drawer > .bot-drawer-panel {
+  border-radius: var(--ui-radius-sheet);
 }
 
 .bot-drawer-panel {

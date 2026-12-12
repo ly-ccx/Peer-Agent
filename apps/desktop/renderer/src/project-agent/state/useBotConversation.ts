@@ -462,6 +462,11 @@ export function useBotConversation(
     };
   }, [dropEchoed, workspaceId, conversationId, slot, generation, readingIdentity, warm.timeline]);
 
+  const loadNewer = useCallback(async () => {
+    const pager = pagerRef.current;
+    try { await pager?.newer(); }
+    catch { if (pagerRef.current === pager) setRefreshError(true); }
+  }, []);
   const loadOlder = useCallback(async () => {
     const pager = pagerRef.current;
     setOlderError(false);
@@ -639,7 +644,7 @@ export function useBotConversation(
     stopping, stopError, stop, followRequestId,
     hasOlder,
     olderError,
-    loadOlder,
+    loadOlder, loadNewer,
     locateMessage,
     send,
     answer,

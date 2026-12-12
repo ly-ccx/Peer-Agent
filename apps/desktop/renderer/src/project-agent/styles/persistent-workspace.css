@@ -709,7 +709,7 @@ html[data-vibrancy='true'] .bot-shell:not(.is-sidebar-collapsed) > .ws-matter {
   display: flex;
   align-items: flex-start;
   gap: var(--space-1);
-  color: var(--graphite-mute);
+  color: var(--graphite-soft);
 }
 .ws-handoff svg {
   flex: none;
@@ -737,6 +737,22 @@ html[data-vibrancy='true'] .bot-shell:not(.is-sidebar-collapsed) > .ws-matter {
 
 .ws-dialog { overflow: auto; }
 .ws-dialog h2 { flex: 1; }
+/* Match the shared SVG checkmark's keycap ink in both selected states. */
+.ws-dialog .peer-checkbox { --azure-seal: var(--chrome-keycap-bg); }
+.ws-dialog header.ws-actions button[aria-label] {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.ws-dialog header.ws-actions button[aria-label]:hover { background: var(--chrome-hover); }
+.ws-dialog header.ws-actions button[aria-label]:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: 1px;
+}
 .ws-revisions { display: grid; justify-items: stretch; gap: 4px; }
 .ws-revisions button { text-align: start; }
 .ws-revisions button[aria-pressed='true'] { background: var(--paper-base); font-weight: 600; }

@@ -439,6 +439,7 @@ function BotConversationContent({
           hasOlder={conversation.hasOlder}
           olderError={conversation.olderError}
           onLoadOlder={conversation.loadOlder}
+          onLoadNewer={conversation.loadNewer}
           highlightedId={highlightedId}
           highlightRequestId={highlightRequestId}
           onOpenPage={onOpenPage}

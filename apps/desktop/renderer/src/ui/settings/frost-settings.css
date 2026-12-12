@@ -1,7 +1,7 @@
 /* Frost settings: paper groups and A × G sidebar/control hierarchy. */
 .settings-page { --settings-panel-max-width: none; --settings-group-inset: 20px; --settings-row-padding: 10px var(--settings-group-inset); --settings-heading-padding: 12px var(--settings-group-inset); }
 .settings-nav { background: var(--glass-chrome); backdrop-filter: blur(var(--blur-chrome)); }
-.settings-content { --settings-panel-max-width: none; --settings-help-size: .75rem; --settings-help-color: color-mix(in srgb, var(--graphite-soft) 84%, var(--paper-sheet)); container: settings / inline-size; background: var(--paper-sheet); }
+.settings-content { --settings-panel-max-width: none; --settings-help-size: .75rem; --settings-help-color: var(--graphite-soft); container: settings / inline-size; background: var(--paper-sheet); }
 .settings-content > * {
   box-sizing: border-box; width: 100%; max-width: none; margin: 0; padding: 28px 32px 36px;
 }
