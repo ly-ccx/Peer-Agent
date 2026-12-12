@@ -2437,8 +2437,8 @@ mod tests {
         std::fs::create_dir(root.join("not-a-repo")).unwrap();
         assert!(
             Command::new("git")
-                .args(["init", "-q"])
-                .arg(root.join("unborn"))
+                .current_dir(&root)
+                .args(["init", "-q", "unborn"])
                 .status()
                 .unwrap()
                 .success()
@@ -2940,6 +2940,24 @@ mod tests {
         let instance = instance_store.freeze(Some(&binding)).unwrap();
         let mut codex_settings = instance.instance.settings.clone();
         codex_settings.instance_id = "codex-default".into();
+        // Explicit runtime_spec triggers real worker admission. Use a native
+        // fixture even on MSVC, where shell scripts are not valid overrides.
+        let program = home
+            .path()
+            .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+        let config = home.path().join("offline-codex-config");
+        std::fs::create_dir(&config).unwrap();
+        assert!(
+            Command::new("rustc")
+                .args(["--edition=2024", "tests/fixtures/codex-admission.rs", "-o"])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .arg(&program)
+                .status()
+                .unwrap()
+                .success()
+        );
+        codex_settings.binary_path = Some(program.to_str().unwrap().to_owned());
+        codex_settings.config_dir = Some(config.to_str().unwrap().to_owned());
         let snapshot = instance_store.list().unwrap();
         instance_store
             .upsert(

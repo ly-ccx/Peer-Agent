@@ -58,7 +58,7 @@ import { CredentialHelperClient, createSubprocessCredentialTransport } from '@pe
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 import { seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
-import { metric } from './bot-shell-metrics.mjs';
+import { metric, observeNativeCatalog } from './bot-shell-metrics.mjs';
 import { createLlmConfigStore } from '../electron/main/llm-config-store.mjs';
 
 const source = fileURLToPath(new URL('../../..', import.meta.url));
@@ -395,21 +395,7 @@ if (chatDetailsOnly && !replyDetailsOnly) {
   );
 }
 if (workSurfaces) observedService = instrumentHistoryReads(observedService);
-const timingSeams = [
-  ['function list(payload = {}) {', 'function list(payload = {}) { const rcListStart = performance.now();'],
-  ['return { ok: true, items: items.map(withAgentStatus) };', 'const result = { ok: true, items: items.map(withAgentStatus) }; globalThis.rcBotShellRecord(\'list\',{ count: result.items.length, durationMs: performance.now() - rcListStart }); return result;'],
-  ['return { ok: true, items: filtered.map(withAgentStatus) };', 'const result = { ok: true, items: filtered.map(withAgentStatus) }; globalThis.rcBotShellRecord(\'list\',{  count: result.items.length, durationMs: performance.now() - rcListStart }); return result;'],
-  ['function search(payload = {}) {', 'function search(payload = {}) { const rcStart = performance.now(); let rcStampMs = 0, rcIndexMs = 0;'],
-  ['res => ({ ok: true, items: Array.isArray(res?.items) ? res.items : [], hits: Array.isArray(res?.hits) ? res.hits : [] }),', 'res => { const result = { ok: true, items: Array.isArray(res?.items) ? res.items : [], hits: Array.isArray(res?.hits) ? res.hits : [] }; globalThis.rcBotShellRecord(\'search\', { totalMs: performance.now() - rcStart }); return result; },'],
-  ['let hits = [];', 'const rcProjectionMs = performance.now() - rcStart; let hits = [];'],
-  ["const token = typeof corpusStamp === 'function' ? String(corpusStamp(snapshot?.catalog) ?? '') : null;", "const rcStampStart = performance.now(); const token = typeof corpusStamp === 'function' ? String(corpusStamp(snapshot?.catalog) ?? '') : null; rcStampMs = performance.now() - rcStampStart; const rcIndexStart = performance.now();"],
-  ["hits = searchIndex.search(typeof payload?.query === 'string' ? payload.query : '');", "hits = searchIndex.search(typeof payload?.query === 'string' ? payload.query : ''); rcIndexMs = performance.now() - rcIndexStart;"],
-  ['return { ok: true, items, hits };', 'globalThis.rcBotShellRecord(\'search\',{  projectionMs: rcProjectionMs, stampMs: rcStampMs, indexMs: rcIndexMs, totalMs: performance.now() - rcStart }); return { ok: true, items, hits };'],
-];
-for (const [before, after] of timingSeams) {
-  assert.equal(observedService.split(before).length, 2, 'exact search observation seam required');
-  observedService = observedService.replace(before, after);
-}
+observedService = observeNativeCatalog(observedService);
 if (args.includes('--streaming')) {
   const submitSeam = 'async function submitInput(payload = {}) {';
   assert.equal(observedService.split(submitSeam).length, 2);

@@ -346,8 +346,15 @@ fn sync_read_model_index(
         .map_err(map_sql)?;
     }
 
-    if let Ok(file) = fs::File::open(&tmp_path) {
-        file.sync_all().map_err(map_io)?;
+    // Windows FlushFileBuffers requires write access. Fail before publishing
+    // the pointer if either reopening or flushing the closed SQLite file fails.
+    if let Err(err) = fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp_path)
+        .and_then(|file| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(map_io(err));
     }
 
     if let Err(err) = fs::rename(&tmp_path, &published) {

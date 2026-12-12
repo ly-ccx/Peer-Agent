@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { metric } from './bot-shell-metrics.mjs';
+import { metric, observeNativeCatalog } from './bot-shell-metrics.mjs';
 import test from 'node:test';
 import { L2_FOCUSED_SCENARIOS, L2_SHARD_COUNT, L2_SHARDS, parseSmokeMode } from './bot-shell-electron-smoke-shards.mjs';
 
@@ -115,4 +115,14 @@ test('catalog smoke keeps all three strict budgets and the original five observa
       assert.throws(() => metric(name, [bad, ...samples.slice(1)]), /finite nonnegative/);
     }
   }
+});
+
+test('smoke observes one list and search at the production Core bridge', () => {
+  const service = readFileSync(new URL('../electron/main/project-agent/project-agent-application-service.mjs', import.meta.url), 'utf8');
+  const observed = observeNativeCatalog(service);
+  for (const name of ['list', 'search']) {
+    assert.equal(observed.split(`globalThis.rcBotShellRecord('${name}'`).length, 2);
+  }
+  assert.throws(() => observeNativeCatalog(service + service), /exact native observation/);
+  assert.throws(() => observeNativeCatalog(service.replace('projectBotSearch', 'renamed')), /exact native observation/);
 });

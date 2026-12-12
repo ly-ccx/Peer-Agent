@@ -721,8 +721,20 @@ fn adr151_g07_g09() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adr151_p03_commit_to_notify() {
+#[test]
+fn adr151_p03_commit_to_notify() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(measure_commit_to_notify());
+}
+
+async fn measure_commit_to_notify() {
     let f = Arc::new(Fixture::new(25));
     let mut samples = Vec::new();
     let mut end_to_end = Vec::new();
