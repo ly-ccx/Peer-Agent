@@ -312,6 +312,26 @@ impl SessionSupervisor {
         ) {
             return Err(ProjectError::code("session_not_messageable"));
         }
+        // A blocking Matter question ends the external prompt. A reply is a
+        // new admission, never a steer of the already frozen attempt.
+        let epoch = if matter.is_some()
+            && status == "waiting_agent"
+            && super::external_worker::external(&plan)
+            && plan["delegationOrigin"]["matterWaitEventId"].is_string()
+        {
+            self.check_recovery_gates(&plan)?;
+            let next = epoch
+                .checked_add(1)
+                .ok_or_else(|| ProjectError::code("session_message_limit"))?;
+            let origin = &mut plan["delegationOrigin"];
+            origin["followUpEpoch"] = json!(next);
+            origin["executionGeneration"] = json!(uuid::Uuid::new_v4().to_string());
+            origin["initialAttemptId"] = json!(uuid::Uuid::new_v4().to_string());
+            origin["matterWaitEventId"] = Value::Null;
+            next
+        } else {
+            epoch
+        };
         let conv_id = plan["conversationId"]
             .as_str()
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?

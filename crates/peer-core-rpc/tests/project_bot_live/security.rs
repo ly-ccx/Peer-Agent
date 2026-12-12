@@ -1,0 +1,232 @@
+#![cfg(unix)]
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+async fn submit(
+    client: &mut LiveTestClient,
+    workspace: &str,
+    id: &str,
+    text: &str,
+    runtime: Value,
+) {
+    let result = client
+        .call(
+            "project.bot.submitInput",
+            json!({"workspaceId":workspace,"inputId":id,
+        "text":text,"surface":"desktop","runtimeOverride":runtime}),
+        )
+        .await;
+    assert_eq!(result["ok"], true, "{result}");
+    let anchor = format!("input-{id}");
+    client
+        .wait_for_notification(Duration::from_secs(35), "completed direct turn", |n| {
+            n["method"] == "project.bot.activity"
+                && n["params"]["activity"]["phase"] == "done"
+                && n["params"].to_string().contains(&anchor)
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn full_local_protects_files_and_redacts_every_model_post() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    init_committed_task_repo(ws.path());
+    let key = "aAKIA0123456789ABCDEF";
+    let sk = "sk-test012345678901234567890123456789";
+    fs::write(ws.path().join("notes.txt"), format!("ALPHA42 {key} {sk}")).unwrap();
+    let calls = [
+        ("read_file", json!({"path":"~/.aws/credentials"})),
+        ("read_file", json!({"path":"~/.ssh/id_rsa"})),
+        ("bash", json!({"command":"cat ~/.aws/credentials"})),
+        ("bash", json!({"command":"cat ~/.ssh/id_rsa"})),
+        ("read_file", json!({"path":"notes.txt"})),
+        (
+            "write_file",
+            json!({"path":"blocked.txt","content":format!("{key} {sk}")}),
+        ),
+        (
+            "write_file",
+            json!({"path":"doc.md","content":"Bearer Scope\ncredentials"}),
+        ),
+        ("bash", json!({"command":"git status"})),
+        ("bash", json!({"command":"grep credentials doc.md"})),
+        (
+            "bash",
+            json!({"command":"cat notes.txt; cat notes.txt >&2"}),
+        ),
+    ];
+    let responses = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (tool, args))| {
+            sse_tool_call_response(&format!("op-{i}"), tool, &args.to_string())
+        })
+        .collect();
+    let (endpoint, observed, stop) = spawn_mock_sse_queue(responses, "Complete").await;
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    let created = client
+        .call(
+            "project.bot.create",
+            json!({"path":ws.path(),"name":"Security","startFamiliarize":false}),
+        )
+        .await;
+    let scope = created["profile"]["workspaceId"].as_str().unwrap();
+    let policy = PolicyStore::new(home.path());
+    let at = peer_project_agent::now_iso();
+    policy
+        .initialize(LocalAccessLevel::FullLocal, &at, None)
+        .unwrap();
+    let rev = policy.read_or_register(scope, &at).unwrap().revision;
+    policy
+        .update_existing(scope, rev, LocalAccessLevel::FullLocal, &at)
+        .unwrap();
+    client
+        .call("project.bot.hostConfigure", json!({"enabled":true}))
+        .await;
+    submit(
+        &mut client,
+        scope,
+        "security-tests",
+        "Check the requested files and commands.",
+        json!({"kind":"peer"}),
+    )
+    .await;
+    let requests = observed.lock().await;
+    assert_eq!(requests.len(), calls.len() + 1);
+    for (i, request) in requests.iter().enumerate() {
+        let body = request.to_string();
+        assert!(!body.contains(key) && !body.contains(sk), "request {i}");
+        if i == 0 {
+            continue;
+        }
+        let row = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        let output: Value = serde_json::from_str(row["content"].as_str().unwrap()).unwrap();
+        match i {
+            1..=4 | 6 => {
+                assert_eq!(output["deniedTool"], calls[i - 1].0, "{output}");
+                assert!(output["target"].is_string());
+                if i <= 4 {
+                    assert_eq!(output["target"], calls[(i - 1) % 2].1["path"]);
+                }
+            }
+            5 => {
+                assert!(
+                    output["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("ALPHA42 a[REDACTED_AWS_KEY] [REDACTED_API_KEY]")
+                );
+            }
+            _ => {
+                assert_ne!(output["ok"], false, "{output}");
+                if i == 10 {
+                    for channel in ["stdout", "stderr"] {
+                        assert!(
+                            output[channel]
+                                .as_str()
+                                .is_some_and(|s| s.contains("REDACTED_AWS_KEY")
+                                    && s.contains("REDACTED_API_KEY")),
+                            "{output}"
+                        );
+                    }
+                }
+                if i == 9 {
+                    assert!(output.to_string().contains("credentials"));
+                }
+            }
+        }
+    }
+    assert!(!ws.path().join("blocked.txt").exists());
+    assert_eq!(
+        fs::read_to_string(ws.path().join("doc.md")).unwrap(),
+        "Bearer Scope\ncredentials"
+    );
+    drop(requests);
+    client.shutdown(handle).await;
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
+    let home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let binary = home.path().join("fixture-codex");
+    fs::write(&binary, include_bytes!("../fixtures/codex-direct.py")).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let (endpoint, observed, stop) = spawn_mock_sse_queue(vec![], "qa-reply").await;
+    let (mut client, handle) =
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+    let saved=client.call("runtime.instances.upsert",json!({"instance":{"instanceId":"fixture-codex","manifestId":"codex","displayName":"Fixture","enabled":true,"authMode":"byos","binaryPath":binary}})).await;
+    assert_eq!(saved["instance"]["instanceId"], "fixture-codex", "{saved}");
+    let created = client
+        .call(
+            "project.bot.create",
+            json!({"path":ws.path(),"name":"Bridge","startFamiliarize":false}),
+        )
+        .await;
+    let scope = created["profile"]["workspaceId"].as_str().unwrap();
+    client
+        .call("project.bot.hostConfigure", json!({"enabled":true}))
+        .await;
+    let peer = json!({"kind":"peer"});
+    submit(
+        &mut client,
+        scope,
+        "first",
+        "ALPHA42 public project aASIA0123456789ABCDEF",
+        peer.clone(),
+    )
+    .await;
+    let secret = "aAKIA0123456789ABCDEF";
+    let sk = "sk-test-source012345678901234567890123456789";
+    submit(
+        &mut client,
+        scope,
+        "second",
+        &format!(
+            "ALPHA42 continue {secret} {sk} <think>private-reason</think> {}",
+            "字".repeat(3200)
+        ),
+        json!({"kind":"codex","instanceId":"fixture-codex","model":"gpt-5.5","effort":"high"}),
+    )
+    .await;
+    assert!(ws.path().join("fixture-thread-requests").exists());
+    let forward = fs::read_to_string(ws.path().join("fixture-422-bridge")).unwrap();
+    assert!(
+        forward.len() <= 8192
+            && forward.contains("Current goal: ALPHA42 public project")
+            && forward.contains("REDACTED_AWS_KEY")
+            && !forward.contains("ASIA0123456789ABCDEF")
+    );
+    submit(&mut client, scope, "third", "Return to Peer", peer).await;
+    let requests = observed.lock().await;
+    assert_eq!(requests.len(), 2);
+    let body = requests.last().unwrap();
+    for secret in [secret, sk, "private-reason"] {
+        assert!(!body.to_string().contains(secret));
+    }
+    let bridge = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .find(|s| s.starts_with("[Previous conversation context"))
+        .unwrap();
+    assert!(
+        bridge.len() <= 8192
+            && bridge.contains("Current goal: ALPHA42 continue")
+            && bridge.contains("[REDACTED_AWS_KEY]")
+            && bridge.ends_with("[/Previous conversation context]")
+    );
+    drop(requests);
+    client.shutdown(handle).await;
+    stop.cancel();
+}

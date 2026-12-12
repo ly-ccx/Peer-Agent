@@ -173,6 +173,11 @@ impl CapabilityProvider for ShellProvider {
                 HostError("invalid_cwd").into()
             }
         };
+        if crate::harness::permissions::protected_runtime_path(
+            cwd.strip_prefix(workspace).unwrap_or(&cwd),
+        ) {
+            return Err(HostError("protected_tool_target_denied").into());
+        }
         if !cwd.is_dir() {
             return Err(invalid_cwd());
         }

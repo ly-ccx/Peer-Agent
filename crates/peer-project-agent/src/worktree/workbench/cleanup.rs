@@ -30,7 +30,8 @@ impl Previews {
             return Err(ProjectError::code("RATE_LIMITED"));
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let target = json!({"worktreeId":tree.binding.id,"version":tree.binding.version,"head":snapshot["git"]["commit"],"decision":snapshot["decision"],"reasons":snapshot["reasons"]});
+        let keep = snapshot["git"]["branchWillBeRetained"] == true;
+        let target = json!({"branchWillBeRetained":keep,"branchReason":keep.then_some("branch_has_commits"),"worktreeId":tree.binding.id,"version":tree.binding.version,"head":snapshot["git"]["commit"],"decision":snapshot["decision"],"reasons":snapshot["reasons"]});
         self.0.insert(
             id.clone(),
             Preview {
@@ -121,6 +122,7 @@ pub(crate) fn git_snapshot(
     if git["commit"] != intent.task_head {
         return Err(invalid());
     }
+    git["branchWillBeRetained"] = json!(intent.has_task_commits(handle));
     git["targetTip"] = json!(tip);
     Ok(git)
 }

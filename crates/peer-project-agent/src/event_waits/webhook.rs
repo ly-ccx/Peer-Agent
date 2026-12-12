@@ -1,7 +1,10 @@
 //! A trusted host can install a source before admitting waits. No RPC accepts
 //! endpoint configuration, signing material or an arbitrary credential path.
 use super::*;
-use peer_runtime::{CancellationToken, credentials::HelperClient};
+use peer_runtime::{
+    CancellationToken,
+    credentials::{HelperClient, Secret, WebhookSource},
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -14,15 +17,21 @@ use tokio::{
 };
 
 const LIMIT: usize = 256 * 1024;
-pub struct Registration {
+
+enum SigningKey {
+    Helper(Arc<HelperClient>),
+    Host(Arc<Secret>),
+}
+
+pub struct Registration<K = Arc<HelperClient>> {
     pub host: Arc<crate::NativeProjectHost>,
     pub workspace: String,
     pub source_id: String,
     pub generation: uuid::Uuid,
-    pub helper: Arc<HelperClient>,
+    pub helper: K,
     pub github: Option<Arc<github::Repository>>,
 }
-impl Registration {
+impl<K> Registration<K> {
     fn key(&self) -> String {
         crate::sha256_json(&json!([
             "event_waits",
@@ -38,7 +47,7 @@ impl Registration {
     }
 }
 struct SourceState {
-    registration: Registration,
+    registration: Registration<SigningKey>,
     key: String,
     epoch: String,
     cancel: CancellationToken,
@@ -47,6 +56,19 @@ static ACTIVE: LazyLock<Mutex<HashMap<String, Weak<SourceState>>>> =
     LazyLock::new(Default::default);
 
 impl SourceState {
+    async fn secret(&self) -> Result<Arc<Secret>, Value> {
+        let r = &self.registration;
+        match &r.helper {
+            SigningKey::Host(key) => Ok(key.clone()),
+            SigningKey::Helper(helper) => helper
+                .get(&r.credential_ref(), &self.cancel)
+                .await
+                .ok()
+                .flatten()
+                .map(Arc::new)
+                .ok_or_else(unavailable),
+        }
+    }
     fn authorized(&self, home: &Path, ws: &str) -> bool {
         let r = &self.registration;
         r.workspace == ws
@@ -120,6 +142,51 @@ pub async fn listen(
     r: Registration,
     cancel: CancellationToken,
 ) -> Result<std::net::SocketAddr, Value> {
+    bind(
+        Registration {
+            host: r.host,
+            workspace: r.workspace,
+            source_id: r.source_id,
+            generation: r.generation,
+            github: r.github,
+            helper: SigningKey::Helper(r.helper),
+        },
+        cancel,
+        0,
+    )
+    .await
+}
+
+pub async fn activate(
+    host: &Arc<crate::NativeProjectHost>,
+    sources: &[WebhookSource],
+    workspace: &str,
+    cancel: &CancellationToken,
+) {
+    for source in sources.iter().filter(|s| s.workspace_id == workspace) {
+        let registration = Registration {
+            host: host.clone(),
+            workspace: workspace.into(),
+            source_id: source.source_id.clone(),
+            generation: source.generation,
+            github: None,
+            helper: SigningKey::Host(source.secret.clone()),
+        };
+        if !active(host.data_home(), workspace)
+            .iter()
+            .any(|s| s.key == registration.key())
+        {
+            // Missing, invalid or busy sources stay unavailable at wait admission.
+            let _ = bind(registration, cancel.child_token(), source.port).await;
+        }
+    }
+}
+
+async fn bind(
+    r: Registration<SigningKey>,
+    cancel: CancellationToken,
+    port: u16,
+) -> Result<std::net::SocketAddr, Value> {
     if !valid_operation(&r.source_id) || r.generation.get_version_num() != 4 {
         return Err(invalid());
     }
@@ -135,17 +202,14 @@ pub async fn listen(
     let ws = &state.registration.workspace;
     if !state.authorized(host.data_home(), ws)
         || !state
-            .registration
-            .helper
-            .get(&state.registration.credential_ref(), &state.cancel)
+            .secret()
             .await
             .ok()
-            .flatten()
             .is_some_and(|s| s.expose().len() >= 32)
     {
         return Err(unavailable());
     }
-    let listener = TcpListener::bind(("127.0.0.1", 0))
+    let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|_| unavailable())?;
     let addr = listener.local_addr().map_err(|_| unavailable())?;
@@ -161,8 +225,15 @@ pub async fn listen(
         let mut since = tokio::time::Instant::now();
         let mut used = 0;
         loop {
-            let accepted =
-                tokio::select! {_=state.cancel.cancelled()=>break,a=listener.accept()=>a};
+            let accepted = tokio::select! {
+                _=state.cancel.cancelled()=>break,
+                _=tokio::time::sleep(Duration::from_secs(1))=>{
+                    let r = &state.registration;
+                    if !state.authorized(r.host.data_home(),&r.workspace){break;}
+                    continue;
+                },
+                a=listener.accept()=>a
+            };
             let Ok((mut stream, peer)) = accepted else {
                 break;
             };
@@ -174,15 +245,15 @@ pub async fn listen(
                 continue;
             }
             used += 1;
-            let ok = matches!(
-                tokio::time::timeout(Duration::from_secs(12), receive(&state, &mut stream)).await,
-                Ok(Ok(()))
-            );
-            let status = if ok {
-                "204 No Content"
-            } else {
-                "400 Bad Request"
-            };
+            let status =
+                match tokio::time::timeout(Duration::from_secs(12), receive(&state, &mut stream))
+                    .await
+                {
+                    Ok(Ok(())) => "204 No Content",
+                    Ok(Err(e)) if e["code"] == "PERMISSION_DENIED" => "403 Forbidden",
+                    Ok(Err(e)) if e["code"] == "IDEMPOTENCY_CONFLICT" => "409 Conflict",
+                    _ => "400 Bad Request",
+                };
             let _ = stream
                 .write_all(
                     format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
@@ -242,13 +313,7 @@ async fn receive(state: &Arc<SourceState>, stream: &mut TcpStream) -> Result<(),
     let mut raw = vec![0; length(&headers)?];
     stream.read_exact(&mut raw).await.map_err(|_| invalid())?;
     let r = &state.registration;
-    let secret = r
-        .helper
-        .get(&state.registration.credential_ref(), &state.cancel)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(unavailable)?;
+    let secret = state.secret().await?;
     let delivery = verify(
         &headers,
         &raw,
@@ -280,12 +345,17 @@ fn verify(
         return Err(invalid());
     }
     let get = |key: &str| h.get(key).map(String::as_str).ok_or_else(invalid);
+    let denied = || json!({"code":"PERMISSION_DENIED"});
     let (id, input, sig) = if repo.is_some() {
         let id = get("x-github-delivery")?;
         if !valid_operation(id) {
             return Err(invalid());
         }
-        (id, body.to_vec(), get("x-hub-signature-256")?)
+        (
+            id,
+            body.to_vec(),
+            get("x-hub-signature-256").map_err(|_| denied())?,
+        )
     } else {
         let ts = get("x-peer-timestamp")?;
         let nonce = get("x-peer-nonce")?;
@@ -301,19 +371,23 @@ fn verify(
         }
         let mut input = format!("v1\n{source}\n{ts}\n{nonce}\n").into_bytes();
         input.extend_from_slice(body);
-        (nonce, input, get("x-peer-signature-256")?)
+        (
+            nonce,
+            input,
+            get("x-peer-signature-256").map_err(|_| denied())?,
+        )
     };
     let hex = sig
         .strip_prefix("sha256=")
         .filter(|s| s.len() == 64 && s.is_ascii())
-        .ok_or_else(invalid)?;
+        .ok_or_else(denied)?;
     let signature = (0..64)
         .step_by(2)
         .map(|n| u8::from_str_radix(&hex[n..n + 2], 16))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
+        .map_err(|_| denied())?;
     if !peer_store::matter::event_waits::verify_signature(secret, &input, &signature) {
-        return Err(invalid());
+        return Err(json!({"code":"PERMISSION_DENIED"}));
     }
     let data: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
     let event = if let Some(repo) = repo {
@@ -374,7 +448,13 @@ fn apply(state: &SourceState, delivery: Option<Delivery>) -> Result<(), Value> {
         })
         .map_err(error)?
     else {
-        return Ok(());
+        // GitHub retries expect an idempotent acknowledgement. The native
+        // protocol explicitly rejects reuse of a signed nonce.
+        return if r.github.is_some() {
+            Ok(())
+        } else {
+            Err(json!({"code":"IDEMPOTENCY_CONFLICT"}))
+        };
     };
     let mut updates = vec![];
     for mut w in waits {
@@ -398,7 +478,11 @@ fn apply(state: &SourceState, delivery: Option<Delivery>) -> Result<(), Value> {
             if let Some(d) = delivery
                 && !tx.receive_wait_delivery(&state.key, &d.id, &d.digest, now)?
             {
-                return Ok(changes);
+                return if r.github.is_some() {
+                    Ok(changes)
+                } else {
+                    Err(Error::OperationConflict)
+                };
             }
             for (w, outcome) in updates {
                 let current = tx.wait(&w.wait_id)?;

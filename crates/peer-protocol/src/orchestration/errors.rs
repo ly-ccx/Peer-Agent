@@ -45,7 +45,8 @@ impl ControlExit {
 }
 pub fn normalize(cause: &str) -> &str {
     match cause {
-        "REVISION_CONFLICT"
+        "NO_ACTIVE_EXECUTION"
+        | "REVISION_CONFLICT"
         | "HANDOFF_PREVIEW_STALE"
         | "DECISION_CLOSED"
         | "MATTER_CLOSING_BLOCKED" => "VERSION_CONFLICT",
@@ -70,6 +71,7 @@ pub fn normalize(cause: &str) -> &str {
         | "BUS_FORBIDDEN"
         | "AUTH_FAILED"
         | "FORBIDDEN"
+        | "runtime_worker_permission_unverified"
         | "runtime_scope_mismatch"
         | "PERMISSION_REQUIRED" => "PERMISSION_DENIED",
         "BUS_DELIVERY_NOT_FOUND" | "BUS_BOT_UNAVAILABLE" | "BUS_NOT_FOUND" => "NOT_FOUND",
@@ -80,6 +82,10 @@ pub fn normalize(cause: &str) -> &str {
 pub fn failure(cause: &str) -> Value {
     let code = normalize(cause);
     let message = match code {
+        _ if cause == "NO_ACTIVE_EXECUTION" => "No active execution exists for this matter.",
+        _ if cause == "runtime_worker_permission_unverified" => {
+            "The runtime could not verify worker permissions."
+        }
         "VERSION_CONFLICT" => "Version changed. Read the object again.",
         "IDEMPOTENCY_CONFLICT" => "The operation key belongs to another request.",
         "OUTCOME_UNKNOWN" => "Verify the original operation before continuing.",
@@ -104,7 +110,16 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
             } else {
                 raw["code"].as_str().unwrap_or("INTERNAL")
             };
-            let mut v = failure(cause);
+            let original = raw["details"]["causeCode"]
+                .as_str()
+                .filter(|original| {
+                    matches!(
+                        *original,
+                        "NO_ACTIVE_EXECUTION" | "runtime_worker_permission_unverified"
+                    ) && normalize(original) == cause
+                })
+                .unwrap_or(cause);
+            let mut v = failure(original);
             v.as_object_mut().unwrap().remove("version");
             v["schemaVersion"] = 1.into();
             for k in [
@@ -129,5 +144,23 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
             }
             (v, ControlExit::for_code(normalize(cause)))
         }
+    }
+}
+
+#[test]
+fn control_preconditions_preserve_causes_and_exit_codes() {
+    for (cause, code, exit) in [
+        ("NO_ACTIVE_EXECUTION", "VERSION_CONFLICT", 3),
+        (
+            "runtime_worker_permission_unverified",
+            "PERMISSION_DENIED",
+            4,
+        ),
+    ] {
+        let (v, status) = envelope(Err(failure(cause)), None);
+        assert_eq!(v["message"], failure(cause)["message"]);
+        assert_eq!(v["code"], code);
+        assert_eq!(v["details"]["causeCode"], cause);
+        assert_eq!(status as u8, exit);
     }
 }

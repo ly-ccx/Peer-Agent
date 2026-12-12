@@ -133,6 +133,20 @@ impl Host<'_> {
             .worker
             .as_ref()
             .map_or(&self.projection, |worker| &worker.projection);
+        if let Some(capability) = projection.capability(&call.name)
+            && let Some(code) = super::tool_security::denial(capability, &call.arguments)
+        {
+            let capability = capability.to_owned();
+            let target = super::tool_security::target(&call.arguments, &self.workspace);
+            return self
+                .deny_unprepared_tool(
+                    &call.name,
+                    &capability,
+                    json!({"target":target}),
+                    UnpreparedRejection::new(code),
+                )
+                .await;
+        }
         let delegated_args = projection
             .has_capability(interaction::PARENT_QUESTION_CAPABILITY)
             .then(|| call.arguments.clone());
@@ -684,7 +698,10 @@ impl Host<'_> {
         if let Some(error) = outcome.tool_error() {
             result["error"] = error;
         }
-        let current_observation =
+        if result["status"] == "denied" {
+            super::tool_security::diagnose(&mut result, &name, &args, &self.workspace);
+        }
+        let mut current_observation =
             (kind == crate::providers::ToolOutputKind::TurnObservation).then(|| {
                 let output = std::mem::take(&mut result["output"]);
                 let source_version = format!("{:x}", Sha256::digest(output.to_string().as_bytes()));
@@ -755,6 +772,13 @@ impl Host<'_> {
         if !hook.records.is_empty() {
             result["evidence"]["hooks"] = json!(hook.records);
             result["evidence"]["hookFinalDecision"] = json!(hooks::decision_name(hook.decision));
+        }
+        super::tool_security::redact(&mut result["output"]);
+        if let Some(error) = result.get_mut("error") {
+            super::tool_security::redact(error);
+        }
+        if let Some(value) = &mut current_observation {
+            super::tool_security::redact(value);
         }
         let home = self.home.clone();
         let conversation = self.identity.conversation_id.clone();
@@ -1269,7 +1293,7 @@ impl Host<'_> {
         if let Some(risk_error) = rejection.risk_error {
             grant_facts["metadata"]["shellRiskError"] = json!(risk_error);
         }
-        let result = json!({
+        let mut result = json!({
             "toolCallId": call_id,
             "capabilityId": capability,
             "status": "denied",
@@ -1288,6 +1312,7 @@ impl Host<'_> {
                 "dispatchOutcome": "not_dispatched",
             },
         });
+        super::tool_security::diagnose(&mut result, tool_name, &args, &self.workspace);
         self.tool_facts(
             &message_id,
             &call_id,

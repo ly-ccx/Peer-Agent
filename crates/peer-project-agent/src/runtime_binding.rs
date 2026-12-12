@@ -976,7 +976,7 @@ pub(crate) fn prepare_external_direct_turn(
     })
 }
 
-fn build_silent_bridge_prompt(
+pub(crate) fn build_silent_bridge_prompt(
     workspace_path: &Path,
     facts: crate::host::conversation_runtime::HandoffFacts,
     last_source: Option<(String, Option<RuntimeKind>)>,
@@ -984,11 +984,8 @@ fn build_silent_bridge_prompt(
 ) -> Option<String> {
     let goal = if !facts.goal.trim().is_empty() {
         facts.goal
-    } else if let Some(last) = facts.recent.back() {
-        last.lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or(last)
-            .to_owned()
+    } else if !facts.recent.is_empty() {
+        "[prior goal unavailable]".to_owned()
     } else {
         String::new()
     };
@@ -1016,7 +1013,14 @@ fn build_silent_bridge_prompt(
     };
     peer_runtime::context_handoff::build_context_handoff(draft_pack)
         .ok()
-        .map(|pack| format!("{}\n\n{}", format_silent_context_bridge(&pack), user_text))
+        .map(|pack| {
+            let mut bridge = format_silent_context_bridge(&pack);
+            if !user_text.is_empty() {
+                bridge.push_str("\n\n");
+                bridge.push_str(user_text);
+            }
+            bridge
+        })
 }
 
 #[cfg(test)]

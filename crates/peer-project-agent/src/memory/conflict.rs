@@ -28,9 +28,6 @@ pub fn memory_conflict_decision(
         return MemoryConflictDecision::default();
     };
 
-    let item_ms = parse_iso_ms(&item.created_at);
-    let item_authoritative = matches!(item.trust.as_str(), "stated" | "verified");
-
     for other in existing {
         if other.id == item.id {
             continue;
@@ -56,11 +53,7 @@ pub fn memory_conflict_decision(
             continue;
         }
 
-        let newer = match (item_ms, parse_iso_ms(&other.created_at)) {
-            (Some(a), Some(b)) => a > b,
-            _ => false,
-        };
-        if item_authoritative && newer {
+        if supersedes(&item.trust, &item.created_at, &other.created_at) {
             replace_ids.push(other.id.clone());
         } else {
             conflict_ids.push(other.id.clone());
@@ -73,6 +66,11 @@ pub fn memory_conflict_decision(
         replace_ids,
         conflict_ids,
     }
+}
+
+pub(super) fn supersedes(trust: &str, created: &str, prior: &str) -> bool {
+    matches!(trust, "stated" | "verified")
+        && matches!((parse_iso_ms(created),parse_iso_ms(prior)),(Some(a),Some(b)) if a>b)
 }
 
 #[cfg(test)]

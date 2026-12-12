@@ -319,6 +319,27 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
         }
     }
     let (matter, old_attempt) = codex_source.unwrap();
+    // Settling the Worker releases its lease atomically but also queues a
+    // separate Lead turn. Handoff guards that conversation independently.
+    let store = peer_store::matter::MatterStore::new(home.path());
+    let conversations = peer_store::ConversationStore::new(home.path());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let pending = store.read(scope, |read| read.unwrap().outbox(100)).unwrap();
+            if !pending
+                .iter()
+                .any(|item| item.matter_id == matter && item.kind == "wake_matter_thread")
+                && conversations
+                    .read_conversation_execution(&matter)
+                    .is_ok_and(|run| run.is_none_or(|execution| execution.permits_new_run()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("previous Matter wake and Lead execution must settle before handoff");
     let preview = client
         .call(
             "project.matter.handoff_runtime_preview",
@@ -700,7 +721,9 @@ fn tool_output(body: &Value, id: &str) -> Option<Value> {
                     name == "matter_resolve"
                         && args["operationId"] == "item-387-reject-old-candidate"
                 }
-                "item-386-stale-reply" => name == "matter_post" && args["operationId"] == id,
+                "answer-422" | "item-386-stale-reply" => {
+                    name == "matter_post" && args["operationId"] == id
+                }
                 "run-escalate" => name == "escalate_worker_question",
                 "run-answer" => name == "message_session",
                 "rejected-epoch"
@@ -1901,6 +1924,13 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
             };
             let id = &matter["target"]["matterId"];
             let history = body["messages"].to_string();
+            if let Some((_, event)) = history.split_once("ANSWER-422 ") {
+                if tool_output(body, "answer-422").is_none() {
+                    let event:String = event.chars().take_while(|c| c.is_ascii_alphanumeric() || *c=='-' || *c=='_').collect();
+                    return call("answer-422","matter_post",json!({"matterId":id,"operationId":"answer-422","kind":"reply","replyTo":event,"body":"REPLY-422-canary"}));
+                }
+                return sse_text_response("NO_REPLY");
+            }
             if history.contains("Reply to the superseded question now.")
                 && tool_output(body, "item-386-stale-reply").is_none() {
                 return call("item-386-stale-reply", "matter_post", json!({
@@ -2065,6 +2095,7 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
     } else {
         &[]
     };
+    let mut accepted_checkout = None;
     for &scenario in handoffs {
         let created = client
             .call(
@@ -2297,6 +2328,24 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                 .await;
             assert_eq!(still_waiting["runs"][0]["hostStatus"], "waiting_agent");
             assert_eq!(still_waiting["matter"]["waitingOn"], "parent_bot");
+            let reply = client.call("project.bot.submitInput", json!({
+                "workspaceId":scope,"matterId":id,"inputId":"answer-input-422","surface":"desktop",
+                "text":format!("ANSWER-422 {}",open[0]["eventId"].as_str().unwrap())
+            })).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            let resumed = wait_for_matter(&mut client, scope, id, |d| {
+                d["runs"][0]["followUpEpoch"] == 1 && d["runs"][0]["state"] == "settled"
+            })
+            .await;
+            assert_eq!(resumed["runs"][0]["sessionId"], session);
+            assert_eq!(
+                resumed["runs"][0]["hostStatus"], "result_ready",
+                "{resumed}"
+            );
+            assert_eq!(
+                fs::read_to_string(checkout.join("reply-received.txt")).unwrap(),
+                "REPLY-422-canary"
+            );
         } else if scenario == "automatic" {
             let delivered = wait_for_matter(&mut client, scope, id, |detail| {
                 detail["matter"]["status"] == "delivered"
@@ -2334,6 +2383,7 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
             })
             .await
             .expect("a closure performed during review has only a delivery receipt");
+            accepted_checkout = Some((id.to_owned(), checkout.to_owned()));
         } else {
             let plan = peer_store::GoalStore::new(home.path())
                 .read_plan_snapshot(run["planId"].as_str().unwrap())
@@ -2507,7 +2557,57 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
             .unwrap()
             .unwrap();
     } else {
-        handle.abort();
+        client.shutdown(handle).await;
     }
     stop.cancel();
+    if let Some((id, checkout)) = accepted_checkout {
+        let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+        host.ensure_lease(scope).unwrap();
+        let service = peer_project_agent::matter::MatterService::new(home.path());
+        assert!(host.holds_lease(scope));
+        // Capture after the delivery wake has drained, immediately before cancel.
+        let before = service.get(scope, &id, &Default::default()).unwrap();
+        assert_eq!(before["matter"]["lifecycleState"], "done");
+        let revision = before["matter"]["revision"].clone();
+        let cancel = |op: &str, cleanup: bool| {
+            service.cancel_supervised(host.supervisor(),scope,true,&json!({
+            "matterId":id,"operationId":op,"reason":"Finalize worktree","cleanupWorktree":cleanup
+        }))
+        };
+        assert!(matches!(
+            cancel("reject-422", false),
+            Err(peer_project_agent::matter::MatterError::Rejected(
+                "ALREADY_TERMINAL"
+            ))
+        ));
+        let dirty = cancel("dirty-422", true).unwrap();
+        assert_eq!(dirty["worktree"]["reason"], "dirty_worktree", "{dirty}");
+        assert_eq!(dirty["revision"], revision);
+        git(
+            &checkout,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-am",
+                "Keep the verified canary",
+            ],
+        );
+        for op in ["clean-422", "again-422"] {
+            let result = cancel(op, true).unwrap();
+            assert_eq!(result["status"], "delivered", "{result}");
+            assert_eq!(result["lifecycleState"], "done", "{result}");
+            assert_eq!(result["revision"], revision, "{result}");
+            assert_eq!(result["worktree"]["cleaned"], true, "{result}");
+            if op == "again-422" {
+                assert_eq!(result["worktree"]["reason"], "already_cleaned");
+            }
+        }
+        assert!(!checkout.exists());
+        assert!(workspace.path().join("handoff-canary.txt").is_file());
+    }
 }

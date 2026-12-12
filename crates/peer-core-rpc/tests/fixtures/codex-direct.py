@@ -146,6 +146,9 @@ for line in sys.stdin:
         turn = str(uuid.uuid4())
         identity = {"threadId": thread, "turnId": turn}
         prompt = user_prompt(params["input"][0]["text"])
+        if "ALPHA42 continue" in prompt:
+            bridge, end, _ = prompt.partition("[/Previous conversation context]")
+            Path("fixture-422-bridge").write_text(bridge + end)
         reply(request, {"turn": {"id": turn}})
         if worker and "wait for stop" in prompt:
             notify("item/agentMessage/delta", {**identity, "itemId": "reply", "delta": "STARTED"})

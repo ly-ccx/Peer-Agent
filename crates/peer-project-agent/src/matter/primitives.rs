@@ -985,9 +985,13 @@ impl MatterService {
         } else {
             None
         };
+        let delivered = doc["status"] == "delivered" || doc["lifecycleState"] == "done";
+        if delivered && !(matter_cancel && cleanup) {
+            return Err(MatterError::Rejected("ALREADY_TERMINAL"));
+        }
         let already_cancelled = matter_cancel && doc["status"] == "cancelled";
         // Retain the original cancellation and its Run identity for a later cleanup.
-        if !already_cancelled {
+        if !already_cancelled && !delivered {
             self.with_doc(scope, id, |tx, doc| {
                 if doc["revision"].as_u64() != Some(expected) {
                     return Err(MatterError::Store(MatterStoreError::RevisionConflict {
@@ -1061,7 +1065,7 @@ impl MatterService {
                 let runs = run_id.iter().map(|id| json!({"runId":id})).collect();
                 self.cleanup_worktrees(id, scope, runs, authority)
             };
-            if matter_cancel {
+            if matter_cancel && !delivered && received["reason"] != "already_cleaned" {
                 let cleanup_event = self.append_event(
                     scope,
                     id,
@@ -2146,6 +2150,24 @@ impl MatterService {
                 .find_plan_by_session(scope, next_session)
                 .ok_or(MatterStoreError::NotFound)?;
             self.with_doc(scope, matter_id, |tx, doc| {
+                if next_session == &run_id
+                    && plan["delegationOrigin"]["matterWaitEventId"].is_string()
+                {
+                    // The external prompt ended at the blocking question. Retire
+                    // that exact epoch atomically with linking its successor so
+                    // execution_admitted never sees two active writers.
+                    let prior = plan["delegationOrigin"]["followUpEpoch"]
+                        .as_u64()
+                        .unwrap_or_default();
+                    let mut previous = tx.run(matter_id, &run_id, prior)?;
+                    if previous["state"] == "unknown" {
+                        return Err(MatterError::Rejected("RUN_CLOSED"));
+                    }
+                    previous["state"] = json!("settled");
+                    previous["endedAt"] = json!(now());
+                    tx.link_run(matter_id, &run_id, prior, &previous)?;
+                    tx.release_settled_run_lease(matter_id, &run_id, prior, now_ms())?;
+                }
                 tx.link_run(
                     matter_id,
                     next_session,
@@ -2490,7 +2512,10 @@ impl MatterService {
                     brief_revision: doc["briefRevision"].as_u64().unwrap_or_default(),
                 }));
             }
-            if let Some(run_id) = self.active_run_id(scope, &id)? {
+            if doc["status"] != "delivered"
+                && doc["lifecycleState"] != "done"
+                && let Some(run_id) = self.active_run_id(scope, &id)?
+            {
                 self.stop_active_run_if_live(supervisor, scope, &id, &run_id, summary, holds_lease);
             }
         }

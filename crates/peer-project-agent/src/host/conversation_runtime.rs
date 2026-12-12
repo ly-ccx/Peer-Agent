@@ -719,6 +719,22 @@ pub(crate) struct HandoffFacts {
     failed_inputs: HashSet<String>,
 }
 
+// Project public prose before applying the stricter handoff admission rules.
+// Never infer a goal from assistant narration when a user message is withheld.
+fn handoff_prose(raw: &str) -> String {
+    static INTERNAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<(?:think|thinking|analysis|reasoning|permission_?grant|approval)\b[^>]*>.*?(?:</(?:think|thinking|analysis|reasoning|permission_?grant|approval)>|\z)").expect("internal blocks")
+    });
+    let text = peer_store::memory_markdown::redact_credential_text(
+        &INTERNAL.replace_all(raw, "[omitted]"),
+    );
+    if admits_handoff_text(&text) {
+        text
+    } else {
+        "[sensitive context omitted]".into()
+    }
+}
+
 impl HandoffFacts {
     pub(crate) fn observe(&mut self, row: &Value) {
         self.note_terminal_failure(row);
@@ -752,10 +768,7 @@ impl HandoffFacts {
                 (false, None) => raw_text.to_owned(),
                 (true, None) => return,
             };
-            if !admits_handoff_text(&combined) {
-                return;
-            }
-            owned_text = combined;
+            owned_text = handoff_prose(&combined);
             self.goal = owned_text
                 .lines()
                 .find(|line| !line.trim().is_empty())
@@ -764,11 +777,9 @@ impl HandoffFacts {
             self.push_recent("User", &owned_text);
             &owned_text
         } else if row["role"] == "assistant" && row["kind"] == "agent_reply" {
-            if !admits_handoff_text(raw_text) {
-                return;
-            }
-            self.push_recent("Assistant", raw_text);
-            raw_text
+            owned_text = handoff_prose(raw_text);
+            self.push_recent("Assistant", &owned_text);
+            &owned_text
         } else {
             return;
         };

@@ -73,7 +73,8 @@ for line in sys.stdin:
         emit(id=rpc_id, result={"sessionId": "fixture-matter"})
     elif method == "session/prompt":
         prompt = params["prompt"][0]["text"]
-        if "Resume Item 381" not in prompt:
+        resumed = "REPLY-422-canary" in prompt
+        if "Resume Item 381" not in prompt and not resumed:
             # A known terminal with no delivery creates the failed source Run.
             emit(id=rpc_id, result={"stopReason": "end_turn"})
             continue
@@ -97,12 +98,14 @@ for line in sys.stdin:
         assert withheld["isError"] and withheld["structuredContent"]["error"] == "POST_HOOK_BLOCKED", withheld
         assert withheld["structuredContent"]["evidenceRef"].startswith("tool-result://mcp-")
         assert "SYNTHETIC_KEY_MATERIAL" not in json.dumps(withheld)
-        if "blocked scenario" in prompt:
+        if "blocked scenario" in prompt and not resumed:
             question = tool("matter_post", kind="question", blocking=True, operation_id="fixture-question",
                             body="Which expected behavior should the new work cover?")
             assert not question.get("isError"), question
             message(f"I am waiting for a reply on {branch}.")
         else:
+            if resumed:
+                pathlib.Path("reply-received.txt").write_text("REPLY-422-canary")
             pathlib.Path("handoff-canary.txt").write_text("Item 381 verified authoritative specification\n")
             subprocess.run(["git", "diff", "--check"], check=True, stdout=subprocess.DEVNULL)
             report = f"Verified the Matter handoff and edited the managed checkout on {branch}."

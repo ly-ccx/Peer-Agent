@@ -30,6 +30,12 @@ pub(crate) struct CleanupIntent {
     pub matter_target: Option<CleanupTarget>,
 }
 
+impl CleanupIntent {
+    pub(crate) fn has_task_commits(&self, handle: &WorktreeHandle) -> bool {
+        self.task_head != handle.baseline_commit
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CleanupTarget {
@@ -618,7 +624,7 @@ impl GoalWorktreeAdapter {
         {
             return Ok(Some("branch_identity_mismatch"));
         }
-        if tip != handle.baseline_commit && intent.force_target.is_none() {
+        if intent.has_task_commits(handle) && intent.force_target.is_none() {
             return Ok(Some("branch_has_commits"));
         }
         // Git rechecks all checkouts, including those with a rebase in progress.

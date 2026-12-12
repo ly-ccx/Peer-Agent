@@ -43,7 +43,7 @@ pub use media::{
     MULTIMODAL_WRITE_TIMEOUT, image_ext_for_external_mime, is_supported_external_image_mime,
     matches_image_magic, max_external_image_bytes,
 };
-mod permissions;
+pub(crate) mod permissions;
 pub use permissions::{
     AcpPermissions, ClaudePermissions, CodexPermissions, RuntimePermissionDecision,
     RuntimePermissionTranslator, RuntimeToolAccess, runtime_file_target,
