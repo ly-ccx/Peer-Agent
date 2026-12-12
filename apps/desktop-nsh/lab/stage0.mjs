@@ -2,6 +2,7 @@ import { isolated } from "./isolate.mjs";
 import { seed } from "./seed.mjs";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
+import { spawnSync } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
 import { copyFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -121,8 +122,20 @@ if (suite === "shots")
     for (const theme of ["paper", "obsidian"]) {
       if (theme === "obsidian") send("theme");
       send("diff");
-      await wait(450);
-      await shot("shot-" + theme + "-diff-fixed");
+      const deadline = performance.now() + 8000;
+      for (;;) {
+        await wait(250);
+        await shot("shot-" + theme + "-diff-fixed");
+        const check = spawnSync(
+          "python3",
+          ["lab/contrast.py", output, "--ready", theme],
+          { stdio: "inherit", timeout: 7000 },
+        );
+        if (check.error) throw check.error;
+        if (check.status === 0) break;
+        assert.equal(check.status, 3, "Diff frame check failed");
+        assert(performance.now() < deadline, theme + " highlighting timed out");
+      }
       send("home");
       await wait(180);
       await until((v) => v.line === "usage focus 0", "usage");

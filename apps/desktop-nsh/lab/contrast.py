@@ -73,6 +73,22 @@ def lum(sample):
     )
 
 
+# DiffView starts in plain text, then highlights visible rows asynchronously.
+# A missing keyword is a pending frame only during capture. The independent
+# final audit below checks every role and fails on any missing sample.
+if len(sys.argv) == 4 and sys.argv[2] == "--ready":
+    theme = sys.argv[3]
+    diff, _ = load(theme + "-diff-fixed")
+    keyword = bytes.fromhex({"paper": "6639ba", "obsidian": "c9a4ff"}[theme])
+    counts = [
+        sum(n for color, n in region(diff, box).items()
+            if max(abs(x - y) for x, y in zip(color, keyword)) <= 6)
+        for box in [(675, 475, 1300, 920), (675, 1040, 1300, 1660)]
+    ]
+    print(theme, "highlight pixels by file", counts)
+    sys.exit(0 if min(counts) > 0 else 3)
+
+
 result = {}
 for theme, bg, fg, ring in [
     (
