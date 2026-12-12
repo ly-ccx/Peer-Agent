@@ -1315,3 +1315,149 @@ async fn adr156_post_tool_blocks_output_and_preserves_observed_result() {
     });
     assert!(contains_settlement);
 }
+
+#[test]
+fn adr160_multi_repo_preview_protects_main_dirty_drift_and_binding() {
+    use crate::worktree::workbench::Tree;
+    let f = Fixture::new();
+    for name in ["app", "lib"] {
+        let repo = f.workspace.path().join(name);
+        fs::create_dir(&repo).unwrap();
+        init(&repo);
+    }
+    let supervisor = f.host.supervisor();
+    let (summary, mut plan) = f.spawn("worktree", Some("app"), None);
+    let path = tree(&plan["deliveryBinding"]).to_path_buf();
+    let live = supervisor.cleanup_snapshot(&plan).unwrap();
+    assert_eq!(live["decision"], "blocked");
+    supervisor
+        .control_session(&f.scope, &summary.session_id, "cancel", "fixture", true)
+        .unwrap();
+    plan = supervisor.read_plan(&summary.plan_id).unwrap();
+    let clean = supervisor.cleanup_snapshot(&plan).unwrap();
+    assert_eq!(clean["decision"], "remove", "{clean}");
+    let managed = Tree {
+        plan: plan.clone(),
+        binding: supervisor.index_binding(&plan).unwrap().unwrap(),
+    };
+    let preview = supervisor
+        .preview_tree(&f.scope, "owner", 1, &managed)
+        .unwrap();
+    let request = json!({"worktreeId":managed.binding.id,"previewId":preview["previewId"],"expectedVersion":managed.binding.version});
+    let snapshots = supervisor.cleanup_previews.lock().unwrap();
+    assert!(snapshots.get(&f.scope, "other", 1, &request).is_err());
+    assert!(snapshots.get(&f.scope, "owner", 2, &request).is_err());
+    assert_eq!(
+        snapshots
+            .get(&f.scope, "owner", 1, &request)
+            .unwrap()
+            .snapshot,
+        clean
+    );
+    drop(snapshots);
+    fs::write(path.join("file"), "uncommitted").unwrap();
+    let dirty = supervisor.cleanup_snapshot(&plan).unwrap();
+    assert_eq!(dirty["decision"], "requires_confirmation");
+    fs::write(path.join("file"), "changed again").unwrap();
+    assert_ne!(dirty, supervisor.cleanup_snapshot(&plan).unwrap());
+    let mut protected = plan.clone();
+    protected["deliveryBinding"]["targetBranch"] = plan["deliveryBinding"]["branch"].clone();
+    assert_eq!(
+        supervisor.cleanup_snapshot(&protected).unwrap()["decision"],
+        "blocked"
+    );
+    let mut main = plan.clone();
+    main["deliveryBinding"]["worktreePath"] = plan["deliveryBinding"]["repoRoot"].clone();
+    assert_eq!(
+        supervisor.cleanup_snapshot(&main).unwrap()["decision"],
+        "blocked"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.workspace.path(), path.join("unexpected")).unwrap();
+        assert_eq!(
+            supervisor.cleanup_snapshot(&plan).unwrap()["decision"],
+            "blocked"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(f.workspace.path().join("app/file")).unwrap(),
+        "initial"
+    );
+}
+
+#[test]
+fn adr160_cleanup_revalidates_under_claim_and_recovers_by_operation_id() {
+    use crate::worktree::workbench::Tree;
+    for force in [false, true] {
+        let f = Fixture::new();
+        init(f.workspace.path());
+        let sup = f.host.supervisor();
+        let ws = &f.scope;
+        crate::verifier::delegated_access(&sup.data_home, ws).unwrap();
+        let revision = PolicyStore::new(&sup.data_home)
+            .read_existing(ws)
+            .unwrap()
+            .revision;
+        let (summary, plan) = f.spawn("worktree", None, None);
+        let path = tree(&plan["deliveryBinding"]).to_owned();
+        let branch = plan["deliveryBinding"]["branch"].as_str().unwrap();
+        sup.control_session(ws, &summary.session_id, "cancel", "fixture", true)
+            .unwrap();
+        let mut managed = Tree {
+            plan: sup.read_plan(&summary.plan_id).unwrap(),
+            binding: sup.index_binding(&plan).unwrap().unwrap(),
+        };
+        let preview = |t: &Tree| {
+            let preview = sup.preview_tree(ws, "owner", revision, t).unwrap();
+            json!({"worktreeId":t.binding.id,"previewId":preview["previewId"],"expectedVersion":t.binding.version,"force":force})
+        };
+        let clean = |p: &Value, op: &str| sup.clean_tree(ws, "owner", revision, p, op);
+        let original = preview(&managed);
+        fs::write(path.join("file"), "worker").unwrap();
+        assert_eq!(
+            clean(&original, "workbench-stale").unwrap_err().code,
+            "VERSION_CONFLICT"
+        );
+        assert!(path.exists());
+        if !force {
+            let blocked = clean(&preview(&managed), "workbench-dirty").unwrap();
+            assert_eq!(blocked["targets"][0]["status"], "blocked");
+            git(&path, &["add", "file"]);
+            commit(&path, "work");
+        }
+        let request = preview(&managed);
+        managed.edit_ref(&sup.data_home,ws,&json!({"expectedVersion":managed.binding.version,"kind":"url","url":"https://example.org"}),true).unwrap();
+        managed.binding = sup.index_binding(&plan).unwrap().unwrap();
+        assert_eq!(
+            clean(&request, "workbench-version").unwrap_err().code,
+            "VERSION_CONFLICT"
+        );
+        let op = "workbench-replay";
+        let result = clean(&preview(&managed), op).unwrap();
+        assert_eq!(result["targets"][0]["status"], "removed");
+        assert_eq!(result["targets"][0]["branchDeleted"], false);
+        assert!(!path.exists());
+        assert!(git(f.workspace.path(), &["branch", "--list", branch]).contains(branch));
+        assert_eq!(
+            fs::read_to_string(f.workspace.path().join("file")).unwrap(),
+            "initial"
+        );
+        let mut interrupted = sup.read_plan(&summary.plan_id).unwrap();
+        interrupted["worktreeOperation"] = interrupted["worktreeOperationHistory"]
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+        sup.write_plan(&interrupted).unwrap();
+        assert_eq!(
+            sup.recover_tree_result(ws, op, &managed.binding.id)
+                .unwrap()["targets"][0]["status"],
+            "removed"
+        );
+        assert!(
+            sup.recover_tree_result(ws, "workbench-other", &managed.binding.id)
+                .is_err()
+        );
+    }
+}

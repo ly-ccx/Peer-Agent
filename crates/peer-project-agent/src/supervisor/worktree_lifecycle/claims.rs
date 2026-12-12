@@ -102,6 +102,7 @@ impl SessionSupervisor {
     }
 
     pub(super) fn allow_worktree_dispatch(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        self.authorize_plan(plan)?;
         plan["worktreeOperation"]["dispatchAllowed"] = json!(true);
         self.write_plan(plan)
     }

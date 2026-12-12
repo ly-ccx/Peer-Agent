@@ -273,6 +273,13 @@ impl ExternalTurn<'_> {
                 ControlTool::WaitList,
                 ControlTool::WaitShow,
             ]);
+            scope
+                .allowed_tools
+                .extend(peer_runtime::control_mcp::installed().filter(|tool| {
+                    tool.wire_name().starts_with("work")
+                        && (tool.is_read_only()
+                            || permission_tier != RuntimePermissionLevel::Readonly)
+                }));
             if scope.mail.is_none() {
                 scope.mail = Some(peer_runtime::control_mcp::MailScope {
                     allowed_recipients: Default::default(),

@@ -53,6 +53,7 @@ pub use launch_resources::{
     ExternalGatewayRequest, ExternalLaunchResources, drive_managed_engine, revoke_managed_launch,
 };
 mod process;
+pub use process::{WorkerProcesses, worker_process_identity};
 mod transcript;
 pub mod worker;
 use cli_resolve::EngineCli;

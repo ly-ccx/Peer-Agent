@@ -15,6 +15,7 @@ mod commit_provider;
 mod hook_scan;
 mod lifecycle;
 mod structured_diff;
+pub(crate) mod workbench;
 pub(crate) use commit_provider::{TASK_COMMIT_CAPABILITY, TaskCommitProvider};
 pub(crate) use hook_scan::scan_handoff;
 pub(crate) use lifecycle::{CleanupIntent, DeliverySnapshot, MergeIntent};
@@ -496,6 +497,15 @@ pub(crate) fn admit_matter_dispatch(
             &candidates,
         ));
     };
+    workbench::guard_path(
+        home,
+        &repo.root,
+        &repo.common_dir,
+        current_branch(&repo.root)
+            .map_err(discovery_error)?
+            .as_deref()
+            .unwrap_or_default(),
+    )?;
     let base =
         crate::git_baselines::resolve_dispatch_base(home, workspace_id, Some(&repo.repo_key), base);
     baseline(&repo.root, base.as_deref()).map_err(|reason| {
@@ -984,6 +994,14 @@ impl GoalWorktreeAdapter {
             Ok(branch) => branch,
             Err(reason) => return reject(binding, "base_ref", reason, &[]),
         };
+        if let Err(error) = workbench::guard_path(
+            &self.data_home,
+            &repo.root,
+            &repo.common_dir,
+            target_branch.as_deref().unwrap_or_default(),
+        ) {
+            return reject(binding, "prepare", error.code, &[]);
+        }
         let (reference, resolved) = match base {
             Baseline::Named(reference) => {
                 (reference.unwrap_or("HEAD"), baseline(&repo.root, reference))
@@ -1084,6 +1102,8 @@ impl GoalWorktreeAdapter {
             .common_lock(common)
             .map_err(|error| ("prepare", error.code))?;
         let path = self.worktree_dir(plan_id);
+        workbench::guard_path(&self.data_home, &path, common, branch)
+            .map_err(|e| ("prepare", e.code))?;
         self.with_management_claim(
             WorktreeResourceAction::Prepare,
             plan_id,

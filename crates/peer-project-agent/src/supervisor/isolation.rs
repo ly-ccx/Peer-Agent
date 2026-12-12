@@ -32,6 +32,7 @@ impl SessionSupervisor {
             isolation
         };
         if effective == "none" && target_repo.is_none() && base_ref.is_none() {
+            worktree::workbench::guard_path(&self.data_home, workspace, Path::new(""), "")?;
             return Ok(None);
         }
         worktree::admit_matter_dispatch(
@@ -60,6 +61,7 @@ impl SessionSupervisor {
     }
 
     pub(super) fn check_execution_isolation(&self, plan: &mut Value) -> Result<(), ProjectError> {
+        self.authorize_plan(plan)?;
         if !plan["worktreeOperation"].is_null()
             || plan["worktreeCleanup"]["status"] == "cleaned"
             || worktree_write_reconciliation_pending(plan)
@@ -255,6 +257,7 @@ impl SessionSupervisor {
         matter: Option<crate::matter::RunBinding>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let origin = &plan["delegationOrigin"];
+        self.authorize_plan(plan)?;
         if origin["phase"] != "blocked"
             || origin["supersededBy"].is_string()
             || origin["matterId"].as_str()

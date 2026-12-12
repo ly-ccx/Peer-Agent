@@ -661,7 +661,7 @@ impl GoalWorktreeAdapter {
         let force = intent.force_target.is_some();
         let common = Self::canonical_common(handle)?;
         if !registered {
-            if !force {
+            if !force || intent.matter_target.is_none() {
                 return Err(ProjectError::code(
                     "worktree_cleanup_reconciliation_required",
                 ));

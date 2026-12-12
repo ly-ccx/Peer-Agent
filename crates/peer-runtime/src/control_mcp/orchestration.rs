@@ -307,7 +307,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 15);
+        assert_eq!(count, 1);
+        assert!(!ControlTool::MatterAsk.mounted());
         for t in installed() {
             assert!(t.mounted());
             let schema = t.orchestration_schema();

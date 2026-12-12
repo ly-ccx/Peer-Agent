@@ -685,6 +685,12 @@ impl MatterService {
         let doc = self.store.read(scope, |read| {
             read.ok_or(MatterStoreError::NotFound)?.get(id)
         })?;
+        self.read(scope, |read| {
+            crate::orchestration::workbench::guard_matter(
+                read.ok_or(MatterStoreError::NotFound)?,
+                id,
+            )
+        })?;
         let late = matches!(doc["status"].as_str(), Some("cancelled" | "delivered"))
             || doc["cancelSettling"] == true;
         let run_id = args["runId"]
@@ -823,6 +829,10 @@ impl MatterService {
         let meta = self.meta(id, run);
         let files = MatterFiles::new(&self.home);
         let (receipt, published_event) = self.store.write(scope, |tx| {
+            crate::orchestration::workbench::guard_matter(tx,id)?;
+            if tx.retired_worker(run,epoch)? {
+                return Err(MatterError::Rejected("WORKTREE_FENCED"))
+            }
             let mut doc = tx.get(id)?;
             if let Some(token) = fencing_token {
                 if !tx.worker_run_lease_is_current(id, run, epoch, token, now_ms())?
@@ -2538,56 +2548,56 @@ impl MatterService {
                     brief_revision: doc["briefRevision"].as_u64().unwrap_or_default(),
                 }));
             }
-            let active = self.active_run_id(scope, &id)?;
-            let mut stopped_live = false;
+            let mut active = self.active_run_id(scope, &id)?;
+            if !holds_lease {
+                return Err(MatterError::Rejected("LEASE_REQUIRED"));
+            }
+            let runs = self.store.read(scope, |r| {
+                r.ok_or(MatterStoreError::NotFound)?.runs(&id, 0, 2, true)
+            })?;
+            if active.is_none() {
+                if runs.len() > 1 {
+                    return Err(MatterError::Rejected("VERSION_CONFLICT"));
+                }
+                active = runs
+                    .first()
+                    .and_then(|r| r["sessionId"].as_str())
+                    .map(str::to_owned);
+            }
             if let Some(run_id) = active.as_deref() {
-                stopped_live = self.stop_active_run_if_live(
-                    supervisor,
-                    scope,
-                    &id,
-                    run_id,
-                    reason,
-                    holds_lease,
-                );
                 let meta = self.meta(&id, run_id);
-                let session_id = meta["sessionId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(run_id)
-                    .to_owned();
-                let mode = meta["executionMode"].as_str().unwrap_or("write");
-                let epoch = meta["epoch"].as_u64().unwrap_or(0);
-                self.with_doc(scope, &id, |tx, doc| {
-                    if doc["activeRunId"].as_str() == Some(run_id) {
-                        doc.as_object_mut()
-                            .ok_or_else(invalid)?
-                            .remove("activeRunId");
-                    }
-                    link_cancelled_run(tx, &id, &session_id, epoch, mode, run_id, reason)?;
-                    Ok(())
-                })?;
-                self.append_event(
-                    scope,
-                    &id,
-                    CollaborationEvent {
-                        kind: "progress",
-                        role: "parent_bot",
-                        author: "parent",
-                        run_id: Some(run_id.to_owned()),
-                        reply_to: None,
-                        blocking: false,
-                        body: &format!("Cancelled active run {run_id}: {reason}"),
-                        payload: json!({
-                            "action": "cancel_run",
-                            "runId": run_id,
-                            "reason": reason,
-                            "stoppedLive": stopped_live,
-                        }),
-                        artifact_path: None,
-                        artifact_sha: None,
-                        event_id: &event_id(operation, "cancel_run"),
-                    },
-                )?;
+                let session = meta["sessionId"].as_str().unwrap_or(run_id);
+                let plan = supervisor
+                    .find_plan_by_session(scope, session)
+                    .filter(|p| p["delegationOrigin"]["matterId"] == id)
+                    .ok_or(MatterError::Rejected("OUTCOME_UNKNOWN"))?;
+                let view = supervisor
+                    .worker_view(&plan)
+                    .map_err(MatterError::RuntimeRejected)?;
+                if meta["epoch"]
+                    .as_u64()
+                    .is_some_and(|e| view["followUpEpoch"] != e)
+                    || runs
+                        .iter()
+                        .find(|r| r["sessionId"] == session)
+                        .is_some_and(|r| r["followUpEpoch"] != view["followUpEpoch"])
+                {
+                    return Err(MatterError::Rejected("VERSION_CONFLICT"));
+                }
+                let worker = supervisor
+                    .stop_worker(
+                        scope,
+                        &view,
+                        view["version"].as_u64().ok_or_else(invalid)?,
+                        reason,
+                        false,
+                    )
+                    .map_err(MatterError::RuntimeRejected)?;
+                let stopped_live = worker["disposition"] == "stopped";
+                let current = self
+                    .store
+                    .read(scope, |r| r.ok_or(MatterStoreError::NotFound)?.get(&id))?;
+                return self.remember(scope,operation,&fingerprint,json!({"ok":true,"deduped":false,"scope":"run_only","matterId":id,"worker":worker,"stoppedLive":stopped_live,"cancelledRunId":stopped_live.then_some(run_id),"revision":current["revision"],"status":current["status"],"lifecycleState":current["lifecycleState"]}));
             }
             let detail = self.get(scope, &id, &DetailPage::default())?;
             return self.remember(
@@ -2599,8 +2609,8 @@ impl MatterService {
                     "deduped": false,
                     "matterId": id,
                     "scope": "run_only",
-                    "cancelledRunId": active,
-                    "stoppedLive": stopped_live,
+                    "cancelledRunId": null,
+                    "stoppedLive": false,
                     "lifecycleState": detail["matter"]["lifecycleState"],
                     "status": detail["matter"]["status"],
                     "revision": detail["matter"]["revision"],
@@ -2900,6 +2910,14 @@ pub(crate) fn admit_external_run(
     }
     let service = MatterService::new(home);
     let files = MatterFiles::new(home);
+    service.read(scope, |r| {
+        let tx = r.ok_or(MatterStoreError::NotFound)?;
+        crate::orchestration::workbench::guard_matter(tx, matter_id)?;
+        if tx.retired_worker(run_id, required_epoch.unwrap_or(0))? {
+            return Err(MatterError::Rejected("WORKTREE_FENCED"));
+        }
+        Ok(())
+    })?;
     let mut meta = service.meta(matter_id, run_id);
     let write_binding = |meta: &mut Value, token: Option<i64>| {
         if let Some(token) = token {
@@ -3105,6 +3123,47 @@ fn render_spec(request: &DispatchRequest<'_>) -> String {
         spec.push_str(instruction);
     }
     spec
+}
+
+impl MatterService {
+    /// Link the run projection and its host activity in the same transaction
+    /// as the control CAS. Never free the active slot on an uncertain stop.
+    pub(crate) fn transition_worker(
+        &self,
+        scope: &str,
+        k: &peer_store::matter::worktree_fences::WorkerKey,
+        expected: u64,
+        event: peer_store::matter::worktree_fences::Stop<'_>,
+    ) -> Result<peer_store::matter::worktree_fences::Fence> {
+        self.store.write(scope,|tx|->Result<_>{
+            let fence=tx.transition_worker(k,expected,event)?;
+            let Some(id)=tx.session_owner(&k.session_id)? else {return Ok(fence)};
+            let mut doc=tx.get(&id)?;
+            let versions=current_versions(&doc);
+            let mut run=tx.run(&id,&k.session_id,k.follow_up_epoch)?;
+            let state=match (fence.disposition.as_str(),fence.fenced){
+                ("stopping",_)=>"stopping",
+                ("abandoned",true)=>"unknown",
+                _=>"cancelled",
+            };
+            run["state"]=json!(state);
+            run["hostStatus"]=json!(if state=="unknown"{"awaiting_outcome"}else{state});
+            run["updatedAt"]=json!(now());
+            if !fence.fenced{
+                run["endedAt"]=run["updatedAt"].clone();
+                if doc["activeRunId"]==k.session_id || doc["activeRunId"]==k.run_id{
+                    doc.as_object_mut().ok_or_else(invalid)?.remove("activeRunId");
+                }
+            }
+            tx.link_run(&id,&k.session_id,k.follow_up_epoch,&run)?;
+            let op_id=format!("worker-control-{}",crate::sha256_json(&json!([k,fence.version])));
+            let op=Operation{scope,id:&op_id,actor:Actor::Host,memory_refs:&[]};
+            op.record(tx,&doc,"status_changed","",json!({"sessionId":k.session_id,"followUpEpoch":k.follow_up_epoch,"disposition":fence.disposition,"fenced":fence.fenced,"stopProofRef":fence.proof}))?;
+            bump(&mut doc,true);
+            tx.replace(&id,versions,&doc)?;
+            Ok(fence)
+        })
+    }
 }
 
 fn link_cancelled_run(

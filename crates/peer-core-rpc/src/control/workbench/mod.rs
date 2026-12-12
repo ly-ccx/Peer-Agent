@@ -1,6 +1,40 @@
 use super::*;
-pub(super) fn handle(_ctx: &ServerContext, _method: &str, _params: Value) -> Result<Value, Value> {
-    Err(failure("UNSUPPORTED_METHOD"))
-}
+mod worker;
+mod worktree;
 
+pub(super) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Value, Value> {
+    let (fields, write) = worker::fields(method)
+        .or_else(|| worktree::fields(method))
+        .ok_or_else(|| failure("UNSUPPORTED_METHOD"))?;
+    if !peer_protocol::orchestration::CONTROL.iter().any(|d| {
+        d.rpc == Some(method)
+            && d.availability == peer_protocol::orchestration::Availability::Available
+    }) {
+        return Err(failure("UNSUPPORTED_METHOD"));
+    }
+    admission::local(ctx, &p, fields)?;
+    let ws = p["workspaceId"]
+        .as_str()
+        .ok_or_else(|| failure("INVALID_INPUT"))?;
+    let revision = admission::authorize(ctx, ws, write)?;
+    let host = ctx.project_host.host();
+    if write && !host.holds_lease(ws) {
+        return Err(failure("PERMISSION_DENIED"));
+    }
+    let result = host
+        .supervisor()
+        .owner_workbench(host.data_home(), ws, revision, method, &p)?;
+    if write && result["replayed"] != true {
+        if let Some((matter, revision)) =
+            result["matterId"].as_str().zip(result["revision"].as_u64())
+        {
+            ctx.project_host.emit_matter_changed(ws, matter, revision);
+        }
+        ctx.project_host.emit_changed(vec![ws.to_owned()]);
+        ctx.project_host.wake_workspace(ws);
+    }
+    Ok(result)
+}
+// Fences are read synchronously on admission, including the first call after
+// restart. There is no permissive cache to race an asynchronous restore.
 pub(super) fn start(_host: &Arc<ProjectHostRuntime>, _cancel: &CancellationToken) {}

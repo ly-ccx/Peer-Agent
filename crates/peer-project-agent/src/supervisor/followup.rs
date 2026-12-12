@@ -186,6 +186,7 @@ impl SessionSupervisor {
             self.find_plan_by_session(req.workspace_id, req.session_id)
                 .ok_or_else(|| ProjectError::code("NOT_FOUND"))?
         };
+        self.authorize_plan(&plan)?;
         let origin = &plan["delegationOrigin"];
         if origin["matterId"].is_string()
             && req.intent == "followup"
@@ -434,6 +435,7 @@ impl SessionSupervisor {
                 binding.apply(origin);
             }
             origin["followUpEpoch"] = json!(next_epoch);
+            origin["initialAttemptId"] = json!(uuid::Uuid::new_v4().to_string());
             origin["parentCoordinationMaxRounds"] =
                 json!(self.parent_question_round_limit(req.workspace_id));
             origin["continueWorkerConversation"] = json!(true);

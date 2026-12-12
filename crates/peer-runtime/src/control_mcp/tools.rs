@@ -193,6 +193,20 @@ impl ControlTool {
                 | Self::WaitList
                 | Self::WaitShow
                 | Self::WaitCancel
+                | Self::WorkerList
+                | Self::WorkerShow
+                | Self::WorkerRead
+                | Self::WorkerStart
+                | Self::WorkerStop
+                | Self::WorkerAbandon
+                | Self::WorktreeList
+                | Self::WorktreeShow
+                | Self::WorktreePs
+                | Self::WorktreePorts
+                | Self::WorktreeRefAdd
+                | Self::WorktreeRefRm
+                | Self::WorktreeCleanupPreview
+                | Self::WorktreeCleanupRun
                 | Self::ProjectSearch
                 | Self::MatterList
                 | Self::MatterDispatch
@@ -202,27 +216,29 @@ impl ControlTool {
         )
     }
 
-    fn description(self) -> &'static str {
+    pub fn description(self) -> &'static str {
         match self {
             Self::MatterCreate => "Create a Matter from the current user request.",
             Self::ProjectSearch => "Search this project's authorized conversations.",
             Self::MailInbox => "Read the current Bot's inbox without acknowledging deliveries.",
             Self::MailReply => "Acknowledge an open delivery using the recipient's authority.",
-            Self::MatterAsk
-            | Self::WorkerList
-            | Self::WorkerShow
-            | Self::WorkerRead
-            | Self::WorkerStart
-            | Self::WorkerStop
-            | Self::WorkerAbandon
-            | Self::WorktreeList
-            | Self::WorktreeShow
-            | Self::WorktreePs
-            | Self::WorktreePorts
-            | Self::WorktreeRefAdd
-            | Self::WorktreeRefRm
-            | Self::WorktreeCleanupPreview
-            | Self::WorktreeCleanupRun => "Unavailable in this build.",
+            Self::WorkerList => "List authorized worker attempts.",
+            Self::WorkerShow => "Read a worker and its stop disposition.",
+            Self::WorkerRead => "Read a page of worker events and report pointers.",
+            Self::WorkerStart => {
+                "Start supervised work on an existing Matter and its registered specification."
+            }
+            Self::WorkerStop => "Stop an attempt and verify process recovery.",
+            Self::WorkerAbandon => "Fence an attempt whose stop cannot be confirmed.",
+            Self::WorktreeList => "List managed worktrees.",
+            Self::WorktreeShow => "Inspect one managed worktree.",
+            Self::WorktreePs => "Inspect managed worktrees, workers, links and listening ports.",
+            Self::WorktreePorts => "Read attributed TCP listeners for a managed worktree.",
+            Self::WorktreeRefAdd => "Attach a local HTTPS reference to this worktree.",
+            Self::WorktreeRefRm => "Detach a local reference without changing the remote.",
+            Self::WorktreeCleanupPreview => "Preview cleanup of a managed worktree.",
+            Self::WorktreeCleanupRun => "Run a previously authorized clean worktree removal.",
+            Self::MatterAsk => "Unavailable in this build.",
             Self::WaitList => "List one-shot waits in this project.",
             Self::WaitShow => "Read a wait and its current version.",
             Self::WaitCancel => "Cancel an armed wait by ID and version.",

@@ -5433,3 +5433,94 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
     .expect("next prompt must cold-start and load the persisted external session");
     client.shutdown(handle).await;
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    let ws_dir = temp.path().join("ws-obligation");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+    init_committed_task_repo(&ws_dir);
+
+    let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
+        .unwrap();
+    let (entry, prof) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
+    let ws_id = entry.workspace_id;
+    let conv_id = prof.agent_conversation_id.unwrap();
+    let policies = PolicyStore::new(&home);
+    let at = "2026-11-20T10:00:00.000Z";
+    policies
+        .initialize(LocalAccessLevel::AskBeforeLocal, at, None)
+        .unwrap();
+    policies.read_or_register(&ws_id, at).unwrap();
+    host.ensure_lease(&ws_id).unwrap();
+    host.submit_user_input(&ws_id, "in-o1", "Run write task", None)
+        .unwrap();
+    host.inputs()
+        .consume(&ws_id, &conv_id, host.conversations(), true)
+        .unwrap();
+
+    let spawned = host
+        .supervisor()
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: ws_id.clone(),
+                workspace_path: ws_dir.clone(),
+                parent_conversation_id: conv_id.clone(),
+                anchor_message_ids: vec![input_message_id("in-o1").unwrap()],
+                input_id: "in-o1".into(),
+                surface: "desktop".into(),
+                title: "Obligation Test".into(),
+                brief: "Check close claim".into(),
+                kind: "code".into(),
+                read_only: false,
+                resource_tags: Vec::new(),
+                required_capabilities: vec!["local.file.write".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: Some("c1".into()),
+                    kind: "file-exists".into(),
+                    description: "ok".into(),
+                    command: None,
+                    path: Some("Cargo.toml".into()),
+                    expect: None,
+                }],
+                priority: "normal".into(),
+                depends_on: vec![],
+                supersedes: None,
+                objective_id: None,
+                isolation: "worktree".into(),
+                target_repo: None,
+                base_ref: None,
+                runtime_spec: None,
+                worker_model_selection: json!({}),
+            },
+            true,
+        )
+        .unwrap();
+
+    let plan = host.supervisor().read_plan(&spawned.plan_id).unwrap();
+    let receipt = host.supervisor().fixture_abandoned_worker(&plan).await;
+    assert_eq!(receipt["fenced"], true);
+    assert!(receipt["stopProofRef"].is_string());
+    host.release_all_leases();
+    drop(host);
+    let (mut client, handle) = spawn_live_server(&home, None).await;
+    client
+        .call("project.bot.hostConfigure", json!({"enabled":true}))
+        .await;
+    let result = client
+        .call(
+            "project.bot.requestClaimClosure",
+            json!({"workspaceId":ws_id,"sessionId":spawned.session_id}),
+        )
+        .await;
+    assert_eq!(result["ok"], true, "{result}");
+    let worker = &result["worker"];
+    assert_eq!(worker["fenced"], false);
+    assert_eq!(worker["disposition"], "abandoned");
+    assert_eq!(worker["stopProofRef"], receipt["stopProofRef"]);
+    assert_eq!(worker["generation"], receipt["generation"]);
+    client.shutdown(handle).await;
+}
