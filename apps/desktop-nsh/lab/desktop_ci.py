@@ -17,6 +17,10 @@ from PIL import ImageGrab, ImageChops
 
 if os.environ.get("GITHUB_ACTIONS") != "true" or sys.platform not in ("linux", "win32"):
     raise SystemExit("Requires a dedicated GitHub Linux or Windows desktop")
+# The Actions log pipe on Windows can default to CP1252. The reader
+# must be able to log the Chinese draft without terminating early.
+sys.stdout.reconfigure(encoding="utf-8")
+sys.stderr.reconfigure(encoding="utf-8")
 win = sys.platform == "win32"
 wayland = os.environ.get("GDK_BACKEND") == "wayland"
 name = "windows" if win else "wayland" if wayland else "linux"
