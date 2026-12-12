@@ -4688,11 +4688,17 @@ async fn check_adr145_desktop_direct_approval(
         work["sessions"].as_array().is_some_and(Vec::is_empty),
         "{work}"
     );
-    let refused = client.call("project.bot.decideApproval",json!({
-        "workspaceId":workspace,"approvalId":approval_id,"decision":"approve","duration":"always"
-    })).await;
-    assert_eq!(refused["code"], "INVALID_APPROVAL_DURATION", "{refused}");
-    assert!(!checkout.join("direct.txt").exists());
+    for (invalid, code) in [
+        ("always", "INVALID_APPROVAL_DURATION"),
+        ("denied", "INVALID_APPROVAL_DURATION"),
+        ("task", "INVALID_INPUT"),
+    ] {
+        let refused = client.call("project.bot.decideApproval",json!({
+            "workspaceId":workspace,"approvalId":approval_id,"decision":"approve","duration":invalid
+        })).await;
+        assert_eq!(refused["code"], code, "{refused}");
+        assert!(!checkout.join("direct.txt").exists());
+    }
     let receipt = client.call("project.bot.decideApproval", json!({
         "workspaceId":workspace,"approvalId":approval_id,"decision":decision,"duration":duration,
     })).await;
