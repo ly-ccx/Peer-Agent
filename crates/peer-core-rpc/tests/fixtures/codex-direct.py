@@ -196,6 +196,11 @@ for line in sys.stdin:
     elif request.get("id") == "review":
         decision = request["result"]["decision"]
         assert holding and decision in ("accept", "decline")
+        if holding["type"] == "fileChange" and decision == "accept":
+            assert prompt == "fixture file workspace" and sandbox == "workspace-write"
+            target = Path(holding["changes"][0]["path"])
+            assert target == Path.cwd() / "reviewed.txt"
+            target.write_text("fixture content")
         notify("item/completed", {**identity, "item": {**holding, "status": "completed" if decision == "accept" else "declined", "exitCode": 0}})
         if prompt == "fixture approval stop":
             (Path.cwd() / "fixture-approval-stop").write_text(decision)

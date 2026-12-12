@@ -21,7 +21,7 @@ impl CredentialKind {
 }
 
 const OPENAI_KEY: &str = r"(?-u:\b)sk-[A-Za-z0-9_-]{8,}";
-const AWS_KEY: &str = r"(?-u:\b)AKIA[0-9A-Z]{16}";
+const AWS_KEY: &str = r"(?:AKIA|ASIA)[0-9A-Z]{16}";
 const BEARER: &str = r"(?i)(?-u:\b)Bearer\s+[A-Za-z0-9._~+/=-]+";
 
 pub fn credential_kind(text: &str) -> Option<CredentialKind> {
@@ -65,9 +65,11 @@ pub fn redact_credential_text(raw: &str) -> String {
     static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         [
             (AWS_KEY.to_owned(), "[REDACTED_AWS_KEY]"),
-            (format!("(?i){OPENAI_KEY}"), "[REDACTED_API_KEY]"),
+            // Shell chunks may join an earlier word. Retain the original long
+            // token rule there, but require a boundary for short sk- identifiers.
+            (format!("(?i){OPENAI_KEY}|sk-[A-Za-z0-9_-]{{20,}}"), "[REDACTED_API_KEY]"),
             (r"(?-u:\b)(?:gh[porsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35})".to_owned(), "[REDACTED]"),
-            (format!(r"((?-u:\b)(?i-u:Bearer)[{WS}]+)[A-Za-z0-9._~+/=-]+"), "${1}[REDACTED_TOKEN]"),
+            (format!(r"((?i-u:Bearer)[{WS}]+)[A-Za-z0-9._~+/=-]+"), "${1}[REDACTED_TOKEN]"),
             (format!(
                 r"((?-u:\b)(?i-u:[A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY))=)[^{WS}]+"
             ), "${1}[REDACTED]"),

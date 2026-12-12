@@ -208,58 +208,61 @@ pub fn normalize_input_attachments(items: &[Value]) -> Result<Vec<Value>, Projec
     items.iter().map(normalize_user_upload).collect()
 }
 
-pub(crate) type StagedUpload = (Value, Option<Vec<u8>>);
-
-/// Normalize untrusted incoming user uploads in memory (without writing any blobs to disk)
-/// while keeping decoded image bytes ready for a deferred post-admission spill.
-pub(crate) fn normalize_input_attachments_with_bytes(
-    items: &[Value],
-) -> Result<Vec<StagedUpload>, ProjectError> {
-    if items.len() > INPUT_ATTACHMENT_LIMIT {
-        return Err(ProjectError::new(
-            "ATTACHMENT_LIMIT",
-            "attachments exceed limit of 100",
-        ));
-    }
-    items.iter().map(normalize_user_upload_with_bytes).collect()
+/// Prepare the exact history representation without writing anything before
+/// runtime admission. External runtimes still inspect the original inline bytes.
+pub(crate) struct StagedUploads {
+    pub inline: Vec<Value>,
+    pub records: Vec<Value>,
+    blobs: Vec<(PathBuf, Vec<u8>)>,
 }
 
-/// Spill previously normalized attachments whose decoded image exceeds
-/// `INLINE_IMAGE_THRESHOLD_BYTES` into `<runtime_ws_root>/attachment-blobs/<sha256>.<ext>`.
-pub(crate) fn spill_normalized_attachments(
-    runtime_ws_root: &Path,
-    items: Vec<StagedUpload>,
-) -> Result<Vec<Value>, ProjectError> {
-    let mut out = Vec::with_capacity(items.len());
-    for (item, decoded_image) in items {
-        if item["kind"].as_str() == Some("image")
-            && let Some(mime) = item["mimeType"].as_str()
-            && let Some(ext) = image_ext_for_mime(mime)
-            && let Some(raw) = decoded_image
-            && raw.len() > INLINE_IMAGE_THRESHOLD_BYTES
-        {
-            let digest = format!("{:x}", Sha256::digest(&raw));
-            let blob_path = runtime_ws_root
-                .join("attachment-blobs")
-                .join(format!("{digest}.{ext}"));
-            if !blob_path.exists() {
-                atomic_write(&blob_path, &raw)?;
-            }
-            out.push(json!({
-                "id": item["id"],
-                "name": item["name"],
-                "mimeType": mime,
-                "size": item["size"],
-                "sourceKind": "user_upload",
-                "kind": "image",
-                "blobDigest": digest,
-                "filePath": blob_path.to_string_lossy(),
-            }));
-            continue;
+impl StagedUploads {
+    pub fn prepare(runtime_ws_root: &Path, items: &[Value]) -> Result<Self, ProjectError> {
+        if items.len() > INPUT_ATTACHMENT_LIMIT {
+            return Err(ProjectError::new(
+                "ATTACHMENT_LIMIT",
+                "attachments exceed limit of 100",
+            ));
         }
-        out.push(item);
+        let mut inline = Vec::with_capacity(items.len());
+        let mut records = Vec::with_capacity(items.len());
+        let mut blobs = Vec::new();
+        for upload in items {
+            let (item, decoded) = normalize_user_upload_with_bytes(upload)?;
+            if let Some(raw) = decoded
+                && raw.len() > INLINE_IMAGE_THRESHOLD_BYTES
+                && let Some(ext) = item["mimeType"].as_str().and_then(image_ext_for_mime)
+            {
+                let digest = format!("{:x}", Sha256::digest(&raw));
+                let path = runtime_ws_root
+                    .join("attachment-blobs")
+                    .join(format!("{digest}.{ext}"));
+                records.push(json!({
+                    "id": item["id"], "name": item["name"], "mimeType": item["mimeType"],
+                    "size": item["size"], "sourceKind": "user_upload", "kind": "image",
+                    "blobDigest": digest, "filePath": path.to_string_lossy(),
+                }));
+                blobs.push((path, raw));
+            } else {
+                records.push(item.clone());
+            }
+            inline.push(item);
+        }
+        Ok(Self {
+            inline,
+            records,
+            blobs,
+        })
     }
-    Ok(out)
+
+    pub fn persist(self) -> Result<Vec<Value>, ProjectError> {
+        for (path, raw) in self.blobs {
+            if !path.exists() {
+                atomic_write(&path, &raw)?;
+            }
+        }
+        Ok(self.records)
+    }
 }
 
 /// Normalize untrusted incoming user uploads and spill image attachments larger than
@@ -269,8 +272,7 @@ pub fn persist_input_attachments(
     runtime_ws_root: &Path,
     items: &[Value],
 ) -> Result<Vec<Value>, ProjectError> {
-    let normalized = normalize_input_attachments_with_bytes(items)?;
-    spill_normalized_attachments(runtime_ws_root, normalized)
+    StagedUploads::prepare(runtime_ws_root, items)?.persist()
 }
 
 /// Normalize an already-persisted upload record (accepts both inline `dataUrl` images and

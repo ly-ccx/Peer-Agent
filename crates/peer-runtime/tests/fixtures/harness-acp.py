@@ -222,6 +222,10 @@ for line in sys.stdin:
         assert params["sessionId"] == session and prompt is None
         prompt = rpc_id
         mode = params["prompt"][0]["text"]
+        # Direct turns prepend the lead note. Match only the actual user input.
+        if not worker and mode.startswith("You are this project's lead."):
+            note, separator, mode = mode.partition("\n\n")
+            assert separator and "Use only tools listed for this turn." in note
         if worker and "write the fixture" in mode:
             mode = "allow"
         if v2:

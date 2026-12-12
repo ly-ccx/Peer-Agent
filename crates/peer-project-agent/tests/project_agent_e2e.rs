@@ -1161,10 +1161,15 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
         "expected TurnEndKind::Failed, got {:?}",
         tick1.last_turn.as_ref().map(|t| &t.end)
     );
-    assert!(
-        host.has_pending_work(&entry.workspace_id),
-        "failed user input must remain pending in InputQueue for retry"
-    );
+    let ws = &entry.workspace_id;
+    assert!(!host.has_pending_work(ws));
+    let saved = host.inputs().list(ws).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].input_id, input_id);
+    assert_eq!(saved[0].text, "Check project");
+    let turn = tick1.last_turn.unwrap();
+    assert_eq!(host.retry_turn(ws, &turn.turn_id).unwrap()["requeued"], 1);
+    assert!(host.has_pending_work(ws));
 
     let anchor_clone = anchor.clone();
     let server_ok = start_mock_server(vec![Box::new(move |_req| {
@@ -1188,6 +1193,8 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
         )
         .await
         .unwrap();
+    assert_ne!(tick2.last_turn.as_ref().unwrap().turn_id, turn.turn_id);
+    assert_eq!(host.inputs().list(ws).unwrap().len(), 1);
     assert_eq!(tick2.bot_turns_run, 1);
     assert!(
         !host.has_pending_work(&entry.workspace_id),
@@ -10876,7 +10883,10 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
     let mut perm = AutoAllowPermission;
     let cancel = CancellationToken::new();
 
-    // First 5 ticks trip the circuit breaker (failures 1..=5).
+    // Deterministic 400s do not trip the provider circuit (#644, #661).
+    // Only explicit attempts may issue another request for a settled input.
+    let ws = &entry.workspace_id;
+    let mut attempts = std::collections::HashSet::new();
     for i in 1..=5 {
         let tick = host
             .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
@@ -10890,8 +10900,28 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
             "tick {i}: expected model_http_rejected, got {:?}",
             tick.last_turn.as_ref().map(|t| &t.end)
         );
+        let failed = tick.last_turn.unwrap();
+        assert!(attempts.insert(failed.turn_id.clone()));
+        assert!(!host.inputs().has_pending(ws));
+        let idle = host
+            .tick(ws, &model, json!({}), &mut perm, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(idle.bot_turns_run, 0);
+        assert!(idle.last_turn.is_none());
+        assert_eq!(server.requests.lock().unwrap().len(), i);
+        if i < 5 {
+            assert_eq!(host.retry_turn(ws, &failed.turn_id).unwrap()["requeued"], 1);
+        }
     }
-
+    let breaker = peer_project_agent::CircuitBreakerStore::new(home.path());
+    assert!(
+        breaker
+            .read(ws)
+            .provider_scopes
+            .values()
+            .all(|scope| scope.status == "closed" && scope.failures == 0)
+    );
     let msgs_before = host
         .conversations()
         .read_committed(&conv_id, None, 4 * 1024 * 1024)
@@ -10915,19 +10945,40 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
         .count();
     assert_eq!(cards_before, 5);
 
-    // 6th tick re-polling the SAME already-consumed failed input must be blocked by the open
-    // circuit breaker (0 HTTP calls, 0 extra cards), NOT bypassed as a manual trial.
+    assert!(
+        card_content.contains("additionalProperties"),
+        "{card_content}"
+    );
+    assert_eq!(host.inputs().list(ws).unwrap().len(), 1);
+    // Simulate independent transient provider failures opening the circuit.
+    // A heartbeat has no runnable item, and cannot take the half-open trial.
+    let now = peer_project_agent::parse_iso_ms(&peer_project_agent::now_iso()).unwrap();
+    for i in 0..peer_project_agent::circuit_breaker::CIRCUIT_FAILURE_LIMIT {
+        breaker
+            .record_failure(
+                ws,
+                &format!("transient-{i}"),
+                "HTTP 503",
+                Some("provider:openai"),
+                None,
+                now,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        breaker.read(ws).provider_scopes["provider:openai"].status,
+        "open"
+    );
     let blocked_tick = host
-        .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
+        .tick(ws, &model, json!({}), &mut perm, &cancel)
         .await
         .unwrap();
-    assert!(
-        matches!(
-            blocked_tick.last_turn.as_ref().map(|t| &t.end),
-            Some(TurnEndKind::CircuitOpen)
-        ),
-        "expected open circuit to block stale user input repoll, got {:?}",
-        blocked_tick.last_turn.as_ref().map(|t| &t.end)
+    assert_eq!(blocked_tick.bot_turns_run, 0);
+    assert!(blocked_tick.last_turn.is_none());
+    assert_eq!(server.requests.lock().unwrap().len(), 5);
+    assert_eq!(
+        breaker.read(ws).provider_scopes["provider:openai"].status,
+        "open"
     );
     let msgs_after = host
         .conversations()
@@ -10975,6 +11026,11 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
         "fresh user input must trigger manual half-open trial and recover, got {:?}",
         recovery_tick.last_turn.as_ref().map(|t| &t.end)
     );
+    assert_eq!(
+        breaker.read(ws).provider_scopes["provider:openai"].status,
+        "closed"
+    );
+    assert_eq!(recovery_server.requests.lock().unwrap().len(), 1);
     assert_eq!(recovery_tick.bot_turns_run, 1);
     assert!(
         host.find_reply_for_input(&entry.workspace_id, "in-400-1")

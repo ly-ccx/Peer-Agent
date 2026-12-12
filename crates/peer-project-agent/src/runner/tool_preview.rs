@@ -54,7 +54,7 @@ fn redact_text(text: &str) -> String {
     );
     let secret = regex(
         &SECRET,
-        r"(?i)private_[A-Za-z0-9_-]*|(?-u:\b)(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}\b|gh[porsu]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{12,})",
+        r"(?i)private_[A-Za-z0-9_-]*|(?:AKIA|ASIA)[0-9A-Z]{16}|(?-u:\b)(?:(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|gh[porsu]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{12,})",
     );
     let text = pem.replace(text, REDACTED);
     let text = bearer.replace_all(&text, "Bearer [redacted]");

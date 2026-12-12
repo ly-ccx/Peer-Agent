@@ -121,6 +121,21 @@ fn property_redacted_preview_surrogate_at_limit() {
     assert_eq!(redact_shell_output(&expected), expected);
 }
 
+#[test]
+fn shell_preview_redacts_credentials_joined_to_previous_output() {
+    for key in [
+        "AKIA0123456789ABCDEF",
+        "ASIA0123456789ABCDEF",
+        "Bearer x",
+        "sk-abcdefghijklmnopqrst",
+    ] {
+        let preview = redact_shell_output(&format!("a{key}"));
+        assert!(!preview.contains(key));
+        assert!(preview.contains("[REDACTED"));
+        assert_eq!(redact_shell_output(&preview), preview);
+    }
+}
+
 proptest! {
     #[test]
     fn property_shell_preview_budget_and_rules(
