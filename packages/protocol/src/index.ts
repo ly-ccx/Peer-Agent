@@ -1276,4 +1276,6 @@ export type { WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView } from
 export * from "./parent-coordination.js";
 
 export * from "./project-matter.ts";
+export * from "./decision-gate.ts";
+export * from "./event-wait.ts";
 export * from './runtime-manifest.ts';

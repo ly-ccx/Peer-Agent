@@ -3433,7 +3433,13 @@ mod tests {
                 let cancel_run_out = &cancel_run_env["output"];
                 assert_eq!(cancel_run_out["ok"], true, "{cancel_run_env:?}");
                 assert_eq!(cancel_run_out["scope"], "run_only");
-                assert_eq!(cancel_run_out["cancelledRunId"], new_run_id);
+                // This fixture never starts a process. A v7 stop without proof
+                // must report the fence, never a confirmed live cancellation.
+                assert_eq!(cancel_run_out["stoppedLive"], false, "{cancel_run_out}");
+                assert!(cancel_run_out["cancelledRunId"].is_null());
+                assert_eq!(cancel_run_out["worker"]["disposition"], "abandoned", "{cancel_run_out}");
+                assert_eq!(cancel_run_out["worker"]["fenced"], true);
+                assert_eq!(cancel_run_out["worker"]["sessionId"], new_run_id);
                 assert_ne!(cancel_run_out["status"], "cancelled");
                 assert_eq!(prompts.lock().unwrap().len(), 4);
 
@@ -3443,10 +3449,10 @@ mod tests {
                 )
                 .await;
                 let after_run_env = parse_tool_payload(&after_run_cancel);
-                assert!(
-                    after_run_env["output"]["activeRunId"].is_null(),
-                    "run_only cancel must clear activeRunId: {after_run_env:?}"
-                );
+                let pending = &after_run_env["output"];
+                assert_eq!(pending["activeRunId"], new_run_id);
+                assert_eq!(pending["activeRun"]["state"], "unknown");
+                assert_eq!(pending["activeRun"]["hostStatus"], "awaiting_outcome");
 
                 // 9. matter_cancel(scope = "matter") cancels the Matter cleanly (prompt #5).
                 let cancel_matter = mcp_rpc(
@@ -3836,11 +3842,18 @@ mod tests {
             .unwrap();
         let seed = crate::orchestration::services::event_waits::control(home.path(),&ws_a.workspace_id,"owner","project.wait.create",&json!({"kind":"timer_once","deadlineAt":"2099-02-03T00:00:00Z","operationId":"wait-seed"})).unwrap();
         let wait_id = &seed["wait"]["waitId"];
-        let cases = [
+        let mut cases = [
             ("project_search", json!({"query":"Peer B"})),
             (
                 "matter_create",
                 json!({"brief":{"title":"A","goal":"Check","done_means":"checked"},"operation_id":"create1"}),
+            ),
+            (
+                "matter_ask",
+                json!({"matter_id":null,"operation_id":"ask1",
+                "revision":1,"context_md":"Release","questions":[{"question_id":"scope","prompt":"Which cohort?",
+                "allow_free_text":true,"options":[{"id":"pilot","label":"Pilot","recommended":true},
+                {"id":"all","label":"Everyone"}]}]}),
             ),
             (
                 "mail_reply",
@@ -3864,6 +3877,7 @@ mod tests {
         let state = provider.execution_state(None);
         {
             let mut state = state.lock().unwrap();
+            state.holds_lease = true;
             state.matter.source = Some("msg-direct-1".into());
             state.matter.can_create = true;
             state.matter.origin_chat_id = Some(conv_a.clone());
@@ -3894,7 +3908,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            for (name, args) in &cases {
+            let mut subject = Value::Null;
+            for (name, args) in &mut cases {
+                if *name == "matter_ask" {
+                    args["matter_id"] = subject["matterId"].clone();
+                    args["revision"] = subject["revision"].clone();
+                }
                 let record = exec
                     .execute(ModelToolCall {
                         name: name.to_string(),
@@ -3911,6 +3930,9 @@ mod tests {
                 assert!(!record.evidence_ref.is_empty());
                 let out = record.result["output"].clone();
                 assert_ne!(out["ok"], false, "{name}: {out}");
+                if *name == "matter_create" {
+                    subject = out.clone();
+                }
                 expected.push(out);
             }
             exec.finish().await.unwrap();
@@ -3973,6 +3995,8 @@ mod tests {
             let listed=mcp_rpc("tools/list",json!({})).await;
             let names=listed["result"]["tools"].as_array().unwrap().iter().map(|t|t["name"].as_str().unwrap()).collect::<BTreeSet<_>>();
             assert_eq!(names,peer_runtime::control_mcp::installed().map(|t|t.wire_name()).collect());
+            assert!(names.contains("matter_ask"));
+            assert!(!names.contains("answer_gate") && !names.contains("matter_answer"));
             let forbidden=mcp_rpc("tools/call",json!({"name":"worktree_cleanup_run","arguments":{"worktree_id":"w","preview_id":"p","expected_version":1,"operation_id":"o","force":true}})).await;
             assert_eq!(forbidden["error"]["message"],"INVALID_ARGUMENTS");
             for ((name,args),original) in cases.iter().zip(expected){
@@ -3980,7 +4004,7 @@ mod tests {
                 let receipt=parse_tool_payload(&response);
                 assert!(receipt["evidenceRef"].as_str().unwrap().starts_with("tool-result://mcp-"));
                 let mut actual=receipt["output"].clone();
-                if matches!(*name,"mail_reply"|"wait_create"|"wait_cancel"){assert_eq!(actual["replayed"],true);actual["replayed"]=false.into();}
+                if matches!(*name,"matter_ask"|"mail_reply"|"wait_create"|"wait_cancel"){assert_eq!(actual["replayed"],true);actual["replayed"]=false.into();}
                 assert_eq!(actual,original,"{name}");
             }
             let denied=mcp_rpc("tools/call",json!({"name":"project_search","arguments":{"query":"q","workspace_id":ws_b.workspace_id}})).await;

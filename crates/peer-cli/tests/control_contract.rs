@@ -35,6 +35,11 @@ fn offline_contract_and_public_roots_are_bidirectional() {
     ))
     .unwrap();
     assert_eq!(context, golden);
+    assert!(
+        CONTROL
+            .iter()
+            .all(|d| d.availability == peer_protocol::orchestration::Availability::Available)
+    );
     let roots: BTreeSet<_> = include_str!("../src/root-help.txt")
         .lines()
         .filter_map(|line| line.strip_prefix("  peer ")?.split_whitespace().next())
@@ -150,5 +155,46 @@ fn managed_approval_hook_keeps_its_private_fail_closed_protocol() {
         .unwrap();
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(root.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn managed_session_cannot_answer_as_owner() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let root = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_peer-native"))
+        .env_clear()
+        .env("PEER_RUNTIME_CONTAINMENT_ID", "managed")
+        .env("PEER_AGENT_HOME", root.path())
+        .current_dir(root.path())
+        .args([
+            "--json",
+            "matter",
+            "answer",
+            "M",
+            "--gate",
+            "gate:G",
+            "--expected-version",
+            "1",
+            "--expected-matter-version",
+            "2",
+            "--input",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"answers":[{"questionId":"q","optionId":"a"}]}"#)
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    let wire: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(wire["code"], "PERMISSION_DENIED", "{wire}");
+    assert_eq!(result.status.code(), Some(4));
     assert!(root.path().read_dir().unwrap().next().is_none());
 }

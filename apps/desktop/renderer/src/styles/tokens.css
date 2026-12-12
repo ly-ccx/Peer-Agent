@@ -83,6 +83,21 @@
  *  Peer Frost 主色：冷玻璃 + 石墨 + 冰湖青
  * ───────────────────────────────────────────────────────────── */
 :root {
+  --gate-primary: var(--text-primary, #18181b);
+  --gate-secondary: var(--text-secondary, #52525b);
+  --gate-amber: #d97706;
+  --gate-warm: rgba(217, 119, 6, .08);
+  --gate-fill: rgba(15, 23, 42, .042);
+  --gate-hover: rgba(15, 23, 42, .078);
+  --gate-solid: #18181b;
+  --gate-on-solid: #fafafa;
+  --gate-focus: rgba(24, 24, 27, .34);
+  --gate-tag: rgba(24, 24, 27, .07);
+  --gate-tag-ink: #27272a;
+  --gate-green: #548467;
+  --gate-paper: var(--surface-elevated, #ffffff);
+  --gate-stroke: rgba(15, 23, 42, .08);
+  --gate-shadow: 0 1px 2px rgba(15, 23, 42, .04);
   --pf-card-subtle: #F7F8FA;
   --matter-run-accent: #4B5AD6;
   --matter-photo-ink: #FFF;
@@ -522,6 +537,21 @@
  *  红线：dark 不是 invert，独立调色，冰面/纸/凹槽三层关系单独验证
  * ───────────────────────────────────────────────────────────── */
 [data-theme="dark"] {
+  --gate-primary: var(--text-primary, #f4f4f5);
+  --gate-secondary: var(--text-secondary, #c3c3ca);
+  --gate-amber: #f59e0b;
+  --gate-warm: rgba(245, 158, 11, .11);
+  --gate-fill: rgba(255, 255, 255, .055);
+  --gate-hover: rgba(255, 255, 255, .095);
+  --gate-solid: #f4f4f5;
+  --gate-on-solid: #18181b;
+  --gate-focus: rgba(244, 244, 245, .42);
+  --gate-tag: rgba(244, 244, 245, .10);
+  --gate-tag-ink: #e4e4e7;
+  --gate-green: #8eb99c;
+  --gate-paper: var(--surface-elevated, #1c1d21);
+  --gate-stroke: rgba(255, 255, 255, .08);
+  --gate-shadow: 0 1px 2px rgba(0, 0, 0, .24);
   --pf-card-subtle: #1D1F26;
   --matter-run-accent: #8D9AFF;
   --matter-card-shadow: 0 4px 18px rgba(0,0,0,.34);

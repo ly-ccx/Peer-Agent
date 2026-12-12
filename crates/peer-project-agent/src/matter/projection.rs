@@ -205,6 +205,17 @@ pub(crate) fn summarize_run(run: &Value) -> Value {
     summary
 }
 
+// The compatibility needsYou flag belongs to the question, not to a
+// candidate disposition. Keep candidate review independent on both surfaces.
+fn candidate_document(doc: &Value) -> std::borrow::Cow<'_, Value> {
+    if !doc["openGateId"].is_string() {
+        return std::borrow::Cow::Borrowed(doc);
+    }
+    let mut candidate = doc.clone();
+    decision_gate::clear_marker(&mut candidate);
+    std::borrow::Cow::Owned(candidate)
+}
+
 fn row_summary(
     home: &Path,
     scope: &str,
@@ -232,8 +243,12 @@ fn row_summary(
                 latest_host_status = Some(status.to_owned());
             }
         }
-        candidate_review =
-            super::candidate_review::review_projection(home, read, doc, &latest_run)?;
+        candidate_review = super::candidate_review::review_projection(
+            home,
+            read,
+            &candidate_document(doc),
+            &latest_run,
+        )?;
         if superseded_worker_wait(doc, Some(&latest_run)) {
             let projected = projected_doc.insert(doc.clone());
             set_state(projected, Status::InProgress, None)?;
@@ -272,6 +287,9 @@ fn row_summary(
         summary["candidateReview"] = candidate_review;
     }
     attach_collaboration(read, id, doc, &mut summary)?;
+    if let Some(read) = read {
+        decision_gate::project(read, id, &mut summary, false)?;
+    }
     Ok(summary)
 }
 
@@ -503,7 +521,7 @@ impl MatterService {
             doc["candidateReview"] = super::candidate_review::review_projection(
                 &self.home,
                 read,
-                &doc,
+                &candidate_document(&doc),
                 latest.as_ref().unwrap_or(&Value::Null),
             )?;
             self.project_document(&mut doc, &runs, &open_events)?;

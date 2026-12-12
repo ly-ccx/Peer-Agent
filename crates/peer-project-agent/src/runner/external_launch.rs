@@ -294,6 +294,9 @@ impl ExternalTurn<'_> {
                     ControlTool::WaitCancel,
                     ControlTool::WaitCreate,
                 ]);
+                if !is_global && ControlTool::MatterAsk.mounted() {
+                    scope.allowed_tools.insert(ControlTool::MatterAsk);
+                }
                 if host.control == super::external_control::LeadControl::UserRequest
                     && !is_global
                     && self.matter.is_none()

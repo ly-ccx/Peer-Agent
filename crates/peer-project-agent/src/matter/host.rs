@@ -353,6 +353,23 @@ impl MatterService {
                 "stop_run" => {
                     self.stop_runs(supervisor, scope, intent)?;
                 }
+                "emit_decision_gate" if intent.state == "pending" => {
+                    let at = intent.payload["createdAt"].as_str().ok_or_else(invalid)?;
+                    let card_id = format!("decision-gate-{}", intent.activity_id);
+                    let reference = json!({"workspaceId":scope,"matterId":intent.matter_id,"gateId":intent.payload["gateId"]});
+                    ConversationStore::new(&self.home).append_message_idempotent(main,&json!({
+                        "id":card_id,"kind":"system_card","role":"assistant","card":"decision_gate","content":"","createdAt":at,
+                        "cards":[{"cardId":card_id,"kind":"decision_gate","actions":[{"id":"open_matter","payload":reference}]}]
+                    }),at,None).map_err(|_|MatterStoreError::Unavailable)?;
+                    self.settle(scope, intent)?;
+                    let revision = self.read(scope, |read| {
+                        let doc = read
+                            .ok_or(MatterStoreError::NotFound)?
+                            .get(&intent.matter_id)?;
+                        Ok(doc["revision"].clone())
+                    })?;
+                    changed.push(json!({"matterId":intent.matter_id,"revision":revision}));
+                }
                 "emit_delivery_light_card" if intent.state == "pending" => {
                     // Only the immutable activity link is copied to the chat.
                     // Reading the actual delivery always passes the Matter fence.
@@ -778,7 +795,9 @@ impl MatterService {
                         Some("waiting_user" | "awaiting_approval")
                     )
                 });
-                let needs_you = human_run.is_some() || unresolved_decision(&doc);
+                let needs_you = human_run.is_some()
+                    || unresolved_decision(&doc)
+                    || doc["openGateId"].is_string();
                 doc["otherHumanGate"] = human_run.is_some().into();
                 doc["needsYou"] = needs_you.into();
                 let progressing = live.iter().any(|run| run["state"] == "running");
@@ -1089,6 +1108,15 @@ impl MatterService {
                 Ok(())
             })
             .map_err(|_| MatterStoreError::Unavailable)?;
+        for event in events.iter().filter(|e| {
+            e["kind"] == "matter_orphaned_in_progress" && e["matterOutboxId"].is_number()
+        }) {
+            if !self.admit_orphan(scope, target, event)?
+                && let Some(key) = event["eventId"].as_str()
+            {
+                observed.insert(key.to_owned());
+            }
+        }
         if events.iter().any(is_candidate_review_wake) {
             self.read(scope, |read| {
                 let read = read.ok_or(MatterStoreError::NotFound)?;
@@ -1205,7 +1233,11 @@ impl MatterService {
                 let versions = current_versions(&doc);
                 let same = doc["needsYouDecision"]["requestId"] == request;
                 let activity = if row["open"] == true {
-                    if unresolved_decision(&doc) || same || !row["card"].is_object() {
+                    if unresolved_decision(&doc)
+                        || doc["openGateId"].is_string()
+                        || same
+                        || !row["card"].is_object()
+                    {
                         return Ok(None);
                     }
                     let mut card = row["card"].clone();
@@ -1285,8 +1317,11 @@ impl MatterService {
                         .as_str()
                         .or_else(|| receipt["chosenOption"]["label"].as_str())
                         .unwrap_or_default();
-                    doc["needsYou"] =
-                        Value::Bool(doc["otherHumanGate"] == true || unresolved_decision(&doc));
+                    doc["needsYou"] = Value::Bool(
+                        doc["otherHumanGate"] == true
+                            || unresolved_decision(&doc)
+                            || doc["openGateId"].is_string(),
+                    );
                     if doc["status"] == "waiting" && doc["waiting"]["source"]["ref"] == request {
                         set_state(&mut doc, Status::Pending, None)?;
                     }

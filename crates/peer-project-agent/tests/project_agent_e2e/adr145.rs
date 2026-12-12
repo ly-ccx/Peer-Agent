@@ -19,6 +19,11 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "list_files",
         "list_pages",
         "list_routines",
+        "mail_inbox",
+        "mail_reply",
+        "project_search",
+        "matter_ask",
+        "matter_create",
         "matter_cancel",
         "matter_dispatch",
         "matter_handoff_run",
@@ -42,6 +47,24 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "web_fetch",
         "web_search",
         "write_file",
+        "wait_create",
+        "wait_cancel",
+        "wait_show",
+        "wait_list",
+        "worker_abandon",
+        "worker_list",
+        "worker_read",
+        "worker_show",
+        "worker_start",
+        "worker_stop",
+        "worktree_cleanup_preview",
+        "worktree_cleanup_run",
+        "worktree_list",
+        "worktree_ports",
+        "worktree_ps",
+        "worktree_ref_add",
+        "worktree_ref_rm",
+        "worktree_show",
     ];
     let mut actual: Vec<_> = names.iter().map(String::as_str).collect();
     actual.sort_unstable();
@@ -145,8 +168,17 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
         let second = &requests[1];
         let names = tool_names_from_request(first);
         let matter_names = tool_names_from_request(second);
+        // ADR 160 only admits creation from main chat. All preceding
+        // definitions, including matter_ask, must remain byte-identical.
+        assert_eq!(names.last().unwrap(), "matter_create");
+        assert!(!matter_names.iter().any(|name| name == "matter_create"));
+        let shared = names.len() - 1;
+        assert_eq!(
+            serde_json::to_vec(&first["tools"].as_array().unwrap()[..shared]).unwrap(),
+            serde_json::to_vec(&second["tools"].as_array().unwrap()[..shared]).unwrap(),
+        );
         assert!(
-            matter_names.starts_with(&names),
+            matter_names.starts_with(&names[..shared]),
             "{level:?} main tools must stay a stable prefix of the matter thread\nmain={names:?}\nmatter={matter_names:?}"
         );
         for legacy in [
@@ -165,7 +197,19 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
             );
         }
         let stable = request_text_for_role(first, "system");
-        assert_eq!(stable, request_text_for_role(second, "system"));
+        let thread_system = request_text_for_role(second, "system");
+        // Only the final, projection-bound ADR 160 syntax source may
+        // differ, and only by the main-chat-only creation command.
+        let syntax = "\n\nAvailable control syntax includes ";
+        let (base, direct) = stable.rsplit_once(syntax).unwrap();
+        let (thread_base, scoped) = thread_system.rsplit_once(syntax).unwrap();
+        assert_eq!(base, thread_base);
+        assert_eq!(
+            direct.strip_prefix("peer matter create --json, "),
+            Some(scoped)
+        );
+        assert!(scoped.starts_with("peer matter ask --json, "));
+        assert!(!scoped.contains("peer matter create") && !scoped.contains("peer matter answer"));
         for name in [
             "read_file",
             "list_files",

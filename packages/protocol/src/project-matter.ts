@@ -1,3 +1,5 @@
+import type { MatterWaitLink } from './event-wait.ts';
+import type { DecisionGate, GateAnswer, GateQuestion, MatterAttention } from './decision-gate.ts';
 /** Rust Core project.matter.* v1, used by the trusted Desktop bridge. */
 export type MatterStatus = 'pending' | 'in_progress' | 'waiting' | 'delivered' | 'cancelled';
 export type MatterLifecycleState =
@@ -108,6 +110,10 @@ export type MatterCandidateReviewReceipt = {
 };
 
 export type MatterSummary = {
+  waitLinks?: readonly MatterWaitLink[];
+  openGate?: DecisionGate;
+  lastGate?: DecisionGate;
+  attention?: MatterAttention;
   matterId: string;
   number: number;
   title: string;
@@ -340,6 +346,8 @@ interface MatterRequests {
   create: Write & { brief: MatterBrief };
   update: Write & Target & CAS & { patch: Patch };
   comment: Write & Target & { body: string };
+  ask_gate: Write & Target & { version: 1; revision: number; contextMd: string; questions: readonly GateQuestion[] };
+  answer_gate: Write & Target & { version: 1; gateId: string; expectedVersion: number; expectedMatterVersion: number; answers: readonly GateAnswer[] };
   answer_decision: Write & Target & CAS & { answer: Answer };
   reopen: Write & Target & CAS & { reason: string };
   cancel: Write & Target & CAS & { reason: string };
@@ -362,7 +370,10 @@ interface MatterRequests {
   events: MatterEventsParams;
   request_revision: MatterRequestRevisionParams;
 }
+type GateReceipt = Receipt & { gate: DecisionGate; operationId: string; replayed: boolean };
 type ReadResults = {
+  ask_gate: GateReceipt;
+  answer_gate: GateReceipt;
   list: MatterList;
   get: MatterDetail;
   export_markdown: Target & { markdown: string };
@@ -378,7 +389,7 @@ type ReadResults = {
   };
   handoff_runtime: Receipt & { runId: string; attemptId: string; handoffPackBytes: number; run: MatterRun };
 };
-type MatterFailure = { ok: false; code: string; revision?: number; briefRevision?: number; closingBlockers?: readonly MatterClosingBlocker[] };
+type MatterFailure = { ok: false; details?: { gateId?: string; currentVersion?: number; currentMatterVersion?: number; status?: string }; code: string; revision?: number; briefRevision?: number; closingBlockers?: readonly MatterClosingBlocker[] };
 export type MatterResult<K extends keyof MatterRequests> = MatterFailure
   | ({ ok: true; version: 1 } & (K extends keyof ReadResults ? ReadResults[K] : Receipt));
 export type ProjectMatterRpc = <K extends keyof MatterRequests>(

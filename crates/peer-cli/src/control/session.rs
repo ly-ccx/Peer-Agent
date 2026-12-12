@@ -84,6 +84,26 @@ pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<
                 }
             }
         }
+        "matter_ask" => {
+            args["context_md"] = p["contextMd"].take();
+            args["revision"] = p["revision"].take();
+            let mut questions = p["questions"].take();
+            for q in questions.as_array_mut().ok_or_else(parse::invalid)? {
+                let obj = q.as_object_mut().ok_or_else(parse::invalid)?;
+                for (key, to) in [
+                    ("questionId", "question_id"),
+                    ("allowFreeText", "allow_free_text"),
+                ] {
+                    if obj.contains_key(to) {
+                        return Err(parse::invalid());
+                    }
+                    if let Some(v) = obj.remove(key) {
+                        obj.insert(to.into(), v);
+                    }
+                }
+            }
+            args["questions"] = questions;
+        }
         "matter_create" => {
             let mut brief = p["brief"].take();
             let done = brief

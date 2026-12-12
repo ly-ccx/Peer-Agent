@@ -16,6 +16,7 @@ import { BotAvatar } from '../BotAvatar';
 import type { BotAvatarMood } from '../state/botAvatarState';
 import { MatterFailureReceipt } from '../matter/MatterFailureReceipt';
 import { MatterDeliveryCard } from '../matter/MatterDeliveryCard';
+import { ChatGate } from '../matter/DecisionGateCard';
 import { MatterCandidateReviewCard } from '../matter/MatterCandidateReviewCard';
 import type { MatterTarget } from '../state/botNavigationState';
 import { CardView } from './CardView';
@@ -289,6 +290,9 @@ export function BotMessageList({
           row.message.agentActivity ? <AgentActivityRow messageId={row.message.id} activity={row.message.agentActivity} workIndex={workIndex} i18n={i18n} onOpen={onLocateSession} /> : null
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterRunFailure ? (
           <MatterFailureReceipt receipt={row.message.cards[0].matterRunFailure} i18n={i18n} onOpen={onOpenMatter} />
+        ) : row.message.kind === 'system_card' && row.message.cards[0]?.kind === 'decision_gate' ? (
+          <ChatGate workspaceId={workspaceId} payload={row.message.cards[0].actions?.find(a => a.id === 'open_matter')?.payload}
+            i18n={i18n} enabled={actionsReady} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterCandidateReview ? (
           <MatterCandidateReviewCard receipt={row.message.cards[0].matterCandidateReview} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterDelivery && onOpenMatter ? (

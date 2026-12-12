@@ -297,6 +297,13 @@ impl Drop for ActiveTurnGuard<'_> {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum OrphanSignal {
+    Restore(String),
+    Changed(String, String),
+    TurnSettled(String),
+}
+
 pub struct ProjectHostRuntime {
     data_home: PathBuf,
     host: Arc<NativeProjectHost>,
@@ -316,6 +323,7 @@ pub struct ProjectHostRuntime {
     live_approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
     recovery_status: Mutex<HashMap<String, Value>>,
     input_delivery_blockers: Mutex<HashMap<String, InputDeliveryBlocker>>,
+    pub(crate) orphan_changes: tokio::sync::broadcast::Sender<OrphanSignal>,
     observed_leases: Mutex<HashMap<String, peer_protocol::HostLeaseRecord>>,
     in_flight_retries: Mutex<HashSet<String>>,
     workspace_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -395,6 +403,7 @@ impl ProjectHostRuntime {
             live_approvals,
             recovery_status: Mutex::new(HashMap::new()),
             input_delivery_blockers: Mutex::new(HashMap::new()),
+            orphan_changes: tokio::sync::broadcast::channel(1024).0,
             observed_leases: Mutex::new(HashMap::new()),
             in_flight_retries: Mutex::new(HashSet::new()),
             workspace_locks: Mutex::new(HashMap::new()),
@@ -637,6 +646,9 @@ impl ProjectHostRuntime {
                     self.host.data_home(),
                     workspace_id,
                 );
+                let _ = self
+                    .orphan_changes
+                    .send(OrphanSignal::Restore(workspace_id.to_owned()));
             }
         }
     }
@@ -688,6 +700,10 @@ impl ProjectHostRuntime {
     }
 
     pub fn emit_matter_changed(&self, workspace: &str, matter: &str, revision: u64) {
+        let _ = self.orphan_changes.send(OrphanSignal::Changed(
+            workspace.to_owned(),
+            matter.to_owned(),
+        ));
         let peer = self.peer.clone();
         let payload = json!({"workspaceId":workspace,"matterId":matter,"revision":revision});
         self.spawner.spawn_send(async move {
@@ -935,6 +951,7 @@ impl ProjectHostRuntime {
                 if let Some(runtime) = rt_matter.upgrade() {
                     runtime.emit_matter_changed(workspace, matter, revision);
                     runtime.emit_conversation_changed(workspace, Some(matter));
+                    runtime.emit_conversation_changed(workspace, None);
                 }
             },
         )));
@@ -1262,7 +1279,7 @@ impl ProjectHostRuntime {
         self.wake_workspace(workspace_id);
     }
 
-    fn is_paused_after_failure(&self, workspace_id: &str) -> bool {
+    pub(crate) fn is_paused_after_failure(&self, workspace_id: &str) -> bool {
         if let Ok(paused) = self.heartbeat_paused_inputs.lock()
             && let Some(paused_cursor) = paused.get(workspace_id)
         {
@@ -1321,6 +1338,9 @@ impl ProjectHostRuntime {
         if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
             paused.remove(workspace_id);
         }
+        let _ = self
+            .orphan_changes
+            .send(OrphanSignal::Restore(workspace_id.to_owned()));
         self.wake_workspace(workspace_id);
     }
 
@@ -1332,6 +1352,9 @@ impl ProjectHostRuntime {
         if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
             paused.remove(workspace_id);
         }
+        let _ = self
+            .orphan_changes
+            .send(OrphanSignal::Restore(workspace_id.to_owned()));
         if self.is_enabled()
             && (self.host.has_pending_work(workspace_id)
                 || self.host.has_pending_wake_work(workspace_id))
@@ -1723,6 +1746,9 @@ impl ProjectHostRuntime {
                     || report.wake_turns_run > 0
                     || !report.promoted_session_ids.is_empty()
                 {
+                    let _ = self
+                        .orphan_changes
+                        .send(OrphanSignal::TurnSettled(workspace_id.to_owned()));
                     self.emit_conversation_changed(workspace_id, conv_id);
                     self.emit_changed(vec![workspace_id.to_owned()]);
                 } else if inbox_advanced {
