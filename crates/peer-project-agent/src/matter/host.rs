@@ -192,6 +192,7 @@ impl MatterService {
         };
         self.read(scope, |read| {
             let read = read.ok_or(MatterStoreError::NotFound)?;
+            crate::orchestration::workbench::check_plan(read, id, plan)?;
             let doc = read.get(id)?;
             require_active(&doc)?;
             let run = read.run(

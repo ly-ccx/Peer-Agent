@@ -293,7 +293,11 @@ fn workspace_actions_use_device_daemon_and_report_host_failures() {
         value
     };
     let list = ok(&["matter", "list"]);
-    assert_eq!(list, ok(&["bots", "matter", "list"]));
+    assert_eq!(list["schemaVersion"], 1);
+    let legacy = ok(&["bots", "matter", "list"]);
+    assert_eq!(list["data"]["active"], legacy["active"]);
+    assert_eq!(list["data"]["workspaceId"], legacy["workspaceId"]);
+    assert_eq!(legacy, ok(&["bot", "matter", "list"]));
     for format in ["json", "html_canvas", "pdf"] {
         let (ok, error) = cli(&[
             "page",
@@ -575,4 +579,351 @@ fn workspace_actions_use_device_daemon_and_report_host_failures() {
     ]);
     assert!(!changed, "{error}");
     assert!(error["code"].is_string());
+}
+
+fn control(home: &Path, project: &Path, args: &str, body: Value, expected: i32) -> Value {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_peer-native"))
+        .env("PEER_AGENT_HOME", home)
+        .env_remove("PEER_MODEL_API_KEY")
+        .current_dir(project)
+        .arg("--json")
+        .args(args.split_whitespace())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if !body.is_null() {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.to_string().as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.stdout.last(),
+        Some(&b'\n'),
+        "{args} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout.iter().filter(|b| **b == b'\n').count(), 1);
+    assert!(!out.stdout.contains(&27));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(expected), "{args}: {v}");
+    assert_eq!(v["schemaVersion"], 1);
+    assert_eq!(v["ok"], expected == 0);
+    v
+}
+
+#[test]
+fn adr160_matter_control_distinguishes_previews_from_writes_under_another_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("data");
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let host = NativeProjectHost::new(&home, "writer", None).unwrap();
+    let (entry, _) = host.bind_workspace(&project, None).unwrap();
+    let ws = &entry.workspace_id;
+    host.ensure_lease(ws).unwrap();
+    assert!(host.holds_lease(ws));
+    let brief =
+        serde_json::from_value(json!({"title":"Check","goal":"Read","doneMeans":"Preview"}))
+            .unwrap();
+    let opened = MatterService::new(&home)
+        .create_user(ws, "seed", brief)
+        .unwrap();
+    let params = json!({"workspaceId":ws,"version":1,"matterId":opened.receipt["matterId"]});
+    let _daemon = start_daemon(&home);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut client = peer_core_rpc::DaemonClient::connect_data_home(
+                &home,
+                "peer-control-cli",
+                "1",
+                vec![],
+            )
+            .await
+            .unwrap();
+            for (method, expected) in [
+                ("get", Value::Null),
+                ("close_preview", Value::Null),
+                ("handoff_runtime_preview", json!("INVALID_INPUT")), // no targetRuntime
+                ("resolve_deliverable", json!("LEASE_HELD_BY_OTHER")),
+                ("cancel", json!("LEASE_HELD_BY_OTHER")),
+            ] {
+                let result = client
+                    .request_with_timeout(
+                        &format!("project.matter.{method}"),
+                        params.clone(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result["code"], expected, "{method}: {result}");
+                assert_eq!(result["ok"], expected.is_null(), "{method}: {result}");
+            }
+            client.disconnect().await.unwrap();
+        });
+    host.close();
+}
+
+#[test]
+fn adr160_control_plane_real_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("data");
+    let a = dir.path().join("alpha");
+    let b = dir.path().join("beta");
+    for p in [&a, &b] {
+        std::fs::create_dir(p).unwrap();
+    }
+    let run = |cmd: &str, body, exit| control(&home, &a, cmd, body, exit);
+    let context = run("agent-context", Value::Null, 0);
+    assert_eq!(context["data"]["binaryVersion"], peer_cli::VERSION.trim());
+    assert!(!home.exists());
+    assert_eq!(run("mail inbox", Value::Null, 5)["code"], "DAEMON_REQUIRED");
+    for cmd in [
+        "matter show worker:X",
+        "matter show 1",
+        "matter create --expected-version 2 --input -",
+        "matter answer M --gate G --decision-id D",
+        "search q --limit 101",
+        "matter list --json",
+        "matter list --standalone",
+        "worker bogus",
+    ] {
+        assert_eq!(run(cmd, Value::Null, 2)["code"], "INVALID_INPUT");
+    }
+    let host = NativeProjectHost::new(&home, "control", None).unwrap();
+    let (one, _) = host.bind_workspace(&a, Some("Alpha")).unwrap();
+    let (two, _) = host.bind_workspace(&b, Some("Beta")).unwrap();
+    host.close();
+    let _daemon = start_daemon(&home);
+    let create = "matter create --input - --idempotency-key sample";
+    let brief =
+        json!({"title":"Verify","goal":"Preserve settings","doneMeans":"Settings survive restart"});
+    let first = run(create, brief.clone(), 0);
+    let id = first["data"]["matterId"].as_str().unwrap();
+    assert_eq!(first["data"]["replayed"], false);
+    let again = run(create, brief.clone(), 0);
+    assert_eq!(again["data"]["replayed"], true);
+    assert_eq!(again["data"]["matterId"], id);
+    let mut other = brief.clone();
+    other["title"] = "Another".into();
+    assert_eq!(run(create, other, 3)["code"], "IDEMPOTENCY_CONFLICT");
+    assert_eq!(
+        run("matter list", Value::Null, 0)["data"]["active"][0]["matterId"],
+        id
+    );
+    assert_eq!(
+        run(&format!("matter show matter:{id}"), Value::Null, 0)["data"]["matter"]["matterId"],
+        id
+    );
+    assert_eq!(
+        control(&home, &b, &format!("matter show {id}"), Value::Null, 1)["code"],
+        "NOT_FOUND"
+    );
+    for bad in [
+        json!({"role":"owner"}),
+        json!({"token":"bad"}),
+        json!({"brief":brief,"extra":true}),
+    ] {
+        assert_eq!(run(create, bad, 2)["code"], "INVALID_INPUT");
+    }
+    let stale = run(
+        "matter cancel #1 --expected-version 99 --input -",
+        json!({"reason":"test"}),
+        3,
+    );
+    assert_eq!(stale["code"], "VERSION_CONFLICT");
+    assert_eq!(stale["details"]["currentVersion"], 1);
+    assert_eq!(stale["details"]["handle"], format!("matter:{id}"));
+    let updated = run(
+        "matter update #1 --expected-version 1 --input -",
+        json!({"decision":{"context":"Next step","question":"Which system?","options":[{"id":"mac","label":"Mac"},{"id":"win","label":"Windows"}]}}),
+        0,
+    );
+    assert_eq!(updated["data"]["revision"], 2);
+    let detail = run("matter show #1", Value::Null, 0);
+    let decision = detail["data"]["matter"]["needsYouDecision"]["requestId"]
+        .as_str()
+        .unwrap();
+    let answer = run(
+        &format!(
+            "matter answer #1 --decision-id {decision} --revision 1 --option-id mac --input-id answer-1"
+        ),
+        Value::Null,
+        0,
+    );
+    assert_eq!(answer["data"]["operationId"], "answer-1");
+    run(
+        "matter resolve #1 --expected-version 99 --input -",
+        json!({"summary":"done"}),
+        3,
+    );
+    run(
+        "matter handoff #1 --expected-version 99 --input -",
+        json!({"targetRuntime":{"instanceId":"test"}}),
+        3,
+    );
+    let rev = run("matter show #1", Value::Null, 0)["data"]["matter"]["revision"].clone();
+    run(
+        &format!("matter cancel #1 --expected-version {rev} --input -"),
+        json!({"reason":"complete test"}),
+        0,
+    );
+    let search = run("search Beta", Value::Null, 0);
+    assert!(
+        search["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["workspaceId"] == one.workspace_id)
+    );
+    assert!(
+        run("search Beta --scope all", Value::Null, 0)["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["workspaceId"] == two.workspace_id)
+    );
+    let send = "mail send --input - --idempotency-key mail";
+    let mail =
+        json!({"recipientBotId":two.workspace_id,"kind":"status","title":"Status","summary":"ok"});
+    let sent = run(send, mail.clone(), 0);
+    assert!(sent["data"]["deliveryId"].is_string());
+    assert_eq!(run(send, mail.clone(), 0)["data"]["replayed"], true);
+    let mut changed = mail;
+    changed["title"] = "New".into();
+    assert_eq!(run(send, changed, 3)["code"], "IDEMPOTENCY_CONFLICT");
+    let inbox = control(&home, &b, "mail inbox", Value::Null, 0);
+    assert!(
+        inbox["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["deliveryId"] == sent["data"]["deliveryId"])
+    );
+    let reply = format!(
+        "mail reply delivery:{} --input -",
+        sent["data"]["deliveryId"].as_str().unwrap()
+    );
+    assert_eq!(
+        run(&reply, json!({"disposition":"answered","summary":"ok"}), 4)["code"],
+        "PERMISSION_DENIED"
+    );
+    assert_eq!(
+        control(
+            &home,
+            &b,
+            &reply,
+            json!({"disposition":"answered","summary":"ok"}),
+            3
+        )["code"],
+        "ALREADY_TERMINAL"
+    );
+    let question = run(
+        "mail send --input -",
+        json!({"kind":"question","recipientBotId":two.workspace_id,"title":"Ready?","summary":"Confirm"}),
+        0,
+    );
+    let bus = peer_store::bot_bus_store::BotBusStore::open(&home).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // Complete delivery without an immediate reply, leaving a durable async
+    // reply target even if the daemon has already started a delivery attempt.
+    let delivery = question["data"]["deliveryId"].as_str().unwrap();
+    let state = bus
+        .transaction(|tx| {
+            tx.claim(&two.workspace_id, now + 1000)?;
+            tx.finish(delivery, now + 1000, false, None)?;
+            Ok(tx.delivery(delivery)?.2)
+        })
+        .unwrap();
+    assert_eq!(state, "awaiting_async_reply");
+    let cmd = format!(
+        "mail reply delivery:{} --input - --idempotency-key response",
+        question["data"]["deliveryId"].as_str().unwrap()
+    );
+    for replay in [false, true] {
+        let ack = control(
+            &home,
+            &b,
+            &cmd,
+            json!({"disposition":"answered","summary":"ready"}),
+            0,
+        );
+        assert_eq!(ack["data"]["replayed"], replay);
+    }
+    for (cmd, body) in [
+        (
+            "matter ask M --expected-version 1 --input -",
+            json!({"contextMd":"q","questions":[]}),
+        ),
+        (
+            "matter answer M --gate gate:G --expected-version 1 --expected-matter-version 1 --input -",
+            json!({"answers":[]}),
+        ),
+        (
+            "worker start --matter M --expected-version 1 --input -",
+            json!({"specRef":"spec.md"}),
+        ),
+        (
+            "worker stop worker:R --expected-version 1 --input -",
+            json!({"reason":"done"}),
+        ),
+        (
+            "worker abandon R --expected-version 1 --input -",
+            json!({"reason":"done"}),
+        ),
+        (
+            "worktree ref-add T --expected-version 1 --input -",
+            json!({"kind":"url","url":"https://example.org"}),
+        ),
+        (
+            "worktree ref-rm T --expected-version 1 --input -",
+            json!({"normalizedKey":"url"}),
+        ),
+    ] {
+        assert_eq!(run(cmd, body, 1)["code"], "UNSUPPORTED_METHOD", "{cmd}");
+    }
+    for cmd in [
+        "worker list",
+        "worker read R",
+        "worker show R",
+        "worktree list",
+        "worktree show T",
+        "worktree ps",
+        "worktree ports T",
+        "worktree cleanup preview --worktree T",
+        "worktree cleanup run --policy test --preview-id P",
+        "wait list",
+        "wait show W",
+        "wait create --kind timer_once --by 2030-01-01T00:00:00Z",
+        "wait watch-pr --repo demo/core --pr 21 --events merged",
+        "wait watch-run --repo demo/core --run-id 123 --attempt 1",
+        "wait cancel W --expected-version 1",
+    ] {
+        assert_eq!(
+            run(cmd, Value::Null, 1)["code"],
+            "UNSUPPORTED_METHOD",
+            "{cmd}"
+        );
+    }
+    let file = home.join("core-daemon.json");
+    let mut descriptor: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    descriptor["authToken"] = "incorrect".into();
+    std::fs::write(file, descriptor.to_string()).unwrap();
+    assert_eq!(
+        run("matter list", Value::Null, 4)["code"],
+        "PERMISSION_DENIED"
+    );
 }

@@ -17,6 +17,7 @@ use index::{ProfileScan, RoutingCache, RoutingSnapshot, worker_snapshot};
 mod mail;
 mod resource;
 pub(crate) mod tools;
+pub(crate) use mail::MailRequest;
 pub use mail::{BotMailHub, HostBroadcastBus};
 pub use resource::{HostResourceLease, worker};
 pub(crate) use resource::{declared_tags, validate_tags};

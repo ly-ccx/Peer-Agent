@@ -92,7 +92,30 @@ fn versions(params: &Value) -> Result<MatterVersions, MatterError> {
 }
 
 pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result<Value, RpcError> {
+    let control = ctx.control_format();
+    if control {
+        if !ctx.daemon_runtime() {
+            return Ok(failure("DAEMON_REQUIRED"));
+        }
+        let Some(ws) = params["workspaceId"].as_str() else {
+            return Ok(failure("INVALID_INPUT"));
+        };
+        let write = !matches!(
+            method,
+            "list"
+                | "get"
+                | "read_artifact"
+                | "events"
+                | "export_markdown"
+                | "close_preview"
+                | "handoff_runtime_preview"
+        );
+        if let Err(e) = crate::control::admission::authorize(ctx, ws, write) {
+            return Ok(e);
+        }
+    }
     Ok(dispatch(
+        control,
         ctx.project_host.host(),
         method,
         params,
@@ -119,6 +142,7 @@ pub fn request_local_project_matter(
         return failure("INVALID_INPUT");
     };
     dispatch(
+        false,
         host,
         method,
         params,
@@ -131,7 +155,15 @@ pub fn request_local_project_matter(
     )
 }
 
+fn receipt(mut commit: MatterCommit, control: bool) -> Value {
+    if control {
+        commit.receipt["replayed"] = commit.replay.into();
+    }
+    commit.receipt
+}
+
 fn dispatch(
+    control: bool,
     host: &NativeProjectHost,
     method: &str,
     params: Value,
@@ -210,7 +242,9 @@ fn dispatch(
     ) {
         return read().unwrap_or_else(error);
     }
-    if let Err(mut denied) = authorize(workspace) {
+    // Control admission already checked the writer lease for mutations. Keep
+    // the legacy lease policy (including previews) for the other adapters.
+    if !control && let Err(mut denied) = authorize(workspace) {
         denied["version"] = json!(VERSION);
         return denied;
     }
@@ -237,7 +271,7 @@ fn dispatch(
             }) {
                 return Err(MatterError::Rejected("HANDOFF_PREVIEW_STALE"));
             }
-            service.handoff_runtime(
+            service.handoff_runtime_checked(
                 host,
                 workspace,
                 string(&params, "matterId")?,
@@ -247,6 +281,10 @@ fn dispatch(
                     operation_id: parse(&params["operationId"])?,
                 },
                 preview_token.as_deref(),
+                params
+                    .get("revision")
+                    .map(|_| versions(&params).map(|v| v.revision))
+                    .transpose()?,
             )
         };
         return match handoff() {
@@ -254,7 +292,7 @@ fn dispatch(
                 if !commit.replay {
                     committed(workspace, &commit.receipt);
                 }
-                commit.receipt
+                receipt(commit, control)
             }
             Err(err) => error(err),
         };
@@ -381,7 +419,7 @@ fn dispatch(
             if !commit.replay {
                 committed(workspace, &commit.receipt);
             }
-            commit.receipt
+            receipt(commit, control)
         }
         Err(err) => error(err),
     }
@@ -536,6 +574,7 @@ mod collaboration_rpc {
         let revision = before["matter"]["revision"].as_u64().unwrap();
         let seen = std::sync::Mutex::new(None);
         let revised = super::dispatch(
+            false,
             &host,
             "request_revision",
             json!({

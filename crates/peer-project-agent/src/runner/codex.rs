@@ -656,6 +656,7 @@ impl ProjectAgentRunner {
                 epoch: epoch.clone(),
                 holds_lease: opts.holds_lease,
                 anchors: prepared_input.reply_to.clone(),
+                control: external_control::LeadControl::for_turn(opts, remote_turn),
             }),
         }
         .launch_resources(&selection.instance, &frozen, cancel)

@@ -53,6 +53,47 @@ fn section(id: &str, layer: &str, priority: i64, content: String, trust: &str) -
     })
 }
 
+/// Trusted capability source. Only static names admitted by this turn's
+/// projection participate. Never copy descriptions, input or CLI output.
+pub(crate) fn control_syntax(allowed: impl Fn(&str) -> bool) -> Option<String> {
+    let syntax = peer_protocol::orchestration::CONTROL
+        .iter()
+        .filter(|d| {
+            d.availability == peer_protocol::orchestration::Availability::Available
+                && d.mcp.is_some_and(|name| {
+                    peer_runtime::control_mcp::installed().any(|t| t.wire_name() == name)
+                        && allowed(name)
+                })
+        })
+        .map(|d| format!("peer {} --json", d.path.join(" ")))
+        .collect::<Vec<_>>();
+    (!syntax.is_empty()).then(||format!("Available control syntax includes {}. Inspect static argument schemas with peer agent-context --json. Use only tools granted to this turn.",syntax.join(", ")))
+}
+
+pub(crate) fn with_control_context<'a>(
+    base: std::borrow::Cow<'a, str>,
+    tools: &Value,
+) -> std::borrow::Cow<'a, str> {
+    let Some(source) = control_syntax(|name| {
+        tools
+            .as_array()
+            .is_some_and(|list| list.iter().any(|t| t["function"]["name"] == name))
+    }) else {
+        return base;
+    };
+    let context = section(
+        "project-agent.control-syntax",
+        "L4_CAPABILITIES",
+        14,
+        source,
+        "runtime",
+    );
+    std::borrow::Cow::Owned(format!(
+        "{base}\n\n{}",
+        context["content"].as_str().unwrap_or_default()
+    ))
+}
+
 fn layer_rank(layer: &str) -> usize {
     [
         "L0_CORE",

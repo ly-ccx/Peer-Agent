@@ -28,6 +28,10 @@ fn stamp_help_version(template: &str) -> String {
 }
 
 fn main() -> ExitCode {
+    let argv: Vec<_> = std::env::args().skip(1).collect();
+    if let Some(exit) = peer_cli::control::run(&argv) {
+        return ExitCode::from(exit as u8);
+    }
     let result = run();
     match result {
         Ok(code) => ExitCode::from(code as u8),

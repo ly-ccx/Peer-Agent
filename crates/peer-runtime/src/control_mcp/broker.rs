@@ -19,6 +19,12 @@ pub(crate) fn control_model_call(
         }
     };
     Ok(match call {
+        ControlCall::Orchestration { tool, arguments } => {
+            if tool.orchestration_capability().is_none() {
+                return Err(ControlError::UnsupportedMethod);
+            }
+            (tool.wire_name(), arguments.clone())
+        }
         ControlCall::WorkspaceRead {
             path,
             start_line,
@@ -330,6 +336,7 @@ pub fn project_control_capabilities(scope: &McpScopeSpec) -> Vec<String> {
             ControlTool::InterBotMail => Some("local.peer_control.inter_bot_mail"),
             ControlTool::RoutineManage => Some("local.peer_control.routine_manage"),
             ControlTool::BrowserUse => None,
+            tool => tool.orchestration_capability(),
         })
         .map(str::to_owned)
         .collect()
@@ -460,7 +467,8 @@ impl Request {
             Some("failed")
                 if matches!(
                     self.call,
-                    ControlCall::MatterList { .. }
+                    ControlCall::Orchestration { .. }
+                        | ControlCall::MatterList { .. }
                         | ControlCall::MatterRead { .. }
                         | ControlCall::MatterDispatch { .. }
                         | ControlCall::MatterPost { .. }

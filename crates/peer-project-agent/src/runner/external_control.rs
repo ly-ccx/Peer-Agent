@@ -56,6 +56,31 @@ pub(crate) struct GlobalSteward {
 
 /// Live supervisor and lease ports for a direct lead Bot's Matter control.
 /// Workers leave this empty, so lead Matter mutation/dispatch tools stay closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeadControl {
+    Denied,
+    Project,
+    UserRequest,
+}
+
+impl LeadControl {
+    pub(super) fn for_turn(opts: &super::RunTurnOptions<'_>, remote: bool) -> Self {
+        if remote {
+            return Self::Denied;
+        }
+        if opts.kind == "user"
+            && !opts
+                .user_inputs
+                .iter()
+                .any(|i| crate::matter::tools::explicitly_without_matter(&i.text))
+        {
+            Self::UserRequest
+        } else {
+            Self::Project
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MatterControlHost {
     pub supervisor: Arc<crate::SessionSupervisor>,
@@ -63,6 +88,7 @@ pub(crate) struct MatterControlHost {
     pub epoch: String,
     pub holds_lease: bool,
     pub anchors: Vec<String>,
+    pub control: LeadControl,
 }
 
 #[derive(Clone)]
@@ -104,7 +130,7 @@ impl CapabilityProvider for ExternalControlProvider {
             "capabilityId":id,"displayName":name,"description":"Peer control for the active external attempt.",
             "sideEffectLevel":if matches!(id, WORKSPACE | READ | MATTER_LIST | MATTER_READ | GLOBAL_LIST | GLOBAL_INSPECT) {"L1"} else {"L2"},
             "modeScopes":["project_agent"],"inputSchema":{"type":"object"},
-        }))).collect()
+        }))).chain(crate::orchestration::services::manifests()).collect()
     }
 
     fn prepare(
@@ -116,6 +142,38 @@ impl CapabilityProvider for ExternalControlProvider {
     ) -> Result<Box<dyn PreparedEffect>, CapabilityError> {
         if self.root != workspace {
             return Err(CapabilityError("runtime_scope_mismatch"));
+        }
+        if crate::orchestration::services::tool_for(capability).is_some() {
+            let host = self.require_lead_matter_host()?;
+            if host.control == LeadControl::Denied {
+                return Err(CapabilityError("PERMISSION_DENIED"));
+            }
+            if !host.holds_lease
+                || !host
+                    .coordination
+                    .holds_generation(&self.workspace_id, &host.epoch)
+            {
+                return Err(CapabilityError("LEASE_REQUIRED"));
+            }
+            let state = self.execution_state(None);
+            {
+                let mut state = state
+                    .lock()
+                    .map_err(|_| CapabilityError("TURN_UNAVAILABLE"))?;
+                state.matter.source = host.anchors.first().cloned();
+                state.matter.can_create = host.control == LeadControl::UserRequest
+                    && !self.is_global
+                    && self.matter_id.is_none()
+                    && state.matter.source.is_some();
+                state.matter.origin_chat_id = Some(self.conversation_id.clone());
+            }
+            return crate::provider::ProjectCapabilityProvider::with_coordination(
+                home,
+                Arc::clone(&host.supervisor),
+                Arc::clone(&host.coordination),
+                state,
+            )
+            .prepare(capability, args, workspace, home);
         }
         if capability == WORKSPACE {
             let relative = args["path"]
@@ -2154,6 +2212,7 @@ mod tests {
                 coordination: Arc::clone(host.coordination()),
                 epoch: epoch.clone(),
                 holds_lease: true,
+                control: LeadControl::UserRequest,
                 anchors: vec![],
             }),
         };
@@ -2579,6 +2638,7 @@ mod tests {
                 coordination: Arc::clone(host.coordination()),
                 epoch: epoch.clone(),
                 holds_lease: true,
+                control: LeadControl::UserRequest,
                 anchors: vec![],
             }),
         };
@@ -2911,6 +2971,7 @@ mod tests {
                 coordination: std::sync::Arc::clone(host.coordination()),
                 epoch: epoch_a.clone(),
                 holds_lease: true,
+                control: LeadControl::UserRequest,
                 anchors: vec!["msg-direct-1".into()],
             }),
         };
@@ -3671,5 +3732,241 @@ mod tests {
             0,
             "FullLocal must not prompt for Peer Control Matter settlement"
         );
+    }
+    #[tokio::test]
+    async fn adr160_native_and_mcp_use_the_same_project_turn_and_evidence() {
+        use peer_protocol::runtime_manifest::RuntimePermissionLevel;
+        use peer_runtime::control_mcp::{
+            ControlBroker, McpScopeSpec, PeerControlMcpServer, project_control_capabilities,
+        };
+        use std::collections::BTreeSet;
+
+        let home = tempfile::tempdir().unwrap();
+        let (repo_a, _base_a) = git_change();
+        let repo_b = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let (ws_a, profile_a) = host.bind_workspace(repo_a.path(), Some("Peer A")).unwrap();
+        let (ws_b, _) = host.bind_workspace(repo_b.path(), Some("Peer B")).unwrap();
+        host.ensure_lease(&ws_a.workspace_id).unwrap();
+        host.ensure_lease(&ws_b.workspace_id).unwrap();
+        let epoch_a = host.coordination().lease_epoch(&ws_a.workspace_id).unwrap();
+        let conv_a = profile_a
+            .agent_conversation_id
+            .clone()
+            .unwrap_or_else(|| "conv-direct-a".into());
+
+        let allowed_tools: BTreeSet<_> = peer_runtime::control_mcp::installed().collect();
+        let scope_spec = McpScopeSpec {
+            bot_id: ws_a.workspace_id.clone(),
+            workspace_id: ws_a.workspace_id.clone(),
+            run_id: "run-direct-a".into(),
+            attempt_id: "attempt-direct-a".into(),
+            instance_id: "acp-antigravity".into(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            session_id: Some(conv_a.clone()),
+            spec_path: None,
+            report_target_path: None,
+            allowed_tools,
+            permission_tier: RuntimePermissionLevel::Ask,
+            allow_global_memory: false,
+            mail: Some(peer_runtime::control_mcp::MailScope {
+                allowed_recipients: Default::default(),
+                parent_delivery_id: None,
+                hop_count: 0,
+                max_hops: 3,
+            }),
+        };
+        let binding = peer_protocol::runtime_harness::RuntimeBinding {
+            kind: peer_protocol::runtime_harness::RuntimeKind::Codex,
+            ..Default::default()
+        };
+        let instance_store = peer_runtime::manifest::RuntimeInstanceStore::new(home.path());
+        let instance = instance_store.freeze(Some(&binding)).unwrap();
+        let allowlist = project_control_capabilities(&scope_spec);
+        let broker = std::sync::Arc::new(ControlBroker::new(project_control_output));
+        let server =
+            PeerControlMcpServer::mount(instance.manifest(), scope_spec, broker.clone()).unwrap();
+        let mount = server.bind_http().await.unwrap();
+        let addr = mount.local_addr();
+        let token = mount.bearer_token().to_owned();
+
+        let repo_a_root = repo_a.path().canonicalize().unwrap();
+        let provider = ExternalControlProvider {
+            workspace_id: ws_a.workspace_id.clone(),
+            conversation_id: conv_a.clone(),
+            root: repo_a_root.clone(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            run_id: "run-direct-a".into(),
+            spec_binding: None,
+            delivery_authority: None,
+            is_global: false,
+            steward: None,
+            matter_host: Some(MatterControlHost {
+                supervisor: std::sync::Arc::clone(host.runner().supervisor()),
+                coordination: std::sync::Arc::clone(host.coordination()),
+                epoch: epoch_a.clone(),
+                holds_lease: true,
+                control: LeadControl::UserRequest,
+                anchors: vec!["msg-direct-1".into()],
+            }),
+        };
+
+        let runtime = NativeConversationRuntime::new(
+            home.path(),
+            crate::verifier::delegated_access(home.path(), &ws_a.workspace_id).unwrap(),
+        );
+        let prompts = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut approval = Review {
+            decision: LocalPermissionDecision::Approve,
+            prompts: std::sync::Arc::clone(&prompts),
+        };
+        let lease = || host.holds_lease(&ws_a.workspace_id);
+        let cancel = CancellationToken::new();
+
+        // Seed a real delivery, then exercise the same operation on both engines.
+        let bus = host.supervisor().scheduler().bus().unwrap();
+        let sent=crate::orchestration::services::mail(home.path(),bus,&ws_b.workspace_id,"owner","test-run","bus.send",&json!({"recipientBotId":ws_a.workspace_id,"kind":"question","title":"Ready?","summary":"Confirm readiness","operationId":"q1"})).unwrap();
+        bus.store
+            .transaction(|tx| tx.claim(&ws_a.workspace_id, crate::bot_bus::now()))
+            .unwrap();
+        let cases = [
+            ("project_search", json!({"query":"Peer B"})),
+            (
+                "matter_create",
+                json!({"brief":{"title":"A","goal":"Check","done_means":"checked"},"operation_id":"create1"}),
+            ),
+            (
+                "mail_reply",
+                json!({"delivery_id":sent["deliveryId"],"summary":"yes","disposition":"answered","operation_id":"reply1"}),
+            ),
+            ("mail_inbox", json!({"limit":1})),
+        ];
+        let state = provider.execution_state(None);
+        {
+            let mut state = state.lock().unwrap();
+            state.matter.source = Some("msg-direct-1".into());
+            state.matter.can_create = true;
+            state.matter.origin_chat_id = Some(conv_a.clone());
+        }
+        let native = crate::provider::ProjectCapabilityProvider::with_coordination(
+            home.path(),
+            Arc::clone(host.runner().supervisor()),
+            Arc::clone(host.coordination()),
+            state,
+        );
+        let mut expected = vec![];
+        {
+            let mut exec = runtime
+                .begin_direct_turn_with_providers(
+                    DirectTurnOptions {
+                        workspace_id: &ws_a.workspace_id,
+                        workspace: &repo_a_root,
+                        conversation_id: &conv_a,
+                        turn_id: "native-control",
+                        host_epoch: &epoch_a,
+                        holds_lease: &lease,
+                        allowlist: &allowlist,
+                    },
+                    &mut approval,
+                    None,
+                    &cancel,
+                    vec![Box::new(native)],
+                )
+                .await
+                .unwrap();
+            for (name, args) in &cases {
+                let record = exec
+                    .execute(ModelToolCall {
+                        name: name.to_string(),
+                        arguments: args.clone(),
+                        native_chat: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    record.result["status"], "success",
+                    "{name} {}",
+                    record.result
+                );
+                assert!(!record.evidence_ref.is_empty());
+                let out = record.result["output"].clone();
+                assert_ne!(out["ok"], false, "{name}: {out}");
+                expected.push(out);
+            }
+            exec.finish().await.unwrap();
+        }
+        let mut executor = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: &ws_a.workspace_id,
+                    workspace: &repo_a_root,
+                    conversation_id: &conv_a,
+                    turn_id: "turn-mcp-e2e-1",
+                    host_epoch: &epoch_a,
+                    holds_lease: &lease,
+                    allowlist: &allowlist,
+                },
+                &mut approval,
+                None,
+                &cancel,
+                vec![Box::new(provider.clone())],
+            )
+            .await
+            .unwrap();
+
+        let mcp_rpc = |method: &'static str, params: Value| {
+            let token = token.clone();
+            async move {
+                let (status, body) = http_post_json(
+                    addr,
+                    &token,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": method,
+                        "params": params,
+                    }),
+                )
+                .await;
+                assert_eq!(status, 200, "unexpected HTTP status {status}: {body}");
+                serde_json::from_str::<Value>(&body).unwrap()
+            }
+        };
+        let parse_tool_payload = |response: &Value| -> Value {
+            let text = response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| {
+                    panic!("MCP tool response must contain text content: {response}")
+                });
+            assert!(text.len() <= MAX_CONTROL_RESULT_BYTES);
+            assert!(!text.contains("local_tool_result_ref"));
+            assert!(!text.contains("read_tool_result"));
+            let value: Value =
+                serde_json::from_str(text).expect("MCP tool text must be valid JSON");
+            assert_eq!(value, response["result"]["structuredContent"]);
+            value
+        };
+
+        broker.drive(&mut executor,async{
+            mcp_rpc("initialize",json!({"protocolVersion":"2025-06-18"})).await;
+            http_post_json(addr,&token,json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+            let listed=mcp_rpc("tools/list",json!({})).await;
+            assert_eq!(listed["result"]["tools"].as_array().unwrap().len(),4);
+            for ((name,args),original) in cases.iter().zip(expected){
+                let response=mcp_rpc("tools/call",json!({"name":name,"arguments":args})).await;
+                let receipt=parse_tool_payload(&response);
+                assert!(receipt["evidenceRef"].as_str().unwrap().starts_with("tool-result://mcp-"));
+                let mut actual=receipt["output"].clone();
+                if *name=="mail_reply"{assert_eq!(actual["replayed"],true);actual["replayed"]=false.into();}
+                assert_eq!(actual,original,"{name}");
+            }
+            let denied=mcp_rpc("tools/call",json!({"name":"project_search","arguments":{"query":"q","workspace_id":ws_b.workspace_id}})).await;
+            assert_eq!(denied["error"]["message"],"INVALID_ARGUMENTS");
+            assert!(server.revoke_scope("run-direct-a","attempt-direct-a"));
+            let revoked=mcp_rpc("tools/list",json!({})).await;
+            assert_eq!(revoked["error"]["message"],"SCOPE_REVOKED");
+        }).await;
     }
 }

@@ -16,6 +16,7 @@ pub mod circuit_breaker;
 pub mod context_delta;
 pub mod coordination_bridge;
 mod coordination_log;
+pub mod orchestration;
 mod turn_action;
 pub use coordination_log::coordination_log;
 mod bot_interactions;

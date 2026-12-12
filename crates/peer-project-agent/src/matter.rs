@@ -611,7 +611,7 @@ fn current_versions(doc: &Value) -> MatterVersions {
 impl MatterService {
     pub fn new(home: &Path) -> Self {
         Self {
-            store: MatterStore::new(home),
+            store: MatterStore::new(home).with_revision_hook(crate::orchestration::revision),
             home: home.to_owned(),
         }
     }

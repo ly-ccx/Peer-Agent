@@ -929,6 +929,11 @@ impl CoreEngine {
         method: &'static str,
         params: Value,
     ) -> Result<Value, RpcError> {
+        if crate::control::local_only(method)
+            || method == "project.bot.search" && params.get("version").is_some()
+        {
+            return Err(RpcError::method_not_found(method));
+        }
         let (lane, handler) = project_io::operation(method, &params)
             .ok_or_else(|| RpcError::method_not_found(method))?;
         self.project_io
@@ -1048,6 +1053,15 @@ pub struct ServerContext {
 }
 
 impl ServerContext {
+    /// Select response formatting only. Client labels confer no authority.
+    pub(crate) fn control_format(&self) -> bool {
+        self.engine.hub.clients.lock().ok().is_some_and(|slots| {
+            slots
+                .get(&self.client_id)
+                .and_then(|s| s.client_info.as_ref())
+                .is_some_and(|c| c.name == "peer-control-cli")
+        })
+    }
     pub(crate) fn daemon_runtime(&self) -> bool {
         self.engine.daemon_meta.is_some()
     }
@@ -1469,6 +1483,15 @@ impl ServerContext {
             ));
         }
         let external_capabilities = self.snapshot_external_capabilities()?;
+        if matches!(method, "bus.send" | "bus.inbox" | "bus.reply") {
+            let (lane, handler) = project_io::operation(method, &params)
+                .ok_or_else(|| RpcError::method_not_found(method))?;
+            return self
+                .engine
+                .project_io
+                .run(Arc::clone(self), method.into(), lane, params, handler)
+                .await;
+        }
         if method.starts_with("bus.") || method.starts_with("lease.") {
             let ctx = self.clone();
             let method = method.to_owned();

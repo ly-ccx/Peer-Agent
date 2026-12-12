@@ -203,15 +203,21 @@ impl MatterService {
         input: RuntimeHandoffInput,
         preview_token: Option<&str>,
     ) -> Result<MatterCommit> {
+        self.handoff_runtime_checked(host, scope, id, input, preview_token, None)
+    }
+    pub fn handoff_runtime_checked(
+        &self,
+        host: &NativeProjectHost,
+        scope: &str,
+        id: &str,
+        input: RuntimeHandoffInput,
+        preview_token: Option<&str>,
+        revision: Option<u64>,
+    ) -> Result<MatterCommit> {
         let instruction = input.instruction.as_deref().unwrap_or(
             "Continue the Matter using the settled handoff facts. Preserve existing effects and carry out the remaining work.",
         );
         spec_files::validate_artifact_text(instruction, "instruction")?;
-        let current = self.read(scope, |read| {
-            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
-        })?;
-        let spec_path =
-            spec_files::publish_spec(&self.home, scope, &current, instruction)?.relative_path;
         if !peer_runtime::context_handoff::admits_handoff_text(instruction) {
             return Err(MatterError::Rejected("HANDOFF_INSTRUCTION_UNAVAILABLE"));
         }
@@ -221,7 +227,12 @@ impl MatterService {
             input.target_runtime,
             input.instruction
         ]);
-        if let Some(token) = preview_token {
+        if let Some(r) = revision {
+            fingerprint
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .push(json!({"revision":r}));
+        } else if let Some(token) = preview_token {
             fingerprint
                 .as_array_mut()
                 .ok_or_else(invalid)?
@@ -237,6 +248,42 @@ impl MatterService {
             actor: Actor::User,
             memory_refs: &[],
         };
+        // Replay before inspecting live state, publishing a spec or taking a
+        // new preview. The preview is ephemeral and not part of the CLI key.
+        let checked_preview = if let Some(revision) = revision {
+            if let Some(commit) = self.read(scope, |tx| {
+                Ok(tx
+                    .ok_or(MatterStoreError::NotFound)?
+                    .replay(&operation, &json!([op.actor.name(), fingerprint]))?)
+            })? {
+                return Ok(commit);
+            }
+            let current = self.read(scope, |tx| {
+                Ok(tx.ok_or(MatterStoreError::NotFound)?.get(id)?)
+            })?;
+            MatterWrite::verify(
+                &current,
+                MatterVersions {
+                    revision,
+                    brief_revision: None,
+                },
+            )?;
+            let preview = self.preview_runtime_handoff(host, scope, id, &input.target_runtime)?;
+            Some(
+                preview["previewToken"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let preview_token = checked_preview.as_deref().or(preview_token);
+        let current = self.read(scope, |read| {
+            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
+        })?;
+        let spec_path =
+            spec_files::publish_spec(&self.home, scope, &current, instruction)?.relative_path;
         let registry = host
             .registry()
             .get(scope)
@@ -261,6 +308,15 @@ impl MatterService {
                 }
                 let mut doc = tx.get(id)?;
                 self.admits_memory(&tx.memory_refs()?)?;
+                if let Some(revision) = revision {
+                    MatterWrite::verify(
+                        &doc,
+                        MatterVersions {
+                            revision,
+                            brief_revision: None,
+                        },
+                    )?;
+                }
                 let expected = current_versions(&doc);
                 let prepared_handoff =
                     self.prepare_handoff(supervisor, tx, scope, id, &doc, &input.target_runtime)?;

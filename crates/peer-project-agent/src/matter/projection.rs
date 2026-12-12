@@ -522,6 +522,7 @@ impl MatterService {
             } else {
                 None
             };
+            crate::orchestration::project_detail(read, &id, &mut doc)?;
             let mut detail = json!({
                 "ok":true, "version":VERSION, "matter":doc, "runs":runs, "nextRunOffset":next_run,
                 "activities":activities, "nextActivitySeq":next_activity,"lastActivitySeq":last,

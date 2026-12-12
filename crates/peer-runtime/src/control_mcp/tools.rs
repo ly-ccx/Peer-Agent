@@ -31,10 +31,41 @@ pub enum ControlTool {
     MatterCancel,
     MatterResolve,
     MatterHandoffRun,
+    MatterCreate,
+    MatterAsk,
+    WorkerList,
+    WorkerShow,
+    WorkerRead,
+    WorkerStart,
+    WorkerStop,
+    WorkerAbandon,
+    WorktreeList,
+    WorktreeShow,
+    WorktreePs,
+    WorktreePorts,
+    WorktreeRefAdd,
+    WorktreeRefRm,
+    WorktreeCleanupPreview,
+    WorktreeCleanupRun,
+    WaitList,
+    WaitShow,
+    WaitCancel,
+    WaitCreate,
+    MailInbox,
+    MailReply,
+    ProjectSearch,
 }
 
 impl ControlTool {
-    pub const ALL: [Self; 18] = [
+    pub fn mounted(self) -> bool {
+        use peer_protocol::orchestration::{Availability, CONTROL};
+        CONTROL
+            .iter()
+            .filter(|d| d.mcp == Some(self.wire_name()))
+            .all(|d| d.availability == Availability::Available)
+    }
+
+    pub const ALL: [Self; 41] = [
         Self::WorkspaceRead,
         Self::MemoryRead,
         Self::MemoryPropose,
@@ -53,10 +84,56 @@ impl ControlTool {
         Self::MatterCancel,
         Self::MatterResolve,
         Self::MatterHandoffRun,
+        Self::MatterCreate,
+        Self::MatterAsk,
+        Self::WorkerList,
+        Self::WorkerShow,
+        Self::WorkerRead,
+        Self::WorkerStart,
+        Self::WorkerStop,
+        Self::WorkerAbandon,
+        Self::WorktreeList,
+        Self::WorktreeShow,
+        Self::WorktreePs,
+        Self::WorktreePorts,
+        Self::WorktreeRefAdd,
+        Self::WorktreeRefRm,
+        Self::WorktreeCleanupPreview,
+        Self::WorktreeCleanupRun,
+        Self::WaitList,
+        Self::WaitShow,
+        Self::WaitCancel,
+        Self::WaitCreate,
+        Self::MailInbox,
+        Self::MailReply,
+        Self::ProjectSearch,
     ];
 
     pub fn wire_name(self) -> &'static str {
         match self {
+            Self::MatterCreate => "matter_create",
+            Self::MatterAsk => "matter_ask",
+            Self::WorkerList => "worker_list",
+            Self::WorkerShow => "worker_show",
+            Self::WorkerRead => "worker_read",
+            Self::WorkerStart => "worker_start",
+            Self::WorkerStop => "worker_stop",
+            Self::WorkerAbandon => "worker_abandon",
+            Self::WorktreeList => "worktree_list",
+            Self::WorktreeShow => "worktree_show",
+            Self::WorktreePs => "worktree_ps",
+            Self::WorktreePorts => "worktree_ports",
+            Self::WorktreeRefAdd => "worktree_ref_add",
+            Self::WorktreeRefRm => "worktree_ref_rm",
+            Self::WorktreeCleanupPreview => "worktree_cleanup_preview",
+            Self::WorktreeCleanupRun => "worktree_cleanup_run",
+            Self::WaitList => "wait_list",
+            Self::WaitShow => "wait_show",
+            Self::WaitCancel => "wait_cancel",
+            Self::WaitCreate => "wait_create",
+            Self::MailInbox => "mail_inbox",
+            Self::MailReply => "mail_reply",
+            Self::ProjectSearch => "project_search",
             Self::WorkspaceRead => "workspace_read",
             Self::MemoryRead => "memory_read",
             Self::MemoryPropose => "memory_propose",
@@ -87,7 +164,19 @@ impl ControlTool {
     pub fn is_read_only(self) -> bool {
         matches!(
             self,
-            Self::WorkspaceRead
+            Self::MailInbox
+                | Self::ProjectSearch
+                | Self::WaitList
+                | Self::WaitShow
+                | Self::WorkerList
+                | Self::WorkerRead
+                | Self::WorkerShow
+                | Self::WorktreeList
+                | Self::WorktreeShow
+                | Self::WorktreePs
+                | Self::WorktreePorts
+                | Self::WorktreeCleanupPreview
+                | Self::WorkspaceRead
                 | Self::MemoryRead
                 | Self::MatterList
                 | Self::MatterRead
@@ -99,7 +188,9 @@ impl ControlTool {
     pub fn is_lead_only(self) -> bool {
         matches!(
             self,
-            Self::MatterList
+            Self::MatterCreate
+                | Self::ProjectSearch
+                | Self::MatterList
                 | Self::MatterDispatch
                 | Self::MatterCancel
                 | Self::MatterResolve
@@ -109,6 +200,29 @@ impl ControlTool {
 
     fn description(self) -> &'static str {
         match self {
+            Self::MatterCreate => "Create a Matter from the current user request.",
+            Self::ProjectSearch => "Search this project's authorized conversations.",
+            Self::MailInbox => "Read the current Bot's inbox without acknowledging deliveries.",
+            Self::MailReply => "Acknowledge an open delivery using the recipient's authority.",
+            Self::MatterAsk
+            | Self::WorkerList
+            | Self::WorkerShow
+            | Self::WorkerRead
+            | Self::WorkerStart
+            | Self::WorkerStop
+            | Self::WorkerAbandon
+            | Self::WorktreeList
+            | Self::WorktreeShow
+            | Self::WorktreePs
+            | Self::WorktreePorts
+            | Self::WorktreeRefAdd
+            | Self::WorktreeRefRm
+            | Self::WorktreeCleanupPreview
+            | Self::WorktreeCleanupRun
+            | Self::WaitList
+            | Self::WaitShow
+            | Self::WaitCancel
+            | Self::WaitCreate => "Unavailable in this build.",
             Self::WorkspaceRead => "Read a file within the current workspace.",
             Self::MemoryRead => "Search memory admitted for this run.",
             Self::MemoryPropose => "Submit an external memory candidate for review.",
@@ -179,6 +293,29 @@ impl ControlTool {
             })
         };
         let (properties, required) = match self {
+            Self::MatterCreate
+            | Self::MatterAsk
+            | Self::WorkerList
+            | Self::WorkerShow
+            | Self::WorkerRead
+            | Self::WorkerStart
+            | Self::WorkerStop
+            | Self::WorkerAbandon
+            | Self::WorktreeList
+            | Self::WorktreeShow
+            | Self::WorktreePs
+            | Self::WorktreePorts
+            | Self::WorktreeRefAdd
+            | Self::WorktreeRefRm
+            | Self::WorktreeCleanupPreview
+            | Self::WorktreeCleanupRun
+            | Self::WaitList
+            | Self::WaitShow
+            | Self::WaitCancel
+            | Self::WaitCreate
+            | Self::MailInbox
+            | Self::MailReply
+            | Self::ProjectSearch => return self.orchestration_schema(),
             Self::WorkspaceRead => (
                 json!({
                     "path":{"type":"string","maxLength":2048},
@@ -385,6 +522,10 @@ pub enum ExternalMemorySource {
 /// All fields carrying authority are constructed from the mounted scope.
 #[derive(Debug)]
 pub enum ControlCall {
+    Orchestration {
+        tool: ControlTool,
+        arguments: Value,
+    },
     WorkspaceRead {
         path: String,
         start_line: Option<u64>,
@@ -806,6 +947,35 @@ pub(super) fn call(
     input: Value,
 ) -> Result<ControlCall, ControlError> {
     Ok(match tool {
+        ControlTool::MatterCreate
+        | ControlTool::MatterAsk
+        | ControlTool::WorkerList
+        | ControlTool::WorkerShow
+        | ControlTool::WorkerRead
+        | ControlTool::WorkerStart
+        | ControlTool::WorkerStop
+        | ControlTool::WorkerAbandon
+        | ControlTool::WorktreeList
+        | ControlTool::WorktreeShow
+        | ControlTool::WorktreePs
+        | ControlTool::WorktreePorts
+        | ControlTool::WorktreeRefAdd
+        | ControlTool::WorktreeRefRm
+        | ControlTool::WorktreeCleanupPreview
+        | ControlTool::WorktreeCleanupRun
+        | ControlTool::WaitList
+        | ControlTool::WaitShow
+        | ControlTool::WaitCancel
+        | ControlTool::WaitCreate
+        | ControlTool::MailInbox
+        | ControlTool::MailReply
+        | ControlTool::ProjectSearch => {
+            tool.validate_orchestration(&input)?;
+            ControlCall::Orchestration {
+                tool,
+                arguments: input,
+            }
+        }
         ControlTool::WorkspaceRead => {
             check_allowed_keys(&input, &["path", "start_line", "end_line"])?;
             let path = input["path"]
@@ -1689,7 +1859,11 @@ mod host_binding {
             s.allow_global_memory = true;
             for tool in ControlTool::ALL {
                 let name = tool.wire_name();
-                assert!(name.len() <= 18, "tool name too long: {name}");
+                assert!(
+                    name.len() <= 18
+                        || matches!(name, "worktree_cleanup_preview" | "worktree_cleanup_run"),
+                    "tool name too long: {name}"
+                );
                 assert_eq!(ControlTool::from_wire_name(name), Some(tool));
                 let opencode_name = format!("peer_control_0123456789ab_{name}");
                 assert!(

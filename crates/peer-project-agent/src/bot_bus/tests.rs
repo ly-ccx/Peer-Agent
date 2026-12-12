@@ -107,6 +107,121 @@ impl Fixture {
     }
 }
 
+#[test]
+fn adr160_malformed_mail_never_opens_the_intent_store() {
+    let f = Fixture::new(2);
+    let call = |method, body: Value| {
+        crate::orchestration::services::mail(
+            f.home.path(),
+            &f.bus,
+            &f.ids[0],
+            "owner",
+            "run",
+            method,
+            &body,
+        )
+    };
+    for body in [
+        json!({"operationId":"k","recipientBotId":f.ids[1],"kind":"question","summary":"Missing title"}),
+        json!({"operationId":"k","recipientBotId":f.ids[1],"kind":"question","title":" ","summary":"Invalid title"}),
+    ] {
+        assert_eq!(call("bus.send", body).unwrap_err()["code"], "INVALID_INPUT");
+    }
+    for disposition in ["unknown", "yielding_with_eta"] {
+        let body = json!({"operationId":"k","deliveryId":wire::new_id().unwrap(),"disposition":disposition,"summary":"Missing ETA"});
+        assert_eq!(
+            call("bus.reply", body).unwrap_err()["code"],
+            "INVALID_INPUT"
+        );
+    }
+    assert!(
+        !f.home
+            .path()
+            .join(peer_store::matter::MATTER_DATABASE)
+            .exists()
+    );
+}
+
+#[test]
+fn adr160_rejected_mail_releases_key_until_success() {
+    let f = Fixture::new(2);
+    let sender = &f.ids[0];
+    let send = |recipient: &str, summary: &str| {
+        let body = json!({"operationId":"retry","recipientBotId":recipient,"kind":"question","title":"ETA","summary":summary});
+        crate::orchestration::services::mail(
+            f.home.path(),
+            &f.bus,
+            sender,
+            "owner",
+            "run",
+            "bus.send",
+            &body,
+        )
+    };
+    let to = &f.ids[1];
+    let missing = uuid::Uuid::new_v4().to_string();
+    assert_eq!(send(&missing, "Ready?").unwrap_err()["code"], "NOT_FOUND");
+    f.bus
+        .store
+        .transaction(|tx| tx.mute(to, true, now()))
+        .unwrap();
+    assert_eq!(send(to, "Ready?").unwrap_err()["code"], "PERMISSION_DENIED");
+    f.bus
+        .store
+        .transaction(|tx| {
+            let at = now();
+            tx.mute(to, false, at)?;
+            for _ in 0..10 {
+                tx.rate(sender, false, at)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let limited = send(to, "Ready?").unwrap_err();
+    assert_eq!(limited["code"], "RATE_LIMITED");
+    assert_eq!(limited["details"]["retryAfterMs"], 3000);
+    std::thread::sleep(Duration::from_millis(3000));
+    let sent = send(to, "Ready?").unwrap();
+    assert_eq!(sent["replayed"], false);
+    let replay = send(to, "Ready?").unwrap();
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["messageId"], sent["messageId"]);
+    assert_eq!(
+        send(to, "Changed").unwrap_err()["code"],
+        "IDEMPOTENCY_CONFLICT"
+    );
+}
+
+#[test]
+fn adr160_reply_retries_only_after_delivery_is_claimed() {
+    let f = Fixture::new(2);
+    let sent = f.mail(0, 1, MailKind::Question, "ask", None).unwrap();
+    let recipient = &f.ids[1];
+    let body = json!({"operationId":"reply","deliveryId":sent["deliveryId"],"disposition":"answered","summary":"Ready"});
+    let reply = || {
+        crate::orchestration::services::mail(
+            f.home.path(),
+            &f.bus,
+            recipient,
+            "owner",
+            "run",
+            "bus.reply",
+            &body,
+        )
+    };
+    // The bus also reports a closed reply window for unclaimed deliveries.
+    assert_eq!(
+        reply().unwrap_err()["details"]["causeCode"],
+        "BUS_REPLY_CLOSED"
+    );
+    f.bus
+        .store
+        .transaction(|tx| tx.claim(recipient, now()))
+        .unwrap();
+    assert_eq!(reply().unwrap()["accepted"], true);
+    assert_eq!(reply().unwrap()["replayed"], true);
+}
+
 fn broadcast(correlation: &str, key: &str, wake: bool) -> BroadcastPublishRequest {
     serde_json::from_value(json!({
         "topic":"host.gpu.exclusive", "severity":if wake {"urgent"} else {"advisory"},
