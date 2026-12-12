@@ -69,6 +69,7 @@ fn running_shell_rechecks_actual_policy_stops_its_group_and_admits_a_later_task(
             "bash",
             json!({"command":"printf '%s' \"$$\" > running.tmp; /bin/mv running.tmp running.txt; /bin/sleep 20","timeoutMs":30000}),
         ),
+        reply_text("New task after writer exit."),
         reply_text("Later task."),
     ]);
     let f = Fixture::new(&server);
@@ -173,12 +174,30 @@ fn running_shell_rechecks_actual_policy_stops_its_group_and_admits_a_later_task(
         "overlap-epoch",
     );
     let overlapping = f.command("exec", "overlap").output().unwrap();
-    assert!(!overlapping.status.success());
-    assert!(String::from_utf8_lossy(&overlapping.stderr).contains("execution_resource_busy"));
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    // #618: only live writers block. The dead shell's unknown outcome
+    // must remain linked to its exact claim even after the next admission.
+    assert!(
+        overlapping.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overlapping.stderr)
+    );
+    let plan = get(f.root.path().join("goal-plans/p.json"));
+    let stop = &plan["delegationOrigin"]["executionControl"]["stopReceipt"];
+    assert_eq!(
+        stop["unknownCalls"],
+        json!([budget["uncertainDispatches"][0]["toolCallId"]])
+    );
+    let audit = ExecutionResourceStore::open_existing_writable(f.root.path())
+        .unwrap()
+        .claim(stop["resourceClaims"][0]["claimId"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(audit["state"], "released");
+    assert_eq!(audit["releaseReason"], "owner_dead_auto_reaped");
+    assert_eq!(audit["releasedUnknownCalls"], stop["unknownCalls"]);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(f.history(), history);
 
-    // A different work directory can proceed while the interrupted write
-    // scope still requires its original reconciliation.
     f.seed("p2", "c2", "s2", "work2", "epoch2");
     let independent = f.root.path().join("independent");
     std::fs::create_dir(&independent).unwrap();
@@ -193,7 +212,7 @@ fn running_shell_rechecks_actual_policy_stops_its_group_and_admits_a_later_task(
         String::from_utf8_lossy(&later.stderr)
     );
     assert_eq!(f.history(), history);
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
 }
 
 #[test]

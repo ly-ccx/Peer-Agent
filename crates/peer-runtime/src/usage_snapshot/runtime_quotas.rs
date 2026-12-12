@@ -750,6 +750,7 @@ async fn keychain(service: &str, account: Option<&str>) -> Option<Zeroizing<Stri
     Some(Zeroizing::new(trimmed.to_owned()))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
     use sha1::{Digest, Sha1};
     const BLOCK: usize = 64;
@@ -775,6 +776,7 @@ fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
     outer.finalize().into()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
     let mut block_index = 1u32;
     let mut offset = 0;
@@ -797,6 +799,7 @@ fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn decrypt_cursor_safe_storage(password: &[u8], stored: &[u8]) -> Option<String> {
     let encoded = stored
         .strip_prefix(b"cursor-safe-storage:v1:")

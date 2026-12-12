@@ -457,12 +457,15 @@ pub(super) fn checked_path(root: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 fn private_dir(path: &Path) -> Result<()> {
-    let mut builder = DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut builder = DirBuilder::new();
         builder.mode(0o700);
-    }
+        builder
+    };
     match builder.create(path) {
         Ok(()) => sync_memory_directory(path.parent().expect("private directory parent"))
             .map_err(io_error),

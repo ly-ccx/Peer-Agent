@@ -307,6 +307,7 @@ async fn original_grant_revocation_stops_background_shell_during_the_next_model_
     assert_eq!(canonical_tool(root.path(), &conversation), saved);
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 enum Interruption {
     Cancel,
@@ -1090,16 +1091,19 @@ fn outside_includes(outside: &Path) -> [PathBuf; 2] {
     [first, second]
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum Answer {
     Once,
     Repeat,
     Deny,
 }
+#[cfg(unix)]
 struct Answering {
     answer: Answer,
     prompts: Arc<std::sync::Mutex<Vec<Value>>>,
 }
+#[cfg(unix)]
 impl PermissionInput for Answering {
     fn decide<'a>(
         &'a mut self,
