@@ -160,6 +160,25 @@ fn approval_terminal_state(state: &str) -> bool {
     matches!(state, "approved" | "denied" | "expired" | "cancelled")
 }
 
+// The worker mirror can observe the same drift and expire the request
+// between the RPC read and the compare-and-set. Report only durable state.
+fn expire_drifted_approval(store: &ApprovalStore, row: &Value) -> Option<Value> {
+    match store.decide(
+        row,
+        ApprovalState::Expired,
+        ApprovalDecision::Policy,
+        &now_iso(),
+        Some("permission_policy_changed"),
+        None,
+    ) {
+        Ok(saved) => Some(saved),
+        Err(_) => store
+            .find_project_approval(row["workspaceId"].as_str()?, row["approvalId"].as_str()?)
+            .ok()?
+            .filter(|latest| approval_terminal_state(latest["state"].as_str().unwrap_or(""))),
+    }
+}
+
 fn find_approval(data_home: &Path, workspace_id: &str, approval_id: &str) -> Option<Value> {
     ApprovalStore::new(data_home)
         .find_project_approval(workspace_id, approval_id)
@@ -1735,40 +1754,18 @@ async fn decide_approval_legacy(
                     break;
                 }
             }
-            settled.unwrap_or_else(|| {
-                let latest = find_approval(data_home, workspace_id, approval_id).unwrap_or(current);
-                if matches!(latest["state"].as_str(), Some("open" | "stale")) {
-                    store
-                        .decide(
-                            &latest,
-                            ApprovalState::Expired,
-                            ApprovalDecision::Policy,
-                            &now_iso(),
-                            Some("permission_policy_changed"),
-                            None,
-                        )
-                        .unwrap_or(latest)
-                } else {
-                    latest
-                }
-            })
+            settled.or_else(|| expire_drifted_approval(&store, &current))
         } else {
-            let saved = store
-                .decide(
-                    &current,
-                    ApprovalState::Expired,
-                    ApprovalDecision::Policy,
-                    &now_iso(),
-                    Some("permission_policy_changed"),
-                    None,
-                )
-                .unwrap_or(current);
+            let saved = expire_drifted_approval(&store, &current);
             let _ = ctx
                 .project_host
                 .settle_live_approval(approval_id, LocalPermissionDecision::Deny);
             saved
         };
         ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+        let Some(saved) = saved else {
+            return Ok(ok_fail("APPROVAL_STALE_REVISION"));
+        };
         return Ok(json!({ "ok": true, "approval": saved }));
     }
 
@@ -2452,6 +2449,44 @@ mod tests {
     use crate::{CoreEngine, CoreServerConfig};
     use peer_runtime::CancellationToken;
     use std::sync::Arc;
+
+    #[test]
+    fn concurrent_policy_expiration_returns_the_committed_worker_decision() {
+        let home = tempfile::tempdir().unwrap();
+        let store = ApprovalStore::new(home.path());
+        let row = store
+            .open(
+                &peer_store::HostApproval {
+                    approval_id: "drift",
+                    workspace_id: Some("workspace"),
+                    conversation_id: "conversation",
+                    stream_id: "stream",
+                    plan_id: Some("plan"),
+                    session_id: Some("worker"),
+                    capability_id: "local.file.write",
+                    args_digest: &"0".repeat(64),
+                    policy_revision: "bot:workspace:conversation:1",
+                    created_at: "2026-01-01T00:00:00.000Z",
+                    deadline_at: None,
+                },
+                None,
+            )
+            .unwrap();
+        let committed = store
+            .decide(
+                &row,
+                ApprovalState::Expired,
+                ApprovalDecision::Policy,
+                "2026-01-01T00:00:01.000Z",
+                Some("permission_policy_changed"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(expire_drifted_approval(&store, &row), Some(committed));
+        let mut missing = row;
+        missing["approvalId"] = json!("missing");
+        assert!(expire_drifted_approval(&store, &missing).is_none());
+    }
 
     #[test]
     fn submit_input_error_code_preserves_controlled_domain_codes_without_swallowing() {

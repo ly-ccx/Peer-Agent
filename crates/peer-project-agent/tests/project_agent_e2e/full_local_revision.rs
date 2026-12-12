@@ -118,6 +118,7 @@ impl Fixture {
         )
     }
 
+    #[cfg(unix)]
     fn install_hook(&self, decision: &str) {
         let hooks = self.home.path().join("hooks");
         fs::create_dir_all(&hooks).unwrap();

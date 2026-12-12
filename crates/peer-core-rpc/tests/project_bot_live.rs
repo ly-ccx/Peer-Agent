@@ -4306,11 +4306,18 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
                 .unwrap()
         })
         .collect();
-    assert!(
-        systems
-            .iter()
-            .all(|system| system.as_bytes() == systems[0].as_bytes())
-    );
+    // ADR 145 shares the whole cache prefix. ADR 160 admits creation only
+    // on main chat, as the first command in the final control syntax source.
+    let syntax = "\n\nAvailable control syntax includes ";
+    let (base, direct) = systems[0].rsplit_once(syntax).unwrap();
+    let scoped = direct.strip_prefix("peer matter create --json, ").unwrap();
+    assert!(scoped.starts_with("peer matter ask --json, "));
+    assert!(!scoped.contains("peer matter create") && !scoped.contains("peer matter answer"));
+    for system in &systems[1..] {
+        let (prefix, commands) = system.rsplit_once(syntax).unwrap();
+        assert_eq!(prefix.as_bytes(), base.as_bytes());
+        assert_eq!(commands.as_bytes(), scoped.as_bytes());
+    }
     assert!(systems[0].contains("Shared handbook topic"));
     let requests: Vec<_> = rows.iter().map(Value::to_string).collect();
     assert!(requests.iter().all(|request| {

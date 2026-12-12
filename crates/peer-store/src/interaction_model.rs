@@ -1110,7 +1110,15 @@ impl InteractionReader<'_> {
         // accepting any unproven tail as a committed window.
         if start > 0
             && self.records.row.version.as_ref().is_some_and(|index| {
-                version.modified_ns > index.modified_ns || version.changed_ns > index.changed_ns
+                // Windows records creation time in changed_ns. An older index
+                // can be updated after creating the body. Compare both body
+                // stamps against the last index write there, not its birth.
+                let index_change = if cfg!(windows) {
+                    index.modified_ns
+                } else {
+                    index.changed_ns
+                };
+                version.modified_ns > index.modified_ns || version.changed_ns > index_change
             })
         {
             return Err(StoreError::ReadModelRebuilding);
@@ -2269,6 +2277,33 @@ mod tests {
                 false
             ),
         );
+    }
+
+    #[test]
+    fn an_older_index_updated_after_a_large_body_can_publish_a_tail() {
+        let fixture = Fixture::new();
+        let index = fixture.dir.join("index.jsonl");
+        let mut body = tempfile::NamedTempFile::new_in(&fixture.dir).unwrap();
+        writeln!(
+            body,
+            "{}",
+            json!({"id":"bulk","content":"z".repeat(TAIL_BYTES as usize)})
+        )
+        .unwrap();
+        writeln!(body, "{}", json!({"id":"last","content":"indexed"})).unwrap();
+        drop(body.persist(fixture.dir.join("bot.jsonl")).unwrap());
+        // Preserve the existing file's creation time while updating the index.
+        fs::write(
+            index,
+            format!(
+                "{}\n",
+                json!({"id":"bot","contentRevision":3,"messageCount":2})
+            ),
+        )
+        .unwrap();
+        let tail = fixture.reader().tail().unwrap();
+        assert!(!tail.complete);
+        assert_eq!(tail.rows.last().unwrap().1, "last");
     }
 
     #[test]

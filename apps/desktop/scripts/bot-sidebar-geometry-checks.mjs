@@ -85,6 +85,8 @@ export async function checkBotSidebarGeometry(page) {
   await collapse.click();
   await rail.waitFor();
   await page.waitForFunction(() => document.querySelector('.bot-column').getBoundingClientRect().width === 0);
+  // Column width can reach zero while the rail is still translating into place.
+  await rail.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
   const collapsed = await page.locator('.bot-shell').evaluate(shell => {
     const outer = shell.getBoundingClientRect();
     const rail = shell.querySelector('.bot-collapsed-chrome-bar');

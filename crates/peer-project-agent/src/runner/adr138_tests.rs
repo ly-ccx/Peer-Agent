@@ -192,7 +192,34 @@ async fn user_turn_pure_no_reply_without_work_triggers_repair_and_never_drops_us
                 }
             );
             assert!(!messages.iter().any(|msg| msg["kind"] == "agent_reply"));
-            assert!(host.inputs().has_pending(&entry.workspace_id));
+            let ws = &entry.workspace_id;
+            assert!(!host.inputs().has_pending(ws));
+            assert_eq!(
+                host.inputs().list(ws).unwrap()[0].text,
+                "How is the project doing?"
+            );
+            let retry = start_mock_server(vec![Box::new(|_| sse_text("Recovered answer."))]);
+            let model = mock_model(&retry.endpoint);
+            let cancel = CancellationToken::new();
+            let idle = host
+                .tick_foreground(ws, &model, json!({}), &cancel)
+                .await
+                .unwrap();
+            assert_eq!(idle.bot_turns_run, 0);
+            assert!(retry.requests.lock().unwrap().is_empty());
+            assert_eq!(host.retry_turn(ws, &turn.turn_id).unwrap()["requeued"], 1);
+            assert!(host.inputs().has_pending(ws));
+            let recovered = host
+                .tick_foreground(ws, &model, json!({}), &cancel)
+                .await
+                .unwrap();
+            assert_ne!(recovered.last_turn.unwrap().turn_id, turn.turn_id);
+            assert_eq!(
+                host.find_reply_for_input(ws, id).unwrap().unwrap()["content"],
+                "Recovered answer."
+            );
+            assert!(!host.inputs().has_pending(ws));
+            assert_eq!(retry.requests.lock().unwrap().len(), 1);
         }
         assert_eq!(server.requests.lock().unwrap().len(), 2);
     }

@@ -60,7 +60,16 @@ export async function scrollToBotMessage(page, message) {
       const moved = await thread.evaluate((node, before) => node.scrollTop !== before, state.top);
       if (!moved) {
         const older = page.locator('.bot-thread-older');
-        if (direction < 0 && await older.count() && await older.isEnabled()) { await older.click(); continue; }
+        if (direction < 0 && await older.count()) {
+          // The compositor can still be applying the wheel or restoring the
+          // reading anchor. Don't auto-scroll an offscreen paging control past it.
+          if (await older.isEnabled() && await older.evaluate(button => {
+            const rect = button.getBoundingClientRect();
+            return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          })) await older.click();
+          else await thread.press('PageUp');
+          continue;
+        }
         break;
       }
     }

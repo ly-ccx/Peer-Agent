@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { metric, observeNativeCatalog } from './bot-shell-metrics.mjs';
 import test from 'node:test';
 import { L2_FOCUSED_SCENARIOS, L2_SHARD_COUNT, L2_SHARDS, parseSmokeMode } from './bot-shell-electron-smoke-shards.mjs';
 
@@ -40,7 +41,8 @@ test('full registry retains the CI check calls and active inline assertions', ()
     'BotAttention', 'BotShellDiagnostics',
   ];
   assert.deepEqual([...registry.matchAll(/await check(\w+)\(/g)].map(([, name]) => name), baseline);
-  assert.equal([...registry.matchAll(/\bassert\./g)].length, 18);
+  assert.equal([...registry.matchAll(/\bassert\./g)].length, 19);
+  assert.ok(registry.includes("assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '已归档与历史', exact: true }).count(), 0);"));
 });
 
 test('L2 also executes each original focus-only suite once', () => {
@@ -101,4 +103,26 @@ test('pnpm separator is accepted before strict smoke arguments', () => {
   const args = ['--l2-shard', '4/4', '--no-enforce-catalog-perf'];
   assert.deepEqual(parseSmokeMode(['--', ...args]), parseSmokeMode(args));
   assert.throws(() => parseSmokeMode(['--', ...args, '--recovery-only']));
+});
+
+test('catalog smoke keeps all three strict budgets and the original five observations', () => {
+  for (const [name, budget] of Object.entries({ list: 100, search: 150, received: 300 })) {
+    const samples = [budget + 1, 1, budget, 2, budget + 10];
+    assert.deepEqual(metric(name, [...samples]), { samples, median: budget, budget, pass: false });
+    assert.equal(metric(name, samples.map(x => x - 1)).pass, true);
+    assert.throws(() => metric(name, samples.slice(1)), /five samples/);
+    for (const bad of [NaN, Infinity, -1]) {
+      assert.throws(() => metric(name, [bad, ...samples.slice(1)]), /finite nonnegative/);
+    }
+  }
+});
+
+test('smoke observes one list and search at the production Core bridge', () => {
+  const service = readFileSync(new URL('../electron/main/project-agent/project-agent-application-service.mjs', import.meta.url), 'utf8');
+  const observed = observeNativeCatalog(service);
+  for (const name of ['list', 'search']) {
+    assert.equal(observed.split(`globalThis.rcBotShellRecord('${name}'`).length, 2);
+  }
+  assert.throws(() => observeNativeCatalog(service + service), /exact native observation/);
+  assert.throws(() => observeNativeCatalog(service.replace('projectBotSearch', 'renamed')), /exact native observation/);
 });

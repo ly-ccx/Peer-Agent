@@ -92,8 +92,12 @@ test('Wave 1 matter, pinned navigation and task decisions in Electron', { timeou
   page.on('pageerror', e => errors.push(e.message));
   for (const theme of ['light', 'dark']) {
     await open('matter', theme);
-    const ledger = page.locator('.matter-ledger-links');
-    await ledger.getByRole('heading', { name: '关联执行与外链', exact: true }).waitFor();
+    const ledger = page.locator('details.matter-ledger-links');
+    const summary = ledger.locator(':scope > summary');
+    await summary.getByText('执行信息与外链', { exact: true }).waitFor();
+    assert.equal(await ledger.getAttribute('open'), null);
+    await summary.click();
+    assert.equal(await ledger.evaluate(node => node.open), true);
     await ledger.locator('[data-matter-run="desktop-tests:2"]').waitFor();
     const attempts = ledger.locator('.matter-run-attempts');
     assert.equal(await attempts.getAttribute('open'), null);

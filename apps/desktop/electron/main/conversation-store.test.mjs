@@ -583,10 +583,15 @@ test('effort + modelProviderId are per-conversation: default, persist, isolate, 
     assert.equal(store.getConversation(b.id).effort, 'default');
     assert.equal(store.getConversation(b.id).modelProviderId, null);
 
-    // 非法 effort 归一为 default；空白 modelProviderId 归一为 null。
-    const normalized = store.updateModelEffort(a.id, { effort: 'bogus', modelProviderId: '   ' });
-    assert.equal(normalized.effort, 'default');
-    assert.equal(normalized.modelProviderId, null);
+    // ACP may declare a new effort. Preserve safe identifiers without a local enum.
+    const future = store.updateModelEffort(a.id, { effort: 'bogus', modelProviderId: '   ' });
+    assert.equal(future.effort, 'bogus');
+    assert.equal(future.modelProviderId, null);
+    assert.equal(createConversationStore({ storeDir: dir }).getConversation(a.id).effort, 'bogus');
+    assert.equal(store.updateModelEffort(a.id, { effort: 'x'.repeat(64) }).effort, 'x'.repeat(64));
+    for (const effort of ['', ' high', 'high ', 'a b', 'bad\u0000id', 'x'.repeat(65), 42]) {
+      assert.equal(store.updateModelEffort(a.id, { effort }).effort, 'default');
+    }
 
     // 缺省会话返回 null。
     assert.equal(store.updateModelEffort('nope', { effort: 'high' }), null);

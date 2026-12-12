@@ -1234,9 +1234,9 @@ fn handoff_receipt(target: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peer_protocol::runtime_manifest::{
-        RuntimeInstanceMutationInput, RuntimeInstanceUpsertInput,
-    };
+    #[cfg(unix)]
+    use peer_protocol::runtime_manifest::RuntimeInstanceMutationInput;
+    use peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput;
     use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
 
     fn bind() -> (
@@ -1971,12 +1971,14 @@ mod tests {
         fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
     }
 
+    #[cfg(unix)]
     fn fingerprint(home: &Path) -> String {
         DirectRuntimeSelection::explicit(home, "codex-default", None, None)
             .unwrap()
             .account_fingerprint(Path::new("/"))
     }
 
+    #[cfg(unix)]
     fn failure_card(input_id: &str) -> Value {
         json!({
             "id": format!("card-{input_id}"),

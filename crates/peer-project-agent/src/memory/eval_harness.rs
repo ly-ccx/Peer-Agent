@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn g12_bilingual_recall_at_eight_and_p95_on_500_memories() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let store = MemoryStore::new(dir.path());
     let file = store.project_file("lab").unwrap();
@@ -351,6 +354,24 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
     let result=proposal::propose(home.path(),path.path(),&p,"anchor",text,&json!({"kind":"procedure","text":text,"tags":["maintainer"],"applicability":{"paths":["crates/worker"]}})).unwrap();
     let reference: MemoryRef = serde_json::from_value(result["learned"].clone()).unwrap();
     let search = |q: &str| search::published(home.path(), path.path(), &p, q, 8, false).unwrap();
+    let current = || {
+        proposal::refs_current(
+            home.path(),
+            "ws",
+            path.path(),
+            std::slice::from_ref(&reference),
+        )
+    };
+    {
+        #[cfg(unix)]
+        let initializer = fs::File::open(home.path().join("project-runtime")).unwrap();
+        #[cfg(unix)]
+        fs2::FileExt::try_lock_exclusive(&initializer).unwrap();
+        assert!(
+            current(),
+            "a published reference must survive initializer contention"
+        );
+    }
     assert_eq!(search("maintainer")[0]["reference"], json!(reference));
     assert_eq!(search("crates/worker/task.rs")[0]["id"], reference.id);
     let root = home.path().join("projects/ws/memory");
@@ -369,6 +390,10 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
         .set_modified(previous_mtime)
         .unwrap();
     assert!(search("rotation").is_empty());
+    assert!(
+        !current(),
+        "same-tick edits must still revoke the old reference"
+    );
     assert_ne!(
         search("revision")[0]["revision"],
         reference.revision.as_str()
@@ -418,6 +443,9 @@ fn memory_management_reads_share_the_policy_generation_without_admitting_stale_s
 
 #[test]
 fn published_500_topics_cold_rebuild_and_hot_lookup() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     use peer_protocol::memory::{MemoryKind, MemoryStatus, MemoryTrust};
     use peer_store::memory_markdown::{MemoryFrontmatter, MemoryMarkdown};
     let home = tempfile::tempdir().unwrap();
@@ -636,6 +664,9 @@ fn purge_matches_typed_identity_and_preserves_unrelated_active_rows() {
 
 #[test]
 fn legacy_drawer_reads_ten_thousand_rows_with_governance_already_initialized() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let home = tempfile::tempdir().unwrap();
     let db = migration::open_memory_governance(home.path()).unwrap();
     let rows = (0..10_000).map(|n| serde_json::from_value::<MemoryItem>(json!({
@@ -689,6 +720,9 @@ fn candidate_listing_does_not_initialize_a_legacy_governance_store() {
 
 #[test]
 fn health_count_includes_reviewable_candidates_beyond_the_first_page() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
     let home = tempfile::tempdir().unwrap();
     let db = migration::open_memory_governance(home.path()).unwrap();

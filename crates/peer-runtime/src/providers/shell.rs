@@ -317,7 +317,6 @@ impl PreparedEffect for ShellEffect {
 }
 #[cfg(windows)]
 pub(crate) fn windows_shell_command(script: &str) -> tokio::process::Command {
-    use std::os::windows::process::CommandExt;
     static SHELL: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let binary = SHELL.get_or_init(|| {
         if let Some(paths) = std::env::var_os("PATH") {

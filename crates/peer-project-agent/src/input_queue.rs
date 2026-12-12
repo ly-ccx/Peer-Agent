@@ -94,7 +94,7 @@ impl ProjectInput {
         }
     }
 
-    fn conversation_message(&self) -> Result<Value, ProjectError> {
+    fn conversation_message(&self, attachments: Option<&[Value]>) -> Result<Value, ProjectError> {
         let msg_id = input_message_id(&self.input_id)?;
         let mut msg = json!({
             "id": msg_id,
@@ -121,7 +121,7 @@ impl ProjectInput {
         if !self.attachment_refs.is_empty() {
             msg["attachmentRefs"] = json!(self.attachment_refs);
         }
-        if let Some(ref atts) = self.attachments
+        if let Some(atts) = attachments
             && !atts.is_empty()
         {
             msg["attachments"] = json!(atts);
@@ -146,14 +146,21 @@ impl ProjectInput {
     }
 
     fn validate_for_delivery(&self) -> Result<(), ProjectError> {
-        if !has_user_content(self.conversation_text(), self.attachments.as_deref()) {
+        self.validate_record(self.attachments.as_deref())
+    }
+
+    fn validate_record(&self, attachments: Option<&[Value]>) -> Result<(), ProjectError> {
+        if !has_user_content(self.conversation_text(), attachments) {
             return Err(ProjectError::code("EMPTY_INPUT"));
         }
-        ConversationStore::validate_project_message(&self.conversation_message()?, &self.created_at)
-            .map_err(|error| match error {
-                peer_store::StoreError::HistoryLimit => ProjectError::code("INPUT_TOO_LARGE"),
-                _ => ProjectError::code("INVALID_QUEUED_INPUT"),
-            })
+        ConversationStore::validate_project_message(
+            &self.conversation_message(attachments)?,
+            &self.created_at,
+        )
+        .map_err(|error| match error {
+            peer_store::StoreError::HistoryLimit => ProjectError::code("INPUT_TOO_LARGE"),
+            _ => ProjectError::code("INVALID_QUEUED_INPUT"),
+        })
     }
 }
 
@@ -467,16 +474,14 @@ impl InputQueue {
             if text.len() > MAX_TEXT_BYTES {
                 return Err(ProjectError::code("INPUT_TOO_LARGE"));
             }
-            let staged_attachments = if request.attachments.is_empty() {
-                None
-            } else {
-                Some(crate::attachments::normalize_input_attachments_with_bytes(
-                    &request.attachments,
-                )?)
-            };
-            let normalized_attachments = staged_attachments
-                .as_ref()
-                .map(|items| items.iter().map(|(item, _)| item.clone()).collect());
+            let mut staged = (!request.attachments.is_empty())
+                .then(|| {
+                    crate::attachments::StagedUploads::prepare(
+                        &self.runtime_root.join(ws),
+                        &request.attachments,
+                    )
+                })
+                .transpose()?;
             let history_ref =
                 optional_history_token(request.history_ref.as_deref()).map(Value::String);
             let history_snapshot_id =
@@ -512,7 +517,9 @@ impl InputQueue {
                 quote_refs: request.quote_refs.clone(),
                 task_refs: request.task_refs.clone(),
                 attachment_refs: request.attachment_refs.clone(),
-                attachments: normalized_attachments,
+                attachments: staged
+                    .as_mut()
+                    .map(|uploads| std::mem::take(&mut uploads.inline)),
                 resource_feedback: None,
                 created_at: now_iso(),
                 memory_source_admission: Some(source_admission),
@@ -521,17 +528,16 @@ impl InputQueue {
                 history_snapshot_id,
                 history_confirmed,
             };
-            row.validate_for_delivery()?;
+            // The history budget covers blob references. Admission additionally
+            // checks image content and per-engine limits before the first write.
+            row.validate_record(staged.as_ref().map(|uploads| uploads.records.as_slice()))?;
             if let Some((locked, binding)) = admit(&row, &existing)? {
                 row.locked_runtime = Some(locked);
                 row.runtime_override = Some(binding);
             }
-            if let Some(staged) = staged_attachments {
+            if let Some(uploads) = staged {
                 lock.check_owned()?;
-                row.attachments = Some(crate::attachments::spill_normalized_attachments(
-                    &self.runtime_root.join(ws),
-                    staged,
-                )?);
+                row.attachments = Some(uploads.persist()?);
             }
             let file = self.queue_file(ws)?;
             let mut line = serde_json::to_string(&row)
@@ -996,7 +1002,7 @@ impl InputQueue {
                     }
                     Err(err) => return Err(err),
                 };
-                let mut msg = match item.conversation_message() {
+                let mut msg = match item.conversation_message(item.attachments.as_deref()) {
                     Ok(msg) => msg,
                     Err(err) => {
                         quarantine(&mut cursor, err.code)?;

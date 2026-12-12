@@ -1334,12 +1334,8 @@ fn safe_discovery_pattern(text: &str, is_path_glob: bool) -> bool {
             return false;
         }
     }
-    if lower.contains(".env")
-        && !lower.contains(".env.example")
-        && !lower.contains(".env.sample")
-        && !lower.contains(".env.template")
-    {
-        return false;
-    }
-    true
+    !lower.contains(".env")
+        || lower.contains(".env.example")
+        || lower.contains(".env.sample")
+        || lower.contains(".env.template")
 }

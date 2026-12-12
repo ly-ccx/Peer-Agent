@@ -99,7 +99,7 @@ test('the main workspace opens canonical interactive deliveries, restores result
     import{createEvidenceDeliveryProjection}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/evidence-deliveries.mjs'))};
     import{createEvidenceReader}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/evidence-reader.mjs'))};
     import{createProjectAgentApplicationService}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/project-agent-application-service.mjs'))};
-    import{createDesktopReplyComposer}from${JSON.stringify(href('apps/desktop/electron/main/project-agent/reply-composer-port.mjs'))};
+    import assert from "node:assert/strict";
     import{createResourceWindowController}from${JSON.stringify(href('apps/desktop/electron/main/resource-window-controller.mjs'))};
     import{createTrustedWindowRegistry}from${JSON.stringify(href('apps/desktop/electron/main/ipc/trusted-window-registry.mjs'))};
     import{createCatalogIpcMain}from${JSON.stringify(href('apps/desktop/electron/main/ipc/catalog-ipc-main.mjs'))};
@@ -168,25 +168,27 @@ test('the main workspace opens canonical interactive deliveries, restores result
     const evidenceEntries=[receipt.indexEntry],findRecords=refs=>evidenceEntries.filter(row=>refs.includes(row.evidenceRef));
     const publications=createInteractivePublicationSource({resultStore,goalPlanStore:{getPlan:evidenceFacts.getPlan,findEvidenceIndexRecords:findRecords},getBotConversationId:evidenceFacts.getConversationId,getSession:evidenceFacts.getSession});
     conversations.appendMessage(owner.conversationId,{id:'fixture-result-anchor',role:'user',kind:'user_input',content:'Show the saved trial and current task status'});
-    const replyComposer=createDesktopReplyComposer({readResultReferences:publications.replyReferences,readDelivery:()=>({sessionIds:['session'],sessionStates:[{sessionId:'session',status:'failed'}],verdicts:[]})});
-    const composed=replyComposer.postReply({text:'The saved trial is available; remaining analysis is incomplete and unverified.',replyTo:['fixture-result-anchor'],sources:['session'],statusClaims:[{sessionId:'session',status:'failed'}]},{...owner,turnId:'fixture-reply',toolCallOrdinal:1,messages:conversations.getPersistedConversationHistory(owner.conversationId).messages});
-    if(composed.error||composed.message?.meta.evidenceRefs?.[0]!==receipt.indexEntry.evidenceRef)throw Error('The actual reply composer did not confirm the fixed publication reference: '+(composed.error??'missing fixed reference'));
-    conversations.appendMessage(owner.conversationId,composed.message);
+    // The Rust compose_reply contract test verifies both complete messages.
+    // Bind the publication placeholder only through the real scoped resolver.
+    const [composed, textOnly] = ${JSON.stringify(require(path.join(repo, 'crates/peer-project-agent/tests/fixtures/desktop-replies.json')))};
+    assert.deepEqual(composed.meta.sessionStates, [{ sessionId: 'session', status: 'failed' }]);
+    assert.deepEqual(composed.meta.evidenceRefs, ['$publication']);
+    composed.meta.evidenceRefs = publications.replyReferences({ ...owner, sessionIds: composed.sources });
+    assert.deepEqual(composed.meta.evidenceRefs, [receipt.indexEntry.evidenceRef]);
+    conversations.appendMessage(owner.conversationId, composed);
     conversations.appendMessage(owner.conversationId,{id:'fixture-text-anchor',role:'user',kind:'user_input',content:'Show a program as text only'});
-    const fence=String.fromCharCode(96).repeat(3);
-    const uncitedProgram='root=Col([Title("Uncited trial"),Metric("Uncited metric",7)])';
-    const textOnly=replyComposer.postReply({text:'Uncited program:\\n\\n'+uncitedProgram+'\\n\\n'+fence+'openui\\n'+uncitedProgram+'\\n'+fence+'\\n\\n'+receipt.indexEntry.evidenceRef,replyTo:['fixture-text-anchor'],sources:[]},
-      {...owner,turnId:'fixture-text',toolCallOrdinal:1,messages:conversations.getPersistedConversationHistory(owner.conversationId).messages});
-    if(!textOnly.message||textOnly.meta.evidenceRefs?.length)throw Error('Ordinary reply acquired publication evidence');
-    conversations.appendMessage(owner.conversationId,textOnly.message);
+    textOnly.content = textOnly.content.replace('$publication', receipt.indexEntry.evidenceRef);
+    assert.deepEqual(publications.replyReferences({ ...owner, sessionIds: textOnly.sources }), []);
+    assert.equal(textOnly.meta.evidenceRefs, undefined);
+    conversations.appendMessage(owner.conversationId, textOnly);
     const governanceCards=[
       {cardId:'fixture-approval',kind:'approval',content:'Host permission request',actions:[{id:'allow',channel:'project-agent:decide-approval',payload:{approvalId:'fixture-approval',decision:'approve',duration:'once'}}]},
       {cardId:'fixture-question',kind:'question',content:'Host question about the observation range',actions:[{id:'answer',channel:'project-agent:submit-input',payload:{answerTo:'fixture-question',text:'Use existing observations'}}]},
       {cardId:'fixture-acceptance',kind:'completion',content:'Host result awaiting confirmation',actions:[{id:'confirm',channel:'project-agent:confirm-result',payload:{sessionId:'session'}}]},
     ];
     ipc.handle('bootstrap:get',()=>{const rows=conversations.getPersistedConversationHistory(owner.conversationId).messages;return {fixture:{
-      owner:{...owner,path:'/isolated-project'},evidenceRef:rows.find(row=>row.id===composed.message.id).meta.evidenceRefs[0],
-      textReply:rows.find(row=>row.id===textOnly.message.id),governanceCards}};});
+      owner:{...owner,path:'/isolated-project'},evidenceRef:rows.find(row=>row.id===composed.id).meta.evidenceRefs[0],
+      textReply:rows.find(row=>row.id===textOnly.id),governanceCards}};});
     const readEvidence=createEvidenceReader({resolveScopedRecord:publications.resolveEvidence,findRecords,projectDeliveries:createEvidenceDeliveryProjection(evidenceFacts),readMessages:()=>[],readArtifact:()=>{throw Error('unexpected artifact body read')}});
     const projectApplication=createProjectAgentApplicationService({enabled:()=>true,readEvidenceBody:readEvidence});
     ipc.handle('project-agent:read-evidence',(_event,request)=>projectApplication.readEvidence(request));

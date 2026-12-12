@@ -1227,31 +1227,24 @@ mod tests {
         std::fs::write(origin_path.join("README"), "origin-body").unwrap();
         let mut scope = scope;
         scope.allow_read_root(&origin_path).unwrap();
-        let read = prepare(
-            &scope,
-            &format!("cat {}", origin_path.join("README").display()),
-        )
-        .unwrap();
+        // The governed language accepts forward slashes and rejects shell
+        // escapes. Use ordinary absolute drive paths, including on Windows.
+        let operand = |name: &str| {
+            let path = origin.path().join(name);
+            let text = path.to_str().unwrap();
+            #[cfg(windows)]
+            let text = text.replace('\\', "/");
+            format!("'{text}'")
+        };
+        let read = prepare(&scope, &format!("cat {}", operand("README"))).unwrap();
         assert!(read.governed());
         let (code, stdout, _) = read.run().unwrap();
         assert_eq!(code, 0);
         assert_eq!(stdout, "origin-body");
-        assert!(
-            prepare(
-                &scope,
-                &format!("echo bad > {}", origin_path.join("README").display()),
-            )
-            .is_err()
-        );
+        assert!(prepare(&scope, &format!("echo bad > {}", operand("README"))).is_err());
         std::fs::create_dir_all(origin_path.join(".git")).unwrap();
         std::fs::write(origin_path.join(".git").join("config"), "git-secret\n").unwrap();
-        assert!(
-            prepare(
-                &scope,
-                &format!("cat {}", origin_path.join(".git").join("config").display()),
-            )
-            .is_err()
-        );
+        assert!(prepare(&scope, &format!("cat {}", operand(".git/config"))).is_err());
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(

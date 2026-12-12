@@ -868,8 +868,17 @@ test('daemon transport shares one PID with a second client and peer bots --json,
 
     // client1 was owner (shutdownIfLast: true), but client2 is still connected -> daemon stays alive.
     await client1.dispose();
-    const statusAfter1 = await client2.request('core.daemon.status', {});
+    // The shutdown reply precedes EOF and unregister_client on the server.
+    // A request on the other socket can overtake that final cleanup.
+    const deadline = performance.now() + 1000;
+    let statusAfter1 = await client2.request('core.daemon.status', {});
+    while (statusAfter1.connectedClients > 1 && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      statusAfter1 = await client2.request('core.daemon.status', {});
+    }
     assert.equal(statusAfter1.connectedClients, 1);
+    assert.equal(statusAfter1.initializedClients, 1);
+    assert.equal(client2.status().pid, st1.pid);
     const pong2 = await client2.ping();
     assert.equal(pong2.ok, true);
 

@@ -715,7 +715,11 @@ fn check_orphaned_worktree(handle: &WorktreeHandle, common: &Path) -> Result<(),
         .map(Path::new)
         .ok_or_else(rejected)?;
     let registrations = common.join("worktrees");
-    if gitdir.parent() != Some(registrations.as_path()) || !absent(gitdir)? {
+    // Git writes ordinary drive paths while our canonical roots use the
+    // verbatim Windows prefix. Compare the same lexical spelling as Git,
+    // without following a symlink or accepting an unrelated registration.
+    let expected = git_path_arg(&registrations).ok_or_else(rejected)?;
+    if gitdir.parent() != Some(Path::new(expected.as_ref())) || !absent(gitdir)? {
         return Err(rejected());
     }
     Ok(())

@@ -531,9 +531,10 @@ pub(crate) fn locate_host_tool(name: &str) -> Option<PathBuf> {
         windows_npm_entry: None,
     };
     let context = ResolveContext::from_host();
-    let mut path = context.fast_path(&spec);
+    let path = context.fast_path(&spec);
     #[cfg(unix)]
     {
+        let mut path = path;
         if let Ok(found) = path.locate(&spec) {
             return Some(found);
         }

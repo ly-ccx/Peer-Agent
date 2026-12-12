@@ -22,7 +22,7 @@ const rustShards = {
     packages: ['peer-cli'],
     features: workspaceFeatures,
   },
-  // Project Agent E2E and TS parity share this runner with RPC. The CLI
+  // Project Agent E2E and golden contracts share this runner with RPC. The CLI
   // episode harness alone took 799s in the serial macOS baseline.
   'rust-integration-rpc': {
     packages: ['peer-core-rpc', 'peer-project-agent'],
@@ -155,8 +155,8 @@ function prepareCliTests() {
   return { PEER_NATIVE_P3_EVIDENCE_ROOT: episodes, PEER_NATIVE_TEST_BINARY: fixtureBinary };
 }
 
-function verifyCliEvidence() {
-  // JS-vs-Rust episode/MCP dual-track parity retired with packages/runtime-node (ADR 133).
+function verifyCliEvidence(episodes) {
+  run('node', ['scripts/native-cli/verify-evidence.mjs', episodes]);
 }
 
 function runRustTests(selection, targetSelector, env, testArgs = []) {

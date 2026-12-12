@@ -170,12 +170,15 @@ impl<'a> Storage<'a> {
     fn create_dir(&self, relative: &str, new_only: bool) -> Result<(), FenceError> {
         self.guard()?;
         let path = self.path(relative)?;
-        let mut builder = fs::DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
-        }
+            builder
+        };
         match builder.create(&path) {
             Ok(()) => {}
             Err(e)

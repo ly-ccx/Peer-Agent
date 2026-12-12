@@ -178,7 +178,9 @@ export async function checkNativeBotStop({ page, model, until, report, bot, home
   await until(() => retryButton.isEnabled(), Boolean);
   // Start in the same reply after re-entry settles. Sidebar focus restoration
   // can run while the Composer is mounting, independent of this tab order.
-  const process = stopped.locator('xpath=ancestor::article[1]').locator('.bot-trace-inline');
+  const article = stopped.locator('xpath=ancestor::article[1]');
+  assert.equal(await article.locator('.bot-trace-inline').count(), 0, 'stop before tool dispatch has no tool trace');
+  const process = article.locator('.bot-message-action-details');
   await process.focus();
   assert.equal(await process.evaluate(node => document.activeElement === node), true);
   for (let step = 0; step < 4 && !await retryButton.evaluate(node => document.activeElement === node); step++) {

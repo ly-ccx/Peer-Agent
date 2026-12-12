@@ -1,0 +1,14 @@
+{
+  "reference": {
+    "contentVersion": "sha256:4a0380ba3462fca4aecb87b5b6ac7fa72390e6de5a041d1c56f9b133086c6d2e",
+    "owner": {
+      "conversationId": "conv-parity-1",
+      "workspaceId": "ws-parity-1"
+    },
+    "resultId": "dacfe592-a815-4c65-bd80-a558013de814"
+  },
+  "locator": "interactive-result://ws-parity-1/conv-parity-1/dacfe592-a815-4c65-bd80-a558013de814/4a0380ba3462fca4aecb87b5b6ac7fa72390e6de5a041d1c56f9b133086c6d2e",
+  "title": "TS Matrix Result",
+  "textFallback": "Row 1: throughput = 999 req/s",
+  "dataLevel": "D1_internal"
+}

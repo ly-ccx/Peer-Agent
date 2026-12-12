@@ -74,7 +74,7 @@ export function agentFailureDetail(card: Pick<BotChatCard, 'content' | 'meta'>, 
   // Never leak raw snake_case/UPPER_SNAKE error codes, bracketed host diagnostics, HTTP traces, or JSON blobs.
   if (/^[a-z0-9_.:-]+$/i.test(line)) return null;
   if (/\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/.test(line)) return null;
-  if (/\b(?:codex|claude|acp|runtime|model|provider|agent|http|err|frozen|continuity|work|checkpoint|permission)_[a-z0-9_]+\b/i.test(line)) return null;
+  if (/\b(?:codex|claude|acp|runtime|model|provider|agent|http|err|frozen|continuity|work|checkpoint|permission|execution)_[a-z0-9_]+\b/i.test(line)) return null;
   if (/\[failure_phase=|HTTP\s+\d{3}\b|\{.*".*":/.test(line)) return null;
   if (/https?:\/\/\S*[?&](?:key|token|secret)=/i.test(line)) return null;
   if (/Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]{8,}/.test(line)) return null;

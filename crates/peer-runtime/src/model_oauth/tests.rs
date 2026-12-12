@@ -7,6 +7,26 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+// Cargo places test executables in either <profile>/deps or
+// <profile>/build/<package>/<hash>/out. Examples stay at the profile root.
+pub(super) fn vault_fixture() -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let profile = exe
+        .ancestors()
+        .find(|path| path.ends_with("deps") || path.ends_with("build"))
+        .and_then(Path::parent)
+        .expect("Cargo test profile directory");
+    let fixture = profile
+        .join("examples")
+        .join(format!("vault-fixture{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        fixture.is_file(),
+        "Build vault-fixture at {}",
+        fixture.display()
+    );
+    fixture
+}
+
 struct ServerGuard(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
 impl Drop for ServerGuard {
     fn drop(&mut self) {
@@ -28,16 +48,7 @@ async fn separate_native_owners_reserve_once_before_sending_the_same_refresh_tok
     let config = json!({"version":2,"channels":[{"id":"group","authMethod":"oauth_chatgpt","oauthConfigured":true}],"models":[{"id":"group::model","groupId":"group","model":"gpt-5.6-luna"}]});
     std::fs::write(home.join("llm-providers.json"), config.to_string()).unwrap();
     let selected = json!({"modelProviderId":"group::model"});
-    let helper_path = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(format!(
-            "examples/vault-fixture{}",
-            std::env::consts::EXE_SUFFIX
-        ));
+    let helper_path = vault_fixture();
     let make_helper = || HelperClient::new(&helper_path, home, Duration::from_secs(10)).unwrap();
     let cancel = CancellationToken::new();
     let key = "model/group/oauth-tokens";

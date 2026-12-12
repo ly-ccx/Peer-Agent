@@ -6,6 +6,11 @@ case "$1:${2-}" in
     read -r initialize
     printf '%s\n' '{"id":1,"result":{"userAgent":"reprobe-fixture"}}'
     read -r initialized
+    read -r catalog
+    case "$catalog" in
+      *'"method":"model/list"'*) printf '%s\n' '{"id":2,"result":{"data":[{"model":"gpt-5.5","hidden":false,"supportedReasoningEfforts":[]}],"nextCursor":null}}' ;;
+      *) exit 98 ;;
+    esac
     ;;
   app-server:generate-json-schema)
     mkdir "$4/v2"

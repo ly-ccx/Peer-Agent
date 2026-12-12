@@ -6,10 +6,6 @@ use std::time::Duration;
 use tempfile::TempDir;
 use wire::{BroadcastPublishRequest, HostResourceKind, MailKind};
 
-// Keep the bus stress workloads from benchmarking one another on the same
-// volume. The rest of the library suite, including process recovery, runs in parallel.
-static BUS_STRESS_WORKLOAD: Mutex<()> = Mutex::new(());
-
 struct Fixture {
     home: TempDir,
     bus: Arc<BotBus>,
@@ -282,7 +278,7 @@ fn borrowed_broadcast_worker_snapshot_preserves_the_durable_wire_fields() {
 
 #[test]
 fn adr151_g03_p06() {
-    let _stress = BUS_STRESS_WORKLOAD
+    let _stress = crate::STORAGE_BENCHMARK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new(200);
@@ -392,7 +388,7 @@ fn adr151_full_inbox_rolls_back_broadcast_fanout() {
 
 #[test]
 fn adr151_p01_p02() {
-    let _stress = BUS_STRESS_WORKLOAD
+    let _stress = crate::STORAGE_BENCHMARK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new(200);
@@ -725,8 +721,20 @@ fn adr151_g07_g09() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn adr151_p03_commit_to_notify() {
+#[test]
+fn adr151_p03_commit_to_notify() {
+    let _stress = crate::STORAGE_BENCHMARK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(measure_commit_to_notify());
+}
+
+async fn measure_commit_to_notify() {
     let f = Arc::new(Fixture::new(25));
     let mut samples = Vec::new();
     let mut end_to_end = Vec::new();
@@ -773,7 +781,7 @@ async fn adr151_p03_commit_to_notify() {
 
 #[test]
 fn adr151_p04_burst_and_concurrent_writes() {
-    let _stress = BUS_STRESS_WORKLOAD
+    let _stress = crate::STORAGE_BENCHMARK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let f = Fixture::new(51);
@@ -898,7 +906,7 @@ fn adr151_p05_retention_soak() {
     // Measure this store's RSS independently of parallel test fixtures.
     const CHILD: &str = "PEER_BUS_RETENTION_MEASUREMENT";
     if std::env::var_os(CHILD).is_none() {
-        let _stress = BUS_STRESS_WORKLOAD
+        let _stress = crate::STORAGE_BENCHMARK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let status = Command::new(std::env::current_exe().unwrap())

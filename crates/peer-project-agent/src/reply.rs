@@ -628,6 +628,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_interactive_replies_match_the_native_composer() {
+        let messages: [Value; 2] =
+            serde_json::from_str(include_str!("../tests/fixtures/desktop-replies.json")).unwrap();
+        for (expected, label) in messages.into_iter().zip(["result", "text"]) {
+            let cited = label == "result";
+            let anchor = format!("fixture-{label}-anchor");
+            let session = "session".to_owned();
+            let input = ComposeReplyInput {
+                message_id: format!("reply-{label}"),
+                turn_id: Some(format!("fixture-{label}")),
+                kind: "user".into(),
+                text: expected["content"].as_str().unwrap().to_owned(),
+                reply_to: vec![anchor.clone()],
+                sources: cited.then_some(session.clone()).into_iter().collect(),
+                status_claims: cited
+                    .then_some(StatusClaim {
+                        session_id: session.clone(),
+                        status: "failed".into(),
+                    })
+                    .into_iter()
+                    .collect(),
+                proactive: false,
+                question: None,
+                valid_user_message_ids: [anchor].into(),
+                project_session_ids: [session].into(),
+                session_facts: vec![
+                    serde_json::from_value(json!({"sessionId":"session","status":"failed"}))
+                        .unwrap(),
+                ],
+                memory_used: vec![],
+                memory_learned: vec![],
+                evidence_refs: cited
+                    .then_some("$publication".to_owned())
+                    .into_iter()
+                    .collect(),
+                surfacing: Surfacing::Message,
+                prior_report_fact_keys: HashSet::new(),
+                unreported_anchor_sessions: vec![],
+            };
+            let reply = compose_reply(input).unwrap();
+            assert!(!reply.suppressed_duplicate);
+            assert_eq!(reply.message, expected);
+        }
+    }
+
+    #[test]
     fn surfacing_and_status_claim_guard_enforce_contract() {
         let dec = decide_surfacing(
             &SurfacingEvent {

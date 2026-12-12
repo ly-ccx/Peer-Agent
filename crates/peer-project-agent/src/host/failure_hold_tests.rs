@@ -245,6 +245,10 @@ async fn terminal_400_stops_the_foreground_tick_after_one_request() {
     assert_eq!(failing.requests.lock().unwrap().len(), 1);
     assert_eq!(tick.bot_turns_run, 1);
     assert_eq!(tick.wake_turns_run, 0);
+    assert!(
+        tick.continue_user_inputs,
+        "the next input needs a fresh tick"
+    );
     assert!(matches!(
         tick.last_turn.unwrap().end,
         crate::TurnEndKind::Failed { .. }

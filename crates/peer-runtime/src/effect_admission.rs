@@ -27,12 +27,26 @@ pub(crate) enum AdmissionRequest {
         recorder: Recorder,
         reply: oneshot::Sender<Result<(), HostError>>,
     },
+    #[cfg_attr(
+        windows,
+        expect(
+            dead_code,
+            reason = "Host handles all requests, but the foreground shell producer is Unix-only"
+        )
+    )]
     ForegroundShellOpen {
         handle: String,
         cancel: CancellationToken,
         driver: ConnectionDriver,
         reply: oneshot::Sender<Result<(), HostError>>,
     },
+    #[cfg_attr(
+        windows,
+        expect(
+            dead_code,
+            reason = "Host handles all requests, but the foreground shell producer is Unix-only"
+        )
+    )]
     ForegroundShellBind {
         handle: String,
         reply: oneshot::Sender<Result<(), HostError>>,

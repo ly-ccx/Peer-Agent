@@ -548,7 +548,8 @@
 }
 
 .bot-column-footer {
-  --bot-footer-update-space: clamp(0px, calc(var(--peer-bot-list-width, 292px) - 240px), 6px);
+  /* The margins, button widths and label padding share the same extra width. */
+  --bot-footer-update-space: clamp(0px, calc((var(--peer-bot-list-width, 292px) - 244px) / 8), 6px);
   display: flex;
   align-items: center;
   flex: none;
@@ -559,7 +560,7 @@
 }
 
 /* Keep the English update label and full RC suffix readable at the minimum sidebar width. */
-:lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) {
+:lang(en) .bot-column-footer:has(.bot-upgrade) {
   padding-inline: min(var(--bot-column-gutter), calc(var(--space-1) + var(--bot-footer-update-space)));
 }
 
@@ -582,8 +583,9 @@
   padding-inline: 0;
 }
 
-.bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-footer-spacer {
-  min-width: 0;
+/* Keep the six-pixel minimum gap even with a three-digit RC and Restart. */
+:lang(en) .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-settings-button {
+  font-size: min(12px, calc(11px + var(--bot-footer-update-space)));
 }
 
 .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {
@@ -599,7 +601,7 @@
 }
 
 .bot-column-footer:has(.bot-remote-button):has(.bot-upgrade:not(.is-progress, .is-error)) .bot-upgrade:not(.is-progress, .is-error) {
-  padding-inline: 4px;
+  padding-inline: min(4px, calc(1px + var(--bot-footer-update-space)));
 }
 
 :lang(en) .bot-column-footer:has(.bot-upgrade:not(.is-progress, .is-error)) .ws-footer-version {

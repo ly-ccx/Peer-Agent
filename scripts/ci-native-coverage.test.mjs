@@ -56,7 +56,7 @@ test('every workspace member has exactly one all-targets and one doctest shard',
 });
 
 const vaultExample = ({ command, args }) => command === 'cargo' && args[0] === 'build' && args.includes('vault-fixture');
-const coordinationExample = ({ command, args }) => command === 'cargo' && args[0] === 'build' && args.includes('coordination-conformance');
+const evidenceReader = ({ command, args }) => command === 'node' && args[0] === 'scripts/native-cli/verify-evidence.mjs';
 
 test('the RPC shard runs the ADR 151 broadcast benchmark once in isolation', () => {
   const benchmark = 'bot_bus::tests::adr151_p01_p02';
@@ -71,12 +71,12 @@ test('the RPC shard runs the ADR 151 broadcast benchmark once in isolation', () 
 
 test('phase union matches the default contract and PTY command inventory', () => {
   const nonTestCommands = steps => steps
-    .filter(step => !cargoTests([step]).length && !vaultExample(step) && !coordinationExample(step))
+    .filter(step => !cargoTests([step]).length && !vaultExample(step))
     .map(step => JSON.stringify(step)).sort();
   const shards = Object.values(planByPhase).flat();
   assert.deepEqual(nonTestCommands(shards), nonTestCommands(all));
   assert.equal(shards.filter(vaultExample).length, 3, 'Contracts, Runtime, and CLI each need a local vault fixture');
-  assert.equal(shards.filter(coordinationExample).length, 2, 'Both coordination readers need the example');
+  assert.equal(shards.filter(evidenceReader).length, 1, 'CLI receipts must be read on the producing shard');
   const contracts = planByPhase['contracts-and-pty'];
   assert.deepEqual(contracts.filter(({ command }) => command === 'python3').map(({ args }) => args[0]), [
     'scripts/native-cli/pty_checks.py',
@@ -93,7 +93,7 @@ test('phase union matches the default contract and PTY command inventory', () =>
   assert.ok(contracts.some(({ args }) => args.includes('scripts/native-cli/check-boundaries.mjs')));
 });
 
-test('CLI fixture, Rust evidence producers, and both readers run in dependency order', () => {
+test('CLI fixture, Rust evidence producers, and native receipt checks run in dependency order', () => {
   const cli = planByPhase['rust-integration-cli'];
   const [testStep] = cargoTests(cli);
   const sourceIndex = cli.indexOf(testStep);
@@ -108,10 +108,13 @@ test('CLI fixture, Rust evidence producers, and both readers run in dependency o
   for (const consumer of cli.slice(fixtureIndex + 1, sourceIndex)) {
     assert.equal(consumer.env.PEER_NATIVE_TEST_BINARY, testStep.env.PEER_NATIVE_TEST_BINARY);
   }
-  assert.deepEqual(cli.slice(sourceIndex + 1, sourceIndex + 4).map(({ args }) => args[0]), [
-    'build', 'scripts/native-cli/mcp-runtime-contracts.ts', 'scripts/native-cli/episode-conformance.ts',
-  ]);
-  assert.equal(cli[sourceIndex + 3].args[1], testStep.env.PEER_NATIVE_P3_EVIDENCE_ROOT);
+  for (const steps of [cli, all]) {
+    const producer = steps.findIndex(step => step.args[0] === 'test' && step.args.includes('--all-targets'));
+    assert.ok(producer >= 0 && steps[producer].args.includes('peer-cli/test-fixtures,peer-store/test-fixtures'));
+    assert.ok(evidenceReader(steps[producer + 1]));
+    assert.equal(steps[producer + 1].args[1], steps[producer].env.PEER_NATIVE_P3_EVIDENCE_ROOT);
+    assert.ok(steps[producer + 2].args.includes('--doc'));
+  }
   const unit = planByPhase['rust-unit'];
   assert.ok(unit.some(vaultExample) && unit.findIndex(vaultExample) < unit.indexOf(cargoTests(unit)[0]));
 });

@@ -571,6 +571,11 @@ pub(crate) fn read_full_conversation_messages(
 
 #[cfg(test)]
 extern crate self as peer_project_agent;
+// Keep the disk-heavy timing gates from measuring one another's SQLite
+// transactions. This guard only exists in the combined library test binary.
+#[cfg(test)]
+static STORAGE_BENCHMARK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 #[path = "../tests/support/project_agent_model.rs"]
 mod test_model;

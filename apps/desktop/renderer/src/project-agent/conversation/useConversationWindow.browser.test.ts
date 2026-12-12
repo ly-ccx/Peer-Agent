@@ -92,7 +92,8 @@ function mountConversation(rows: unknown[] = [], snapshot?: ReadingSnapshot, geo
   const cleanups = [...layoutEffects, ...effects].map(effect => effect());
   return { view, scroller, memory, frames, layoutEffects, cleanups, nativeScroll,
     get top() { return states[1] as number; },
-    get following() { return states[3] as boolean; },
+    // canScrollDown precedes following since the history paging change (#364).
+    get following() { return states[4] as boolean; },
     resize(width: number, nextRowHeight: number, nextParagraphOffset: number) {
       scroller.clientWidth = width; rowHeight = nextRowHeight; paragraphOffset = nextParagraphOffset;
       scroller.scrollHeight = rows.length * rowHeight;

@@ -19,6 +19,8 @@ import {
 } from './botListState';
 
 const LAST_BOT_KEY = 'peer.projectAgent.lastOpenedBot';
+// Reserve half of the 150 ms input-to-visible budget for Core search and rendering.
+const BOT_SEARCH_DEBOUNCE_MS = 75;
 
 function storedBotSelection(): string | null {
   try { return localStorage.getItem(LAST_BOT_KEY); } catch { return null; }
@@ -250,7 +252,7 @@ export function useBotList(active = true, startupFocus = true) {
         if (!result?.ok) return;
         setSearchHits({ query: text, items: mergeBotSearch(catalogRef.current, result.items ?? [], result.hits ?? []) });
       }).catch(() => {});
-    }, 120);
+    }, BOT_SEARCH_DEBOUNCE_MS);
     return () => {
       cancelled = true;
       clearTimeout(timer);

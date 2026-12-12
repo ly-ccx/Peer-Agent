@@ -419,17 +419,16 @@ mod tests {
         assert_eq!(written.relative_path, "spec.md");
         assert!(!written.relative_path.contains('\\'));
 
-        let outside = tempfile::tempdir().unwrap();
-        let matter = home
-            .path()
-            .join("project-runtime")
-            .join("matters")
-            .join("matter-1");
-        let link = matter.join("leak.md");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(outside.path().join("secret.txt"), &link).unwrap();
         #[cfg(unix)]
         {
+            let outside = tempfile::tempdir().unwrap();
+            let matter = home
+                .path()
+                .join("project-runtime")
+                .join("matters")
+                .join("matter-1");
+            let link = matter.join("leak.md");
+            std::os::unix::fs::symlink(outside.path().join("secret.txt"), &link).unwrap();
             assert!(matches!(
                 files.read_artifact_slice("matter-1", "leak.md", 0, 32),
                 Err(MatterFileError::Escape | MatterFileError::Io(_))

@@ -728,11 +728,13 @@ export function BotListShell({
         liveWidth = clampBotListWidth(startWidth + x - startX);
         // Update CSS custom property directly on the shell DOM node during drag
         // to avoid re-rendering BotListShell + BotConversation and writing localStorage every frame.
+        handle.setAttribute('aria-valuenow', String(liveWidth));
         if (shell) shell.style.setProperty('--peer-bot-list-width', `${liveWidth}px`);
         else list.setWidth(liveWidth);
       },
       onEnd: committed => {
         handle.removeAttribute('data-active');
+        handle.setAttribute('aria-valuenow', String(committed ? liveWidth : startWidth));
         if (committed) list.setWidth(liveWidth);
         else {
           if (shell) shell.style.setProperty('--peer-bot-list-width', `${startWidth}px`);

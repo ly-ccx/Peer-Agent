@@ -150,12 +150,22 @@ export function registerDesktopProjectAgent({
     }
   };
   let observedSettingsFingerprint = readRelevantSettingsFingerprint();
+  function notifyModelChange(revision) {
+    if (revision !== undefined && revision === observedModelRevision) return;
+    observedModelRevision = revision;
+    modelDirectory.invalidate();
+    const workspaceIds = registry.list().map(row => row.workspaceId);
+    if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
+  }
   const modelDirectory = createBotModelDirectory({
     listModels,
     readRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
     revision: () => {
       if (existsSync(`${modelFile}.lock`)) return undefined;
       const models = readFileRevision(modelFile);
+      // A synchronous migration during the first list can precede delivery
+      // of directory events. Use the same revision fence on both paths.
+      if (models !== undefined) notifyModelChange(models);
       const routing = readFileRevision(settingsFile);
       return models === undefined || routing === undefined ? undefined : `${models}|${routing}`;
     },
@@ -170,9 +180,8 @@ export function registerDesktopProjectAgent({
       const watcher = watch(directoryPath, { persistent: false, recursive }, (_event, filename) => {
         if (typeof filename !== 'string' || !matches(filename)) return;
         if (directoryPath === dataHome && filename === 'llm-providers.json') {
-          const revision = readFileRevision(modelFile);
-          if (revision !== undefined && revision === observedModelRevision) return;
-          observedModelRevision = revision;
+          notifyModelChange(readFileRevision(modelFile));
+          return;
         }
         if (directoryPath === dataHome && filename === 'settings.json') {
           const nextFingerprint = readRelevantSettingsFingerprint();
@@ -233,14 +242,16 @@ export function registerDesktopProjectAgent({
   });
 
   const diagnosticsExport = createDiagnosticsExport({
-    dataHome,
-    listWorkspaces: () => registry.list(),
-    readProfile: workspaceId => profileStore.read(workspaceId),
-    readConversation: conversationId => conversationStore.getPersistedConversationHistory(conversationId),
-    showSaveDialog: async (options) => {
-      if (!dialog || typeof dialog.showSaveDialog !== 'function') return { canceled: true };
-      const parent = typeof BrowserWindow?.getFocusedWindow === 'function' ? BrowserWindow.getFocusedWindow() ?? undefined : undefined;
-      return dialog.showSaveDialog(parent, options);
+    readReport: async () => {
+      const result = await classicCoreBridge.projectBotDiagnostics();
+      if (!result?.ok || !result.report) throw new Error('DIAGNOSTICS_UNAVAILABLE');
+      return result.report;
+    },
+    chooseTarget: async sender => {
+      if (typeof dialog?.showSaveDialog !== 'function') return { canceled: true };
+      const owner = (sender && BrowserWindow?.fromWebContents?.(sender)) ?? BrowserWindow?.getFocusedWindow?.();
+      const options = { defaultPath: 'peer-agent-diagnostics.json', filters: [{ name: 'JSON', extensions: ['json'] }] };
+      return owner ? dialog.showSaveDialog(owner, options) : dialog.showSaveDialog(options);
     },
   });
 
@@ -292,7 +303,7 @@ export function registerDesktopProjectAgent({
     readActivity: workspaceId => classicCoreBridge?.readProjectBotActivity?.(workspaceId) ?? null,
     readRecovery: workspaceId => classicCoreBridge?.readProjectBotRecovery?.(workspaceId) ?? null,
     obligationBinding: workspaceId => classicCoreBridge?.isProjectBotWorkspaceOnline?.(workspaceId) ? 'registered' : 'absent',
-    diagnostics: diagnosticsExport,
+    diagnostics: diagnosticsExport.execute,
     accessAuthority,
     classicCoreBridge,
     draftRootDir: runtimeRoot,
