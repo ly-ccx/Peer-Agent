@@ -2,6 +2,33 @@ use super::*;
 use std::collections::HashMap;
 
 #[cfg(unix)]
+async fn wait_for_worker_review(home: &Path, scope: &str, matter: &str) {
+    // Settling the Worker releases its lease atomically but also queues a
+    // separate Lead turn. Handoff guards that conversation independently.
+    let store = peer_store::matter::MatterStore::new(home);
+    let conversations = peer_store::ConversationStore::new(home);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let pending = store.read(scope, |read| read.unwrap().outbox(100)).unwrap();
+            if !pending
+                .iter()
+                .any(|item| item.matter_id == matter && item.kind == "wake_matter_thread")
+                && conversations
+                    .read_conversation_execution(matter)
+                    .is_ok_and(|run| run.is_none_or(|execution| execution.permits_new_run()))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("Matter {matter} wake and Lead execution did not settle before the next scenario")
+    });
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn external_matter_workers_reuse_the_supervisor_verifier_and_ledger() {
     use std::os::unix::fs::PermissionsExt;
@@ -314,32 +341,14 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
         assert_eq!(billed[0]["matterId"], id);
         assert_eq!(billed[0]["botId"], scope);
         assert_eq!(billed[0]["runId"], run["planId"]);
+        // A new foreground input can preempt a queued or running Lead wake.
+        // Drain each review before starting the next independent scenario.
+        wait_for_worker_review(home.path(), scope, id).await;
         if instance == "fixture-codex" {
             codex_source = Some((id.to_owned(), run["attemptId"].clone()));
         }
     }
     let (matter, old_attempt) = codex_source.unwrap();
-    // Settling the Worker releases its lease atomically but also queues a
-    // separate Lead turn. Handoff guards that conversation independently.
-    let store = peer_store::matter::MatterStore::new(home.path());
-    let conversations = peer_store::ConversationStore::new(home.path());
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let pending = store.read(scope, |read| read.unwrap().outbox(100)).unwrap();
-            if !pending
-                .iter()
-                .any(|item| item.matter_id == matter && item.kind == "wake_matter_thread")
-                && conversations
-                    .read_conversation_execution(&matter)
-                    .is_ok_and(|run| run.is_none_or(|execution| execution.permits_new_run()))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("previous Matter wake and Lead execution must settle before handoff");
     let preview = client
         .call(
             "project.matter.handoff_runtime_preview",
@@ -384,6 +393,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             && row["payload"]["sourceAttemptId"] == old_attempt
             && row["payload"]["attemptId"] == receipt["attemptId"]
     }));
+    wait_for_worker_review(home.path(), scope, &matter).await;
     for (goal, expected_state, expected_error) in [
         (
             "Dispatch fixture-codex and wait for stop.",
