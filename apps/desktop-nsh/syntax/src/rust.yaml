@@ -1,0 +1,17 @@
+%YAML 1.2
+---
+name: Rust
+file_extensions: [rs, rust]
+scope: source.rust
+contexts:
+  main:
+    - match: '//.*$'
+      scope: comment.line.double-slash.rust
+    - match: '"[^"]*"'
+      scope: string.quoted.double.rust
+    - match: '\b(pub|fn|let|const|mut|use|return|impl|struct|enum|if|else|match)\b'
+      scope: keyword.control.rust
+    - match: '\b[0-9]+\b'
+      scope: constant.numeric.rust
+    - match: '\b[A-Za-z_]\w*(?=\()'
+      scope: entity.name.function.rust

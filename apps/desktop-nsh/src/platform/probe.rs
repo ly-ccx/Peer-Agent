@@ -13,6 +13,7 @@ fn editor(view: &NSView) -> Option<Retained<NSTextView>> {
     view.subviews().iter().find_map(|v| editor(&v))
 }
 pub fn test(w: &NSWindow, view: &NSView, cmd: &str) {
+    neutral_focus(view);
     let Some(e) = editor(view) else {
         println!("no editor");
         return;

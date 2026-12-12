@@ -1,4 +1,4 @@
-use crate::core::{Core, Event, handoff};
+use crate::core_rpc::{Core, Event, handoff};
 use nsh_core::prelude::*;
 use serde_json::{Value as V, json};
 use std::{
@@ -13,10 +13,15 @@ pub fn start() {
 pub fn stop() {
     CORE.lock().unwrap().take();
 }
-fn call(method: &'static str, params: V) {
+pub fn heartbeat() {
+    if let Some(c) = CORE.lock().unwrap().as_mut() {
+        c.heartbeat()
+    }
+}
+pub(crate) fn call(method: &'static str, params: V) {
     CORE.lock().unwrap().as_mut().unwrap().call(method, params);
 }
-fn id() -> String {
+pub(crate) fn id() -> String {
     format!(
         "nsh-{}",
         SystemTime::now()
@@ -34,6 +39,7 @@ pub fn rows(v: &V) -> Vec<V> {
 
 #[derive(Clone, Copy)]
 pub struct Session {
+    pub review: crate::state::Review,
     pub bots: Signal<Vec<V>>,
     pub active: Signal<V>,
     pub engines: Signal<Vec<String>>,
@@ -62,6 +68,7 @@ pub struct Session {
 impl Session {
     pub fn new() -> Self {
         Self {
+            review: crate::state::Review::new(),
             bots: signal(vec![]),
             active: signal(V::Null),
             engines: signal(vec![]),
@@ -88,14 +95,20 @@ impl Session {
             deciding: signal(false),
         }
     }
-    fn scope(self) -> V {
+    pub fn scope(self) -> V {
         let p = self.active.get_untracked();
         json!({"workspaceId":p["workspaceId"],"conversationId":p["agentConversationId"]})
     }
     pub fn select(self, profile: V) {
-        if self.waiting.get_untracked() {
+        if self.waiting.get_untracked()
+            || self.deciding.get_untracked()
+            || self.review.sending.get_untracked()
+        {
             return;
         }
+        self.review.confirm.set(String::new());
+        self.review.gate.set(V::Null);
+        self.review.page.set(String::new());
         self.active.set(profile);
         self.attached.set(false);
         self.card.set(V::Null);
@@ -200,8 +213,8 @@ impl Session {
             handoff(&self.scope()["workspaceId"], &c, id()),
         );
     }
-    pub fn poll(self) {
-        let events = CORE.lock().unwrap().as_mut().unwrap().poll();
+    pub fn receive(self, w: crate::core_rpc::Wake) {
+        let events = CORE.lock().unwrap().as_mut().unwrap().receive(w);
         for ev in events {
             self.apply(ev)
         }
@@ -217,6 +230,28 @@ impl Session {
         let scope = self.scope();
         if q["workspaceId"].is_string() && q["workspaceId"] != scope["workspaceId"] {
             return;
+        }
+        if matches!(
+            method,
+            "project.matter.ask_gate" | "project.matter.answer_gate"
+        ) {
+            self.decision_result(method, &q, &r);
+            return;
+        }
+        if method == "project.bot.actHandoffCard" {
+            self.deciding.set(false);
+            println!(
+                "{}",
+                json!({"action":q["action"],"confirmDiscard":q["confirmDiscard"],"handled":r["handled"],"status":r["status"],"stoppedReason":r["stoppedReason"],"dirtySummary":r["dirtySummary"],"conflicts":r["conflictFiles"]})
+            );
+            if r["handled"] == true {
+                self.card.set(V::Null);
+                let mut req = scope;
+                req["view"] = json!("cards");
+                call("project.bot.readConversation", req);
+                self.history();
+                return;
+            }
         }
         if q["matterId"].is_string() && q["matterId"] != self.detail.get_untracked()["matterId"] {
             return;
@@ -243,10 +278,14 @@ impl Session {
         match method {
             "core.initialize" if r["protocolVersion"] == 1 => {
                 call("runtime.manifests.list", json!({}));
+                if std::env::var("PEER_CORE_DAEMON").as_deref() == Ok("1") {
+                    call("routine.list", json!({}));
+                }
                 call("project.bot.hostConfigure", json!({"enabled":true}));
             }
             "runtime.manifests.list" => {
                 let all = rows(&r["manifests"]);
+                self.review.manifests.set(all.clone());
                 let labels: Vec<_> = [
                     "Peer Core",
                     "Codex CLI",
@@ -293,6 +332,7 @@ impl Session {
                     .into_iter()
                     .find(|c| c["resolvedState"] == "open" && c["handoff"].is_object())
                 {
+                    println!("{}", json!({"handoff":c["handoff"]}));
                     self.card.set(c)
                 }
             }
@@ -368,7 +408,11 @@ impl Session {
             "project.bot.decideApproval" | "project.bot.actHandoffCard" => self.card.set(V::Null),
             "project.matter.list" => {
                 let active = rows(&r["active"]);
-                if let Some(m) = active.first() {
+                if let Some(m) = active
+                    .iter()
+                    .find(|v| v["latestReportArtifact"].is_object())
+                    .or(active.first())
+                {
                     self.open(m.clone())
                 }
                 self.matters.set(active)
@@ -386,16 +430,13 @@ impl Session {
                 }
             }
             "project.matter.read_artifact" => {
-                let preview = string(&r["text"]).chars().take(280).collect();
+                let preview = string(&r["text"]);
+                println!(
+                    "{}",
+                    json!({"artifact":q["relativePath"],"bytes":preview.len()})
+                );
                 if q["relativePath"] == "spec.md" {
-                    let m = self.detail.get_untracked();
-                    let goals = rows(&m["doneMeans"])
-                        .iter()
-                        .map(|v| string(&v["text"]))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    self.spec
-                        .set(format!("{}\n\n验收标准\n{}", string(&m["goal"]), goals))
+                    self.spec.set(preview)
                 } else {
                     self.report.set(preview)
                 }

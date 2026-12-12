@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
 
-export async function seed({ launch, root }, binary) {
+export async function seed({ launch, root }, binary, prepare) {
   const child = launch(binary, ['core', '--stdio']);
   const done = once(child, 'exit');
   const lines = createInterface({ input: child.stdout })[
@@ -17,7 +17,7 @@ export async function seed({ launch, root }, binary) {
       const frame = JSON.parse((await lines.next()).value);
       if (frame.id !== id) continue;
       assert.ok(
-        frame.result && frame.result.ok !== false,
+        frame.result && (frame.result.ok !== false || frame.result.handled === true),
         JSON.stringify(frame),
       );
       return frame.result;
@@ -60,6 +60,7 @@ export async function seed({ launch, root }, binary) {
         },
       });
     }
+    if(prepare) return await prepare(call, profiles[1]);
     for (const [title, goal, doneMeans] of [
       [
         '原生对话体验',

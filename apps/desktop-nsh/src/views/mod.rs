@@ -6,19 +6,18 @@ use nsh_core::{
     prelude::*,
 };
 use serde_json::Value as V;
-use std::{
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-static COMMAND: Mutex<Option<String>> = Mutex::new(None);
+use crate::core_rpc::{BUS, Wake};
+#[cfg(target_os = "macos")]
 static READY: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
 pub fn command(s: String) {
-    COMMAND.lock().unwrap().replace(s);
+    let _ = BUS.0.send_blocking(Wake::Command(s));
 }
+#[cfg(target_os = "macos")]
 pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
 }
@@ -34,14 +33,58 @@ fn theme(s: Session) {
 fn panel(s: Session) {
     s.panel.update(|on| *on = !*on)
 }
-fn tick(s: Session) {
-    s.poll();
-    if s.ready.get_untracked() && !s.engines.get_untracked().is_empty() {
-        READY.store(true, Ordering::Release)
-    }
-    if let Some(cmd) = COMMAND.lock().unwrap().take() {
+fn dispatch(s: Session, w: Wake) {
+    if let Wake::Command(cmd) = w {
         match cmd.as_str() {
             "theme" => theme(s),
+            "diff" | "settings" | "canvas" | "web" | "gate" => s.review.page.set(cmd),
+            "home" => s.review.page.set(String::new()),
+            "usage" => s.review.usage.update(|v| *v = !*v),
+            "ask" => s.ask(),
+            "answer" => s.answer(false),
+            "race" => s.answer(true),
+            "merge_now"
+            | "recheck_target"
+            | "discard_changes"
+            | "handle_manually"
+            | "resolve_conflict_in_task"
+            | "defer" => s.handoff(&cmd),
+            "index.rs" | "ui.rs" | "legacy.rs" | "middle" => review::scroll(s, &cmd),
+            "external" => s
+                .review
+                .web
+                .load(nsh_core::WebLoad::new("https://example.invalid/", vec![]).unwrap()),
+            "local-file" => s
+                .review
+                .web
+                .load(nsh_core::WebLoad::new("file:///tmp/peer-nsh-denied.html", vec![]).unwrap()),
+            "toggle" => s
+                .review
+                .web
+                .inject_java_script("document.getElementById('toggle').click()"),
+            "variable" => s.review.page.set(cmd),
+            "up" => s.list.scroll_to_index(12, percentage(0.), px(-9.), false),
+            "prepend" | "save" | "inspect-position" => history::position(s, cmd),
+            "restore" => history::restore(s),
+            "away" | "return" => {
+                if let Some(p) = s.bots.get_untracked().into_iter().find(|v| {
+                    v["displayName"]
+                        == if cmd == "away" {
+                            "设计手册"
+                        } else {
+                            "Peer Desktop"
+                        }
+                }) {
+                    s.select(p)
+                }
+            }
+            "latest" => s.list.scroll_to_end(true),
+            _ if cmd.starts_with("down-") => {
+                if let Ok(i) = cmd[5..].parse() {
+                    s.list.scroll_to_index(i, percentage(0.), px(0.), false)
+                }
+            }
+            "ping" => crate::session::heartbeat(),
             "panel" => panel(s),
             "chat" => {
                 s.draft.set("帮我整理一下原生桌面端的验收清单。".into());
@@ -67,35 +110,42 @@ fn tick(s: Session) {
             "back" => s.list.scroll_to_index(401, percentage(0.), px(0.), false),
             _ => {}
         }
+    } else {
+        s.receive(w)
     }
 }
-const fn tone(a: u32, b: u32) -> AdaptiveColor {
-    AdaptiveColor {
-        light: rgb(a).to_hsla(),
-        dark: rgb(b).to_hsla(),
-    }
-}
-const INK: AdaptiveColor = tone(0x282825, 0xf2f1ee);
-const SOFT: AdaptiveColor = tone(0x73736e, 0xaaa9a5);
-const PAPER: AdaptiveColor = tone(0xffffff, 0x222224);
-const WASH: AdaptiveColor = tone(0xf3f3f0, 0x303033);
-const LINE: AdaptiveColor = tone(0xe5e5df, 0x3e3e41);
-
-macro_rules! asset {
+use crate::theme::*;
+macro_rules! peer_svg {
     ($name:literal) => {
-        include_str!(concat!("../assets/", $name, ".svg"))
+        include_str!(concat!("../../assets/", $name, ".svg"))
     };
+}
+mod history;
+mod panels;
+mod review;
+fn heading(t: impl Into<SharedString>) -> impl IntoElement {
+    text(t.into())
+        .text_color(INK)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(22.))
+}
+fn chip(t: &'static str, press: impl Fn() + 'static) -> View {
+    button(t, press)
+        .bg(WASH)
+        .px_3()
+        .py_2()
+        .child(label(t, 13., INK))
 }
 fn cat(profile: &V, size: f32) -> View {
     let svg = match profile["avatar"]["shape"].as_str() {
-        Some("circle") => asset!("circle"),
-        Some("diamond") => asset!("diamond"),
-        Some("triangle") => asset!("triangle"),
-        Some("pill") => asset!("pill"),
-        Some("hex") => asset!("hex"),
-        Some("arch") => asset!("arch"),
-        Some("star") => asset!("star"),
-        _ => asset!("square"),
+        Some("circle") => peer_svg!("circle"),
+        Some("diamond") => peer_svg!("diamond"),
+        Some("triangle") => peer_svg!("triangle"),
+        Some("pill") => peer_svg!("pill"),
+        Some("hex") => peer_svg!("hex"),
+        Some("arch") => peer_svg!("arch"),
+        Some("star") => peer_svg!("star"),
+        _ => peer_svg!("square"),
     };
     let bg = match profile["avatar"]["color"].as_str() {
         Some("#6474e5") => tone(0xdfe8ff, 0x243150),
@@ -227,9 +277,9 @@ fn sidebar(s: Session) -> View {
                         .child(dynamic(move || {
                             icon(
                                 if s.dark.get() {
-                                    asset!("sun")
+                                    peer_svg!("sun")
                                 } else {
-                                    asset!("moon")
+                                    peer_svg!("moon")
                                 },
                                 18.,
                                 INK,
@@ -243,15 +293,13 @@ fn matter(s: Session) -> View {
         .w(px(310.))
         .p(px(22.))
         .gap(px(20.))
-        .child(
-            row().child(title("工作现场")).child(view().flex_1()).child(
-                button("收起", move || panel(s)).size(px(26.)).child(icon(
-                    asset!("close"),
-                    16.,
-                    SOFT,
-                )),
-            ),
-        )
+        .child(row().child(title("工作现场")).child(view().flex_1()).child(
+            button("收起", move || panel(s)).size(px(26.)).child(icon(
+                peer_svg!("close"),
+                16.,
+                SOFT,
+            )),
+        ))
         .child(dynamic(move || {
             let mut col = view().gap(px(16.));
             if s.matters.with(Vec::is_empty) {
@@ -275,14 +323,14 @@ fn matter(s: Session) -> View {
                         .child(view().size(px(8.)).rounded_full().bg(rgb(0xc79852)))
                         .child(view().flex_1().child(title(name)))
                         .child(label(status, 12., SOFT))
-                        .child(icon(asset!("chevronDown"), 14., SOFT)),
+                        .child(icon(peer_svg!("chevronDown"), 14., SOFT)),
                 );
                 if open {
                     for (file, content) in [("spec.md", s.spec), ("report.md", s.report)] {
                         col = col
                             .child(
                                 row()
-                                    .child(icon(asset!("fileText"), 15., SOFT))
+                                    .child(icon(peer_svg!("fileText"), 15., SOFT))
                                     .child(label(file, 13., SOFT)),
                             )
                             .child(
@@ -433,7 +481,7 @@ fn composer(s: Session) -> View {
             move || {
                 button("移除样图", move || s.attached.set(false))
                     .child(label("sample.png", 13., INK))
-                    .child(icon(asset!("close"), 14., INK))
+                    .child(icon(peer_svg!("close"), 14., INK))
             },
         ))
         .child(
@@ -487,7 +535,7 @@ fn composer(s: Session) -> View {
                 .child(
                     button("执行引擎", move || menu.update(|b| *b = !*b))
                         .p_1()
-                        .child(icon(asset!("terminal"), 16., SOFT))
+                        .child(icon(peer_svg!("terminal"), 16., SOFT))
                         .child(
                             text(move || {
                                 s.engines
@@ -496,7 +544,7 @@ fn composer(s: Session) -> View {
                             .text_size(px(13.))
                             .text_color(INK),
                         )
-                        .child(icon(asset!("chevronDown"), 13., SOFT)),
+                        .child(icon(peer_svg!("chevronDown"), 13., SOFT)),
                 )
                 .child(view().flex_1())
                 .child(
@@ -504,15 +552,44 @@ fn composer(s: Session) -> View {
                         .size(px(34.))
                         .rounded_full()
                         .bg(INK)
-                        .child(icon(asset!("arrowUp"), 20., PAPER)),
+                        .child(icon(peer_svg!("arrowUp"), 20., PAPER)),
                 ),
         )
 }
 #[component]
 pub fn Peer() -> impl IntoElement {
     let s = Session::new();
-    set_interval(Duration::from_millis(16), move || tick(s));
+    let mount = element_ref();
+    #[cfg(not(target_os = "macos"))]
+    if crate::core_rpc::smoke() {
+        let _ = BUS.0.try_send(Wake::Command("home".into()));
+    }
+    spawn(async move {
+        while let Ok(w) = BUS.1.recv().await {
+            dispatch(s, w);
+            if s.ready.get_untracked() && !s.engines.get_untracked().is_empty() {
+                #[cfg(target_os = "macos")]
+                READY.store(true, Ordering::Release);
+                #[cfg(not(target_os = "macos"))]
+                if crate::core_rpc::smoke() {
+                    timer(Duration::from_millis(500)).await;
+                    let layout = mount.measure().await.unwrap();
+                    assert!(layout.frame.size.width.0 > 0.0);
+                    println!("NSH root mounted, Core RPC ready");
+                    nsh_core::element::desktop::quit();
+                    return;
+                }
+            }
+        }
+    });
+    spawn(async {
+        loop {
+            timer(Duration::from_secs(30)).await;
+            crate::session::heartbeat();
+        }
+    });
     let top = row()
+        .element_ref(&mount)
         .px(px(24.))
         .h(px(62.))
         .child(
@@ -525,13 +602,25 @@ pub fn Peer() -> impl IntoElement {
         .child(
             button("工作现场", move || panel(s))
                 .p_2()
-                .child(icon(asset!("listPanel"), 18., INK))
+                .child(icon(peer_svg!("listPanel"), 18., INK))
                 .child(label("工作现场", 13., INK)),
         );
-    let transcript = when(
-        move || s.stress.get(),
-        move || {
-            nsh_core::element::list(10000usize, move |at: Position| {
+    let mut top = top;
+    for (name, page) in [
+        ("对话", ""),
+        ("交付", "diff"),
+        ("设置", "settings"),
+        ("图表", "canvas"),
+        ("仪表盘", "web"),
+    ] {
+        top = top.child(chip(name, move || s.review.page.set(page.into())));
+    }
+    let top = top.child(chip("额度", move || s.review.usage.set(true)));
+    let transcript = move || {
+        when(
+            move || s.stress.get(),
+            move || {
+                nsh_core::element::list(10000usize, move |at: Position| {
                 let line =
                     text(move || format!("消息 #{}   本地虚拟列表", at.index())).text_color(INK);
                 view().h(px(38.)).px_4().child(line)
@@ -544,20 +633,42 @@ pub fn Peer() -> impl IntoElement {
             .estimated_item_size(px(38.))
             .element_ref(&s.list)
             .flex_1()
-        },
-    )
-    .otherwise(move || conversation(s));
-    let status = when(
-        move || !s.status.get().is_empty(),
-        move || text(move || s.status.get()).px_6().py_2().text_color(SOFT),
-    );
-    let center = sheet()
-        .flex_1()
-        .child(top)
-        .child(transcript)
-        .child(approval(s))
-        .child(status)
-        .child(composer(s));
+            },
+        )
+        .otherwise(move || conversation(s))
+    };
+    let status = move || {
+        when(
+            move || !s.status.get().is_empty(),
+            move || text(move || s.status.get()).px_6().py_2().text_color(SOFT),
+        )
+    };
+    let center =
+        sheet()
+            .flex_1()
+            .child(top)
+            .child(dynamic(move || match s.review.page.get().as_str() {
+                "settings" => panels::settings(s),
+                "canvas" => panels::chart(s),
+                "web" => panels::dashboard(s),
+                "gate" => review::decision(s),
+                "diff" => review::delivery(s),
+                "variable" => view().flex_1().child(history::history(s)),
+                _ if s.card.with(|v| v["handoff"].is_object()) => view()
+                    .flex_1()
+                    .px_6()
+                    .gap(px(20.))
+                    .child(review::handoff_card(s))
+                    .child(view().flex_1())
+                    .child(status())
+                    .child(composer(s)),
+                _ => view()
+                    .flex_1()
+                    .child(transcript())
+                    .child(approval(s))
+                    .child(status())
+                    .child(composer(s)),
+            }));
     view()
         .flex_1()
         .flex_row()
@@ -572,4 +683,5 @@ pub fn Peer() -> impl IntoElement {
         .child(sidebar(s))
         .child(center)
         .child(when(move || s.panel.get(), move || matter(s)))
+        .child(when(move || s.review.usage.get(), move || panels::usage(s)))
 }

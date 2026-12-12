@@ -1,0 +1,12 @@
+[workspace]
+[package]
+name = "nsh-lab-seed"
+version = "0.1.0"
+edition = "2024"
+publish = false
+[dependencies]
+peer-project-agent = { path = "../../../../crates/peer-project-agent" }
+peer-protocol = { path = "../../../../crates/peer-protocol" }
+peer-runtime = { path = "../../../../crates/peer-runtime" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

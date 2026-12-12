@@ -1,0 +1,68 @@
+name: NSH isolated desktop
+on:
+  push:
+    branches: ['PeerAgent/exp-nsh-native-app']
+    paths: ['apps/desktop-nsh/**', '.github/workflows/exp-nsh-cross-platform.yml']
+permissions:
+  contents: read
+defaults:
+  run:
+    working-directory: apps/desktop-nsh
+    shell: bash
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: '0'
+jobs:
+  nsh-macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: python3 lab/release.py
+      - run: |
+          export HOME="$(mktemp -d)"
+          export CFFIXED_USER_HOME="$HOME" PEER_AGENT_HOME="$HOME/data"
+          target/release/peer-nsh --smoke | tee "$HOME/smoke"
+          grep -F '"windowFocused":false,"windowVisible":false' "$HOME/smoke"
+          otool -L target/release/peer-nsh
+  nsh-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - run: cargo check --all-targets --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: python lab/release.py
+      - run: objdump -p target/release/peer-nsh.exe | grep 'DLL Name'
+  nsh-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev xvfb xauth dbus-x11
+          pkg-config --modversion gtk4 pango webkitgtk-6.0
+      - run: rustup update stable && rustup default stable && rustup component add clippy
+      - run: cargo check --all-targets --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: python3 lab/release.py
+      - run: |
+          ldd target/release/peer-nsh
+          export HOME="$(mktemp -d)"
+          export PEER_AGENT_HOME="$HOME/data" GSK_RENDERER=cairo
+          timeout 45s xvfb-run -a dbus-run-session -- target/release/peer-nsh --smoke | tee "$HOME/smoke"
+          grep -F 'NSH root mounted, Core RPC ready' "$HOME/smoke"

@@ -1,0 +1,15 @@
+<!doctype html><html lang="zh"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-lab'; base-uri 'none'; form-action 'none'">
+<style>
+:root{color-scheme:THEME;font:16px system-ui;background:light-dark(#f3f3f0,#303033);color:light-dark(#282825,#f2f1ee)}
+body{padding:30px}section{display:flex;align-items:center;justify-content:space-between}button{color:inherit;background:none;border:1px solid currentColor;padding:10px;border-radius:12px}
+svg{width:100%;height:310px}h1{font-size:34px}td{padding:10px 0}table{width:100%}td:last-child{text-align:right}
+</style>
+<section><b>本地活动报告   /   SVG</b><button id="toggle">切换数据集</button></section>
+<h1 id="metric">对话回合</h1><svg viewBox="0 0 800 260"></svg>
+<table><tr><td>范围</td><td>过去 14 天 · 演示数据</td></tr><tr><td>来源</td><td>离线内联页面</td></tr></table>
+<script nonce="lab">
+const render=()=>{let data=[31,43,22,72,61,84,39,49,88,51,57,74,102,87];if(metric.textContent==='交付任务')data.reverse();
+document.querySelector("svg").innerHTML=data.map((v,i)=>`<rect x="${i*57}" y="${225-v*2}" width="38" height="${2*v}" fill="#579a81" rx="6"/><text x="${i*57}" y="250" fill="currentColor">${i+1}</text>`).join('')};
+toggle.onclick=()=>{metric.textContent=metric.textContent==='交付任务'?'对话回合':'交付任务';render();window.nsh.postMessage(metric.textContent)};render()
+</script></html>
