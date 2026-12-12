@@ -354,6 +354,24 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
     let result=proposal::propose(home.path(),path.path(),&p,"anchor",text,&json!({"kind":"procedure","text":text,"tags":["maintainer"],"applicability":{"paths":["crates/worker"]}})).unwrap();
     let reference: MemoryRef = serde_json::from_value(result["learned"].clone()).unwrap();
     let search = |q: &str| search::published(home.path(), path.path(), &p, q, 8, false).unwrap();
+    let current = || {
+        proposal::refs_current(
+            home.path(),
+            "ws",
+            path.path(),
+            std::slice::from_ref(&reference),
+        )
+    };
+    {
+        #[cfg(unix)]
+        let initializer = fs::File::open(home.path().join("project-runtime")).unwrap();
+        #[cfg(unix)]
+        initializer.try_lock().unwrap();
+        assert!(
+            current(),
+            "a published reference must survive initializer contention"
+        );
+    }
     assert_eq!(search("maintainer")[0]["reference"], json!(reference));
     assert_eq!(search("crates/worker/task.rs")[0]["id"], reference.id);
     let root = home.path().join("projects/ws/memory");
@@ -372,6 +390,10 @@ fn published_index_rebuilds_after_corruption_and_rehashes_changed_files() {
         .set_modified(previous_mtime)
         .unwrap();
     assert!(search("rotation").is_empty());
+    assert!(
+        !current(),
+        "same-tick edits must still revoke the old reference"
+    );
     assert_ne!(
         search("revision")[0]["revision"],
         reference.revision.as_str()

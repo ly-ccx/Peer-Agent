@@ -100,17 +100,16 @@ pub(crate) fn budgeted_prompt_indexes(
     now_ms: i64,
     window: Option<u64>,
 ) -> Vec<ManagedPromptIndex> {
-    use crate::memory::migration::{MemoryRootStatus, memory_root_status, open_memory_governance};
+    use crate::memory::migration::{
+        MemoryRootStatus, memory_root_status, open_governance_for_read,
+    };
     use peer_store::memory_markdown::MemoryMarkdown;
     if memory_root_status(home) != MemoryRootStatus::Published {
         return Vec::new();
     }
-    if !std::fs::symlink_metadata(home.join("project-runtime/memory-governance.sqlite"))
-        .is_ok_and(|m| m.is_file())
-    {
-        return Vec::new();
-    }
-    let Ok(governance) = open_memory_governance(home) else {
+    // The database is already published. Do not compete with migration or
+    // attribution writers for the initializer lock on project-runtime.
+    let Ok(Some(governance)) = open_governance_for_read(home) else {
         return Vec::new();
     };
     let Ok(scope) = crate::bot_memory_scope(home, workspace) else {

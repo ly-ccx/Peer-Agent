@@ -616,7 +616,7 @@ pub(crate) fn refs_current(
             })
         }
         migration::MemoryRootStatus::Published => {
-            let Ok(db) = existing_governance(home) else {
+            let Ok(Some(db)) = migration::open_governance_for_read(home) else {
                 return false;
             };
             let Ok(owner) = crate::bot_memory_scope(home, workspace) else {

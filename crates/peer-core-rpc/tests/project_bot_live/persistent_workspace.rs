@@ -780,7 +780,15 @@ async fn phase1a_daemon_private_memory_with_global_rules() {
         WorkspaceDaemon::start(home.path(), Some(make_test_loader(model.endpoint.clone()))).await;
     let written = daemon.rpc("vault.global_rules.set",json!({"expectedRevision":"missing","operationId":"isolated-rules","content":"Use HYACINTH-SHARED-PREFERENCE for reports."})).await;
     assert_eq!(written["ok"], true, "{written}");
+    // A concurrent initializer may hold the project-runtime directory lock.
+    // Reading an already published index must not require that write lock.
+    #[cfg(unix)]
+    let initializer = fs::File::open(home.path().join("project-runtime")).unwrap();
+    #[cfg(unix)]
+    initializer.try_lock().unwrap();
     let summary = daemon.rpc("vault.summary", json!({})).await;
+    #[cfg(unix)]
+    drop(initializer);
     assert!(
         summary["memoryIndexes"]
             .as_array()
