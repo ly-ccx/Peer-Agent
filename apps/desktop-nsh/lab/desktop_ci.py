@@ -125,7 +125,7 @@ def run(test=None):
         try:
             until("ready", True)
             layout = next(v for v in events if v.get("ready"))
-            assert layout["width"] > 0 and layout["height"] > 0
+            assert layout["width"] >= 800 and layout["height"] >= 600, layout
             core = next(v["corePid"] for v in events if "corePid" in v)
             if test:
                 watched.update(descendants(child.pid))
@@ -179,9 +179,22 @@ def window(pid):
         print("HWND", hwnd, "dpi", dpi, "scale", dpi / 96)
         assert dpi > 0
         return hwnd, (rect.left, rect.top, rect.right, rect.bottom)
-    wid = subprocess.check_output(
-        ["xdotool", "search", "--onlyvisible", "--pid", str(pid)], text=True
-    ).splitlines()[-1]
+    # NSH can report layout before GTK maps the X11 surface. Require
+    # the actual mapped Peer title and geometry in this
+    # isolated display, even when _NET_WM_PID is not advertised yet.
+    try:
+        windows = subprocess.check_output(
+            ["xdotool", "search", "--sync", "--onlyvisible", "--name", "^Peer Desktop$"],
+            text=True, timeout=12,
+        ).splitlines()
+    finally:
+        subprocess.run(["xwininfo", "-root", "-tree"], timeout=5)
+    (wid,) = windows
+    owner = subprocess.run(
+        ["xdotool", "getwindowpid", wid], text=True, stdout=subprocess.PIPE
+    )
+    if owner.returncode == 0:
+        assert int(owner.stdout) == pid, (owner.stdout, pid)
     subprocess.run(["xdotool", "windowfocus", "--sync", wid], check=True, timeout=5)
     geo = subprocess.check_output(
         ["xdotool", "getwindowgeometry", "--shell", wid], text=True
@@ -189,6 +202,7 @@ def window(pid):
     print(geo)
     d = dict(line.split("=", 1) for line in geo.splitlines())
     x, y, w, h = [int(d[key]) for key in ("X", "Y", "WIDTH", "HEIGHT")]
+    assert w >= 800 and h >= 600, geo
     return wid, (x, y, x + w, y + h)
 
 
@@ -296,8 +310,14 @@ def ime(pid, send, until, events, watched):
 
 
 def web(pid, send, until, events, watched):
+    window(pid)
     send("web")
-    until("webMessage", "Ready", 45)
+    try:
+        until("webMessage", "Ready", 45)
+    except RuntimeError:
+        print("WebView startup descendants", descendants(pid))
+        ImageGrab.grab().save(out / f"raw-{name}-web.png")
+        raise
     watched.update(descendants(pid))
     assert any(
         ("msedgewebview2" if win else "webkit") in label.lower()

@@ -642,7 +642,6 @@ pub fn Peer() -> impl IntoElement {
         }
     });
     let top = row()
-        .element_ref(&mount)
         .px(px(24.))
         .h(px(62.))
         .child(
@@ -728,6 +727,7 @@ pub fn Peer() -> impl IntoElement {
                     .child(composer(s)),
             }));
     view()
+        .element_ref(&mount)
         .flex_1()
         .flex_row()
         .p(px(12.))

@@ -45,7 +45,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev xvfb xauth dbus-x11 xdotool weston
+          sudo apt-get install -y libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev xvfb xauth x11-utils dbus-x11 xdotool openbox fonts-noto-cjk weston
           pkg-config --modversion gtk4 pango webkitgtk-6.0
       - run: |
           cargo fmt --all --check
@@ -75,7 +75,14 @@ jobs:
           ldd target/release/peer-nsh
           export GSK_RENDERER=cairo GTK_A11Y=none GTK_IM_MODULE=gtk-im-context-simple
           export WEBKIT_DISABLE_DMABUF_RENDERER=1 LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=x11
-          timeout 300 xvfb-run -a -s '-screen 0 1600x1100x24' dbus-run-session -- python -u lab/desktop_ci.py 2>&1 | tee artifacts/linux.log
+          timeout 300 xvfb-run -a -s '-screen 0 1600x1100x24' dbus-run-session -- bash -ec '
+            openbox --sm-disable >artifacts/openbox.log 2>&1 &
+            wm=$!
+            trap "kill $wm 2>/dev/null || true" EXIT
+            for i in {1..50}; do xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "window id" && break; sleep .1; done
+            xprop -root _NET_SUPPORTING_WM_CHECK
+            python -u lab/desktop_ci.py
+          ' 2>&1 | tee artifacts/linux.log
       - if: always() && runner.os == 'Linux' && steps.x11.outcome != 'skipped'
         run: |
           export XDG_RUNTIME_DIR="$(mktemp -d)" WAYLAND_DISPLAY=wayland-401
