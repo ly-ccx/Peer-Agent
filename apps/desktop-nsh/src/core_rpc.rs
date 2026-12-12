@@ -161,7 +161,12 @@ mod tests {
             r#"$p=[IO.Pipes.NamedPipeServerStream]::new('{pipe}')
         [Console]::WriteLine('ready')
         $p.WaitForConnection()
-        $p.WriteByte($p.ReadByte())
+        $reader=[IO.StreamReader]::new($p)
+        $writer=[IO.StreamWriter]::new($p,[Text.UTF8Encoding]::new($false))
+        $q=$reader.ReadLine() | ConvertFrom-Json
+        if ($q.jsonrpc -ne '2.0' -or $q.method -ne 'core.ping') {{exit 2}}
+        $writer.WriteLine((@{{jsonrpc='2.0';id=$q.id;result=@{{ok=$true}}}} | ConvertTo-Json -Compress))
+        $writer.Flush()
         $p.Dispose()"#
         );
         let mut server = Owned(
@@ -181,10 +186,18 @@ mod tests {
             .write(true)
             .open(format!(r"\\.\pipe\{pipe}"))
             .unwrap();
-        client.write_all(&[42]).unwrap();
-        let mut b = [0];
-        client.read_exact(&mut b).unwrap();
-        assert_eq!(b, [42]);
+        writeln!(
+            client,
+            "{}",
+            json!({"jsonrpc":"2.0","id":42,"method":"core.ping","params":{}})
+        )
+        .unwrap();
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        assert_eq!(
+            serde_json::from_str::<V>(&response).unwrap(),
+            json!({"jsonrpc":"2.0","id":42,"result":{"ok":true}})
+        );
         assert!(server.0.wait().unwrap().success());
     }
 }

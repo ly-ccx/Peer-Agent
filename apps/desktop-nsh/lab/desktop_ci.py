@@ -51,13 +51,15 @@ def descendants(pid):
 
 
 def alive(items):
-    return [
-        (pid, label)
-        for pid, label, start in items
-        if psutil.pid_exists(pid)
-        and psutil.Process(pid).create_time() == start
-        and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
-    ]
+    running = []
+    for pid, label, start in items:
+        try:
+            p = psutil.Process(pid)
+            if p.create_time() == start and p.status() != psutil.STATUS_ZOMBIE:
+                running.append((pid, label))
+        except psutil.NoSuchProcess:
+            pass
+    return running
 
 
 def run(test=None):
@@ -191,7 +193,7 @@ def window(pid):
 
 
 def pixels(pid, send, until, events, watched):
-    _, box = window(pid)
+    hwnd, box = window(pid)
     first = None
     for theme in ["paper", "obsidian"]:
         if first is not None:
@@ -201,6 +203,20 @@ def pixels(pid, send, until, events, watched):
         image.save(out / f"ci-{name}-{theme}.png")
         colors = image.getcolors(image.width * image.height)
         print(theme, box, image.size, len(colors))
+        if win and (
+            len(colors) <= 64
+            or max(n for n, _ in colors) >= image.width * image.height * 0.98
+        ):
+            print(
+                "Desktop capture blank. Retrying direct window capture",
+                hwnd,
+                ctypes.windll.kernel32.GetLastError(),
+            )
+            image.save(out / f"raw-{theme}.png")
+            image = ImageGrab.grab(window=hwnd).convert("RGB")
+            image.save(out / f"ci-{name}-{theme}.png")
+            colors = image.getcolors(image.width * image.height)
+            print("direct window", theme, image.size, len(colors))
         assert (
             min(image.size) > 300
             and len(colors) > 64
@@ -295,7 +311,14 @@ def web(pid, send, until, events, watched):
         until("webMessage", "Intact")
     send("home")
     until("line", "web unmounted")
-    time.sleep(1)
+    if win:
+        browsers = {row for row in watched if "msedgewebview2" in row[1].lower()}
+        for _ in range(120):
+            if not alive(browsers):
+                break
+            time.sleep(0.1)
+        print("WebView2 after unmount", alive(browsers))
+        assert not alive(browsers)
     print("still running after unmount", alive(watched))
 
 
