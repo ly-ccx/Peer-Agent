@@ -63,6 +63,8 @@ jobs:
       - run: |
           ldd target/release/peer-nsh
           export HOME="$(mktemp -d)"
-          export PEER_AGENT_HOME="$HOME/data" GSK_RENDERER=cairo
+          export PEER_AGENT_HOME="$HOME/data" GSK_RENDERER=cairo GTK_A11Y=none
           timeout 45s xvfb-run -a dbus-run-session -- target/release/peer-nsh --smoke | tee "$HOME/smoke"
           grep -F 'NSH root mounted, Core RPC ready' "$HOME/smoke"
+          grep -F 'NSH GTK quit action' "$HOME/smoke"
+          grep -F 'NSH GTK loop returned, Core reaped' "$HOME/smoke"

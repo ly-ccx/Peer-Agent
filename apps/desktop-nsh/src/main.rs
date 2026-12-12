@@ -11,4 +11,8 @@ fn main() {
     session::start();
     platform::run();
     session::stop();
+    #[cfg(target_os = "linux")]
+    if core_rpc::smoke() {
+        println!("NSH GTK loop returned, Core reaped");
+    }
 }

@@ -597,6 +597,9 @@ pub fn Peer() -> impl IntoElement {
                     let layout = mount.measure().await.unwrap();
                     assert!(layout.frame.size.width.0 > 0.0);
                     println!("NSH root mounted, Core RPC ready");
+                    #[cfg(target_os = "linux")]
+                    crate::platform::finish_smoke();
+                    #[cfg(windows)]
                     nsh_core::element::desktop::quit();
                     return;
                 }

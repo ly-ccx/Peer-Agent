@@ -7,7 +7,7 @@ pub use macos::run;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::run;
+pub use linux::{finish_smoke, run};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
