@@ -737,6 +737,8 @@ html[data-vibrancy='true'] .bot-shell:not(.is-sidebar-collapsed) > .ws-matter {
 
 .ws-dialog { overflow: auto; }
 .ws-dialog h2 { flex: 1; }
+/* Match the shared SVG checkmark's keycap ink in both selected states. */
+.ws-dialog .peer-checkbox { --azure-seal: var(--chrome-keycap-bg); }
 .ws-dialog header.ws-actions button[aria-label] {
   display: inline-grid;
   place-items: center;
