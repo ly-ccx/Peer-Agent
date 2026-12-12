@@ -137,3 +137,18 @@ async fn managed_cli_never_falls_back_to_owner_on_denial_or_revocation() {
         assert!(root.path().read_dir().unwrap().next().is_none());
     }
 }
+
+#[test]
+fn managed_approval_hook_keeps_its_private_fail_closed_protocol() {
+    let root = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_peer-native"))
+        .args(["core", "--claude-pre-tool-use"])
+        .env_clear()
+        .env("PEER_RUNTIME_CONTAINMENT_ID", "test")
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(root.path().read_dir().unwrap().next().is_none());
+}

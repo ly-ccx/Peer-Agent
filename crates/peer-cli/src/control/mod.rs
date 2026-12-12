@@ -41,6 +41,11 @@ fn usage(domain: &str) -> String {
     lines
 }
 pub fn run(argv: &[String]) -> Option<ControlExit> {
+    // Claude invokes this helper inside the managed environment. It only
+    // talks to the private authenticated hook socket and never opens a daemon.
+    if matches!(argv, [core, hook] if core == "core" && hook == "--claude-pre-tool-use") {
+        return None;
+    }
     if session::managed()
         && !matches!(argv, [arg] if matches!(arg.as_str(), "version" | "help" | "--version" | "-v" | "--help" | "-h"))
     {
