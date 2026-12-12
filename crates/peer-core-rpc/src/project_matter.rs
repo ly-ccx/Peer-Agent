@@ -100,7 +100,17 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
         let Some(ws) = params["workspaceId"].as_str() else {
             return Ok(failure("INVALID_INPUT"));
         };
-        if let Err(e) = crate::control::admission::authorize(ctx, ws, false) {
+        let write = !matches!(
+            method,
+            "list"
+                | "get"
+                | "read_artifact"
+                | "events"
+                | "export_markdown"
+                | "close_preview"
+                | "handoff_runtime_preview"
+        );
+        if let Err(e) = crate::control::admission::authorize(ctx, ws, write) {
             return Ok(e);
         }
     }
@@ -232,7 +242,9 @@ fn dispatch(
     ) {
         return read().unwrap_or_else(error);
     }
-    if let Err(mut denied) = authorize(workspace) {
+    // Control admission already checked the writer lease for mutations. Keep
+    // the legacy lease policy (including previews) for the other adapters.
+    if !control && let Err(mut denied) = authorize(workspace) {
         denied["version"] = json!(VERSION);
         return denied;
     }

@@ -34,9 +34,22 @@ pub fn safe_body(v: &Value) -> bool {
         Value::Array(a) => a.iter().all(safe_body),
         Value::Object(obj) => obj.iter().all(|(k, v)| {
             let key = k.to_ascii_lowercase().replace(['-', '_'], "");
-            ![
+            !matches!(
+                key.as_str(),
+                "token"
+                    | "authtoken"
+                    | "accesstoken"
+                    | "refreshtoken"
+                    | "bearertoken"
+                    | "apitoken"
+                    | "sessiontoken"
+                    | "idtoken"
+                    | "oauthtoken"
+                    | "csrftoken"
+                    | "webhooktoken"
+                    | "clienttoken"
+            ) && ![
                 "credential",
-                "token",
                 "secret",
                 "password",
                 "authorization",
@@ -59,4 +72,29 @@ pub fn page_offset(binding: &Value, cursor: Option<&str>) -> Option<u64> {
     let Some(c) = cursor else { return Some(0) };
     let offset = u64::from_str_radix(c.split_once('.')?.0, 16).ok()?;
     (page_cursor(binding, offset) == c).then_some(offset)
+}
+
+#[test]
+fn safe_body_distinguishes_credentials_from_control_tokens() {
+    for key in [
+        "token",
+        "authToken",
+        "access_token",
+        "bearer_token",
+        "apiKey",
+        "refresh-token",
+        "clientSecret",
+        "sessionCookie",
+    ] {
+        assert!(!safe_body(&json!({"nested":[{(key):"value"}]})), "{key}");
+    }
+    for key in [
+        "previewToken",
+        "fencingToken",
+        "maxTokens",
+        "tokenBudget",
+        "pageToken",
+    ] {
+        assert!(safe_body(&json!({"nested":[{(key):"value"}]})), "{key}");
+    }
 }

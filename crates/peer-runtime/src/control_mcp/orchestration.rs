@@ -3,6 +3,10 @@ use super::{ControlError, ControlTool};
 use peer_protocol::orchestration::{safe_body, valid_operation};
 use serde_json::{Value, json};
 
+fn nonblank(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
 pub fn installed() -> impl Iterator<Item = ControlTool> {
     ControlTool::ALL
         .into_iter()
@@ -108,12 +112,12 @@ impl ControlTool {
                         matches!(k.as_str(), "title" | "goal" | "constraints" | "done_means")
                     }) && ["title", "goal", "done_means"]
                         .iter()
-                        .all(|k| v[k].is_string())
+                        .all(|k| nonblank(&v[k]))
+                        && b.get("constraints").is_none_or(|items| {
+                            items.as_array().is_some_and(|a| a.iter().all(nonblank))
+                        })
                 }),
-                _ => {
-                    v.as_str().is_some_and(|s| !s.trim().is_empty())
-                        && field["enum"].as_array().is_none_or(|a| a.contains(v))
-                }
+                _ => nonblank(v) && field["enum"].as_array().is_none_or(|a| a.contains(v)),
             };
             if !ok {
                 return Err(bad);
@@ -204,6 +208,33 @@ pub async fn request_managed(name: &str, arguments: Value) -> Result<Value, Valu
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn matter_create_requires_nonblank_brief_fields_and_constraints() {
+        let tool = ControlTool::MatterCreate;
+        let mut args = json!({"operation_id":"op","brief":{"title":"Build","goal":"Compile","done_means":"Checks pass"}});
+        assert_eq!(tool.validate_orchestration(&args), Ok(()));
+        for field in ["title", "goal", "done_means"] {
+            let mut bad = args.clone();
+            bad["brief"][field] = " \t\n".into();
+            assert_eq!(
+                tool.validate_orchestration(&bad),
+                Err(ControlError::InvalidArguments),
+                "{field}"
+            );
+        }
+        for constraints in [json!(null), json!("text"), json!(["a", 7]), json!([" "])] {
+            args["brief"]["constraints"] = constraints;
+            assert_eq!(
+                tool.validate_orchestration(&args),
+                Err(ControlError::InvalidArguments)
+            );
+        }
+        for constraints in [json!([]), json!([" scoped "])] {
+            args["brief"]["constraints"] = constraints;
+            assert_eq!(tool.validate_orchestration(&args), Ok(()));
+        }
+    }
     #[test]
     fn catalog_tools_are_registered_and_only_installed_tools_mount() {
         let entries = peer_protocol::orchestration::CONTROL

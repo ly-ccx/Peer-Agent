@@ -619,6 +619,62 @@ fn control(home: &Path, project: &Path, args: &str, body: Value, expected: i32) 
 }
 
 #[test]
+fn adr160_matter_control_distinguishes_previews_from_writes_under_another_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("data");
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let host = NativeProjectHost::new(&home, "writer", None).unwrap();
+    let (entry, _) = host.bind_workspace(&project, None).unwrap();
+    let ws = &entry.workspace_id;
+    host.ensure_lease(ws).unwrap();
+    assert!(host.holds_lease(ws));
+    let brief =
+        serde_json::from_value(json!({"title":"Check","goal":"Read","doneMeans":"Preview"}))
+            .unwrap();
+    let opened = MatterService::new(&home)
+        .create_user(ws, "seed", brief)
+        .unwrap();
+    let params = json!({"workspaceId":ws,"version":1,"matterId":opened.receipt["matterId"]});
+    let _daemon = start_daemon(&home);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut client = peer_core_rpc::DaemonClient::connect_data_home(
+                &home,
+                "peer-control-cli",
+                "1",
+                vec![],
+            )
+            .await
+            .unwrap();
+            for (method, expected) in [
+                ("get", Value::Null),
+                ("close_preview", Value::Null),
+                ("handoff_runtime_preview", json!("INVALID_INPUT")), // no targetRuntime
+                ("resolve_deliverable", json!("LEASE_HELD_BY_OTHER")),
+                ("cancel", json!("LEASE_HELD_BY_OTHER")),
+            ] {
+                let result = client
+                    .request_with_timeout(
+                        &format!("project.matter.{method}"),
+                        params.clone(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result["code"], expected, "{method}: {result}");
+                assert_eq!(result["ok"], expected.is_null(), "{method}: {result}");
+            }
+            client.disconnect().await.unwrap();
+        });
+    host.close();
+}
+
+#[test]
 fn adr160_control_plane_real_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("data");

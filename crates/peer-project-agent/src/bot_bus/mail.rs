@@ -19,6 +19,38 @@ pub struct MailRequest {
     #[serde(default)]
     pub artifact_refs: Vec<String>,
 }
+impl MailRequest {
+    /// Validate before recording a control intent and at the hub for all senders.
+    /// Returns the relative deadline for mail that expects a reply.
+    pub(crate) fn validate(&mut self, bot: &str) -> Result<Option<i64>> {
+        wire::bounded(self, wire::PACKET_BYTES).map_err(reject)?;
+        wire::clean_title(&mut self.title).map_err(reject)?;
+        wire::validate_content(
+            &self.summary,
+            2048,
+            self.structured_payload.as_ref(),
+            &self.artifact_refs,
+        )
+        .map_err(reject)?;
+        if !wire::valid_key(&self.idempotency_key)
+            || !crate::is_uuid_v4(&self.recipient_bot_id)
+            || bot == self.recipient_bot_id
+            || self.mail_kind == MailKind::Reply
+        {
+            return Err(reject(wire::INVALID));
+        }
+        Ok(if self.mail_kind == MailKind::Status {
+            None
+        } else {
+            let wait = self.reply_deadline_ms.unwrap_or(90_000);
+            if !(5000..=wire::DEFAULT_TTL_MS as i64).contains(&wait) {
+                return Err(reject(wire::INVALID));
+            }
+            Some(wait)
+        })
+    }
+}
+
 pub struct BotMailHub<'a>(pub &'a BotBus);
 pub struct HostBroadcastBus<'a>(pub &'a BotBus);
 pub(super) struct Body<'a> {
@@ -182,32 +214,8 @@ impl BotMailHub<'_> {
         mut r: MailRequest,
         at: i64,
     ) -> Result<Value> {
-        wire::bounded(&r, wire::PACKET_BYTES).map_err(reject)?;
-        wire::clean_title(&mut r.title).map_err(reject)?;
-        wire::validate_content(
-            &r.summary,
-            2048,
-            r.structured_payload.as_ref(),
-            &r.artifact_refs,
-        )
-        .map_err(reject)?;
-        if !wire::valid_key(&r.idempotency_key)
-            || !crate::is_uuid_v4(&r.recipient_bot_id)
-            || bot == r.recipient_bot_id
-            || r.mail_kind == MailKind::Reply
-        {
-            return Err(reject(wire::INVALID));
-        }
+        let deadline = r.validate(bot)?.map(|wait| at + wait);
         let expires = at + wire::DEFAULT_TTL_MS as i64;
-        let deadline = if r.mail_kind == MailKind::Status {
-            None
-        } else {
-            let wait = r.reply_deadline_ms.unwrap_or(90_000);
-            if !(5000..=wire::DEFAULT_TTL_MS as i64).contains(&wait) {
-                return Err(reject(wire::INVALID));
-            }
-            Some(at + wait)
-        };
         let cat = self.0.index()?;
         let result = self
             .0

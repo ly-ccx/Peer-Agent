@@ -1,11 +1,12 @@
 //! Shared scoped mail and search projections. Principals are host bindings,
 //! never fields decoded from a tool call.
 use crate::{
-    bot_bus::{BotBus, BotMailHub, now},
+    bot_bus::{BotBus, BotMailHub, MailRequest, now},
     bot_search::BotSearch,
 };
-use peer_protocol::orchestration::*;
+use peer_protocol::{bot_bus::BotBusAckAndReply, orchestration::*};
 use peer_store::matter::{MatterStore, MatterStoreError, control_ops::Admission};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -128,20 +129,34 @@ pub fn mail(
     for key in ["operationId", "version", "workspaceId"] {
         obj.remove(key);
     }
-    let subject = if method == "bus.send" {
-        "recipientBotId"
-    } else {
-        "deliveryId"
-    };
-    let id = p[subject].as_str().ok_or_else(invalid)?;
-    if method == "bus.send" {
-        let kind = obj.remove("kind").ok_or_else(invalid)?;
-        obj.insert("mailKind".into(), kind);
-        obj.insert(
-            "idempotencyKey".into(),
-            crate::sha256_json(&json!(["control", ws, principal, op])).into(),
-        );
+    enum Mail {
+        Send(MailRequest),
+        Reply(BotBusAckAndReply),
     }
+    // Keep the original wire fingerprint, but validate before reserving a key.
+    let request = match method {
+        "bus.send" => {
+            let kind = obj.remove("kind").ok_or_else(invalid)?;
+            obj.insert("mailKind".into(), kind);
+            obj.insert(
+                "idempotencyKey".into(),
+                crate::sha256_json(&json!(["control", ws, principal, op])).into(),
+            );
+            let mut send = MailRequest::deserialize(&body).map_err(|_| invalid())?;
+            send.validate(ws).map_err(|_| invalid())?;
+            Mail::Send(send)
+        }
+        "bus.reply" => {
+            let ack = BotBusAckAndReply::deserialize(&body).map_err(|_| invalid())?;
+            ack.validate().map_err(|_| invalid())?;
+            Mail::Reply(ack)
+        }
+        _ => return Err(invalid()),
+    };
+    let id = match &request {
+        Mail::Send(send) => &send.recipient_bot_id,
+        Mail::Reply(ack) => &ack.delivery_id,
+    };
     let store = MatterStore::new(home);
     let ticket = match store.admit_control(ws, principal, op, method, Some(id), &body) {
         Ok(Admission::Execute(t)) => t,
@@ -158,14 +173,9 @@ pub fn mail(
         Err(_) => return Err(failure("SOURCE_UNAVAILABLE")),
     };
     let hub = BotMailHub(bus);
-    let effect = match method {
-        "bus.send" => serde_json::from_value(body)
-            .map_err(|_| invalid())
-            .and_then(|r| hub.send(ws, run, None, r).map_err(|e| failure(e.code))),
-        "bus.reply" => serde_json::from_value(body)
-            .map_err(|_| invalid())
-            .and_then(|ack| hub.reply(ws, run, ack).map_err(|e| failure(e.code))),
-        _ => Err(invalid()),
+    let effect = match request {
+        Mail::Send(send) => hub.send(ws, run, None, send),
+        Mail::Reply(ack) => hub.reply(ws, run, ack),
     };
     let receipt = match effect {
         Ok(mut result) => {
@@ -177,25 +187,32 @@ pub fn mail(
             }
             result
         }
-        Err(mut e) => {
-            if e["code"] == "RATE_LIMITED" {
-                e["details"]["retryAfterMs"] = 3000.into();
+        Err(error) => {
+            // These rejections roll back the bus transaction, including any reply
+            // disposition. A rejection audit is not a delivered message.
+            let code = normalize(error.code);
+            if matches!(
+                code,
+                "RATE_LIMITED" | "INVALID_INPUT" | "PERMISSION_DENIED" | "NOT_FOUND"
+            ) || error.code == "BUS_REPLY_CLOSED"
+            {
+                store
+                    .abort_control(ticket)
+                    .map_err(|_| failure("OUTCOME_UNKNOWN"))?;
+                let mut rejected = failure(error.code);
+                if code == "RATE_LIMITED" {
+                    rejected["details"]["retryAfterMs"] = 3000.into();
+                }
+                return Err(rejected);
             }
-            if e["code"] == "INTERNAL" {
-                let _ = store.settle_control(ticket, None);
-                return Err(failure("OUTCOME_UNKNOWN"));
-            }
-            e
+            let _ = store.settle_control(ticket, None);
+            return Err(failure("OUTCOME_UNKNOWN"));
         }
     };
     store
         .settle_control(ticket, Some(&receipt))
         .map_err(|_| failure("OUTCOME_UNKNOWN"))?;
-    if receipt["ok"] == false {
-        Err(receipt)
-    } else {
-        Ok(receipt)
-    }
+    Ok(receipt)
 }
 
 use peer_runtime::control_mcp::{ControlTool, installed};
