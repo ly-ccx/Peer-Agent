@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -296,6 +296,13 @@ test('Core receives runtime binding patches, explicit clears and single-input ov
   assert.equal((await service.updateProfile(profile)).code, 'peer_core_not_ready');
   assert.equal((await service.submitInput({ workspaceId: 'w', runtimeOverride: runtime })).code, 'peer_core_not_ready');
   service.dispose();
+});
+
+test('compatibility queue creates a private input log', { skip: process.platform === 'win32' }, t => {
+  const rootDir = mkdtempSync(path.join(os.tmpdir(), 'peer-private-queue-'));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+  createInputQueue({ rootDir }).submitInput({ workspaceId: 'ws', inputId: 'i', surface: 'desktop', text: 'Hello' });
+  assert.equal(statSync(path.join(rootDir, 'ws', 'input-queue.jsonl')).mode & 0o777, 0o600);
 });
 
 test('compatibility feedback enters the Core first-input lock with its original input ID and no JS queue write', async t => {

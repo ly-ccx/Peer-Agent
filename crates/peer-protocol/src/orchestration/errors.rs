@@ -46,15 +46,38 @@ impl ControlExit {
 pub fn normalize(cause: &str) -> &str {
     match cause {
         "NO_ACTIVE_EXECUTION"
+        | "MATTER_CLOSED"
+        | "MATTER_NOT_DELIVERED"
+        | "MATTER_NOT_WAITING_EXTERNALLY"
+        | "MATTER_TARGET_FROZEN"
+        | "MATTER_EVIDENCE_REQUIRED"
+        | "SETTLEMENT_PENDING"
+        | "SESSION_ALREADY_CLAIMED"
+        | "SESSION_NOT_SETTLED"
+        | "EXECUTION_CONFLICT"
+        | "DECISION_PENDING"
+        | "STALE_CANDIDATE"
+        | "CANDIDATE_HEAD_DRIFTED"
+        | "BRIEF_REVISION_MISMATCH"
+        | "HANDOFF_BLOCKED_ACTIVE_RUN"
+        | "HANDOFF_BLOCKED_UNKNOWN_OUTCOME"
+        | "HANDOFF_BLOCKED_WORKTREE_UNSETTLED"
         | "REVISION_CONFLICT"
         | "HANDOFF_PREVIEW_STALE"
         | "DECISION_CLOSED"
         | "MATTER_CLOSING_BLOCKED" => "VERSION_CONFLICT",
+        "DISPATCH_OUTCOME_UNKNOWN" | "execution_outcome_unknown" => "OUTCOME_UNKNOWN",
+        "HANDOFF_SOURCE_UNAVAILABLE" | "HANDOFF_INSTRUCTION_UNAVAILABLE" => "SOURCE_UNAVAILABLE",
         "OPERATION_CONFLICT" => "IDEMPOTENCY_CONFLICT",
         "RUN_CLOSED" | "BUS_REPLY_CLOSED" | "BUS_ALREADY_REPLIED" => "ALREADY_TERMINAL",
         "UNSUPPORTED_SCHEMA" | "MATTER_SCHEMA_UNSUPPORTED" => "UNSUPPORTED_VERSION",
         "WORKSPACE_AMBIGUOUS" => "AMBIGUOUS_SELECTOR",
-        "INVALID_CURSOR"
+        "USE_CANCEL"
+        | "USE_RUNTIME_HANDOFF"
+        | "HANDOFF_RUNTIME_UNCHANGED"
+        | "NO_CHANGE"
+        | "INVALID_ARGUMENTS"
+        | "INVALID_CURSOR"
         | "INVALID_WORKSPACE"
         | "WORKSPACE_REQUIRED"
         | "BUS_INVALID_REQUEST"
@@ -65,6 +88,9 @@ pub fn normalize(cause: &str) -> &str {
         "BUS_RATE_LIMITED" => "RATE_LIMITED",
         "BUS_NOT_RECIPIENT"
         | "HOST_OFFLINE"
+        | "MATTER_CANCEL_REQUIRES_USER"
+        | "CROSS_MATTER_FORBIDDEN"
+        | "MAIN_BOT_REVIEW_REQUIRED"
         | "LEASE_REQUIRED"
         | "BUS_MUTED"
         | "LEASE_HELD_BY_OTHER"
@@ -82,6 +108,7 @@ pub fn normalize(cause: &str) -> &str {
 pub fn failure(cause: &str) -> Value {
     let code = normalize(cause);
     let message = match code {
+        _ if cause == "MATTER_CLOSED" => "This matter is closed and cannot be updated.",
         _ if cause == "NO_ACTIVE_EXECUTION" => "No active execution exists for this matter.",
         _ if cause == "runtime_worker_permission_unverified" => {
             "The runtime could not verify worker permissions."
@@ -115,7 +142,9 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
                 .filter(|original| {
                     matches!(
                         *original,
-                        "NO_ACTIVE_EXECUTION" | "runtime_worker_permission_unverified"
+                        "NO_ACTIVE_EXECUTION"
+                            | "MATTER_CLOSED"
+                            | "runtime_worker_permission_unverified"
                     ) && normalize(original) == cause
                 })
                 .unwrap_or(cause);
@@ -151,6 +180,18 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
 fn control_preconditions_preserve_causes_and_exit_codes() {
     for (cause, code, exit) in [
         ("NO_ACTIVE_EXECUTION", "VERSION_CONFLICT", 3),
+        ("MATTER_CLOSED", "VERSION_CONFLICT", 3),
+        ("REVISION_CONFLICT", "VERSION_CONFLICT", 3),
+        ("RUN_CLOSED", "ALREADY_TERMINAL", 3),
+        ("ALREADY_TERMINAL", "ALREADY_TERMINAL", 3),
+        ("WORKTREE_FENCED", "WORKTREE_FENCED", 3),
+        ("HANDOFF_BLOCKED_ACTIVE_RUN", "VERSION_CONFLICT", 3),
+        ("HANDOFF_BLOCKED_WORKTREE_UNSETTLED", "VERSION_CONFLICT", 3),
+        ("HANDOFF_BLOCKED_UNKNOWN_OUTCOME", "VERSION_CONFLICT", 3),
+        ("DECISION_PENDING", "VERSION_CONFLICT", 3),
+        ("USE_CANCEL", "INVALID_INPUT", 2),
+        ("LEASE_HELD_BY_OTHER", "PERMISSION_DENIED", 4),
+        ("UNRECOGNIZED_CAUSE", "INTERNAL", 1),
         (
             "runtime_worker_permission_unverified",
             "PERMISSION_DENIED",

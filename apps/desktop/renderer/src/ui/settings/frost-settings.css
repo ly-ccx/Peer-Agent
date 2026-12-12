@@ -96,8 +96,8 @@
 .settings-content .general-bot-time .pa-dropdown-trigger { justify-content: center; height: 32px; min-height: 32px; padding: 0; gap: 0; background: transparent; border: 0; font-variant-numeric: tabular-nums; }
 .settings-content .general-bot-time .pa-dropdown-caret { display: none; }
 .settings-content .general-bot-time .pa-dropdown-value { flex: none; }
-.settings-content .general-bot-time:has(button:disabled) { opacity: .52; }
-.settings-content .general-bot-time button:disabled { opacity: 1; }
+.settings-content .general-bot-time:has(button:disabled) { background: transparent; }
+.settings-content .general-bot-time button:disabled { color: var(--graphite-soft); opacity: 1; }
 /* Off and on must both have a visible thumb on the snow surface. */
 :is(.settings-content, .bot-drawer-body) .peer-switch { width: 40px; height: 23px; min-height: 23px; padding: 3px; border-radius: var(--ui-radius-pill); border: 1px solid var(--chrome-hairline); background: var(--paper-sunken); }
 :is(.settings-content, .bot-drawer-body) .peer-switch-thumb { width: 15px; height: 15px; background: var(--graphite-soft); }

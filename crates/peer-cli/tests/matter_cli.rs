@@ -700,6 +700,51 @@ fn adr160_matter_control_distinguishes_previews_from_writes_under_another_lease(
 }
 
 #[test]
+fn terminal_matter_updates_report_state_conflicts_through_daemon() {
+    let (_dir, home, root) = workbench_repo();
+    let host = NativeProjectHost::new(&home, "test", None).unwrap();
+    let (workspace, _) = host.bind_workspace(&root, None).unwrap();
+    let ws = &workspace.workspace_id;
+    let service = MatterService::new(&home);
+    let delivered=service.matter_dispatch(ws,&json!({
+        "operationId":"dispatch-done","title":"Verify","goal":"Verify a report",
+        "doneMeans":["Report submitted"],"specBody":"Check the result.","workspaceMode":"read_only"
+    })).unwrap();
+    let id = &delivered["matterId"];
+    service.matter_submit(ws,&json!({"matterId":id,"operationId":"submit","runId":delivered["runId"],"shortSummary":"Verified","reportBody":"Passed."}),false).unwrap();
+    let current = service.matter_read(ws, &json!({"matterId":id})).unwrap();
+    service.matter_resolve(ws,&json!({"matterId":id,"operationId":"done","outcome":"done","expectedRevision":current["revision"],"summary":"Verified"})).unwrap();
+    host.close();
+    drop(host);
+    let _daemon = start_daemon(&home);
+    let run = |cmd: &str, body, exit| control(&home, &root, cmd, body, exit);
+    run(
+        "matter create --input -",
+        json!({"title":"Cancel","goal":"Stop","doneMeans":"Stopped"}),
+        0,
+    );
+    run(
+        "matter cancel #2 --expected-version 1 --input -",
+        json!({"reason":"Stop"}),
+        0,
+    );
+    for (selector, state) in [("#1", "done"), ("#2", "cancelled")] {
+        let shown = run(&format!("matter show {selector}"), Value::Null, 0);
+        let matter = &shown["data"]["matter"];
+        assert_eq!(matter["lifecycleState"], state, "{shown}");
+        let revision = &matter["revision"];
+        let error = run(
+            &format!("matter update {selector} --expected-version {revision} --input -"),
+            json!({"status":"in_progress"}),
+            3,
+        );
+        assert_eq!(error["code"], "VERSION_CONFLICT");
+        assert_eq!(error["details"]["causeCode"], "MATTER_CLOSED");
+        assert_eq!(error["retryable"], false);
+    }
+}
+
+#[test]
 fn adr160_control_plane_real_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("data");

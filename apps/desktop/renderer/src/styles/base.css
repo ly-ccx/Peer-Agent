@@ -3,6 +3,11 @@
     box-sizing: border-box;
   }
 
+  :is(input, textarea)::placeholder {
+    color: var(--graphite-soft);
+    opacity: 1;
+  }
+
   html,
   body,
   #root {

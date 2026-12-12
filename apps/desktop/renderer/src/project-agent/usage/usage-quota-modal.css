@@ -383,7 +383,7 @@
 
 .usage-quota-modal [data-tone="ok"] { --usage-tone: var(--state-success); }
 .usage-quota-modal [data-tone="warn"] { --usage-tone: var(--state-warning); }
-.usage-quota-modal [data-tone="danger"] { --usage-tone: var(--state-danger); }
+.usage-quota-modal [data-tone="danger"] { --usage-tone: var(--state-danger-text); }
 .usage-quota-modal [data-tone="muted"] { --usage-tone: var(--graphite-fade); }
 .usage-quota-modal :is([data-tone="ok"], [data-tone="warn"], [data-tone="danger"], [data-tone="muted"]) {
   --usage-tone-ink: color-mix(in srgb, var(--usage-tone) 65%, var(--graphite-base));

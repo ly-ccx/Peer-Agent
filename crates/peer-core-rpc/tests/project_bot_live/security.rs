@@ -39,7 +39,11 @@ async fn full_local_protects_files_and_redacts_every_model_post() {
     init_committed_task_repo(ws.as_path());
     let key = "aAKIA0123456789ABCDEF";
     let sk = "sk-test012345678901234567890123456789";
-    fs::write(ws.join("notes.txt"), format!("ALPHA42 {key} {sk}")).unwrap();
+    fs::write(
+        ws.join("notes.txt"),
+        format!("ALPHA42 {key} {sk} Bearer synthetic433 PASSWORD=fixture433\nend"),
+    )
+    .unwrap();
     let calls = [
         ("read_file", json!({"path":"~/.aws/credentials"})),
         ("read_file", json!({"path":"~/.ssh/id_rsa"})),
@@ -153,6 +157,37 @@ async fn full_local_protects_files_and_redacts_every_model_post() {
             }
         }
     }
+    let mut matched = 0;
+    for day in fs::read_dir(home.path().join("shell-artifacts")).unwrap() {
+        for entry in fs::read_dir(day.unwrap().path()).unwrap() {
+            let dir = entry.unwrap().path();
+            let metadata: Value =
+                serde_json::from_slice(&fs::read(dir.join("metadata.json")).unwrap()).unwrap();
+            if metadata["command"] != calls[9].1["command"] {
+                continue;
+            }
+            matched += 1;
+            for name in ["stdout.txt", "stderr.txt", "metadata.json"] {
+                let file = dir.join(name);
+                assert_eq!(
+                    fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                let text = fs::read_to_string(file).unwrap();
+                for secret in [&key[1..], sk, "synthetic433", "fixture433"] {
+                    assert!(!text.contains(secret), "{name}");
+                }
+                if name != "metadata.json" {
+                    assert_eq!(
+                        text,
+                        "ALPHA42 a[REDACTED_AWS_KEY] [REDACTED_API_KEY] Bearer [REDACTED_TOKEN] PASSWORD=[REDACTED]\nend"
+                    );
+                    assert_eq!(metadata["output"][name.trim_end_matches(".txt")], text);
+                }
+            }
+        }
+    }
+    assert_eq!(matched, 1);
     assert!(!ws.join("blocked.txt").exists());
     assert_eq!(
         fs::read_to_string(ws.join("doc.md")).unwrap(),

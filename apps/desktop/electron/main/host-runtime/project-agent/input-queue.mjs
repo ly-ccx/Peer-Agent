@@ -234,7 +234,7 @@ export function createInputQueue({
       mkdirSync(dirFor(workspaceId), { recursive: true });
       if (normalized.attachments) normalized.attachments = normalized.attachments.map(item => persistInputImageBlob(root(), workspaceId, item));
       const { resourceFeedback: _feedback, attachments: _attachments, ...base } = normalized;
-      appendFileSync(queueFile(workspaceId), `${JSON.stringify({ ...base, ...encodeResourceFeedbackTransport(normalized.resourceFeedback, normalized.attachments) })}\n`);
+      appendFileSync(queueFile(workspaceId), `${JSON.stringify({ ...base, ...encodeResourceFeedbackTransport(normalized.resourceFeedback, normalized.attachments) })}\n`, { mode: 0o600 });
       return normalized;
     });
   }

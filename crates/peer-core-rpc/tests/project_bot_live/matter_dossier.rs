@@ -716,6 +716,7 @@ fn tool_output(body: &Value, id: &str) -> Option<Value> {
             let args: Value = serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
             let matches = match id {
                 "open-direct-matter" => name == "create_matter",
+                "cleanup-433" => name == "matter_cancel",
                 "direct-proof" => name == "read_file",
                 "worker-write" => name == "write_file",
                 "dispatch-run-matter" | "item-381-start" => name == "dispatch_matter_run",
@@ -2621,3 +2622,7 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
         assert!(workspace.path().join("handoff-canary.txt").is_file());
     }
 }
+
+#[cfg(unix)]
+#[path = "delivered_cleanup.rs"]
+mod delivered_cleanup;

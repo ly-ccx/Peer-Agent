@@ -274,12 +274,10 @@
   color: var(--graphite-soft);
   font-size: var(--ui-font-meta, 12px);
   cursor: pointer;
-  opacity: 0.72;
-  transition: color var(--za-motion-fast), opacity var(--za-motion-fast);
+  transition: color var(--za-motion-fast);
 }
 .thinking-toggle:hover {
-  color: var(--graphite-soft);
-  opacity: 0.92;
+  color: var(--graphite-base);
 }
 .thinking-label {
   position: relative;

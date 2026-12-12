@@ -279,6 +279,40 @@ fn optional_history_token(value: Option<&str>) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+fn open_queue_for_append(file: &Path) -> Result<(fs::File, u64), ProjectError> {
+    let mut options = OpenOptions::new();
+    options.read(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let handle = options
+        .open(file)
+        .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
+    let metadata = handle
+        .metadata()
+        .map_err(|_| ProjectError::code("IO_ERROR"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Repair older queues before appending. Never chmod a link target.
+        let named = fs::symlink_metadata(file).map_err(|_| ProjectError::code("IO_ERROR"))?;
+        if !named.is_file()
+            || metadata.nlink() != 1
+            || (metadata.dev(), metadata.ino()) != (named.dev(), named.ino())
+        {
+            return Err(ProjectError::code("IO_ERROR"));
+        }
+        if metadata.mode() & 0o7777 != 0o600 {
+            handle
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| ProjectError::code("IO_ERROR"))?;
+        }
+    }
+    Ok((handle, metadata.len()))
+}
+
 impl InputQueue {
     pub fn new(data_home: impl AsRef<Path>) -> Self {
         Self::from_runtime_root(data_home.as_ref().join("project-runtime"))
@@ -544,16 +578,7 @@ impl InputQueue {
                 .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
             line.push('\n');
             lock.check_owned()?;
-            let mut handle = OpenOptions::new()
-                .read(true)
-                .create(true)
-                .append(true)
-                .open(&file)
-                .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
-            let bytes = handle
-                .metadata()
-                .map_err(|_| ProjectError::code("IO_ERROR"))?
-                .len();
+            let (mut handle, bytes) = open_queue_for_append(&file)?;
             if bytes.saturating_add(line.len() as u64) > MAX_QUEUE_BYTES {
                 return Err(ProjectError::code("INPUT_QUEUE_LIMIT"));
             }
@@ -1463,6 +1488,42 @@ mod tests {
         assert!(outcome.consumed.is_empty());
         assert!(outcome.pending_execution.is_empty());
         assert!(legacy.check_owned().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_queue_is_private_on_create_and_legacy_append() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempdir().unwrap();
+        let queue = InputQueue::new(home.path());
+        let file = queue.queue_file("ws").unwrap();
+        for input_id in ["first", "second"] {
+            if file.exists() {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            queue
+                .submit_input(&SubmitInputRequest {
+                    workspace_id: "ws",
+                    input_id,
+                    surface: "desktop",
+                    text: "Private",
+                    anchor_refs: vec![],
+                    quote_refs: vec![],
+                    task_refs: vec![],
+                    attachment_refs: vec![],
+                    attachments: vec![],
+                    answer_to: None,
+                    history_ref: None,
+                    history_snapshot_id: None,
+                    history_confirmed: None,
+                })
+                .unwrap();
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+                0o600
+            );
+        }
+        assert_eq!(queue.list("ws").unwrap().len(), 2);
     }
 
     #[test]
