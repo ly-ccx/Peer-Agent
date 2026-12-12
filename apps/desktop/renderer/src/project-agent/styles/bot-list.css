@@ -819,7 +819,7 @@
 
 .bot-column-resizer:hover::after,
 .bot-column-resizer[data-active='true']::after {
-  background: var(--azure-seal);
+  background: color-mix(in srgb, var(--graphite-base) 30%, transparent);
 }
 .bot-column-resizer:focus-visible::after {
   width: var(--ui-focus-width);

@@ -141,9 +141,16 @@ test('legacy Bot tabs map to the matching four-tab destination', () => {
 });
 
 test('宽窗口推开对话，窄窗口覆盖', () => {
-  assert.equal(drawerLayout(960), 'push');
-  assert.equal(drawerLayout(1200), 'push');
-  assert.equal(drawerLayout(959), 'cover');
+  for (const sidebar of [240, 360]) {
+    for (const viewport of [960, 1040]) {
+      assert.equal(drawerLayout(viewport, sidebar, 412), 'cover');
+      assert.equal(drawerLayout(viewport, sidebar), 'cover');
+    }
+    assert.equal(drawerLayout(1280, sidebar), 'push');
+  }
+  assert.equal(drawerLayout(960, 0), 'push');
+  assert.equal(drawerLayout(1280, 360, 461), 'cover');
+  assert.equal(drawerLayout(1280, 360, 460), 'push');
 });
 
 test('任务按需要你、进行中、排队、已完成分组', () => {

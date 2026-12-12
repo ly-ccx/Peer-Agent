@@ -2,18 +2,34 @@ const { contextBridge, ipcRenderer: electronIpcRenderer } = require('electron');
 
 const channelOverrides = new Map(/* generated from electron/ipc/channels.mjs */ []);
 const resolveChannel = (key) => channelOverrides.get(key) ?? key;
-const listenerChannels = new WeakMap();
+// Every exposed subscription wraps its callback, so even two registrations
+// of the same renderer function have independent lifetimes.
+const subscriptions = new Map();
 const ipcRenderer = Object.freeze({
   invoke: (key, ...args) => electronIpcRenderer.invoke(resolveChannel(key), ...args),
   send: (key, ...args) => electronIpcRenderer.send(resolveChannel(key), ...args),
   sendSync: (key, ...args) => electronIpcRenderer.sendSync(resolveChannel(key), ...args),
   on: (key, listener) => {
-    listenerChannels.set(listener, resolveChannel(key));
-    electronIpcRenderer.on(resolveChannel(key), listener);
+    const channel = resolveChannel(key);
+    let group = subscriptions.get(channel);
+    if (!group) {
+      const listeners = new Set();
+      // Match EventEmitter snapshot semantics during reentrant subscriptions.
+      const dispatch = (...args) => {
+        for (const receive of [...listeners]) receive(...args);
+      };
+      electronIpcRenderer.on(channel, dispatch);
+      group = { listeners, dispatch };
+      subscriptions.set(channel, group);
+    }
+    group.listeners.add(listener);
   },
   removeListener: (key, listener) => {
-    electronIpcRenderer.removeListener(listenerChannels.get(listener) ?? resolveChannel(key), listener);
-    listenerChannels.delete(listener);
+    const channel = resolveChannel(key);
+    const group = subscriptions.get(channel);
+    if (!group?.listeners.delete(listener) || group.listeners.size) return;
+    electronIpcRenderer.removeListener(channel, group.dispatch);
+    subscriptions.delete(channel);
   },
 });
 

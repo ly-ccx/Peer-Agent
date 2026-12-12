@@ -18,7 +18,7 @@ function installUsageFixture() {
   const holdTimeout = view === 'quota-timeout';
   const observedAt = new Date().toISOString();
   const reset = minutes => String(Math.floor(Date.now() / 1000 + minutes * 60));
-  const fixture = { calls: [], maxChannels: 0, activeChannels: 0, timers: [], hold: false };
+  const fixture = { workspaceReads: 0, calls: [], maxChannels: 0, activeChannels: 0, timers: [], hold: false };
   window.usageFixture = fixture;
   const clock = Date.now.bind(Date);
   let offset = 0;
@@ -144,6 +144,9 @@ function installUsageFixture() {
     workspaceId, profile: { workspaceId, displayName, kind, avatar: { kind: 'generated', shape, color, variant: 0, neck: 'none' } },
     state: { running: 0, needsYou: 0, unread: 0 }, activeSessions: [], preview, lastActiveAt: observedAt,
   }));
+  // contextBridge exposes stable methods. A fresh subscribe function on
+  // every property read would re-run useWorkspaceRead after each response.
+  const subscribe = () => () => {};
   window.peerAgent = new Proxy({
     initialSettings: settings,
     getBootstrap: async () => ({
@@ -158,7 +161,10 @@ function installUsageFixture() {
     projectAgentList: async () => ({ ok: true, items: bots }),
     projectAgentGlobalPreferencesGet: async () => ({ ok: true, visible: true, pinned: true, revision: 'fixture' }),
     projectAgentEnsureGlobal: async () => ({ ok: true }),
-    projectAgentWorkspaceRequest: async () => ({ ok: true, items: [], states: [] }),
+    projectAgentWorkspaceRequest: async () => {
+      fixture.workspaceReads++;
+      return { ok: true, items: [], states: [], snapshots: [] };
+    },
     projectAgentBotTeamsGet: async () => ({ ok: true, teams: [] }),
     updaterGetStatus: async () => ({
       currentVersion: '0.1.0-rc.52', availableVersion: '0.1.0-rc.53', channel: 'beta', preference: 'auto', enabled: true,
@@ -203,8 +209,8 @@ function installUsageFixture() {
   }, {
     get(target, key) {
       if (Reflect.has(target, key)) return Reflect.get(target, key);
-      if (['resourceEdits', 'resourcePresentation', 'interactiveResults'].includes(key)) return undefined;
-      if (typeof key === 'string' && key.startsWith('on')) return () => () => {};
+      if (['botBus', 'resourceEdits', 'resourcePresentation', 'interactiveResults'].includes(key)) return undefined;
+      if (typeof key === 'string' && key.startsWith('on')) return subscribe;
       return async () => ({ ok: false, items: [], conversations: [], workspaces: [] });
     },
   });
@@ -298,7 +304,7 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
   process.env.PEER_ELECTRON_SHOW_WINDOW = '0';
   process.env.CI = 'false';
   const { page, open } = await openCraftFixture(
-    t, "import './renderer/src/main.tsx';", installUsageFixture, { width: 1280, height: 800 },
+    t, "import './renderer/src/main.tsx';", installUsageFixture, { width: 1280, height: 800, focusable: false },
   );
   await page.setViewportSize({ width: 1280, height: 800 });
   const output = process.env.PEER_CRAFT_SCREENSHOTS;
@@ -575,6 +581,22 @@ test('Electron checks both Frost themes, quota interactions, footer geometry and
     assert.equal(scroll.overflow, 'visible');
     metrics[`${name}Scroll`] = scroll;
     await capture(`${name}-quota-with-opencode-9cards.png`);
+    // Seven channels plus one global snapshot. Switching the selected
+    // channel is a projection of the current read, never a new load.
+    const groups = await page.evaluate(() => window.usageFixture.calls.map(call => call.filters?.groupId ?? 'global'));
+    assert.equal(groups.length, 8);
+    assert.equal(new Set(groups).size, 8);
+    const directoryReads = await page.evaluate(() => window.usageFixture.workspaceReads);
+    assert.ok(directoryReads > 0 && directoryReads < 10);
+    await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'OpenCode Go' }));
+    await modal.locator('.quota-channel-card').filter({ hasText: 'OpenCode Go' }).waitFor();
+    await click(modal.locator('.usage-quota-nav-row').filter({ hasText: 'Codex' }));
+    await modal.locator('.quota-channel-card').filter({ hasText: 'Codex' }).waitFor();
+    await click(close);
+    await modal.waitFor({ state: 'detached' });
+    await page.waitForTimeout(250);
+    assert.equal((await page.evaluate(readIdle)).requests, groups.length);
+    assert.equal(await page.evaluate(() => window.usageFixture.workspaceReads), directoryReads);
   }
 
   await ready('quota-loading', 'dark');

@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { DecisionGate, DecisionGateRef, MatterAttention } from '@peer-agent/protocol';
+import { isImeKey } from '../../chat/state/compositionGuard';
 import { PeerIcon } from '../../ui/icons';
 import type { MatterTarget } from '../state/botNavigationState';
 import { useDecisionGate, validGateAnswer } from '../state/useDecisionGate';
@@ -42,6 +43,7 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
   const summary = gate.answers?.map(a => a.text ?? questions.find(q => q.questionId === a.questionId)
     ?.options.find(o => o.id === a.optionId)?.label).join(' · ');
   const locked = busy || conflict || error === 'loadFailed';
+  const canSubmit = !locked && count === questions.length;
   return <article className="decision-gate-card" data-surface={surface} data-status={status}
     data-gate-id={gate.gateId} aria-busy={busy}>
     <div className="decision-gate-header">
@@ -76,6 +78,12 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
           </div>
           {allowFreeText !== false && (free ? <>
             <textarea aria-label={prompt} rows={2} disabled={busy} value={answer.text}
+              onKeyDown={event => {
+                if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey
+                  || isImeKey(event.nativeEvent)) return;
+                event.preventDefault();
+                if (canSubmit && !event.repeat) void onSubmit();
+              }}
               onChange={e => onFreeText(questionId, e.currentTarget.value)} />
             {answer.text?.trim() && !validGateAnswer(answer) && <span role="alert">{t('projectAgent.gate.tooLong')}</span>}
             <button className="decision-gate-link" type="button" disabled={busy}
@@ -89,7 +97,7 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
         </div>;
       })}
       {(multi || draft.get(questions[0]?.questionId)?.text !== undefined) &&
-        <button type="button" className="decision-gate-submit" disabled={locked || count !== questions.length}
+        <button type="button" className="decision-gate-submit" disabled={!canSubmit}
           onClick={() => void onSubmit()}>{t(busy ? 'projectAgent.gate.sending' : 'projectAgent.gate.submit')}</button>}
     </>}
   </article>;

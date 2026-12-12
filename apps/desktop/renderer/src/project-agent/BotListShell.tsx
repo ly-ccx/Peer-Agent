@@ -1367,6 +1367,7 @@ export function BotListShell({
       }}/>}
       {opened && !pageOverride && !group && !visibleUtility && !split ? (
         <BotProfileDrawer
+          sidebarWidth={sidebarHidden ? 0 : list.width}
           key={opened.workspaceId}
           workspaceId={opened.workspaceId}
           profile={opened.profile}

@@ -12,12 +12,9 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
 import { readCoordinationDecision, readParentCoordinationWait, type ParentCoordinationWait } from '../coordination/coordinationProjection.ts';
 
-export const DRAWER_WIDTH = 380;
-export const DRAWER_PUSH_MIN_WIDTH = 960;
-
-/** 档案抽屉可拖拽宽度的上下限。
- *  下限保证设置/任务表单不被挤成两行；上限在 960 最小 push 窗口下仍给中间
- *  会话区留下可用宽度（960 - 520 = 440px），不把会话压没。 */
+// Matches the default --pa-drawer-width. A resized panel uses its stored width.
+export const DRAWER_WIDTH = 414;
+const MIN_CHAT_WIDTH = 460;
 export const DRAWER_MIN_WIDTH = 320;
 export const DRAWER_MAX_WIDTH = 520;
 
@@ -139,8 +136,8 @@ export function closedDrawer(): DrawerMemory {
   return { open: false, tab: 'general', sessionId: null };
 }
 
-export function drawerLayout(windowWidth: number): DrawerLayout {
-  return windowWidth >= DRAWER_PUSH_MIN_WIDTH ? 'push' : 'cover';
+export function drawerLayout(windowWidth: number, sidebarWidth: number, drawerWidth = DRAWER_WIDTH): DrawerLayout {
+  return windowWidth - sidebarWidth - drawerWidth >= MIN_CHAT_WIDTH ? 'push' : 'cover';
 }
 
 /** 档案列表里的时间：当天只显示时分，同年带月日，跨年再带年份。不展示原始 ISO。 */

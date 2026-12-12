@@ -23,6 +23,7 @@ const skippedByContentVisibility = (element: Element | null): boolean => {
 /** Geometry/reading only. Navigation memory is bounded and never persists conversation facts. */
 export function useConversationWindow(rows: readonly BotConversationViewRow[], highlightedId: string | null, highlightRequestId: number, followRequestId = 0,
   options: { identity: string; ready: boolean; hasOlder: boolean; detached?: boolean; historyRevision?: number; preserveMessageId?: string | null;
+    onLoadNewer?: () => Promise<void>;
     rememberReading?: (anchorId?: string) => void; canRememberReading?: () => boolean; onFollowLatest?: () => void; locateMessage: (id: string, pages: number, active: () => boolean) => Promise<boolean> }) {
   const initial = useRef(conversationReadingMemory.read(options.identity));
   const firstFrame = useRef(Boolean(initial.current?.viewportHeight));
@@ -463,6 +464,16 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     locateHighlighted(node);
   }, [highlightedId, highlightRequestId, keys, offsets, referenceStatus]);
 
+  const loadingNewer = useRef(false);
+  const continueReading = () => {
+    const node = scrollerRef.current;
+    const { ready, detached, onLoadNewer } = latest.current;
+    if (!ready || !detached || !onLoadNewer || loadingNewer.current || pendingRestore.current
+      || !gesture.current.active || gesture.current.direction !== 'down' || !isVisibleScroller(node)
+      || node.scrollHeight - node.scrollTop - node.clientHeight > 80) return;
+    loadingNewer.current = true;
+    void onLoadNewer().finally(() => { loadingNewer.current = false; });
+  };
   const userGesture = (direction: Direction) => {
     navigationEpoch.current++;
     referenceRequest.current++; setReferenceStatus('none');
@@ -470,7 +481,9 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
     cancelRestore(); gesture.current = { active: true, direction };
     clearTimeout(gestureTimer.current);
     gestureTimer.current = setTimeout(() => { gesture.current.active = false; }, 120);
-    if (direction !== 'down') { pinned.current = false; setFollowing(false); remember(); persist(); }
+    // Already at the end of a restored slice, a wheel produces no scroll event.
+    if (direction === 'down') continueReading();
+    else { pinned.current = false; setFollowing(false); remember(); persist(); }
   };
   return { scrollerRef, originRef, tailRef, view, visibleRows: rows.slice(view.start, view.end), rowBlockSize: (key: string) => heights.current.get(key) ?? 72, following, canScrollDown, followLatest, restoreStatus, restoreReading, referenceStatus, locateReference, navigationEpoch: navigationEpoch.current,
     onWheel: (event: React.WheelEvent<HTMLElement>) => { if (event.deltaY) userGesture(event.deltaY < 0 ? 'up' : 'down'); },
@@ -496,6 +509,7 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
         return;
       }
       if (pendingRestore.current) { updateTop(node.scrollTop); return; }
+      continueReading();
       const decision = resolveThreadFollowAfterScroll({ currentlyFollowing: pinned.current, atBottom: !latest.current.detached && node.scrollHeight - node.scrollTop - node.clientHeight < 80,
         userInitiated: gesture.current.active, direction: gesture.current.direction });
       pinned.current = decision.nextFollowing; setFollowing(decision.nextFollowing);
