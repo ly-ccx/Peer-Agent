@@ -573,6 +573,12 @@ async fn adr160_stop_abandon_restart_and_owner_reconciliation() {
             drop(registration);
         });
         started.await.unwrap();
+        assert_eq!(
+            sup.cleanup_worktree(ws, session, true, false)
+                .unwrap_err()
+                .code,
+            "worktree_cleanup_not_admitted"
+        );
         let result = sup
             .stop_worker(ws, &view, 1, "owner request", mode == "abandon")
             .unwrap();
@@ -669,6 +675,13 @@ async fn adr160_stop_abandon_restart_and_owner_reconciliation() {
             json!({"worktreeId":tree.binding.id,"expectedVersion":tree.binding.version,"previewId":v["previewId"],"force":true})
         };
         let before = preview();
+        assert_eq!(
+            host.cleanup_worktree(ws, session, true, false)
+                .unwrap_err()
+                .code,
+            "WORKTREE_FENCED"
+        );
+        assert!(path.is_dir());
         assert_eq!(
             host.clean_tree(ws, "owner", revision, &before, "blocked")
                 .unwrap_err()

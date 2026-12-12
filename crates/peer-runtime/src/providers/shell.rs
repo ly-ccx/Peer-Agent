@@ -498,6 +498,7 @@ impl ShellEffect {
         } else {
             true
         };
+        let streams = tokio::join!(out.finish(), err.finish());
         let mut outcome = match result {
             Ok(exit) if ended => EffectOutcome {
                 status: if exit.success() { "success" } else { "failed" },
@@ -542,7 +543,6 @@ impl ShellEffect {
         metadata["output"] = outcome.output.clone();
         metadata["managedProcessEnded"] = json!(ended);
         metadata["truncated"] = json!(out.artifact_truncated || err.artifact_truncated);
-        let streams = tokio::join!(out.finish(), err.finish());
         if streams.0.is_err()
             || streams.1.is_err()
             || artifacts.finish(&metadata).is_err()
@@ -646,8 +646,10 @@ const ARTIFACT_BYTES: usize = 2_000_000;
 
 struct CapturedStream {
     file: tokio::fs::File,
-    preview: Vec<u8>,
-    stored: usize,
+    // Credentials (including multiline keys) can straddle arbitrary pipe reads.
+    // Hold only the bounded artifact in memory until its writer reaches EOF.
+    bytes: Vec<u8>,
+    sealed: bool,
     artifact_truncated: bool,
 }
 
@@ -655,8 +657,8 @@ impl CapturedStream {
     fn new(file: std::fs::File) -> Self {
         Self {
             file: tokio::fs::File::from_std(file),
-            preview: Vec::new(),
-            stored: 0,
+            bytes: Vec::new(),
+            sealed: false,
             artifact_truncated: false,
         }
     }
@@ -671,36 +673,48 @@ impl CapturedStream {
             if count == 0 {
                 return Ok(());
             }
-            self.append(&chunk[..count]).await?;
+            self.append(&chunk[..count]);
         }
     }
 
-    async fn append(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
-        let preview = bytes
+    fn append(&mut self, bytes: &[u8]) {
+        let stored = bytes
             .len()
-            .min(PREVIEW_BYTES.saturating_sub(self.preview.len()));
-        self.preview.extend_from_slice(&bytes[..preview]);
-        let stored = bytes.len().min(ARTIFACT_BYTES.saturating_sub(self.stored));
-        if stored != 0 {
-            self.file
-                .write_all(&bytes[..stored])
-                .await
-                .map_err(|_| "shell_artifact_unavailable")?;
-            self.stored += stored;
-        }
+            .min(ARTIFACT_BYTES.saturating_sub(self.bytes.len()));
+        self.bytes.extend_from_slice(&bytes[..stored]);
         self.artifact_truncated |= stored < bytes.len();
-        Ok(())
+    }
+
+    fn redacted(&self) -> std::borrow::Cow<'_, [u8]> {
+        if self.sealed {
+            return std::borrow::Cow::Borrowed(&self.bytes);
+        }
+        let raw = String::from_utf8_lossy(&self.bytes);
+        let safe = peer_store::memory_markdown::redact_credential_text(&raw);
+        if safe == raw {
+            std::borrow::Cow::Borrowed(&self.bytes)
+        } else {
+            std::borrow::Cow::Owned(safe.into_bytes())
+        }
     }
 
     fn preview(&self) -> String {
-        String::from_utf8_lossy(&self.preview).into_owned()
+        let safe = self.redacted();
+        String::from_utf8_lossy(&safe[..safe.len().min(PREVIEW_BYTES)]).into_owned()
     }
 
     fn preview_truncated(&self) -> bool {
-        self.stored > self.preview.len() || self.artifact_truncated
+        self.bytes.len() > PREVIEW_BYTES || self.artifact_truncated
     }
 
     async fn finish(&mut self) -> std::io::Result<()> {
+        if let std::borrow::Cow::Owned(safe) = self.redacted() {
+            self.bytes = safe;
+        }
+        self.artifact_truncated |= self.bytes.len() > ARTIFACT_BYTES;
+        self.bytes.truncate(ARTIFACT_BYTES);
+        self.sealed = true;
+        self.file.write_all(&self.bytes).await?;
         if self.artifact_truncated {
             self.file.write_all(b"\n...[artifact truncated]\n").await?;
         }
@@ -784,6 +798,24 @@ pub(crate) fn restore_background_start_fields(
 mod tests {
     use super::*;
     use crate::effect_admission::AdmissionRequest;
+
+    #[tokio::test]
+    async fn stream_redacts_across_reads_and_before_preview_clipping() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut stream = CapturedStream::new(file.reopen().unwrap());
+        stream.append(&vec![b' '; PREVIEW_BYTES - 8]);
+        stream.append(b"AKIA0123");
+        stream.append(b"456789ABCDEF sk-test1234 Bear");
+        stream.append(b"er token123 PASSWORD=pass123\nkeep");
+        assert!(std::fs::read(file.path()).unwrap().is_empty());
+        assert!(!stream.preview().contains("AKIA"));
+        stream.finish().await.unwrap();
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        assert_eq!(
+            text.trim_start(),
+            "[REDACTED_AWS_KEY] [REDACTED_API_KEY] Bearer [REDACTED_TOKEN] PASSWORD=[REDACTED]\nkeep"
+        );
+    }
 
     #[test]
     fn shell_timeout_defaults_bounds_and_invalid_values_match_schema() {

@@ -93,7 +93,9 @@ for line in sys.stdin:
         branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
         assert re.fullmatch(r"PeerAgent/task/task-[0-9a-f]{16}", branch), branch
         assert read["latestRun"]["branch"] == branch
-        assert "worktreePath" not in read["activeRun"] and "worktreePath" not in read["latestRun"]
+        if "commit before submission" not in prompt or read["activeRun"] is not None:
+            assert "worktreePath" not in read["activeRun"]
+        assert "worktreePath" not in read["latestRun"]
         withheld = tool("workspace_read", path="fixture-credential.txt")
         assert withheld["isError"] and withheld["structuredContent"]["error"] == "POST_HOOK_BLOCKED", withheld
         assert withheld["structuredContent"]["evidenceRef"].startswith("tool-result://mcp-")
@@ -109,6 +111,11 @@ for line in sys.stdin:
             pathlib.Path("handoff-canary.txt").write_text("Item 381 verified authoritative specification\n")
             subprocess.run(["git", "diff", "--check"], check=True, stdout=subprocess.DEVNULL)
             report = f"Verified the Matter handoff and edited the managed checkout on {branch}."
+            if "commit before submission" in prompt:
+                subprocess.run(["git", "add", "handoff-canary.txt"], check=True)
+                subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.test",
+                                "-c", "commit.gpgsign=false", "commit", "-m", "Unmerged canary"],
+                               check=True, stdout=subprocess.DEVNULL)
             if "explicit scenario" in prompt:
                 invalid = tool("matter_submit", operation_id="fixture-invalid-submit",
                                short_summary="Invalid fixture", report_body="invalid\u0007body")

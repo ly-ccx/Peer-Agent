@@ -162,7 +162,7 @@
 
   .appearance-settings-row-value {
     @apply text-[10px];
-    color: var(--graphite-soft);
+    color: var(--graphite-base-hover);
     font-family: var(--font-mono);
   }
 
@@ -269,6 +269,7 @@
   width: 100%;
   appearance: none;
   background: transparent;
+  color: var(--graphite-base-hover);
   accent-color: var(--slider-fill);
 }
 

@@ -195,6 +195,7 @@
   --state-warn-soft: rgba(59, 111, 171, 0.10);
   /* 与 confirm 同 hue 区，靠 icon+文案区分 */
   --state-danger: #7A3E50;
+  --state-danger-text: var(--state-danger);
   --state-danger-soft: rgba(122, 62, 80, 0.10);
   --state-denied: #5C5A70;
   /* 运行中/信息指示：冷蓝（对齐 azure-seal，非 Tailwind blue-500） */
@@ -642,6 +643,7 @@
   --state-warn: #6B9FCB;
   --state-warn-soft: rgba(107, 159, 203, 0.14);
   --state-danger: #AA6E80;
+  --state-danger-text: #D493A7;
   --state-danger-soft: rgba(170, 110, 128, 0.14);
   --state-denied: #8C8AA0;
   --state-info: #5D9CBF;
@@ -816,6 +818,7 @@
   --state-success-soft: rgba(64, 160, 43, 0.12);
   --state-warn: #DF8E1D;      /* yellow */
   --state-warn-soft: rgba(223, 142, 29, 0.12);
+  --state-danger-text: var(--state-danger);
   --state-danger: #D20F39;    /* red */
   --state-danger-soft: rgba(210, 15, 57, 0.12);
   --state-denied: #6C6F85;
@@ -923,6 +926,7 @@
   --state-success-soft: rgba(166, 227, 161, 0.14);
   --state-warn: #F9E2AF;      /* yellow */
   --state-warn-soft: rgba(249, 226, 175, 0.14);
+  --state-danger-text: var(--state-danger);
   --state-danger: #F38BA8;    /* red */
   --state-danger-soft: rgba(243, 139, 168, 0.14);
   --state-denied: #6C7086;

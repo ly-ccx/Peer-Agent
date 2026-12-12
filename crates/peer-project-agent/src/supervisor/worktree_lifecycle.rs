@@ -161,7 +161,10 @@ impl SessionSupervisor {
             if self
                 .conversations
                 .read_conversation_execution(id)?
-                .is_some_and(|run| !run.permits_new_run() || run.unknown_usage)
+                // Missing provider token counts do not imply an outstanding write.
+                // permits_new_run requires a valid stopped execution, no pending
+                // tools, and committed accounting even when counts are unknown.
+                .is_some_and(|run| !run.permits_new_run())
             {
                 return Ok(true);
             }

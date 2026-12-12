@@ -39,7 +39,7 @@
 
 .quota-channel-card[data-tone='ok'] { --quota-tone: var(--state-success); }
 .quota-channel-card[data-tone='warn'] { --quota-tone: var(--state-warning); }
-.quota-channel-card[data-tone='danger'] { --quota-tone: var(--state-danger); }
+.quota-channel-card[data-tone='danger'] { --quota-tone: var(--state-danger-text); }
 .quota-channel-card[data-tone='muted'] { --quota-tone: var(--graphite-fade); }
 
 .quota-channel-top {
@@ -150,7 +150,7 @@
 }
 
 .quota-channel-metric strong[data-tone='warn'] { color: var(--state-warning); }
-.quota-channel-metric strong[data-tone='danger'] { color: var(--state-danger); }
+.quota-channel-metric strong[data-tone='danger'] { color: var(--state-danger-text); }
 
 .quota-channel-metric small {
   display: block;
@@ -209,7 +209,7 @@
   white-space: nowrap;
 }
 
-.quota-channel-sub-value[data-tone='danger'] { color: var(--state-danger); }
+.quota-channel-sub-value[data-tone='danger'] { color: var(--state-danger-text); }
 
 .quota-channel-sub-reset {
   color: var(--graphite-soft);

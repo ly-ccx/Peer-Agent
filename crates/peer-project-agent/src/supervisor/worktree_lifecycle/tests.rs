@@ -202,6 +202,10 @@ fn adr144_cleanup_gates_active_dirty_and_unknown_and_supports_explicit_discard()
     reviewed(&f, &mut plan);
     let worktree = tree(&plan["deliveryBinding"]).to_owned();
     fs::write(worktree.join("unsaved"), "retain").unwrap();
+    assert_eq!(
+        supervisor.cleanup_snapshot(&plan).unwrap()["decision"],
+        "requires_confirmation"
+    );
     assert_eq!(cleanup().unwrap_err().code, "worktree_cleanup_dirty");
     assert_eq!(fs::read(worktree.join("unsaved")).unwrap(), b"retain");
     fs::remove_file(worktree.join("unsaved")).unwrap();
