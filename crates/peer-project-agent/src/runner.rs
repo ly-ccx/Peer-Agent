@@ -5457,10 +5457,14 @@ impl ProjectAgentRunner {
                 }
                 // Never echo rejected credential payloads into assistant call replay.
                 let native_args = if result["status"] == "denied"
-                    && matches!(
+                    && (matches!(
                         cap_id.as_str(),
                         "local.file.write" | "local.file.edit" | "local.shell.exec"
-                    ) {
+                    ) || memory_secret_reason(&native_args).is_some()
+                        || peer_store::memory_markdown::redact_credential_text(&native_args)
+                            != native_args
+                        || tool_preview::redact_text(&native_args) != native_args)
+                {
                     "{}".to_owned()
                 } else {
                     native_args

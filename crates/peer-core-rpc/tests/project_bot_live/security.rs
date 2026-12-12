@@ -30,17 +30,22 @@ async fn submit(
 #[tokio::test]
 async fn full_local_protects_files_and_redacts_every_model_post() {
     let home = TempDir::new().unwrap();
-    let ws = TempDir::new().unwrap();
-    init_committed_task_repo(ws.path());
+    let root = TempDir::new().unwrap();
+    let ws = root
+        .path()
+        .join(".peer-agent/goal-plans/worktrees/plan-1/plan-1");
+    fs::create_dir_all(&ws).unwrap();
+    let ws = fs::canonicalize(ws).unwrap();
+    init_committed_task_repo(ws.as_path());
     let key = "aAKIA0123456789ABCDEF";
     let sk = "sk-test012345678901234567890123456789";
-    fs::write(ws.path().join("notes.txt"), format!("ALPHA42 {key} {sk}")).unwrap();
+    fs::write(ws.join("notes.txt"), format!("ALPHA42 {key} {sk}")).unwrap();
     let calls = [
         ("read_file", json!({"path":"~/.aws/credentials"})),
         ("read_file", json!({"path":"~/.ssh/id_rsa"})),
         ("bash", json!({"command":"cat ~/.aws/credentials"})),
         ("bash", json!({"command":"cat ~/.ssh/id_rsa"})),
-        ("read_file", json!({"path":"notes.txt"})),
+        ("read_file", json!({"path":ws.join("notes.txt")})),
         (
             "write_file",
             json!({"path":"blocked.txt","content":format!("{key} {sk}")}),
@@ -50,11 +55,15 @@ async fn full_local_protects_files_and_redacts_every_model_post() {
             json!({"path":"doc.md","content":"Bearer Scope\ncredentials"}),
         ),
         ("bash", json!({"command":"git status"})),
-        ("bash", json!({"command":"grep credentials doc.md"})),
+        (
+            "bash",
+            json!({"cwd":ws,"command":format!("grep credentials '{}/doc.md'", ws.display())}),
+        ),
         (
             "bash",
             json!({"command":"cat notes.txt; cat notes.txt >&2"}),
         ),
+        ("read_file", json!({"path":format!("~/.ssh/{key}")})),
     ];
     let responses = calls
         .iter()
@@ -69,7 +78,7 @@ async fn full_local_protects_files_and_redacts_every_model_post() {
     let created = client
         .call(
             "project.bot.create",
-            json!({"path":ws.path(),"name":"Security","startFamiliarize":false}),
+            json!({"path":ws,"name":"Security","startFamiliarize":false}),
         )
         .await;
     let scope = created["profile"]["workspaceId"].as_str().unwrap();
@@ -110,7 +119,7 @@ async fn full_local_protects_files_and_redacts_every_model_post() {
             .unwrap();
         let output: Value = serde_json::from_str(row["content"].as_str().unwrap()).unwrap();
         match i {
-            1..=4 | 6 => {
+            1..=4 | 6 | 11 => {
                 assert_eq!(output["deniedTool"], calls[i - 1].0, "{output}");
                 assert!(output["target"].is_string());
                 if i <= 4 {
@@ -144,9 +153,9 @@ async fn full_local_protects_files_and_redacts_every_model_post() {
             }
         }
     }
-    assert!(!ws.path().join("blocked.txt").exists());
+    assert!(!ws.join("blocked.txt").exists());
     assert_eq!(
-        fs::read_to_string(ws.path().join("doc.md")).unwrap(),
+        fs::read_to_string(ws.join("doc.md")).unwrap(),
         "Bearer Scope\ncredentials"
     );
     drop(requests);

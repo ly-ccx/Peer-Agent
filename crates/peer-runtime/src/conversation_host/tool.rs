@@ -134,7 +134,8 @@ impl Host<'_> {
             .as_ref()
             .map_or(&self.projection, |worker| &worker.projection);
         if let Some(capability) = projection.capability(&call.name)
-            && let Some(code) = super::tool_security::denial(capability, &call.arguments)
+            && let Some(code) =
+                super::tool_security::denial(capability, &call.arguments, &self.workspace)
         {
             let capability = capability.to_owned();
             let target = super::tool_security::target(&call.arguments, &self.workspace);

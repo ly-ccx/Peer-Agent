@@ -41,7 +41,7 @@ pub(super) fn reply_draft(text: &str) -> String {
     utf16_prefix(&text, INPUT_LIMIT).0.to_owned()
 }
 
-fn redact_text(text: &str) -> String {
+pub(super) fn redact_text(text: &str) -> String {
     static PEM: OnceLock<Regex> = OnceLock::new();
     static CREDENTIAL: OnceLock<Regex> = OnceLock::new();
     static BEARER: OnceLock<Regex> = OnceLock::new();
