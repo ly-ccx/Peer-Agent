@@ -279,7 +279,15 @@ mod tests {
             "~/.docker/config.json",
             "~/.kube/config",
             "~/.config/gh/hosts.yml",
+            ".git/config",
+            ".git/hooks/pre-commit",
+            ".git/credentials",
+            ".env",
             ".env.production",
+            ".ssh/config",
+            ".peer-agent/state.json",
+            "credentials.json",
+            "credentials.vault.json",
             "webhook-sources.json",
         ] {
             for cap in [
