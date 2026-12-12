@@ -141,7 +141,7 @@ export async function isolated(run) {
             : 'inherit',
         ],
       });
-    await run({
+    return await run({
       root,
       data,
       launch,

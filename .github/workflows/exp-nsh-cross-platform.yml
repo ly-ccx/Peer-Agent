@@ -13,58 +13,82 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: '0'
 jobs:
-  nsh-macos:
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: python3 lab/release.py
-      - run: |
-          export HOME="$(mktemp -d)"
-          export CFFIXED_USER_HOME="$HOME" PEER_AGENT_HOME="$HOME/data"
-          target/release/peer-nsh --smoke | tee "$HOME/smoke"
-          grep -F '"windowFocused":false,"windowVisible":false' "$HOME/smoke"
-          otool -L target/release/peer-nsh
-  nsh-windows:
-    runs-on: windows-latest
+  native:
+    name: nsh-${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos, os: macos-15 }
+          - { name: windows, os: windows-latest }
+          - { name: linux, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustup update stable && rustup default stable && rustup component add clippy
-      - run: cargo check --all-targets --locked
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: python lab/release.py
-      - run: objdump -p target/release/peer-nsh.exe | grep 'DLL Name'
-  nsh-linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          persist-credentials: false
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        if: runner.os == 'macOS'
+        with:
+          node-version: '24'
       - run: |
+          mkdir -p artifacts
+          python -m pip install pillow psutil
+          python lab/prepare.py
+          rustup update stable && rustup default stable && rustup component add clippy rustfmt
+          rustc -Vv
+          python lab/sbom_audit.py artifacts
+      - if: runner.os == 'Linux'
+        run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev xvfb xauth dbus-x11
+          sudo apt-get install -y libgtk-4-dev libpango1.0-dev libwebkitgtk-6.0-dev xvfb xauth dbus-x11 xdotool weston
           pkg-config --modversion gtk4 pango webkitgtk-6.0
-      - run: rustup update stable && rustup default stable && rustup component add clippy
-      - run: cargo check --all-targets --locked
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
-      - run: python3 lab/release.py
       - run: |
+          cargo fmt --all --check
+          cargo check --all-targets --locked
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --workspace --locked | tee artifacts/tests.txt
+          python lab/release.py
+      - if: runner.os == 'macOS'
+        run: |
+          for i in {1..10}; do
+            HOME="$(mktemp -d)" CFFIXED_USER_HOME="$(mktemp -d)" target/release/peer-nsh --smoke | tee -a artifacts/smoke.log
+          done
+          test "$(grep -cF '"windowFocused":false,"windowVisible":false' artifacts/smoke.log)" = 10
+          test "$(grep -cF 'Core reaped' artifacts/smoke.log)" = 10
+          node lab/stage0.mjs shots artifacts
+          python lab/contrast.py artifacts
+          node lab/stage0.mjs web artifacts
+          python lab/private_api.py artifacts
+          otool -L target/release/peer-nsh
+      - if: runner.os == 'Windows'
+        run: |
+          objdump -p target/release/peer-nsh.exe | grep 'DLL Name'
+          python -u lab/desktop_ci.py 2>&1 | tee artifacts/windows.log
+      - if: runner.os == 'Linux'
+        id: x11
+        run: |
           ldd target/release/peer-nsh
-          export HOME="$(mktemp -d)"
-          export PEER_AGENT_HOME="$HOME/data" GSK_RENDERER=cairo GTK_A11Y=none
-          timeout 45s xvfb-run -a dbus-run-session -- target/release/peer-nsh --smoke | tee "$HOME/smoke"
-          grep -F 'NSH root mounted, Core RPC ready' "$HOME/smoke"
-          grep -F 'NSH GTK quit action' "$HOME/smoke"
-          grep -F 'NSH GTK loop returned, Core reaped' "$HOME/smoke"
+          export GSK_RENDERER=cairo GTK_A11Y=none GTK_IM_MODULE=gtk-im-context-simple
+          export WEBKIT_DISABLE_DMABUF_RENDERER=1 LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=x11
+          timeout 300 xvfb-run -a -s '-screen 0 1600x1100x24' dbus-run-session -- python -u lab/desktop_ci.py 2>&1 | tee artifacts/linux.log
+      - if: always() && runner.os == 'Linux' && steps.x11.outcome != 'skipped'
+        run: |
+          export XDG_RUNTIME_DIR="$(mktemp -d)" WAYLAND_DISPLAY=wayland-401
+          export GSK_RENDERER=cairo GTK_A11Y=none GDK_BACKEND=wayland
+          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 --log="$PWD/artifacts/weston.log" &
+          weston_pid=$!
+          trap 'kill "$weston_pid" 2>/dev/null || true' EXIT
+          for i in {1..50}; do test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && break; sleep .1; done
+          test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+          timeout 60 dbus-run-session -- python -u lab/desktop_ci.py 2>&1 | tee artifacts/wayland.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage0-${{ matrix.name }}
+          path: apps/desktop-nsh/artifacts/
+          if-no-files-found: error

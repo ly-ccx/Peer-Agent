@@ -7,13 +7,14 @@
 在本目录使用 Rust 1.97+。Linux 需要 GTK 4.14+、Pango、WebKitGTK 6.0、Xvfb 和 D-Bus。Windows 使用 x64 MSVC。macOS 需要 Command Line Tools 和图形会话。
 
 ```sh
+python3 lab/prepare.py
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --release --locked
 ```
 
-`--smoke` 自启同一程序的 `--mock-core` 子进程。仅用于 CI，校验模拟 RPC、清单和渲染树。macOS 禁止激活且检查窗口隐藏。Linux 在 Xvfb 内测量实际布局后退出。Windows 工作流只跑编译、链接和测试，管道测试使用本地临时管道。实验应用不带生产安装器。
+`--smoke` 自启同一程序的 `--mock-core` 子进程。仅用于 CI，校验模拟 RPC、清单和渲染树。macOS 禁止激活且检查窗口隐藏。Linux 在 Xvfb 内测量实际布局后退出。Windows 和 Linux 的 --lab 仅在 CI 专用桌面通过标准输入驱动，采集真实窗口、输入控件和网页导航日志。实验应用不带生产安装器。
 
 ## macOS 真包离屏复验
 
@@ -36,9 +37,31 @@ done
 LAB_PATCH="$O/review.diff" node lab/bench.mjs "$UI" "$ELECTRON_APP" "$O/bench.json" 3
 ```
 
-- demo 使用 stdio。stage 和正式对照使用当前进程启动并核验 PID 的 daemon，初始化令牌只在内存中传递。UI 与后台队列有界，空闲仅保留 30 秒协议心跳。断线后最多两次重新握手，不重放变更请求。单窗口、单活动会话。实验输入命令只投递到本程序的隐藏窗口。
+- demo 使用 stdio。stage 和正式对照使用当前进程启动并核验 PID 的 daemon，初始化令牌只在内存中传递。UI 与后台队列有界，后台每 100 ms 检查请求截止时间，每 30 秒独立心跳。断线后最多两次重新握手，不重放变更请求。单窗口、单活动会话。实验输入命令只投递到本程序的隐藏窗口。
 - lab/fixture 是独立样本准备工具，使用仓库的项目库创建隔离工作树，提交真实变更，将测试任务置为完成，执行确定性复验，再预置接受状态。另经 MatterService 生成规格及报告。合回、冲突、卡片处理、拍板和报告回读都由签名包 Core 执行。多文件补丁来自同一工作树的 git diff，由驱动传入。此样本不证明 Matter 的 diff.json 或真实模型生成完整链路。
 - 门协议按题接收 optionId 或 text，多项选择表示为多个独立问题。race 模拟同一版本的另一次提交。额度数字、活动图和重试状态为离线样本。设置列表取自清单，参数为本地预览。历史试验使用 10,000 条合成消息，先显示后 5,000 条，再插入前半段。锚点保存消息序号与行内偏移。
-- Canvas 单独用 --no-web 将 Root capabilities 设为空对象，只运行预编译模板。默认仅授予内联 WebView，hosts 为空，使用固定 CSP 和关闭导航的模板。禁止借此承载不可信 HTML 或任意脚本。XPC 的 PID 通过实验专用 WebKit 诊断选择器读取，发版前须移除。系统 WebKit 和 GTK 不随包分发。
+- Canvas 单独用 --no-web 将 Root capabilities 设为空对象，只运行预编译模板。默认仅授予内联 WebView，hosts 为空，每次生成独立随机 CSP nonce，使用非持久化存储。禁止借此承载不可信 HTML 或任意脚本。公开 ps 子进程统计不包含 launchd 管理的 WebKit XPC 服务，不能据此断言其内存已释放。系统 WebKit 和 GTK 不随包分发。
 - bench 对同一快照交替运行。Electron 保留外层 macOS 沙箱，仅在临时回环 inspector 实验中关闭 Chromium 内层沙箱。禁止在个人环境复用这些参数。Electron 冷启和用量窗口使用真实产品，压力数据使用 renderer-control.js 的 DOM、文本补丁和隔离 iframe。它们与原生控件的工作量不同。空白组静置 5 秒，随后以进程 CPU 累计时间差测 10 秒。RSS 包含共享页。
 - 子项目 Cargo.lock 固定三端解析。syntax/ 仅提供 nsh-base 使用的单个加载接口，内含自写 Rust 子集和纯文本。默认语法包和主题资产不进入候选。THIRD_PARTY_NOTICES.md 随实验包复制。签名 Core 的准确 SBOM、操作系统库及最终安装包仍须单独复核。
+
+
+## Stage 0 复验
+
+先执行上方构建步骤。Python 3.11+ 生成三端 SBOM，截图审计需要 Pillow。
+`lab/prepare.py` 校验并展开 NSH 归档，补丁和语法边界见
+[上游提案](docs/UPSTREAM_NSH_SYNTAX_RFC.md)。审核归属变化后更新
+`lab/attributions.json`，再给 SBOM 命令加 `--write` 更新清单。CI 只校验。
+
+```sh
+python3 lab/sbom_audit.py "$O"
+node lab/stage0.mjs shots "$O"
+python3 lab/contrast.py "$O"
+node lab/stage0.mjs web "$O"
+python3 lab/private_api.py "$O"
+node lab/stage0.mjs chaos "$O" "$CORE"
+node lab/stage0.mjs latency "$O" "$CORE"
+```
+
+最后两项使用真 Core 临时副本。其他交互使用自启模拟子进程。冷启统计按单调时钟记录到达驱动的事件，
+最后一帧指隐藏视图完成离屏绘制。混载先绘制五文件补丁和用量浮层。锚点等待包含真实滚动高度和偏移，
+避免旧布局的逻辑序号提前结束测量。退出时只检查本轮记录的自启进程。
