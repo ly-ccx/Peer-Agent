@@ -27,13 +27,23 @@ struct Choice {
     recommended: bool,
 }
 
-fn safe(s: &str) -> bool {
-    !s.chars().any(char::is_control)
-        && crate::memory_secret_reason(s).is_none()
+fn credential_free(s: &str) -> bool {
+    crate::memory_secret_reason(s).is_none()
         && peer_store::memory_markdown::redact_credential_text(s) == s
 }
+
+fn safe_single_line(s: &str) -> bool {
+    !s.chars().any(char::is_control) && credential_free(s)
+}
+
+fn safe_multiline(s: &str) -> bool {
+    !s.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        && credential_free(s)
+}
+
 fn valid_id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && s.trim() == s && safe(s)
+    !s.is_empty() && s.len() <= 128 && s.trim() == s && safe_single_line(s)
 }
 fn questions(p: &Value) -> MatterStoreResult<Value> {
     let mut list: Vec<Question> =
@@ -42,14 +52,14 @@ fn questions(p: &Value) -> MatterStoreResult<Value> {
     if !(1..=8).contains(&list.len())
         || !p["contextMd"]
             .as_str()
-            .is_some_and(|s| s.len() <= 4096 && safe(s))
+            .is_some_and(|s| s.len() <= 4096 && safe_multiline(s))
     {
         return Err(MatterStoreError::Invalid);
     }
     for q in &mut list {
         if !valid_id(&q.question_id)
             || !keys.insert(q.question_id.clone())
-            || !safe(&q.prompt)
+            || !safe_single_line(&q.prompt)
             || !(1..=140).contains(&q.prompt.trim().chars().count())
             || !(2..=4).contains(&q.options.len())
             || q.options.iter().filter(|o| o.recommended).count() != 1
@@ -63,7 +73,7 @@ fn questions(p: &Value) -> MatterStoreResult<Value> {
             if o.label.len() > 2048
                 || !valid_id(&o.id)
                 || !ids.insert(o.id.clone())
-                || !safe(&o.label)
+                || !safe_single_line(&o.label)
                 || o.label.trim().is_empty()
                 || !labels.insert(
                     o.label
@@ -105,7 +115,10 @@ fn answer_summary(gate: &Value, answers: &Value) -> MatterStoreResult<String> {
                 .map(|o| o.label.as_str())
                 .ok_or(MatterStoreError::Invalid)?,
             (None, Some(Value::String(s)))
-                if q.allow_free_text && safe(s) && !s.trim().is_empty() && s.len() <= 2048 =>
+                if q.allow_free_text
+                    && s.len() <= 2048
+                    && !s.trim().is_empty()
+                    && safe_multiline(s) =>
             {
                 s.trim()
             }
@@ -493,15 +506,37 @@ mod tests {
         let q = questions(&p).unwrap();
         assert_eq!(q[0]["allowFreeText"], true);
         assert_eq!(q[0]["prompt"], "Which version?");
+        p["contextMd"] = json!("**Release**\n\n- Stable\r\n\t- Preview");
+        assert_eq!(questions(&p).unwrap(), q);
+        p["questions"] = q;
+        let text = "Start with a pilot.\nReview tomorrow.";
+        assert_eq!(
+            answer_summary(&p, &json!([{"questionId":"q","text":text}])).unwrap(),
+            format!("Which version? {text}")
+        );
+        for invalid in [
+            "a\u{0001}b",
+            "a\u{001b}[31mb",
+            "a\u{0000}b",
+            "Notes\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz",
+        ] {
+            let mut bad = p.clone();
+            bad["contextMd"] = json!(invalid);
+            assert!(questions(&bad).is_err());
+            assert!(answer_summary(&p, &json!([{"questionId":"q","text":invalid}])).is_err());
+        }
         for (path, v) in [
             ("/questions", json!([])),
-            ("/questions", json!([q[0], q[0]])),
+            ("/questions", json!([p["questions"][0], p["questions"][0]])),
+            ("/questions/0/questionId", json!("q\n1")),
+            ("/questions/0/prompt", json!("Which\nversion?")),
+            ("/questions/0/options/0/id", json!("a\n1")),
+            ("/questions/0/options/0/label", json!("Stable\nrelease")),
             ("/questions/0/prompt", json!("界".repeat(141))),
             ("/questions/0/prompt", json!(" ")),
             ("/questions/0/options/1/id", json!("a")),
             ("/questions/0/options/1/label", json!(" stable ")),
             ("/questions/0/options/0/recommended", json!(false)),
-            ("/contextMd", json!("a\u{0001}b")),
             ("/contextMd", json!("x".repeat(4097))),
             (
                 "/contextMd",
@@ -512,7 +547,6 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = v;
             assert!(questions(&bad).is_err(), "{path}");
         }
-        p["questions"] = q;
         for a in [
             json!([]),
             json!([{"questionId":"q","text":" "}]),
