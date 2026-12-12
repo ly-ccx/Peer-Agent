@@ -119,7 +119,7 @@ export async function openReplyDetails(page, message) {
   // A new reply can take over as latest while the previous action bar fades.
   await page.waitForFunction(node => {
     const running = node.closest('.bot-reply-context')?.dataset.running === 'true';
-    const expected = running ? '1' : node.dataset.latest === 'true' ? '0.78' : '0';
+    const expected = running || node.dataset.latest === 'true' ? '1' : '0';
     return node.isConnected && getComputedStyle(node).opacity === expected;
   }, await (completed ? bar : button).elementHandle());
   // A pushed drawer's body can disappear before its width transition finishes.

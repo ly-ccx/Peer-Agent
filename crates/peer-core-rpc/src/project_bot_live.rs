@@ -1666,10 +1666,14 @@ async fn decide_approval_legacy(
     {
         return Ok(ok_fail("INVALID_INPUT"));
     }
+    // Direct cards send "denied" on reject/cancel. It must never grant approval.
     if direct
-        && params
-            .get("duration")
-            .is_some_and(|value| value != "once" && value != "task")
+        && params.get("duration").is_some_and(|value| {
+            !value.is_null()
+                && value != "once"
+                && value != "task"
+                && (value != "denied" || decision == "approved")
+        })
     {
         return Ok(ok_fail("INVALID_APPROVAL_DURATION"));
     }

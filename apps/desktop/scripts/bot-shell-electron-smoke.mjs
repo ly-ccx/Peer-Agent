@@ -334,10 +334,14 @@ let isolatedMain = readFileSync(main, 'utf8');
 // native capture geometry equal to that viewport in the isolated CI window;
 // the production window and the strict native-size assertion stay unchanged.
 const oversizedCiWindow = process.platform === 'darwin' && (process.env.CI === 'true' || workPanelAudit);
-if (oversizedCiWindow) {
+if (oversizedCiWindow || assertHidden) {
   const windowSeam = 'const mainWindow = new BrowserWindow({';
   assert.equal(isolatedMain.split(windowSeam).length, 2, 'exact production main window assembly seam required');
-  isolatedMain = isolatedMain.replace(windowSeam, `${windowSeam}\n    enableLargerThanScreen: true,`);
+  const windowOptions = [
+    ...(oversizedCiWindow ? ['enableLargerThanScreen: true,'] : []),
+    ...(assertHidden ? ['focusable: false,'] : []),
+  ];
+  isolatedMain = isolatedMain.replace(windowSeam, `${windowSeam}\n    ${windowOptions.join('\n    ')}`);
 }
 // Hidden Linux windows under Xvfb can receive compositor frames at 1 Hz
 // despite backgroundThrottling=false. Render L2 offscreen so the real wheel,
@@ -894,7 +898,7 @@ const fullSuites = [
     assert.equal(await located.evaluate(node => getComputedStyle(node).outlineStyle), 'none');
     assert.equal(await located.evaluate(node => getComputedStyle(node).borderTopWidth), '0px');
     assert.equal(await located.evaluate(node => getComputedStyle(node).boxShadow), 'none');
-    await located.screenshot({ path: path.join(root, 'message-located-no-frame.png') });
+    await located.screenshot({ path: path.join(root, 'message-located-no-frame.png'), animations: 'disabled' });
     await page.locator('#bot-msg-rc-message-9500.is-anchored').waitFor({ state: 'detached' });
     await tracePaging('quoted old message located inside viewport with temporary fill and no outline');
     await page.getByRole('button', { name: '回到最新消息', exact: true }).click();

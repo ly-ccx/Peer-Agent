@@ -102,18 +102,24 @@ test('BotListShell preserves the reading stage, composer controls and drawer foc
     const before = await check();
     assert.equal(before.sidebar, sidebar);
     const identity = page.locator('.bot-main-identity').first();
-    await identity.evaluate(b => b.click());
-    const modal = page.locator('.bot-drawer-panel[aria-modal=true]');
-    await modal.waitFor();
-    await page.waitForFunction(() => document.activeElement.closest('.bot-drawer-panel'));
-    assert.equal((await check()).stage, before.stage);
-    if (width === 1040) await page.keyboard.press('Escape');
-    else await page.mouse.click(100, 200);
-    await modal.waitFor({ state: 'detached' });
-    await page.waitForFunction(() => document.activeElement.matches('.bot-main-identity'));
+    const panel = page.locator('[data-drawer-cover="true"] .bot-drawer-panel');
+    for (const dismissal of ['Escape', 'outside']) {
+      await identity.click();
+      await panel.waitFor();
+      await page.waitForFunction(() => document.activeElement.closest('.bot-drawer-panel'));
+      assert.equal(await page.locator('[role="dialog"], [aria-modal="true"]').count(), 0);
+      assert.equal((await check()).stage, before.stage);
+      assert.ok(await panel.evaluate(node => node.getBoundingClientRect().bottom
+        <= document.querySelector('.bot-composer').getBoundingClientRect().top));
+      if (dismissal === 'Escape') await page.keyboard.press('Escape');
+      else await page.mouse.click(sidebar === 240 ? 100 : sidebar + 50, 200);
+      await panel.waitFor({ state: 'detached' });
+      await page.waitForFunction(() => document.activeElement.matches('.bot-main-identity'));
+    }
   }
+  const chrome = await page.evaluate(() => innerWidth - document.querySelector('.bot-main-thread').getBoundingClientRect().width);
   for (const stage of [360, 380, 400, 420, 440]) {
-    await resize(360 + stage + 12);
+    await resize(Math.round(stage + chrome));
     assert.equal((await check()).stage, stage);
   }
   await resize(1280);

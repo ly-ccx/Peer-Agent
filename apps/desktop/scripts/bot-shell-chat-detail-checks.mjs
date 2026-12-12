@@ -97,7 +97,7 @@ export async function checkBotChatDetails({ page, app, until, report, captureDir
     await composer.focus(); await page.mouse.move(1, 1);
     const button = firstReply.getByRole('button', { name: '回复详情', exact: true });
     const bar = firstReply.locator('.bot-message-actions');
-    const idleOpacity = await bar.getAttribute('data-latest') === 'true' ? '0.78' : '0';
+    const idleOpacity = await bar.getAttribute('data-latest') === 'true' ? '1' : '0';
     await page.waitForFunction(({ node, expected }) => getComputedStyle(node).opacity === expected,
       { node: await bar.elementHandle(), expected: idleOpacity });
     assert.equal(await firstReply.getByRole('button', { name: '引用回复', exact: true }).count(), 1);
