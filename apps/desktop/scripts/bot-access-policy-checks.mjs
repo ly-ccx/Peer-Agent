@@ -62,7 +62,7 @@ export async function checkBotAccessPolicy({ page, until, report, captureDirecto
   // Process viewing deliberately has no composer or inherited access control.
   // Verify inheritance through its real host facts, and the view through its DOM.
   const assertReadOnlyScene = async () => {
-    await scene.locator('.chat-surface--process').waitFor({ state: 'visible' });
+    await scene.locator('.chat-surface-shell > .chat-surface--readonly > .chat-thread').waitFor({ state: 'visible' });
     assert.equal(await scene.locator('.chat-composer').count(), 0);
     assert.equal(await scene.locator('.composer-access-dropdown').count(), 0);
     assert.equal(await scene.locator('.conversation-access-inherited').count(), 0);

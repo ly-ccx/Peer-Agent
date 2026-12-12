@@ -28,7 +28,7 @@ import { checkBotCoordination } from './bot-coordination-checks.mjs';
 import { checkBotTaskWorkspace } from './bot-task-workspace-checks.mjs';
 import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
-import { openBotListSearch, scrollToBotMessage, selectBotByName } from './bot-reply-details-checks.mjs';
+import { openBotListSearch, scrollToBotMessage, selectBotByName, wheelBotConversation } from './bot-reply-details-checks.mjs';
 import { auditReplyTrace, replyTraceHistory } from './bot-reply-trace-checks.mjs';
 import { checkBotMessageLayout } from './bot-message-layout-checks.mjs';
 import { botReplyWidthHistory, checkBotReplyWidths } from './bot-reply-width-checks.mjs';
@@ -862,7 +862,9 @@ const fullSuites = [
   { id: 'archive-paging', run: async () => {
     if (!inspectNativeWindow) await page.bringToFront();
     await selectBotByName(page, path.basename(archiveBot.path));
-    await page.locator('.bot-thread').evaluate(node => { node.scrollTop = 0; });
+    // Wait for the archive's first page. Only a user gesture releases follow-latest.
+    await page.locator('.bot-thread[aria-busy="false"] #bot-msg-rc-message-9999').waitFor();
+    await wheelBotConversation(page, -30000);
     await scrollToBotMessage(page, page.locator('#bot-msg-rc-message-9900'));
     await page.locator('#bot-msg-rc-message-9900').waitFor();
     await page.locator('.bot-thread[aria-busy="false"]').waitFor();

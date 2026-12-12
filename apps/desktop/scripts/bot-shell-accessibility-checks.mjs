@@ -379,7 +379,9 @@ async function checkBotModels({ page, until, report, captureDirectory, effortCom
     routing: await window.peerAgent.modelRoutingGet(),
     providers: await window.peerAgent.llmListProviders(),
   }));
-  const globalBefore = await globalConfig();
+  // Opening Brain starts runtime discovery. Compare complete catalogues, including
+  // probe metadata, once the cold probe has finished publishing its results.
+  const globalBefore = await until(globalConfig, view => !view.routing.runtimes?.some(runtime => runtime.probing));
   const otherId = await page.evaluate(async workspaceId => (await window.peerAgent.projectAgentList()).items
     .find(item => item.workspaceId !== workspaceId).workspaceId, workspaceId);
   const otherBefore = await getBot(otherId);

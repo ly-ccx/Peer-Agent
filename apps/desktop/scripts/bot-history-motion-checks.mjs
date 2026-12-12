@@ -4,6 +4,8 @@ import { BOT_DETAIL_SURFACE, BOT_DETAIL_CLOSE } from './bot-detail-surface-selec
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { createConversationStore } from '@peer-agent/conversation-store';
 import { disclosureHeightSnapped } from './disclosure-height-sample.mjs';
 import { installMotionCapture } from './motion-capture.mjs';
@@ -47,6 +49,45 @@ export function instrumentHistoryReads(source) {
     if (rcHistoryMode === 'empty') return { ok: true, history: [], goals: [] };`);
 }
 
+// Item #342 removed the global settings tab. Exercise the retained production
+// HistorySheet in isolation, with the same preload, stores and Core RPCs.
+async function historyFixture(page, workspaceId) {
+  const { build } = createRequire(createRequire(import.meta.url).resolve('vite'))('esbuild');
+  const result = await build({
+    stdin: { resolveDir: fileURLToPath(new URL('../renderer/src/', import.meta.url)), loader: 'tsx', contents: `
+      import { createRoot } from 'react-dom/client';
+      import { createI18n } from '@peer-agent/i18n';
+      import { HistorySheet } from './project-agent/HistorySheet';
+      const element = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(element);
+      const opener = document.querySelector('.bot-settings-button');
+      const close = () => { root.unmount(); element.remove(); };
+      root.render(<HistorySheet open unscoped i18n={createI18n('zh-CN')} bots={window.rcHistoryChoices}
+        restoreFocusRef={{current: opener}} onClose={close} onContinued={close} />);
+    ` },
+    write: false, bundle: true, format: 'iife', jsx: 'automatic', minify: true,
+    loader: { '.css': 'empty', '.png': 'dataurl', '.svg': 'dataurl' },
+    plugins: [{ name: 'vite-raw', setup(builder) {
+      builder.onResolve({ filter: /\?raw$/ }, args => ({ path: path.resolve(args.resolveDir, args.path.slice(0, -4)), namespace: 'raw' }));
+      builder.onLoad({ filter: /.*/, namespace: 'raw' }, args => ({ contents: readFileSync(args.path, 'utf8'), loader: 'text' }));
+    } }],
+    define: { 'process.env.NODE_ENV': '"production"' },
+  });
+  const code = result.outputFiles[0].text;
+  return async () => {
+    const hasTarget = await page.evaluate(async workspaceId => {
+      const { items } = await window.peerAgent.projectAgentList();
+      window.rcHistoryChoices = items.filter(item => item.profile.kind !== 'global').map(item => ({
+        workspaceId: item.workspaceId, displayName: item.profile.displayName || item.path.split('/').at(-1),
+      }));
+      return window.rcHistoryChoices.some(item => item.workspaceId === workspaceId && item.displayName === 'project-000');
+    }, workspaceId);
+    assert.equal(hasTarget, true);
+    await page.locator('.bot-settings-button').focus();
+    await page.evaluate(code);
+  };
+}
+
 export async function checkBotHistoryMotion({ page, until, report, captureDirectory, commandFile, fixtureRows, workspaceId, home }) {
   const checks = report.historyMotion = [];
   await page.emulateMedia({ reducedMotion: 'no-preference' });
@@ -58,15 +99,19 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
     // The fixture observes the command before the next genuine UI read.
     await until(() => page.evaluate(() => window.peerAgent.projectAgentListHistory({ unscoped: true })), result => mode === 'unavailable' ? !result.ok : mode === 'empty' ? result.history?.length === 0 : result.history?.length === 48);
   };
+  await page.locator('.bot-settings-button').click();
+  await page.locator('.settings-nav').waitFor();
+  assert.equal(await page.locator('.settings-nav').getByRole('button', { name: '已归档与历史', exact: true }).count(), 0);
+  await page.locator('.settings-nav-header button').click();
+  await page.locator('.app-settings-page').waitFor({ state: 'detached' });
+  const mountHistory = await historyFixture(page, workspaceId);
   const openHistory = async () => {
-    await page.locator('.bot-settings-button').click();
-    await page.locator('.settings-nav').getByRole('button', { name: '已归档与历史', exact: true }).click();
-    await page.getByRole('tab', { name: '历史对话（未归属）', exact: true }).click();
+    await mountHistory();
     await page.locator('.bot-history-sheet').waitFor();
     await until(() => page.locator('.bot-history-sheet').evaluate(node => node.getAnimations().filter(animation => animation.playState === 'running').length), count => count === 0);
   };
   const closeHistory = async () => {
-    await page.locator('.settings-nav-header button').click();
+    await page.locator('.bot-history-sheet .bot-sheet-close').click();
     await page.locator('.bot-history-sheet').waitFor({ state: 'detached' });
   };
   refreshHistoryFixtureDates({ home, rows: fixtureRows });
@@ -77,9 +122,9 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
   assert.deepEqual(await sheet.locator('.bot-history-group h3').allTextContents(), ['今天', '昨天', '最近 7 天', '更早']);
   assert.equal(await sheet.locator('.bot-sheet-choice').count(), 0);
   assert.equal(await sheet.locator('.bot-history-row').first().evaluate(node => getComputedStyle(node).borderWidth), '0px');
-  const headerTop = await page.locator('.settings-archives .frost-page-heading').evaluate(node => node.getBoundingClientRect().top);
+  const headerTop = await page.locator('.bot-history-sheet .bot-sheet-head').evaluate(node => node.getBoundingClientRect().top);
   await sheet.locator('.bot-history-results').evaluate(node => { node.scrollTop = 700; });
-  assert.equal(await page.locator('.settings-archives .frost-page-heading').evaluate(node => node.getBoundingClientRect().top), headerTop);
+  assert.equal(await page.locator('.bot-history-sheet .bot-sheet-head').evaluate(node => node.getBoundingClientRect().top), headerTop);
   await sheet.getByRole('button', { name: '显示更多对话', exact: true }).click();
   await until(() => sheet.locator('.bot-history-row').count(), count => count === 48);
   await sheet.locator('.bot-history-results').evaluate(node => { node.scrollTop = 0; });

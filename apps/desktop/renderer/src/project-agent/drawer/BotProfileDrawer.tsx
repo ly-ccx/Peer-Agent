@@ -190,7 +190,8 @@ export function BotProfileDrawer({
       requestAnimationFrame(restore);
     });
   };
-  useBotDrawerFocus(!embedded && (independent || layout === 'push') && memory.open, bodyRef, triggerRef, close);
+  // A closed dock has no focus root until the entry transition mounts its body.
+  useBotDrawerFocus(!embedded && (independent || layout === 'push') && memory.open && dockPhase === 'on', bodyRef, triggerRef, close);
   useEffect(() => {
     const onResize = () => setWidth(window.innerWidth);
     window.addEventListener('resize', onResize);

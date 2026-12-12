@@ -10544,10 +10544,12 @@ fn research_repository(
 }
 
 /// Counts every real permission question and approves it.
+#[cfg(unix)]
 #[derive(Default)]
 struct CountingPermission {
     prompts: Arc<Mutex<Vec<Value>>>,
 }
+#[cfg(unix)]
 impl PermissionInput for CountingPermission {
     fn decide<'a>(
         &'a mut self,
