@@ -168,7 +168,7 @@ if (suite === "chaos") {
     cycles.push({
       quitMs,
       ready: events.find((v) => v.ready),
-      corePid: events[0].corePid,
+      corePid: events.find(v=>v.corePid).corePid,
       reaped: true,
     });
   }

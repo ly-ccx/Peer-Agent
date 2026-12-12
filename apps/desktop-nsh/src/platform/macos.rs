@@ -49,6 +49,16 @@ fn capture(view: &NSView, name: &str) {
 pub fn run() {
     let visible = env::args().any(|s| s == "--interactive");
 
+    let origin = Instant::now();
+    let phase = |name: &str| {
+        if !visible {
+            println!(
+                "{}",
+                json!({"startup":name,"sinceRunMs":origin.elapsed().as_secs_f64()*1000.})
+            );
+        }
+    };
+    phase("beforeAppKit");
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(if visible {
@@ -57,6 +67,7 @@ pub fn run() {
         NSApplicationActivationPolicy::Prohibited
     });
     app.finishLaunching();
+    phase("applicationLaunched");
     let size = NSSize::new(1280., 860.);
     // The main thread retains this window for the lifetime of the embedded AppView.
     let window = unsafe {
@@ -97,7 +108,9 @@ pub fn run() {
     let view = surface.view();
     view.setFrame(glass.bounds());
     glass.addSubview(&view);
+    phase("surfaceCreated");
     surface.load(platform::App::Rust(ui::root()));
+    phase("surfaceLoaded");
     if visible {
         window.orderBack(None)
     }

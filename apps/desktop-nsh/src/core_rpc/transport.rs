@@ -90,7 +90,7 @@ fn publish(event: Event) {
 
 impl Link {
     fn new() -> (Self, Receiver<V>, Receiver<V>) {
-        let (priority, pc) = bounded(32);
+        let (priority, pc) = bounded(64);
         let (data, dc) = bounded(64);
         (
             Self {
@@ -119,6 +119,19 @@ impl Link {
             return Err(p);
         }
         self.pending.insert(id, p);
+        Ok(())
+    }
+    fn bootstrap(&mut self) -> Result<(), RpcError> {
+        for (method, params) in crate::session::bootstrap() {
+            let sent = Instant::now();
+            self.submit(Pending {
+                method,
+                params,
+                sent,
+                deadline: sent + TIMEOUT,
+            })
+            .map_err(|_| RpcError::Overloaded)?;
+        }
         Ok(())
     }
     fn expire(&mut self, now: Instant) -> Vec<Pending> {
@@ -299,6 +312,7 @@ fn serve(
                     let value=v.get("result").cloned().unwrap_or_else(||json!({"ok":false,"reason":v["error"]["message"]}));
                     if p.method=="core.initialize" {
                         if value["protocolVersion"]!=1{return Err(RpcError::InvalidFrame)}
+                        link.bootstrap()?;
                         *guard=opening.take();
                     }
                     drop(guard);
@@ -320,6 +334,21 @@ mod tests {
             sent,
             deadline: sent + TIMEOUT,
         }
+    }
+    #[test]
+    fn bootstrap_uses_only_repeatable_requests() {
+        let (mut link, _, data) = Link::new();
+        link.bootstrap().unwrap();
+        let methods = data
+            .try_iter()
+            .map(|v| v["method"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(methods.first().unwrap(), "runtime.manifests.list");
+        assert_eq!(methods.last().unwrap(), "project.bot.hostConfigure");
+        assert!(methods.iter().all(|m| matches!(
+            m.as_str(),
+            "runtime.manifests.list" | "routine.list" | "project.bot.hostConfigure"
+        )));
     }
     #[test]
     fn saturation_and_deadlines() {

@@ -7,6 +7,17 @@ use std::{
 };
 
 static CORE: Mutex<Option<Core>> = Mutex::new(None);
+// Per-generation host configuration is independent of view mounting. Never
+// include a user operation in this list of repeatable bootstrap requests.
+pub(crate) fn bootstrap() -> Vec<(&'static str, V)> {
+    let mut calls = vec![("runtime.manifests.list", json!({}))];
+    if std::env::var("PEER_CORE_DAEMON").as_deref() == Ok("1") {
+        calls.push(("routine.list", json!({})));
+    }
+    calls.push(("project.bot.hostConfigure", json!({"enabled":true})));
+    calls
+}
+
 pub fn start() {
     CORE.lock().unwrap().replace(Core::start());
 }
@@ -310,13 +321,6 @@ impl Session {
                     string(&r["session"]["status"])
                 ));
                 self.panel.set(true)
-            }
-            "core.initialize" if r["protocolVersion"] == 1 => {
-                call("runtime.manifests.list", json!({}));
-                if std::env::var("PEER_CORE_DAEMON").as_deref() == Ok("1") {
-                    call("routine.list", json!({}));
-                }
-                call("project.bot.hostConfigure", json!({"enabled":true}));
             }
             "runtime.manifests.list" => {
                 let all = rows(&r["manifests"]);
