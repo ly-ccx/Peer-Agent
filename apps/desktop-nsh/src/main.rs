@@ -1,0 +1,161 @@
+mod core;
+mod probe;
+mod session;
+mod ui;
+use nsh_platform_macos::{
+    self as platform,
+    objc2::{MainThreadMarker, MainThreadOnly, rc::autoreleasepool, runtime::AnyObject},
+    objc2_app_kit::*,
+    objc2_foundation::*,
+};
+use serde_json::json;
+use std::{
+    env,
+    io::BufRead,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+fn capture(view: &NSView, name: &str) {
+    let bounds = view.bounds();
+    view.layoutSubtreeIfNeeded();
+    view.displayIfNeeded();
+    let rep = view.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
+    view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    let (nodes, labels) = probe::stats(view);
+    let props = NSDictionary::<NSBitmapImageRepPropertyKey, AnyObject>::new();
+    // Empty options request a lossless PNG from the actual backing bitmap.
+    let data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }
+            .unwrap();
+    std::fs::write(format!("{name}.png"), data.to_vec()).unwrap();
+    println!(
+        "{}",
+        json!({"nodes":nodes,"axLabels":labels,"shot":name,"width":rep.pixelsWide(),"height":rep.pixelsHigh()})
+    );
+}
+fn main() {
+    let visible = env::args().any(|s| s == "--interactive");
+    session::start();
+    let mtm = MainThreadMarker::new().unwrap();
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(if visible {
+        NSApplicationActivationPolicy::Accessory
+    } else {
+        NSApplicationActivationPolicy::Prohibited
+    });
+    app.finishLaunching();
+    let size = NSSize::new(1280., 860.);
+    // The main thread retains this window for the lifetime of the embedded AppView.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(60., 60.), size),
+            NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Closable
+                | NSWindowStyleMask::FullSizeContentView
+                | NSWindowStyleMask::Miniaturizable,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
+    window.setMovableByWindowBackground(true);
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    let glass = NSVisualEffectView::initWithFrame(
+        NSVisualEffectView::alloc(mtm),
+        NSRect::new(NSPoint::ZERO, size),
+    );
+    glass.setMaterial(NSVisualEffectMaterial::Sidebar);
+    glass.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    glass.setState(NSVisualEffectState::Active);
+    window.setContentView(Some(&glass));
+    let surface = platform::AppView::new(
+        mtm,
+        platform::AppOptions {
+            size: (1280, 860),
+            appearance: platform::Appearance::Light,
+            background: !visible,
+            ..Default::default()
+        },
+    );
+    let view = surface.view();
+    view.setFrame(glass.bounds());
+    glass.addSubview(&view);
+    surface.load(platform::App::Rust(platform::Root::of::<ui::Peer>()));
+    if visible {
+        window.orderBack(None)
+    }
+    let (tx, rx) = mpsc::channel();
+    if !visible {
+        thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send("quit".into());
+        });
+    }
+    let start = Instant::now();
+    let mut ready = false;
+    loop {
+        if visible && !window.isVisible() {
+            break;
+        }
+        if !visible {
+            assert!(!window.isVisible() && !window.isKeyWindow() && !app.isActive());
+            if start.elapsed() > Duration::from_secs(75) {
+                break;
+            }
+        }
+        let quit = autoreleasepool(|_| {
+            let until = NSDate::dateWithTimeIntervalSinceNow(0.004);
+            if visible {
+                if let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    NSEventMask::Any,
+                    Some(&until),
+                    unsafe { NSDefaultRunLoopMode },
+                    true,
+                ) {
+                    app.sendEvent(&event)
+                }
+                app.updateWindows();
+            } else {
+                NSRunLoop::currentRunLoop().runUntilDate(&until)
+            }
+            if !ready && ui::ready() && probe::mounted(&view) {
+                probe::neutral_focus(&view);
+                view.layoutSubtreeIfNeeded();
+                view.displayIfNeeded();
+                println!(
+                    "{}",
+                    json!({"ready":true,"windowVisible":window.isVisible(),"windowFocused":window.isKeyWindow(),"nodes":probe::stats(&view).0,"trafficLights":window.standardWindowButton(NSWindowButton::CloseButton).is_some()})
+                );
+                ready = true;
+            }
+            if let Ok(command) = rx.try_recv() {
+                match command.as_str() {
+                    "quit" => return true,
+                    "mark" | "commit" | "shift" | "enter" | "inspect" => {
+                        probe::test(&window, &view, &command)
+                    }
+                    "paper" | "obsidian" | "paper-matter" | "obsidian-matter" | "stress"
+                    | "streaming" | "end-list" => capture(&view, &command),
+                    _ => ui::command(command),
+                }
+            }
+            false
+        });
+        if quit {
+            break;
+        }
+    }
+    surface.stop();
+    window.close();
+    session::stop();
+}
