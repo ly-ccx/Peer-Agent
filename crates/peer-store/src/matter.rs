@@ -397,8 +397,15 @@ fn configure_wal(db: &Connection) -> MatterStoreResult<()> {
 
 fn check_version(db: &Connection) -> MatterStoreResult<i64> {
     let found = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // SQLite's table metadata API may still hold the schema cached before a
+    // concurrent migration committed. A SQL statement checks the schema cookie
+    // and refreshes that cache before reading the catalog.
     if !(0..=SCHEMA_VERSION).contains(&found)
-        || found >= 5 && !db.table_exists(None, "control_operations")?
+        || found >= 5 && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='control_operations')",
+            [],
+            |row| row.get::<_,bool>(0),
+        )?
     {
         return Err(MatterStoreError::Schema {
             found,
