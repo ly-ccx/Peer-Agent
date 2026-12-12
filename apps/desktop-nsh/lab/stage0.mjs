@@ -125,14 +125,12 @@ if (suite === "shots")
       await shot("shot-" + theme + "-diff-fixed");
       send("home");
       await wait(180);
-      send("usage");
-      await wait(220);
-      send("tab");
+      await until((v) => v.line === "usage focus 0", "usage");
+      await until((v) => v.line === "usage focus 1", "tab");
       await wait(180);
       await shot("shot-" + theme + "-focus");
-      send("backtab");
-      await wait(100);
-      send("esc");
+      await until((v) => v.line === "usage focus 0", "backtab");
+      await until((v) => v.line === "usage trigger focused", "esc");
       await wait(160);
     }
     for (const k of ["mark", "enter", "commit", "shift", "enter"]) {

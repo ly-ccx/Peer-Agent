@@ -166,12 +166,19 @@ def window(pid):
             owner = wt.DWORD()
             u.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
             if owner.value == pid and u.IsWindowVisible(hwnd):
-                handles.append(hwnd)
+                title = ctypes.create_unicode_buffer(256)
+                u.GetWindowTextW(hwnd, title, len(title))
+                if title.value == "Peer Desktop":
+                    handles.append(hwnd)
             return True
 
-        u.EnumWindows(visit, 0)
+        for _ in range(100):
+            u.EnumWindows(visit, 0)
+            if handles:
+                break
+            time.sleep(0.1)
         print("HWNDs", handles, "GetLastError", ctypes.windll.kernel32.GetLastError())
-        hwnd = handles[0]
+        (hwnd,) = handles
         u.SetForegroundWindow(hwnd)
         rect = wt.RECT()
         assert u.GetWindowRect(hwnd, ctypes.byref(rect))

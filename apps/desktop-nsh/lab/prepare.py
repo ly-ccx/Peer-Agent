@@ -126,6 +126,16 @@ def prepare():
             "                Command::InjectJavaScript(js) => webview.ExecuteScript(&HSTRING::from(js), none),",
         },
     )
+    # NSH exits the process with its graphics thread parked to avoid
+    # driver teardown under the loader lock. Join Core on the waiting
+    # thread after the UI loop ends and before the same ExitProcess.
+    patch(
+        trees["nsh-platform-windows"] / "src/app.rs",
+        {
+            "pub fn run_app(source: AppSource, mut options: AppOptions)": "pub fn run_app(source: AppSource, mut options: AppOptions, shutdown: fn())",
+            "std::process::exit(if succeeded": "shutdown(); std::process::exit(if succeeded",
+        },
+    )
     # The experiment only uses ephemeral views. Never create the persistent spare.
     patch(
         trees["nsh-platform-macos"] / "src/native.rs",

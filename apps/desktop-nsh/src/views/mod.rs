@@ -36,16 +36,17 @@ fn panel(s: Session) {
     s.panel.update(|on| *on = !*on)
 }
 pub fn root() -> nsh_core::element::Root {
-    let policy = if std::env::args().any(|arg| arg == "--no-web") {
-        "{}"
-    } else if cfg!(windows)
-        && (crate::core_rpc::smoke() || std::env::args().any(|arg| arg == "--lab"))
-    {
-        r#"{"application":true,"webview":{"hosts":[]}}"#
-    } else {
-        r#"{"webview":{"hosts":[]}}"#
-    };
-    nsh_core::element::Root::of::<Peer>().capabilities_json(policy)
+    let mut policy = serde_json::json!({});
+    if !std::env::args().any(|arg| arg == "--no-web") {
+        policy["webview"] = serde_json::json!({"hosts":[]});
+    }
+    if !cfg!(target_os = "macos") {
+        policy["windows"] = serde_json::json!({"max":1,"kinds":["normal"],"levels":["normal"]});
+    }
+    if cfg!(windows) && (crate::core_rpc::smoke() || std::env::args().any(|arg| arg == "--lab")) {
+        policy["application"] = V::Bool(true);
+    }
+    nsh_core::element::Root::of::<Peer>().capabilities_json(&policy.to_string())
 }
 fn dispatch(s: Session, w: Wake) {
     if let Wake::Command(cmd) = w {
@@ -605,6 +606,21 @@ fn composer(s: Session) -> View {
 }
 #[component]
 pub fn Peer() -> impl IntoElement {
+    // AppKit embeds this tree in the existing host. NSH v2 keeps the
+    // GTK/Win32 host invisible and presents only declared windows.
+    if cfg!(target_os = "macos") {
+        peer_view().into_element()
+    } else {
+        nsh_core::element::desktop::window()
+            .id("main")
+            .title("Peer Desktop")
+            .default_size(size(px(1280.), px(860.)))
+            .content(peer_view)
+            .into_element()
+    }
+}
+
+fn peer_view() -> impl IntoElement {
     let s = Session::new();
     s.mount();
     let mount = element_ref();
