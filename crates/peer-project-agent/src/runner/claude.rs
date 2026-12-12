@@ -793,6 +793,9 @@ for raw in sys.stdin:
         let store = RuntimeInstanceStore::new(home.path());
         let mut settings = preset(ManifestCatalog::get("claude_code").unwrap()).settings;
         settings.binary_path = Some(bin_path.to_string_lossy().into_owned());
+        let config = home.path().join("offline-claude-config");
+        std::fs::create_dir(&config).unwrap();
+        settings.config_dir = Some(config.to_string_lossy().into_owned());
         store
             .upsert(RuntimeInstanceUpsertInput {
                 expected_revision: Some(store.list().unwrap().revision),
