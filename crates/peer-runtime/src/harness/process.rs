@@ -53,7 +53,24 @@ fn managed_environment() -> Vec<(String, String)> {
     env
 }
 
+// Bind the observer to this launch future, never to a numeric PID. A dropped
+// guard or a failed tree stop is deliberately not proof of a process exit.
+type ExitObserver = Box<dyn FnOnce(bool) + Send + Sync>;
+tokio::task_local! {
+    static PROCESS_STARTED: Box<dyn Fn() -> ExitObserver + Send + Sync>;
+}
+impl super::ExternalLaunchResources {
+    pub fn run_observed<T>(
+        self,
+        started: impl Fn() -> ExitObserver + Send + Sync + 'static,
+        future: impl std::future::Future<Output = T>,
+    ) -> impl std::future::Future<Output = T> {
+        PROCESS_STARTED.scope(Box::new(started), self.run(future))
+    }
+}
+
 pub(super) struct ManagedCli {
+    observer: Option<ExitObserver>,
     child: Box<dyn ChildWrapper>,
     #[cfg(unix)]
     input: tokio::net::UnixStream,
@@ -370,6 +387,7 @@ impl ManagedCli {
             .take()
             .ok_or_else(|| io::Error::other("missing stdin"))?;
         Ok(Self {
+            observer: PROCESS_STARTED.try_with(|started| started()).ok(),
             child,
             input,
             output,
@@ -579,12 +597,18 @@ impl ManagedCli {
             .map_err(|_| io::Error::other("runtime tree not stopped"))??;
         }
         self.stopped = true;
+        if let Some(observer) = self.observer.take() {
+            observer(true);
+        }
         Ok(())
     }
 }
 
 impl Drop for ManagedCli {
     fn drop(&mut self) {
+        if let Some(observer) = self.observer.take() {
+            observer(false);
+        }
         if !self.stopped {
             #[cfg(unix)]
             drop(self.child.stdin().take());
@@ -592,4 +616,31 @@ impl Drop for ManagedCli {
             let _ = self.child.start_kill();
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn adr160_managed_launch_only_reports_confirmed_exit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let launch = super::cli_resolve::fixture_launch(Path::new("/bin/cat"));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut cli = PROCESS_STARTED
+        .scope(
+            Box::new(move || {
+                let tx = tx.clone();
+                Box::new(move |confirmed| {
+                    tx.send(confirmed).unwrap();
+                })
+            }),
+            ManagedCli::spawn(&launch, &[], &path, &path),
+        )
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    cli.stop().await.unwrap();
+    cli.stop().await.unwrap();
+    drop(cli);
+    assert_eq!(rx.recv().await, Some(true));
+    assert_eq!(rx.recv().await, None);
 }

@@ -36,6 +36,30 @@ pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<
         }
     }
     match name {
+        "wait_list" | "wait_show" | "wait_create" | "wait_cancel" => {
+            for (key, field) in [
+                ("waitId", "wait_id"),
+                ("status", "status"),
+                ("expectedVersion", "expected_version"),
+                ("revision", "revision"),
+                ("kind", "kind"),
+                ("by", "deadline_at"),
+                ("once", "once"),
+                ("conversationId", "conversation_id"),
+            ] {
+                if let Some(v) = p.get(key) {
+                    args[field] = v.clone();
+                }
+            }
+            if name == "wait_create" {
+                args["filter_json"] = p.get("filterJson").cloned().unwrap_or_else(|| json!({}));
+                for key in ["repo", "pr", "events", "runId", "attempt"] {
+                    if let Some(v) = p.get(key) {
+                        args["filter_json"][key] = v.clone();
+                    }
+                }
+            }
+        }
         "matter_create" => {
             let mut brief = p["brief"].take();
             let done = brief

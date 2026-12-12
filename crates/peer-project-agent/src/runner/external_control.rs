@@ -3831,6 +3831,8 @@ mod tests {
         bus.store
             .transaction(|tx| tx.claim(&ws_a.workspace_id, crate::bot_bus::now()))
             .unwrap();
+        let seed = crate::orchestration::services::event_waits::control(home.path(),&ws_a.workspace_id,"owner","project.wait.create",&json!({"kind":"timer_once","deadlineAt":"2099-02-03T00:00:00Z","operationId":"wait-seed"})).unwrap();
+        let wait_id = &seed["wait"]["waitId"];
         let cases = [
             ("project_search", json!({"query":"Peer B"})),
             (
@@ -3842,6 +3844,16 @@ mod tests {
                 json!({"delivery_id":sent["deliveryId"],"summary":"yes","disposition":"answered","operation_id":"reply1"}),
             ),
             ("mail_inbox", json!({"limit":1})),
+            (
+                "wait_create",
+                json!({"operation_id":"clock-1","kind":"timer_once","once":true,"filter_json":{},"deadline_at":"2099-01-01T00:00:00Z"}),
+            ),
+            (
+                "wait_cancel",
+                json!({"operation_id":"cancel-1","wait_id":wait_id,"expected_version":1}),
+            ),
+            ("wait_show", json!({"wait_id":wait_id})),
+            ("wait_list", json!({"limit":3})),
         ];
         let state = provider.execution_state(None);
         {
@@ -3953,13 +3965,13 @@ mod tests {
             mcp_rpc("initialize",json!({"protocolVersion":"2025-06-18"})).await;
             http_post_json(addr,&token,json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
             let listed=mcp_rpc("tools/list",json!({})).await;
-            assert_eq!(listed["result"]["tools"].as_array().unwrap().len(),4);
+            assert_eq!(listed["result"]["tools"].as_array().unwrap().len(),cases.len());
             for ((name,args),original) in cases.iter().zip(expected){
                 let response=mcp_rpc("tools/call",json!({"name":name,"arguments":args})).await;
                 let receipt=parse_tool_payload(&response);
                 assert!(receipt["evidenceRef"].as_str().unwrap().starts_with("tool-result://mcp-"));
                 let mut actual=receipt["output"].clone();
-                if *name=="mail_reply"{assert_eq!(actual["replayed"],true);actual["replayed"]=false.into();}
+                if matches!(*name,"mail_reply"|"wait_create"|"wait_cancel"){assert_eq!(actual["replayed"],true);actual["replayed"]=false.into();}
                 assert_eq!(actual,original,"{name}");
             }
             let denied=mcp_rpc("tools/call",json!({"name":"project_search","arguments":{"query":"q","workspace_id":ws_b.workspace_id}})).await;

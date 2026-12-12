@@ -32,7 +32,11 @@ impl ToolProjectionMode {
 
 /// Tools the lead may use directly without opening a pack.
 /// Browser control stays out of this list; it is the `browser` pack.
-const DIRECT_LOCAL_EXTRAS: [&str; 10] = [
+const DIRECT_LOCAL_EXTRAS: [&str; 14] = [
+    "local.wait.wait_create",
+    "local.wait.wait_cancel",
+    "local.wait.wait_list",
+    "local.wait.wait_show",
     "local.matter.matter_create",
     "local.bus.project_search",
     "local.bus.mail_inbox",

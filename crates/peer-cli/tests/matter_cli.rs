@@ -905,12 +905,6 @@ fn adr160_control_plane_real_daemon() {
         "worktree ports T",
         "worktree cleanup preview --worktree T",
         "worktree cleanup run --policy test --preview-id P",
-        "wait list",
-        "wait show W",
-        "wait create --kind timer_once --by 2030-01-01T00:00:00Z",
-        "wait watch-pr --repo demo/core --pr 21 --events merged",
-        "wait watch-run --repo demo/core --run-id 123 --attempt 1",
-        "wait cancel W --expected-version 1",
     ] {
         assert_eq!(
             run(cmd, Value::Null, 1)["code"],
@@ -918,6 +912,69 @@ fn adr160_control_plane_real_daemon() {
             "{cmd}"
         );
     }
+    let create_wait =
+        "wait create --kind timer_once --by 2099-01-01T00:00:00Z --idempotency-key w1";
+    let created = run(create_wait, Value::Null, 0);
+    let wait = created["data"]["wait"]["waitId"].as_str().unwrap();
+    assert_eq!(created["data"]["wait"]["status"], "armed");
+    assert_eq!(run(create_wait, Value::Null, 0)["data"]["replayed"], true);
+    assert_eq!(
+        run("wait list --status armed", Value::Null, 0)["data"]["items"][0]["waitId"],
+        wait
+    );
+    let show = format!("wait show wait:{wait}");
+    assert_eq!(run(&show, Value::Null, 0)["data"]["wait"]["version"], 1);
+    assert_eq!(
+        control(&home, &b, &show, Value::Null, 1)["code"],
+        "NOT_FOUND"
+    );
+    let cancel = format!("wait cancel wait:{wait} --expected-version 1 --idempotency-key cancel-w");
+    assert_eq!(
+        run(&cancel, Value::Null, 0)["data"]["wait"]["status"],
+        "cancelled"
+    );
+    assert_eq!(run(&cancel, Value::Null, 0)["data"]["replayed"], true);
+    assert_eq!(run(&show, Value::Null, 0)["data"]["wait"]["version"], 2);
+    for cmd in [
+        "wait watch-pr --repo demo/core --pr 21 --events merged",
+        "wait watch-run --repo demo/core --run-id 123 --attempt 1",
+    ] {
+        assert_eq!(run(cmd, Value::Null, 1)["code"], "SOURCE_UNAVAILABLE");
+    }
+    assert_eq!(
+        run(
+            "wait create --kind timer_once --by 2030-01-01",
+            Value::Null,
+            2
+        )["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        run(
+            "wait create --kind process_exit --input -",
+            json!({"pid":123}),
+            2
+        )["code"],
+        "INVALID_INPUT"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let due = peer_project_agent::orchestration::services::event_waits::clock::iso(now + 1000);
+    let clock = run(
+        &format!("wait create --kind timer_once --by {due}"),
+        Value::Null,
+        0,
+    );
+    let timer = clock["data"]["wait"]["waitId"].as_str().unwrap();
+    std::thread::sleep(Duration::from_millis(1550));
+    let expired = run(&format!("wait show {timer}"), Value::Null, 0);
+    assert_eq!(expired["data"]["wait"]["status"], "expired");
+    assert_eq!(
+        expired["data"]["wait"]["outcomeJson"]["reason"],
+        "timer_elapsed"
+    );
     let file = home.join("core-daemon.json");
     let mut descriptor: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     descriptor["authToken"] = "incorrect".into();

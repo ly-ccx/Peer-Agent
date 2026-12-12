@@ -69,8 +69,38 @@ fn direct_context_note(
     }
 }
 
+pub(crate) struct ObservedLaunch {
+    launch: ExternalLaunchResources,
+    home: std::path::PathBuf,
+    workspace: String,
+    run: String,
+    attempt: String,
+}
+
+impl ObservedLaunch {
+    pub fn model(&self) -> Option<&str> {
+        self.launch.model()
+    }
+    pub fn run<T>(
+        self,
+        future: impl std::future::Future<Output = T>,
+    ) -> impl std::future::Future<Output = T> {
+        self.launch.run_observed(
+            move || {
+                crate::orchestration::services::event_waits::process::started(
+                    &self.home,
+                    &self.workspace,
+                    &self.run,
+                    &self.attempt,
+                )
+            },
+            future,
+        )
+    }
+}
+
 pub(crate) struct ExternalLaunch {
-    pub resources: ExternalLaunchResources,
+    pub resources: ObservedLaunch,
     pub control: Option<ControlProjection>,
     pub context_note: Option<String>,
 }
@@ -132,9 +162,16 @@ impl ExternalTurn<'_> {
         let base_note = direct_context_note(self.role, self.matter.is_some(), mcp, is_global);
         let matter_summary = self.render_external_matter_context();
         let context_note = compose_context_note(base_note, matter_summary.as_deref());
+        let observe = |launch| ObservedLaunch {
+            launch,
+            home: self.home.to_owned(),
+            workspace: self.workspace.into(),
+            run: self.matter_run_id.unwrap_or(&identity.run_id).into(),
+            attempt: identity.attempt_id.clone(),
+        };
         if !mcp {
             return Ok(ExternalLaunch {
-                resources: launch,
+                resources: observe(launch),
                 control: None,
                 context_note,
             });
@@ -230,9 +267,12 @@ impl ExternalTurn<'_> {
             && host.holds_lease
             && host.control != super::external_control::LeadControl::Denied
         {
-            scope
-                .allowed_tools
-                .extend([ControlTool::ProjectSearch, ControlTool::MailInbox]);
+            scope.allowed_tools.extend([
+                ControlTool::ProjectSearch,
+                ControlTool::MailInbox,
+                ControlTool::WaitList,
+                ControlTool::WaitShow,
+            ]);
             if scope.mail.is_none() {
                 scope.mail = Some(peer_runtime::control_mcp::MailScope {
                     allowed_recipients: Default::default(),
@@ -242,7 +282,11 @@ impl ExternalTurn<'_> {
                 });
             }
             if permission_tier != RuntimePermissionLevel::Readonly {
-                scope.allowed_tools.insert(ControlTool::MailReply);
+                scope.allowed_tools.extend([
+                    ControlTool::MailReply,
+                    ControlTool::WaitCancel,
+                    ControlTool::WaitCreate,
+                ]);
                 if host.control == super::external_control::LeadControl::UserRequest
                     && !is_global
                     && self.matter.is_none()
@@ -284,7 +328,7 @@ impl ExternalTurn<'_> {
             matter_host,
         };
         Ok(ExternalLaunch {
-            resources: launch,
+            resources: observe(launch),
             control: Some(ControlProjection {
                 capabilities,
                 provider,

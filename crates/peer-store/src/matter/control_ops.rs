@@ -100,11 +100,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = MatterStore::new(home.path());
         let db = store.connect(true).unwrap().unwrap();
-        assert_eq!(check_version(&db).unwrap(), 5);
+        assert_eq!(check_version(&db).unwrap(), SCHEMA_VERSION);
         db.execute_batch("DROP TABLE control_operations;").unwrap();
         assert!(matches!(
             store.connect(false),
-            Err(MatterStoreError::Schema { found: 5, .. })
+            Err(MatterStoreError::Schema {
+                found: SCHEMA_VERSION,
+                ..
+            })
         ));
         assert!(!db.table_exists(None, "control_operations").unwrap());
     }

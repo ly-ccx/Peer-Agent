@@ -450,6 +450,10 @@ mod visibility_tests {
     #[tokio::test]
     async fn worker_cannot_see_or_call_lead_matter_tools() {
         let all_matter = [
+            ControlTool::WaitList,
+            ControlTool::WaitShow,
+            ControlTool::WaitCreate,
+            ControlTool::WaitCancel,
             ControlTool::MatterList,
             ControlTool::MatterRead,
             ControlTool::MatterDispatch,
@@ -470,6 +474,10 @@ mod visibility_tests {
         assert!(visible.contains(&ControlTool::MatterPost));
         assert!(visible.contains(&ControlTool::MatterSubmit));
         for forbidden in [
+            ControlTool::WaitList,
+            ControlTool::WaitShow,
+            ControlTool::WaitCreate,
+            ControlTool::WaitCancel,
             ControlTool::MatterList,
             ControlTool::MatterDispatch,
             ControlTool::MatterCancel,
@@ -478,7 +486,11 @@ mod visibility_tests {
         ] {
             assert!(!visible.contains(&forbidden), "worker saw {forbidden:?}");
             assert_eq!(
-                worker.execute(forbidden, json!({})).await,
+                worker.execute(forbidden, match forbidden{
+                    ControlTool::WaitList=>json!({"matter_id":"matter-other"}),
+                    ControlTool::WaitCancel=>json!({"wait_id":"peer-wait","expected_version":1,"operation_id":"cancel"}),
+                    _=>json!({})
+                }).await,
                 Err(ControlError::ToolNotAllowed)
             );
         }

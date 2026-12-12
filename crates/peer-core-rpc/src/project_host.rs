@@ -603,6 +603,11 @@ impl ProjectHostRuntime {
         }
         drop(observed);
         if changed {
+            // Readiness belongs to one writer generation. Reacquisition must
+            // replay the wait outboxes even if the old owner was ready.
+            if let Ok(mut status) = self.recovery_status.lock() {
+                status.remove(workspace_id);
+            }
             self.emit_changed(vec![workspace_id.to_owned()]);
         }
         if let Some(owner) = current.filter(|owner| owner.host_id != self.host.host_id()) {
@@ -626,7 +631,13 @@ impl ProjectHostRuntime {
 
     pub fn set_recovery_ready(&self, workspace_id: &str) {
         if let Ok(mut g) = self.recovery_status.lock() {
-            g.insert(workspace_id.to_owned(), json!({ "status": "ready" }));
+            let previous = g.insert(workspace_id.to_owned(), json!({ "status": "ready" }));
+            if previous.is_none_or(|v| v["status"] != "ready") {
+                peer_project_agent::orchestration::services::event_waits::recovery::ready(
+                    self.host.data_home(),
+                    workspace_id,
+                );
+            }
         }
     }
 

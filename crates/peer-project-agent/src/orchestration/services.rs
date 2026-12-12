@@ -217,16 +217,25 @@ pub fn mail(
 
 use peer_runtime::control_mcp::{ControlTool, installed};
 pub(crate) fn manifests() -> impl Iterator<Item = (String, Value)> {
-    installed().map(|tool|{
- let name=tool.wire_name();
- let description=match tool{
- ControlTool::MatterCreate=>"Create a Matter from this user request.",
- ControlTool::MailInbox=>"Read this Bot's inbox without acknowledging deliveries.",
- ControlTool::MailReply=>"Acknowledge an open delivery using this recipient's authority.",
- _=>"Search this project's conversations."
- };
- (name.into(),json!({"capabilityId":tool.orchestration_capability(),"displayName":name,"description":description,"sideEffectLevel":if tool.is_read_only(){"L1"}else{"L2"},"modeScopes":["project_agent"],"inputSchema":tool.orchestration_schema()}))
- })
+    installed().map(|tool| {
+        let name = tool.wire_name();
+        let description = match tool {
+            ControlTool::WaitList => "List one-shot waits in this project.",
+            ControlTool::WaitShow => "Read a wait and its current version.",
+            ControlTool::WaitCancel => "Cancel an armed wait by ID and version.",
+            ControlTool::WaitCreate => "Create a one-shot wait. Supply revision for a Matter, and a future RFC 3339 deadline_at for timer_once.",
+            ControlTool::MatterCreate => "Create a Matter from this user request.",
+            ControlTool::MailInbox => "Read this Bot's inbox without acknowledging deliveries.",
+            ControlTool::MailReply => "Acknowledge an open delivery using this recipient's authority.",
+            _ => "Search this project's conversations.",
+        };
+        let manifest=json!({
+            "capabilityId":tool.orchestration_capability(),"displayName":name,
+            "description":description,"sideEffectLevel":if tool.is_read_only(){"L1"}else{"L2"},
+            "modeScopes":["project_agent"],"inputSchema":tool.orchestration_schema()
+        });
+        (name.into(),manifest)
+    })
 }
 pub(crate) fn tool_for(cap: &str) -> Option<ControlTool> {
     installed().find(|t| t.orchestration_capability() == Some(cap))
@@ -271,3 +280,5 @@ pub(crate) fn execute(
     };
     Ok(result.unwrap_or_else(|e| e))
 }
+
+pub use super::waits::event_waits;
