@@ -477,6 +477,23 @@ impl Fixture {
             .stderr(Stdio::piped());
         c
     }
+    // ADR 127 / #618 releases only the dead writer. Preserve its original
+    // unresolved call IDs even when a new task has acquired the same directory.
+    fn assert_dead_writer_receipt(&self) {
+        let plan = get(self.root.path().join("goal-plans/p.json"));
+        let stop = &plan["delegationOrigin"]["executionControl"]["stopReceipt"];
+        let unknown = self.budget(|_| {})["uncertainDispatches"].clone();
+        assert_eq!(unknown.as_array().unwrap().len(), 1);
+        assert_eq!(stop["unknownCalls"], json!([unknown[0]["toolCallId"]]));
+        let audit = ExecutionResourceStore::open_existing_writable(self.root.path())
+            .unwrap()
+            .claim(stop["resourceClaims"][0]["claimId"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(audit["state"], "released");
+        assert_eq!(audit["releaseReason"], "owner_dead_auto_reaped");
+        assert_eq!(audit["releasedUnknownCalls"], stop["unknownCalls"]);
+    }
     fn run(&self) -> Output {
         self.command("exec", "p").output().unwrap()
     }

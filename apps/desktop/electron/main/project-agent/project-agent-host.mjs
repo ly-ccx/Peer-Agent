@@ -150,12 +150,22 @@ export function registerDesktopProjectAgent({
     }
   };
   let observedSettingsFingerprint = readRelevantSettingsFingerprint();
+  function notifyModelChange(revision) {
+    if (revision !== undefined && revision === observedModelRevision) return;
+    observedModelRevision = revision;
+    modelDirectory.invalidate();
+    const workspaceIds = registry.list().map(row => row.workspaceId);
+    if (workspaceIds.length) broadcast?.('project-agent:changed', { workspaceIds, memoryPolicyChanged: true });
+  }
   const modelDirectory = createBotModelDirectory({
     listModels,
     readRouting: () => readRuntimePolicy()?.modelRouting ?? getSettings?.()?.modelRouting,
     revision: () => {
       if (existsSync(`${modelFile}.lock`)) return undefined;
       const models = readFileRevision(modelFile);
+      // A synchronous migration during the first list can precede delivery
+      // of directory events. Use the same revision fence on both paths.
+      if (models !== undefined) notifyModelChange(models);
       const routing = readFileRevision(settingsFile);
       return models === undefined || routing === undefined ? undefined : `${models}|${routing}`;
     },
@@ -170,9 +180,8 @@ export function registerDesktopProjectAgent({
       const watcher = watch(directoryPath, { persistent: false, recursive }, (_event, filename) => {
         if (typeof filename !== 'string' || !matches(filename)) return;
         if (directoryPath === dataHome && filename === 'llm-providers.json') {
-          const revision = readFileRevision(modelFile);
-          if (revision !== undefined && revision === observedModelRevision) return;
-          observedModelRevision = revision;
+          notifyModelChange(readFileRevision(modelFile));
+          return;
         }
         if (directoryPath === dataHome && filename === 'settings.json') {
           const nextFingerprint = readRelevantSettingsFingerprint();

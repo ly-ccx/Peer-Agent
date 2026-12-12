@@ -121,14 +121,17 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             fs::write(&binary, script).unwrap();
         }
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut settings = json!({
+            "instanceId":instance,"manifestId":manifest,"displayName":instance,
+            "enabled":true,"authMode":"byos","binaryPath":binary,
+        });
+        if manifest == "claude_code" {
+            let account = home.path().join("fixture-claude-config");
+            fs::create_dir(&account).unwrap();
+            settings["configDir"] = json!(account);
+        }
         let saved = client
-            .call(
-                "runtime.instances.upsert",
-                json!({"instance":{
-                    "instanceId":instance,"manifestId":manifest,"displayName":instance,
-                    "enabled":true,"authMode":"byos","binaryPath":binary,
-                }}),
-            )
+            .call("runtime.instances.upsert", json!({"instance":settings}))
             .await;
         assert_eq!(saved["instance"]["instanceId"], instance, "{saved}");
     }
@@ -1869,6 +1872,10 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
         git(
             workspace.path(),
             &[
+                "-c",
+                "user.name=Peer Test",
+                "-c",
+                "user.email=peer-test@example.test",
                 "-c",
                 "commit.gpgsign=false",
                 "commit",

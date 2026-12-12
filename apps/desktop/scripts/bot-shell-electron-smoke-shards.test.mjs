@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { metric } from './bot-shell-metrics.mjs';
 import test from 'node:test';
 import { L2_FOCUSED_SCENARIOS, L2_SHARD_COUNT, L2_SHARDS, parseSmokeMode } from './bot-shell-electron-smoke-shards.mjs';
 
@@ -102,4 +103,16 @@ test('pnpm separator is accepted before strict smoke arguments', () => {
   const args = ['--l2-shard', '4/4', '--no-enforce-catalog-perf'];
   assert.deepEqual(parseSmokeMode(['--', ...args]), parseSmokeMode(args));
   assert.throws(() => parseSmokeMode(['--', ...args, '--recovery-only']));
+});
+
+test('catalog smoke keeps all three strict budgets and the original five observations', () => {
+  for (const [name, budget] of Object.entries({ list: 100, search: 150, received: 300 })) {
+    const samples = [budget + 1, 1, budget, 2, budget + 10];
+    assert.deepEqual(metric(name, [...samples]), { samples, median: budget, budget, pass: false });
+    assert.equal(metric(name, samples.map(x => x - 1)).pass, true);
+    assert.throws(() => metric(name, samples.slice(1)), /five samples/);
+    for (const bad of [NaN, Infinity, -1]) {
+      assert.throws(() => metric(name, [bad, ...samples.slice(1)]), /finite nonnegative/);
+    }
+  }
 });

@@ -181,20 +181,7 @@ fn running_shell_rechecks_actual_policy_stops_its_group_and_admits_a_later_task(
         "{}",
         String::from_utf8_lossy(&overlapping.stderr)
     );
-    let plan = get(f.root.path().join("goal-plans/p.json"));
-    let stop = &plan["delegationOrigin"]["executionControl"]["stopReceipt"];
-    assert_eq!(
-        stop["unknownCalls"],
-        json!([budget["uncertainDispatches"][0]["toolCallId"]])
-    );
-    let audit = ExecutionResourceStore::open_existing_writable(f.root.path())
-        .unwrap()
-        .claim(stop["resourceClaims"][0]["claimId"].as_str().unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(audit["state"], "released");
-    assert_eq!(audit["releaseReason"], "owner_dead_auto_reaped");
-    assert_eq!(audit["releasedUnknownCalls"], stop["unknownCalls"]);
+    f.assert_dead_writer_receipt();
     assert_eq!(server.requests.lock().unwrap().len(), 2);
     assert_eq!(f.history(), history);
 

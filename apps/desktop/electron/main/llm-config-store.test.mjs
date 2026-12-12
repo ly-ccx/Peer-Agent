@@ -280,6 +280,7 @@ test('Desktop model watcher broadcasts each migration and later edit exactly onc
         assert.equal((await readDetail()).ok, true);
         const migrated = readModelConfigFile(configFile);
         assert.notEqual(migrated.revision, old.revision);
+        assert.equal(notifications, 1, 'the read fence publishes migration before a delayed watcher');
         assert.equal((await expectRefresh(1)).ok, true);
         assert.equal(readModelConfigFile(configFile).revision, migrated.revision);
 

@@ -19,6 +19,13 @@ auth_required = sys.argv[1] == "acp-auth"
 v2_models = sys.argv[1] == "acp-v2-models"
 hang = sys.argv[1] == "acp-hang"
 close_hang = sys.argv[1] == "acp-close-hang"
+def check_session_scope(params):
+    # macOS temp roots can be spelled /var or /private/var. A different
+    # directory, a relative path or an unexpected MCP server is still invalid.
+    cwd = pathlib.Path(params["cwd"])
+    assert not params["mcpServers"] and cwd.is_absolute() and cwd.samefile(pathlib.Path.cwd())
+
+
 worker = "worktrees" in pathlib.Path.cwd().parts and "goal-plans" in pathlib.Path.cwd().parts
 assert "OPENAI_API_KEY" not in os.environ
 assert "OPENCODE_CONFIG_CONTENT" in os.environ
@@ -137,7 +144,7 @@ def serve_effort(mode):
             assert params["protocolVersion"] == 2
             reply(rpc_id, protocolVersion=1, agentInfo={"version": "2.4.5"}, agentCapabilities={"loadSession": True})
         elif method == "session/new":
-            assert not params["mcpServers"] and pathlib.Path(params["cwd"]) == pathlib.Path.cwd()
+            check_session_scope(params)
             if mode == "acp-catalog":
                 reply(rpc_id, **catalog_body())
             elif mode == "acp-effort-id":
@@ -190,7 +197,7 @@ for line in sys.stdin:
         else:
             reply(rpc_id, protocolVersion=1, agentInfo={"version": "2.4.5"}, agentCapabilities={"loadSession": True})
     elif method in ("session/new", "session/load", "session/resume"):
-        assert not params["mcpServers"] and pathlib.Path(params["cwd"]) == pathlib.Path.cwd()
+        check_session_scope(params)
         if child is None and not worker:
             child = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             pathlib.Path("acp-descendant").write_text(str(child.pid))

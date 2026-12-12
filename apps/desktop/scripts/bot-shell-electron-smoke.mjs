@@ -58,7 +58,7 @@ import { CredentialHelperClient, createSubprocessCredentialTransport } from '@pe
 import { prepareLabIsolation } from './lab-workspace-isolate.mjs';
 import { createOwnedProcessRegistry } from './lab-process-identity.mjs';
 import { seedBotShellHome, writeBotShellHistory } from './seed-bot-shell-home.mjs';
-import { metric } from './perf-project-agent.mjs';
+import { metric } from './bot-shell-metrics.mjs';
 import { createLlmConfigStore } from '../electron/main/llm-config-store.mjs';
 
 const source = fileURLToPath(new URL('../../..', import.meta.url));
