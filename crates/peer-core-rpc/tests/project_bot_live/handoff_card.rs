@@ -171,18 +171,25 @@ async fn handoff_rpc_never_enqueues_or_runs_a_foreground_turn_and_replays_after_
     );
     let result = client.call(rpc, request.clone()).await;
     assert_eq!(
-        result["stoppedReason"], "target_workspace_dirty",
+        result["stoppedReason"], "target_branch_mismatch",
         "{result}"
     );
     assert_eq!(result["targetBranch"], branch);
     assert_eq!(
         result["dirtySummary"],
-        json!({"modifiedCount":8,"untrackedCount":3,"unfinishedGitOp":null})
+        json!({"trackedModified":8,"untrackedFiles":3,"modifiedCount":8,"untrackedCount":3,"unfinishedGitOp":null})
     );
     let paused = card(&mut client, &ws).await;
     assert_eq!(
         paused["handoff"]["actions"],
-        json!(["recheck_target", "defer"])
+        json!([
+            "merge_to_base_branch",
+            "publish_branch_for_pr",
+            "recheck_target",
+            "mark_already_landed",
+            "defer",
+            "discard_changes"
+        ])
     );
     assert_eq!(paused["handoff"]["baseRef"], base);
     assert_eq!(paused["handoff"]["baseDiverged"], true);
@@ -302,7 +309,9 @@ async fn handoff_rpc_conflict_actions_are_scoped_and_discard_requires_confirmati
             json!([
                 "resolve_conflict_in_task",
                 "handle_manually",
-                "discard_changes"
+                "discard_changes",
+                "publish_branch_for_pr",
+                "mark_already_landed"
             ])
         );
         let rpc = "project.bot.actHandoffCard";
@@ -340,5 +349,299 @@ async fn handoff_rpc_conflict_actions_are_scoped_and_discard_requires_confirmati
         }
         stop.cancel();
         client.shutdown(handle).await;
+    }
+}
+
+fn candidate(home: &Path, repo: &Path, ws: &str) -> (PathBuf, String, String, PathBuf) {
+    let bare = home.join("origin.git");
+    git(repo, &["init", "--bare", bare.to_str().unwrap()]);
+    git(repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(repo, &["push", "origin", BASE]);
+    let seed =
+        NativeProjectHost::new_for_surface(home, HostSurface::Desktop, "0.1.0-test", None).unwrap();
+    seed.ensure_lease(ws).unwrap();
+    let supervisor = seed.supervisor();
+    let tree_root = home.join("goal-plans/worktrees");
+    let id = fs::read_dir(tree_root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    let mut plan = supervisor.read_plan(&id).unwrap();
+    let binding = &mut plan["deliveryBinding"];
+    binding["baseRef"] = json!(format!("origin/{BASE}"));
+    let tree = PathBuf::from(binding["worktreePath"].as_str().unwrap());
+    let branch = binding["branch"].as_str().unwrap().to_owned();
+    fs::write(tree.join("file0"), "worker").unwrap();
+    fs::write(tree.join(".gitignore"), "/cache/\n").unwrap();
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "-m", "task change"]);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    plan["successCriteria"] =
+        json!([{"id":"scope","kind":"file-contains","path":"file0","expect":"worker"}]);
+    supervisor.review_handoff_fixture(&mut plan);
+    seed.release_all_leases();
+    (tree, branch, head, bare)
+}
+
+async fn perform(
+    client: &mut LiveTestClient,
+    ws: &str,
+    current: &Value,
+    action_name: &str,
+    id: &str,
+    cleanup: Option<bool>,
+) -> Value {
+    let mut params = action(ws, current, action_name, id);
+    if let Some(clean) = cleanup {
+        params["cleanupWorktree"] = json!(clean)
+    }
+    let rpc = "project.bot.actHandoffCard";
+    let result = client.call(rpc, params.clone()).await;
+    let replay = client.call(rpc, params).await;
+    assert_eq!(replay["replayed"], true, "{result} / {replay}");
+    assert_eq!(replay["status"], result["status"]);
+    result
+}
+
+#[tokio::test]
+async fn handoff_rpc_base_merge_closure_and_explicit_publication() {
+    for mode in [
+        "merge",
+        "conflict",
+        "busy",
+        "ancestor",
+        "cherry",
+        "publish",
+        "dirty",
+        "missing",
+        "remote-only",
+        "rejected",
+        "clean",
+        "detached",
+        "manual",
+    ] {
+        let (_temp, home, repo, ws) = fixture(false);
+        let (tree, branch, head, bare) = candidate(&home, &repo, &ws);
+        let other = home.join("other");
+        if matches!(mode, "conflict" | "busy" | "cherry" | "ancestor") {
+            git(&repo, &["worktree", "add", other.to_str().unwrap(), BASE]);
+            match mode {
+                "busy" | "conflict" => {
+                    fs::write(other.join("file0"), "local").unwrap();
+                    if mode == "conflict" {
+                        git(&other, &["commit", "-am", "conflicting change"]);
+                    }
+                }
+                "ancestor" => {
+                    git(&other, &["merge", "--ff-only", &head]);
+                }
+                _ => {
+                    git(&other, &["commit", "--allow-empty", "-m", "train advances"]);
+                    git(&other, &["cherry-pick", &head]);
+                    assert_ne!(git(&other, &["rev-parse", "HEAD"]), head);
+                }
+            }
+            if mode != "busy" {
+                git(&other, &["push", "origin", BASE]);
+                git(&repo, &["fetch", "origin"]);
+                git(&repo, &["worktree", "remove", other.to_str().unwrap()]);
+            }
+        }
+        if mode == "remote-only" {
+            git(&repo, &["branch", "-D", BASE]);
+        }
+        if mode == "missing" {
+            git(&repo, &["remote", "remove", "origin"]);
+        }
+        if mode == "rejected" {
+            git(
+                &repo,
+                &["push", "origin", &format!("{BRANCH}:refs/heads/{branch}")],
+            );
+        }
+        if mode == "detached" {
+            git(&repo, &["switch", "--detach"]);
+        }
+        let remote = git(&bare, &["show-ref"]);
+        for i in 0..8 {
+            fs::write(repo.join(format!("file{i}")), format!("modified {i}")).unwrap();
+        }
+        for i in 0..3 {
+            fs::write(repo.join(format!("new{i}")), format!("extra {i}")).unwrap();
+        }
+        if mode == "clean" {
+            for i in 0..8 {
+                fs::write(repo.join(format!("file{i}")), "clean").unwrap();
+            }
+            for i in 0..3 {
+                fs::remove_file(repo.join(format!("new{i}"))).unwrap();
+            }
+        }
+        let (endpoint, posts, stop) = spawn_mock_sse_queue(vec![], "no chat").await;
+        let (mut client, server) = start(&home, &endpoint, &ws).await;
+        let mut current = card(&mut client, &ws).await;
+        let h = &current["handoff"];
+        assert_eq!(h["branchMismatch"], true, "{mode} {h}");
+        if mode == "clean" {
+            assert!(h["dirtySummary"].is_null());
+        } else {
+            assert_eq!(h["dirtySummary"]["trackedModified"], 8);
+            assert_eq!(h["dirtySummary"]["untrackedFiles"], 3);
+        }
+        match mode {
+            "ancestor" | "cherry" | "dirty" | "manual" => {
+                if matches!(mode, "ancestor" | "cherry") {
+                    assert_eq!(h["status"], "already_landed", "{h}");
+                    assert_eq!(h["alreadyLandedOn"]["ref"], format!("origin/{BASE}"));
+                    assert_eq!(
+                        h["alreadyLandedOn"]["matchKind"],
+                        if mode == "ancestor" {
+                            "ancestor"
+                        } else {
+                            "patch_equivalent"
+                        }
+                    );
+                }
+                fs::create_dir(tree.join("cache")).unwrap();
+                fs::write(tree.join("cache/object"), "ignored").unwrap();
+                if mode == "dirty" {
+                    fs::write(tree.join("source"), "keep").unwrap();
+                    let blocked = perform(
+                        &mut client,
+                        &ws,
+                        &current,
+                        "mark_already_landed",
+                        "unsafe",
+                        Some(true),
+                    )
+                    .await;
+                    assert_eq!(
+                        blocked["reason"], "worktree_has_uncommitted_changes",
+                        "{blocked}"
+                    );
+                    assert_eq!(fs::read_to_string(tree.join("source")).unwrap(), "keep");
+                }
+                let cleanup = matches!(mode, "ancestor" | "cherry");
+                let done = perform(
+                    &mut client,
+                    &ws,
+                    &current,
+                    "mark_already_landed",
+                    "close",
+                    cleanup.then_some(true),
+                )
+                .await;
+                assert_eq!(done["status"], "closed_external", "{done}");
+                assert_eq!(done["worktreeCleaned"], cleanup);
+                assert_ne!(tree.exists(), cleanup);
+                let read = client
+                    .call(
+                        "project.bot.readConversation",
+                        json!({"workspaceId":ws,"view":"cards"}),
+                    )
+                    .await;
+                let closed = read["cards"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["handoff"]["status"] == "closed_external")
+                    .expect("closed receipt");
+                assert_eq!(closed["resolvedState"], "resolved");
+                assert_eq!(closed["handoff"]["actions"], json!([]));
+                if cleanup {
+                    assert_eq!(done["landedRef"], format!("origin/{BASE}"));
+                }
+            }
+            "publish" | "missing" | "rejected" => {
+                let done = perform(
+                    &mut client,
+                    &ws,
+                    &current,
+                    "publish_branch_for_pr",
+                    "publish",
+                    None,
+                )
+                .await;
+                if mode != "publish" {
+                    assert_eq!(
+                        done["reason"],
+                        if mode == "missing" {
+                            "publish_remote_missing"
+                        } else {
+                            "publish_push_failed"
+                        },
+                        "{done}"
+                    );
+                    assert_eq!(card(&mut client, &ws).await["cardId"], current["cardId"]);
+                } else {
+                    assert_eq!(done["status"], "published_branch", "{done}");
+                    assert_eq!(git(&bare, &["rev-parse", &branch]), head);
+                    assert!(git(&bare, &["show-ref"]).contains(&remote));
+                    assert_eq!(git(&bare, &["show-ref"]).lines().count(), 2);
+                }
+            }
+            _ => {
+                if matches!(mode, "merge" | "clean" | "detached") {
+                    let paused =
+                        perform(&mut client, &ws, &current, "merge_now", "wrong", None).await;
+                    assert_eq!(paused["stoppedReason"], "target_branch_mismatch");
+                    current = card(&mut client, &ws).await;
+                }
+                let before = git(&repo, &["worktree", "list", "--porcelain"]);
+                let done = perform(
+                    &mut client,
+                    &ws,
+                    &current,
+                    "merge_to_base_branch",
+                    "base",
+                    None,
+                )
+                .await;
+                if mode == "busy" {
+                    assert_eq!(done["reason"], "base_branch_checked_out_dirty", "{done}");
+                    assert_eq!(fs::read_to_string(other.join("file0")).unwrap(), "local");
+                } else if mode == "conflict" {
+                    assert_eq!(done["reason"], "merge_conflict", "{done}");
+                    assert_eq!(done["conflictFiles"], json!(["file0"]));
+                    assert_eq!(done["targetBranch"], BASE);
+                } else {
+                    assert_eq!(done["status"], "delivered", "{done}");
+                    assert_eq!(done["deliveryMode"], "isolated_base_worktree");
+                    assert_eq!(git(&repo, &["rev-parse", BASE]), head);
+                }
+                assert_eq!(git(&repo, &["worktree", "list", "--porcelain"]), before);
+            }
+        }
+        if mode != "publish" {
+            assert_eq!(git(&bare, &["show-ref"]), remote);
+        }
+        if mode == "clean" {
+            assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+        } else {
+            for i in 0..8 {
+                assert_eq!(
+                    fs::read(repo.join(format!("file{i}"))).unwrap(),
+                    format!("modified {i}").as_bytes()
+                );
+            }
+            for i in 0..3 {
+                assert_eq!(
+                    fs::read(repo.join(format!("new{i}"))).unwrap(),
+                    format!("extra {i}").as_bytes()
+                );
+            }
+        }
+        assert_eq!(
+            git(&repo, &["branch", "--show-current"]),
+            if mode == "detached" { "" } else { BRANCH }
+        );
+        assert!(posts.lock().await.is_empty());
+        assert!(InputQueue::new(&home).list(&ws).unwrap().is_empty());
+        stop.cancel();
+        client.shutdown(server).await;
     }
 }

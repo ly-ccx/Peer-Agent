@@ -22,6 +22,21 @@ impl SessionSupervisor {
             verified_receipt: None,
         };
         plan["worktreeOperation"] = json!(operation);
+        if let Some((id, _)) = plan["handoffOperations"].as_object().and_then(|ops| {
+            ops.iter().find(|(_, op)| {
+                op["receipt"].is_null()
+                    && matches!(
+                        op["action"].as_str(),
+                        Some(
+                            "merge_to_base_branch"
+                                | "publish_branch_for_pr"
+                                | "mark_already_landed"
+                        )
+                    )
+            })
+        }) {
+            plan["worktreeOperation"]["cardOperationId"] = json!(id);
+        }
         self.write_plan(plan)
     }
 
@@ -162,6 +177,21 @@ impl SessionSupervisor {
         plan: &mut Value,
         receipt: &Value,
     ) -> Result<(), ProjectError> {
+        // Settle the card in the same durable write as its Git receipt.
+        // Recovery after that write may release claims but must not repeat the effect.
+        if let Some(id) = plan["worktreeOperation"]["cardOperationId"]
+            .as_str()
+            .map(str::to_owned)
+        {
+            let fact = if receipt["status"] == "cleaned" {
+                &plan["deliveryHandoff"]
+            } else {
+                receipt
+            };
+            let mut card = super::delivery::result(fact);
+            card["operationId"] = json!(id);
+            plan["handoffOperations"][&id]["receipt"] = card;
+        }
         plan["worktreeOperation"]["verifiedReceipt"] = receipt.clone();
         self.write_plan(plan)?;
         self.release_worktree_claims(plan, &Self::read_worktree_operation(plan)?)?;

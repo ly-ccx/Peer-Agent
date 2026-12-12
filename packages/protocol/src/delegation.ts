@@ -108,7 +108,7 @@ export type WorkSessionDeliveryBinding = Partial<Pick<GoalDeliveryBinding, 'exec
     readonly mainTreeDirty?: boolean | null;
     readonly isolationDiagnostic?: WorkSessionIsolationDiagnostic;
     readonly worktreeCleanup?: { readonly status: 'cleaned' | 'reconciling'; readonly reason?: string };
-    readonly deliveryHandoff?: { readonly status: 'delivered' | 'nothing_to_merge' | 'stopped' | 'reconciling'; readonly reason?: string };
+    readonly deliveryHandoff?: { readonly status: 'already_landed' | 'published_branch' | 'closed_external' | 'delivered' | 'nothing_to_merge' | 'stopped' | 'reconciling'; readonly reason?: string };
   };
 
 function projectWorktreeReceipt<T extends string>(value: unknown, allowed: readonly T[]) {
@@ -142,7 +142,7 @@ export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDe
     }
   }
   const worktreeCleanup = projectWorktreeReceipt(raw.worktreeCleanup, ['cleaned', 'reconciling'] as const);
-  const deliveryHandoff = projectWorktreeReceipt(raw.deliveryHandoff, ['delivered', 'nothing_to_merge', 'stopped', 'reconciling'] as const);
+  const deliveryHandoff = projectWorktreeReceipt(raw.deliveryHandoff, ['already_landed', 'published_branch', 'closed_external', 'delivered', 'nothing_to_merge', 'stopped', 'reconciling'] as const);
   const projected: WorkSessionDeliveryBinding = {
     ...facts,
     ...((typeof targetBranch === 'string' && targetBranch.trim()) || (targetBranch === null && typeof requestedIsolation === 'string') ? { targetBranch } : {}),

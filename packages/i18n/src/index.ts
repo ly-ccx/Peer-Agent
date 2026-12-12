@@ -370,6 +370,40 @@ export type TranslationKey =
   | 'projectAgent.chat.empty'
   | 'projectAgent.chat.loading'
   | 'projectAgent.chat.loadFailed'
+  | 'projectAgent.handoff.mismatch'
+  | 'projectAgent.handoff.occupied'
+  | 'projectAgent.handoff.missing'
+  | 'projectAgent.handoff.landed'
+  | 'projectAgent.handoff.remoteMissing'
+  | 'projectAgent.handoff.pushFailed'
+  | 'projectAgent.handoff.unsaved'
+  | 'projectAgent.handoff.occupiedClean'
+  | 'projectAgent.handoff.merge_to_base_branch'
+  | 'projectAgent.handoff.publish_branch_for_pr'
+  | 'projectAgent.handoff.mark_already_landed'
+  | 'projectAgent.handoff.clean'
+  | 'projectAgent.handoff.publishedClean'
+  | 'projectAgent.handoff.externalClean'
+  | 'projectAgent.handoff.externalClose'
+  | 'projectAgent.handoff.published_branch'
+  | 'projectAgent.handoff.closed_external'
+  | 'projectAgent.handoff.already_landed'
+  | 'projectAgent.handoff.landedElsewhere'
+  | 'projectAgent.handoff.delivered'
+  | 'projectAgent.handoff.repairing'
+  | 'projectAgent.handoff.discarded'
+  | 'projectAgent.handoff.failure'
+  | 'projectAgent.handoff.current'
+  | 'projectAgent.handoff.different'
+  | 'projectAgent.handoff.summary'
+  | 'projectAgent.handoff.overflow'
+  | 'projectAgent.handoff.open'
+  | 'projectAgent.handoff.copy'
+  | 'projectAgent.handoff.copied'
+  | 'projectAgent.handoff.cleaned'
+  | 'projectAgent.handoff.retained'
+  | 'projectAgent.handoff.published'
+  | 'projectAgent.handoff.landedOn'
   | 'projectAgent.handoff.ready'
   | 'projectAgent.handoff.paused'
   | 'projectAgent.handoff.conflict'
@@ -2726,6 +2760,40 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.empty': '还没有对话。说一句，机器人会接着做。',
     'projectAgent.chat.loading': '正在读取对话',
     'projectAgent.chat.loadFailed': '对话没有加载出来',
+    'projectAgent.handoff.mismatch': '主目录分支与任务基线不一致。可单独合回基线或推送任务分支提 PR。',
+    'projectAgent.handoff.occupied': '另一工作树上的基线分支有未提交改动。请先处理改动或推送任务分支提 PR。',
+    'projectAgent.handoff.missing': '未找到可合回的基线分支，请核对基线或推送任务分支。',
+    'projectAgent.handoff.landed': '检测到改动已合入，可结清卡片并选择是否清理任务工作树。',
+    'projectAgent.handoff.remoteMissing': '未找到可用的 origin 远端，请检查远端配置。',
+    'projectAgent.handoff.pushFailed': '推送失败，请检查网络、远端权限和分支状态后重试。',
+    'projectAgent.handoff.unsaved': '任务工作树有未提交改动，已保留全部文件。可选择仅结清卡片。',
+    'projectAgent.handoff.occupiedClean': '基线分支或工作树正被占用，请稍后重新检查。',
+    'projectAgent.handoff.merge_to_base_branch': '合回 {branch}',
+    'projectAgent.handoff.publish_branch_for_pr': '推送分支提 PR',
+    'projectAgent.handoff.mark_already_landed': '仅结清卡片',
+    'projectAgent.handoff.clean': '结清并清理工作树',
+    'projectAgent.handoff.publishedClean': '清理工作树并结清',
+    'projectAgent.handoff.externalClean': '已另行合入 · 结清并清理工作树',
+    'projectAgent.handoff.externalClose': '已另行合入 · 仅结清卡片',
+    'projectAgent.handoff.published_branch': '已推送分支',
+    'projectAgent.handoff.closed_external': '已另行合入并结清',
+    'projectAgent.handoff.already_landed': '改动已合入基线',
+    'projectAgent.handoff.landedElsewhere': '改动已另行合入',
+    'projectAgent.handoff.delivered': '已合回',
+    'projectAgent.handoff.repairing': '修复中',
+    'projectAgent.handoff.discarded': '已放弃',
+    'projectAgent.handoff.failure': '交付失败',
+    'projectAgent.handoff.current': '主目录当前',
+    'projectAgent.handoff.different': '与基线不一致',
+    'projectAgent.handoff.summary': '{modified} 处修改、{untracked} 个未跟踪文件',
+    'projectAgent.handoff.overflow': '更多操作',
+    'projectAgent.handoff.open': '打开提 PR 链接',
+    'projectAgent.handoff.copy': '复制分支名',
+    'projectAgent.handoff.copied': '已复制分支名',
+    'projectAgent.handoff.cleaned': '工作树已清理',
+    'projectAgent.handoff.retained': '工作树已保留',
+    'projectAgent.handoff.published': '已推送分支',
+    'projectAgent.handoff.landedOn': '合入分支',
     'projectAgent.handoff.ready': '待合回改动',
     'projectAgent.handoff.paused': '合回已暂停',
     'projectAgent.handoff.conflict': '存在合并冲突',
@@ -4793,6 +4861,40 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.empty': 'No messages yet. Say something and the bot will continue.',
     'projectAgent.chat.loading': 'Reading the conversation',
     'projectAgent.chat.loadFailed': 'The conversation did not load',
+    'projectAgent.handoff.mismatch': 'The checkout differs from the task base. Merge into the base separately or publish the task branch for a PR.',
+    'projectAgent.handoff.occupied': 'Another checkout of the base has local changes. Resolve them or publish the task branch.',
+    'projectAgent.handoff.missing': 'Base branch unavailable. Check the base or publish the task branch.',
+    'projectAgent.handoff.landed': 'Changes have landed. Close the card and choose whether to remove the task worktree.',
+    'projectAgent.handoff.remoteMissing': 'Check the origin remote configuration and try again.',
+    'projectAgent.handoff.pushFailed': 'Push failed. Check connectivity, access and branch history.',
+    'projectAgent.handoff.unsaved': 'Local changes were preserved. You can close the card without cleanup.',
+    'projectAgent.handoff.occupiedClean': 'The branch or worktree is busy. Check again later.',
+    'projectAgent.handoff.merge_to_base_branch': 'Merge into {branch}',
+    'projectAgent.handoff.publish_branch_for_pr': 'Push branch for PR',
+    'projectAgent.handoff.mark_already_landed': 'Close card only',
+    'projectAgent.handoff.clean': 'Close and remove worktree',
+    'projectAgent.handoff.publishedClean': 'Remove worktree and close',
+    'projectAgent.handoff.externalClean': 'Already merged · Close and remove worktree',
+    'projectAgent.handoff.externalClose': 'Already merged · Close card only',
+    'projectAgent.handoff.published_branch': 'Branch published',
+    'projectAgent.handoff.closed_external': 'Merged elsewhere and closed',
+    'projectAgent.handoff.already_landed': 'Changes landed on base',
+    'projectAgent.handoff.landedElsewhere': 'Changes landed elsewhere',
+    'projectAgent.handoff.delivered': 'Merged',
+    'projectAgent.handoff.repairing': 'Repairing',
+    'projectAgent.handoff.discarded': 'Discarded',
+    'projectAgent.handoff.failure': 'Delivery failed',
+    'projectAgent.handoff.current': 'Current checkout',
+    'projectAgent.handoff.different': 'Differs from base',
+    'projectAgent.handoff.summary': '{modified} changed, {untracked} untracked',
+    'projectAgent.handoff.overflow': 'More actions',
+    'projectAgent.handoff.open': 'Open PR link',
+    'projectAgent.handoff.copy': 'Copy branch name',
+    'projectAgent.handoff.copied': 'Branch name copied',
+    'projectAgent.handoff.cleaned': 'Worktree removed',
+    'projectAgent.handoff.retained': 'Worktree retained',
+    'projectAgent.handoff.published': 'Published branch',
+    'projectAgent.handoff.landedOn': 'Landed on',
     'projectAgent.handoff.ready': 'Ready to merge',
     'projectAgent.handoff.paused': 'Merge paused',
     'projectAgent.handoff.conflict': 'Merge conflict',

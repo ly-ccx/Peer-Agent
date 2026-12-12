@@ -282,3 +282,14 @@ test('coordination IPC validates scope, pagination and action unions before forw
   scheduled.shift()();
   assert.deepEqual(changed, [['project-agent:changed', { workspaceIds: [workspaceId] }]]);
 });
+
+test('all delivery choices keep operation identity and cleanup intent on the dedicated port', async () => {
+  const { handlers, calls } = harness();
+  for (const [i, action] of ['merge_to_base_branch', 'publish_branch_for_pr', 'mark_already_landed', 'mark_already_landed'].entries()) {
+    const request = { workspaceId: 'w', sessionId: 's', cardId: 'card', questionId: 'q', operationId: String(i), action,
+      ...(action === 'mark_already_landed' ? { cleanupWorktree: i === 2 } : {}) };
+    await handlers.get('project-agent:act-handoff-card')({}, request);
+    assert.deepEqual(calls[i], ['act-handoff-card', request]);
+  }
+  assert.equal(calls.length, 4);
+});

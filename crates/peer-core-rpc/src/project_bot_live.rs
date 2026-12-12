@@ -803,8 +803,7 @@ fn submit_input_error_code(code: &'static str) -> &'static str {
 }
 
 pub fn handle_handoff_card(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
-    let Ok(request) =
-        serde_json::from_value::<peer_project_agent::acceptance::HandoffCardRequest>(params)
+    let Ok(request) = serde_json::from_value::<peer_protocol::handoff::HandoffCardRequest>(params)
     else {
         return Ok(
             json!({"ok":false,"handled":false,"status":"rejected","reason":"INVALID_INPUT"}),

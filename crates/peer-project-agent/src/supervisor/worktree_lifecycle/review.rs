@@ -34,6 +34,17 @@ impl SessionSupervisor {
         }
         let handle = self.worktree_handle_from_plan(plan, true).ok()??;
         let repair_tip = plan["handoffRepair"]["targetTip"].as_str();
+        if let Some(tip) = repair_tip
+            && plan["handoffRepair"]["priorHandoff"]["deliveryMode"] == "isolated_base_worktree"
+        {
+            let name = plan["handoffRepair"]["priorHandoff"]["targetBranch"].as_str()?;
+            if worktree::base_tip(&handle.repository_root, name)?.as_str() != tip {
+                return None;
+            }
+            let mut snapshot = self.worktrees.delivery_snapshot(&handle, None).ok()??;
+            snapshot.target_tip = Some(tip.into());
+            return Some(snapshot);
+        }
         self.worktrees.delivery_snapshot(&handle, repair_tip).ok()?
     }
 
@@ -207,5 +218,23 @@ impl SessionSupervisor {
             return None;
         }
         Some(snapshot.task_head)
+    }
+}
+
+#[cfg(feature = "test-fixtures")]
+impl SessionSupervisor {
+    /// Run the real deterministic verifier and register the frozen diff for RPC fixtures.
+    pub fn review_handoff_fixture(&self, plan: &mut Value) {
+        let snapshot = self.observe_delivery_review(plan);
+        self.evaluate_deterministic_criteria(plan);
+        let mut refs = self.indexed_evidence_refs_for_plan(plan);
+        refs.insert(
+            self.finish_delivery_review(plan, snapshot, &refs)
+                .expect("review evidence"),
+        );
+        Self::complete_worker_plan(plan, refs);
+        plan["resultAcceptance"] =
+            json!({"acceptedAt":crate::now_iso_offset_ms(1),"acceptedBy":"user"});
+        self.save_plan_json(plan).unwrap();
     }
 }

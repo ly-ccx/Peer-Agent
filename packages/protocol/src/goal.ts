@@ -135,6 +135,14 @@ function handoffStoppedReasonLabel(reason: string | undefined, locale: 'zh' | 'e
   const dest = branch || (locale === 'zh' ? '未确认目标分支' : 'unconfirmed target branch');
   const label = (cn: string, en: string) => locale === 'zh' ? `${dest}：${cn}` : `${dest}: ${en}`;
   switch (handoffReason(reason)) {
+    case 'mismatch': return label('主目录分支与任务基线不一致。可单独合回基线或推送任务分支提 PR。', 'The checkout differs from the task base. Merge into the base separately or publish the task branch for a PR.');
+    case 'occupied': return label('另一工作树上的基线分支有未提交改动。请先处理改动或推送任务分支提 PR。', 'Another checkout of the base has local changes. Resolve them or publish the task branch.');
+    case 'missing': return label('未找到可合回的基线分支，请核对基线或推送任务分支。', 'Base branch unavailable. Check the base or publish the task branch.');
+    case 'landed': return label('检测到改动已合入，可结清卡片并选择是否清理任务工作树。', 'Changes have landed. Close the card and choose whether to remove the task worktree.');
+    case 'remoteMissing': return label('未找到可用的 origin 远端，请检查远端配置。', 'Check the origin remote configuration and try again.');
+    case 'pushFailed': return label('推送失败，请检查网络、远端权限和分支状态后重试。', 'Push failed. Check connectivity, access and branch history.');
+    case 'unsaved': return label('任务工作树有未提交改动，已保留全部文件。可选择仅结清卡片。', 'Local changes were preserved. You can close the card without cleanup.');
+    case 'occupiedClean': return label('基线分支或工作树正被占用，请稍后重新检查。', 'The branch or worktree is busy. Check again later.');
     case 'dirty': return label('目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。', 'Local changes or an unfinished Git operation prevented the merge from starting.');
     case 'changed': return label('目标分支或提交已变化。', 'The target branch or commit changed.');
     case 'conflict': return label('存在合并冲突。', 'Merge conflicts detected.');
@@ -162,7 +170,7 @@ function handoffStoppedReasonLabel(reason: string | undefined, locale: 'zh' | 'e
         ? '找不到这条任务的隔离现场，没法合并。'
         : 'the isolated worktree is missing, so this cannot merge';
     default:
-      return label('合回已暂停。', 'Merge paused.') + (reason ? ` (${reason})` : '');
+      return label('合回已暂停。', 'Merge paused.');
   }
 }
 
@@ -192,6 +200,9 @@ export function formatGoalDeliveryHandoff(
   if (!handoff?.status || handoff.status === 'idle') return undefined;
   const branch = handoffTarget(handoff, input.deliveryBinding);
   const target = handoffTargetLabel({ ...handoff, targetBranch: branch });
+  if (handoff.status === 'already_landed') return locale === 'zh' ? '改动已合入，等待结清' : 'Changes landed, ready to close';
+  if (handoff.status === 'closed_external') return locale === 'zh' ? '已另行合入并结清' : 'Merged elsewhere and closed';
+  if (handoff.status === 'published_branch') return locale === 'zh' ? '已推送任务分支' : 'Task branch published';
   if (handoff.status === 'delivering') {
     return locale === 'zh'
       ? (branch ? `正在合回至${branch}` : '正在合回（未确认目标分支）')
@@ -245,6 +256,9 @@ export function formatGoalDeliveryHandoffLamp(
     }
     return undefined;
   }
+  if (handoff.status === 'already_landed') return locale === 'zh' ? '改动已合入，等待结清' : 'Changes landed, ready to close';
+  if (handoff.status === 'closed_external') return locale === 'zh' ? '已另行合入并结清' : 'Merged elsewhere and closed';
+  if (handoff.status === 'published_branch') return locale === 'zh' ? '已推送任务分支' : 'Task branch published';
   if (handoff.status === 'delivering') {
     return locale === 'zh' ? `正在合回至${dest}` : `merging into ${dest}`;
   }
@@ -550,13 +564,13 @@ export type GoalRunnerPhase =
 export type GoalQualityReviewStatus = 'reviewing' | 'passed' | 'failed';
 
 /** 把隔离改动合并进目标分支的结果；不做排队 UI。展示不要求先验收。 */
-export type GoalDeliveryHandoffStatus = 'idle' | 'delivering' | 'delivered' | 'stopped';
+export type GoalDeliveryHandoffStatus = 'already_landed' | 'published_branch' | 'closed_external' | 'idle' | 'delivering' | 'delivered' | 'stopped';
 
 /**
  * 交付模式（ADR 68）：merge=隔离任务线合回目标分支；direct=改动直接落在当前工作区。
  * 缺省视为 'merge'（存量记录无此字段，向后兼容）。
  */
-export type GoalDeliveryMode = 'merge' | 'direct';
+export type GoalDeliveryMode = 'merge' | 'direct' | 'isolated_base_worktree';
 
 export interface GoalDeliveryHandoff extends HandoffSnapshot {
   readonly status: GoalDeliveryHandoffStatus;

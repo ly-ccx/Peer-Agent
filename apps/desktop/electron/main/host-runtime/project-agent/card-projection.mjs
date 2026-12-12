@@ -229,7 +229,7 @@ function handoffCards(facts) {
     const targetBranch = handoffTarget(row.handoff, binding);
     const baseRef = row.handoff?.baseRef ?? binding?.baseRef;
     const stoppedReason = row.handoff?.stoppedReason ?? row.handoff?.reason;
-    const actions = handoffActions(row.handoff?.status, stoppedReason);
+    const actions = handoffActions(row.handoff?.status, stoppedReason, row.handoff?.branchMismatch);
     const reason = formatGoalDeliveryHandoff({ deliveryHandoff: { ...row.handoff, stoppedReason },
       deliveryBinding: { ...binding, executionIsolation: 'worktree' } });
     const questionId = row.questionId || 'handoff';
@@ -237,13 +237,22 @@ function handoffCards(facts) {
     const { dirtySummary, conflictFiles, conflictFilesTotal, conflictFilesTruncated, conflictFilesUnknown, updatedAt } = row.handoff ?? {};
     return draft({ cardId, kind: 'question',
       content: `「${row.title}」${reason || `待合回改动，目标分支：${targetBranch || '未确认目标分支'}`}`,
-      handoff: { title: row.title, matterNumber: row.matterNumber, matterId: row.matterId, targetBranch,
+      handoff: { status: row.handoff?.status, branchMismatch: row.handoff?.branchMismatch,
+        expectedBaseBranch: row.handoff?.expectedBaseBranch, canMergeToBaseBranch: row.handoff?.canMergeToBaseBranch,
+        baseWorktreePath: row.handoff?.baseWorktreePath, alreadyLandedOn: row.handoff?.alreadyLandedOn,
+        baseBranchTip: row.handoff?.baseBranchTip, deliveryMode: row.handoff?.deliveryMode,
+        deliveredTargetBranch: row.handoff?.deliveredTargetBranch, deliveredCommit: row.handoff?.deliveredCommit,
+        landedCommit: row.handoff?.landedCommit, matchKind: row.handoff?.matchKind,
+        publishedRemote: row.handoff?.publishedRemote, publishedCommit: row.handoff?.publishedCommit,
+        publishedBranch: row.handoff?.publishedBranch, compareUrl: row.handoff?.compareUrl,
+        landedRef: row.handoff?.landedRef, worktreeCleaned: row.handoff?.worktreeCleaned, title: row.title, matterNumber: row.matterNumber, matterId: row.matterId, targetBranch,
         targetTip: row.handoff?.targetTip ?? binding?.expectedTargetTip ?? binding?.targetTip, baseRef,
         baseCommit: row.handoff?.baseCommit ?? binding?.baseCommit, repoId: row.handoff?.repoId ?? binding?.repoId ?? binding?.repoKey,
         baseDiverged: Boolean(row.handoff?.baseDiverged || binding?.baseDiverged ||
           (baseRef && baseRef !== 'HEAD' && targetBranch && baseRef.replace(/^origin\//, '') !== targetBranch)),
         stoppedReason, dirtySummary, conflictFiles, conflictFilesTotal, conflictFilesTruncated, conflictFilesUnknown, updatedAt, actions },
-      factResolved: row.deferred === true, factState: row.deferred ? 'deferred' : '',
+      factResolved: row.deferred === true || ['closed_external', 'published_branch'].includes(row.handoff?.status),
+      factState: row.deferred ? 'deferred' : row.handoff?.status ?? '',
       actions: actions.map(action => ({ id: action, channel: 'project-agent:act-handoff-card',
         payload: { action, sessionId: row.sessionId, questionId, cardId } })),
       refs: refs({ sessionId: row.sessionId, questionId }),
