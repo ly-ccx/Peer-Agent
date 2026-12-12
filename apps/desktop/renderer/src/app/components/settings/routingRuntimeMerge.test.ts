@@ -65,5 +65,7 @@ test('mergeRoutingRuntimes enriches external engines when background probes reso
   assert.equal(after.runtimes[1]?.ready, true);
   assert.equal(after.runtimes[1]?.subtitle, 'codex 0.42.0');
   assert.deepEqual(after.runtimes[1]?.models.map((m) => m.id), ['default', 'gpt-5.4']);
+  const swapped = { ...probe, routingModels: [{ ...probe.routingModels![0]!, id: 'gpt-6.3-astra' }] };
+  assert.notEqual(after.probeSignature, mergeRoutingRuntimes(baseRuntimes, { 'codex-default': swapped }, new Set()).probeSignature);
   assert.ok(after.probeSignature.includes('codex-default:1:1:codex 0.42.0'));
 });

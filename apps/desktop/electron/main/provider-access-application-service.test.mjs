@@ -23,12 +23,12 @@ function createHarness(overrides = {}) {
     startGrokOAuthLogin() { throw new Error('unexpected_grok_login'); },
     ensureFreshTokens: async (tokens) => ({ tokens, refreshed: false }),
     ensureFreshGrokTokens: async (tokens) => ({ tokens, refreshed: false }),
-    listSubscriptionModels: async () => ({ models: [{ id: 'gpt-5' }], source: 'builtin' }),
     listModelCatalogForChannel: async () => ({ models: [{ id: 'remote' }], source: 'remote' }),
     listGrokBuildModels: async () => ({ models: [], source: 'remote' }),
     resolveChannel: (config) => ({ ...config, headers: { Authorization: 'Bearer secret' }, wire: 'openai' }),
   };
   const service = createProviderAccessApplicationService({
+    listAccountModels: async () => ({success:true, models:[{id:'gpt-5'}],source:'remote'}),
     fetchQuota: async (id, force) => ({ id, force }),
     listProviders: () => providers.map((provider) => ({ ...provider })),
     addProvider: (draft) => {
@@ -82,8 +82,7 @@ test('provider access forwards quota and model discovery modes', async () => {
   assert.deepEqual(await service.listModels('p1'), {
     success: true,
     models: [{ id: 'gpt-5' }],
-    source: 'builtin',
-    error: undefined,
+    source: 'remote',
   });
   assert.deepEqual(await service.fetchModels({ channelId: 'openai', apiKey: 'secret' }), {
     success: true,
@@ -284,4 +283,13 @@ test('form fetchModels keeps plain remote behavior for gateways without a declar
     models: [],
     error: 'models list failed: HTTP 500 boom',
   });
+});
+
+test('ChatGPT list passes only identity and intent to Core without desktop credentials', async () => {
+  const reply = { success: true, models: [{ id: 'gpt-6.9-future' }], source: 'cache', stale: true, fetchedAt: 10 };
+  const { service } = createHarness({ ports: {
+    getCredential: () => assert.fail('desktop token lookup'),
+    listAccountModels: async request => { assert.deepEqual(request, { id: 'p1', force: true }); return reply; },
+  } });
+  assert.deepEqual(await service.listModels('p1', true), reply);
 });

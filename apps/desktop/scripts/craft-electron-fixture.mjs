@@ -28,7 +28,7 @@ async function buildFixture(output, fixture, installFixtureApi) {
     <body><div id="root"></div><script>(${installFixtureApi.toString()})();</script><script type="module" src="./fixture.js"></script></body></html>`);
 }
 
-export async function openCraftFixture(t, fixture, installFixtureApi, { width = 1100, height = 760 } = {}) {
+export async function openCraftFixture(t, fixture, installFixtureApi, { width = 1100, height = 760, focusable = true, useContentSize = false } = {}) {
   const shots = process.env.PEER_CRAFT_SCREENSHOTS;
   const output = await mkdtemp(path.join(tmpdir(), 'peer-craft-'));
   t.after(() => rm(output, { recursive: true, force: true }));
@@ -37,7 +37,7 @@ export async function openCraftFixture(t, fixture, installFixtureApi, { width = 
   await writeFile(launcher, `const {app,BrowserWindow}=require('electron');
     const createWindow=require(${JSON.stringify(electronTestWindowPath)}).setupElectronFixtureWindows(app,BrowserWindow);
     app.setPath('userData',${JSON.stringify(path.join(output, 'profile'))});
-    app.whenReady().then(() => createWindow({ width: ${width}, height: ${height}, webPreferences: { sandbox: true, contextIsolation: true } })
+    app.whenReady().then(() => createWindow({ width: ${width}, height: ${height}, focusable: ${focusable}, useContentSize: ${useContentSize}, webPreferences: { sandbox: true, contextIsolation: true } })
       .loadFile(${JSON.stringify(path.join(output, 'index.html'))}));`);
   const app = await launchElectronTest({ args: [launcher], executablePath: require('electron') });
   t.after(() => app.close());

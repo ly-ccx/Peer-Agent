@@ -125,17 +125,23 @@ impl ManagedCli {
         }
     }
 
-    /// Catalog probes keep the caller HOME so a signed-in engine sees the same
-    /// account a live turn would. The working directory stays the probe directory.
-    /// Tests still honor an explicit parent environment and do not write the user profile.
+    /// Isolate unbound and gateway probes. BYOS uses the same HOME as an ACP turn.
     pub(super) async fn spawn_acp(
         launch: &ResolvedLaunch,
         args: &[&str],
         cwd: &Path,
-        _probe: bool,
+        isolated: bool,
         policy: Option<&peer_protocol::runtime_manifest::RuntimeAcpPolicy>,
     ) -> io::Result<Self> {
-        Self::start(launch, args, cwd, None, false, CliEnvironment::Acp(policy)).await
+        Self::start(
+            launch,
+            args,
+            cwd,
+            isolated.then_some(cwd),
+            false,
+            CliEnvironment::Acp(policy),
+        )
+        .await
     }
 
     pub(super) async fn spawn_with_environment(
@@ -267,7 +273,8 @@ impl ManagedCli {
                     c.env(key, value);
                 }
             }
-            if let Some((name, path)) = &launch.config_override {
+            // Version/schema captures must never inherit an account override.
+            if !capture_exit && let Some((name, path)) = &launch.config_override {
                 c.env(name, path);
             }
             if probe_home.is_some()
@@ -430,7 +437,10 @@ impl ManagedCli {
     }
     pub(super) async fn line(&mut self, limit: usize) -> io::Result<Vec<u8>> {
         if self.partial.len() > limit {
-            return Err(io::Error::other("oversize runtime frame"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize runtime frame",
+            ));
         }
         let mut pending = PendingCatalogIo(self.probing_catalog);
         let read = (&mut self.output)
@@ -439,7 +449,13 @@ impl ManagedCli {
             .await;
         pending.0 = false;
         read?;
-        if self.partial.len() > limit || self.partial.pop() != Some(b'\n') {
+        if self.partial.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversize runtime frame",
+            ));
+        }
+        if self.partial.pop() != Some(b'\n') {
             return Err(io::Error::other("incomplete runtime frame"));
         }
         Ok(std::mem::take(&mut self.partial))

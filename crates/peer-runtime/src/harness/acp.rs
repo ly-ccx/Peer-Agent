@@ -1464,7 +1464,7 @@ impl AcpLease {
         if !manifest.capabilities.direct_chat || !manifest.capabilities.mid_turn_cancel {
             return Err("runtime_acp_policy_unverified");
         }
-        let launch = super::instance::resolve_instance(instance, None).await?;
+        let launch = super::instance::resolve_instance(instance).await?;
         let settings = &instance.instance.settings;
         let fingerprint = super::instance::launch_fingerprint(
             instance,
@@ -1477,7 +1477,7 @@ impl AcpLease {
         let lease = RuntimePool::global()
             .acquire(key, instance.revision, ttl, async move || {
                 let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
-                let probe = super::instance::resolve_instance(instance, Some(dir.path())).await?;
+                let probe = super::instance::resolve_instance(instance).await?;
                 let probed =
                     super::instance::probe_version(manifest, &probe, dir.path(), &[]).await;
                 if let Err(code) = &probed

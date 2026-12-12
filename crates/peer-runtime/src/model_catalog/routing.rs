@@ -236,12 +236,7 @@ fn external_candidate(
         .instances
         .iter()
         .find(|row| row.settings.instance_id == id)
-        .cloned()
-        .or_else(|| {
-            crate::harness::discovered_instances(&snapshot)
-                .into_iter()
-                .find(|row| row.settings.instance_id == id)
-        })?;
+        .cloned()?;
     if !instance.settings.enabled || target.fast_mode == Some(true) {
         return None;
     }

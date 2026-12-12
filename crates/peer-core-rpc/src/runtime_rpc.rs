@@ -31,13 +31,27 @@ pub(super) async fn probe(
 ) -> Result<Value, RpcError> {
     let query: Probe = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("invalid runtime probe"))?;
-    if query.kind == RuntimeKind::Codex {
-        let key = (
-            ctx.config.data_home.clone(),
-            "local:codex".into(),
-            "legacy".into(),
-        );
-        return PROBES.run(key, probe_kind(query.kind, None)).await;
+    if matches!(query.kind, RuntimeKind::Codex | RuntimeKind::ClaudeCode) {
+        let manifest = if query.kind == RuntimeKind::Codex {
+            "codex"
+        } else {
+            "claude_code"
+        };
+        let id = preset(ManifestCatalog::get(manifest).expect("native manifest"))
+            .settings
+            .instance_id;
+        let mut result = probe_instances(
+            ctx,
+            RuntimeInstancesProbeInput::Instance { instance_id: id },
+        )
+        .await?;
+        let mut observation = result["probes"][0].take();
+        observation["instanceId"] = json!(if query.kind == RuntimeKind::Codex {
+            "local:codex"
+        } else {
+            "local:claude"
+        });
+        return Ok(observation);
     }
     Ok(probe_kind(query.kind, Some(&ctx.config.data_home)).await)
 }
@@ -284,7 +298,7 @@ async fn set_default(
     })
     .await?;
     let revision = selection.revision;
-    let observation = probe_configured(&ctx.config.data_home, selection).await?;
+    let observation = probe_configured(&ctx.config.data_home, selection, true).await?;
     if observation["admitted"] != true {
         let mut data = json!({
             "admissionCode": observation["admissionCode"],
@@ -323,6 +337,7 @@ async fn probe_instances(
                     .iter()
                     .find(|row| row.settings.instance_id == instance_id)
                     .cloned();
+                let configured = persisted.is_some();
                 let found = persisted
                     .or_else(|| {
                         ManifestCatalog::list()
@@ -331,11 +346,16 @@ async fn probe_instances(
                             .find(|row| row.settings.instance_id == instance_id)
                     })
                     .ok_or(InstanceStoreError::new("RUNTIME_INSTANCE_NOT_FOUND"))?;
-                vec![found]
+                vec![(found, configured)]
             }
             RuntimeInstancesProbeInput::All { .. } => {
                 let discovered = discovered_instances(&snapshot);
-                snapshot.instances.into_iter().chain(discovered).collect()
+                snapshot
+                    .instances
+                    .into_iter()
+                    .map(|i| (i, true))
+                    .chain(discovered.into_iter().map(|i| (i, false)))
+                    .collect()
             }
         };
         Ok((revision, candidates))
@@ -347,13 +367,13 @@ async fn probe_instances(
     let mut completed = Vec::new();
     loop {
         while workers.len() < 4 {
-            let Some((index, instance)) = candidates.next() else {
+            let Some((index, (instance, configured))) = candidates.next() else {
                 break;
             };
             let home = ctx.config.data_home.clone();
             workers.spawn(async move {
                 let frozen = FrozenRuntimeInstance { revision, instance };
-                probe_configured(&home, frozen)
+                probe_configured(&home, frozen, configured)
                     .await
                     .map(|result| (index, result))
             });
@@ -379,14 +399,20 @@ async fn probe_instances(
 async fn probe_configured(
     home: &std::path::Path,
     frozen: FrozenRuntimeInstance,
+    configured: bool,
 ) -> Result<Value, RpcError> {
     let settings = &frozen.instance.settings;
-    let fingerprint = peer_protocol::javascript_json_digest(&json!(settings))
-        .map_err(|_| RpcError::internal_error("runtime probe identity failed"))?;
+    let fingerprint =
+        peer_protocol::javascript_json_digest(&json!([settings, configured, frozen.revision]))
+            .map_err(|_| RpcError::internal_error("runtime probe identity failed"))?;
     let key = (home.to_owned(), settings.instance_id.clone(), fingerprint);
     PROBES
         .run(key, async move {
-            let (mut observation, failure) = RuntimeCatalog::probe_configured(&frozen).await;
+            let (mut observation, failure) = if configured {
+                RuntimeCatalog::probe_configured(&frozen).await
+            } else {
+                RuntimeCatalog::probe_discovered(&frozen).await
+            };
             if failure.as_ref().is_some_and(|failure| {
                 matches!(
                     failure.code.as_str(),

@@ -795,6 +795,8 @@ case "$1:${2-}" in
     read -r init
     printf '%s\n' '{"id":1,"result":{"userAgent":"fixture"}}'
     read -r ready
+    read -r models
+    printf '%s\n' '{"id":2,"result":{"data":[],"nextCursor":null}}'
     ;;
   app-server:generate-json-schema)
     /bin/mkdir "$4/v2"

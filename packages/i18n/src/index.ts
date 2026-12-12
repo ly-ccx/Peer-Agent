@@ -6177,3 +6177,9 @@ export function createI18n(inputLocale?: string | null): I18nRuntime {
     capabilityDescription: (capability) => localize(capability.description, capability.localizedDescription),
   };
 }
+
+export const extendedEffortLabels = {
+  max: ['最大', 'Max'],
+  ultra: ['极高', 'Ultra'],
+  persistent: ['持续', 'Persistent'],
+} as const;

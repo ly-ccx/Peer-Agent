@@ -1,3 +1,4 @@
+import { extendedEffortLabels } from '@peer-agent/i18n';
 import { useId, useRef, useState, type ReactNode } from 'react';
 import type { RuntimeDeclaredCapabilities, RuntimeSettingKey, RuntimeSettingSection } from '@peer-agent/protocol';
 import { useInteractionLayer } from '../app/hooks/useInteractionLayer';
@@ -29,7 +30,7 @@ const detailTabs = [
   ['diagnostics', '协议与诊断', 'Protocol & diagnostics'],
 ] as const;
 
-const REASONING_EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'default', 'high', 'xhigh', 'max'] as const;
+const REASONING_EFFORT_ORDER = ['off', 'none', 'minimal', 'low', 'medium', 'default', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
 const REASONING_EFFORT_ZH: Record<(typeof REASONING_EFFORT_ORDER)[number], string> = {
   off: '关闭',
   none: '无',
@@ -39,7 +40,7 @@ const REASONING_EFFORT_ZH: Record<(typeof REASONING_EFFORT_ORDER)[number], strin
   default: '默认',
   high: '高',
   xhigh: '超高',
-  max: '最大',
+  max: extendedEffortLabels.max[0], ultra: extendedEffortLabels.ultra[0], persistent: extendedEffortLabels.persistent[0],
 };
 const REASONING_EFFORT_EN: Record<(typeof REASONING_EFFORT_ORDER)[number], string> = {
   off: 'Off',
@@ -50,7 +51,7 @@ const REASONING_EFFORT_EN: Record<(typeof REASONING_EFFORT_ORDER)[number], strin
   default: 'Default',
   high: 'High',
   xhigh: 'Extra high',
-  max: 'Max',
+  max: extendedEffortLabels.max[1], ultra: extendedEffortLabels.ultra[1], persistent: extendedEffortLabels.persistent[1],
 };
 
 /** Fixed low-to-high order. Chinese uses short labels; English keeps the canonical ids. */
@@ -77,6 +78,7 @@ export function formatReasoningEfforts(efforts: readonly string[], zh: boolean):
 export function runtimeCliMissing(entry: RuntimeDirectoryEntry) {
   if (entry.manifest.category === 'builtin') return false;
   if (entry.source === 'discovered') return false;
+  if (entry.probe?.diagnostic === 'runtime_model_catalog_timeout') return false;
   return !entry.probe?.installationPath;
 }
 
@@ -212,6 +214,9 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
             <div className="runtime-stat-v">{modelSummary}</div>
           </div>
         </div>
+        {!checking && models.length > 0 && !probe?.admitted && <p className="runtime-boundary-note" role="alert">
+          {zh ? '检测失败，以下为上次检测结果。' : 'Probe failed. Showing the previous catalog.'}
+        </p>}
         {boundary && tab === 'overview' && <p className="runtime-boundary-note">{boundary}</p>}
         {manifest.category === 'builtin' && <div className="runtime-detail-banner">
           <p>{zh
@@ -247,7 +252,7 @@ export function RuntimeEngineDetail({ entry, zh, isDefault, checking, actions, g
             {models.map(model => <span key={model} className="runtime-model-chip">{model}</span>)}
           </div>}
           {showFacts && <dl>
-            {!!efforts.length && <DetailRow label={zh ? '推理强度' : 'Reasoning effort'}>{formatReasoningEfforts(efforts, zh)}</DetailRow>}
+            {!!efforts.length && <DetailRow label={zh ? '共同推理强度' : 'Shared reasoning efforts'}>{formatReasoningEfforts(efforts, zh)}</DetailRow>}
             {probe?.installationPath && <DetailRow label={zh ? '可执行文件' : 'Executable'}><code>{probe.installationPath}</code></DetailRow>}
             {sectionFields.map(field => {
               const value = instance[field.key] ?? field.default;

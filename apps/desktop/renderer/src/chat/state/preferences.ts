@@ -1,3 +1,4 @@
+import { extendedEffortLabels } from '@peer-agent/i18n';
 import { createI18n } from '@peer-agent/i18n';
 import { isModelReasoningEffort, modelReasoningLevels, type LocalAccessLevel, type ModelReasoningEffort } from '@peer-agent/protocol';
 
@@ -260,7 +261,7 @@ const EFFORT_LABELS: Record<string, readonly [string, string]> = {
   default: ['默认', 'Default'],
   high: ['高', 'High'],
   xhigh: ['超高', 'Extra high'],
-  max: ['最大', 'Max'],
+  ...extendedEffortLabels,
 };
 
 /** Known ranks use one short label. Unknown factory ids are shown as declared. */

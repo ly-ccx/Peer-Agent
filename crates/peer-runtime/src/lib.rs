@@ -38,6 +38,7 @@ pub mod model_auth;
 pub mod model_catalog;
 pub mod model_config;
 mod model_oauth;
+pub use model_oauth::catalog as subscription_catalog;
 pub mod native_exec;
 mod network;
 mod oauth_callback;

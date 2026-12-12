@@ -888,6 +888,8 @@ export function resolveLlmModelOptionChoice(
 
 // ADR 28: 订阅(OAuth)登录后从远程拉取的可用模型项。
 export interface LlmModelInfo {
+  readonly reasoningDefaultEffort?: string;
+  readonly maxContextWindow?: number;
   readonly id: string;
   readonly label: string;
   // 模型创建时间戳(秒),用于"最新"排序;远程未提供时缺省。
@@ -918,14 +920,16 @@ export interface LlmModelInfo {
 }
 
 // 列模型结果。source 标明数据来源:
-// - 'builtin' : 订阅(codex 平面)内置权威目录,平面无列模型接口,内置即真值。
+// - 'builtin' : 离线保底。cache 只复用同账号的目录快照。
 // - 'remote'  : 通过 provider 的公开远程接口或官方 SDK 动态拉取。
 // - 'fallback': 远程失败后的兜底(保留以兼容历史诊断语义)。
 // - 'local'   : 从本机 provider 登录态/cache 派生的目录。
 export interface LlmModelListResult {
   readonly success: boolean;
   readonly models: readonly LlmModelInfo[];
-  readonly source?: 'builtin' | 'remote' | 'fallback' | 'local';
+  readonly source?: 'builtin' | 'remote' | 'fallback' | 'local' | 'cache';
+  readonly fetchedAt?: number;
+  readonly stale?: boolean;
   readonly error?: string;
 }
 

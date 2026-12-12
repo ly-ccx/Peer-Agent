@@ -20,8 +20,9 @@ export function engineState(entry: RuntimeDirectoryEntry, checking = false) {
   if (checking) return 'checking';
   const probe = entry.probe;
   const code = probe?.diagnostic ?? probe?.admissionCode;
-  if (code === 'runtime_acp_auth_required') return 'needsLogin';
-  if (code === 'runtime_catalog_probe_timeout') return 'timedOut';
+  if (code === 'runtime_account_unverified') return 'unverified';
+  if (code === 'runtime_acp_auth_required' || code === 'codex_unauthorized') return 'needsLogin';
+  if (code === 'runtime_catalog_probe_timeout' || code === 'runtime_model_catalog_timeout') return 'timedOut';
   if (entry.manifest.category === 'builtin' || probe?.admitted) return 'ready';
   if (probe?.diagnostic === 'runtime_not_installed') return 'missing';
   if (probe?.diagnostic === 'runtime_spawn_failed') return 'spawnFailed';
@@ -33,6 +34,7 @@ export function engineState(entry: RuntimeDirectoryEntry, checking = false) {
 
 export function engineStatus(entry: RuntimeDirectoryEntry, zh: boolean, checking = false) {
   const labels = {
+    unverified: ['账号目录未验证', 'Account catalog unverified'],
     disabled: ['已停用', 'Disabled'],
     checking: ['检测中…', 'Probing…'],
     ready: ['就绪', 'Ready'],
@@ -127,6 +129,13 @@ const reasons: Record<string, [string, string]> = {
   runtime_handshake_failed: ['协议握手失败。', 'The protocol handshake failed.'],
   runtime_schema_incompatible: ['CLI 协议版本不兼容。', 'The CLI protocol schema is incompatible.'],
   runtime_schema_unavailable: ['未能读取 CLI 协议。', 'The CLI protocol schema is unavailable.'],
+  codex_unauthorized: ['当前账号没有模型目录访问权限，请检查登录状态。', 'Catalog access denied. Check your sign-in.'],
+  runtime_catalog_cursor_loop: ['目录分页游标重复。', 'The catalog repeated a cursor.'],
+  runtime_catalog_invalid_cursor: ['目录分页游标无效。', 'Invalid catalog cursor.'],
+  runtime_catalog_page_limit: ['目录超过分页上限。', 'Catalog page limit exceeded.'],
+  runtime_frame_limit: ['引擎响应过大。', 'Engine response too large.'],
+  runtime_account_unverified: ['账号目录未验证，保存实例后可检测。', 'Account catalog unverified. Save the instance to check it.'],
+  runtime_model_catalog_timeout: ['模型目录查询超时，请重新检测。', 'Catalog query timed out. Re-check the engine.'],
   runtime_probe_unavailable: ['暂时无法读取引擎检测结果。', 'The engine probe result is unavailable.'],
   runtime_save_failed: ['未收到引擎配置保存回执。', 'No receipt was returned for this engine change.'],
   peer_core_not_ready: ['Core 暂不可达。', 'Core is unavailable.'],

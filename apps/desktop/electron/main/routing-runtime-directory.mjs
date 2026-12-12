@@ -13,14 +13,28 @@ export function recordRoutingRuntimeProbes(core, observations) {
   if (!core || !observations || !Array.isArray(observations.probes)) return observations;
   const revision = observations.revision;
   const existing = probeCache.get(core);
+  if (existing && revision < existing.revision) return observations;
   const probes = existing && existing.revision === revision
     ? new Map(existing.probes)
     : new Map();
   for (const probe of observations.probes) {
-    if (probe?.instanceId) probes.set(probe.instanceId, probe);
+    if (!probe?.instanceId) continue;
+    const prior = probes.get(probe.instanceId);
+    probes.set(probe.instanceId, !probe.admitted && prior?.capabilities && !probe.capabilities?.models?.length
+      ? { ...probe, capabilities: prior.capabilities, routingModels: prior.routingModels } : probe);
   }
   probeCache.set(core, { revision, probes });
   return observations;
+}
+
+export function markRoutingProbeFailure(core, params) {
+  const cached = probeCache.get(core);
+  if (!cached) return;
+  for (const [id, row] of cached.probes) {
+    if (params?.all || id === params?.instanceId) {
+      cached.probes.set(id, { ...row, admitted: false, diagnostic: 'runtime_probe_unavailable' });
+    }
+  }
 }
 
 export function clearRoutingRuntimeProbeCache(core) {

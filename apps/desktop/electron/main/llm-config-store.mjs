@@ -21,7 +21,6 @@ import {
 import {
   DEFAULT_SUBSCRIPTION_MODEL,
   SUBSCRIPTION_CATALOG,
-  SUBSCRIPTION_MODEL_IDS,
   getSubscriptionModelMetadata,
 } from './provider-adapters/openai-model-catalog.mjs';
 import {
@@ -189,6 +188,10 @@ const MODEL_PRICE_FIELDS = [
   'longContextInputThreshold', 'longContextInputPrice', 'longContextOutputPrice', 'longContextCacheReadPrice',
 ];
 
+function validSubscriptionId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) && !id.includes('..');
+}
+
 function applyExplicitModelMetadataPatch(item, patch) {
   const keepManualPricing = item.pricingSource === 'manual' && patch.pricingSource !== 'manual';
   if (patch.modelLabel !== undefined) {
@@ -229,6 +232,7 @@ function applyExplicitModelMetadataPatch(item, patch) {
     'maxOutputTokens',
     ...MODEL_PRICE_FIELDS,
     'reasoningParamStyle',
+    'reasoningDefaultEffort',
     'reasoningEffortMap',
     'supportsPromptCaching',
     'supportsVision',
@@ -245,6 +249,7 @@ export function createLlmConfigStore({
   configFile = pathOf('llmProviders'),
   credentialClient: providedCredentialClient,
   credentialDataHome,
+  invalidateCatalog = () => {},
   legacySecretDecryptor = decryptLegacySecret,
   providerFetch = fetchWithConnectionRecovery,
 } = {}) {
@@ -425,13 +430,9 @@ export function createLlmConfigStore({
     }
   }
 
-  // 订阅(codex 平面)provider 的就地迁移:
-  // - 旧版默认 model 是 gpt-5 / gpt-5-codex(按量计费命名),订阅平面已不适用;
-  //   非合法订阅 id 一律纠正为权威默认(gpt-5.5)。
-  // - 订阅链路原生支持思考强度(reasoning),历史记录里 supportsReasoning 多为 false,
-  //   统一开启,使聊天区出现思考强度档位。
-  // 返回是否发生改动,供 readAll 决定是否回写。
+  // Apply offline metadata only to legacy or bundled entries.
   function applySubscriptionModelMetadata(item) {
+    if (item?.metadataSource === 'remote' || item?.metadataSource === 'manual') return false;
     const metadata = getSubscriptionModelMetadata(item?.model);
     if (!metadata) return false;
     let changed = false;
@@ -505,23 +506,15 @@ export function createLlmConfigStore({
   function migrateSubscriptionItem(item) {
     if (!item || item.authMethod !== 'oauth_chatgpt') return false;
     let changed = false;
-    // 订阅条目自愈规则：
-    // 1) model 不在权威目录 -> 纠正为默认（历史行为，覆盖 gpt-5 / gpt-5-codex 等按量计费命名）。
-    // 2) model 与 modelLabel 错位（历史上 builtin 目录同步只更新了 label，未同步 model id，
-    //    导致显示 GPT-6 Astra 实发 gpt-5.5 的 404）：若 label 能唯一对应目录条目，则按 label
-    //    恢复真实 model id；无法恢复时回退默认。
-    if (!item.model || !SUBSCRIPTION_MODEL_IDS.has(item.model)) {
-      const label = typeof item.modelLabel === 'string' ? item.modelLabel.trim() : '';
-      const byLabel = label
-        ? SUBSCRIPTION_CATALOG.filter((m) => m.label === label)
-        : [];
-      if (byLabel.length === 1) {
-        item.model = byLabel[0].id;
-      } else {
-        item.model = DEFAULT_SUBSCRIPTION_MODEL;
-      }
+    // Only repair the recorded legacy label/id mismatch. Absence from the
+    // offline list says nothing about entitlement or user-entered ids.
+    const legacy = item.model === 'gpt-5.5' && !['manual', 'remote'].includes(item.metadataSource)
+      ? SUBSCRIPTION_CATALOG.filter(m => m.label === item.modelLabel?.trim()) : [];
+    if (!item.model || legacy.length === 1) {
+      item.model = legacy[0]?.id ?? DEFAULT_SUBSCRIPTION_MODEL;
       changed = true;
     }
+    if (['manual', 'remote'].includes(item.metadataSource)) return changed;
     if (item.supportsReasoning !== true) {
       item.supportsReasoning = true;
       changed = true;
@@ -1150,7 +1143,13 @@ export function createLlmConfigStore({
     const isSubscription = method === 'oauth_chatgpt';
     const isGrokOAuth = method === 'oauth_grok';
     const selectedModel = model || (isSubscription ? DEFAULT_SUBSCRIPTION_MODEL : defaults.model);
-    const subscriptionMetadata = isSubscription ? getSubscriptionModelMetadata(selectedModel) : null;
+    if (isSubscription && !validSubscriptionId(selectedModel)) {
+      throw new Error('model_selection_invalid');
+    }
+    const discovered = isSubscription && ['manual', 'remote'].includes(metadataSource);
+    const subscriptionMetadata = discovered
+      ? { contextWindow, supportsReasoning, supportsVision, reasoningEffortLevels: reasoningEffortValues }
+      : isSubscription ? getSubscriptionModelMetadata(selectedModel) : null;
     const resolved = resolveChannel({
       channelId,
       wireOverride,
@@ -1185,10 +1184,9 @@ export function createLlmConfigStore({
       connectionState: 'pending_verification',
       name: isSubscription ? CHATGPT_SUBSCRIPTION_NAME : isGrokOAuth ? (name || 'Grok 官方') : name || provider || 'Untitled',
       baseUrl: isSubscription ? CHATGPT_SUBSCRIPTION_BASE_URL : baseUrl || defaults.baseUrl,
-      // 订阅默认落到权威清单的最新模型(gpt-5.5),非订阅沿用各家 preset。
       model: selectedModel,
       modelLabel: modelLabel || undefined,
-      metadataSource: isSubscription ? 'builtin' : metadataSource,
+      metadataSource: isSubscription && !discovered ? 'builtin' : metadataSource,
       pricingSource: isSubscription ? undefined : pricingSource,
       currency: !isSubscription && ['USD', 'CNY'].includes(input.currency) ? input.currency : undefined,
       metadataSyncedAt: isSubscription ? new Date().toISOString() : metadataSyncedAt,
@@ -1228,7 +1226,7 @@ export function createLlmConfigStore({
       reasoningEffortLevels: subscriptionMetadata?.reasoningEffortLevels
         ? [...subscriptionMetadata.reasoningEffortLevels]
         : resolved.reasoningEffortLevels || undefined,
-      reasoningDefaultEffort: resolved.reasoningDefaultEffort || undefined,
+      reasoningDefaultEffort: input.reasoningDefaultEffort ?? subscriptionMetadata?.reasoningDefaultEffort ?? resolved.reasoningDefaultEffort,
       customHeaders: customHeaders || undefined,
     };
     item.provider = legacyProviderForWire(resolved.wire);
@@ -1284,6 +1282,7 @@ export function createLlmConfigStore({
     if (patch.model !== undefined) {
       const nextModel = String(patch.model || '').trim();
       if (!nextModel) throw new Error('model is required');
+      if (item.authMethod === 'oauth_chatgpt' && !validSubscriptionId(nextModel)) throw new Error('model_selection_invalid');
       // 同渠道内 model id 必须唯一；允许保留自身当前值。
       if (items.some((other) => other.id !== id
         && (other.groupId || other.id) === groupId
@@ -1310,6 +1309,7 @@ export function createLlmConfigStore({
       delete item.customHeadersInvalid;
     }
     if (leavingOAuth) {
+      invalidateCatalog(groupId);
       syncGroupSecretMetadata(items, groupId, {
         oauthConfigured: false,
         oauthExpires: undefined,
@@ -1322,7 +1322,13 @@ export function createLlmConfigStore({
       item.channelId = 'openai';
       delete item.wireOverride;
       item.provider = 'openai';
-      item.supportsReasoning = true;
+      if (item.metadataSource === 'remote') {
+        delete item.modelOptions;
+        delete item.modelOptionValues;
+        if (Array.isArray(patch.reasoningEffortValues)) item.reasoningEffortLevels = [...patch.reasoningEffortValues];
+      } else {
+        item.supportsReasoning = true;
+      }
       applySubscriptionModelMetadata(item);
     }
     if (item.authMethod === 'oauth_grok') {
@@ -1393,6 +1399,7 @@ export function createLlmConfigStore({
       () => removeGroupSecrets(groupId),
       () => {
         writeAll(items, remainingChannels);
+        invalidateCatalog(groupId);
         return items.map(toView);
       },
     );
@@ -1552,6 +1559,8 @@ export function createLlmConfigStore({
       supportsPromptCaching: patch.supportsPromptCaching,
       reasoningParamStyle: patch.reasoningParamStyle,
       reasoningEffortMap: patch.reasoningEffortMap,
+      reasoningEffortValues: patch.reasoningEffortValues,
+      reasoningDefaultEffort: patch.reasoningDefaultEffort,
       customHeaders: patch.customHeaders ?? source.customHeaders,
     });
   }
@@ -1630,6 +1639,7 @@ export function createLlmConfigStore({
       () => setGroupOAuthTokens(groupId, tokens),
       () => {
         writeAll(items);
+        invalidateCatalog(groupId);
         return toView(item);
       },
       { denyPendingOAuth: options.allowPending !== true },

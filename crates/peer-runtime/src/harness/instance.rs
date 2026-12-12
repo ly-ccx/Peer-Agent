@@ -91,9 +91,29 @@ impl FrozenRuntimeInstance {
     }
 }
 
+fn account_directory(
+    explicit: Option<PathBuf>,
+    inherited: Option<PathBuf>,
+    native: Option<PathBuf>,
+) -> Result<PathBuf, &'static str> {
+    let required = explicit.is_some();
+    let path = explicit
+        .or(inherited)
+        .or(native)
+        .ok_or("runtime_config_dir_unavailable")?;
+    if !path.is_absolute() || ((required || path.exists()) && !path.is_dir()) {
+        return Err("runtime_config_dir_unavailable");
+    }
+    if path.is_dir() {
+        path.canonicalize()
+            .map_err(|_| "runtime_config_dir_unavailable")
+    } else {
+        Ok(path)
+    }
+}
+
 pub(super) async fn resolve_instance(
     instance: &FrozenRuntimeInstance,
-    probe_home: Option<&Path>,
 ) -> Result<ResolvedLaunch, &'static str> {
     let settings = &instance.instance.settings;
     let manifest = instance.manifest();
@@ -105,26 +125,20 @@ pub(super) async fn resolve_instance(
         .iter()
         .find(|mode| mode.id == settings.auth_mode)
         .ok_or("runtime_auth_mode_unsupported")?;
-    if let Some(name) = &auth.config_dir_env {
-        let config = if let Some(home) = probe_home
-            .filter(|_| instance.kind() == RuntimeKind::Acp || settings.config_dir.is_none())
-        {
-            let path = home.join("engine-config");
-            std::fs::create_dir(&path).map_err(|_| "runtime_probe_directory")?;
-            Some(path)
-        } else if let Some(path) = settings.config_dir.as_deref() {
-            let path = Path::new(path);
-            if !path.is_dir() {
-                return Err("runtime_config_dir_unavailable");
-            }
-            Some(
-                path.canonicalize()
-                    .map_err(|_| "runtime_config_dir_unavailable")?,
-            )
-        } else {
-            None
-        };
-        launch.config_override = config.map(|path| (name.clone(), path));
+    if auth.id == RuntimeAuthMode::Byos
+        && let Some(name) = &auth.config_dir_env
+    {
+        let configured = settings.config_dir.as_deref().map(PathBuf::from);
+        let inherited = std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let native = auth
+            .default_config_dir
+            .as_deref()
+            .and_then(|dir| dir.strip_prefix("~/"))
+            .and_then(|dir| std::env::home_dir().map(|home| home.join(dir)));
+        let path = account_directory(configured, inherited, native)?;
+        launch.config_override = Some((name.clone(), path));
     }
     Ok(launch)
 }
@@ -136,7 +150,7 @@ pub async fn admit_codex_instance(
     instance: &FrozenRuntimeInstance,
     binding: &RuntimeBinding,
 ) -> Result<AdmittedCodexLaunch, RuntimeDenied> {
-    let (probe, admission, launch) = observe_instance(instance, Some(binding)).await;
+    let (probe, admission, launch) = observe_instance(instance, Some(binding), true).await;
     admission?;
     launch.map(AdmittedCodexLaunch).ok_or(RuntimeDenied {
         code: "runtime_instance_manifest_mismatch",
@@ -161,7 +175,7 @@ pub async fn admit_claude_instance(
     if instance.kind() != RuntimeKind::ClaudeCode || binding.kind != RuntimeKind::ClaudeCode {
         return Err(mismatch());
     }
-    let (_, admission, launch) = observe_instance(instance, Some(binding)).await;
+    let (_, admission, launch) = observe_instance(instance, Some(binding), true).await;
     admission?;
     launch
         .map(claude::AdmittedClaudeLaunch)
@@ -172,7 +186,7 @@ pub async fn admit_acp_instance(
     instance: &FrozenRuntimeInstance,
     binding: &RuntimeBinding,
 ) -> Result<(), RuntimeDenied> {
-    let (_, admission, _) = observe_instance(instance, Some(binding)).await;
+    let (_, admission, _) = observe_instance(instance, Some(binding), true).await;
     admission
 }
 
@@ -180,7 +194,7 @@ pub async fn admit_direct_instance(
     instance: &FrozenRuntimeInstance,
     binding: &RuntimeBinding,
 ) -> Result<(), RuntimeDenied> {
-    let (_, admission, _) = observe_instance(instance, Some(binding)).await;
+    let (_, admission, _) = observe_instance(instance, Some(binding), true).await;
     admission
 }
 
@@ -188,13 +202,13 @@ pub async fn admit_direct_instance_with_probe(
     instance: &FrozenRuntimeInstance,
     binding: &RuntimeBinding,
 ) -> Result<RuntimeInstanceProbeResult, RuntimeDenied> {
-    let (probe, admission, _) = observe_instance(instance, Some(binding)).await;
+    let (probe, admission, _) = observe_instance(instance, Some(binding), true).await;
     admission?;
     Ok(probe)
 }
 
 pub async fn probe_instance(instance: &FrozenRuntimeInstance) -> RuntimeInstanceProbeResult {
-    observe_instance(instance, None).await.0
+    observe_instance(instance, None, true).await.0
 }
 
 pub async fn admit_worker_instance(
@@ -236,7 +250,7 @@ pub async fn admit_worker_instance(
             "Worker effects require a verified host approval callback.".into(),
         ));
     }
-    let (probe, direct, _) = observe_instance(instance, Some(binding)).await;
+    let (probe, direct, _) = observe_instance(instance, Some(binding), true).await;
     direct.map_err(|mut denial| {
         denial.role = HarnessRole::Worker;
         denial
@@ -256,9 +270,16 @@ pub async fn admit_worker_instance(
     Ok(())
 }
 
+pub(super) async fn probe_discovered(
+    instance: &FrozenRuntimeInstance,
+) -> RuntimeInstanceProbeResult {
+    observe_instance(instance, None, false).await.0
+}
+
 async fn observe_instance(
     instance: &FrozenRuntimeInstance,
     binding: Option<&RuntimeBinding>,
+    account_authorized: bool,
 ) -> (
     RuntimeInstanceProbeResult,
     Result<(), RuntimeDenied>,
@@ -290,14 +311,21 @@ async fn observe_instance(
             return Ok(None);
         }
         let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
-        let mut launch = resolve_instance(instance, Some(dir.path())).await?;
-        let claude_config = if kind == RuntimeKind::ClaudeCode {
-            let config = launch.config_override.take();
-            // The installed binary is checked with an empty account rather
-            // than loading the instance's live credentials or settings.
-            config
+        let launch = if account_authorized {
+            resolve_instance(instance).await?
         } else {
-            None
+            // Silent discovery resolves only the manifest binary. Do not even
+            // inspect the account directory before the user saves an instance.
+            cli_resolve::resolve_spec(
+                &manifest.discovery,
+                instance
+                    .instance
+                    .settings
+                    .binary_path
+                    .as_deref()
+                    .map(PathBuf::from),
+            )
+            .await?
         };
         #[cfg(windows)]
         let executable_path = launch.script.as_ref().unwrap_or(&launch.program);
@@ -330,10 +358,22 @@ async fn observe_instance(
         if let Ok(version) = &probed {
             observed.version = Some(version.clone());
         }
+        if !account_authorized {
+            if kind == RuntimeKind::Codex {
+                codex::schema(&launch, dir.path()).await?;
+            }
+            return Err("runtime_account_unverified");
+        }
         if kind == RuntimeKind::Acp {
             let args = acp_args(instance, &launch);
-            let mut client =
-                GenericAcpClientDriver::connect(manifest, &launch, &args, dir.path(), true).await?;
+            let mut client = GenericAcpClientDriver::connect(
+                manifest,
+                &launch,
+                &args,
+                dir.path(),
+                instance.instance.settings.auth_mode != RuntimeAuthMode::Byos,
+            )
+            .await?;
             let version =
                 acp_release_after_probe(manifest, probed, executable_path, client.agent_version());
             let version = match version {
@@ -407,7 +447,6 @@ async fn observe_instance(
                 let mut capabilities = claude::capabilities();
                 capabilities.models = routing_models.iter().map(|row| row.id.clone()).collect();
                 observed.capabilities = Some(capabilities);
-                launch.config_override = claude_config;
             }
             RuntimeKind::Codex => {
                 let (catalog, mut capabilities) = codex::inspect(&launch, dir.path()).await?;
@@ -439,11 +478,6 @@ async fn observe_instance(
                 observed.capabilities = Some(capabilities);
             }
             _ => return Err("runtime_execution_driver_pending"),
-        }
-        // The temporary probe home never travels into production. Explicit
-        // account directories are retained for both the probe and the turn.
-        if instance.instance.settings.config_dir.is_none() {
-            launch.config_override = None;
         }
         Ok(Some(launch))
     }
@@ -1059,6 +1093,9 @@ mod tests {
 mod unix_probe {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[path = "catalog_tests.rs"]
+    mod catalog_tests;
 
     const NON_SEMVER_BANNER: &str = r#"#!/usr/bin/env python3
 import json

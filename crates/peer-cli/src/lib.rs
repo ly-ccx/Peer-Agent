@@ -220,7 +220,7 @@ pub fn command(argv: &[String]) -> Command {
         Some("models") if argv.len() == 1 => Command::Models,
         Some("models")
             if argv.len() == 3
-                && matches!(argv[1].as_str(), "auth" | "logout" | "status" | "reconcile") =>
+                && matches!(argv[1].as_str(), "auth" | "logout" | "status" | "reconcile" | "catalog") =>
         {
             Command::ModelAuth {
                 action: argv[1].clone(),

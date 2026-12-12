@@ -1745,6 +1745,7 @@ export function createClassicCoreBridge({
     runtimeInstancesUpsert: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.upsert', params),
     runtimeInstancesDelete: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.delete', params),
     runtimeInstancesSetDefault: async params => writeRuntimeInstance(requireClient(), 'runtime.instances.setDefault', params),
+    subscriptionModels: params => requireClient().request('classic.llm.subscriptionModels', params, { timeoutMs: 60_000 }),
     runtimeInstancesProbe: async params => requireClient().request('runtime.instances.probe', params),
     runtimeInstall: async params => requireClient().request('runtime.install', params),
     runtimeProbe: async params => requireClient().request('runtime.probe', params),

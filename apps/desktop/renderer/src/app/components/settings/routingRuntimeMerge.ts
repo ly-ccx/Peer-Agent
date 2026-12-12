@@ -71,7 +71,9 @@ export function mergeRoutingRuntimes(
 
   const probeSignature = Object.entries(probes)
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([id, probe]) => `${id}:${probe.admitted ? '1' : '0'}:${probe.routingModels?.length ?? probe.capabilities?.models?.length ?? 0}:${probe.version ?? ''}`)
+    .map(([id, probe]) => `${id}:${probe.admitted ? '1' : '0'}:${probe.routingModels?.length ?? probe.capabilities?.models?.length ?? 0}:${probe.version ?? ''}:${JSON.stringify(
+      [...(probe.routingModels?.length ? probe.routingModels.map(m => m.id) : probe.capabilities?.models ?? [])].sort(),
+    )}`)
     .join('|');
 
   return { runtimes, probingIds, probeSignature };

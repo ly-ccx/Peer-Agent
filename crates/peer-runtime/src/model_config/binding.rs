@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 pub(crate) struct ModelBinding {
     home: PathBuf,
     channel: Value,
-    model: Value,
+    model: Option<Value>,
 }
 impl ModelBinding {
     pub(crate) fn channel_id(&self) -> &str {
@@ -31,8 +31,16 @@ impl ModelBinding {
         Ok(Self {
             home: home.into(),
             channel,
-            model,
+            model: Some(model),
         })
+    }
+    /// Catalogs belong to a channel, including when its last model was removed.
+    pub(crate) fn for_catalog(home: &Path, channel: &Value) -> Self {
+        Self {
+            home: home.into(),
+            channel: channel.clone(),
+            model: None,
+        }
     }
     pub(crate) fn validate(&self) -> Result<(), ModelError> {
         let config = read(&self.home.join("llm-providers.json"))?;
@@ -60,7 +68,7 @@ impl ModelBinding {
         };
         if config["version"] != 2
             || !matches("channels", &self.channel)
-            || !matches("models", &self.model)
+            || self.model.as_ref().is_some_and(|m| !matches("models", m))
         {
             return Err(ModelError::new("model_configuration_changed"));
         }

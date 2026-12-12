@@ -961,8 +961,11 @@ async fn runtime_probe_uses_the_selected_executable_account_directory_and_args()
     fs::write(
         &codex,
         br#"#!/bin/sh
-[ "$1" = --version ] || exit 1
-[ -f "$CODEX_HOME/fixture" ] && [ "$HOME" != "$CODEX_HOME" ] || exit 2
+if [ "$1" = app-server ] && [ "$2" = --stdio ]; then
+  [ -f "$CODEX_HOME/fixture" ] && [ "$HOME" != "$CODEX_HOME" ] && touch "$CODEX_HOME/observed"
+  exit 1
+fi
+[ "$1" = --version ] && [ ! -f "$CODEX_HOME/fixture" ] || exit 2
 printf 'codex-cli 0.174.0\n'
 "#,
     )
@@ -1014,6 +1017,9 @@ printf 'custom v2.4.5\n'
         let probe = &response["result"]["probes"][0];
         assert_eq!(probe["version"], version, "{response}");
         assert_eq!(probe["manifestId"], manifest);
+        if manifest == "codex" {
+            assert!(data.path().join("work-account/observed").is_file());
+        }
         assert_eq!(probe["admitted"], false);
         assert_eq!(
             probe["installationPath"],

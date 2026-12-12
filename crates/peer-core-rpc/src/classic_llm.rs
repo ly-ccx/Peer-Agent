@@ -124,3 +124,28 @@ pub async fn handle_quota(ctx: &ServerContext, params_val: Value) -> Result<Valu
         })).unwrap_or(Value::Null),
     }))
 }
+
+pub async fn handle_subscription_models(
+    ctx: &ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let request: peer_protocol::subscription_catalog::Request = serde_json::from_value(params)
+        .map_err(|_| {
+            RpcError::invalid_params("invalid subscription catalog request".to_string())
+        })?;
+    if request.invalidate {
+        peer_runtime::subscription_catalog::clear(&ctx.config.data_home, &request.id);
+        return Ok(json!({"success":true}));
+    }
+    match peer_runtime::subscription_catalog::list(
+        &ctx.config.data_home,
+        &request.id,
+        request.force,
+        &ctx.peer.shutdown_child_token(),
+    )
+    .await
+    {
+        Ok(response) => Ok(json!(response)),
+        Err(e) => Ok(json!({"success":false,"models":[],"error":e.code})),
+    }
+}

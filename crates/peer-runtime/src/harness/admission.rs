@@ -88,6 +88,15 @@ fn probe_failure(
         Some(code @ ("runtime_spawn_failed" | "runtime_probe_timeout")) if !version_observed => {
             ("version", code)
         }
+        Some(
+            code @ ("runtime_model_catalog_timeout"
+            | "runtime_catalog_invalid_cursor"
+            | "runtime_catalog_cursor_loop"
+            | "runtime_catalog_page_limit"
+            | "runtime_frame_limit"
+            | "runtime_account_unverified"
+            | "codex_unauthorized"),
+        ) => ("model_catalog", code),
         Some(code) if version_observed => ("handshake", code),
         Some(code) => ("resolve", code),
         None if catalog_timeout => ("model_catalog", "runtime_model_catalog_timeout"),
@@ -127,6 +136,21 @@ impl RuntimeCatalog {
             denied.with_probe_failure(None, catalog_timeout && probe.diagnostic.is_none())
         });
         (probe, admission)
+    }
+
+    pub async fn probe_discovered(
+        instance: &crate::manifest::FrozenRuntimeInstance,
+    ) -> (
+        peer_protocol::runtime_manifest::RuntimeInstanceProbeResult,
+        Option<RuntimeAdmissionDiagnostic>,
+    ) {
+        let probe = super::instance::probe_discovered(instance).await;
+        let failure = probe_failure(
+            probe.observed.diagnostic.as_deref(),
+            probe.observed.version.is_some(),
+            false,
+        );
+        (probe, failure)
     }
 
     pub async fn probe_configured(
