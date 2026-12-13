@@ -40,9 +40,12 @@ impl Drop for Owned {
 pub fn smoke() -> bool {
     env::args().any(|v| v == "--smoke")
 }
+pub fn mock_mode() -> bool {
+    smoke() || (env::args().any(|s| s == "--lab") && !env::args().any(|s| s == "--real-core"))
+}
 fn connect() -> io::Result<(Owned, Reader, Writer, V)> {
     let mut init = json!({"protocolVersion":1,"client":{"name":"peer-nsh","version":"0.1.0"}});
-    let mock = smoke() || env::args().any(|s| s == "--lab");
+    let mock = mock_mode();
     let daemon = !mock && env::var("PEER_CORE_DAEMON").as_deref() != Ok("0");
     let mut cmd = if mock {
         let mut c = Command::new(env::current_exe()?);

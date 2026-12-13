@@ -5,76 +5,90 @@ use nsh_base::{DiffLayout, DiffViewApi, DiffViewEvent, diff_view};
 pub(super) fn handoff_card(s: Session) -> View {
     let c = s.card.get();
     let h = &c["handoff"];
-    let reason = string(&h["stoppedReason"]);
+    let reason = string(
+        h.get("stoppedReason")
+            .filter(|v| v.is_string())
+            .unwrap_or(&h["status"]),
+    );
+    let (heading_text, green) = match h["status"].as_str() {
+        Some("already_landed") => ("改动已合入，等待确认", true),
+        Some("published_branch") => ("任务分支已推送", true),
+        Some("closed_external") => ("已在外部完成合回", true),
+        Some("delivered") => ("已合回目标分支", true),
+        _ => match reason.as_str() {
+            "merge_conflict" => ("合回遇到文件冲突", false),
+            "target_workspace_dirty" => ("目标工作区有未提交改动", false),
+            "target_branch_mismatch" | "branch_mismatch" => {
+                ("合回已暂停，当前分支与基线不一致", false)
+            }
+            _ if h["branchMismatch"] == true || h["status"] == "branch_mismatch" => {
+                ("当前分支与任务基线不一致", false)
+            }
+            _ if reason.is_empty() || reason == "ready" => ("改动已就绪", false),
+            _ => ("合回已暂停，请核对工作区", false),
+        },
+    };
     let mut panel = view()
-        .gap(px(17.))
-        .p(px(26.))
-        .rounded(px(18.))
+        .gap(px(9.))
+        .p(px(18.))
+        .rounded(px(16.))
         .bg(WASH)
         .child(
             row()
-                .child(view().size(px(9.)).rounded_full().bg(rgb(0xc78e42)))
-                .child(title(match reason.as_str() {
-                    "merge_conflict" => "合回遇到文件冲突",
-                    "target_workspace_dirty" => "合回已暂停",
-                    _ => "改动已就绪",
-                }))
+                .child(view().size(px(9.)).rounded_full().bg(rgb(if green {
+                    0x739c7b
+                } else {
+                    0xc78e42
+                })))
+                .child(title(heading_text))
                 .child(view().flex_1())
-                .child(label(reason.clone(), 13., SOFT)),
+                .child(chip("查看任务", move || s.inspect_task())),
         )
         .child(heading(string(&h["title"])))
         .child(label(
-            format!("任务   {}", string(&c["refs"]["sessionId"])),
+            format!(
+                "当前分支    {}     任务基线    {}",
+                string(&h["targetBranch"]),
+                string(&h["baseRef"])
+            ),
             13.,
             SOFT,
-        ))
-        .child(label(
-            format!("目标分支     {}", string(&h["targetBranch"])),
-            15.,
-            INK,
-        ))
-        .child(label(
+        ));
+    if let Some(branch) = h["alreadyLandedOn"]["ref"].as_str() {
+        panel = panel.child(label(format!("已在 {branch} 检出改动"), 14., INK))
+    }
+    if h["dirtySummary"].is_object() {
+        let d = &h["dirtySummary"];
+        panel = panel.child(label(
             format!(
-                "任务基线     {}     {}",
-                string(&h["baseRef"]),
-                if h["baseDiverged"] == true {
-                    "已分叉"
-                } else {
-                    ""
-                }
+                "工作区有 {} 处修改、{} 个未跟踪文件",
+                d.get("trackedModified").unwrap_or(&d["modifiedCount"]),
+                d.get("untrackedFiles").unwrap_or(&d["untrackedCount"])
             ),
             14.,
-            SOFT,
+            INK,
         ));
-    if reason == "target_workspace_dirty" {
-        let d = &h["dirtySummary"];
-        panel = panel
-            .child(title(format!(
-                "目标工作区有 {} 处修改、{} 个未跟踪文件",
-                d["modifiedCount"], d["untrackedCount"]
-            )))
-            .child(label("请先提交或搁置本地改动，再重新检查。", 14., SOFT));
-    } else if reason == "merge_conflict" {
-        panel = panel.child(title("Git 已中止合并，目标工作区已恢复。"));
-        let mut files = rows(&h["conflictFiles"])
+    }
+    if reason == "merge_conflict" {
+        let names = rows(&h["conflictFiles"])
             .iter()
             .map(string)
-            .collect::<Vec<_>>();
-        files.sort();
-        files.dedup();
-        for file in files {
-            panel = panel.child(
-                row()
-                    .child(icon(peer_svg!("fileText"), 16., SOFT))
-                    .child(label(file, 14., INK)),
-            );
-        }
+            .collect::<Vec<_>>()
+            .join("、");
+        panel = panel.child(label(format!("冲突文件    {names}"), 14., INK))
     }
-    let mut actions = row().pt_2();
-    for a in rows(&h["actions"]) {
+    let choices = rows(&h["actions"]);
+    let mut actions = row().pt_1();
+    let mut extra = view().gap_1();
+    let mut overflow = false;
+    let mut primary = false;
+    for a in choices {
         let key = string(&a);
         let name = match key.as_str() {
             "merge_now" => "合回改动",
+            "merge_to_base_branch" => "合回基线分支",
+            "mark_already_landed" => "确认已合入",
+            "publish_branch_for_pr" => "推送任务分支以发起 PR",
             "recheck_target" => "重新检查",
             "defer" => "稍后处理",
             "resolve_conflict_in_task" => "让任务解决冲突",
@@ -82,22 +96,37 @@ pub(super) fn handoff_card(s: Session) -> View {
             "discard_changes" => "放弃这次改动",
             _ => continue,
         };
-        let primary = matches!(
+        let more = matches!(
             key.as_str(),
-            "merge_now" | "recheck_target" | "resolve_conflict_in_task"
-        );
-        let action = button(name, move || s.handoff(&key))
-            .px_4()
-            .py_3()
-            .bg(if primary { INK } else { PAPER })
-            .child(label(name, 14., if primary { PAPER } else { INK }));
-        actions = actions.child(action);
+            "publish_branch_for_pr" | "handle_manually" | "discard_changes" | "defer"
+        ) || (key == "mark_already_landed" && h["status"] != "already_landed");
+        let act = button(name, move || {
+            s.composer.menu.set(false);
+            s.handoff(&key)
+        })
+        .px_3()
+        .py_2();
+        if more {
+            overflow = true;
+            extra = extra.child(act.justify_start().child(label(name, 14., INK)))
+        } else if primary {
+            actions = actions.child(act.child(label(name, 14., INK)))
+        } else {
+            primary = true;
+            actions = actions.child(act.bg(INK).child(label(name, 14., PAPER)))
+        }
     }
-    panel = panel.child(
-        actions
-            .child(view().flex_1())
-            .child(chip("查看任务", move || s.inspect_task())),
-    );
+    if overflow {
+        actions = actions.child(chip("更多操作", move || {
+            s.composer.menu.update(|v| *v = !*v)
+        }))
+    }
+    if primary || overflow {
+        panel = panel.child(actions)
+    }
+    if overflow && s.composer.menu.get() {
+        panel = panel.child(extra)
+    }
     if s.review.confirm.get() == c["cardId"] {
         panel = panel.child(
             row()

@@ -15,7 +15,7 @@ const interactive = out === '--interactive';
 if (!interactive) mkdirSync(out, { recursive: true });
 await isolated(async (box) => {
   await seed(box, core);
-  const child = box.launch(ui, interactive ? ['--interactive'] : [], {
+  const child = box.launch(ui, interactive ? ['--interactive'] : ['--lab', '--real-core'], {
     PEER_NATIVE: core,
   });
   child.stderr.pipe(process.stderr);

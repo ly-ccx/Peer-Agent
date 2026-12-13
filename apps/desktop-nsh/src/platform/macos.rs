@@ -43,7 +43,7 @@ fn capture(view: &NSView, name: &str) {
     std::fs::write(format!("{name}.png"), data.to_vec()).unwrap();
     println!(
         "{}",
-        json!({"nodes":nodes,"axLabels":labels,"shot":name,"width":rep.pixelsWide(),"height":rep.pixelsHigh()})
+        json!({"windowVisible":view.window().unwrap().isVisible(),"windowFocused":view.window().unwrap().isKeyWindow(),"nodes":nodes,"axLabels":labels,"shot":name,"width":rep.pixelsWide(),"height":rep.pixelsHigh()})
     );
 }
 pub fn run() {
@@ -68,13 +68,15 @@ pub fn run() {
     });
     app.finishLaunching();
     phase("applicationLaunched");
-    let size = NSSize::new(1280., 860.);
+    let [width, height] = crate::companion_store::get(|s| s.window_size);
+    let size = NSSize::new(width as f64, height as f64);
     // The main thread retains this window for the lifetime of the embedded AppView.
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
             NSRect::new(NSPoint::new(60., 60.), size),
             NSWindowStyleMask::Titled
+                | NSWindowStyleMask::Resizable
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::FullSizeContentView
                 | NSWindowStyleMask::Miniaturizable,
@@ -83,6 +85,7 @@ pub fn run() {
         )
     };
     unsafe { window.setReleasedWhenClosed(false) };
+    window.setContentMinSize(NSSize::new(960., 640.));
     window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     window.setTitlebarAppearsTransparent(true);
     window.setMovableByWindowBackground(true);
@@ -99,7 +102,7 @@ pub fn run() {
     let surface = platform::AppView::new(
         mtm,
         platform::AppOptions {
-            size: (1280, 860),
+            size: (width as i32, height as i32),
             appearance: platform::Appearance::Light,
             background: !visible,
             ..Default::default()
@@ -107,6 +110,9 @@ pub fn run() {
     );
     let view = surface.view();
     view.setFrame(glass.bounds());
+    view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
     glass.addSubview(&view);
     phase("surfaceCreated");
     surface.load(platform::App::Rust(ui::root()));
@@ -231,6 +237,12 @@ pub fn run() {
         if quit {
             break;
         }
+    }
+    let size = view.bounds().size;
+    if let Err(err) = crate::companion_store::update(|st| {
+        st.window_size = [size.width as u32, size.height as u32]
+    }) {
+        eprintln!("window state: {err}")
     }
     surface.stop();
     window.close();

@@ -16,6 +16,7 @@ export async function isolated(run) {
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
   writeFileSync(root + '/studio/sample.png', Buffer.from(png, 'base64'));
   let posts = 0;
+  const requests = [];
   let imageOnWire = false;
   const server = createServer(async (req, res) => {
     if (req.method === 'POST') posts++;
@@ -37,6 +38,8 @@ export async function isolated(run) {
       .slice(body.messages.lastIndexOf(user) + 1)
       .some((m) => m.role === 'tool');
     const review = JSON.stringify(user).includes('检查文件');
+    const wake = JSON.stringify(user).includes('output exactly NO_REPLY');
+    requests.push({ review, answered, wake });
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const send = (delta, finish_reason = null) =>
       res.write(
@@ -47,7 +50,16 @@ export async function isolated(run) {
           }) +
           '\n\n',
       );
-    if (review && !answered) {
+    if (wake) {
+      send({ role: 'assistant', content: 'NO_REPLY' });
+      send({}, 'stop');
+    } else if (JSON.stringify(user).includes('历史验收')) {
+      send({
+        role: 'assistant',
+        content: '已核对本轮工作区索引。下一步检查分支状态与未提交文件。',
+      });
+      send({}, 'stop');
+    } else if (review && !answered) {
       const tool = body.tools.find((t) => /^write_file$/.test(t.function.name));
       if (!tool) console.error(body.tools.map((t) => t.function.name));
       send({
@@ -90,6 +102,7 @@ export async function isolated(run) {
     '.peer',
     '.peer-agent',
     'Library/Application Support/Peer Agent',
+    'Library/Application Support/@peer-agent/desktop',
     '.codex',
     '.claude',
     '.ssh',
@@ -146,6 +159,7 @@ export async function isolated(run) {
       data,
       launch,
       posts: () => posts,
+      requests,
       receivedImage: () => imageOnWire,
     });
   } finally {

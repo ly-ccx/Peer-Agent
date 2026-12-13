@@ -65,3 +65,17 @@ node lab/stage0.mjs latency "$O" "$CORE"
 最后两项使用真 Core 临时副本。其他交互使用自启模拟子进程。冷启统计按单调时钟记录到达驱动的事件，
 最后一帧指隐藏视图完成离屏绘制。混载先绘制五文件补丁和用量浮层。锚点等待包含真实滚动高度和偏移，
 避免旧布局的逻辑序号提前结束测量。退出时只检查本轮记录的自启进程。
+
+## S1.1 隐藏伴侣验收
+
+仅在此实验分支使用。上述 UI、CORE、F、O 环境变量分别指向 Release 宿主、经签名校验的 Round 28 临时副本、样本工具和输出目录。先执行 Stage 0 的 shots，再在同一输出目录运行下列命令。stage1 驱动自建临时 HOME、Git 工作树和回环模型。它只会对当前进程树中经 daemon 描述符核对的 Core 做中断测试。
+
+```sh
+node lab/stage1.mjs
+python3 lab/contrast.py "$O" --stage1
+```
+
+- 正常对话只读真实历史。10K 压测与离线展示面需要 `--lab`，要同时启用真实隔离 Core 还需 `--real-core`。S1 驱动仅在测试已落库但回执丢失时额外启用 `--lose-receipt`。
+- 使用 Core 的 workspaceId 作为 Bot 键。草稿、滚动位置、主题、窗口尺寸、引擎偏好及未决操作只写入 `$PEER_DATA_HOME/nsh-companion-state.v1.json`。手动提交前写入操作标识，Core 以 inputId 标识输入。恢复只核对 Core 投影，绝不重发。未确认的卡片操作需核对最新卡片。
+- 选择器读取真实实例探测结果，按请求传入 runtimeOverride。已锁定的会话仍由 Core 拒绝不兼容的切换。图片、UTF-8 文本均需本地可读，总计不超过 32 MiB，单份文本不超过 512 KiB。隐藏验收通过本地样本命令挂载文件，不弹出系统面板。
+- 使用同仓 Desktop 的官方执行引擎 SVG，来源见 `../desktop/renderer/src/assets/runtime-icons/SOURCES.md`。未安装的引擎不会伪造模型选项。外部引擎授权、长期规则、账本、发行签名及系统输入法矩阵仍需独立验证。

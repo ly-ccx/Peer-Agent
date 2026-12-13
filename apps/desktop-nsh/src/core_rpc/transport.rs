@@ -46,6 +46,7 @@ fn control(method: &str) -> bool {
         method,
         "core.initialize"
             | "core.ping"
+            | "project.bot.stopResponse"
             | "project.bot.cancelSession"
             | "$/cancelRequest"
             | "core.shutdown"
@@ -111,7 +112,11 @@ impl Link {
         }
         self.next += 1;
         let id = self.next;
-        let v = json!({"jsonrpc":"2.0","id":id,"method":p.method,"params":p.params});
+        let mut v = json!({"jsonrpc":"2.0","id":id,"method":p.method,"params":p.params});
+        if let Some(map) = v["params"].as_object_mut() {
+            map.remove("_selection");
+            map.remove("_decision");
+        }
         if (if high { &self.priority } else { &self.data })
             .try_send(v)
             .is_err()
@@ -234,6 +239,8 @@ fn serve(
     mut input: Writer,
     init: V,
 ) -> Result<(), RpcError> {
+    let lose_receipt =
+        env::args().any(|a| a == "--lab") && env::args().any(|a| a == "--lose-receipt");
     let (mut link, priority, data) = Link::new();
     let (tx, frames) = bounded(64);
     let errors = tx.clone();
@@ -304,10 +311,19 @@ fn serve(
                 if v["method"].is_string(){
                     if !v["id"].is_null(){
                         link.priority.try_send(json!({"jsonrpc":"2.0","id":v["id"],"error":{"code":-32601,"message":"Unsupported host request"}})).map_err(|_|RpcError::Overloaded)?;
+                    } else if v["method"]=="project.bot.conversationChanged"{
+                        drop(guard); publish(Event{method:"conversation_changed",request:V::Null,value:v["params"].clone()});
+                    } else if v["method"]=="project.bot.changed"{
+                        drop(guard);
+                        publish(Event{method:"directory_changed",request:V::Null,value:V::Null});
                     } else if v["method"]=="project.bot.activity"{
                         drop(guard);
                         publish(Event{method:"activity",request:V::Null,value:v["params"]["activity"].clone()});
                     }
+                }else if lose_receipt && v["result"]["input"]["inputId"].is_string() && v["id"].as_u64().and_then(|id|link.pending.get(&id)).is_some_and(|p|p.method=="project.bot.submitInput"){
+                    // Drop one actual receipt at the transport boundary. The driver kills
+                    // only this generation's child; EOF settles the still pending request.
+                    println!("{}",json!({"heldReceipt":v["result"]["input"]["inputId"]}));
                 }else if let Some(p)=v["id"].as_u64().and_then(|id|link.pending.remove(&id)){
                     let value=v.get("result").cloned().unwrap_or_else(||json!({"ok":false,"reason":v["error"]["message"]}));
                     if p.method=="core.initialize" {
@@ -351,6 +367,18 @@ mod tests {
         )));
     }
     #[test]
+    fn local_stamps_stay_out_of_rpc() {
+        let (mut link, _control, data) = Link::new();
+        let mut request = pending("project.bot.actHandoffCard");
+        request.params = json!({"_decision":"op","_selection":3,"operationId":"op"});
+        assert!(link.submit(request).is_ok());
+        assert_eq!(
+            data.try_recv().unwrap()["params"],
+            json!({"operationId":"op"})
+        );
+        assert_eq!(link.pending[&1].params["_selection"], 3);
+    }
+    #[test]
     fn saturation_and_deadlines() {
         let (mut link, priority, data) = Link::new();
         for _ in 0..64 {
@@ -359,7 +387,12 @@ mod tests {
         for _ in 0..128 {
             assert!(link.submit(pending("write")).is_err());
         }
-        for method in ["core.ping", "project.bot.cancelSession", "core.shutdown"] {
+        for method in [
+            "core.ping",
+            "project.bot.stopResponse",
+            "project.bot.cancelSession",
+            "core.shutdown",
+        ] {
             assert!(link.submit(pending(method)).is_ok());
             assert_eq!(priority.try_recv().unwrap()["method"], method);
         }

@@ -120,7 +120,7 @@ const check = `(async()=>{
 async function measure(box, kind) {
   const mac = kind === 'nsh';
   const args = mac
-    ? []
+    ? ["--lab", "--real-core"]
     : [
         '--inspect=127.0.0.1:0',
         '--disable-error-dialogs',

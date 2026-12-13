@@ -2008,6 +2008,7 @@ name = "peer-nsh"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "base64",
  "block2",
  "crossbeam-channel",
  "dispatch2",

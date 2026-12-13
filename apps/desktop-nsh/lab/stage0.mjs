@@ -54,7 +54,7 @@ async function run(fn) {
       extra.PEER_CORE_DAEMON = "1";
     }
     const start = performance.now();
-    const child = launch(binary, core ? [] : ["--lab"], extra);
+    const child = launch(binary, core ? ["--lab", "--real-core"] : ["--lab"], extra);
     const done = once(child, "exit");
     const events = [];
     child.stderr?.on("data", (b) => process.stderr.write(b));

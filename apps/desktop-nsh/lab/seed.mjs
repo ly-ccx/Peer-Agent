@@ -61,7 +61,7 @@ export async function seed({ launch, root }, binary, prepare) {
         },
       });
     }
-    if (prepare) return await prepare(call, profiles[1]);
+    if (prepare) return await prepare(call, profiles[1], profiles);
     for (const [title, goal, doneMeans] of [
       [
         '原生对话体验',

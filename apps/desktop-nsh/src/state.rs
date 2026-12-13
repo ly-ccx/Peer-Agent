@@ -86,8 +86,7 @@ impl Session {
             p["confirmDiscard"] = json!(true);
         }
         self.review.confirm.set(String::new());
-        self.deciding.set(true);
-        call("project.bot.actHandoffCard", p);
+        self.submit_decision("project.bot.actHandoffCard", &c, p);
     }
     pub fn ask(self) {
         let Some(m) = self

@@ -1,11 +1,7 @@
 use crate::core_rpc::{Core, Event, handoff};
 use nsh_core::prelude::*;
 use serde_json::{Value as V, json};
-use std::{
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
+use std::sync::Mutex;
 static CORE: Mutex<Option<Core>> = Mutex::new(None);
 // Per-generation host configuration is independent of view mounting. Never
 // include a user operation in this list of repeatable bootstrap requests.
@@ -36,13 +32,9 @@ pub(crate) fn call(method: &'static str, params: V) {
     }
 }
 pub(crate) fn id() -> String {
-    format!(
-        "nsh-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    )
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("secure operation id");
+    format!("nsh-{:032x}", u128::from_le_bytes(bytes))
 }
 pub fn string(v: &V) -> String {
     v.as_str().unwrap_or_default().to_owned()
@@ -57,9 +49,10 @@ pub struct Session {
     pub bots: Signal<Vec<V>>,
     pub active: Signal<V>,
     pub engines: Signal<Vec<String>>,
-    pub engine: Signal<usize>,
+    pub composer: crate::composer::Composer,
+    pub timeline: crate::timeline::Timeline,
     pub draft: Signal<String>,
-    pub attached: Signal<bool>,
+
     pub composing: Signal<bool>,
     pub messages: Signal<Vec<V>>,
     pub stream: Signal<String>,
@@ -86,9 +79,10 @@ impl Session {
             bots: signal(vec![]),
             active: signal(V::Null),
             engines: signal(vec![]),
-            engine: signal(0),
+            composer: crate::composer::Composer::new(),
+            timeline: crate::timeline::Timeline::new(),
             draft: signal(String::new()),
-            attached: signal(false),
+
             composing: signal(false),
             messages: signal(vec![]),
             stream: signal(String::new()),
@@ -101,7 +95,7 @@ impl Session {
             waiting: signal(false),
             list: element_ref(),
             panel: signal(false),
-            dark: signal(false),
+            dark: signal(crate::companion_store::get(|st| st.theme == "obsidian")),
             ready: signal(false),
             stress: signal(false),
             target: signal(String::new()),
@@ -123,11 +117,15 @@ impl Session {
         }
     }
     pub fn select(self, profile: V) {
-        if self.waiting.get_untracked()
+        if self.composing.get_untracked()
+            || !self.composer.inflight.get_untracked().is_empty()
             || self.deciding.get_untracked()
             || self.review.sending.get_untracked()
         {
             return;
+        }
+        if self.ready.get_untracked() {
+            self.persist();
         }
         let changed = self.scope()["workspaceId"] != profile["workspaceId"];
         if changed {
@@ -137,16 +135,23 @@ impl Session {
             self.draft.set(String::new());
         }
         self.active.set(profile);
-        self.attached.set(false);
+        self.ready.set(false);
+        self.waiting.set(false);
+        self.stream.set(String::new());
+        self.turn.set(String::new());
+        self.target.set(String::new());
         self.card.set(V::Null);
         self.messages.set(vec![]);
         self.matters.set(vec![]);
         self.detail.set(V::Null);
         self.status.set(String::new());
+        self.restore_bot();
         self.history();
+        self.check_pending();
+        self.approvals();
         let mut cards = self.scope();
         cards["view"] = json!("cards");
-        call("project.bot.readConversation", cards);
+        self.scoped("project.bot.readConversation", cards);
         call(
             "project.matter.list",
             json!({"workspaceId":self.scope()["workspaceId"]}),
@@ -161,75 +166,19 @@ impl Session {
             json!({"workspaceId":self.scope()["workspaceId"],"matterId":m["matterId"]}),
         );
     }
-    fn history(self) {
+    pub fn approvals(self) {
         let mut req = self.scope();
-        req["latest"] = json!(true);
-        call("project.bot.readConversation", req);
+        req["directTurn"] = json!(true);
+        req["streamId"] = json!(self.turn.get_untracked());
+        self.scoped("project.bot.listApprovals", req)
     }
-    // A drop may select the single fixture admitted by the launcher. No arbitrary path reads.
-    pub fn drop_files(self, uris: &[String]) {
-        let allowed = format!(
-            "file://{}/studio/sample.png",
-            std::env::var("HOME").unwrap()
-        );
-        if uris == [allowed] && std::env::var_os("NSH_SAMPLE_PNG").is_some() {
-            self.attached.set(true);
-            self.status.set(String::new())
-        } else {
-            self.status.set("隔离演示仅接受工作区的 sample.png".into())
-        }
-    }
-    pub fn send(self) {
-        let draft = self.draft.get_untracked();
-        if self.composing.get_untracked()
-            || self.waiting.get_untracked()
-            || draft.trim().is_empty()
-            || !self.ready.get_untracked()
-        {
+    pub fn decide(self, decision: &str) {
+        let c = self.composer.approval.get_untracked();
+        if self.deciding.get_untracked() || c["resolvedState"] != "open" {
             return;
         }
-        if self.engine.get_untracked() != 0 {
-            self.status
-                .set("仅预览引擎清单，请选择 Peer Core 发送".into());
-            return;
-        }
-        self.status.set(String::new());
-        self.waiting.set(true);
-        self.messages
-            .update(|v| v.push(json!({"role":"user","content":draft,"pending":true})));
-        let mut req = self.scope();
-        if self.attached.get_untracked() {
-            let data = std::env::var("NSH_SAMPLE_PNG").unwrap();
-            req["attachments"] = json!([{"kind":"image","sourceKind":"user_upload","name":"sample.png","mimeType":"image/png","id":id(),"size":68,"dataUrl":format!("data:image/png;base64,{data}")}]);
-        }
-        req["text"] = json!(draft);
-        req["inputId"] = json!(id());
-        req["surface"] = json!("desktop");
-        call("project.bot.submitInput", req);
-    }
-    pub fn decide(self, approve: bool) {
-        if self.deciding.get_untracked() {
-            return;
-        }
-        let c = self.card.get_untracked();
-        let ws = self.scope()["workspaceId"].clone();
-        if c["resolvedState"] != "open" {
-            return;
-        }
-        if c["handoff"].is_object() {
-            self.deciding.set(true);
-            call("project.bot.actHandoffCard", handoff(&ws, &c, id()));
-        } else if let Some(action) = rows(&c["actions"]).iter().find(|a| {
-            a["id"] == if approve { "allow" } else { "reject" }
-                && a["channel"] == "project-agent:decide-approval"
-        }) {
-            let mut p = action["payload"].clone();
-            if p["approvalId"] != c["refs"]["approvalId"] || !p["approvalId"].is_string() {
-                return;
-            }
-            p["workspaceId"] = ws;
-            self.deciding.set(true);
-            call("project.bot.decideApproval", p);
+        if let Some(p) = approval_request(&self.scope()["workspaceId"], &c, decision) {
+            self.submit_decision("project.bot.decideApproval", &c, p);
         }
     }
     pub fn probe_stale(self) {
@@ -256,7 +205,12 @@ impl Session {
         }: Event,
     ) {
         let scope = self.scope();
-        if q["workspaceId"].is_string() && q["workspaceId"] != scope["workspaceId"] {
+        if q["_selection"]
+            .as_u64()
+            .is_some_and(|e| e != self.timeline.epoch.get_untracked())
+            || (q["workspaceId"].is_string() && q["workspaceId"] != scope["workspaceId"])
+            || (q["conversationId"].is_string() && q["conversationId"] != scope["conversationId"])
+        {
             return;
         }
         if matches!(
@@ -265,6 +219,15 @@ impl Session {
         ) {
             self.decision_result(method, &q, &r);
             return;
+        }
+        if let Some(operation) = q["_decision"].as_str() {
+            self.deciding.set(false);
+            if matches!(r["code"].as_str(), Some("Timeout" | "OutcomeUnknown")) {
+                self.status
+                    .set("OutcomeUnknown · 卡片操作尚未确认，请核对最新状态。".into());
+                return;
+            }
+            self.settle(operation, false);
         }
         if method == "project.bot.actHandoffCard" {
             self.deciding.set(false);
@@ -276,7 +239,7 @@ impl Session {
                 self.card.set(V::Null);
                 let mut req = scope;
                 req["view"] = json!("cards");
-                call("project.bot.readConversation", req);
+                self.scoped("project.bot.readConversation", req);
                 self.history();
                 return;
             }
@@ -284,33 +247,51 @@ impl Session {
         if q["matterId"].is_string() && q["matterId"] != self.detail.get_untracked()["matterId"] {
             return;
         }
-        if matches!(
-            method,
-            "project.bot.actHandoffCard" | "project.bot.decideApproval"
-        ) {
-            self.deciding.set(false)
-        }
+
         if r["ok"] == false {
             if method == "project.bot.submitInput" {
                 self.waiting.set(false);
-                self.messages.update(|v| v.retain(|m| m["pending"] != true));
-                self.history()
+                self.composer.inflight.set(String::new());
+                if matches!(
+                    r["code"].as_str(),
+                    Some("Timeout" | "OutcomeUnknown" | "INPUT_QUEUE_UNAVAILABLE")
+                ) {
+                    self.status
+                        .set("OutcomeUnknown · 提交结果待核对，草稿已保留".into());
+                    if r["code"] != "OutcomeUnknown" {
+                        self.check_pending();
+                        self.history()
+                    }
+                    return;
+                }
+                self.settle(&string(&q["inputId"]), false);
             }
-            self.status.set(format!(
-                "{} · {}",
-                method,
-                r.get("reason").or(r.get("code")).unwrap_or(&r)
-            ));
+            if method == "project.bot.readConversation" && q["view"].is_null() {
+                self.timeline.loading.set(false);
+            }
+            self.status.set(
+                match method {
+                    "project.bot.actHandoffCard" => "合回未完成，请核对目标分支及工作区",
+                    "project.bot.decideApproval" => "审批未生效，请核对当前授权范围",
+                    "project.bot.submitInput" => "提交失败，已保留草稿。请核对模型与会话绑定",
+                    "project.bot.stopResponse" => "未能确认停止，请核对回合状态",
+                    _ => "无法读取最新状态，请稍后重试",
+                }
+                .into(),
+            );
             return;
         }
         match method {
             "disconnected" => {
                 self.ready.set(false);
+                self.timeline.loading.set(false);
                 self.waiting.set(false);
                 self.deciding.set(false);
+                self.composer.inflight.set(String::new());
                 self.review.sending.set(false);
                 self.review.confirm.set(String::new());
-                self.status.set("连接中断，请核对未完成的操作".into());
+                self.status
+                    .set("OutcomeUnknown · 连接中断，请核对未完成的操作".into());
             }
             "project.bot.getSession"
                 if q["sessionId"] == self.card.get_untracked()["refs"]["sessionId"] =>
@@ -325,103 +306,127 @@ impl Session {
             "runtime.manifests.list" => {
                 let all = rows(&r["manifests"]);
                 self.review.manifests.set(all.clone());
-                let labels: Vec<_> = [
-                    "Peer Core",
-                    "Codex CLI",
-                    "Google Antigravity",
-                    "Claude Code",
-                ]
-                .iter()
-                .filter_map(|&s| {
-                    all.iter()
-                        .find(|v| v["displayName"] == s)
-                        .map(|v| string(&v["displayName"]))
-                })
-                .collect();
+                let mut labels: Vec<_> = all.iter().map(|v| string(&v["displayName"])).collect();
+                labels.sort_by_key(|s| s != "Peer Core");
                 println!("{}", json!({"manifests":all.len(),"selector":labels}));
-                if labels.first().map(String::as_str) == Some("Peer Core") {
-                    self.engines.set(labels)
+                self.engines.set(labels);
+                if !crate::core_rpc::mock_mode() {
+                    call("runtime.instances.probe", json!({"all":true}))
+                }
+            }
+            "runtime.instances.probe" => {
+                let probes = rows(&r["probes"]);
+                println!(
+                    "{}",
+                    json!({"probes":probes.len(),"models":probes.iter().map(crate::composer::models).collect::<Vec<_>>()})
+                );
+                self.composer.probes.set(probes)
+            }
+            "directory_changed" if self.ready.get_untracked() => {
+                call("project.bot.list", json!({}))
+            }
+            "conversation_changed"
+                if self.ready.get_untracked()
+                    && r["workspaceId"] == scope["workspaceId"]
+                    && (r["conversationId"].is_null()
+                        || r["conversationId"] == scope["conversationId"]) =>
+            {
+                self.history();
+                if !self.composer.queued.with_untracked(Vec::is_empty) {
+                    self.check_pending()
                 }
             }
             "project.bot.hostConfigure" => call("project.bot.list", json!({})),
             "project.bot.list" => {
                 let mut bots: Vec<_> = rows(&r["items"])
                     .into_iter()
-                    .map(|v| v["profile"].clone())
+                    .map(|v| {
+                        let mut p = v["profile"].clone();
+                        p["state"] = v["state"].clone();
+                        p["activeRuntimeBinding"] = v["activeRuntimeBinding"].clone();
+                        p
+                    })
                     .collect();
                 bots.sort_by_key(|b| b["kind"] != "global");
+                let saved = crate::companion_store::get(|st| st.last_active_bot_id.clone());
                 if let Some(p) = bots
                     .iter()
-                    .find(|p| p["workspaceId"] == self.scope()["workspaceId"])
-                    .or_else(|| bots.iter().find(|p| p["displayName"] == "Peer Desktop"))
+                    .find(|p| p["workspaceId"] == saved)
+                    .or_else(|| bots.iter().find(|p| p["kind"] != "global"))
                     .or(bots.first())
                 {
-                    self.select(p.clone())
+                    if self.active.get_untracked().is_null()
+                        || (!self.ready.get_untracked() && !self.timeline.loading.get_untracked())
+                    {
+                        self.select(p.clone())
+                    } else if p["workspaceId"] == scope["workspaceId"] {
+                        self.active.set(p.clone())
+                    }
                 }
                 self.bots.set(bots);
             }
             "project.bot.submitInput" => {
-                self.attached.set(false);
-                if self.draft.get_untracked() == q["text"] {
-                    self.draft.set(String::new())
+                self.composer.inflight.set(String::new());
+                if r["input"]["inputId"] == q["inputId"] || crate::core_rpc::mock_mode() {
+                    self.settle(&string(&q["inputId"]), true);
+                } else {
+                    self.check_pending()
                 }
                 self.history()
             }
             "project.bot.readConversation" if q["view"] == "cards" => {
-                if let Some(c) = rows(&r["cards"])
-                    .into_iter()
-                    .find(|c| c["resolvedState"] == "open" && c["handoff"].is_object())
+                let cards = rows(&r["cards"]);
+                let mut handoffs = cards.iter().filter(|c| c["handoff"].is_object());
+                if let Some(c) = handoffs
+                    .clone()
+                    .find(|c| c["resolvedState"] == "open")
+                    .or_else(|| handoffs.next_back())
                 {
                     println!("{}", json!({"handoff":c["handoff"]}));
-                    self.card.set(c)
+                    self.card.set(c.clone());
+                } else {
+                    self.card.set(V::Null)
                 }
             }
-            "project.bot.readConversation" => {
-                let messages: Vec<_> = rows(&r["messages"])
-                    .into_iter()
-                    .filter(|m| matches!(m["kind"].as_str(), Some("agent_reply" | "user_input")))
-                    .collect();
-                println!("{}", json!({"history":messages.len()}));
-                if self.waiting.get_untracked()
-                    && self
-                        .messages
-                        .with_untracked(|v| v.last().is_some_and(|v| v["pending"] == true))
-                    && messages.len() < self.messages.with_untracked(Vec::len)
-                {
-                    return;
-                }
-                self.messages.set(messages);
-                self.ready.set(true);
-                self.list.scroll_to_end(false);
-            }
+            "project.bot.readConversation" if q["view"] == "interactions" => self.reconcile(&r),
+            "project.bot.readConversation" => self.page(&q, &r),
             "activity"
                 if r["workspaceId"] == scope["workspaceId"]
                     && r["conversationId"] == scope["conversationId"] =>
             {
+                if r["turnId"].is_string() {
+                    self.turn.set(string(&r["turnId"]));
+                }
                 match r["phase"].as_str() {
                     Some("responding") => {
+                        self.waiting.set(true);
                         let s = string(&r["replyText"]);
                         if self.stream.get_untracked() != s {
                             println!("{}", json!({"stream":s.chars().count()}));
-                            self.stream.set(s)
+                            self.stream.set(s);
+                            self.arrived()
                         }
                     }
                     Some("tool") => {
-                        let mut req = scope;
-                        req["streamId"] = r["turnId"].clone();
-                        req["directTurn"] = json!(true);
-                        self.turn.set(string(&r["turnId"]));
+                        self.waiting.set(true);
                         self.target
                             .set(string(&r["segments"][0]["trace"]["targetSummary"]));
-                        call("project.bot.listApprovals", req);
+                        self.approvals();
                     }
                     Some("done" | "error" | "stopped") => {
                         self.stream.set(String::new());
                         self.turn.set(String::new());
                         self.waiting.set(false);
-                        self.card.set(V::Null);
+                        self.composer.approval.set(V::Null);
                         if r["phase"] != "done" {
-                            self.status.set(format!("回合结束 · {}", r["phase"]))
+                            self.status.set(
+                                if r["phase"] == "stopped" {
+                                    "已停止回复"
+                                } else {
+                                    "回复中断，请核对会话状态"
+                                }
+                                .into(),
+                            )
                         }
                         self.history()
                     }
@@ -434,18 +439,21 @@ impl Session {
                     .find(|c| c["resolvedState"] == "open")
                 {
                     println!("{}", json!({"approval":card["content"]}));
-                    self.card.set(card)
+                    self.composer.approval.set(card)
                 } else if self.waiting.get_untracked() {
                     set_timeout(std::time::Duration::from_millis(250), move || {
                         if q["streamId"] == self.turn.get_untracked()
-                            && self.card.get_untracked().is_null()
+                            && self.composer.approval.get_untracked().is_null()
                         {
-                            call("project.bot.listApprovals", q)
+                            self.scoped("project.bot.listApprovals", q)
                         }
                     });
                 }
             }
-            "project.bot.decideApproval" | "project.bot.actHandoffCard" => self.card.set(V::Null),
+            "project.bot.decideApproval" => {
+                self.composer.approval.set(V::Null);
+                self.approvals()
+            }
             "project.matter.list" => {
                 let active = rows(&r["active"]);
                 if let Some(m) = active
@@ -484,4 +492,47 @@ impl Session {
             _ => {}
         }
     }
+}
+
+fn approval_request(ws: &V, c: &V, decision: &str) -> Option<V> {
+    if !matches!(decision, "allow_once" | "allow_always" | "deny")
+        || !c["refs"]["approvalId"].is_string()
+    {
+        return None;
+    }
+    if let Some(allowed) = c["allowedDecisions"].as_array() {
+        if !allowed.iter().any(|v| v == decision) {
+            return None;
+        }
+        if !c["policyRevision"].is_null() {
+            return Some(
+                json!({"workspaceId":ws,"operationId":id(),"approvalId":c["refs"]["approvalId"],"decision":decision,"expectedPolicyRevision":c["policyRevision"]}),
+            );
+        }
+    }
+    if decision == "allow_always" {
+        return None;
+    }
+    let mut p = rows(&c["actions"]).iter().find(|a| {
+        a["id"]
+            == if decision == "deny" {
+                "reject"
+            } else {
+                "allow"
+            }
+            && a["channel"] == "project-agent:decide-approval"
+            && a["payload"]["approvalId"] == c["refs"]["approvalId"]
+    })?["payload"]
+        .clone();
+    p["workspaceId"] = ws.clone();
+    Some(p)
+}
+#[test]
+fn approval_scope_is_core_owned() {
+    let mut c = json!({"refs":{"approvalId":"a"},"allowedDecisions":["allow_once","deny"],"policyRevision":4});
+    assert!(approval_request(&json!("w"), &c, "allow_always").is_none());
+    c["allowedDecisions"] = json!(["allow_always"]);
+    let p = approval_request(&json!("w"), &c, "allow_always").unwrap();
+    assert_eq!(p["expectedPolicyRevision"], 4);
+    assert!(p["duration"].is_null());
 }

@@ -26,6 +26,7 @@ pub fn ready() -> bool {
 fn theme(s: Session) {
     let dark = !s.dark.get_untracked();
     s.dark.set(dark);
+    s.persist();
     set_color_scheme(if dark {
         Appearance::Dark
     } else {
@@ -39,6 +40,9 @@ pub fn root() -> nsh_core::element::Root {
     let mut policy = serde_json::json!({});
     if !std::env::args().any(|arg| arg == "--no-web") {
         policy["webview"] = serde_json::json!({"hosts":[]});
+    }
+    if std::env::args().any(|a| a == "--interactive") {
+        policy["picker"] = V::Bool(true)
     }
     if !cfg!(target_os = "macos") {
         policy["windows"] = serde_json::json!({"max":1,"kinds":["normal"],"levels":["normal"]});
@@ -68,7 +72,10 @@ fn dispatch(s: Session, w: Wake) {
             "ask" => s.ask(),
             "answer" => s.answer(false),
             "race" => s.answer(true),
-            "merge_now"
+            "merge_to_base_branch"
+            | "mark_already_landed"
+            | "publish_branch_for_pr"
+            | "merge_now"
             | "recheck_target"
             | "discard_changes"
             | "handle_manually"
@@ -80,7 +87,7 @@ fn dispatch(s: Session, w: Wake) {
                 .review
                 .web
                 .inject_java_script("document.getElementById('toggle').click()"),
-            "variable" => {
+            "variable" if std::env::args().any(|a| a == "--lab") => {
                 s.review.usage.set(false);
                 s.review.page.set(cmd);
                 println!("history state committed");
@@ -100,7 +107,49 @@ fn dispatch(s: Session, w: Wake) {
                     s.select(p)
                 }
             }
-            "latest" => s.list.scroll_to_end(true),
+            "latest" => s.latest(true),
+            "picker" => s.composer.picker.update(|p| *p = !*p),
+            "stop" => s.stop_response(),
+            "allow" => s.decide("allow_once"),
+            "previous" => s.list.scroll_to_index(1, percentage(0.), px(-9.), false),
+            "state" => {
+                spawn(async move {
+                    let pos = s.list.measure_scroll_position().await;
+                    let message_id = s.messages.with_untracked(|ms| {
+                        pos.as_ref()
+                            .and_then(|p| ms.get(p.index as usize))
+                            .map(|m| m["id"].clone())
+                    });
+                    let c = s.composer;
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "snapshot":s.bot_id(),"messageId":message_id,"offsetPt":pos.map(|p|p.offset.0),
+                            "draft":s.draft.get_untracked(),"files":c.files.get_untracked(),
+                            "fresh":s.timeline.fresh.get_untracked(),"pinned":s.timeline.anchor.with_untracked(|a|a.pinned_to_bottom),
+                            "waiting":s.waiting.get_untracked(),"dark":s.dark.get_untracked(),
+                            "queued":c.queued.with_untracked(Vec::len),"pending":c.operations.with_untracked(Vec::len),
+                            "effort":c.effort.get_untracked(),"status":s.status.get_untracked(),"rows":s.messages.with_untracked(Vec::len)
+                        })
+                    )
+                });
+            }
+            _ if cmd.starts_with("draft ") => {
+                s.draft.set(cmd[6..].replace("\\n", "\n"));
+                s.persist();
+            }
+            "attach" => s.add_file(format!(
+                "{}/studio/sample.png",
+                std::env::var("HOME").unwrap()
+            )),
+            "model" => {
+                if let Some(p) = s.composer.selected()
+                    && let Some(m) = crate::composer::models(&p).first()
+                {
+                    s.choose_model(&p, m)
+                }
+            }
+
             _ if cmd.starts_with("down-") => {
                 if let Ok(i) = cmd[5..].parse() {
                     s.list.scroll_to_index(i, percentage(0.), px(0.), false)
@@ -147,9 +196,9 @@ fn dispatch(s: Session, w: Wake) {
                 s.draft.set("请检查文件，并保存本地验收记录。".into());
                 s.send()
             }
-            "reject" => s.decide(false),
+            "reject" => s.decide("deny"),
             "stale" => s.probe_stale(),
-            "list" => s.stress.set(true),
+            "list" if std::env::args().any(|a| a == "--lab") => s.stress.set(true),
             "end" => s.list.scroll_to_index(9999, percentage(1.), px(0.), false),
             "back" => s.list.scroll_to_index(401, percentage(0.), px(0.), false),
             _ => {}
@@ -166,7 +215,9 @@ macro_rules! peer_svg {
 }
 mod history;
 mod panels;
+mod picker;
 mod review;
+mod runtime_marks;
 mod web;
 fn heading(t: impl Into<SharedString>) -> impl IntoElement {
     text(t.into())
@@ -269,13 +320,51 @@ fn sidebar(s: Session) -> View {
         .p(px(14.))
         .pt(px(44.))
         .gap(px(10.))
-        .child(dynamic(move || {
+        .child(scroll().flex_1().child(dynamic(move || {
             let mut col = view().gap(px(5.));
             for p in s.bots.get() {
                 let global = p["kind"] == "global";
                 let name = string(&p["displayName"]);
                 let ws = p["workspaceId"].clone();
-                let avatar = cat(&p, 36.);
+                let mut avatar = view().size(px(36.)).child(cat(&p, 36.));
+                let state = &p["state"];
+                let badge = &p["activeRuntimeBinding"];
+                if let Some(mark) = runtime_marks::mark(badge) {
+                    let color = match badge["kind"].as_str() {
+                        Some("claude_code") => tone(0xffe2ce, 0x593823),
+                        Some("codex") => tone(0xc5f1dc, 0x234739),
+                        _ => tone(0xebe2fc, 0x493a66),
+                    };
+                    avatar = avatar.child(
+                        view()
+                            .absolute()
+                            .right(px(-3.))
+                            .top(px(-3.))
+                            .size(px(16.))
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(color)
+                            .child(icon(mark, 12., INK)),
+                    );
+                }
+                let dot = if state["needsYou"].as_u64().unwrap_or(0) > 0 {
+                    0xc78e42
+                } else if state["running"].as_u64().unwrap_or(0) > 0 {
+                    0x659c7c
+                } else {
+                    0xb6b6ae
+                };
+                avatar = avatar.child(
+                    view()
+                        .absolute()
+                        .right(px(-1.))
+                        .bottom(px(-1.))
+                        .size(px(9.))
+                        .rounded_full()
+                        .bg(rgb(dot)),
+                );
+                let unread = state["unread"].as_u64().unwrap_or(0);
                 let active = move || s.active.with(|v| v["workspaceId"] == ws);
                 col = col.child(
                     row()
@@ -290,11 +379,15 @@ fn sidebar(s: Session) -> View {
                         .on_press(move || s.select(p.clone()))
                         .child(avatar)
                         .child(view().flex_1().child(title(name)))
-                        .child(view().size(px(7.)).rounded_full().bg(if global {
-                            rgb(0x659c7c)
-                        } else {
-                            rgb(0xb6b6ae)
-                        })),
+                        .child(label(
+                            if unread > 0 {
+                                unread.to_string()
+                            } else {
+                                String::new()
+                            },
+                            12.,
+                            SOFT,
+                        )),
                 );
                 if global {
                     col = col.child(
@@ -308,8 +401,7 @@ fn sidebar(s: Session) -> View {
                 }
             }
             col
-        }))
-        .child(view().flex_1())
+        })))
         .child(
             row()
                 .p_2()
@@ -416,10 +508,15 @@ fn conversation(s: Session) -> impl IntoElement {
                         )),
                     );
                 }
-                if m.is_none() && !s.card.get().is_null() {
+                if m.is_none() && !s.composer.approval.get().is_null() {
                     return view();
                 }
                 let live = m.is_none();
+                let summary = m
+                    .as_ref()
+                    .map(|v| v["meta"]["turnActionSummary"].clone())
+                    .unwrap_or_default();
+                let expanded = signal(false);
                 let content = m.map(|m| string(&m["content"])).unwrap_or_default();
                 view()
                     .gap(px(12.))
@@ -450,70 +547,125 @@ fn conversation(s: Session) -> impl IntoElement {
                             .line_height(px(23.))
                             .text_color(INK),
                     )
+                    .child(when(
+                        {
+                            let show = summary.is_object();
+                            move || show
+                        },
+                        {
+                            let description = format!(
+                                "工具调用 {} 次，写入 {} 个文件",
+                                summary["toolStepCount"].as_u64().unwrap_or(0),
+                                crate::session::rows(&summary["writtenFiles"]).len()
+                            );
+                            move || {
+                                row()
+                                    .child(chip("过程摘要", move || {
+                                        expanded.update(|v| *v = !*v)
+                                    }))
+                                    .child(when(move || expanded.get(), {
+                                        let d = description.clone();
+                                        move || label(d.clone(), 13., SOFT)
+                                    }))
+                            }
+                        },
+                    ))
             }))
         },
     )
     .flex_1()
     .estimated_item_size(px(130.))
-    .follow_end(px(40.))
+    .key_at(move |i| {
+        s.messages.with(|m| {
+            m.get(i)
+                .map(|v| string(&v["id"]))
+                .unwrap_or_else(|| "live".into())
+        })
+    })
+    .follow_end(px(48.))
+    .on_scroll(move |e: &nsh_core::element::ScrollEvent| s.scrolled(e))
     .element_ref(&s.list)
 }
 fn approval(s: Session) -> impl IntoElement {
     dynamic(move || {
-        let c = s.card.get();
+        let c = s.composer.approval.get();
         if c.is_null() {
             return None;
         }
-        let pause = c["handoff"].is_object();
+        let always = crate::session::rows(&c["allowedDecisions"])
+            .iter()
+            .any(|d| d == "allow_always")
+            && !c["policyRevision"].is_null();
+        let details = serde_json::from_str::<V>(&string(&c["approvalReview"])).unwrap_or_default();
+        let args = &details["arguments"];
+        let tool = match c["content"].as_str() {
+            Some("local.file.write") => "写入文件".into(),
+            Some("local.file.read") => "读取文件".into(),
+            _ => string(&c["content"]).replace('_', " "),
+        };
+        let description = if let Some(path) = args["path"].as_str() {
+            let mut d = format!("目标    {path}");
+            if let Some(content) = args["content"].as_str() {
+                d.push_str(&format!("    内容    {content}"))
+            }
+            d
+        } else if args.is_object() {
+            format!("参数    {args}")
+        } else {
+            s.target.get()
+        };
+        let risk = if c["content"] == "local.file.write" {
+            "将创建或覆盖本地文件，请核对路径和内容。"
+        } else {
+            "工具将获得本地访问权限，请核对操作范围。"
+        };
         let mut bar = row()
-            .mx(px(24.))
-            .py_3()
-            .border_t_1()
-            .border_t_color(LINE)
+            .mx(px(22.))
+            .mb_2()
+            .p_4()
+            .bg(WASH)
+            .rounded(px(16.))
             .child(
                 view()
                     .flex_1()
                     .gap_1()
-                    .child(title(if pause {
-                        "合回已暂停"
-                    } else {
-                        "需要你的批准"
-                    }))
+                    .child(title(format!("需要你的批准    {tool}")))
                     .child(label(
-                        format!("{}  {}", string(&c["content"]), s.target.get()),
+                        description.chars().take(260).collect::<String>(),
                         13.,
                         SOFT,
-                    )),
+                    ))
+                    .child(label(risk, 13., SOFT)),
             );
-        if !pause {
+        for (choice, name) in [
+            ("deny", "拒绝"),
+            ("allow_always", "始终允许"),
+            ("allow_once", "允许一次"),
+        ] {
+            if choice == "allow_once"
+                && c["allowedDecisions"]
+                    .as_array()
+                    .is_some_and(|choices| !choices.iter().any(|v| v == "allow_once"))
+            {
+                continue;
+            }
+            if choice == "allow_always" && !always {
+                bar = bar.child(label("始终允许（不可用）", 13., SOFT));
+                continue;
+            }
+            let primary = choice == "allow_once";
             bar = bar.child(
-                button("拒绝", move || s.decide(false))
+                button(name, move || s.decide(choice))
                     .px_3()
                     .py_2()
-                    .child(label("拒绝", 14., INK)),
+                    .bg(if primary { INK } else { PAPER })
+                    .child(label(name, 14., if primary { PAPER } else { INK })),
             )
         }
-        Some(
-            bar.child(
-                button("处理卡片", move || s.decide(true))
-                    .px_3()
-                    .py_2()
-                    .bg(INK)
-                    .child(label(
-                        if pause {
-                            "稍后处理"
-                        } else {
-                            "允许一次"
-                        },
-                        14.,
-                        PAPER,
-                    )),
-            ),
-        )
+        Some(bar)
     })
 }
 fn composer(s: Session) -> View {
-    let menu = signal(false);
     view()
         .mx(px(22.))
         .mb(px(20.))
@@ -522,14 +674,7 @@ fn composer(s: Session) -> View {
         .rounded(px(16.))
         .gap(px(9.))
         .on_file_drop(move |e: &FileDropEvent| s.drop_files(&e.uris))
-        .child(when(
-            move || s.attached.get(),
-            move || {
-                button("移除样图", move || s.attached.set(false))
-                    .child(label("sample.png", 13., INK))
-                    .child(icon(peer_svg!("close"), 14., INK))
-            },
-        ))
+        .child(picker::files(s))
         .child(
             input()
                 .element_ref(&s.review.editor)
@@ -543,65 +688,40 @@ fn composer(s: Session) -> View {
                 .caret_color(|| color(INK))
                 .h(px(46.))
                 .submit_behavior(SubmitBehavior::Submit)
-                .on_change(move |v: &str| s.draft.set(v.to_owned()))
+                .on_change(move |v: &str| {
+                    s.draft.set(v.to_owned());
+                    s.persist();
+                })
                 .on_composition_change(move |c: &Composition| {
                     println!("{}", serde_json::json!({"composing":c.composing}));
                     s.composing.set(c.composing)
                 })
                 .on_submit(move |_: &str| s.send()),
         )
-        .child(when(
-            move || menu.get(),
-            move || {
-                dynamic(move || {
-                    let mut col = view().gap_1();
-                    for (i, name) in s.engines.get().into_iter().enumerate() {
-                        col = col.child(
-                            button("选择引擎", move || {
-                                s.engine.set(i);
-                                menu.set(false)
-                            })
-                            .justify_start()
-                            .p_2()
-                            .child(label(
-                                if i == 0 {
-                                    name
-                                } else {
-                                    format!("{name}   仅预览")
-                                },
-                                13.,
-                                INK,
-                            )),
-                        )
-                    }
-                    col
-                })
-            },
-        ))
         .child(
             row()
                 .child(
-                    button("执行引擎", move || menu.update(|b| *b = !*b))
+                    button("添加附件", move || picker::pick(s))
                         .p_1()
-                        .child(icon(peer_svg!("terminal"), 16., SOFT))
-                        .child(
-                            text(move || {
-                                s.engines
-                                    .with(|v| v.get(s.engine.get()).cloned().unwrap_or_default())
-                            })
-                            .text_size(px(13.))
-                            .text_color(INK),
-                        )
-                        .child(icon(peer_svg!("chevronDown"), 13., SOFT)),
+                        .child(icon(peer_svg!("attachment"), 18., INK)),
                 )
+                .child(picker::toggle(s))
                 .child(view().flex_1())
-                .child(
-                    button("发送", move || s.send())
-                        .size(px(34.))
-                        .rounded_full()
-                        .bg(INK)
-                        .child(icon(peer_svg!("arrowUp"), 20., PAPER)),
-                ),
+                .child(dynamic(move || {
+                    if s.waiting.get() {
+                        button("停止", move || s.stop_response())
+                            .size(px(34.))
+                            .rounded_full()
+                            .bg(INK)
+                            .child(icon(peer_svg!("stop"), 20., PAPER))
+                    } else {
+                        button("发送", move || s.send())
+                            .size(px(34.))
+                            .rounded_full()
+                            .bg(INK)
+                            .child(icon(peer_svg!("arrowUp"), 20., PAPER))
+                    }
+                })),
         )
 }
 #[component]
@@ -623,6 +743,9 @@ pub fn Peer() -> impl IntoElement {
 fn peer_view() -> impl IntoElement {
     let s = Session::new();
     s.mount();
+    if s.dark.get_untracked() {
+        set_color_scheme(Appearance::Dark)
+    }
     let mount = element_ref();
 
     spawn(async move {
@@ -674,20 +797,22 @@ fn peer_view() -> impl IntoElement {
                 .child(label("工作现场", 13., INK)),
         );
     let mut top = top;
-    for (name, page) in [
-        ("对话", ""),
-        ("交付", "diff"),
-        ("设置", "settings"),
-        ("图表", "canvas"),
-        ("仪表盘", "web"),
-    ] {
-        top = top.child(chip(name, move || s.review.page.set(page.into())));
+    if std::env::args().any(|a| a == "--lab") {
+        for (name, page) in [
+            ("对话", ""),
+            ("交付", "diff"),
+            ("设置", "settings"),
+            ("图表", "canvas"),
+            ("仪表盘", "web"),
+        ] {
+            top = top.child(chip(name, move || s.review.page.set(page.into())));
+        }
+        top = top.child(
+            chip("额度", move || s.review.usage.set(true))
+                .element_ref(&s.review.trigger)
+                .on_focus(|| println!("usage trigger focused")),
+        );
     }
-    let top = top.child(
-        chip("额度", move || s.review.usage.set(true))
-            .element_ref(&s.review.trigger)
-            .on_focus(|| println!("usage trigger focused")),
-    );
     let transcript = move || {
         when(
             move || s.stress.get(),
@@ -727,20 +852,51 @@ fn peer_view() -> impl IntoElement {
                 "gate" => review::decision(s),
                 "diff" => review::delivery(s),
                 "variable" => view().flex_1().child(history::history(s)),
-                _ if s.card.with(|v| v["handoff"].is_object()) => view()
-                    .flex_1()
-                    .px_6()
-                    .gap(px(20.))
-                    .child(review::handoff_card(s))
-                    .child(view().flex_1())
-                    .child(status())
-                    .child(composer(s)),
                 _ => view()
                     .flex_1()
-                    .child(transcript())
+                    .child(view().h(px(20.)).items_center().child(dynamic(move || {
+                        let t = s.timeline;
+                        if t.loading.get() {
+                            Some(label("正在读取历史…", 12., SOFT))
+                        } else if t.cursor.get().is_empty() && s.messages.with(|m| !m.is_empty()) {
+                            Some(label("已到最早消息", 12., SOFT))
+                        } else {
+                            None
+                        }
+                    })))
+                    .child(view().flex_1().child(transcript()).child(when(
+                        move || s.timeline.fresh.get(),
+                        move || {
+                            sheet()
+                                .absolute()
+                                .right(px(24.))
+                                .bottom(px(12.))
+                                .child(chip("有新回复 · 回到底部", move || s.latest(true)))
+                        },
+                    )))
+                    .child(dynamic(move || {
+                        if s.card.with(|v| v["handoff"].is_object()) {
+                            Some(view().mx(px(22.)).mb_2().child(review::handoff_card(s)))
+                        } else {
+                            None
+                        }
+                    }))
+                    .child(dynamic(move || {
+                        s.composer.queued.get().last().map(|p| {
+                            view().mx_6().p_2().child(label(
+                                format!(
+                                    "已进入队列    {}",
+                                    string(&p["text"]).chars().take(96).collect::<String>()
+                                ),
+                                13.,
+                                SOFT,
+                            ))
+                        })
+                    }))
                     .child(approval(s))
                     .child(status())
-                    .child(composer(s)),
+                    .child(composer(s))
+                    .child(picker::panel(s)),
             }));
     view()
         .element_ref(&mount)

@@ -10,8 +10,8 @@ import sys
 root = Path(sys.argv[1])
 
 
-def load(name):
-    im = Image.open(root / ("shot-" + name + ".png"))
+def load(name, prefix="shot-"):
+    im = Image.open(root / (prefix + name + ".png"))
     assert im.width >= 1280 and im.width * 860 == im.height * 1280, im.size
     profile = "untagged, treated as sRGB"
     if "icc_profile" in im.info:
@@ -142,3 +142,24 @@ for theme, bg, fg, ring in [
         ring=sample(region(focus, (460, 210, 830, 725)), ring, 1000),
     )
 (root / "contrast-audit.json").write_text(json.dumps(result, indent=2) + "\n")
+
+if sys.argv[2:] == ["--stage1"]:
+    for theme, ink, soft, paper, wash, menu in [
+        ("paper", "282825", "62625f", "ffffff", "f3f3f0", "eaeae6"),
+        ("obsidian", "f2f1ee", "aaa9a5", "222224", "303033", "39393c"),
+    ]:
+        shots = {}
+        for page in ["chat-paged", "engine-picker", "approval-handoff"]:
+            image, profile = load(f"s1-{theme}-{page}", prefix="")
+            assert image.size == (2560, 1720)
+            colors = region(image, (540, 60, 2500, 1670))
+            palette = [paper, wash] + ([menu] if page == "engine-picker" else [])
+            surfaces = [sample(colors, fill, 3000) for fill in palette]
+            backgrounds = [lum(bytes.fromhex(row["sample"])) for row in surfaces]
+            shots[page] = dict(
+                profile=profile, surfaces=surfaces,
+                body=sample(colors, ink, 30, 4, backgrounds),
+                secondary=sample(colors, soft, 10, 4, backgrounds),
+            )
+        result[theme]["companion"] = shots
+    (root / "s1-contrast.json").write_text(json.dumps(result, indent=2) + "\n")
