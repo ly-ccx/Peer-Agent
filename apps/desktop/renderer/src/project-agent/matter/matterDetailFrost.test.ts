@@ -357,3 +357,181 @@ test('MatterDossier timeline shows live workerEvents progress bar for active run
   }));
   assert.doesNotMatch(settledHtml, /data-matter-live-progress/);
 });
+
+test('MatterDetailView renders live pulse, elapsed timer, and live action for active review phases vs static waiting and danger review_failed', () => {
+  const { MatterDetailView } = load(join(rendererSrc, 'project-agent/matter/MatterDetailView.tsx')) as {
+    MatterDetailView: React.ComponentType<Record<string, unknown>>;
+  };
+  const { createI18n } = require('@peer-agent/i18n');
+  const i18n = createI18n('zh-CN');
+  const now = Date.now();
+  const ago = (seconds: number) => new Date(now - seconds * 1_000).toISOString();
+
+  const renderMatter = (options: {
+    readonly matter: Partial<Matter>;
+    readonly runs?: readonly Record<string, unknown>[];
+    readonly activity?: Record<string, unknown> | null;
+    readonly hidden?: boolean;
+  }) => renderToStaticMarkup(React.createElement(MatterDetailView, {
+    workspaceId: 'ws-1',
+    matterId: baseMatter.matterId,
+    hidden: options.hidden ?? false,
+    isZh: true,
+    botName: 'peer-dev',
+    i18n,
+    workIndex: { byId: new Map(), groups: [], total: 0, running: 0, attention: 0 },
+    onRun: () => {},
+    onEvidence: () => {},
+    read: {
+      value: {
+        matter: { ...baseMatter, ...options.matter },
+        activities: blankSpamActivities,
+        runs: options.runs ?? [],
+        nextActivitySeq: null,
+        nextRunOffset: null,
+      },
+      messages: [],
+      activity: options.activity ?? null,
+      threadError: null,
+      error: null,
+      reload: async () => {},
+      loadActivities: async () => {},
+      loadRuns: async () => {},
+    },
+  }));
+
+  // 1. Active reviewing with live tool activity (reading diff.json) and elapsed duration from activity.startedAt.
+  const reviewingToolHtml = renderMatter({
+    matter: {
+      lifecycleState: 'in_review',
+      candidateReview: { phase: 'reviewing', startedAt: ago(120) },
+    },
+    runs: [{ sessionId: 'r1', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready', updatedAt: ago(300) }],
+    activity: {
+      workspaceId: 'ws-1',
+      conversationId: baseMatter.matterId,
+      turnId: 'turn-rev',
+      revision: 4,
+      startedAt: ago(42),
+      phase: 'tool',
+      replyTo: [],
+      replyText: '',
+      segments: [{
+        kind: 'tool',
+        id: 'tc-diff',
+        name: 'read_file',
+        status: 'running',
+        summary: 'artifacts/diff.json',
+        startedAt: ago(5),
+      }],
+    },
+  });
+  assert.match(reviewingToolHtml, /class="matter-callout-card is-review"[^>]*data-review-phase="reviewing"[^>]*data-active="true"/);
+  assert.match(reviewingToolHtml, /class="matter-review-pulse"/);
+  assert.doesNotMatch(reviewingToolHtml, /motion-spin/);
+  assert.match(reviewingToolHtml, /class="matter-review-elapsed"[^>]*>4[123]s<\/span>/);
+  assert.match(reviewingToolHtml, /class="matter-review-live"[^>]*data-live-source="activity"/);
+  assert.match(reviewingToolHtml, /正在阅读 diff\.json/);
+  assert.match(reviewingToolHtml, /class="matter-ledger-status"[^>]*data-review-phase="reviewing"[^>]*data-active="true"/);
+
+  // 2. Active reviewing with live thinking activity + completed tool steps.
+  const reviewingStepsHtml = renderMatter({
+    matter: {
+      lifecycleState: 'in_review',
+      candidateReview: { phase: 'reviewing', startedAt: ago(65) },
+    },
+    activity: {
+      workspaceId: 'ws-1',
+      conversationId: baseMatter.matterId,
+      turnId: 'turn-rev-2',
+      revision: 8,
+      startedAt: ago(65),
+      phase: 'thinking',
+      replyTo: [],
+      replyText: '',
+      segments: [
+        { kind: 'tool', id: 's1', name: 'read_file', status: 'done' },
+        { kind: 'tool', id: 's2', name: 'read_file', status: 'done' },
+        { kind: 'tool', id: 's3', name: 'git_query', status: 'done' },
+      ],
+    },
+  });
+  assert.match(reviewingStepsHtml, /class="matter-review-live"[^>]*data-live-source="activity"/);
+  assert.match(reviewingStepsHtml, /正在整理思路 · 已推进 3 步/);
+
+  // 3. Active verifying & submitting without live activity degrade gracefully to phase fallback and use candidateReview/run timestamps.
+  const verifyingHtml = renderMatter({
+    matter: {
+      lifecycleState: 'working',
+      candidateReview: { phase: 'verifying', startedAt: ago(19) },
+    },
+    runs: [{ sessionId: 'r2', followUpEpoch: 0, role: 'worker', state: 'running', hostStatus: 'verifying', updatedAt: ago(90) }],
+  });
+  assert.match(verifyingHtml, /class="matter-callout-card is-review"[^>]*data-review-phase="verifying"[^>]*data-active="true"/);
+  assert.match(verifyingHtml, /class="matter-review-pulse"/);
+  assert.match(verifyingHtml, /class="matter-review-elapsed"[^>]*>1[89]s|20s<\/span>/);
+  assert.match(verifyingHtml, /class="matter-review-live"[^>]*data-live-source="phase"/);
+  assert.match(verifyingHtml, /正在独立运行核验/);
+  assert.match(verifyingHtml, /class="matter-ledger-status"[^>]*data-review-phase="verifying"[^>]*data-active="true"/);
+
+  const submittingHtml = renderMatter({
+    matter: {
+      lifecycleState: 'in_review',
+      candidateReview: { phase: 'submitting' },
+    },
+    runs: [{ sessionId: 'r3', followUpEpoch: 0, role: 'worker', state: 'running', hostStatus: 'result_ready', updatedAt: ago(12) }],
+  });
+  assert.match(submittingHtml, /class="matter-callout-card is-review"[^>]*data-review-phase="submitting"[^>]*data-active="true"/);
+  assert.match(submittingHtml, /class="matter-review-elapsed"[^>]*>1[123]s<\/span>/);
+  assert.match(submittingHtml, /class="matter-review-live"[^>]*data-live-source="phase"/);
+  assert.match(submittingHtml, /执行者已交卷/);
+
+  // 4. Waiting phases (awaiting_review, awaiting_confirmation) stay static with clock icon and no pulse/elapsed/live strip.
+  for (const waitingPhase of ['awaiting_review', 'awaiting_confirmation'] as const) {
+    const waitingHtml = renderMatter({
+      matter: {
+        lifecycleState: 'in_review',
+        candidateReview: { phase: waitingPhase },
+      },
+      runs: [{ sessionId: 'r4', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready', updatedAt: ago(50) }],
+    });
+    assert.match(waitingHtml, new RegExp(`class="matter-callout-card is-review"[^>]*data-review-phase="${waitingPhase}"`));
+    assert.doesNotMatch(waitingHtml, /class="matter-callout-card is-review"[^>]*data-active="true"/);
+    assert.match(waitingHtml, /data-peer-icon="clock"/);
+    assert.doesNotMatch(waitingHtml, /matter-review-pulse|matter-review-elapsed|matter-review-live/);
+    assert.doesNotMatch(waitingHtml, /class="matter-ledger-status"[^>]*data-active="true"/);
+  }
+
+  // 5. Failed review uses danger callout styling, warning icon, guidance text, and reasonCode.
+  const failedHtml = renderMatter({
+    matter: {
+      lifecycleState: 'in_review',
+      candidateReview: { phase: 'review_failed', reasonCode: 'WAKE_RETRY_EXHAUSTED' },
+    },
+    runs: [{ sessionId: 'r5', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready' }],
+  });
+  assert.match(failedHtml, /class="matter-callout-card is-review is-review-failed"[^>]*data-review-phase="review_failed"/);
+  assert.match(failedHtml, /role="alert"/);
+  assert.doesNotMatch(failedHtml, /is-review-failed[^>]*data-active="true"/);
+  assert.match(failedHtml, /data-peer-icon="warning"/);
+  assert.match(failedHtml, /未能自动唤醒 peer-dev 进行验收/);
+  assert.match(failedHtml, /WAKE_RETRY_EXHAUSTED/);
+  assert.match(failedHtml, /class="matter-ledger-status"[^>]*data-review-phase="review_failed"/);
+  assert.doesNotMatch(failedHtml, /class="matter-ledger-status"[^>]*data-active="true"/);
+});
+
+test('bot-matter.css enforces Frost pulse/ripple motion, review_failed danger tokens, hidden pause, reduced-motion, and forced-colors', () => {
+  const css = readFileSync(join(rendererSrc, 'project-agent/styles/bot-matter.css'), 'utf8');
+  assert.match(css, /\.matter-review-pulse\s*\{[\s\S]*animation:\s*motion-pulse-soft\s+var\(--za-motion-attention-pulse\)/);
+  assert.match(css, /\.matter-review-pulse::after\s*\{[\s\S]*animation:\s*motion-ripple\s+var\(--za-motion-attention-pulse\)/);
+  assert.match(css, /\.matter-ledger-status\[data-active="true"\]::before\s*\{[\s\S]*animation:\s*motion-pulse-soft\s+var\(--za-motion-attention-pulse\)/);
+  assert.match(css, /\.matter-ledger-status\[data-active="true"\]::after\s*\{[\s\S]*animation:\s*motion-ripple\s+var\(--za-motion-attention-pulse\)/);
+  assert.doesNotMatch(css, /\.matter-review-pulse[\s\S]*motion-spin/);
+  assert.match(css, /\.matter-callout-card\.is-review\[data-active="true"\]\s*\{[\s\S]*color-mix\(in srgb,\s*var\(--state-warning\)/);
+  assert.match(css, /\.matter-callout-card\.is-review\.is-review-failed\s*\{[\s\S]*background:\s*var\(--state-danger-soft\)/);
+  assert.match(css, /\.matter-ledger-status:is\([^)]*\[data-review-phase="review_failed"\][^)]*\)\s*\{[\s\S]*--matter-status-dot:\s*var\(--state-danger\)/);
+  assert.match(css, /\.matter-detail\[hidden\]\s+\.matter-review-pulse/);
+  assert.match(css, /\.bot-work-panel\[aria-hidden="true"\]\s+\.matter-review-pulse/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*\.matter-review-pulse[\s\S]*animation:\s*none[\s\S]*\.matter-review-pulse::after[\s\S]*display:\s*none/);
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*\.matter-review-pulse[\s\S]*\.matter-ledger-status::before/);
+});
