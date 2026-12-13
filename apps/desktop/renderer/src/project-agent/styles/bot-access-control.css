@@ -10,7 +10,7 @@
   width: min(380px, calc(100vw - 2 * var(--space-2)));
   min-width: 0;
   max-width: calc(100vw - 2 * var(--space-2));
-  max-height: min(360px, calc(100dvh - 2 * var(--space-2)));
+  max-height: calc(100dvh - 2 * var(--space-2));
   padding: var(--space-2);
   border-radius: var(--ui-radius-modal);
   background: var(--paper-raised);
@@ -22,6 +22,7 @@
 }
 
 .bot-access-picker .pa-dropdown-heading {
+  flex-shrink: 0;
   padding: var(--space-2) var(--space-3) var(--space-3);
   color: var(--graphite-soft);
   font-size: var(--ui-font-meta);
@@ -29,7 +30,13 @@
   line-height: var(--ui-line-control);
 }
 
-.bot-access-picker .pa-dropdown-list { display: grid; gap: var(--space-1); }
+.bot-access-picker .pa-dropdown-list {
+  display: grid;
+  flex-shrink: 0;
+  gap: var(--space-1);
+  max-height: none;
+  overflow: visible;
+}
 .pa-dropdown-menu.bot-access-picker .pa-dropdown-item {
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr) 16px;

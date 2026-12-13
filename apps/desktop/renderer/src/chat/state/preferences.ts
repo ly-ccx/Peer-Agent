@@ -221,6 +221,11 @@ export function accessLevelTitle(level: LocalAccessLevel, isZh: boolean): string
   return isZh ? '所有本地动作都先询问' : 'Ask before local actions';
 }
 
+export function accessLevelMenuDescription(level: LocalAccessLevel, isZh: boolean): string {
+  if (level === 'full_local') return createI18n(isZh ? 'zh-CN' : 'en-US').t('access.full_local_menu_hint');
+  return accessLevelTitle(level, isZh);
+}
+
 export function modeLabel(mode: ChatMode, isZh: boolean): string {
   if (mode === 'plan') return isZh ? 'Plan' : 'Plan';
   // wire chat = 默认 Agent；legacy goal 兼容显示为 Agent（同一自驱内核）

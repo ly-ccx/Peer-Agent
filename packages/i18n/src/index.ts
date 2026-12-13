@@ -859,6 +859,7 @@ export type TranslationKey =
   | 'projectAgent.direct.onceOnlyReason'
   | 'projectAgent.direct.risk'
   | 'access.full_local_hint'
+  | 'access.full_local_menu_hint'
   | 'projectAgent.direct.path'
   | 'projectAgent.direct.writePreview'
   | 'projectAgent.direct.editBefore'
@@ -3251,6 +3252,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.onceOnlyReason': '这次允许只对当前操作有效。',
     'projectAgent.direct.risk': '风险 {value}',
     'access.full_local_hint': '自动允许符合规则的本机操作，包括工作目录内的命令。超出范围或具有破坏性的命令仍会被拒绝。执行前检查、重新签署后的复核和后台操作的特殊规则仍然有效。目录内命令没有操作系统级的文件隔离保护。',
+    'access.full_local_menu_hint': '自动允许合规本机及目录内命令（无系统级隔离，越界仍拦截）',
     'projectAgent.direct.path': '目标路径：{value}',
     'projectAgent.direct.writePreview': '写入预览：{value}',
     'projectAgent.direct.editBefore': '原片段：{value}',
@@ -5354,6 +5356,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.direct.onceOnlyReason': 'This approval applies only to this action.',
     'projectAgent.direct.risk': 'Risk {value}',
     'access.full_local_hint': 'Automatically allow admitted local calls, including compliant worktree commands. Out-of-scope and destructive commands remain blocked. Pre-execution hook prompts, reissue checks, and background exceptions still apply. Worktree commands currently lack OS filesystem isolation.',
+    'access.full_local_menu_hint': 'Auto-allow compliant local & worktree commands (no OS isolation)',
     'projectAgent.direct.path': 'Path: {value}',
     'projectAgent.direct.writePreview': 'Write preview: {value}',
     'projectAgent.direct.editBefore': 'Before: {value}',

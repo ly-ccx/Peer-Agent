@@ -4,7 +4,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { createI18n } from '@peer-agent/i18n';
-import { accessLevelTitle } from '../../chat/state/preferences.ts';
+import { accessLevelMenuDescription, accessLevelTitle } from '../../chat/state/preferences.ts';
 import { PROJECT_CREATION_CAPABILITY, isProjectCreationCapability } from '../state/globalConcierge.ts';
 import { approvalPresentation } from './approvalPresentation.ts';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt.ts';
@@ -173,6 +173,24 @@ test('worker approval uses the legacy decision route with only the host-supporte
 test('full access discloses the worktree and OS isolation boundary in both locales', () => {
   assert.match(accessLevelTitle('full_local', true), /符合规则.*工作目录.*重新签署后的复核.*没有操作系统级的文件隔离保护/);
   assert.match(accessLevelTitle('full_local', false), /admitted.*worktree.*reissue checks.*lack OS filesystem isolation/);
+});
+
+test('full access dropdown menu description stays compact with OS isolation disclosure while segments keep full copy', () => {
+  const zhMenu = accessLevelMenuDescription('full_local', true);
+  const enMenu = accessLevelMenuDescription('full_local', false);
+  assert.match(zhMenu, /无系统级隔离/);
+  assert.match(enMenu, /no OS isolation/i);
+  assert.ok(zhMenu.length < accessLevelTitle('full_local', true).length);
+  assert.ok(enMenu.length < accessLevelTitle('full_local', false).length);
+  assert.equal(accessLevelMenuDescription('ask_before_local', true), accessLevelTitle('ask_before_local', true));
+  assert.equal(accessLevelMenuDescription('session_local', false), accessLevelTitle('session_local', false));
+
+  const controlSource = readFileSync(new URL('../BotAccessControl.tsx', import.meta.url), 'utf8');
+  assert.match(controlSource, /description:\s*accessLevelMenuDescription\(level,\s*isZh\)/);
+  assert.match(controlSource, /<p>\{level \? accessLevelTitle\(level,\s*isZh\) :/);
+
+  const styleSource = readFileSync(new URL('../styles/bot-access-control.css', import.meta.url), 'utf8');
+  assert.match(styleSource, /\.bot-access-picker \.pa-dropdown-list\s*\{[^}]*max-height:\s*none;[^}]*overflow:\s*visible;/);
 });
 
 test('the managed-worktree card renders one reason and one next action without spilling host prose', () => {
