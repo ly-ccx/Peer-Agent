@@ -54,7 +54,7 @@
 .bot-task-information > summary:focus-visible { outline: var(--ui-focus-width) solid var(--ui-focus-color); outline-offset: 3px; }
 @supports (interpolate-size: allow-keywords) {
   .bot-task-information { interpolate-size: allow-keywords; }
-  .bot-task-information::details-content { height: 0; overflow: hidden; transition: height var(--za-motion-medium) var(--za-ease-out); }
+  .bot-task-information::details-content { height: 0; overflow: hidden; transition: height var(--za-motion-medium) var(--za-ease-out), content-visibility var(--za-motion-medium) allow-discrete; }
   .bot-task-information[open]::details-content { height: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
