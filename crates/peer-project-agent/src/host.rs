@@ -2664,6 +2664,18 @@ impl NativeProjectHost {
             });
         };
         if stopped {
+            let user_stopped = matches!(
+                report.last_turn.as_ref().map(|turn| &turn.end),
+                Some(TurnEndKind::UserStopped)
+            );
+            if !cancel.is_cancelled()
+                && !user_stopped
+                && !self.takeover_requested(workspace_id)
+                && self.holds_lease(workspace_id)
+            {
+                let promoted = self.supervisor.promote_queued(workspace_id, true)?;
+                report.promoted_session_ids = promoted.start;
+            }
             return Ok(report);
         }
 

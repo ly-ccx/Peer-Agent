@@ -81,6 +81,41 @@ impl LeadControl {
     }
 }
 
+#[derive(Default, Debug, Clone)]
+pub(crate) struct ExternalMatterEffects {
+    pub spawned_session_ids: Vec<String>,
+    pub messaged_session_ids: Vec<String>,
+    pub matter_changes: Vec<Value>,
+}
+
+impl ExternalMatterEffects {
+    fn record_change(&mut self, receipt: &Value) {
+        if receipt["matterId"].is_string() && receipt["revision"].is_u64() {
+            self.matter_changes.push(receipt.clone());
+        }
+    }
+
+    fn record_spawned(&mut self, receipt: &Value) {
+        if let Some(run) = receipt["runId"].as_str() {
+            self.spawned_session_ids.push(run.to_owned());
+        }
+        self.record_change(receipt);
+    }
+
+    fn record_messaged(&mut self, receipt: &Value, session: Option<String>) {
+        if let Some(session) = session {
+            self.messaged_session_ids.push(session);
+        }
+        self.record_change(receipt);
+    }
+
+    pub(crate) fn take(slot: &Mutex<Self>) -> Self {
+        slot.lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MatterControlHost {
     pub supervisor: Arc<crate::SessionSupervisor>,
@@ -90,6 +125,7 @@ pub(crate) struct MatterControlHost {
     pub anchors: Vec<String>,
     pub bus_parent: Option<String>,
     pub control: LeadControl,
+    pub effects: Arc<Mutex<ExternalMatterEffects>>,
 }
 
 #[derive(Clone)]
@@ -754,19 +790,32 @@ impl ControlEffect {
                     anchors: &host.anchors,
                     holds_lease: host.holds_lease,
                 };
-                MatterService::new(&self.home)
+                let receipt = MatterService::new(&self.home)
                     .dispatch_supervised(&host.supervisor, &turn, &self.args)
                     .map_err(|error| match error {
                         crate::matter::MatterError::RuntimeRejected(error) => error,
                         _ => ProjectError::code(error_code(&error)),
-                    })
+                    })?;
+                if let Ok(mut effects) = host.effects.lock() {
+                    effects.record_spawned(&receipt);
+                }
+                Ok(receipt)
             }
             Effect::MatterPost => {
                 if matches!(self.host.role, HarnessRole::Direct) {
                     let host = self.live_matter_host()?;
-                    MatterService::new(&self.home)
-                        .post_supervised(&host.supervisor, workspace, host.holds_lease, &self.args)
-                        .map_err(|error| ProjectError::code(error_code(&error)))
+                    let (receipt, delivered) = MatterService::new(&self.home)
+                        .post_supervised_with_delivery(
+                            &host.supervisor,
+                            workspace,
+                            host.holds_lease,
+                            &self.args,
+                        )
+                        .map_err(|error| ProjectError::code(error_code(&error)))?;
+                    if let Ok(mut effects) = host.effects.lock() {
+                        effects.record_messaged(&receipt, delivered);
+                    }
+                    Ok(receipt)
                 } else {
                     self.bound()?;
                     let mut args = self.args.clone();
@@ -800,13 +849,17 @@ impl ControlEffect {
             }
             Effect::MatterCancel => {
                 let host = self.live_matter_host()?;
-                MatterService::new(&self.home)
+                let receipt = MatterService::new(&self.home)
                     .cancel_supervised(&host.supervisor, workspace, host.holds_lease, &self.args)
-                    .map_err(|error| ProjectError::code(error_code(&error)))
+                    .map_err(|error| ProjectError::code(error_code(&error)))?;
+                if let Ok(mut effects) = host.effects.lock() {
+                    effects.record_change(&receipt);
+                }
+                Ok(receipt)
             }
             Effect::MatterResolve => {
                 let host = self.live_matter_host()?;
-                MatterService::new(&self.home)
+                let receipt = MatterService::new(&self.home)
                     .resolve_supervised(
                         &host.supervisor,
                         workspace,
@@ -814,7 +867,11 @@ impl ControlEffect {
                         &self.host.conversation_id,
                         &self.args,
                     )
-                    .map_err(|error| ProjectError::code(error_code(&error)))
+                    .map_err(|error| ProjectError::code(error_code(&error)))?;
+                if let Ok(mut effects) = host.effects.lock() {
+                    effects.record_change(&receipt);
+                }
+                Ok(receipt)
             }
             Effect::MatterHandoffRun => {
                 let host = self.live_matter_host()?;
@@ -834,25 +891,24 @@ impl ControlEffect {
                     anchors: &host.anchors,
                     holds_lease: host.holds_lease,
                 };
-                service
+                let mut receipt = service
                     .handoff_supervised(&host.supervisor, &turn, &args)
-                    .map_err(|error| ProjectError::code(error_code(&error)))
-                    .map(|mut receipt| {
-                        if let Some(fields) = receipt.as_object_mut() {
-                            fields.remove("worktree");
-                            fields.remove("leaseToken");
-                        }
-                        if let Some(pack) =
-                            receipt.get_mut("handoff").and_then(Value::as_object_mut)
-                        {
-                            // Older idempotency receipts can contain host paths.
-                            pack.remove("brief");
-                            for artifact in pack.values_mut().filter_map(Value::as_object_mut) {
-                                artifact.remove("absolutePath");
-                            }
-                        }
-                        receipt
-                    })
+                    .map_err(|error| ProjectError::code(error_code(&error)))?;
+                if let Some(fields) = receipt.as_object_mut() {
+                    fields.remove("worktree");
+                    fields.remove("leaseToken");
+                }
+                if let Some(pack) = receipt.get_mut("handoff").and_then(Value::as_object_mut) {
+                    // Older idempotency receipts can contain host paths.
+                    pack.remove("brief");
+                    for artifact in pack.values_mut().filter_map(Value::as_object_mut) {
+                        artifact.remove("absolutePath");
+                    }
+                }
+                if let Ok(mut effects) = host.effects.lock() {
+                    effects.record_spawned(&receipt);
+                }
+                Ok(receipt)
             }
         }
     }
@@ -2222,6 +2278,7 @@ mod tests {
                 control: LeadControl::UserRequest,
                 bus_parent: None,
                 anchors: vec![],
+                effects: Default::default(),
             }),
         };
         let runtime = NativeConversationRuntime::new(
@@ -2649,6 +2706,7 @@ mod tests {
                 control: LeadControl::UserRequest,
                 bus_parent: None,
                 anchors: vec![],
+                effects: Default::default(),
             }),
         };
         let runtime = NativeConversationRuntime::new(home.path(), access);
@@ -3001,6 +3059,7 @@ mod tests {
                 control: LeadControl::UserRequest,
                 bus_parent: None,
                 anchors: vec!["msg-direct-1".into()],
+                effects: Default::default(),
             }),
         };
 
@@ -3878,6 +3937,7 @@ mod tests {
                 control: LeadControl::UserRequest,
                 bus_parent: None,
                 anchors: vec!["msg-direct-1".into()],
+                effects: Default::default(),
             }),
         };
 
@@ -4136,5 +4196,382 @@ mod tests {
             let revoked=mcp_rpc("tools/list",json!({})).await;
             assert_eq!(revoked["error"]["message"],"SCOPE_REVOKED");
         }).await;
+    }
+
+    #[tokio::test]
+    async fn external_control_handoff_and_post_record_effects_and_admit_promotion() {
+        use peer_protocol::{
+            ConversationStopObservation, NativeProcessRecorder,
+            runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind},
+            runtime_manifest::RuntimePermissionLevel,
+        };
+        use peer_runtime::{
+            control_mcp::{
+                ControlBroker, ControlTool, McpScopeSpec, PeerControlMcpServer,
+                project_control_capabilities,
+            },
+            conversation_host::{DirectTurnOptions, NativeConversationRuntime},
+            session_host::LocalPermissionDecision,
+        };
+        use peer_store::{NewConversation, NewConversationExecution};
+        use std::collections::BTreeSet;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (ws, profile) = host.bind_workspace(&root, Some("Lead")).unwrap();
+        host.ensure_lease(&ws.workspace_id).unwrap();
+        let epoch = host.lease_epoch(&ws.workspace_id).unwrap();
+        let conv_id = profile.agent_conversation_id.unwrap();
+        let service = MatterService::new(home.path());
+
+        let scope = McpScopeSpec {
+            bot_id: ws.workspace_id.clone(),
+            workspace_id: ws.workspace_id.clone(),
+            run_id: "run-lead-promo".into(),
+            attempt_id: "attempt-lead-promo".into(),
+            instance_id: "acp-lead".into(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            session_id: Some(conv_id.clone()),
+            spec_path: None,
+            report_target_path: None,
+            allowed_tools: BTreeSet::from([
+                ControlTool::MatterDispatch,
+                ControlTool::MatterHandoffRun,
+                ControlTool::MatterPost,
+            ]),
+            permission_tier: RuntimePermissionLevel::AutoWorkspace,
+            allow_global_memory: false,
+            mail: None,
+        };
+        let allowlist = project_control_capabilities(&scope);
+        let binding = RuntimeBinding {
+            kind: RuntimeKind::Codex,
+            ..Default::default()
+        };
+        let instance = peer_runtime::manifest::RuntimeInstanceStore::new(home.path())
+            .freeze(Some(&binding))
+            .unwrap();
+        let broker = Arc::new(ControlBroker::new(project_control_output));
+        let server =
+            PeerControlMcpServer::mount(instance.manifest(), scope, broker.clone()).unwrap();
+        let mount = server.bind_http().await.unwrap();
+        let addr = mount.local_addr();
+        let token = mount.bearer_token().to_owned();
+
+        let effects = Arc::new(Mutex::new(ExternalMatterEffects::default()));
+        let provider = ExternalControlProvider {
+            workspace_id: ws.workspace_id.clone(),
+            conversation_id: conv_id.clone(),
+            root: root.clone(),
+            role: HarnessRole::Direct,
+            matter_id: None,
+            run_id: "run-lead-promo".into(),
+            spec_binding: None,
+            delivery_authority: None,
+            is_global: false,
+            steward: None,
+            matter_host: Some(MatterControlHost {
+                supervisor: Arc::clone(host.runner().supervisor()),
+                coordination: Arc::clone(host.coordination()),
+                epoch: epoch.clone(),
+                holds_lease: true,
+                control: LeadControl::UserRequest,
+                bus_parent: None,
+                anchors: vec!["msg-lead-1".into()],
+                effects: Arc::clone(&effects),
+            }),
+        };
+
+        let runtime = NativeConversationRuntime::new(
+            home.path(),
+            crate::verifier::delegated_access(home.path(), &ws.workspace_id).unwrap(),
+        );
+        let mut approval = Review {
+            decision: LocalPermissionDecision::Approve,
+            prompts: Arc::new(Mutex::new(Vec::new())),
+        };
+        let lease = || host.holds_lease(&ws.workspace_id);
+        let cancel = CancellationToken::new();
+        let mut executor = runtime
+            .begin_direct_turn_with_providers(
+                DirectTurnOptions {
+                    workspace_id: &ws.workspace_id,
+                    workspace: &root,
+                    conversation_id: &conv_id,
+                    turn_id: "turn-lead-promo",
+                    host_epoch: &epoch,
+                    holds_lease: &lease,
+                    allowlist: &allowlist,
+                },
+                &mut approval,
+                None,
+                &cancel,
+                vec![Box::new(provider)],
+            )
+            .await
+            .unwrap();
+
+        let mcp_call = |name: &'static str, arguments: Value| {
+            let token = token.clone();
+            async move {
+                let (status, body) = http_post_json(
+                    addr,
+                    &token,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments},
+                    }),
+                )
+                .await;
+                assert_eq!(status, 200, "status={status}: {body}");
+                let response: Value = serde_json::from_str(&body).unwrap();
+                let text = response["result"]["content"][0]["text"].as_str().unwrap();
+                serde_json::from_str::<Value>(text).unwrap()
+            }
+        };
+
+        let (matter_id, first_run, handed_run) = broker
+            .drive(&mut executor, async {
+                let _ = http_post_json(
+                    addr,
+                    &token,
+                    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+                )
+                .await;
+                let _ = http_post_json(
+                    addr,
+                    &token,
+                    json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                )
+                .await;
+
+                let dispatched = mcp_call(
+                    "matter_dispatch",
+                    json!({
+                        "operation_id": "ext-dispatch-1",
+                        "title": "External dispatch",
+                        "goal": "Verify promotion after handoff and post",
+                        "done_means": ["Verified"],
+                        "spec_body": "Spec body\n",
+                        "isolation": "none",
+                    }),
+                )
+                .await;
+                assert_eq!(dispatched["output"]["ok"], true, "{dispatched}");
+                let matter_id = dispatched["output"]["matterId"].as_str().unwrap().to_owned();
+                let first_run = dispatched["output"]["runId"].as_str().unwrap().to_owned();
+
+                // Handoff while first write run is still queued.
+                let handed = mcp_call(
+                    "matter_handoff_run",
+                    json!({
+                        "matter_id": matter_id,
+                        "operation_id": "ext-handoff-1",
+                        "brief": "Take over while previous run was queued.\n",
+                    }),
+                )
+                .await;
+                assert_eq!(handed["output"]["ok"], true, "{handed}");
+                let handed_run = handed["output"]["runId"].as_str().unwrap().to_owned();
+                assert_ne!(handed_run, first_run);
+
+                // Immediately admitted and promotable without an extra pump.
+                let handed_plan = host
+                    .supervisor()
+                    .find_plan_by_session(&ws.workspace_id, &handed_run)
+                    .unwrap();
+                assert!(service.execution_admitted(&ws.workspace_id, &handed_plan));
+                let promoted = host
+                    .supervisor()
+                    .promote_queued(&ws.workspace_id, true)
+                    .unwrap();
+                assert_eq!(promoted.start, vec![handed_run.clone()]);
+
+                // Complete handed_run with a resumable checkpoint, then trigger revision_request over MCP.
+                let at = "2026-12-11T00:00:00.000Z";
+                let store = host.conversations();
+                let worker = store
+                    .create(
+                        &NewConversation {
+                            title: "Worker",
+                            workspace_path: Some(root.to_str().unwrap()),
+                            mode: "chat",
+                            created_at: at,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                let worker_id = worker["id"].as_str().unwrap().to_owned();
+                let history = store.read_committed(&worker_id, None, 1024 * 1024).unwrap();
+                let owner = NativeProcessRecorder {
+                    boot_id: "boot".into(),
+                    pid: std::process::id(),
+                    pid_start: "start".into(),
+                    host_id: "host".into(),
+                    acquired_at: at.into(),
+                };
+                let (mut exec_token, _) = store
+                    .claim_conversation_execution(
+                        &history,
+                        &NewConversationExecution {
+                            stream_id: "s-ext",
+                            engine: "peer-native",
+                            owner: &owner,
+                            attribution: &json!({
+                                "id":"s-ext","streamId":"s-ext","at":at,"modelProviderId":"test::test",
+                                "model":"test","role":"chat","runId":handed_plan["planId"],"attemptId":"a-0",
+                                "runtimeKind":"peer","runtimeInstanceId":"peer-builtin","source":"peer_provider",
+                            }),
+                            selected_model: None,
+                            at,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                store.stop_conversation_admission(&mut exec_token, at).unwrap();
+                store
+                    .finish_conversation_execution(
+                        &mut exec_token,
+                        &ConversationStopObservation {
+                            owner,
+                            observed_at: at.into(),
+                            runner_idle: true,
+                            admission_closed: true,
+                            handles_ended: true,
+                        },
+                        at,
+                    )
+                    .unwrap();
+                let usage = store.commit_conversation_usage(&exec_token).unwrap();
+                store
+                    .acknowledge_conversation_usage(&mut exec_token, usage, at)
+                    .unwrap();
+                let mut completed = host
+                    .supervisor()
+                    .find_plan_by_session(&ws.workspace_id, &handed_run)
+                    .unwrap();
+                completed["delegationOrigin"]["workerConversationId"] = json!(worker_id);
+                completed["status"] = json!("completed");
+                completed["delegationOrigin"]["phase"] = json!("result_ready");
+                completed["runner"]["status"] = json!("completed");
+                host.supervisor().save_plan_json(&completed).unwrap();
+
+                let revised = mcp_call(
+                    "matter_post",
+                    json!({
+                        "matter_id": matter_id,
+                        "operation_id": "ext-rev-1",
+                        "kind": "revision_request",
+                        "body": "Follow up on epoch 1.",
+                    }),
+                )
+                .await;
+                assert_eq!(revised["output"]["ok"], true, "{revised}");
+
+                let epoch1_plan = host
+                    .supervisor()
+                    .find_plan_by_session(&ws.workspace_id, &handed_run)
+                    .unwrap();
+                assert_eq!(epoch1_plan["delegationOrigin"]["followUpEpoch"], 1);
+                assert!(service.execution_admitted(&ws.workspace_id, &epoch1_plan));
+                let promoted_rev = host
+                    .supervisor()
+                    .promote_queued(&ws.workspace_id, true)
+                    .unwrap();
+                assert_eq!(promoted_rev.start, vec![handed_run.clone()]);
+
+                (matter_id, first_run, handed_run)
+            })
+            .await;
+        executor.finish().await.unwrap();
+
+        // Settling the external turn propagates spawned/messaged session IDs and matter_changes.
+        let mut content = crate::runner::codex::TurnContent {
+            reply: "Dispatched, handed off, and requested revision.".into(),
+            matter_effects: effects,
+            ..Default::default()
+        };
+        let input = crate::ProjectInput {
+            input_id: "in-ext-promo".into(),
+            runtime_override: None,
+            locked_runtime: None,
+            workspace_id: ws.workspace_id.clone(),
+            thread_target: crate::matter::ConversationThreadTarget::MainChat,
+            memory_proposal_epoch: None,
+            memory_source_origin: Default::default(),
+            surface: "desktop".into(),
+            text: "Manage the matter".into(),
+            anchor_refs: Vec::new(),
+            quote_refs: Vec::new(),
+            task_refs: Vec::new(),
+            attachment_refs: Vec::new(),
+            attachments: None,
+            resource_feedback: None,
+            created_at: crate::now_iso(),
+            memory_source_admission: None,
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
+        };
+        let opts = crate::RunTurnOptions {
+            workspace_id: &ws.workspace_id,
+            workspace_path: &root,
+            conversation_id: &conv_id,
+            kind: "user",
+            user_inputs: std::slice::from_ref(&input),
+            wake_events: &[],
+            holds_lease: true,
+            manual_trial: false,
+            worker_model_selection: Value::Null,
+        };
+        let prepared = host
+            .runner()
+            .prepare_external_turn_input(&opts, None)
+            .unwrap();
+        let frozen = RuntimeFrozenIdentity {
+            run_runtime_kind: RuntimeKind::Acp,
+            runtime_instance_id: "acp-lead".into(),
+            manifest_id: Some("antigravity_acp".into()),
+            instance_config_fingerprint: None,
+            model: Some("test-model".into()),
+            effort: None,
+            profile_revision: None,
+            model_provider_id: None,
+            account_scope: None,
+            account_usage_revision: None,
+            worktree_id: None,
+            run_id: prepared.turn_id.clone(),
+            turn_id: prepared.turn_id.clone(),
+            attempt_id: prepared.turn_id.clone(),
+        };
+        let outcome = host
+            .runner()
+            .settle_external_turn(
+                &opts,
+                &frozen,
+                &prepared,
+                "reply-ext-1",
+                &mut content,
+                Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome.spawned_session_ids,
+            vec![first_run, handed_run.clone()]
+        );
+        assert_eq!(outcome.messaged_session_ids, vec![handed_run]);
+        assert_eq!(outcome.matter_changes.len(), 3);
+        assert!(
+            outcome
+                .matter_changes
+                .iter()
+                .all(|change| change["matterId"] == matter_id)
+        );
     }
 }

@@ -617,23 +617,28 @@ impl MatterService {
                 doc.as_object_mut().ok_or_else(invalid)?.remove("waiting");
                 if let Some(run) = &run_id {
                     let mut meta = self.meta(id, run);
-                    meta["closed"] = json!(false);
-                    let session = meta["sessionId"].as_str().unwrap_or(run);
-                    let mode = meta["executionMode"].as_str().unwrap_or("write");
-                    let fact = tx.run_by_identity(id, run, Some(session))?;
-                    let epoch = fact
-                        .as_ref()
-                        .and_then(|fact| fact["followUpEpoch"].as_u64())
-                        .or_else(|| meta["epoch"].as_u64())
-                        .unwrap_or(0);
-                    let mut fact = fact
-                        .unwrap_or_else(|| run_document(mode, "running", "running", session, run));
-                    fact["state"] = json!("running");
-                    fact["hostStatus"] = json!("running");
-                    tx.link_run(id, session, epoch, &fact)?;
-                    MatterFiles::new(&self.home)
-                        .write_run_meta(id, run, &meta.to_string())
-                        .map_err(file_error)?;
+                    let session = meta["sessionId"].as_str().unwrap_or(run).to_owned();
+                    let mode = meta["executionMode"].as_str().unwrap_or("write").to_owned();
+                    let fact = tx.run_by_identity(id, run, Some(&session))?;
+                    let is_unknown = meta["unknownOutcome"] == true
+                        || fact.as_ref().is_some_and(|fact| fact["state"] == "unknown");
+                    if !is_unknown {
+                        meta["closed"] = json!(false);
+                        let epoch = fact
+                            .as_ref()
+                            .and_then(|fact| fact["followUpEpoch"].as_u64())
+                            .or_else(|| meta["epoch"].as_u64())
+                            .unwrap_or(0);
+                        let mut fact = fact.unwrap_or_else(|| {
+                            run_document(&mode, "running", "running", &session, run)
+                        });
+                        fact["state"] = json!("running");
+                        fact["hostStatus"] = json!("running");
+                        tx.link_run(id, &session, epoch, &fact)?;
+                        MatterFiles::new(&self.home)
+                            .write_run_meta(id, run, &meta.to_string())
+                            .map_err(file_error)?;
+                    }
                 }
             }
             bump(&mut doc, true);
@@ -2100,6 +2105,23 @@ impl MatterService {
         if !holds_lease {
             return Err(MatterError::Rejected("LEASE_REQUIRED"));
         }
+        let prior = plan["delegationOrigin"]["followUpEpoch"]
+            .as_u64()
+            .unwrap_or_default();
+        let prior_status = crate::supervisor::derive_session_status(&plan);
+        let prior_unknown = self.read(scope, |read| {
+            let Some(read) = read else {
+                return Ok(false);
+            };
+            match read.run(matter_id, &run_id, prior) {
+                Ok(row) => Ok(row["state"] == "unknown"),
+                Err(MatterStoreError::NotFound) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        })?;
+        if prior_unknown || self.meta(matter_id, &run_id)["unknownOutcome"] == true {
+            return Err(MatterError::Rejected("RUN_CLOSED"));
+        }
         let binding =
             RunBinding::from_previous(&plan["delegationOrigin"], &plan["deliveryBinding"])
                 .ok_or_else(invalid)?;
@@ -2140,33 +2162,39 @@ impl MatterService {
         let summary = &outcome.summary;
         let next_session = &summary.session_id;
         let next_epoch = summary.follow_up_epoch.unwrap_or_default();
-        if next_session != &run_id
-            || next_epoch
-                != plan["delegationOrigin"]["followUpEpoch"]
-                    .as_u64()
-                    .unwrap_or_default()
-        {
+        if next_session != &run_id || next_epoch != prior {
             let next_plan = supervisor
                 .find_plan_by_session(scope, next_session)
                 .ok_or(MatterStoreError::NotFound)?;
             self.with_doc(scope, matter_id, |tx, doc| {
-                if next_session == &run_id
-                    && plan["delegationOrigin"]["matterWaitEventId"].is_string()
-                {
-                    // The external prompt ended at the blocking question. Retire
-                    // that exact epoch atomically with linking its successor so
-                    // execution_admitted never sees two active writers.
-                    let prior = plan["delegationOrigin"]["followUpEpoch"]
-                        .as_u64()
-                        .unwrap_or_default();
-                    let mut previous = tx.run(matter_id, &run_id, prior)?;
-                    if previous["state"] == "unknown" {
-                        return Err(MatterError::Rejected("RUN_CLOSED"));
+                // Retire the replaced prior epoch atomically with linking its
+                // successor so execution_admitted never sees two active writers.
+                match tx.run(matter_id, &run_id, prior) {
+                    Ok(mut previous) => {
+                        if previous["state"] == "unknown" {
+                            return Err(MatterError::Rejected("RUN_CLOSED"));
+                        }
+                        if !matches!(previous["state"].as_str(), Some("settled" | "cancelled")) {
+                            let settled_at = now();
+                            previous["state"] = json!("settled");
+                            if matches!(
+                                prior_status.as_str(),
+                                "result_ready" | "accepted" | "failed" | "cancelled" | "superseded"
+                            ) {
+                                previous["hostStatus"] = json!(prior_status);
+                            } else if next_session != &run_id {
+                                previous["hostStatus"] = json!("superseded");
+                            }
+                            if previous.get("endedAt").is_none_or(Value::is_null) {
+                                previous["endedAt"] = json!(settled_at);
+                            }
+                            previous["updatedAt"] = json!(settled_at);
+                            tx.link_run(matter_id, &run_id, prior, &previous)?;
+                        }
+                        tx.release_settled_run_lease(matter_id, &run_id, prior, now_ms())?;
                     }
-                    previous["state"] = json!("settled");
-                    previous["endedAt"] = json!(now());
-                    tx.link_run(matter_id, &run_id, prior, &previous)?;
-                    tx.release_settled_run_lease(matter_id, &run_id, prior, now_ms())?;
+                    Err(MatterStoreError::NotFound) => {}
+                    Err(error) => return Err(error.into()),
                 }
                 tx.link_run(
                     matter_id,
@@ -2221,7 +2249,16 @@ impl MatterService {
             return self.matter_handoff_run(turn.scope, args);
         };
         let meta = self.meta(id, &previous_id);
+        let previous_unknown = self.read(turn.scope, |read| {
+            let Some(read) = read else {
+                return Ok(false);
+            };
+            Ok(Self::live_runs_for_session(read, id, &previous_id)?
+                .iter()
+                .any(|run| run["state"] == "unknown"))
+        })?;
         if meta["unknownOutcome"] == true
+            || previous_unknown
             || plan["delegationOrigin"]["runtimeOutcome"] == "unknown"
             || plan["status"] == "awaiting_outcome"
             || plan["runner"]["status"] == "awaiting_outcome"
@@ -2685,19 +2722,51 @@ impl MatterService {
         holds_lease: bool,
         args: &Value,
     ) -> Result<Value> {
+        self.post_supervised_with_delivery(supervisor, scope, holds_lease, args)
+            .map(|(value, _)| value)
+    }
+
+    pub(crate) fn post_supervised_with_delivery(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        scope: &str,
+        holds_lease: bool,
+        args: &Value,
+    ) -> Result<(Value, Option<String>)> {
         let raw_id = required_text(args, "matterId")?;
         let id = self.resolve_matter_id(scope, raw_id)?;
         let mut resolved = args.clone();
         resolved["matterId"] = json!(id);
         let value = self.matter_post(scope, &resolved, "parent_bot")?;
-        self.deliver_run_message(
+        let delivered = self.deliver_run_message(
             supervisor,
             scope,
             &id,
             required_text(&value, "eventId")?,
             holds_lease,
         )?;
-        Ok(value)
+        Ok((value, delivered))
+    }
+
+    fn live_runs_for_session(
+        read: &MatterRead<'_>,
+        matter_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<Value>> {
+        const PAGE_SIZE: u32 = 100;
+        let mut matched = Vec::new();
+        for offset in (0..).step_by(PAGE_SIZE as usize) {
+            let page = read.runs(matter_id, offset, PAGE_SIZE, true)?;
+            let last_page = page.len() < PAGE_SIZE as usize;
+            matched.extend(
+                page.into_iter()
+                    .filter(|run| run["sessionId"].as_str() == Some(session_id)),
+            );
+            if last_page {
+                break;
+            }
+        }
+        Ok(matched)
     }
 
     fn record_supervised_run(&self, run: SupervisedRun<'_>) -> Result<Value> {
@@ -2780,7 +2849,37 @@ impl MatterService {
             event_id: &started_id,
         };
         let mut started_row = None;
+        let previous_meta_epoch = previous
+            .as_deref()
+            .and_then(|previous_id| self.meta(matter_id, previous_id)["epoch"].as_u64());
         self.with_doc(scope, matter_id, |tx, doc| {
+            if let Some(previous_id) = previous.as_deref() {
+                let prior_runs = Self::live_runs_for_session(tx, matter_id, previous_id)?;
+                if prior_runs.iter().any(|prior| prior["state"] == "unknown") {
+                    return Err(MatterError::Rejected("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
+                }
+                let settled_at = now();
+                let settled_ms = now_ms();
+                let mut released_epochs = HashSet::new();
+                for mut prior in prior_runs {
+                    let prior_epoch = prior["followUpEpoch"].as_u64().unwrap_or_default();
+                    prior["state"] = json!("settled");
+                    prior["hostStatus"] = json!("cancelled");
+                    prior["phase"] = json!("cancelled");
+                    prior["updatedAt"] = json!(settled_at);
+                    if prior.get("endedAt").is_none_or(Value::is_null) {
+                        prior["endedAt"] = json!(settled_at);
+                    }
+                    tx.link_run(matter_id, previous_id, prior_epoch, &prior)?;
+                    tx.release_settled_run_lease(matter_id, previous_id, prior_epoch, settled_ms)?;
+                    released_epochs.insert(prior_epoch);
+                }
+                if let Some(meta_epoch) = previous_meta_epoch
+                    && !released_epochs.contains(&meta_epoch)
+                {
+                    tx.release_settled_run_lease(matter_id, previous_id, meta_epoch, settled_ms)?;
+                }
+            }
             let run = super::execution::run_fact(
                 plan,
                 summary,
