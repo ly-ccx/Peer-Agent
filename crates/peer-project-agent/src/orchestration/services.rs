@@ -30,44 +30,111 @@ fn pagination(p: &Value, binding: &Value) -> Result<(u64, u64), Value> {
     Ok((offset, limit))
 }
 
+const PAGE_BYTES: usize = 44 * 1024;
 fn page(
-    rows: impl Iterator<Item = (&'static str, Value)>,
+    rows: impl Iterator<Item = Value>,
     binding: &Value,
     offset: u64,
     limit: u64,
-    search: bool,
+    max_bytes: usize,
 ) -> Reply {
     let mut out = json!({"ok":true,"version":1,"items":[]});
-    if search {
-        out["hits"] = json!([]);
-    }
+
     let mut bytes = 0;
-    for (i, (key, row)) in rows.enumerate() {
+    for (i, row) in rows.enumerate() {
         bytes += row.to_string().len();
-        if i as u64 == limit || bytes > 44 * 1024 {
+        if i as u64 == limit || bytes > max_bytes {
             if i == 0 {
                 return Err(failure("SOURCE_UNAVAILABLE"));
             }
             out["nextCursor"] = page_cursor(binding, offset + i as u64).into();
             break;
         }
-        out[key].as_array_mut().unwrap().push(row);
+        out["items"].as_array_mut().unwrap().push(row);
     }
     Ok(out)
 }
-pub fn search(engine: &mut BotSearch, allowed: &[String], principal: &str, p: &Value) -> Reply {
+/// File matches use the existing bounded FileProvider under the caller's
+/// read admission. Cross-workspace directory queries never fan out file reads.
+pub async fn file_matches(
+    home: &Path,
+    ws: &str,
+    root: &Path,
+    query: &str,
+    gate: peer_runtime::providers::EffectAdmission,
+    cancel: peer_runtime::CancellationToken,
+) -> Result<Vec<Value>, crate::ProjectError> {
+    use peer_runtime::providers::{ProviderCall, ProviderRegistry, RuntimeMode};
+    let denied = || crate::ProjectError::code("PERMISSION_DENIED");
+    if query.trim().is_empty() || query.len() > 2048 {
+        return Err(crate::ProjectError::code("INVALID_INPUT"));
+    }
+    let project = crate::ProjectRegistry::new(home)
+        .get(ws)?
+        .ok_or_else(denied)?;
+    if Path::new(&project.real_path) != root {
+        return Err(denied());
+    }
+    let next = {
+        let mut providers = ProviderRegistry::for_project_agent();
+        let projection = providers
+            .project_for_mode(
+                RuntimeMode::ProjectAgent,
+                Some(&["local.file.search".to_owned()]),
+            )
+            .map_err(|_| denied())?;
+        let mut effect = providers
+            .prepare(
+                &projection,
+                "search_files",
+                json!({"path":".","query":query,"max_results":200}),
+                root,
+                home,
+            )
+            .map_err(|_| denied())?;
+        effect.admission(gate);
+        let call = ProviderCall::for_host(ws, &uuid::Uuid::new_v4().to_string(), &crate::now_iso());
+        effect.start(call, cancel).map_err(|_| denied())?
+    };
+    let mut out = next.await;
+    if let Some(error) = out.error {
+        return Err(crate::ProjectError::code(error));
+    }
+    let rows = out.output["matches"].as_array_mut().ok_or_else(denied)?;
+    rows.retain_mut(|row| {
+        let Some(text) = row["text"].as_str() else {
+            return false;
+        };
+        if crate::memory_secret_reason(text).is_some() || crate::redact_shell_output(text) != text {
+            return false;
+        }
+        row["text"] = json!(text.chars().take(2048).collect::<String>());
+        row["kind"] = json!("file");
+        row["workspaceId"] = json!(ws);
+        true
+    });
+    Ok(std::mem::take(rows))
+}
+
+pub fn search(
+    engine: &mut BotSearch,
+    allowed: &[String],
+    principal: &str,
+    p: &Value,
+    files: Vec<Value>,
+) -> Reply {
     let query = p["query"]
         .as_str()
         .filter(|q| !q.trim().is_empty() && q.len() <= 2048)
         .ok_or_else(invalid)?;
     let binding = json!(["search", principal, allowed, query]);
     let (offset, limit) = pagination(p, &binding)?;
-    let mut rows = Vec::new();
+    let mut rows = files;
     let count = (offset + limit + 1) as usize;
     for ws in allowed {
         let (items, hits) = engine.search(query, Some(ws), count);
         for item in items.into_iter().filter(|r| r.workspace_id == *ws) {
-            rows.push(("items", json!(item)));
+            rows.push(json!({"kind":"bot","workspaceId":ws,"title":item.profile.display_name,"text":item.preview}));
         }
         for mut hit in hits.into_iter().filter(|r| r.workspace_id == *ws) {
             if hit.text.len() > 8192 {
@@ -77,7 +144,7 @@ pub fn search(engine: &mut BotSearch, allowed: &[String], principal: &str, p: &V
                 }
                 hit.text.truncate(end);
             }
-            rows.push(("hits", json!(hit)));
+            rows.push(json!(hit));
             if rows.len() >= count {
                 break;
             }
@@ -86,12 +153,40 @@ pub fn search(engine: &mut BotSearch, allowed: &[String], principal: &str, p: &V
             break;
         }
     }
-    page(
+    // v1 promised both keys. Page once and mirror only the final bounded
+    // result so old clients see exactly the same records, order and cursor.
+    let mut out = page(
         rows.into_iter().skip(offset as usize),
         &binding,
         offset,
         limit,
-        true,
+        PAGE_BYTES / 2,
+    )?;
+    out["hits"] = out["items"].clone();
+    Ok(out)
+}
+
+pub fn list_bots(bus: &BotBus, ws: &str, principal: &str, p: &Value) -> Reply {
+    let status = p
+        .get("status")
+        .map(|v| {
+            v.as_str()
+                .filter(|s| BOT_STATUSES.contains(s))
+                .ok_or_else(invalid)
+        })
+        .transpose()?;
+    let binding = json!(["bus.list_bots", ws, principal, status]);
+    let (offset, limit) = pagination(p, &binding)?;
+    let peers = bus
+        .peers(ws, status)
+        .map_err(|e| failure(e.code))?
+        .into_iter();
+    page(
+        peers.skip(offset as usize),
+        &binding,
+        offset,
+        limit,
+        PAGE_BYTES,
     )
 }
 
@@ -102,13 +197,7 @@ pub fn inbox(bus: &BotBus, ws: &str, principal: &str, p: &Value) -> Reply {
         .store
         .transaction(|tx| tx.control_inbox(ws, now(), offset, limit + 1))
         .map_err(|e| failure(e.code()))?;
-    page(
-        rows.into_iter().map(|row| ("items", row)),
-        &binding,
-        offset,
-        limit,
-        false,
-    )
+    page(rows.into_iter(), &binding, offset, limit, PAGE_BYTES)
 }
 
 pub fn mail(
@@ -134,6 +223,14 @@ pub fn mail(
         Reply(BotBusAckAndReply),
     }
     // Keep the original wire fingerprint, but validate before reserving a key.
+    let parent = p
+        .get("replyTo")
+        .map(|v| {
+            v.as_str()
+                .filter(|s| peer_protocol::bot_bus::valid_id(s))
+                .ok_or_else(invalid)
+        })
+        .transpose()?;
     let request = match method {
         "bus.send" => {
             let kind = obj.remove("kind").ok_or_else(invalid)?;
@@ -142,13 +239,46 @@ pub fn mail(
                 "idempotencyKey".into(),
                 crate::sha256_json(&json!(["control", ws, principal, op])).into(),
             );
-            let mut send = MailRequest::deserialize(&body).map_err(|_| invalid())?;
+            let mut packet = body.clone();
+            let fields = packet.as_object_mut().ok_or_else(invalid)?;
+            fields.remove("replyTo");
+            if let Some(matter) = fields.remove("matterId") {
+                let id = crate::matter::MatterService::new(home)
+                    .resolve_matter_id(ws, matter.as_str().ok_or_else(invalid)?)
+                    .map_err(|_| failure("NOT_FOUND"))?;
+                fields.insert("structuredPayload".into(), json!({"matterId":id}));
+            }
+            let mut send = MailRequest::deserialize(&packet).map_err(|_| invalid())?;
+            if principal != "owner"
+                && !p["kind"]
+                    .as_str()
+                    .is_some_and(|kind| SEND_KINDS.contains(&kind))
+            {
+                return Err(invalid());
+            }
+            if [
+                send.recipient_bot_id.as_str(),
+                send.title.as_str(),
+                send.summary.as_str(),
+                op,
+            ]
+            .iter()
+            .any(|s| {
+                crate::memory_secret_reason(s).is_some() || crate::redact_shell_output(s) != *s
+            }) {
+                return Err(invalid());
+            }
             send.validate(ws).map_err(|_| invalid())?;
             Mail::Send(send)
         }
         "bus.reply" => {
             let ack = BotBusAckAndReply::deserialize(&body).map_err(|_| invalid())?;
             ack.validate().map_err(|_| invalid())?;
+            if crate::memory_secret_reason(&ack.summary).is_some()
+                || crate::redact_shell_output(&ack.summary) != ack.summary
+            {
+                return Err(invalid());
+            }
             Mail::Reply(ack)
         }
         _ => return Err(invalid()),
@@ -174,7 +304,7 @@ pub fn mail(
     };
     let hub = BotMailHub(bus);
     let effect = match request {
-        Mail::Send(send) => hub.send(ws, run, None, send),
+        Mail::Send(send) => hub.send(ws, run, parent, send),
         Mail::Reply(ack) => hub.reply(ws, run, ack),
     };
     let receipt = match effect {
@@ -246,6 +376,7 @@ pub(crate) fn execute(
     state: &mut crate::provider::TurnExecutionState,
     tool: ControlTool,
     args: &Value,
+    files: Vec<Value>,
 ) -> Result<Value, crate::ProjectError> {
     use crate::ProjectError;
     let ws = &state.workspace_id;
@@ -263,8 +394,12 @@ pub(crate) fn execute(
             std::slice::from_ref(ws),
             &principal,
             args,
+            files,
         ),
-        ControlTool::MailInbox | ControlTool::MailReply => {
+        ControlTool::BusListBots
+        | ControlTool::MailSend
+        | ControlTool::MailInbox
+        | ControlTool::MailReply => {
             crate::bot_bus::tools::control_mail(supervisor.scheduler().bus()?, state, tool, args)
         }
         ControlTool::MatterAsk => {

@@ -784,6 +784,7 @@ impl SessionSupervisor {
                 target.retire_branch,
                 target.directory_identity,
                 previous_tip,
+                None,
             )?
         } else {
             self.worktrees
@@ -1144,7 +1145,10 @@ impl SessionSupervisor {
         };
         let common = GoalWorktreeAdapter::canonical_common(&handle)?;
         let guard = self.worktrees.common_lock(&common)?;
-        worktree::workbench::git_snapshot(&self.worktrees, plan, &handle)?;
+        let git = worktree::workbench::git_snapshot(&self.worktrees, plan, &handle)?;
+        if git["ignoredFilesCount"] != 0 {
+            return Err(ProjectError::code("ignored_files"));
+        }
         let blocked = peer_store::ExecutionResourceStore::open_or_initialize(&self.data_home)
             .and_then(|store| {
                 store.inspect_worktree_cleanup(
@@ -1159,7 +1163,16 @@ impl SessionSupervisor {
         }
         Ok(guard)
     }
+    #[cfg(test)]
     fn cleanup_snapshot(&self, plan: &Value) -> Result<Value, ProjectError> {
+        self.snapshot_for_policy(plan, peer_protocol::orchestration::SAFE, true)
+    }
+    fn snapshot_for_policy(
+        &self,
+        plan: &Value,
+        policy: &str,
+        inspect_claims: bool,
+    ) -> Result<Value, ProjectError> {
         let mut reasons = Vec::new();
         if !session_execution_ended(plan) || self.paused_or_unknown_write(plan)? {
             reasons.push("active_or_unknown");
@@ -1175,24 +1188,67 @@ impl SessionSupervisor {
         }
         let git = match self.worktree_handle_from_plan(plan, true).and_then(|h| {
             let handle = h.ok_or_else(|| ProjectError::code("worktree_identity_mismatch"))?;
+            if inspect_claims {
+                let common = GoalWorktreeAdapter::canonical_common(&handle)?;
+                let busy = peer_store::ExecutionResourceStore::open_or_initialize(&self.data_home)
+                    .and_then(|s| {
+                        s.inspect_worktree_cleanup(
+                            &handle.worktree_path,
+                            &handle.repository_root,
+                            &common,
+                        )
+                    })
+                    .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?;
+                if busy.is_some() || self.other_pending_operation(plan, &common) {
+                    reasons.push("worktree_resource_busy");
+                }
+            }
             worktree::workbench::git_snapshot(&self.worktrees, plan, &handle)
         }) {
             Ok(git) => git,
             Err(error) => {
                 reasons.push(error.code);
-                Value::Null
+                json!({"commit":worktree::workbench::observed_head(&self.data_home,self,plan)})
             }
         };
-        let decision = if !reasons.is_empty() {
-            "blocked"
-        } else if git["clean"] != true {
-            reasons.push("dirty");
-            "requires_confirmation"
-        } else {
+        if git["dirty"]["modifiedCount"].as_u64().unwrap_or(0) > 0 {
+            reasons.push("dirty_tracked");
+        }
+        if git["dirty"]["untrackedCount"].as_u64().unwrap_or(0) > 0 {
+            reasons.push("untracked_files");
+        }
+        if git["clean"] == false && git["dirty"].is_null() {
+            reasons.push("dirty_tracked");
+        }
+        let delivered = git["commit"].is_string()
+            && worktree::workbench::delivered_head(&self.data_home, plan)
+                .is_some_and(|sha| git["commit"] == sha);
+        if git["merged"] == false && !delivered {
+            reasons.push("unmerged_commits");
+        }
+        if git["ignoredFilesCount"].as_u64().unwrap_or(0) > 0 {
+            let settled = delivered
+                || git["merged"] == true
+                    && (git["branchWillBeRetained"] == true
+                        || plan["status"] == "cancelled"
+                        || plan["deliveryHandoff"]["status"] == "delivered"
+                        || self
+                            .worker_view(plan)
+                            .is_ok_and(|w| w["disposition"] == "abandoned"));
+            if !settled {
+                reasons.push("unsettled_worktree");
+            }
+            if policy == peer_protocol::orchestration::STRICT {
+                reasons.push("ignored_files");
+            }
+        }
+        let decision = if reasons.is_empty() {
             "remove"
+        } else {
+            "blocked"
         };
         Ok(
-            json!({"decision":decision,"reasons":reasons,"git":git,"binding":sha256_json(&plan["deliveryBinding"]),"generation":operation_generation(plan),"updatedAt":plan["updatedAt"]}),
+            json!({"policy":policy,"decision":decision,"reasons":reasons,"git":git,"binding":sha256_json(&plan["deliveryBinding"]),"generation":operation_generation(plan),"updatedAt":plan["updatedAt"]}),
         )
     }
     pub(crate) fn preview_tree(
@@ -1201,8 +1257,9 @@ impl SessionSupervisor {
         principal: &str,
         revision: u64,
         tree: &worktree::workbench::Tree,
+        policy: &str,
     ) -> Result<Value, ProjectError> {
-        let snapshot = self.cleanup_snapshot(&tree.plan)?;
+        let snapshot = self.snapshot_for_policy(&tree.plan, policy, true)?;
         self.cleanup_previews
             .lock()
             .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?
@@ -1268,16 +1325,23 @@ impl SessionSupervisor {
             return Err(conflict());
         }
         self.authorize_plan(&plan)?;
+        let policy = preview.snapshot["policy"].as_str().ok_or_else(conflict)?;
         let force = p["force"] == true;
         if force && principal != "owner" {
             return Err(ProjectError::code("PERMISSION_DENIED"));
         }
-        if self.cleanup_snapshot(&plan)? != preview.snapshot {
+        if self.snapshot_for_policy(&plan, policy, true)? != preview.snapshot {
             return Err(conflict());
         }
-        if preview.snapshot["decision"] == "blocked"
-            || (preview.snapshot["decision"] == "requires_confirmation" && !force)
-        {
+        let explicit_discard = force
+            && preview.snapshot["reasons"]
+                .as_array()
+                .is_some_and(|reasons| {
+                    reasons
+                        .iter()
+                        .all(|r| r == "dirty_tracked" || r == "untracked_files")
+                });
+        if preview.snapshot["decision"] == "blocked" && !explicit_discard {
             return Ok(
                 json!({"status":"blocked","removed":0,"targets":[{"worktreeId":preview.tree_id,"status":"blocked","reasons":preview.snapshot["reasons"]}]}),
             );
@@ -1294,14 +1358,26 @@ impl SessionSupervisor {
         let binding = self.index_binding(&plan)?.ok_or_else(conflict)?;
         if binding.id != preview.tree_id
             || binding.version != preview.version
-            || self.cleanup_snapshot(&plan)? != preview.snapshot
+            || self.snapshot_for_policy(&plan, policy, true)? != preview.snapshot
         {
             return Err(conflict());
         }
         let id = plan["planId"].as_str().ok_or_else(conflict)?;
-        let mut cleanup = self
-            .worktrees
-            .plan_matter_cleanup(&h, id, Some(force), None, None)?;
+        let ignored = if preview.snapshot["git"]["ignoredFilesCount"] != 0 {
+            Some(
+                preview.snapshot["git"]["ignoredDigest"]
+                    .as_str()
+                    .ok_or_else(conflict)?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let allow_ignored = ignored.is_some();
+        let mut cleanup =
+            self.worktrees
+                .plan_matter_cleanup(&h, id, Some(force), None, None, ignored)?;
+        cleanup.allow_ignored = allow_ignored;
         let keep = cleanup.has_task_commits(&h);
         if force {
             // Never invoke orphan-directory removal. Even a user-confirmed
@@ -1334,7 +1410,7 @@ impl SessionSupervisor {
         }
         let mut original = plan.clone();
         original["worktreeOperation"] = Value::Null;
-        if self.cleanup_snapshot(&original)? != preview.snapshot
+        if self.snapshot_for_policy(&original, policy, false)? != preview.snapshot
             || self
                 .index_binding(&original)?
                 .is_none_or(|b| b.version != preview.version || b.id != preview.tree_id)

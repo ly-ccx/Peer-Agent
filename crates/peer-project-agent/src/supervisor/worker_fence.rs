@@ -671,7 +671,9 @@ async fn adr160_stop_abandon_restart_and_owner_reconciliation() {
                 binding: host.index_binding(&p).unwrap().unwrap(),
                 plan: p,
             };
-            let v = host.preview_tree(ws, "owner", revision, &tree).unwrap();
+            let v = host
+                .preview_tree(ws, "owner", revision, &tree, "safe")
+                .unwrap();
             json!({"worktreeId":tree.binding.id,"expectedVersion":tree.binding.version,"previewId":v["previewId"],"force":true})
         };
         let before = preview();

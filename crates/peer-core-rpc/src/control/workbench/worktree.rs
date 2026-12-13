@@ -25,7 +25,6 @@ pub(super) fn fields(method: &str) -> Option<(&'static [&'static str], bool)> {
         "project.worktree.cleanup_run" => (
             &[
                 "worktreeId",
-                "policy",
                 "previewId",
                 "force",
                 "expectedVersion",

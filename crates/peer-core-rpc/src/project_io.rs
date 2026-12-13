@@ -165,6 +165,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             crate::control::handle(ctx, "project.wait.cancel", p)
         }),
         "bus.send" => (Write, |ctx, p| crate::control::handle(ctx, "bus.send", p)),
+        "bus.list_bots" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "bus.list_bots", p)
+        }),
         "bus.inbox" => (Background, |ctx, p| {
             crate::control::handle(ctx, "bus.inbox", p)
         }),

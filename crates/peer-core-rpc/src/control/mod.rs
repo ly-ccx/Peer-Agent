@@ -18,7 +18,8 @@ pub(crate) fn start_domains(host: &Arc<ProjectHostRuntime>, cancel: &Cancellatio
 pub(crate) fn local_only(method: &str) -> bool {
     matches!(
         method,
-        "bus.send"
+        "bus.list_bots"
+            | "bus.send"
             | "bus.inbox"
             | "bus.reply"
             | "project.matter.ask_gate"
@@ -52,7 +53,7 @@ fn routes_match_the_static_control_catalog() {
         .filter_map(|c| c.rpc)
         .filter(|m| local_only(m))
         .collect();
-    assert_eq!(methods.len(), 23);
+    assert_eq!(methods.len(), 24);
     for method in methods {
         assert!(
             crate::project_io::operation(method, &json!({})).is_some(),

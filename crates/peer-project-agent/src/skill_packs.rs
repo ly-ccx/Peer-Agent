@@ -378,6 +378,11 @@ pub(crate) fn direct_allowlist(
     );
     local.sort_unstable();
     capabilities.extend(local);
+    // Keep the ADR 145 shared prefix intact. These mounts require a Lead.
+    capabilities.extend([
+        "local.bus.bus_list_bots".to_owned(),
+        "local.bus.mail_send".to_owned(),
+    ]);
     // The runner removes this user-request-only tool on Matter threads.
     // Append it after the shared definitions to preserve the ADR 145 prefix.
     capabilities.push("local.matter.matter_create".to_owned());
@@ -547,8 +552,16 @@ mod tests {
         // including nine browser tools. Routines stay resident (ADR 152 first-turn calls).
         let allow = direct_allowlist(ToolProjectionMode::Progressive, &[], &[], &[], true);
         assert_eq!(CORE_CAPABILITIES.len(), 28);
-        // 28 core + 14 shared local + 14 worker/worktree + user-only creation.
-        assert_eq!(allow.len(), 57, "{allow:?}");
+        // 28 core + 14 shared local + 14 worker/worktree, then the Lead suffix.
+        assert_eq!(allow.len(), 59, "{allow:?}");
+        assert_eq!(
+            &allow[56..],
+            [
+                "local.bus.bus_list_bots",
+                "local.bus.mail_send",
+                "local.matter.matter_create",
+            ]
+        );
         for gone in [
             "local.delegation.spawn_session",
             "local.delegation.list_sessions",

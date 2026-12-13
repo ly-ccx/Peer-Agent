@@ -28,6 +28,7 @@ Control commands (JSON v1, running local daemon except agent-context):
   peer worker              List, inspect and manage supervised runs
   peer worktree            Inspect managed trees, references and cleanup
   peer wait                Inspect and manage one-shot waits
+  peer bus                 Discover local peer Bots
   peer mail                Send, read and acknowledge Bot mail
   peer search              Search authorized projects
   Use peer [--json] <command> or peer <command> --json. Check availability with agent-context.

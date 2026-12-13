@@ -55,6 +55,32 @@ pub(crate) fn control_mail(
     let ws = &state.workspace_id;
     let principal = format!("bot:{ws}");
     match tool {
+        peer_runtime::control_mcp::ControlTool::BusListBots => {
+            services::list_bots(bus, ws, &principal, args)
+        }
+        peer_runtime::control_mcp::ControlTool::MailSend => {
+            let mut p = json!({"recipientBotId":args["to_bot_id"],"kind":args["kind"],"title":args["subject"],"summary":args["body"],"operationId":args.get("idempotency_key").cloned().unwrap_or_else(||json!(uuid::Uuid::new_v4().to_string()))});
+            if let Some(matter) = args.get("matter_id") {
+                p["matterId"] = matter.clone();
+            }
+            if let Some(parent) = &state.bus_parent {
+                if args.get("reply_to").is_some_and(|v| v != parent) {
+                    return Err(peer_protocol::orchestration::failure("INVALID_INPUT"));
+                }
+                p["replyTo"] = json!(parent);
+            } else if let Some(parent) = args.get("reply_to") {
+                p["replyTo"] = parent.clone();
+            }
+            services::mail(
+                &bus.home,
+                bus,
+                ws,
+                &principal,
+                &state.turn_id,
+                "bus.send",
+                &p,
+            )
+        }
         peer_runtime::control_mcp::ControlTool::MailInbox => {
             services::inbox(bus, ws, &principal, args)
         }

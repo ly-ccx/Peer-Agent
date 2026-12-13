@@ -270,6 +270,7 @@ impl ExternalTurn<'_> {
             scope.allowed_tools.extend([
                 ControlTool::ProjectSearch,
                 ControlTool::MailInbox,
+                ControlTool::BusListBots,
                 ControlTool::WaitList,
                 ControlTool::WaitShow,
             ]);
@@ -282,7 +283,7 @@ impl ExternalTurn<'_> {
                 }));
             if scope.mail.is_none() {
                 scope.mail = Some(peer_runtime::control_mcp::MailScope {
-                    allowed_recipients: Default::default(),
+                    allowed_recipients: mail_recipients(self.home, self.workspace),
                     parent_delivery_id: None,
                     hop_count: 0,
                     max_hops: 3,
@@ -291,6 +292,7 @@ impl ExternalTurn<'_> {
             if permission_tier != RuntimePermissionLevel::Readonly {
                 scope.allowed_tools.extend([
                     ControlTool::MailReply,
+                    ControlTool::MailSend,
                     ControlTool::WaitCancel,
                     ControlTool::WaitCreate,
                 ]);

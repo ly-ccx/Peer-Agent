@@ -88,7 +88,18 @@ impl BusTransaction<'_> {
             if env.recipient_bot_id != bot {
                 return Err("BUS_NOT_RECIPIENT".into());
             }
-            items.push(serde_json::json!({"deliveryId":id,"state":state,"sender":env.verified_sender,"correlationId":env.correlation_id,"title":env.title,"summary":env.summary,"replyContract":env.reply_contract}));
+            use peer_protocol::memory::MemorySourceOrigin;
+            let origin = match env.envelope_kind {
+                wire::EnvelopeKind::DirectMail => MemorySourceOrigin::InterBotMail,
+                _ => MemorySourceOrigin::HostBroadcast,
+            };
+            items.push(serde_json::json!({
+                "deliveryId":id, "state":state, "kind":env.mail_kind, "sourceOrigin":origin,
+                "contentTrust":env.content_trust,"inReplyTo":env.in_reply_to,
+                "matterId":env.structured_payload.as_ref().and_then(|v|v.get("matterId").and_then(|v|v.as_str())),
+                "sender":env.verified_sender,"correlationId":env.correlation_id,
+                "title":env.title,"summary":env.summary,"replyContract":env.reply_contract
+            }));
         }
         Ok(items)
     }

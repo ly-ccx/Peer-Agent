@@ -72,9 +72,7 @@ fn read(db: &MatterStore, ws: &str, principal: &str, method: &str, p: &Value) ->
             .get("status")
             .map(|v| {
                 v.as_str()
-                    .filter(|s| {
-                        matches!(*s, "armed" | "fired" | "cancelled" | "expired" | "failed")
-                    })
+                    .filter(|s| peer_protocol::orchestration::WAIT_STATUSES.contains(s))
                     .ok_or(Error::Invalid)
             })
             .transpose()?;

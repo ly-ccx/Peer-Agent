@@ -114,8 +114,21 @@ pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<
             brief["done_means"] = done;
             args["brief"] = brief;
         }
-        "inter_bot_mail" => {
-            args = json!({"recipient_bot_id":p["recipientBotId"],"idempotency_key":p["operationId"],"title":p["title"],"summary":p["summary"],"kind":p["kind"]});
+        "bus_list_bots" => {
+            if let Some(s) = p.get("status") {
+                args["status"] = s.clone();
+            }
+        }
+        "mail_send" => {
+            if p.get("replyDeadlineMs").is_some() {
+                return Err(parse::invalid());
+            }
+            args = json!({"to_bot_id":p["recipientBotId"],"idempotency_key":p["operationId"],"subject":p["title"],"body":p["summary"],"kind":p["kind"]});
+            for (key, field) in [("matterId", "matter_id"), ("replyTo", "reply_to")] {
+                if let Some(v) = p.get(key) {
+                    args[field] = v.clone();
+                }
+            }
         }
         "matter_list" | "matter_read" | "mail_inbox" | "mail_reply" | "project_search" => (),
         _ => return Err(denied()),

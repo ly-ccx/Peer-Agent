@@ -219,6 +219,9 @@ impl Request<'_> {
             if p.get("force").is_some_and(|v| !v.is_boolean()) || p.get("policy").is_some() {
                 return Err(invalid());
             }
+            text(p, "worktreeId")?;
+            number(p, "expectedVersion")?;
+            text(p, "previewId")?;
             return supervisor.clean_tree(&ws, principal, self.revision, p, op);
         }
         let _transition = supervisor
@@ -303,9 +306,6 @@ impl Request<'_> {
                     .map(|(tree, probe)| tree.view(self.home, supervisor, probe)),
             );
         }
-        if p.get("policy").is_some() {
-            return Err(ProjectError::code("PERMISSION_DENIED"));
-        }
         let id = text(p, "worktreeId")?;
         let tree = trees
             .iter()
@@ -325,7 +325,13 @@ impl Request<'_> {
                 tree.edit_ref(self.home, &ws, p, method.ends_with("add"))
             }
             "project.worktree.cleanup_preview" => {
-                supervisor.preview_tree(&ws, principal, self.revision, tree)
+                use peer_protocol::orchestration::{CLEANUP_POLICIES, SAFE};
+                let policy = p
+                    .get("policy")
+                    .map_or(Some(SAFE), Value::as_str)
+                    .filter(|v| CLEANUP_POLICIES.contains(v))
+                    .ok_or_else(invalid)?;
+                supervisor.preview_tree(&ws, principal, self.revision, tree, policy)
             }
             _ => Err(invalid()),
         }

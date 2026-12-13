@@ -212,7 +212,7 @@ fn adr144_cleanup_gates_active_dirty_and_unknown_and_supports_explicit_discard()
     fs::write(worktree.join("unsaved"), "retain").unwrap();
     assert_eq!(
         supervisor.cleanup_snapshot(&plan).unwrap()["decision"],
-        "requires_confirmation"
+        "blocked"
     );
     assert_eq!(cleanup().unwrap_err().code, "worktree_cleanup_dirty");
     assert_eq!(fs::read(worktree.join("unsaved")).unwrap(), b"retain");
@@ -1364,7 +1364,7 @@ fn adr160_multi_repo_preview_protects_main_dirty_drift_and_binding() {
         binding: supervisor.index_binding(&plan).unwrap().unwrap(),
     };
     let preview = supervisor
-        .preview_tree(&f.scope, "owner", 1, &managed)
+        .preview_tree(&f.scope, "owner", 1, &managed, "safe")
         .unwrap();
     let request = json!({"worktreeId":managed.binding.id,"previewId":preview["previewId"],"expectedVersion":managed.binding.version});
     let snapshots = supervisor.cleanup_previews.lock().unwrap();
@@ -1380,7 +1380,7 @@ fn adr160_multi_repo_preview_protects_main_dirty_drift_and_binding() {
     drop(snapshots);
     fs::write(path.join("file"), "uncommitted").unwrap();
     let dirty = supervisor.cleanup_snapshot(&plan).unwrap();
-    assert_eq!(dirty["decision"], "requires_confirmation");
+    assert_eq!(dirty["decision"], "blocked");
     fs::write(path.join("file"), "changed again").unwrap();
     assert_ne!(dirty, supervisor.cleanup_snapshot(&plan).unwrap());
     let mut protected = plan.clone();
@@ -1432,7 +1432,7 @@ fn adr160_cleanup_revalidates_under_claim_and_recovers_by_operation_id() {
             binding: sup.index_binding(&plan).unwrap().unwrap(),
         };
         let preview = |t: &Tree| {
-            let preview = sup.preview_tree(ws, "owner", revision, t).unwrap();
+            let preview = sup.preview_tree(ws, "owner", revision, t, "safe").unwrap();
             json!({"worktreeId":t.binding.id,"previewId":preview["previewId"],"expectedVersion":t.binding.version,"force":force})
         };
         let clean = |p: &Value, op: &str| sup.clean_tree(ws, "owner", revision, p, op);
@@ -1447,7 +1447,23 @@ fn adr160_cleanup_revalidates_under_claim_and_recovers_by_operation_id() {
             let blocked = clean(&preview(&managed), "workbench-dirty").unwrap();
             assert_eq!(blocked["targets"][0]["status"], "blocked");
             git(&path, &["add", "file"]);
-            commit(&path, "work");
+            let tip = commit(&path, "work");
+            assert_eq!(
+                sup.cleanup_snapshot(&managed.plan).unwrap()["reasons"],
+                json!(["unmerged_commits"])
+            );
+            git(
+                f.workspace.path(),
+                &[
+                    "merge",
+                    "--no-ff",
+                    "-s",
+                    "ours",
+                    "-m",
+                    "retain target",
+                    &tip,
+                ],
+            );
         }
         let request = preview(&managed);
         managed.edit_ref(&sup.data_home,ws,&json!({"expectedVersion":managed.binding.version,"kind":"url","url":"https://example.org"}),true).unwrap();
@@ -1514,4 +1530,122 @@ fn handoff_dirty_recheck_is_read_only_and_requires_fresh_confirmation() {
     assert_eq!(git(repo, &["rev-parse", "HEAD"]), original);
     assert_eq!(act("merge_now", "approved")["status"], "delivered");
     assert_eq!(git(repo, &["rev-parse", "HEAD"]), candidate);
+}
+
+#[test]
+fn adr160_delivered_preview_preserves_head_and_protects_real_edits() {
+    for scenario in [
+        "build",
+        "untracked",
+        "tracked",
+        "unmerged",
+        "detached",
+        "missing",
+    ] {
+        let f = Fixture::new();
+        let repo = f.workspace.path();
+        init(repo);
+        fs::write(repo.join(".gitignore"), "target/\ndist/\n").unwrap();
+        git(repo, &["add", ".gitignore"]);
+        commit(repo, "ignore build output");
+        let (summary, mut plan) = f.spawn("worktree", None, None);
+        worker_commit(&plan);
+        let sup = f.host.supervisor();
+        let ws = &f.scope;
+        crate::verifier::delegated_access(&sup.data_home, ws).unwrap();
+        let revision = PolicyStore::new(&sup.data_home)
+            .read_existing(ws)
+            .unwrap()
+            .revision;
+        reviewed(&f, &mut plan);
+        assert!(matches!(
+            sup.handoff_worktree(ws, &summary.session_id, true).unwrap(),
+            HandoffOutcome::Merged { .. }
+        ));
+        let path = tree(&plan["deliveryBinding"]);
+        for file in ["target/debug/build.out", "dist/bundle.js"] {
+            let file = path.join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "built").unwrap();
+        }
+        let reason = match scenario {
+            "tracked" => {
+                fs::write(path.join("file"), "changed").unwrap();
+                "dirty_tracked"
+            }
+            "untracked" => {
+                fs::write(path.join("scratch-untracked.rs"), "scratch").unwrap();
+                "untracked_files"
+            }
+            "detached" => {
+                git(path, &["checkout", "--detach"]);
+                "ISOLATION_BLOCKED"
+            }
+            "unmerged" => {
+                commit(path, "new work");
+                "unmerged_commits"
+            }
+            _ => "",
+        };
+        let head = git(path, &["rev-parse", "HEAD"]);
+        if scenario == "missing" {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        let binding = sup.index_binding(&plan).unwrap().unwrap();
+        let call = |method, p: Value| {
+            sup.owner_workbench(&sup.data_home, ws, revision, method, &p)
+                .unwrap()
+        };
+        let args = json!({"worktreeId":binding.id});
+        let preview = call("project.worktree.cleanup_preview", args.clone());
+        let t = &preview["targets"][0];
+        assert_eq!(head.len(), 40);
+        assert_eq!(t["head"], head, "{preview}");
+        assert_eq!(call("project.worktree.get", args)["worktree"]["head"], head);
+        if matches!(scenario, "detached" | "missing") {
+            assert_eq!(t["decision"], "blocked");
+            continue;
+        }
+        assert_eq!(t["ignoredFilesCount"], 2);
+        if !reason.is_empty() {
+            assert_eq!(t["decision"], "blocked");
+            assert!(
+                t["reasons"].as_array().unwrap().contains(&json!(reason)),
+                "{preview}"
+            );
+            assert_eq!(t["willRemoveIgnoredFiles"], false);
+            continue;
+        }
+        assert_eq!(t["decision"], "remove", "{preview}");
+        assert_eq!(t["reasons"], json!([]));
+        assert_eq!(t["willRemoveIgnoredFiles"], true);
+        assert!(uuid::Uuid::parse_str(preview["previewId"].as_str().unwrap()).is_ok());
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(preview["expiresAt"].as_str().unwrap()).unwrap()
+                > chrono::Utc::now()
+        );
+        let strict = call(
+            "project.worktree.cleanup_preview",
+            json!({"worktreeId":binding.id,"policy":"strict_no_ignored"}),
+        );
+        assert_eq!(strict["targets"][0]["suggestedPolicy"], "safe");
+        assert_eq!(strict["targets"][0]["decision"], "blocked");
+        let changed = path.join("dist/changed.js");
+        fs::write(&changed, "added after preview").unwrap();
+        let stale = sup.owner_workbench(&sup.data_home,ws,revision,"project.worktree.cleanup_run",
+            &json!({"worktreeId":binding.id,"expectedVersion":binding.version,"previewId":preview["previewId"],"operationId":"stale-439"})).unwrap_err();
+        assert_eq!(stale["code"], "VERSION_CONFLICT");
+        assert!(changed.exists());
+        fs::remove_file(&changed).unwrap();
+        let fresh = call(
+            "project.worktree.cleanup_preview",
+            json!({"worktreeId":binding.id}),
+        );
+        let result = call(
+            "project.worktree.cleanup_run",
+            json!({"worktreeId":binding.id,"expectedVersion":binding.version,"previewId":fresh["previewId"],"operationId":"apply-439"}),
+        );
+        assert_eq!(result["targets"][0]["status"], "removed");
+        assert!(!path.exists());
+    }
 }

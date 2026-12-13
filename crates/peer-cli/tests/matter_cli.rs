@@ -848,6 +848,20 @@ fn adr160_control_plane_real_daemon() {
         json!({"reason":"complete test"}),
         0,
     );
+    std::fs::write(a.join("symbol.rs"), "struct BotProcess;").unwrap();
+    let hits = run("search BotProcess", Value::Null, 0);
+    assert_eq!(hits["data"]["items"][0]["path"], "symbol.rs", "{hits}");
+    assert_eq!(hits["data"]["items"][0]["line"], 1);
+    assert_eq!(hits["data"]["items"][0]["text"], "struct BotProcess;");
+    assert_eq!(hits["data"]["hits"], hits["data"]["items"]);
+    let peers = run("bus list-bots --status idle", Value::Null, 0);
+    assert!(
+        peers["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["botId"] == two.workspace_id)
+    );
     let search = run("search Beta", Value::Null, 0);
     assert!(
         search["data"]["items"]
@@ -1168,7 +1182,8 @@ fn workbench_repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBu
     };
     git(&["init", "-b", "main"]);
     std::fs::write(root.join("file"), "initial").unwrap();
-    git(&["add", "file"]);
+    std::fs::write(root.join(".gitignore"), "target/\ndist/\n").unwrap();
+    git(&["add", "file", ".gitignore"]);
     git(&[
         "-c",
         "user.name=Worktree Test",
@@ -1502,6 +1517,45 @@ fn adr160_daemon_terminal_refusal_drift_and_branch_retention() {
             .unwrap()
             .success()
     );
+    let unmerged = run(
+        &format!("worktree cleanup preview --worktree {tree}"),
+        Value::Null,
+        0,
+    );
+    assert_eq!(
+        unmerged["data"]["targets"][0]["reasons"],
+        json!(["unmerged_commits"])
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-ff",
+                "-s",
+                "ours",
+                "-m",
+                "retain target",
+                branch
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::create_dir_all(path.join("target/debug")).unwrap();
+    std::fs::write(path.join("target/debug/build.out"), "cache").unwrap();
+    let strict = run(
+        &format!("worktree cleanup preview --worktree {tree} --policy strict_no_ignored"),
+        Value::Null,
+        0,
+    );
+    assert_eq!(strict["data"]["targets"][0]["suggestedPolicy"], "safe");
     let fresh = preview(true);
     let removed = run(&fresh, Value::Null, 0);
     let target = &removed["data"]["targets"][0];

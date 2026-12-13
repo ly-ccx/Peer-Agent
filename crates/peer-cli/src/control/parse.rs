@@ -223,12 +223,6 @@ pub(super) fn params(
         }
         p["once"] = true.into();
     }
-    if d.path.starts_with(&["worktree", "cleanup"])
-        && (p["policy"].is_null() == p["worktreeId"].is_null()
-            || d.mutating && p["worktreeId"].is_null() != p["expectedVersion"].is_null())
-    {
-        return Err(invalid());
-    }
     if get("--input").is_some() {
         let b = body(d)?;
         if method == "project.wait.create" {

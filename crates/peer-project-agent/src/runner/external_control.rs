@@ -143,7 +143,10 @@ impl CapabilityProvider for ExternalControlProvider {
         if self.root != workspace {
             return Err(CapabilityError("runtime_scope_mismatch"));
         }
-        if crate::orchestration::services::tool_for(capability).is_some() {
+        if let Some(tool) = crate::orchestration::services::tool_for(capability) {
+            if tool.is_lead_only() && matches!(self.role, HarnessRole::Worker) {
+                return Err(CapabilityError("FORBIDDEN"));
+            }
             let host = self.require_lead_matter_host()?;
             if host.control == LeadControl::Denied {
                 return Err(CapabilityError("PERMISSION_DENIED"));
@@ -3782,34 +3785,67 @@ mod tests {
             .clone()
             .unwrap_or_else(|| "conv-direct-a".into());
 
-        let allowed_tools: BTreeSet<_> = peer_runtime::control_mcp::installed().collect();
-        let scope_spec = McpScopeSpec {
+        let lead_scope = |matter: bool| McpScopeSpec {
             bot_id: ws_a.workspace_id.clone(),
             workspace_id: ws_a.workspace_id.clone(),
             run_id: "run-direct-a".into(),
             attempt_id: "attempt-direct-a".into(),
             instance_id: "acp-antigravity".into(),
             role: HarnessRole::Direct,
-            matter_id: None,
+            matter_id: matter.then(|| "matter".into()),
             session_id: Some(conv_a.clone()),
             spec_path: None,
             report_target_path: None,
-            allowed_tools,
+            allowed_tools: peer_runtime::control_mcp::installed()
+                .filter(|t| !matter || *t != peer_runtime::control_mcp::ControlTool::MatterCreate)
+                .collect::<BTreeSet<_>>(),
             permission_tier: RuntimePermissionLevel::Ask,
             allow_global_memory: false,
             mail: Some(peer_runtime::control_mcp::MailScope {
-                allowed_recipients: Default::default(),
+                allowed_recipients: [ws_b.workspace_id.clone()].into_iter().collect(),
                 parent_delivery_id: None,
                 hop_count: 0,
                 max_hops: 3,
             }),
         };
+        let scope_spec = lead_scope(false);
         let binding = peer_protocol::runtime_harness::RuntimeBinding {
             kind: peer_protocol::runtime_harness::RuntimeKind::Codex,
             ..Default::default()
         };
         let instance_store = peer_runtime::manifest::RuntimeInstanceStore::new(home.path());
         let instance = instance_store.freeze(Some(&binding)).unwrap();
+        // A Matter Lead has no user-request-only matter_create. Verify its
+        // complete 24-tool inventory over the authenticated loopback as well.
+        let matter_server = PeerControlMcpServer::mount(
+            instance.manifest(),
+            lead_scope(true),
+            Arc::new(ControlBroker::new(project_control_output)),
+        )
+        .unwrap();
+        let matter_mount = matter_server.bind_http().await.unwrap();
+        for request in [
+            json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        ] {
+            http_post_json(
+                matter_mount.local_addr(),
+                matter_mount.bearer_token(),
+                request,
+            )
+            .await;
+        }
+        let (_, listed) = http_post_json(
+            matter_mount.local_addr(),
+            matter_mount.bearer_token(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        )
+        .await;
+        let matter_tools: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(
+            matter_tools["result"]["tools"].as_array().unwrap().len(),
+            24
+        );
         let allowlist = project_control_capabilities(&scope_spec);
         let broker = std::sync::Arc::new(ControlBroker::new(project_control_output));
         let server =
@@ -3860,8 +3896,14 @@ mod tests {
             .unwrap();
         let seed = crate::orchestration::services::event_waits::control(home.path(),&ws_a.workspace_id,"owner","project.wait.create",&json!({"kind":"timer_once","deadlineAt":"2099-02-03T00:00:00Z","operationId":"wait-seed"})).unwrap();
         let wait_id = &seed["wait"]["waitId"];
+        std::fs::write(repo_a_root.join("symbol.rs"), "// test\nstruct BotProcess;").unwrap();
         let mut cases = [
-            ("project_search", json!({"query":"Peer B"})),
+            ("project_search", json!({"query":"BotProcess"})),
+            ("bus_list_bots", json!({})),
+            (
+                "mail_send",
+                json!({"to_bot_id":ws_b.workspace_id,"kind":"question","subject":"Build","body":"Ready?","idempotency_key":"q-round27"}),
+            ),
             (
                 "matter_create",
                 json!({"brief":{"title":"A","goal":"Check","done_means":"checked"},"operation_id":"create1"}),
@@ -3951,6 +3993,20 @@ mod tests {
                 if *name == "matter_create" {
                     subject = out.clone();
                 }
+                if *name == "project_search" {
+                    assert_eq!(out["items"][0]["path"], "symbol.rs", "{out}");
+                    assert_eq!(out["items"][0]["line"], 2);
+                    assert_eq!(out["items"][0]["text"], "struct BotProcess;");
+                    assert_eq!(out["hits"], out["items"]);
+                } else if *name == "bus_list_bots" {
+                    assert!(
+                        out["items"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|b| b["botId"] == ws_b.workspace_id)
+                    );
+                }
                 expected.push(out);
             }
             exec.finish().await.unwrap();
@@ -4013,6 +4069,18 @@ mod tests {
             let listed=mcp_rpc("tools/list",json!({})).await;
             let names=listed["result"]["tools"].as_array().unwrap().iter().map(|t|t["name"].as_str().unwrap()).collect::<BTreeSet<_>>();
             assert_eq!(names,peer_runtime::control_mcp::installed().map(|t|t.wire_name()).collect());
+            let native=crate::orchestration::services::manifests().collect::<std::collections::BTreeMap<_,_>>();
+            let context=peer_protocol::orchestration::agent_context("test");
+            assert_eq!(native.len(),25); // 24 available in Matter turns, plus user-request-only matter_create.
+            for tool in listed["result"]["tools"].as_array().unwrap().iter().chain(matter_tools["result"]["tools"].as_array().unwrap()){
+                let name=tool["name"].as_str().unwrap();
+                assert_eq!(tool["inputSchema"],native[name]["inputSchema"],"{name}");
+                let commands=context["commands"].as_array().unwrap().iter().filter(|c|c["mcp"]==name).collect::<Vec<_>>();
+                assert!(!commands.is_empty(),"{name}");
+                for command in commands{assert_eq!(command["mcpInputSchema"],tool["inputSchema"],"{name}");}
+            }
+            let missing=mcp_rpc("tools/call",json!({"name":"worktree_cleanup_preview","arguments":{}})).await;
+            assert_eq!(missing["error"]["message"],"INVALID_ARGUMENTS");
             assert!(names.contains("matter_ask"));
             assert!(!names.contains("answer_gate") && !names.contains("matter_answer"));
             let forbidden=mcp_rpc("tools/call",json!({"name":"worktree_cleanup_run","arguments":{"worktree_id":"w","preview_id":"p","expected_version":1,"operation_id":"o","force":true}})).await;
@@ -4022,7 +4090,7 @@ mod tests {
                 let receipt=parse_tool_payload(&response);
                 assert!(receipt["evidenceRef"].as_str().unwrap().starts_with("tool-result://mcp-"));
                 let mut actual=receipt["output"].clone();
-                if matches!(*name,"matter_ask"|"mail_reply"|"wait_create"|"wait_cancel"){assert_eq!(actual["replayed"],true);actual["replayed"]=false.into();}
+                if matches!(*name,"matter_ask"|"mail_send"|"mail_reply"|"wait_create"|"wait_cancel"){assert_eq!(actual["replayed"],true);actual["replayed"]=false.into();}
                 assert_eq!(actual,original,"{name}");
             }
             let denied=mcp_rpc("tools/call",json!({"name":"project_search","arguments":{"query":"q","workspace_id":ws_b.workspace_id}})).await;

@@ -81,6 +81,8 @@ pub enum ControlError {
     ScopeRevoked,
     UnsupportedMethod,
     ToolNotAllowed,
+    Forbidden,
+    NotFound,
     InvalidArguments,
     ResourceDenied,
     MailLoop,
@@ -100,6 +102,8 @@ impl ControlError {
             Self::UnsupportedMethod => "UNSUPPORTED_METHOD",
             Self::ScopeRevoked => "SCOPE_REVOKED",
             Self::ToolNotAllowed => "TOOL_NOT_ALLOWED",
+            Self::Forbidden => "FORBIDDEN",
+            Self::NotFound => "NOT_FOUND",
             Self::InvalidArguments => "INVALID_ARGUMENTS",
             Self::ResourceDenied => "RESOURCE_DENIED",
             Self::MailLoop => "BUS_LOOP_DETECTED",
@@ -263,7 +267,11 @@ impl PeerControlMcpServer {
         }
         !matches!(
             tool,
-            ControlTool::InterBotMail | ControlTool::MailInbox | ControlTool::MailReply
+            ControlTool::InterBotMail
+                | ControlTool::BusListBots
+                | ControlTool::MailSend
+                | ControlTool::MailInbox
+                | ControlTool::MailReply
         ) || scope.mail.is_some()
     }
 
@@ -296,6 +304,11 @@ impl PeerControlMcpServer {
     async fn execute(&self, tool: ControlTool, args: Value) -> Result<Value, ControlError> {
         if !tool.mounted() {
             return Err(ControlError::UnsupportedMethod);
+        }
+        if matches!(tool, ControlTool::BusListBots | ControlTool::MailSend)
+            && matches!(self.scope.spec.role, HarnessRole::Worker)
+        {
+            return Err(ControlError::Forbidden);
         }
         if !self.visible(tool) {
             return Err(ControlError::ToolNotAllowed);
@@ -450,6 +463,8 @@ mod visibility_tests {
     #[tokio::test]
     async fn worker_cannot_see_or_call_lead_matter_tools() {
         let all_matter = [
+            ControlTool::MailSend,
+            ControlTool::BusListBots,
             ControlTool::WaitList,
             ControlTool::WaitShow,
             ControlTool::WaitCreate,
@@ -470,6 +485,13 @@ mod visibility_tests {
             &all_matter,
         );
         let visible: BTreeSet<_> = worker.visible_tools().collect();
+        for tool in [ControlTool::BusListBots, ControlTool::MailSend] {
+            assert!(!visible.contains(&tool));
+            assert_eq!(
+                worker.execute(tool, json!({})).await,
+                Err(ControlError::Forbidden)
+            );
+        }
         assert!(visible.contains(&ControlTool::MatterRead));
         assert!(visible.contains(&ControlTool::MatterPost));
         assert!(visible.contains(&ControlTool::MatterSubmit));
