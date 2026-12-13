@@ -18,16 +18,65 @@ async function until(test) {
   }
 }
 
+async function singleClick(wc, x, y) {
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await wc.debugger.sendCommand('Input.dispatchMouseEvent', { x, y, button: 'left', clickCount: 1, type });
+  }
+}
+
+async function stressDetails(wc) {
+  await wc.debugger.sendCommand('Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+  });
+  const results = {};
+  for (const name of ['motion-details', 'bot-trace-step', 'bot-task-information']) {
+    await wc.executeJavaScript(`{
+      document.body.style.padding = '0';
+      document.body.innerHTML = '<details class="${name}"><summary>Select this text</summary><div style="height:120px">Content</div></details>';
+      const details = document.querySelector('details');
+      const summary = details.querySelector('summary');
+      window.selectedHits = { clicks: 0, opening: 0, closing: 0 };
+      summary.onmousedown = event => {
+        if (!event.isTrusted || event.detail !== 1 || getSelection().toString() !== summary.textContent) return;
+        selectedHits.clicks++;
+        const style = getComputedStyle(details, '::details-content');
+        const height = parseFloat(style.height);
+        if (style.contentVisibility === 'visible' && height > 0 && height < 120) {
+          selectedHits[details.open ? 'opening' : 'closing']++;
+        }
+      };
+      window.selectSummary = () => {
+        getSelection().selectAllChildren(summary);
+        const rect = summary.getBoundingClientRect();
+        return [details.open, Math.round(rect.left + 32), Math.round(rect.top + rect.height / 2)];
+      };
+      void 0;
+    }`);
+    for (let i = 0; i < 40; i++) {
+      const [open, x, y] = await wc.executeJavaScript('selectSummary()');
+      assert.equal(open, i % 2 === 1, name);
+      await singleClick(wc, x, y);
+      // Alternate short and long holds so reversal shortening cannot favor one direction.
+      await delay([40, 120, 120, 40][i % 4]);
+    }
+    const hits = await wc.executeJavaScript('selectedHits');
+    assert.equal(hits.clicks, 40, name);
+    assert.ok(hits.opening && hits.closing, name + ' must reverse in both directions');
+    results[name] = hits;
+  }
+  return results;
+}
+
 async function stress(wc) {
   const read = file => fs.readFileSync(path.join(__dirname, '../renderer/src', file), 'utf8');
   const geometry = read('project-agent/state/conversationWindow.ts');
   const js = ts.transpile(geometry.slice(geometry.indexOf('export function conversationRowAt'), geometry.indexOf('export function restoreConversationOffset')), {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
   });
-  const styles = ['project-agent/styles/bot-conversation.css','project-agent/styles/bot-task-detail.css',
+  const styles = ['styles/tokens.css','project-agent/styles/bot-conversation.css','project-agent/styles/bot-task-detail.css',
     'project-agent/styles/bot-reply-trace.css','styles/motion.css','styles/workbench.css','chat/styles/chat-surface.css']
     .map(read).join('\n').replace(/@import[^;]+;/g, '');
-  assert.doesNotMatch(styles, /content-visibility\s*[: ]/);
+  assert.doesNotMatch(styles, /content-visibility\s*:/i);
   await wc.executeJavaScript(`{
     const exports={};
     ${js}
@@ -57,16 +106,14 @@ async function stress(wc) {
     assert.equal(text, 'Test row');
     assert.ok(count <= 28);
     for (let i = 0; i < 20; i++) {
-      const point = { x: 45, y: 60*(1+i%10)+(i%2 ? -1 : 1), button: 'left', clickCount: 1 };
-      for (const type of ['mousePressed','mouseReleased']) {
-        await wc.debugger.sendCommand('Input.dispatchMouseEvent', { ...point, type });
-      }
+      await singleClick(wc, 45, 60*(1+i%10)+(i%2 ? -1 : 1));
     }
   }
+  const details = await stressDetails(wc);
   wc.debugger.detach();
   const clicks = await wc.executeJavaScript('hits');
   assert.equal(clicks, 2000);
-  return clicks;
+  return { clicks, details };
 }
 
 async function capture(page, theme, focused) {
@@ -120,7 +167,8 @@ async function run() {
   const ready = () => isWindowReadyForUi(win);
   recovery.load();
   await until(ready);
-  metrics.clicks = await stress(wc);
+  Object.assign(metrics, await stress(wc));
+  assert.ok(!win.isVisible() && !win.isFocused());
   metrics.clickCrashes = gone;
   assert.equal(gone, 0);
   let background = 0;

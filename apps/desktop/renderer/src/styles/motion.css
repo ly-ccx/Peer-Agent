@@ -489,7 +489,8 @@
     opacity: 0;
     overflow: clip;
     transition: height var(--za-motion-medium) var(--za-ease-standard),
-      opacity var(--za-motion-fast) var(--za-ease-out);
+      opacity var(--za-motion-fast) var(--za-ease-out),
+      content-visibility var(--za-motion-medium) allow-discrete;
   }
   .motion-details[open]::details-content {
     height: auto;
