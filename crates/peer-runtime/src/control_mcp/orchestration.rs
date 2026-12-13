@@ -34,6 +34,13 @@ impl ControlTool {
     pub fn orchestration_capability(self) -> Option<&'static str> {
         Some(match self {
             Self::MatterCreate => "local.matter.matter_create",
+            Self::MatterSpecWrite => "local.matter.matter_spec_write",
+            Self::WorktreeHandoffResolve => "local.worktree.worktree_handoff_resolve",
+            Self::HostLeaseRequest => "local.bus.host_lease_request",
+            Self::HostLeaseRelease => "local.bus.host_lease_release",
+            Self::HostLeaseStatus => "local.host.lease.status",
+            Self::BusBroadcast => "local.bus.bus_broadcast",
+
             Self::MailSend => "local.bus.mail_send",
             Self::BusListBots => "local.bus.bus_list_bots",
             Self::MailInbox => "local.bus.mail_inbox",
@@ -74,6 +81,8 @@ impl ControlTool {
                 "operation_id" | "idempotency_key" => v.as_str().is_some_and(valid_operation),
                 "limit" => v.as_u64().is_some_and(|n| (1..=100).contains(&n)),
 
+                "spec_body" => v.as_str().is_some_and(|s| nonblank(v) && s.len() <= 32768),
+                "runtime_spec" => super::tools::decode_runtime_spec(input, k)?.is_some(),
                 "questions" => v
                     .as_array()
                     .is_some_and(|q| (1..=8).contains(&q.len()) && q.iter().all(Value::is_object)),
@@ -92,6 +101,15 @@ impl ControlTool {
             if !ok {
                 return Err(bad);
             }
+        }
+        if matches!(self, Self::HostLeaseRequest | Self::HostLeaseStatus)
+            && (input["resource"] == "local_port") != obj.contains_key("port")
+            || self == Self::WorktreeHandoffResolve
+                && (obj.contains_key("remote") && input["action"] != "publish_branch_for_pr"
+                    || obj.contains_key("cleanup_worktree")
+                        && input["action"] != "mark_already_landed")
+        {
+            return Err(bad);
         }
         if self == Self::WaitCreate {
             let variant =
@@ -234,6 +252,8 @@ mod tests {
                         json!([{"question_id":"q","prompt":"Choose","options":[{"id":"a","label":"A","recommended":true},{"id":"b","label":"B"}]}])
                     }
                     "kind" if tool == ControlTool::WaitCreate => json!("timer_once"),
+                    _ if field["type"] == "object" => json!({}),
+                    _ if field["type"] == "boolean" => json!(false),
                     _ if field["type"] == "integer" => json!(1),
                     _ if field["enum"].is_array() => field["enum"][0].clone(),
                     _ => json!("x"),

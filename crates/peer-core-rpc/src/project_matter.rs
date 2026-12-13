@@ -329,7 +329,17 @@ fn dispatch(
         let id = || string(&params, "matterId");
         match method {
             "create" => {
-                service.create_user(workspace, operation, parse::<Brief>(&params["brief"])?)
+                let brief = parse::<Brief>(&params["brief"])?;
+                if params.get("specBody").is_some() {
+                    service.create_with_spec(
+                        workspace,
+                        operation,
+                        brief,
+                        string(&params, "specBody")?,
+                    )
+                } else {
+                    service.create_user(workspace, operation, brief)
+                }
             }
             "update" => service.update_user(
                 host.supervisor(),

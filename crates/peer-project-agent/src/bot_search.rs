@@ -355,6 +355,16 @@ impl BotSearch {
         workspace_id: Option<&str>,
         limit: usize,
     ) -> (Vec<BotListItem>, Vec<ConversationSearchHit>) {
+        self.search_domain(query, workspace_id, limit, false)
+    }
+
+    pub(crate) fn search_domain(
+        &mut self,
+        query: &str,
+        workspace_id: Option<&str>,
+        limit: usize,
+        messages_only: bool,
+    ) -> (Vec<BotListItem>, Vec<ConversationSearchHit>) {
         let data_home = &self.data_home;
         let sessions = SessionSupervisor::new(data_home, None).list_all_bot_sessions();
         let mut parts = Vec::new();
@@ -368,6 +378,14 @@ impl BotSearch {
             .iter()
             .map(|row| row.item.workspace_id.as_str())
             .collect();
+        if messages_only {
+            return (
+                vec![],
+                self.index
+                    .search_kinds(parts, query, workspace_id, Some(&["message"]), limit)
+                    .unwrap_or_default(),
+            );
+        }
         self.goals.collect(data_home, &active_bots, &mut parts);
         let hits = self.memories.with_partitions(
             &MemoryStore::new(data_home),

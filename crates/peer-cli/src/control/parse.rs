@@ -47,6 +47,7 @@ fn body(d: &Descriptor) -> Reply<Value> {
     for (k, val) in obj {
         let field = props.get(k).ok_or_else(invalid)?;
         if !match field["type"].as_str() {
+            Some("boolean") => val.is_boolean(),
             Some("object") => val.is_object(),
             Some("array") => val.is_array(),
             Some("integer") => val.as_u64().is_some(),
@@ -176,13 +177,8 @@ pub(super) fn params(
     if d.flags.iter().any(|a| a.name == "--limit") && p["limit"].is_null() {
         p["limit"] = 50.into();
     }
-    if method == "project.bot.search" {
-        if p["scope"] == "all" && get("--workspace").is_some() {
-            return Err(invalid());
-        }
-        if p["scope"].is_null() {
-            p["scope"] = "workspace".into();
-        }
+    if method == "project.bot.search" && p["scope"].is_null() {
+        p["scope"] = "workspace".into();
     }
     if method == "project.matter.answer_decision" {
         let args: Vec<_> = args

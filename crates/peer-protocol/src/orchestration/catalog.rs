@@ -85,7 +85,7 @@ fn argument(word: &str, flag: bool) -> Argument {
             | "pinned"
     );
     let choices = match name {
-        "scope" => vec!["workspace", "all"],
+        "scope" => vec!["workspace", "all", "conversations", "files"],
         "input" => vec!["-"],
         "kind" => WAIT_KINDS.to_vec(),
         "status" => WAIT_STATUSES.to_vec(),
@@ -311,6 +311,29 @@ fn control(
     d.exit_profile = "control";
     d.input_schema = schema(fields);
     d.mcp_input_schema = tool_schema(mcp);
+    if matches!(
+        mcp,
+        "matter_spec_write"
+            | "worktree_handoff_resolve"
+            | "host_lease_request"
+            | "host_lease_release"
+            | "host_lease_status"
+            | "bus_broadcast"
+    ) {
+        // The CLI supplies the selector and idempotency key outside stdin.
+        d.input_schema = d.mcp_input_schema.clone();
+        for key in ["matter_id", "operation_id", "idempotency_key"] {
+            d.input_schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            d.input_schema["required"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|v| v != key);
+        }
+        d.input_schema["maxBytes"] = json!(MAX_INPUT_BYTES);
+    }
     d.error_codes = ERROR_CODES;
     let keys = match path {
         "agent-context" => vec![
@@ -337,6 +360,54 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
     vec![
         control("agent-context", "", "", "", "", ""),
         control(
+            "matter spec-write",
+            "project.matter.spec_write",
+            "matter_spec_write",
+            "matter",
+            "write !input",
+            "",
+        ),
+        control(
+            "worktree handoff-resolve",
+            "project.worktree.handoff_resolve",
+            "worktree_handoff_resolve",
+            "",
+            "write !matter !input",
+            "",
+        ),
+        control(
+            "host lease request",
+            "bus.host_lease_request",
+            "host_lease_request",
+            "",
+            "write !input",
+            "",
+        ),
+        control(
+            "host lease release",
+            "bus.host_lease_release",
+            "host_lease_release",
+            "",
+            "write !input",
+            "",
+        ),
+        control(
+            "host lease status",
+            "bus.host_lease_status",
+            "host_lease_status",
+            "",
+            "input",
+            "",
+        ),
+        control(
+            "bus broadcast",
+            "bus.broadcast",
+            "bus_broadcast",
+            "",
+            "write !input",
+            "",
+        ),
+        control(
             "matter list",
             "project.matter.list",
             "matter_list",
@@ -358,7 +429,7 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "matter_create",
             "",
             "write !input",
-            "!brief",
+            "!brief specBody",
         ),
         control(
             "matter update",

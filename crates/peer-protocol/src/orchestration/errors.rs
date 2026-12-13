@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 pub const ERROR_CODES: &[&str] = &[
     "INVALID_INPUT",
+    "LEASE_CONTENTION",
     "AMBIGUOUS_SELECTOR",
     "NOT_FOUND",
     "VERSION_CONFLICT",
@@ -160,6 +161,7 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
                 "operationId",
                 "causeCode",
                 "status",
+                "queued",
             ] {
                 if let Some(value) = raw["details"].get(k).or_else(|| raw.get(k)) {
                     v["details"][k] = value.clone();

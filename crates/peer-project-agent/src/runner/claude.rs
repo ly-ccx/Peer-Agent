@@ -68,10 +68,10 @@ impl ProjectAgentRunner {
         &self,
         opts: &RunTurnOptions<'_>,
         selection: &crate::host::DirectRuntimeSelection,
-        retry: Option<&str>,
+        admission: &super::TurnAdmission<'_>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
-        let prepared_input = self.prepare_external_turn_input(opts, retry)?;
+        let prepared_input = self.prepare_external_turn_input(opts, admission.retry_turn)?;
         let input = &prepared_input.input;
         let epoch = self
             .coordination
@@ -204,6 +204,9 @@ impl ProjectAgentRunner {
                 coordination: Arc::clone(&self.coordination),
                 epoch: epoch.clone(),
                 holds_lease: opts.holds_lease,
+                bus_parent: admission
+                    .isolated
+                    .and_then(|ctx| ctx.bus_origin.as_ref().map(|(_, id)| id.clone())),
                 anchors: prepared_input.reply_to.clone(),
                 control: external_control::LeadControl::for_turn(opts, remote_turn),
             }),
@@ -921,7 +924,7 @@ for raw in sys.stdin:
         let cancel = CancellationToken::new();
         let outcome = host
             .runner()
-            .run_claude_turn(&opts, &selection, None, &cancel)
+            .run_claude_turn(&opts, &selection, &Default::default(), &cancel)
             .await
             .unwrap();
         assert!(
@@ -992,7 +995,7 @@ for raw in sys.stdin:
         });
         let stopped = host
             .runner()
-            .run_claude_turn(&stop_opts, &selection, None, &stop_cancel)
+            .run_claude_turn(&stop_opts, &selection, &Default::default(), &stop_cancel)
             .await
             .unwrap();
         assert!(

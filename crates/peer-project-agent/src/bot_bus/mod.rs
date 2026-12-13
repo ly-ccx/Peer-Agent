@@ -11,7 +11,9 @@ use std::{
     time::Instant,
 };
 use tokio::sync::{Notify, broadcast};
+mod control;
 mod index;
+pub use control::host_control;
 pub use index::{ActiveLeaseTable, ActiveRuntimeIndex, BotRuntime};
 use index::{ProfileScan, RoutingCache, RoutingSnapshot, worker_snapshot};
 mod mail;

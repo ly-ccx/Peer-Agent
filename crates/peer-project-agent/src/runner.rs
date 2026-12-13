@@ -2923,18 +2923,16 @@ impl ProjectAgentRunner {
         match selection.binding.kind {
             RuntimeKind::Codex => {
                 return self
-                    .run_codex_turn(opts, selection, admission.retry_turn, cancel)
+                    .run_codex_turn(opts, selection, &admission, cancel)
                     .await;
             }
             RuntimeKind::ClaudeCode => {
                 return self
-                    .run_claude_turn(opts, selection, admission.retry_turn, cancel)
+                    .run_claude_turn(opts, selection, &admission, cancel)
                     .await;
             }
             RuntimeKind::Acp => {
-                return self
-                    .run_acp_turn(opts, selection, admission.retry_turn, cancel)
-                    .await;
+                return self.run_acp_turn(opts, selection, &admission, cancel).await;
             }
             RuntimeKind::Peer => {}
         }
@@ -2972,16 +2970,15 @@ impl ProjectAgentRunner {
                     TURN_CONVERSATION.scope(opts.conversation_id.to_owned(), async {
                         match selection.binding.kind {
                             RuntimeKind::Codex => {
-                                self.run_codex_turn(opts, selection, admission.retry_turn, &token)
+                                self.run_codex_turn(opts, selection, &admission, &token)
                                     .await
                             }
                             RuntimeKind::ClaudeCode => {
-                                self.run_claude_turn(opts, selection, admission.retry_turn, &token)
+                                self.run_claude_turn(opts, selection, &admission, &token)
                                     .await
                             }
                             RuntimeKind::Acp => {
-                                self.run_acp_turn(opts, selection, admission.retry_turn, &token)
-                                    .await
+                                self.run_acp_turn(opts, selection, &admission, &token).await
                             }
                             RuntimeKind::Peer => unreachable!(),
                         }

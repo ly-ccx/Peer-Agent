@@ -18,8 +18,29 @@ impl SessionSupervisor {
         request: &HandoffCardRequest,
         owns_lease: impl Fn() -> bool,
     ) -> Result<Value, ProjectError> {
-        let transition = self.transition_lock()?;
+        self.run_handoff_card(request, owns_lease, None)
+    }
+
+    pub(crate) fn run_handoff_card(
+        &self,
+        request: &HandoffCardRequest,
+        owns_lease: impl Fn() -> bool,
+        control_matter: Option<&str>,
+    ) -> Result<Value, ProjectError> {
         let ws = &request.workspace_id;
+        let writer = if control_matter.is_some() {
+            let hub = self
+                .parent_coordination
+                .as_ref()
+                .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+            let generation = hub
+                .lease_epoch(ws)
+                .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+            Some((hub, generation))
+        } else {
+            None
+        };
+        let transition = self.transition_lock()?;
         let sid = &request.session_id;
         let op = request.operation_id.as_str();
         if op.trim().is_empty() || op.len() > 128 || op.chars().any(char::is_control) {
@@ -31,7 +52,12 @@ impl SessionSupervisor {
         if plan["delegationOrigin"]["workspaceId"] != *ws {
             return Err(ProjectError::code("WORKSPACE_MISMATCH"));
         }
-        if !owns_lease() {
+        if control_matter.is_some_and(|id| plan["delegationOrigin"]["matterId"] != id) {
+            return Err(ProjectError::code("FORBIDDEN"));
+        }
+        if !owns_lease()
+            || writer.is_some_and(|(hub, generation)| !hub.holds_generation(ws, &generation))
+        {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         self.authorize_plan(&plan)?;
@@ -117,7 +143,12 @@ impl SessionSupervisor {
         }
         // New actions persist their identity atomically with the worktree
         // intent or the local decision. A crash before admission has no effects.
-        let mut receipt = match self.execute_card_action(request, &mut plan, fact.handoff) {
+        let mut receipt = match self.execute_card_action(
+            request,
+            &mut plan,
+            fact.handoff,
+            control_matter.is_some(),
+        ) {
             Ok(result) => result,
             Err(err) => json!({"ok":false,"handled":true,"status":"failed","reason":err.code}),
         };
@@ -145,6 +176,7 @@ impl SessionSupervisor {
         request: &HandoffCardRequest,
         plan: &mut Value,
         snapshot: Value,
+        isolated_only: bool,
     ) -> Result<Value, ProjectError> {
         use HandoffAction::*;
         let ws = &request.workspace_id;
@@ -154,7 +186,8 @@ impl SessionSupervisor {
             MarkAlreadyLanded => return self.close_external(plan, request, snapshot),
             PublishBranchForPr => return self.deliver_branch(plan, &snapshot, true),
             MergeToBaseBranch
-                if snapshot["branchMismatch"] == true
+                if isolated_only
+                    || snapshot["branchMismatch"] == true
                     || !snapshot["expectedBaseBranch"].is_string() =>
             {
                 return self.deliver_branch(plan, &snapshot, false);

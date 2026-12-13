@@ -373,7 +373,10 @@ pub(crate) fn direct_allowlist(
         .collect();
     local.extend(
         peer_runtime::control_mcp::installed()
-            .filter(|tool| tool.wire_name().starts_with("work"))
+            .filter(|tool| {
+                tool.wire_name().starts_with("work")
+                    && *tool != peer_runtime::control_mcp::ControlTool::WorktreeHandoffResolve
+            })
             .filter_map(|tool| tool.orchestration_capability().map(str::to_owned)),
     );
     local.sort_unstable();
@@ -386,6 +389,14 @@ pub(crate) fn direct_allowlist(
     // The runner removes this user-request-only tool on Matter threads.
     // Append it after the shared definitions to preserve the ADR 145 prefix.
     capabilities.push("local.matter.matter_create".to_owned());
+    capabilities.extend([
+        "local.matter.matter_spec_write".to_owned(),
+        "local.worktree.worktree_handoff_resolve".to_owned(),
+        "local.bus.host_lease_request".to_owned(),
+        "local.bus.host_lease_release".to_owned(),
+        "local.host.lease.status".to_owned(),
+        "local.bus.bus_broadcast".to_owned(),
+    ]);
     let mut extras = if mode == ToolProjectionMode::Full {
         let mut tools = registered_project_tools.to_vec();
         tools.sort_unstable();
@@ -553,13 +564,19 @@ mod tests {
         let allow = direct_allowlist(ToolProjectionMode::Progressive, &[], &[], &[], true);
         assert_eq!(CORE_CAPABILITIES.len(), 28);
         // 28 core + 14 shared local + 14 worker/worktree, then the Lead suffix.
-        assert_eq!(allow.len(), 59, "{allow:?}");
+        assert_eq!(allow.len(), 65, "{allow:?}");
         assert_eq!(
             &allow[56..],
             [
                 "local.bus.bus_list_bots",
                 "local.bus.mail_send",
                 "local.matter.matter_create",
+                "local.matter.matter_spec_write",
+                "local.worktree.worktree_handoff_resolve",
+                "local.bus.host_lease_request",
+                "local.bus.host_lease_release",
+                "local.host.lease.status",
+                "local.bus.bus_broadcast",
             ]
         );
         for gone in [

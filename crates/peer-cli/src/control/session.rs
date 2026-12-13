@@ -36,6 +36,29 @@ pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<
         }
     }
     match name {
+        "matter_spec_write"
+        | "worktree_handoff_resolve"
+        | "host_lease_request"
+        | "host_lease_status"
+        | "host_lease_release"
+        | "bus_broadcast" => {
+            for key in d.input_schema["properties"]
+                .as_object()
+                .ok_or_else(parse::invalid)?
+                .keys()
+            {
+                if let Some(value) = p.get(key) {
+                    args[key] = value.clone();
+                }
+            }
+            if name == "bus_broadcast" {
+                args["idempotency_key"] = args
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("operation_id")
+                    .ok_or_else(parse::invalid)?;
+            }
+        }
         "wait_list" | "wait_show" | "wait_create" | "wait_cancel" => {
             for (key, field) in [
                 ("waitId", "wait_id"),
@@ -105,6 +128,9 @@ pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<
             args["questions"] = questions;
         }
         "matter_create" => {
+            if let Some(body) = p.get("specBody") {
+                args["spec_body"] = body.clone();
+            }
             let mut brief = p["brief"].take();
             let done = brief
                 .as_object_mut()
@@ -130,7 +156,12 @@ pub async fn request(d: &Descriptor, ws: Option<String>, mut p: Value) -> Reply<
                 }
             }
         }
-        "matter_list" | "matter_read" | "mail_inbox" | "mail_reply" | "project_search" => (),
+        "project_search" => {
+            if p["scope"] != "workspace" {
+                args["scope"] = p["scope"].clone();
+            }
+        }
+        "matter_list" | "matter_read" | "mail_inbox" | "mail_reply" => (),
         _ => return Err(denied()),
     }
     peer_runtime::control_mcp::request_managed(name, args).await

@@ -1268,3 +1268,115 @@ fn adr160_peer_mail_discovery_reply_isolation_and_replay() {
     args["to_bot_id"] = json!(uuid::Uuid::new_v4().to_string());
     assert_eq!(call(0, MailSend, args).unwrap_err()["code"], "NOT_FOUND");
 }
+
+#[test]
+fn adr160_control_lease_queue_fencing_and_owner() {
+    use peer_runtime::control_mcp::ControlTool::*;
+    let f = Fixture::new(2);
+    let host = NativeProjectHost::new(f.home.path(), "test", None).unwrap();
+    for bot in &f.ids {
+        host.ensure_lease(bot).unwrap();
+    }
+    let call = |index: usize, tool, args: Value| {
+        let ws = &f.ids[index];
+        host_control(
+            &f.bus,
+            ws,
+            &host.lease_epoch(ws).unwrap(),
+            None,
+            tool,
+            &args,
+            "bot",
+        )
+    };
+    let req = json!({"resource":"local_port","port":4567,"wait":true});
+    let a = call(0, HostLeaseRequest, req.clone()).unwrap();
+    assert_eq!(a["holderBotId"], f.ids[0]);
+    let b = call(1, HostLeaseRequest, req).unwrap();
+    assert_eq!(b["queued"], true);
+    let status = || {
+        call(
+            0,
+            HostLeaseStatus,
+            json!({"resource":"local_port","port":4567}),
+        )
+        .unwrap()
+    };
+    assert_eq!(status()["queue"][0]["holderBotId"], f.ids[1]);
+    let release = json!({"lease_id":a["leaseId"],"fencing_token":a["fencingToken"]});
+    assert_eq!(
+        call(1, HostLeaseRelease, release.clone()).unwrap_err()["code"],
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        call(0, HostLeaseRelease, release).unwrap()["released"],
+        true
+    );
+    let current = status();
+    assert_eq!(current["queue"], json!([]));
+    let next = &current["leases"][0];
+    assert_eq!(next["holderBotId"], f.ids[1], "{current}");
+    assert!(next["fencingToken"].as_u64().unwrap() > a["fencingToken"].as_u64().unwrap());
+    assert_eq!(
+        call(
+            1,
+            HostLeaseRelease,
+            json!({"lease_id":next["leaseId"],"fencing_token":next["fencingToken"]})
+        )
+        .unwrap()["released"],
+        true
+    );
+    assert_eq!(status()["leases"], json!([]));
+}
+
+#[test]
+fn adr160_control_broadcast_guardrails() {
+    use peer_runtime::control_mcp::ControlTool::BusBroadcast;
+    let f = Fixture::new(3);
+    let _workers = heavy_workers(&f);
+    let send = |index: usize, parent: Option<&str>, args: &Value| {
+        host_control(
+            &f.bus,
+            &f.ids[index],
+            "test",
+            parent,
+            BusBroadcast,
+            args,
+            "bot",
+        )
+    };
+    let mut args = json!({"topic":"host.gpu.exclusive","severity":"urgent","requested_action":"report_eta",
+        "title":"Build","summary":"Report ETA","expects_reply":true,"target_filter":{"include_bot_ids":[f.ids[1]]},"idempotency_key":"initial"});
+    for key in ["topic", "requested_action"] {
+        let mut bad = args.clone();
+        bad[key] = "unknown".into();
+        assert_eq!(send(0, None, &bad).unwrap_err()["code"], "INVALID_INPUT");
+    }
+    let delivered = send(0, None, &args).unwrap();
+    assert_eq!(delivered["sourceOrigin"], "host_broadcast");
+    assert_eq!(delivered["recipients"], 1);
+    let messages = f
+        .bus
+        .store
+        .transaction(|tx| tx.claim(&f.ids[1], now() + 500))
+        .unwrap();
+    assert_eq!(messages.len(), 1);
+    let envelope = &messages[0];
+    assert_eq!(envelope.envelope_kind, wire::EnvelopeKind::Broadcast);
+    let mut limited = BotBus::open(f.home.path()).unwrap();
+    limited.set_max_hops(0).unwrap();
+    args["target_filter"]["include_bot_ids"] = json!([f.ids[2]]);
+    args["idempotency_key"] = "retry".into();
+    let blocked = host_control(
+        &limited,
+        &f.ids[1],
+        "test",
+        Some(&envelope.delivery_id),
+        BusBroadcast,
+        &args,
+        "bot",
+    )
+    .unwrap_err();
+    assert_eq!(blocked["details"]["causeCode"], wire::LOOP);
+    assert_eq!(send(0, None, &args).unwrap_err()["code"], "RATE_LIMITED");
+}

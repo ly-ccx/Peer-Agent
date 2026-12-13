@@ -292,6 +292,10 @@ impl MatterService {
                 return Err(MatterError::Rejected("EXPLICIT_WITHOUT_MATTER"));
             }
             let brief: Brief = parse(args["brief"].clone())?;
+            let body = args
+                .get("specBody")
+                .map(|v| v.as_str().ok_or_else(invalid))
+                .transpose()?;
             if let Some((target_id, _)) = authorization.target.clone() {
                 if let Some(existing) = self.matching_open_matter(
                     &workspace,
@@ -300,7 +304,13 @@ impl MatterService {
                     authorization.group_origin.as_ref(),
                 )? && existing["matterId"].as_str() == Some(target_id.as_str())
                 {
-                    let receipt = duplicate_receipt(&existing);
+                    let receipt = self.read(&workspace, |read| {
+                        spec_files::duplicate_spec(
+                            read.ok_or(MatterStoreError::NotFound)?,
+                            &existing,
+                            body,
+                        )
+                    })?;
                     let revision = receipt["revision"].as_u64().ok_or_else(invalid)?;
                     state.matter.target = Some((target_id, revision));
                     state.matter_changes.push(receipt.clone());
@@ -326,7 +336,7 @@ impl MatterService {
             {
                 return Err(MatterError::Rejected("GROUP_ORIGIN_UNAVAILABLE"));
             }
-            self.create_with_origin(&op, brief, origin, group_origin)?
+            self.create_with_origin(&op, brief, origin, group_origin, body)?
         } else {
             let id = string("matterId")?;
             let revision = args["revision"].as_u64().ok_or_else(invalid)?;
@@ -467,12 +477,16 @@ impl MatterService {
             .ok_or_else(invalid)?;
         brief["doneMeans"] = done;
         let key = args["operation_id"].as_str().ok_or_else(invalid)?;
+        let mut input = json!({"brief":brief});
+        if let Some(body) = args.get("spec_body") {
+            input["specBody"] = body.clone();
+        }
         self.execute_operation(
             supervisor,
             state,
             "local.matter.create_matter",
             key,
-            &json!({"brief":brief}),
+            &input,
             Some(key),
         )
     }

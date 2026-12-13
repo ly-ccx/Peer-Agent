@@ -54,6 +54,13 @@ fn page(
     }
     Ok(out)
 }
+#[derive(Default)]
+pub struct FileMatches {
+    rows: Vec<Value>,
+    scanned: usize,
+    truncated: bool,
+    limit: usize,
+}
 /// File matches use the existing bounded FileProvider under the caller's
 /// read admission. Cross-workspace directory queries never fan out file reads.
 pub async fn file_matches(
@@ -63,7 +70,7 @@ pub async fn file_matches(
     query: &str,
     gate: peer_runtime::providers::EffectAdmission,
     cancel: peer_runtime::CancellationToken,
-) -> Result<Vec<Value>, crate::ProjectError> {
+) -> Result<FileMatches, crate::ProjectError> {
     use peer_runtime::providers::{ProviderCall, ProviderRegistry, RuntimeMode};
     let denied = || crate::ProjectError::code("PERMISSION_DENIED");
     if query.trim().is_empty() || query.len() > 2048 {
@@ -92,7 +99,7 @@ pub async fn file_matches(
                 home,
             )
             .map_err(|_| denied())?;
-        effect.admission(gate);
+        effect.admission(gate.for_project_search());
         let call = ProviderCall::for_host(ws, &uuid::Uuid::new_v4().to_string(), &crate::now_iso());
         effect.start(call, cancel).map_err(|_| denied())?
     };
@@ -113,7 +120,14 @@ pub async fn file_matches(
         row["workspaceId"] = json!(ws);
         true
     });
-    Ok(std::mem::take(rows))
+    Ok(FileMatches {
+        rows: std::mem::take(rows),
+        scanned: out.output["filesScanned"].as_u64().ok_or_else(denied)? as usize,
+        truncated: out.output["filesTruncated"].as_bool().ok_or_else(denied)?,
+        limit: out.output["fileCollectionLimit"]
+            .as_u64()
+            .ok_or_else(denied)? as usize,
+    })
 }
 
 pub fn search(
@@ -121,19 +135,31 @@ pub fn search(
     allowed: &[String],
     principal: &str,
     p: &Value,
-    files: Vec<Value>,
+    files: FileMatches,
 ) -> Reply {
     let query = p["query"]
         .as_str()
         .filter(|q| !q.trim().is_empty() && q.len() <= 2048)
         .ok_or_else(invalid)?;
-    let binding = json!(["search", principal, allowed, query]);
+    let scope = match p["scope"].as_str() {
+        Some("conversations") => "conversations",
+        Some("files") => "files",
+        _ => "all",
+    };
+    let binding = if scope == "all" {
+        json!(["search", principal, allowed, query])
+    } else {
+        json!(["search", principal, allowed, query, scope])
+    };
     let (offset, limit) = pagination(p, &binding)?;
-    let mut rows = files;
+    let mut rows = Vec::new();
     let count = (offset + limit + 1) as usize;
-    for ws in allowed {
-        let (items, hits) = engine.search(query, Some(ws), count);
-        for item in items.into_iter().filter(|r| r.workspace_id == *ws) {
+    for ws in allowed.iter().filter(|_| scope != "files") {
+        let (items, hits) = engine.search_domain(query, Some(ws), count, scope == "conversations");
+        for item in items
+            .into_iter()
+            .filter(|r| scope == "all" && r.workspace_id == *ws)
+        {
             rows.push(json!({"kind":"bot","workspaceId":ws,"title":item.profile.display_name,"text":item.preview}));
         }
         for mut hit in hits.into_iter().filter(|r| r.workspace_id == *ws) {
@@ -153,6 +179,9 @@ pub fn search(
             break;
         }
     }
+    if scope != "conversations" {
+        rows.extend(files.rows);
+    }
     // v1 promised both keys. Page once and mirror only the final bounded
     // result so old clients see exactly the same records, order and cursor.
     let mut out = page(
@@ -162,6 +191,10 @@ pub fn search(
         limit,
         PAGE_BYTES / 2,
     )?;
+    out["scope"] = json!(scope);
+    out["filesScanned"] = json!(files.scanned);
+    out["filesTruncated"] = json!(files.truncated);
+    out["fileCollectionLimit"] = json!(files.limit);
     out["hits"] = out["items"].clone();
     Ok(out)
 }
@@ -354,7 +387,7 @@ pub(crate) fn manifests() -> impl Iterator<Item = (String, Value)> {
             ControlTool::WaitShow => "Read a wait and its current version.",
             ControlTool::WaitCancel => "Cancel an armed wait by ID and version.",
             ControlTool::WaitCreate => "Create a one-shot wait. Supply revision for a Matter, and a future RFC 3339 deadline_at for timer_once.",
-            ControlTool::MatterCreate => "Create a Matter from this user request.",
+
             ControlTool::MailInbox => "Read this Bot's inbox without acknowledging deliveries.",
             ControlTool::MailReply => "Acknowledge an open delivery using this recipient's authority.",
             _ => tool.description(),
@@ -376,7 +409,8 @@ pub(crate) fn execute(
     state: &mut crate::provider::TurnExecutionState,
     tool: ControlTool,
     args: &Value,
-    files: Vec<Value>,
+    files: FileMatches,
+    epoch: &str,
 ) -> Result<Value, crate::ProjectError> {
     use crate::ProjectError;
     let ws = &state.workspace_id;
@@ -396,11 +430,26 @@ pub(crate) fn execute(
             args,
             files,
         ),
+        ControlTool::HostLeaseRequest
+        | ControlTool::HostLeaseStatus
+        | ControlTool::HostLeaseRelease
+        | ControlTool::BusBroadcast => crate::bot_bus::host_control(
+            supervisor.scheduler().bus()?,
+            ws,
+            epoch,
+            state.bus_parent.as_deref(),
+            tool,
+            args,
+            &principal,
+        ),
         ControlTool::BusListBots
         | ControlTool::MailSend
         | ControlTool::MailInbox
         | ControlTool::MailReply => {
             crate::bot_bus::tools::control_mail(supervisor.scheduler().bus()?, state, tool, args)
+        }
+        ControlTool::MatterSpecWrite => {
+            return super::workbench::execute(home, supervisor, state, tool, args);
         }
         ControlTool::MatterAsk => {
             return super::gates::execute(home, supervisor, state, tool, args);

@@ -5,6 +5,23 @@ mod worktree;
 pub(super) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Value, Value> {
     let (fields, write) = worker::fields(method)
         .or_else(|| worktree::fields(method))
+        .or(match method {
+            "project.matter.spec_write" => Some((
+                &["matterId", "operationId", "spec_body", "expected_revision"],
+                true,
+            )),
+            "project.worktree.handoff_resolve" => Some((
+                &[
+                    "matterId",
+                    "operationId",
+                    "action",
+                    "remote",
+                    "cleanup_worktree",
+                ],
+                true,
+            )),
+            _ => None,
+        })
         .ok_or_else(|| failure("UNSUPPORTED_METHOD"))?;
     if !peer_protocol::orchestration::CONTROL.iter().any(|d| {
         d.rpc == Some(method)
@@ -31,7 +48,9 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Valu
             ctx.project_host.emit_matter_changed(ws, matter, revision);
         }
         ctx.project_host.emit_changed(vec![ws.to_owned()]);
-        ctx.project_host.wake_workspace(ws);
+        if method != "project.worktree.handoff_resolve" && method != "project.matter.spec_write" {
+            ctx.project_host.wake_workspace(ws);
+        }
     }
     Ok(result)
 }

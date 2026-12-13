@@ -1486,7 +1486,7 @@ impl ServerContext {
         let external_capabilities = self.snapshot_external_capabilities()?;
         if matches!(
             method,
-            "bus.list_bots" | "bus.send" | "bus.inbox" | "bus.reply"
+            m if m.starts_with("bus.") && crate::control::local_only(m)
         ) {
             let (lane, handler) = project_io::operation(method, &params)
                 .ok_or_else(|| RpcError::method_not_found(method))?;

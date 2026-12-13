@@ -268,6 +268,7 @@ impl ExternalTurn<'_> {
             && host.control != super::external_control::LeadControl::Denied
         {
             scope.allowed_tools.extend([
+                ControlTool::HostLeaseStatus,
                 ControlTool::ProjectSearch,
                 ControlTool::MailInbox,
                 ControlTool::BusListBots,
@@ -293,6 +294,10 @@ impl ExternalTurn<'_> {
                 scope.allowed_tools.extend([
                     ControlTool::MailReply,
                     ControlTool::MailSend,
+                    ControlTool::HostLeaseRequest,
+                    ControlTool::HostLeaseRelease,
+                    ControlTool::BusBroadcast,
+                    ControlTool::MatterSpecWrite,
                     ControlTool::WaitCancel,
                     ControlTool::WaitCreate,
                 ]);
@@ -686,6 +691,7 @@ mod tests {
             epoch: epoch.clone(),
             holds_lease: true,
             control: crate::runner::external_control::LeadControl::UserRequest,
+            bus_parent: None,
             anchors: vec!["msg-1".into()],
         };
 
@@ -713,6 +719,21 @@ mod tests {
         assert!(note.contains("#1 "));
         assert!(note.contains("Card layout verification"));
         let caps = &direct_full.control.as_ref().unwrap().capabilities;
+        let lead_tools = [
+            ControlTool::MatterSpecWrite,
+            ControlTool::WorktreeHandoffResolve,
+            ControlTool::HostLeaseRequest,
+            ControlTool::HostLeaseRelease,
+            ControlTool::HostLeaseStatus,
+            ControlTool::BusBroadcast,
+        ];
+        for tool in lead_tools {
+            assert!(
+                caps.iter()
+                    .any(|id| Some(id.as_str()) == tool.orchestration_capability()),
+                "{tool:?}"
+            );
+        }
         for expected in [
             "local.peer_control.matter_list",
             "local.peer_control.matter_read",
@@ -787,6 +808,14 @@ mod tests {
         .unwrap();
         assert!(worker.context_note.is_none());
         let worker_caps = &worker.control.as_ref().unwrap().capabilities;
+        for tool in lead_tools {
+            assert!(
+                !worker_caps
+                    .iter()
+                    .any(|id| Some(id.as_str()) == tool.orchestration_capability()),
+                "{tool:?}"
+            );
+        }
         assert!(
             worker_caps
                 .iter()

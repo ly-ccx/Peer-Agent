@@ -64,13 +64,17 @@ fn offline_contract_and_public_roots_are_bidirectional() {
     for (family, actions) in [
         (
             "matter",
-            "list show create update ask answer resolve cancel handoff",
+            "list show create update ask answer resolve cancel handoff spec-write",
         ),
         ("worker", "list show read start stop abandon"),
-        ("worktree", "list show ps ports ref-add ref-rm"),
+        (
+            "worktree",
+            "list show ps ports ref-add ref-rm handoff-resolve",
+        ),
         ("worktree cleanup", "preview run"),
         ("wait", "list show create watch-pr watch-run cancel"),
-        ("bus", "list-bots"),
+        ("bus", "list-bots broadcast"),
+        ("host lease", "request release status"),
         ("mail", "send inbox reply"),
     ] {
         for action in actions.split_whitespace() {

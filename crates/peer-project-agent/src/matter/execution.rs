@@ -2086,7 +2086,21 @@ fn adr160_worker_start_only_accepts_the_existing_registered_specification() {
     ));
     assert!(start(id, 1, "../spec.md").is_err());
     assert!(host.supervisor().list_workspace_plans(scope).is_empty());
-    let run = start(id, 1, "spec/v1.md").unwrap();
+    let body = "Only the revised specification is authoritative.";
+    let revised = service
+        .revise_spec(
+            scope,
+            id,
+            "edit",
+            &json!({"spec_body":body,"expected_revision":1}),
+            true,
+        )
+        .unwrap();
+    assert_eq!(revised["specRef"], "spec/v2.md");
+    assert!(start(id, 2, "spec/v1.md").is_err());
+    let run = start(id, 2, "spec/v2.md").unwrap();
+    let spec = super::spec_files::WorkerSpecification::load(home.path(), scope, id, 2).unwrap();
+    assert!(spec.inline_prompt(home.path()).unwrap().ends_with(body));
     assert_eq!(run["matterId"], id);
     assert!(run["run"]["sessionId"].is_string());
     assert_eq!(host.supervisor().list_workspace_plans(scope).len(), 1);

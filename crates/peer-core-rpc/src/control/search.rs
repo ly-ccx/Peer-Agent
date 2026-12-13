@@ -18,15 +18,18 @@ fn dispatch(ctx: &ServerContext, p: Value) -> Result<Value, Value> {
             .map(|r| r.workspace_id)
             .filter(|id| admission::authorize(ctx, id, false).is_ok())
             .collect(),
-        (Some("workspace") | None, Some(id)) => {
+        (Some("workspace" | "files" | "conversations" | "all") | None, Some(id)) => {
             admission::authorize(ctx, id, false)?;
             vec![id.to_owned()]
         }
         _ => return Err(failure("INVALID_INPUT")),
     };
     allowed.sort();
-    let mut files = Vec::new();
-    if let Some(ws) = p["workspaceId"].as_str() {
+    let mut files = Default::default();
+    if let Some(ws) = p["workspaceId"]
+        .as_str()
+        .filter(|_| p["scope"] != "conversations")
+    {
         let query = p["query"]
             .as_str()
             .ok_or_else(|| failure("INVALID_INPUT"))?;

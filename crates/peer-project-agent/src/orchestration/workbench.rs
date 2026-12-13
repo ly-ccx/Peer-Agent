@@ -193,6 +193,42 @@ impl Request<'_> {
                     })
             })
             .transpose()?;
+        if method == "project.worktree.handoff_resolve" {
+            let id = matter.ok_or_else(invalid)?;
+            if !owner
+                && state
+                    .matter
+                    .target
+                    .as_ref()
+                    .is_some_and(|(target, _)| *target != id)
+            {
+                return Err(ProjectError::code("FORBIDDEN"));
+            }
+            return super::handoff::resolve(supervisor, self.home, &ws, &id, p, op, self.revision);
+        }
+        if method == "project.matter.spec_write" {
+            let id = matter.ok_or_else(invalid)?;
+            if !owner
+                && state
+                    .matter
+                    .target
+                    .as_ref()
+                    .is_some_and(|(target, _)| *target != id)
+            {
+                return Err(ProjectError::code("FORBIDDEN"));
+            }
+            let result = service
+                .revise_spec(&ws, &id, op, p, owner)
+                .map_err(|e| match e {
+                    crate::matter::MatterError::Store(err) => store_error(err),
+                    _ => e.project_error(),
+                })?;
+            if !owner {
+                state.matter.target = Some((id, number(&result, "revision")?));
+                state.matter_changes.push(result.clone());
+            }
+            return Ok(result);
+        }
         if method == "project.worker.start" {
             let mut args = p.clone();
             args["matterId"] = json!(matter.ok_or_else(invalid)?);
@@ -318,7 +354,9 @@ impl Request<'_> {
                 if method.ends_with("ports") {
                     Ok(probe)
                 } else {
-                    Ok(json!({"worktree":tree.view(self.home,supervisor,probe)?}))
+                    let mut view = tree.view(self.home, supervisor, probe)?;
+                    view["handoff"] = super::handoff::inspect(&tree.plan);
+                    Ok(json!({"worktree":view}))
                 }
             }
             "project.worktree.ref_add" | "project.worktree.ref_rm" => {
@@ -411,7 +449,9 @@ impl Request<'_> {
                 return Err(e);
             }
         };
-        result["ok"] = true.into();
+        if result["ok"].is_null() {
+            result["ok"] = true.into();
+        }
         result["version"] = 1.into();
         if let Some(ticket) = ticket {
             result["operationId"] = op.into();
@@ -501,7 +541,22 @@ pub(super) fn execute(
             key.extend(chars.next().ok_or_else(invalid)?.to_uppercase());
             key.push_str(chars.as_str());
         }
-        p[key] = v.clone();
+        if matches!(
+            k.as_str(),
+            "spec_body" | "expected_revision" | "cleanup_worktree"
+        ) {
+            key = k.clone();
+        }
+        if k == "runtime_spec" && v.get("instance_id").is_some() && v.get("instanceId").is_some() {
+            let mut value = v.clone();
+            value.as_object_mut().unwrap().remove("instanceId");
+            p[key] = value;
+        } else {
+            p[key] = v.clone();
+        }
+    }
+    if d.mutating && p.get("operationId").is_none() {
+        p["operationId"] = json!(uuid::Uuid::new_v4().to_string());
     }
     let principal = format!("bot:{}:{}", state.workspace_id, state.conversation_id);
     let request = Request {

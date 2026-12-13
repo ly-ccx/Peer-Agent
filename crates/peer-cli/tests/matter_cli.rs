@@ -10,6 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "matter_cli/rc55.rs"]
+mod rc55;
+
 struct TestDaemon(Child);
 impl Drop for TestDaemon {
     fn drop(&mut self) {
@@ -31,6 +34,7 @@ fn daemon_with_model(home: &Path, endpoint: Option<String>) -> TestDaemon {
     let child = cmd
         .args(["core", "--daemon"])
         .env("PEER_AGENT_HOME", home)
+        .env("PEER_DATA_HOME", home)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -84,6 +88,7 @@ fn command(home: &Path, project: &Path, args: &[&str]) -> (bool, Value) {
 fn native(home: &Path, project: &Path, args: &[&str]) -> (bool, Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_peer-native"))
         .env("PEER_AGENT_HOME", home)
+        .env("PEER_DATA_HOME", home)
         .env_remove("PEER_MODEL_API_KEY")
         .current_dir(project)
         .args(args)
@@ -609,6 +614,7 @@ fn control_with_exits(
     use std::io::Write;
     let mut child = Command::new(env!("CARGO_BIN_EXE_peer-native"))
         .env("PEER_AGENT_HOME", home)
+        .env("PEER_DATA_HOME", home)
         .env_remove("PEER_MODEL_API_KEY")
         .current_dir(project)
         .arg("--json")
@@ -1408,53 +1414,14 @@ fn adr160_worker_and_worktree_daemon_g04() {
 
 #[test]
 fn adr160_daemon_terminal_refusal_drift_and_branch_retention() {
-    use peer_project_agent::{SpawnCriterion, SpawnSessionRequest};
     let (_dir, home, root) = workbench_repo();
     let host = NativeProjectHost::new(&home, "test", Some(2)).unwrap();
-    let (entry, profile) = host.bind_workspace(&root, Some("Cleanup")).unwrap();
-    let ws = &entry.workspace_id;
-    host.ensure_lease(ws).unwrap();
+    let (ws, plan_id, session) = seed_worktree(&host, &root, None);
+    let ws = &ws;
     let sup = host.supervisor();
-    let summary = sup
-        .spawn_session(
-            SpawnSessionRequest {
-                workspace_id: ws.to_owned(),
-                workspace_path: root.clone(),
-                parent_conversation_id: profile.agent_conversation_id.unwrap(),
-                anchor_message_ids: vec!["anchor".into()],
-                input_id: "input".into(),
-                surface: "tui".into(),
-                title: "Check branch".into(),
-                brief: "Check the file".into(),
-                kind: "code".into(),
-                read_only: false,
-                resource_tags: vec![],
-                required_capabilities: vec!["local.file.write".into()],
-                success_criteria: vec![SpawnCriterion {
-                    id: None,
-                    kind: "file_exists".into(),
-                    description: "File exists".into(),
-                    command: None,
-                    path: Some("file".into()),
-                    expect: None,
-                }],
-                priority: "normal".into(),
-                depends_on: vec![],
-                supersedes: None,
-                objective_id: None,
-                isolation: "worktree".into(),
-                target_repo: None,
-                base_ref: None,
-                runtime_spec: None,
-                worker_model_selection: json!({}),
-            },
-            true,
-        )
-        .unwrap();
-    let session = summary.session_id;
     sup.control_session(ws, &session, "cancel", "fixture", true)
         .unwrap();
-    let plan = sup.read_plan(&summary.plan_id).unwrap();
+    let plan = sup.read_plan(&plan_id).unwrap();
     let binding = &plan["deliveryBinding"];
     let path = Path::new(binding["worktreePath"].as_str().unwrap());
     let branch = binding["branch"].as_str().unwrap();
@@ -1655,4 +1622,54 @@ fn adr160_trusted_webhook_daemon_verifies_and_rejects_replays() {
     assert_eq!(wakes.len(), 1);
     assert_eq!(wakes[0]["kind"], "wait_fired");
     assert_eq!(wakes[0]["payload"]["waitId"], id, "{wakes:?}");
+}
+
+fn seed_worktree(
+    host: &NativeProjectHost,
+    root: &Path,
+    base: Option<&str>,
+) -> (String, String, String) {
+    use peer_project_agent::{SpawnCriterion, SpawnSessionRequest};
+
+    let (entry, profile) = host.bind_workspace(root, Some("Cleanup")).unwrap();
+    let ws = &entry.workspace_id;
+    host.ensure_lease(ws).unwrap();
+    let sup = host.supervisor();
+    let summary = sup
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: ws.to_owned(),
+                workspace_path: root.to_path_buf(),
+                parent_conversation_id: profile.agent_conversation_id.unwrap(),
+                anchor_message_ids: vec!["anchor".into()],
+                input_id: "input".into(),
+                surface: "tui".into(),
+                title: "Check branch".into(),
+                brief: "Check the file".into(),
+                kind: "code".into(),
+                read_only: false,
+                resource_tags: vec![],
+                required_capabilities: vec!["local.file.write".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: None,
+                    kind: "file_exists".into(),
+                    description: "File exists".into(),
+                    command: None,
+                    path: Some("file".into()),
+                    expect: None,
+                }],
+                priority: "normal".into(),
+                depends_on: vec![],
+                supersedes: None,
+                objective_id: None,
+                isolation: "worktree".into(),
+                target_repo: None,
+                base_ref: base.map(str::to_owned),
+                runtime_spec: None,
+                worker_model_selection: json!({}),
+            },
+            true,
+        )
+        .unwrap();
+    (ws.clone(), summary.plan_id, summary.session_id)
 }

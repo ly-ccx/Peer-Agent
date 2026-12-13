@@ -972,7 +972,12 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         manifests.extend(crate::matter::tools::manifests());
         manifests.extend(crate::orchestration::services::manifests());
         manifests.extend(crate::routine_tools::manifests());
-        manifests.extend(crate::bot_bus::tools::manifests());
+        // host_lease_status already has a shared ADR 160 manifest.
+        manifests.extend(
+            crate::bot_bus::tools::manifests()
+                .into_iter()
+                .filter(|(name, _)| name != "host_lease_status"),
+        );
         manifests
     }
 
@@ -1014,17 +1019,18 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         if capability == "local.matter.matter_read" {
             crate::matter::normalize_matter_read_offsets(&mut args);
         }
-        let search_root = if capability == "local.bus.project_search" {
-            Some(
-                self.state
-                    .lock()
-                    .map_err(|_| HostError("TURN_UNAVAILABLE"))?
-                    .workspace_path
-                    .clone(),
-            )
-        } else {
-            None
-        };
+        let search_root =
+            if capability == "local.bus.project_search" && args["scope"] != "conversations" {
+                Some(
+                    self.state
+                        .lock()
+                        .map_err(|_| HostError("TURN_UNAVAILABLE"))?
+                        .workspace_path
+                        .clone(),
+                )
+            } else {
+                None
+            };
         Ok(Box::new(PreparedProjectEffect {
             search_root,
             capability: capability.to_owned(),
@@ -1074,8 +1080,10 @@ impl PreparedEffect for PreparedProjectEffect {
     }
 
     fn requires_once_approval(&self) -> bool {
-        self.capability == "local.host.lease.request"
-            && self.args["ttlMs"].as_u64().is_some_and(|ms| ms > 900_000)
+        self.capability == "local.bus.host_lease_request"
+            && self.args["ttl_ms"].as_u64().is_some_and(|ms| ms > 900_000)
+            || self.capability == "local.host.lease.request"
+                && self.args["ttlMs"].as_u64().is_some_and(|ms| ms > 900_000)
     }
 
     fn output_kind(&self) -> ToolOutputKind {
@@ -1116,7 +1124,16 @@ impl PreparedEffect for PreparedProjectEffect {
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         Ok(Box::pin(async move {
-            if self.destructive_review().is_some() {
+            if self.destructive_review().is_some()
+                || matches!(
+                    self.capability.as_str(),
+                    "local.worktree.worktree_handoff_resolve"
+                        | "local.matter.matter_spec_write"
+                        | "local.bus.bus_broadcast"
+                        | "local.bus.host_lease_request"
+                        | "local.bus.host_lease_release"
+                )
+            {
                 let Some(gate) = &self.admission else {
                     return EffectOutcome::not_dispatched("runtime_approval_unavailable");
                 };
@@ -1158,7 +1175,7 @@ impl PreparedEffect for PreparedProjectEffect {
                     Err(e) => return EffectOutcome::failed(e.code),
                 }
             } else {
-                Vec::new()
+                Default::default()
             };
             let lease_changed = self.capability.starts_with("local.matter.")
                 && self.lease_epoch.as_deref().is_some_and(|epoch| {
@@ -1192,6 +1209,9 @@ impl PreparedEffect for PreparedProjectEffect {
                         tool,
                         &self.args,
                         files,
+                        self.lease_epoch
+                            .as_deref()
+                            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?,
                     )
                 })()
                 .map_err(Into::into)

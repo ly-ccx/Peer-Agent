@@ -375,6 +375,22 @@ pub(crate) fn publish(
 }
 
 #[test]
+fn adr160_publish_rejects_non_task_branch_before_git() {
+    let handle = WorktreeHandle {
+        workspace_path: Default::default(),
+        worktree_path: Default::default(),
+        repository_root: Default::default(),
+        branch: format!("feature/other-{}", task_branch_suffix("task")),
+        target_branch: "main".into(),
+        baseline_commit: "tip".into(),
+    };
+    assert_eq!(
+        publish(&handle, "task", "tip", None).unwrap_err().code,
+        "worktree_identity_mismatch"
+    );
+}
+
+#[test]
 fn compare_links_are_host_limited_and_encoded() {
     assert_eq!(
         compare_url(

@@ -1,5 +1,6 @@
 //! Static domain hooks. Stores and projection share the caller's snapshot.
 mod gates;
+mod handoff;
 pub mod services;
 mod waits;
 pub(crate) mod workbench;
