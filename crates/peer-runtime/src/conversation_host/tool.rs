@@ -39,6 +39,13 @@ impl UnpreparedRejection<'_> {
     }
 
     fn tool_error(&self) -> Value {
+        if super::tool_security::hard_denial(self.code) {
+            return json!({
+                "code": self.code,
+                "message": "Policy blocked this target or sensitive input. Do not retry the same request. Report the blocker if no authorized alternative exists.",
+                "recoverable": false
+            });
+        }
         self.input.as_ref().map_or_else(
             || json!({"code":self.code,"message":self.message.unwrap_or(self.code),"recoverable":true}),
             InputDiagnostic::tool_error,
@@ -133,21 +140,6 @@ impl Host<'_> {
             .worker
             .as_ref()
             .map_or(&self.projection, |worker| &worker.projection);
-        if let Some(capability) = projection.capability(&call.name)
-            && let Some(code) =
-                super::tool_security::denial(capability, &call.arguments, &self.workspace)
-        {
-            let capability = capability.to_owned();
-            let target = super::tool_security::target(&call.arguments, &self.workspace);
-            return self
-                .deny_unprepared_tool(
-                    &call.name,
-                    &capability,
-                    json!({"target":target}),
-                    UnpreparedRejection::new(code),
-                )
-                .await;
-        }
         let delegated_args = projection
             .has_capability(interaction::PARENT_QUESTION_CAPABILITY)
             .then(|| call.arguments.clone());
@@ -196,6 +188,21 @@ impl Host<'_> {
             &self.home,
         ) {
             Ok(effect) => effect,
+            Err(error) if super::tool_security::hard_denial(error.error.0) => {
+                let capability = projection
+                    .capability(&call.name)
+                    .ok_or(HostError("tool_not_projected"))?
+                    .to_owned();
+                let target = super::tool_security::target(&call.arguments, &self.workspace);
+                return self
+                    .deny_unprepared_tool(
+                        &call.name,
+                        &capability,
+                        json!({"target":target}),
+                        UnpreparedRejection::new(error.error.0),
+                    )
+                    .await;
+            }
             Err(error)
                 if raw_args_for_automation.is_some()
                     && matches!(error.error.0, "privileged_command" | "destructive_command")

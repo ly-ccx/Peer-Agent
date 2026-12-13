@@ -1898,10 +1898,18 @@ async fn verifier_reads_outside_configuration_only_under_the_bots_full_policy() 
 
 #[tokio::test]
 async fn matter_alias_read_is_authorized_without_a_worktree_copy() {
+    for absolute in [false, true] {
+        check_managed_read(absolute).await;
+    }
+}
+
+async fn check_managed_read(absolute: bool) {
     let home = tempfile::tempdir().unwrap();
-    let home_path = std::fs::canonicalize(home.path()).unwrap();
-    let workspace = tempfile::tempdir().unwrap();
-    let workspace_path = std::fs::canonicalize(workspace.path()).unwrap();
+    let home_path = std::fs::canonicalize(home.path())
+        .unwrap()
+        .join(".peer-agent");
+    let workspace_path = home_path.join("projects/managed/技术调研");
+    std::fs::create_dir_all(&workspace_path).unwrap();
     std::fs::write(workspace_path.join("note.txt"), "local\n").unwrap();
     let spec = "authoritative specification\n";
     peer_store::MatterFiles::new(&home_path)
@@ -1922,7 +1930,10 @@ async fn matter_alias_read_is_authorized_without_a_worktree_copy() {
         ..Default::default()
     });
     let (endpoint, served) = server(vec![
-        tool_stream("read_file", json!({"path":"spec.md"})),
+        tool_stream(
+            "read_file",
+            json!({"path":if absolute {home_path.join("project-runtime/matters/matter_a/spec.md")} else {"spec.md".into()}}),
+        ),
         stream("text"),
     ]);
     let outcome = runtime
@@ -1946,8 +1957,8 @@ async fn matter_alias_read_is_authorized_without_a_worktree_copy() {
         )
         .await
         .unwrap();
-    assert_eq!(served.join().unwrap().len(), 2);
     assert_eq!(outcome.error, None);
+    assert_eq!(served.join().unwrap().len(), 2);
     let message = last_tool_message(&home_path, &outcome.session_id);
     let result = &message["segments"][0]["result"];
     assert_eq!(result["status"], "success", "{result}");

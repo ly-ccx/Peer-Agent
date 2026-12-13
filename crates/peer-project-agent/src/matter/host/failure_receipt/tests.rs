@@ -402,6 +402,35 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
                 first[0]["cards"][0]["failureCode"],
                 "runtime_checkout_unverified"
             );
+            host.ensure_matter_thread(scope, matter).unwrap();
+            let at = now();
+            let reply_id = format!("reply-{session}");
+            host.conversations().append_message_idempotent(matter,&json!({
+                "id":reply_id,"role":"assistant","kind":"agent_reply","content":"任务受阻，请检查权限。","createdAt":at
+            }),&at,None).unwrap();
+            let events = service
+                .wake_events(scope)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e["sessionId"] == session && e["payload"]["status"] == "failed")
+                .collect::<Vec<_>>();
+            assert!(!events.is_empty());
+            for _ in 0..2 {
+                service
+                    .publish_failure_reply(scope, target, matter, &events, &reply_id)
+                    .unwrap();
+            }
+            assert_eq!(
+                host.conversations()
+                    .read_execution_history(target)
+                    .unwrap()
+                    .history
+                    .messages
+                    .iter()
+                    .filter(|m| m["content"] == "任务受阻，请检查权限。")
+                    .count(),
+                1
+            );
             // Replay the persisted intent after the conversation commit.
             db.execute("UPDATE matter_outbox SET state='pending' WHERE matter_id=?1 AND kind='emit_run_failure_receipt'", [matter]).unwrap();
             host.settle_worker_matter(scope);

@@ -9,7 +9,7 @@ export function MatterFailureReceipt({ receipt, i18n, onOpen }: {
   i18n: I18nRuntime;
   onOpen?: (target: MatterTarget) => void;
 }) {
-  const copy = matterFailureCopy(i18n, receipt, receipt.transition);
+  const copy = matterFailureCopy(i18n, receipt, receipt.transition, 'receipt');
   const { matterId, number, title } = receipt;
   return <article className="matter-failure-receipt" data-matter-failure-receipt={matterId}>
     <strong className="matter-callout-title"><PeerIcon name="warning" size={14} />{copy.title}</strong>

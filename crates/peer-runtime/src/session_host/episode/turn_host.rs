@@ -558,6 +558,14 @@ impl TurnHost for GoalTurnHost<'_, '_> {
             result["evidence"]["postHook"] = json!({"decision":"deny","code":error});
             post_error = Some(HostError(error));
         }
+        // Preserve the observed effect for sandbox settlement. Match the
+        // conversation host's redaction before publishing file observations.
+        if matches!(
+            capability.as_str(),
+            "local.file.read" | "local.file.list" | "local.file.search" | "local.search.aggregate"
+        ) {
+            crate::providers::tool_security::redact(&mut result["output"]);
+        }
         let mut post_unknown = None;
         if !selected.post.is_empty()
             && authorization.grant.is_some()

@@ -2506,6 +2506,17 @@ impl NativeProjectHost {
         self.publish_matter_changes(workspace_id, &outcome.matter_changes);
         if matter_thread {
             if observed && !wake_cancel.is_cancelled() && !rendered.is_empty() {
+                if let TurnEndKind::ReplyCommitted { message_id } = &outcome.end {
+                    matter_service
+                        .publish_failure_reply(
+                            workspace_id,
+                            parent_id,
+                            conv_id,
+                            &rendered,
+                            message_id,
+                        )
+                        .map_err(|error| error.project_error())?;
+                }
                 let mut delivered = rendered;
                 if quiet {
                     let unresolved = matter_service
