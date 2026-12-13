@@ -4,6 +4,8 @@ import type {
   MatterCollaborationEvent,
   MatterResult,
   MatterRevisionReceipt,
+  MatterRun,
+  WorkerEvent,
 } from '@peer-agent/protocol';
 import { filterHumanTimelineEvidenceRefs } from './timelineEvidence.ts';
 
@@ -391,24 +393,37 @@ const STATUS_LABELS: Record<string, readonly [string, string]> = {
   in_progress: ['推进中', 'In progress'],
   working: ['推进中', 'In progress'],
   running: ['推进中', 'In progress'],
+  verifying: ['核验中', 'Verifying'],
+  stopping: ['停止中', 'Stopping'],
   waiting: ['等待中', 'Waiting'],
   waiting_input: ['等待补充', 'Waiting input'],
+  waiting_user: ['等待你回复', 'Waiting for you'],
+  waiting_agent: ['等待主 Bot', 'Waiting for Bot'],
+  awaiting_approval: ['等待审批', 'Awaiting approval'],
+  paused: ['已暂停', 'Paused'],
   in_review: ['待验收', 'In review'],
   review: ['待验收', 'In review'],
+  result_ready: ['结果就绪', 'Result ready'],
+  accepted: ['已验收', 'Accepted'],
+  settled: ['已结束', 'Settled'],
   delivered: ['已交付', 'Delivered'],
   done: ['已交付', 'Done'],
   succeeded: ['已完成', 'Succeeded'],
   completed: ['已完成', 'Completed'],
   cancelled: ['已取消', 'Cancelled'],
   canceled: ['已取消', 'Cancelled'],
+  superseded: ['已被替代', 'Superseded'],
   failed: ['执行失败', 'Failed'],
-  verification_failed: ['执行失败', 'Verification failed'],
+  verification_failed: ['核验未通过', 'Verification failed'],
+  interrupted: ['执行中断', 'Interrupted'],
+  awaiting_outcome: ['结果待核对', 'Outcome unconfirmed'],
+  unknown: ['结果待核对', 'Outcome unconfirmed'],
   blocked: ['执行受阻', 'Blocked'],
   attention: ['需你处理', 'Needs attention'],
   idle: ['已停稳', 'Idle'],
 };
 
-const HIGHLIGHT_STATUSES = new Set(['failed', 'verification_failed', 'blocked', 'cancelled', 'canceled', 'rejected']);
+const HIGHLIGHT_STATUSES = new Set(['failed', 'verification_failed', 'blocked', 'cancelled', 'canceled', 'rejected', 'interrupted']);
 const OK_STATUSES = new Set(['delivered', 'done', 'succeeded', 'completed', 'accepted']);
 
 function readPayloadString(payload: Record<string, unknown> | undefined, keys: readonly string[]): string {
@@ -426,17 +441,172 @@ function humanizeStatusToken(raw: string, isZh: boolean): string {
   return known ? known[isZh ? 0 : 1] : raw.trim();
 }
 
+function truncateSingleLine(raw: string, maxChars: number): string {
+  const normalized = raw.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  const chars = [...normalized];
+  if (chars.length <= maxChars) return normalized;
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd()}…`;
+}
+
+export function parseWorkerEvents(value: unknown): WorkerEvent[] {
+  if (!Array.isArray(value)) return [];
+  const parsed: WorkerEvent[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    if (record.kind === 'tool') {
+      const name = typeof record.name === 'string' ? record.name.trim() : '';
+      if (!name) continue;
+      const rawState = typeof record.state === 'string' ? record.state.trim().toLowerCase() : 'running';
+      const state: 'running' | 'completed' | 'failed' =
+        rawState === 'completed' || rawState === 'succeeded' || rawState === 'done'
+          ? 'completed'
+          : rawState === 'failed' || rawState === 'error' || rawState === 'denied'
+            ? 'failed'
+            : 'running';
+      const stepId = typeof record.stepId === 'string' ? record.stepId.trim() : '';
+      parsed.push({ kind: 'tool', stepId, name, state });
+      continue;
+    }
+    if (record.kind === 'text') {
+      const preview = typeof record.preview === 'string' ? record.preview.replace(/\s+/g, ' ').trim() : '';
+      if (!preview) continue;
+      parsed.push({ kind: 'text', preview });
+      continue;
+    }
+    if (record.kind === 'approval') {
+      const approvalId = typeof record.approvalId === 'string' ? record.approvalId.trim() : '';
+      parsed.push({ kind: 'approval', approvalId });
+    }
+  }
+  return parsed;
+}
+
+export function formatWorkerEvent(event: WorkerEvent, isZh: boolean, maxPreviewChars = 96): string {
+  if (event.kind === 'approval') {
+    return isZh ? '等待审批' : 'Awaiting approval';
+  }
+  if (event.kind === 'tool') {
+    const name = event.name.trim();
+    if (event.state === 'completed') {
+      return isZh ? `工具 ${name} 已完成` : `Tool ${name} completed`;
+    }
+    if (event.state === 'failed') {
+      return isZh ? `工具 ${name} 执行失败` : `Tool ${name} failed`;
+    }
+    return isZh ? `正在调用工具 ${name}` : `Running tool ${name}`;
+  }
+  return truncateSingleLine(event.preview, maxPreviewChars);
+}
+
+function pickLatestWorkerEvents(events: readonly WorkerEvent[]) {
+  let approval: Extract<WorkerEvent, { kind: 'approval' }> | undefined;
+  let runningTool: Extract<WorkerEvent, { kind: 'tool' }> | undefined;
+  let lastTool: Extract<WorkerEvent, { kind: 'tool' }> | undefined;
+  let text: Extract<WorkerEvent, { kind: 'text' }> | undefined;
+  for (const event of events) {
+    if (event.kind === 'approval') approval = event;
+    else if (event.kind === 'tool') {
+      lastTool = event;
+      if (event.state === 'running') runningTool = event;
+    } else if (event.kind === 'text') {
+      text = event;
+    }
+  }
+  return { approval, tool: runningTool ?? lastTool, text };
+}
+
+export function workerEventsSummary(value: unknown, isZh: boolean): string {
+  const events = parseWorkerEvents(value);
+  if (events.length === 0) return '';
+  const { approval, tool, text } = pickLatestWorkerEvents(events);
+  if (approval) {
+    const approvalLabel = formatWorkerEvent(approval, isZh);
+    return tool ? `${approvalLabel} · ${formatWorkerEvent(tool, isZh)}` : approvalLabel;
+  }
+  if (tool && text) {
+    return `${formatWorkerEvent(tool, isZh)} · ${formatWorkerEvent(text, isZh, 64)}`;
+  }
+  if (tool) return formatWorkerEvent(tool, isZh);
+  if (text) return formatWorkerEvent(text, isZh, 96);
+  return '';
+}
+
+export type LiveRunProgress = {
+  readonly run: MatterRun;
+  readonly runtimeLabel: string;
+  readonly summary: string;
+  readonly approval?: { readonly approvalId: string; readonly label: string };
+  readonly tool?: { readonly name: string; readonly state: 'running' | 'completed' | 'failed'; readonly label: string };
+  readonly preview?: string;
+};
+
+export function formatMatterRunRuntime(run: Pick<MatterRun, 'engine' | 'model' | 'effort' | 'runtimeIdentity'>): string {
+  const engine = (run.runtimeIdentity?.manifestId || run.engine || run.runtimeIdentity?.runtimeInstanceId || '').trim();
+  const model = (run.runtimeIdentity?.model || run.model || '').trim();
+  const effort = (run.runtimeIdentity?.effort || run.effort || '').trim();
+  const parts: string[] = [];
+  for (const value of [engine, model, effort]) {
+    if (value && !parts.includes(value)) parts.push(value);
+  }
+  return parts.join(' · ');
+}
+
+export function buildLiveRunProgress(runs: readonly MatterRun[], isZh: boolean): LiveRunProgress | null {
+  const running = runs.filter(run => run.state === 'running');
+  if (running.length === 0) return null;
+  const selected = running.find(run => parseWorkerEvents(run.workerEvents).length > 0)
+    ?? running.find(run => Boolean(
+      formatMatterRunRuntime(run)
+      || run.hostStatus === 'running'
+      || run.hostStatus === 'verifying',
+    ));
+  if (!selected) return null;
+  const events = parseWorkerEvents(selected.workerEvents);
+  const { approval, tool, text } = pickLatestWorkerEvents(events);
+  const runtimeLabel = formatMatterRunRuntime(selected);
+  const eventSummary = workerEventsSummary(events, isZh);
+  const summary = eventSummary || (
+    selected.hostStatus === 'verifying'
+      ? (isZh ? '正在核验改动与结果' : 'Verifying changes and results')
+      : (isZh ? '正在推进执行' : 'Execution in progress')
+  );
+  return {
+    run: selected,
+    runtimeLabel,
+    summary,
+    ...(approval ? { approval: { approvalId: approval.approvalId, label: formatWorkerEvent(approval, isZh) } } : {}),
+    ...(tool ? { tool: { name: tool.name, state: tool.state, label: formatWorkerEvent(tool, isZh) } } : {}),
+    ...(text ? { preview: truncateSingleLine(text.preview, 120) } : {}),
+  };
+}
+
 export function statusChangeSummary(payload: Record<string, unknown> | undefined, isZh: boolean): string {
   if (!payload) return '';
-  const from = readPayloadString(payload, ['from', 'fromStatus', 'previousStatus', 'previousState', 'oldStatus']);
-  const to = readPayloadString(payload, ['to', 'toStatus', 'status', 'nextStatus', 'state', 'lifecycleState', 'newStatus']);
-  const reason = readPayloadString(payload, ['reason', 'summary', 'message', 'detail']);
+  const prevHost = readPayloadString(payload, ['previousHostStatus', 'oldHostStatus']);
+  const nextHost = readPayloadString(payload, ['hostStatus', 'nextHostStatus']);
+  const explicitFrom = readPayloadString(payload, ['from', 'fromStatus']);
+  const explicitTo = readPayloadString(payload, ['to', 'toStatus']);
+  const hostTransition = Boolean(prevHost && nextHost && prevHost.toLowerCase() !== nextHost.toLowerCase());
+  const from = explicitFrom || (hostTransition ? prevHost : readPayloadString(payload, ['previousStatus', 'previousState', 'oldStatus']));
+  const to = explicitTo || (hostTransition ? nextHost : readPayloadString(payload, ['status', 'nextStatus', 'state', 'lifecycleState', 'newStatus']));
+  const reason = readPayloadString(payload, ['reason', 'summary', 'message', 'detail', 'failureSummary', 'blockReason']);
   if (from && to && from.toLowerCase() !== to.toLowerCase()) {
-    const transition = `${humanizeStatusToken(from, isZh)} → ${humanizeStatusToken(to, isZh)}`;
-    return reason ? `${transition} · ${reason}` : transition;
+    const fromLabel = humanizeStatusToken(from, isZh);
+    const toLabel = humanizeStatusToken(to, isZh);
+    if (fromLabel !== toLabel) {
+      const transition = `${fromLabel} → ${toLabel}`;
+      return reason ? `${transition} · ${reason}` : transition;
+    }
   }
-  if (to) {
-    const target = humanizeStatusToken(to, isZh);
+  const progress = workerEventsSummary(payload.workerEvents, isZh);
+  if (progress) {
+    return reason ? `${progress} · ${reason}` : progress;
+  }
+  const singleTarget = nextHost || to;
+  if (singleTarget) {
+    const target = humanizeStatusToken(singleTarget, isZh);
     return reason ? `${target} · ${reason}` : target;
   }
   return reason;
@@ -501,7 +671,7 @@ function deriveTone(kind: string, payload: Record<string, unknown> | undefined):
     || kind === 'resolution' || kind === 'submission') {
     return 'ok';
   }
-  const target = readPayloadString(payload, ['to', 'toStatus', 'status', 'nextStatus', 'state', 'lifecycleState', 'outcome']).toLowerCase();
+  const target = readPayloadString(payload, ['to', 'toStatus', 'status', 'nextStatus', 'hostStatus', 'state', 'lifecycleState', 'outcome']).toLowerCase();
   if (target && HIGHLIGHT_STATUSES.has(target)) return 'highlight';
   if (target && OK_STATUSES.has(target)) return 'ok';
   return 'default';
@@ -519,6 +689,15 @@ function isBlankStatusSync(entry: FoldedTimelineEntry): boolean {
     && entry.evidenceRefs.length === 0
     && !entry.artifactPath
     && entry.mustFix.length === 0;
+}
+
+function isFoldableStatusSync(entry: FoldedTimelineEntry): boolean {
+  if (isBlankStatusSync(entry)) return true;
+  return entry.kind === 'status_changed'
+    && entry.evidenceRefs.length === 0
+    && !entry.artifactPath
+    && entry.mustFix.length === 0
+    && !entry.body.includes('→');
 }
 
 function mergeUniqueRefs(left: readonly string[], right: readonly string[]): string[] {
@@ -645,7 +824,13 @@ export function foldMatterTimelineMilestones(input: {
   const folded: FoldedTimelineEntry[] = [];
   for (const entry of combined) {
     const previous = folded.at(-1);
-    if (previous && isBlankStatusSync(entry) && isBlankStatusSync(previous) && previous.actor === entry.actor) {
+    if (
+      previous
+      && isFoldableStatusSync(entry)
+      && isFoldableStatusSync(previous)
+      && previous.actor === entry.actor
+      && previous.body === entry.body
+    ) {
       folded[folded.length - 1] = { ...previous, foldedCount: previous.foldedCount + 1 };
       continue;
     }
