@@ -459,6 +459,23 @@ impl ProjectAgentRunner {
             .cloned()
     }
 
+    pub fn activity_for_conversation(
+        &self,
+        workspace_id: &str,
+        conversation_id: &str,
+    ) -> Option<ProjectAgentActivity> {
+        let activities = self.activities.lock().ok()?;
+        activities
+            .by_conversation
+            .get(&(workspace_id.to_owned(), conversation_id.to_owned()))
+            .cloned()
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn seed_activity_for_test(&self, activity: ProjectAgentActivity) {
+        self.init_activity(activity);
+    }
+
     pub fn select_activity(&self, workspace: &str, turn: &str) {
         if let Ok(mut activities) = self.activities.lock()
             && let Some(conversation) = activities
@@ -6746,6 +6763,85 @@ mod tests {
         assert!(items[1].0.segments.is_empty());
         assert!(items[1].0.finished_at.is_some());
         assert_eq!(items[1].1, "idle");
+    }
+
+    #[test]
+    fn activity_for_conversation_returns_exact_session_when_multiple_conversations_are_active() {
+        let dir = tempdir().unwrap();
+        let sup = Arc::new(SessionSupervisor::new(dir.path(), None));
+        let runner = ProjectAgentRunner::new(dir.path(), sup);
+
+        let mk = |ws: &str, conv: &str, turn: &str, phase: &str, started_at: &str| {
+            ProjectAgentActivity {
+                workspace_id: ws.into(),
+                conversation_id: conv.into(),
+                turn_id: turn.into(),
+                work_id: None,
+                revision: 1,
+                started_at: started_at.into(),
+                prior_work_trace: None,
+                finished_at: None,
+                reply_to: vec![],
+                phase: phase.into(),
+                reply_text: String::new(),
+                segments: vec![],
+                model_spans: vec![],
+            }
+        };
+
+        runner.init_activity(mk(
+            "ws-multi",
+            "matter-18",
+            "turn-matter-18",
+            "tool",
+            "2026-12-13T10:00:00.000Z",
+        ));
+        runner.init_activity(mk(
+            "ws-multi",
+            "main-chat",
+            "turn-main",
+            "thinking",
+            "2026-12-13T10:00:05.000Z",
+        ));
+        runner.init_activity(mk(
+            "ws-multi",
+            "matter-19",
+            "turn-matter-19",
+            "responding",
+            "2026-12-13T10:00:08.000Z",
+        ));
+
+        // Latest workspace activity points to matter-19, while exact lookup finds each concurrent session.
+        assert_eq!(
+            runner.activity_for("ws-multi").unwrap().conversation_id,
+            "matter-19"
+        );
+        let m18 = runner
+            .activity_for_conversation("ws-multi", "matter-18")
+            .unwrap();
+        assert_eq!(m18.turn_id, "turn-matter-18");
+        assert_eq!(m18.phase, "tool");
+        let main = runner
+            .activity_for_conversation("ws-multi", "main-chat")
+            .unwrap();
+        assert_eq!(main.turn_id, "turn-main");
+        assert_eq!(main.phase, "thinking");
+        let m19 = runner
+            .activity_for_conversation("ws-multi", "matter-19")
+            .unwrap();
+        assert_eq!(m19.turn_id, "turn-matter-19");
+        assert_eq!(m19.phase, "responding");
+
+        assert!(
+            runner
+                .activity_for_conversation("ws-multi", "matter-missing")
+                .is_none()
+        );
+        assert!(
+            runner
+                .activity_for_conversation("ws-other", "matter-18")
+                .is_none()
+        );
     }
 
     #[test]

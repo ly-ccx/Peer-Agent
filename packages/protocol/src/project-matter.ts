@@ -89,6 +89,7 @@ export type MatterReviewPhase = 'submitting' | 'verifying' | 'awaiting_review' |
   | 'awaiting_confirmation' | 'needs_owner_decision' | 'revision_requested' | 'delivered' | 'review_failed';
 export type MatterCandidateReview = {
   phase: MatterReviewPhase;
+  startedAt?: string | null;
   verification?: string | null;
   leadSummary?: string;
   reasonCode?: string | null;
@@ -292,6 +293,9 @@ export type MatterRun = MatterRunFailure & {
   liveIsolationLost?: boolean;
   briefRevision?: number | null;
   resultRevision?: string;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  updatedAt?: string | null;
   evidenceRefs?: readonly string[];
   acceptance?: { acceptedAt: string; acceptedBy: string; resultRevision?: string } | null;
 };

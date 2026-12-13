@@ -375,3 +375,98 @@ test('non-cancelable matter rows render as a single button without a quick-close
   assert.match(html, /class="peer-icon bot-work-matter-chevron" data-peer-icon="chevronRight"/);
   assert.doesNotMatch(html, /bot-work-matter-row|bot-work-matter-close|bot-work-matter-confirm/);
 });
+
+test('BotWorkSessionRow separates active pulsing dots from static awaiting/waiting dots and danger review_failed', () => {
+  for (const activeCase of [
+    { label: 'running', overrides: { status: 'in_progress' as const, lifecycleState: 'working' as const, needsYou: false, waitingOn: undefined }, expectedPhase: undefined },
+    { label: 'reviewing', overrides: { status: 'pending' as const, lifecycleState: 'in_review' as const, needsYou: false, waitingOn: undefined, candidateReview: { phase: 'reviewing' as const } }, expectedPhase: 'reviewing' },
+    { label: 'verifying', overrides: { status: 'in_progress' as const, lifecycleState: 'working' as const, needsYou: false, waitingOn: undefined, candidateReview: { phase: 'verifying' as const } }, expectedPhase: 'verifying' },
+    { label: 'submitting', overrides: { status: 'in_progress' as const, lifecycleState: 'in_review' as const, needsYou: false, waitingOn: undefined, candidateReview: { phase: 'submitting' as const } }, expectedPhase: 'submitting' },
+  ]) {
+    const view = mountRow({ row: makeMatterRow(activeCase.overrides) });
+    const html = renderToStaticMarkup(view.render().tree);
+    assert.match(html, /class="bot-work-status-dot"[^>]*data-active="true"/, `${activeCase.label} must mark status dot active`);
+    if (activeCase.expectedPhase) {
+      assert.match(html, new RegExp(`class="bot-work-status-dot"[^>]*data-review-phase="${activeCase.expectedPhase}"`), `${activeCase.label} must expose data-review-phase`);
+    }
+  }
+
+  for (const staticCase of [
+    { label: 'awaiting_review', overrides: { status: 'pending' as const, lifecycleState: 'in_review' as const, needsYou: false, waitingOn: undefined, candidateReview: { phase: 'awaiting_review' as const } } },
+    { label: 'awaiting_confirmation', overrides: { status: 'pending' as const, lifecycleState: 'in_review' as const, needsYou: false, waitingOn: undefined, candidateReview: { phase: 'awaiting_confirmation' as const } } },
+    { label: 'waiting', overrides: { status: 'waiting' as const, lifecycleState: 'waiting_input' as const, needsYou: false, waitingOn: 'parent_bot' as const } },
+    { label: 'attention', overrides: { status: 'in_progress' as const, lifecycleState: 'waiting_input' as const, needsYou: true, waitingOn: 'owner' as const } },
+  ]) {
+    const view = mountRow({ row: makeMatterRow(staticCase.overrides) });
+    const html = renderToStaticMarkup(view.render().tree);
+    assert.doesNotMatch(html, /class="bot-work-status-dot"[^>]*data-active="true"/, `${staticCase.label} must remain static`);
+  }
+
+  const failedView = mountRow({
+    row: makeMatterRow({
+      status: 'pending',
+      lifecycleState: 'in_review',
+      needsYou: false,
+      waitingOn: undefined,
+      candidateReview: { phase: 'review_failed', reasonCode: 'WAKE_FAILED' },
+    }),
+  });
+  const failedHtml = renderToStaticMarkup(failedView.render().tree);
+  assert.match(failedHtml, /class="bot-work-status-dot"[^>]*data-review-phase="review_failed"/);
+  assert.doesNotMatch(failedHtml, /class="bot-work-status-dot"[^>]*data-active="true"/);
+});
+
+test('bot-work-panel.css defines Frost active dot pulse/ripple, review_failed danger tone, hidden pause, reduced-motion, and forced-colors', () => {
+  const rules = readCssRules();
+
+  const activeDot = findRule(rules, '.bot-work-status-dot[data-active="true"]');
+  assert.match(activeDot.decls.get('animation') ?? '', /motion-pulse-soft\s+var\(--za-motion-attention-pulse\)/);
+
+  const activeRipple = findRule(rules, '.bot-work-status-dot[data-active="true"]::after');
+  assert.match(activeRipple.decls.get('animation') ?? '', /motion-ripple\s+var\(--za-motion-attention-pulse\)/);
+  assert.equal(activeRipple.decls.get('pointer-events'), 'none');
+
+  const dangerDot = rules.find(rule =>
+    rule.media.length === 0
+    && rule.selector.includes('.bot-work-status-dot')
+    && rule.selector.includes('[data-review-phase="review_failed"]'),
+  );
+  assert.ok(dangerDot, 'Expected danger color rule for review_failed status dot');
+  assert.equal(dangerDot.decls.get('--work-status-dot'), 'var(--state-danger)');
+
+  const hiddenPause = rules.find(rule =>
+    rule.media.length === 0
+    && rule.selector.includes('.bot-work-panel[aria-hidden="true"] .bot-work-status-dot[data-active="true"]')
+    && rule.decls.get('animation') === 'none',
+  );
+  assert.ok(hiddenPause, 'Expected aria-hidden animation pause for active status dot');
+
+  const hiddenRipple = rules.find(rule =>
+    rule.media.length === 0
+    && rule.selector === '.bot-work-panel[aria-hidden="true"] .bot-work-status-dot[data-active="true"]::after'
+    && rule.decls.get('display') === 'none',
+  );
+  assert.ok(hiddenRipple, 'Expected aria-hidden display:none for active status dot ripple');
+
+  const reducedDot = rules.find(rule =>
+    rule.media.some(query => query.includes('prefers-reduced-motion: reduce'))
+    && rule.selector === '.bot-work-status-dot[data-active="true"]'
+    && rule.decls.get('animation') === 'none',
+  );
+  assert.ok(reducedDot, 'Expected reduced-motion pause for active status dot');
+
+  const reducedRipple = rules.find(rule =>
+    rule.media.some(query => query.includes('prefers-reduced-motion: reduce'))
+    && rule.selector === '.bot-work-status-dot[data-active="true"]::after'
+    && rule.decls.get('display') === 'none'
+    && rule.decls.get('animation') === 'none',
+  );
+  assert.ok(reducedRipple, 'Expected reduced-motion hide/pause for active status dot ripple');
+
+  const forcedDot = rules.find(rule =>
+    rule.media.some(query => query.includes('forced-colors: active'))
+    && rule.selector === '.bot-work-status-dot'
+    && rule.decls.get('background') === 'ButtonText',
+  );
+  assert.ok(forcedDot, 'Expected forced-colors styling for .bot-work-status-dot');
+});

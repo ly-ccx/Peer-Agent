@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { MatterRun } from '@peer-agent/protocol';
-import { deriveMatterDisplayState, latestMatterRunFailure, matterPresentation, type MatterDisplayInput } from './matterDisplayState.ts';
+import { deriveMatterDisplayState, isActiveMatterStatus, isActiveReviewPhase, latestMatterRunFailure, matterPresentation, type MatterDisplayInput } from './matterDisplayState.ts';
 
 const matter = (extra: Partial<MatterDisplayInput> = {}): MatterDisplayInput => ({
   status: 'pending', needsYou: false, ...extra,
@@ -150,9 +150,63 @@ test('a candidate waiting for owner confirmation never has a live review label',
     candidateReview: { phase: 'awaiting_confirmation', verification: 'passed' },
   });
   assert.equal(awaited.labelKey, 'projectAgent.matterReview.awaitingConfirmation');
+  assert.equal(awaited.reviewPhase, 'awaiting_confirmation');
+  assert.equal(isActiveMatterStatus(awaited.display, awaited.reviewPhase), false);
+
   const live = matterPresentation({
     status: 'pending', lifecycleState: 'in_review',
     candidateReview: { phase: 'reviewing', verification: 'passed' },
   });
   assert.equal(live.labelKey, 'projectAgent.matterReview.reviewing');
+  assert.equal(live.reviewPhase, 'reviewing');
+  assert.equal(isActiveMatterStatus(live.display, live.reviewPhase), true);
+});
+
+test('matterPresentation exposes reviewPhase and isActiveMatterStatus separates active vs waiting vs failed phases', () => {
+  for (const activePhase of ['reviewing', 'verifying', 'submitting'] as const) {
+    assert.equal(isActiveReviewPhase(activePhase), true);
+    const presented = matterPresentation({
+      status: 'in_progress',
+      lifecycleState: 'in_review',
+      candidateReview: { phase: activePhase, startedAt: '2026-12-13T10:00:00.000Z' },
+    });
+    assert.equal(presented.reviewPhase, activePhase);
+    assert.equal(isActiveMatterStatus(presented.display, presented.reviewPhase), true);
+  }
+
+  for (const staticPhase of ['awaiting_review', 'awaiting_confirmation', 'needs_owner_decision', 'review_failed', 'revision_requested'] as const) {
+    assert.equal(isActiveReviewPhase(staticPhase), false);
+    const presented = matterPresentation({
+      status: 'pending',
+      lifecycleState: 'in_review',
+      candidateReview: { phase: staticPhase },
+    });
+    assert.equal(presented.reviewPhase, staticPhase);
+    assert.equal(isActiveMatterStatus(presented.display, presented.reviewPhase), false);
+  }
+
+  assert.equal(isActiveMatterStatus('running', undefined), true);
+  assert.equal(isActiveMatterStatus('waiting', undefined), false);
+  assert.equal(isActiveMatterStatus('attention', undefined), false);
+  assert.equal(isActiveMatterStatus('review', undefined), false);
+  assert.equal(isActiveMatterStatus('idle', undefined), false);
+  assert.equal(isActiveMatterStatus('delivered', 'reviewing'), false);
+  assert.equal(isActiveMatterStatus('cancelled', 'reviewing'), false);
+  assert.equal(isActiveMatterStatus('blocked', 'verifying'), false);
+  assert.equal(isActiveMatterStatus('verification_failed', 'verifying'), false);
+
+  // Terminal / verification_failed displays strip stale reviewPhase from presentation.
+  const delivered = matterPresentation({
+    status: 'delivered',
+    lifecycleState: 'done',
+    candidateReview: { phase: 'reviewing' },
+  });
+  assert.equal(delivered.reviewPhase, undefined);
+  const failedVerify = matterPresentation({
+    status: 'pending',
+    lifecycleState: 'in_review',
+    latestRunHostStatus: 'verification_failed',
+    candidateReview: { phase: 'verifying' },
+  });
+  assert.equal(failedVerify.reviewPhase, undefined);
 });

@@ -3,14 +3,15 @@ use crate::SessionSupervisor;
 use peer_protocol::project_matter::MatterReviewPhase as Phase;
 use peer_store::{ConversationStore, matter::OutboxIntent};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{LazyLock, Mutex},
 };
 
 const INTENT: &str = "emit_candidate_review_receipt";
 type ActiveReviewKey = (PathBuf, String, String);
-static ACTIVE_REVIEWS: LazyLock<Mutex<HashSet<ActiveReviewKey>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static ACTIVE_REVIEWS: LazyLock<Mutex<HashMap<ActiveReviewKey, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The durable phase is paired with a host-owned live guard. A daemon restart
 /// cannot make a persisted in-flight phase look like an active turn.
@@ -89,6 +90,17 @@ fn phase(review: &Value, value: Phase) -> bool {
     review["phase"] == json!(value)
 }
 
+fn run_phase_started_at(run: &Value) -> Option<&str> {
+    run["updatedAt"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            run["startedAt"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+        })
+}
+
 pub(super) fn review_projection(
     home: &Path,
     tx: &MatterRead<'_>,
@@ -102,10 +114,18 @@ pub(super) fn review_projection(
         return Ok(Value::Null);
     }
     if run["hostStatus"] == "verifying" || run["phase"] == "verifying" {
-        return Ok(json!({"phase":Phase::Verifying}));
+        let mut review = json!({"phase":Phase::Verifying});
+        if let Some(started_at) = run_phase_started_at(run) {
+            review["startedAt"] = json!(started_at);
+        }
+        return Ok(review);
     }
     if run["state"] == "running" && run["hostStatus"] == "result_ready" {
-        return Ok(json!({"phase":Phase::Submitting}));
+        let mut review = json!({"phase":Phase::Submitting});
+        if let Some(started_at) = run_phase_started_at(run) {
+            review["startedAt"] = json!(started_at);
+        }
+        return Ok(review);
     }
     let Some(candidate) = identity(doc, run) else {
         if phase(&doc["candidateReview"], Phase::RevisionRequested)
@@ -150,9 +170,12 @@ pub(super) fn review_projection(
     };
     let wake_id = format!("matter-wake-{activity}");
     if let Ok(active) = ACTIVE_REVIEWS.lock()
-        && active.contains(&wake_key(home, id, &wake_id))
+        && let Some(started_at) = active.get(&wake_key(home, id, &wake_id))
     {
         review["phase"] = json!(Phase::Reviewing);
+        if !started_at.trim().is_empty() {
+            review["startedAt"] = json!(started_at);
+        }
         return Ok(review);
     }
     if state == "unknown" && payload["wakeRetry"]["exhausted"] == true {
@@ -223,7 +246,7 @@ impl MatterService {
             let wake = event["eventId"].as_str().ok_or_else(invalid)?;
             let key = wake_key(&self.home, id, wake);
             if let Ok(mut active) = ACTIVE_REVIEWS.lock() {
-                active.insert(key.clone());
+                active.insert(key.clone(), now());
                 guard.0.push(key);
             }
             let candidate_facts = self.store.write(scope, |tx| -> Result<Value> {
@@ -753,5 +776,170 @@ mod tests {
             "Candidate ready. Please confirm."
         );
         assert_eq!(safe_excerpt(&"中".repeat(400)).chars().count(), 240);
+    }
+
+    #[test]
+    fn active_review_verifying_and_submitting_expose_started_at_and_drop_clears_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, _) = host
+            .bind_workspace(workspace.path(), Some("ReviewTiming"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let service = MatterService::new(home.path());
+        let created = service
+            .create_user(
+                scope,
+                "create-timing",
+                parse(json!({
+                    "title": "Expose review startedAt",
+                    "goal": "Project active timestamps",
+                    "doneMeans": "Verify active review phases",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let id = created.receipt["matterId"].as_str().unwrap();
+        let activity = created.receipt["activityId"].as_str().unwrap();
+        let at = "2026-12-13T10:00:00.000Z";
+
+        // Verifying & Submitting prefer run.updatedAt, fall back to run.startedAt, and omit when absent.
+        service
+            .read(scope, |read| {
+                let read = read.unwrap();
+                let doc = read.get(id)?;
+                let verifying_updated = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({
+                        "hostStatus": "verifying",
+                        "startedAt": "2026-12-13T09:50:00.000Z",
+                        "updatedAt": "2026-12-13T09:55:00.000Z",
+                    }),
+                )?;
+                assert_eq!(verifying_updated["phase"], "verifying");
+                assert_eq!(verifying_updated["startedAt"], "2026-12-13T09:55:00.000Z");
+
+                let verifying_fallback = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({
+                        "phase": "verifying",
+                        "updatedAt": "   ",
+                        "startedAt": "2026-12-13T09:50:00.000Z",
+                    }),
+                )?;
+                assert_eq!(verifying_fallback["phase"], "verifying");
+                assert_eq!(verifying_fallback["startedAt"], "2026-12-13T09:50:00.000Z");
+
+                let verifying_none = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({ "hostStatus": "verifying" }),
+                )?;
+                assert_eq!(verifying_none, json!({ "phase": "verifying" }));
+
+                let submitting_updated = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({
+                        "state": "running",
+                        "hostStatus": "result_ready",
+                        "startedAt": "2026-12-13T09:40:00.000Z",
+                        "updatedAt": "2026-12-13T09:58:00.000Z",
+                    }),
+                )?;
+                assert_eq!(submitting_updated["phase"], "submitting");
+                assert_eq!(submitting_updated["startedAt"], "2026-12-13T09:58:00.000Z");
+
+                let submitting_fallback = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({
+                        "state": "running",
+                        "hostStatus": "result_ready",
+                        "startedAt": "2026-12-13T09:40:00.000Z",
+                    }),
+                )?;
+                assert_eq!(submitting_fallback["phase"], "submitting");
+                assert_eq!(submitting_fallback["startedAt"], "2026-12-13T09:40:00.000Z");
+
+                let submitting_none = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({ "state": "running", "hostStatus": "result_ready" }),
+                )?;
+                assert_eq!(submitting_none, json!({ "phase": "submitting" }));
+                Ok(())
+            })
+            .unwrap();
+
+        // Reviewing exposes startedAt while the live guard is held and clears cleanly on drop.
+        let run = json!({
+            "sessionId": "run-timing",
+            "state": "settled",
+            "hostStatus": "result_ready",
+            "executionMode": "write",
+            "role": "worker",
+            "briefRevision": 1,
+            "followUpEpoch": 0,
+            "candidateVerifierOutcome": "passed",
+            "resultRevision": at,
+        });
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                let mut doc = tx.get(id)?;
+                let versions = current_versions(&doc);
+                doc["activeRunId"] = json!("run-timing");
+                tx.replace(id, versions, &doc)?;
+                tx.link_run(id, "run-timing", 0, &run)?;
+                tx.enqueue(
+                    id,
+                    activity,
+                    "wake_matter_thread",
+                    &json!({
+                        "sessionId": "run-timing",
+                        "status": "result_ready",
+                        "followUpEpoch": 0,
+                        "resultRevision": at,
+                    }),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut events = service.wake_events(scope).unwrap();
+        assert_eq!(events.len(), 1);
+        let guard = service
+            .begin_candidate_review(host.supervisor(), scope, &mut events)
+            .unwrap();
+
+        let during = service.get(scope, id, &DetailPage::default()).unwrap();
+        let review_during = &during["matter"]["candidateReview"];
+        assert_eq!(review_during["phase"], "reviewing");
+        let started_at = review_during["startedAt"]
+            .as_str()
+            .expect("reviewing phase must include startedAt");
+        assert!(
+            crate::parse_iso_ms(started_at).is_some(),
+            "startedAt must be valid ISO timestamp, got {started_at}"
+        );
+
+        drop(guard);
+
+        let after = service.get(scope, id, &DetailPage::default()).unwrap();
+        assert_eq!(
+            after["matter"]["candidateReview"]["phase"],
+            "awaiting_review"
+        );
+        assert!(after["matter"]["candidateReview"]["startedAt"].is_null());
     }
 }
