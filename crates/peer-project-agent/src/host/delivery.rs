@@ -19,6 +19,17 @@ pub(super) struct DeliveryReconciliation {
 }
 
 impl NativeProjectHost {
+    pub(super) fn is_card_repair(
+        &self,
+        session: &WorkSessionSummary,
+    ) -> Result<bool, ProjectError> {
+        if session.follow_up_epoch.unwrap_or_default() == 0 {
+            return Ok(false);
+        }
+        let plan = self.supervisor.read_projection_plan(&session.plan_id)?;
+        Ok(SessionSupervisor::is_handoff_repair_epoch(&plan))
+    }
+
     pub(super) fn has_due_delivery(&self, workspace_id: &str, now_ms: i64) -> bool {
         self.inbox
             .read_cursor_document(workspace_id)
@@ -125,6 +136,9 @@ impl NativeProjectHost {
                             Err(error) => delivery.record_failure(now_ms, error.code),
                         }
                     }
+                    // Never turn a card repair into a parent Bot report, including
+                    // when maintenance rediscovers the result after a restart.
+                    DeliveryStage::Wake if self.is_card_repair(&session)? => continue,
                     DeliveryStage::Wake if delivery.is_due(now_ms) => {
                         due.push((delivery.next_attempt_ms, session.clone()));
                     }
@@ -327,6 +341,71 @@ mod tests {
         );
         let after = crate::read_full_conversation_messages(&host.conversations, &conv).unwrap();
         assert_eq!(after, history);
+    }
+
+    #[tokio::test]
+    async fn card_repair_consumes_failures_and_skips_recovery_only_for_its_epoch() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("Repair"))
+            .unwrap();
+        let ws = entry.workspace_id;
+        let conv = profile.agent_conversation_id.unwrap();
+        host.ensure_lease(&ws).unwrap();
+        let mut plan = json!({
+            "planId": "plan-repair", "conversationId": "child", "title": "Repair",
+            "status": "failed", "updatedAt": now_iso(),
+            "handoffRepair": {"targetTip": "target", "followUpEpoch": 1},
+            "delegationOrigin": {"phase": "failed", "sessionId": "child", "followUpEpoch": 1,
+                "parentConversationId": conv, "workspaceId": ws}
+        });
+        host.supervisor.save_plan_json(&plan).unwrap();
+        host.inbox
+            .append(
+                &ws,
+                &[json!({
+                    "eventId":"failed-repair","kind":"session_ended","sessionId":"child",
+                    "payload":{"followUpEpoch":1,"status":"failed"}
+                })],
+            )
+            .unwrap();
+        let turn = host
+            .maybe_run_wake_turn(
+                &ws,
+                workspace.path(),
+                &conv,
+                (None, None),
+                Value::Null,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(turn.is_none());
+        assert!(!host.inbox.has_pending(&ws));
+
+        plan["status"] = json!("completed");
+        plan["delegationOrigin"]["phase"] = json!("completed");
+        host.supervisor.save_plan_json(&plan).unwrap();
+        let recover = || {
+            host.reconcile_deliveries(&ws, &conv, 1_000, true, &[])
+                .unwrap()
+                .due
+        };
+        assert!(recover().is_empty());
+        assert!(
+            host.inbox
+                .read_cursor_document(&ws)
+                .pending_deliveries
+                .is_empty()
+        );
+
+        plan["delegationOrigin"]["followUpEpoch"] = json!(2);
+        host.supervisor.save_plan_json(&plan).unwrap();
+        let due = recover();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].follow_up_epoch, Some(2));
     }
 
     #[test]

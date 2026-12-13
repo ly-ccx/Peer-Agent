@@ -443,6 +443,12 @@ impl SessionSupervisor {
                 "verificationReport": plan["verificationReport"],
                 "failure": plan["failure"],
             });
+            // Pin pre-epoch repair receipts before reusing this session for a new request.
+            if plan["handoffRepair"]["targetTip"].is_string()
+                && plan["handoffRepair"]["followUpEpoch"].is_null()
+            {
+                plan["handoffRepair"]["followUpEpoch"] = json!(epoch);
+            }
             let origin = &mut plan["delegationOrigin"];
             let mut history = origin["followUpHistory"]
                 .as_array()

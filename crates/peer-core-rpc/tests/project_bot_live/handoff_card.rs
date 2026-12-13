@@ -291,6 +291,78 @@ async fn handoff_rpc_never_enqueues_or_runs_a_foreground_turn_and_replays_after_
     client.shutdown(handle).await;
 }
 
+async fn wait_for_repair_delivery(home: &Path, ws: &str, session: &Value) {
+    // A foreground wake can follow the worker's response. Observe the host
+    // consuming the terminal event instead of racing it with a fixed sleep.
+    let inbox = peer_project_agent::ProjectInbox::new(home);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let events = inbox.list_recent(ws, 32);
+        if let Some(end) = events.iter().find(|event| {
+            event["kind"] == "session_ended"
+                && event["sessionId"] == *session
+                && event["payload"]["followUpEpoch"] == 1
+        }) {
+            assert_eq!(end["payload"]["status"], "completed", "{end}");
+            if inbox.read_cursor(ws).seq >= end["seq"].as_u64().unwrap() {
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "repair not consumed: {events:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn assert_repair_request(post: &Value, session: &Value, target: &str, home: &Path) {
+    let system = post["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(post["messages"][0]["role"], "system");
+    let contract = system
+        .split("```json\n")
+        .skip(1)
+        .filter_map(|block| serde_json::from_str::<Value>(block.split_once("\n```")?.0).ok())
+        .find(|facts| facts["sessionId"] == *session)
+        .expect("unexpected foreground model request");
+    assert_eq!(contract["followUpEpoch"], 1);
+    let instruction = contract["followUpPrompt"].as_str().unwrap();
+    assert!(instruction.contains("用户要求解决合回问题"));
+    assert!(instruction.contains(target));
+    let workspace = system
+        .lines()
+        .find_map(|line| line.strip_prefix("Current workspace: "))
+        .unwrap();
+    assert!(
+        fs::canonicalize(workspace)
+            .unwrap()
+            .starts_with(fs::canonicalize(home.join("goal-plans/worktrees")).unwrap())
+    );
+    let tools: Vec<_> = post["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(tools.contains(&"commit_task_changes"));
+    assert!(
+        tools.iter().all(|name| matches!(
+            *name,
+            "read_file"
+                | "list_files"
+                | "search_files"
+                | "write_file"
+                | "edit_file"
+                | "git_query"
+                | "read_tool_result"
+                | "commit_task_changes"
+                | "request_parent_input"
+                | "notify_parent"
+        )),
+        "unexpected repair tools: {tools:?}"
+    );
+}
+
 #[tokio::test]
 async fn handoff_rpc_conflict_actions_are_scoped_and_discard_requires_confirmation() {
     for (choice, status) in [
@@ -319,6 +391,7 @@ async fn handoff_rpc_conflict_actions_are_scoped_and_discard_requires_confirmati
             .call(rpc, action(&ws, &current, "discard_changes", "unconfirmed"))
             .await;
         assert_eq!(rejected["reason"], "DISCARD_CONFIRMATION_REQUIRED");
+        assert!(posts.lock().await.is_empty());
         let mut request = action(&ws, &current, choice, "confirmed");
         if choice == "discard_changes" {
             request["confirmDiscard"] = json!(true);
@@ -326,6 +399,10 @@ async fn handoff_rpc_conflict_actions_are_scoped_and_discard_requires_confirmati
         let result = client.call(rpc, request.clone()).await;
         assert_eq!(result["status"], status, "{result}");
         assert_eq!(client.call(rpc, request).await["replayed"], true);
+        let session = &current["refs"]["sessionId"];
+        if choice == "resolve_conflict_in_task" {
+            wait_for_repair_delivery(&home, &ws, session).await;
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
         let reply = client
             .call("project.bot.readConversation", json!({"workspaceId":ws}))
@@ -340,15 +417,15 @@ async fn handoff_rpc_conflict_actions_are_scoped_and_discard_requires_confirmati
         assert!(InputQueue::new(&home).list(&ws).unwrap().is_empty());
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]), before);
         assert_eq!(git(&repo, &["status", "--porcelain"]), "");
-        for post in posts.lock().await.iter() {
-            assert_eq!(choice, "resolve_conflict_in_task");
-            assert!(
-                post.to_string().contains("用户要求解决合回问题"),
-                "unexpected foreground model request"
-            );
-        }
-        stop.cancel();
         client.shutdown(handle).await;
+        stop.cancel();
+        let posts = posts.lock().await;
+        if choice == "resolve_conflict_in_task" {
+            assert_eq!(posts.len(), 1, "expected only the repair worker");
+            assert_repair_request(&posts[0], session, &before, &home);
+        } else {
+            assert!(posts.is_empty(), "unexpected model request for {choice}");
+        }
     }
 }
 

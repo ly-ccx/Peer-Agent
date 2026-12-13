@@ -11,13 +11,14 @@ import { mergeTaskDetail } from '../state/taskDetailState.ts';
 
 const exports = {} as typeof import('./TaskBranchLineage.tsx');
 const imports = {
+  '@peer-agent/protocol': await import('@peer-agent/protocol'),
   'react/jsx-runtime': jsxRuntime,
   '../../ui/icons': { PeerIcon: ({ name }: { name: string }) => jsxRuntime.jsx('svg', { 'data-icon': name }) },
   '../styles/task-branch-lineage.css': {},
 };
 runInNewContext(ts.transpileModule(readFileSync(new URL('./TaskBranchLineage.tsx', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-}).outputText, { exports, require(id: keyof typeof imports) { assert.ok(Object.hasOwn(imports, id)); return imports[id]; } });
+}).outputText, { exports, require(id: keyof typeof imports) { assert.ok(Object.hasOwn(imports, id), id); return imports[id]; } });
 const { TaskBranchLineage, TaskBranchLineageDetails } = exports;
 
 const i18n = createI18n('zh-CN');
@@ -54,6 +55,21 @@ test('legacy commit-only, direct execution and empty bindings do not invent fact
   assert.doesNotMatch(details(direct), /\/stale|工作目录路径/);
   assert.equal(stage(lineage()), '');
   assert.equal(details(lineage({ targetBranch: '' })), '');
+});
+
+test('handoff details localize receipts and keep raw diagnostic codes out of the UI', () => {
+  for (const [status, label] of [
+    ['already_landed', '改动已合入基线'],
+    ['published_branch', '已推送分支'],
+    ['closed_external', '已另行合入并结清'],
+  ]) {
+    assert.ok(details(lineage({ deliveryHandoff: { status } })).includes(`<dd>${label}</dd>`), status);
+  }
+  const stopped = (reason: string) => details(lineage({ deliveryHandoff: { status: 'stopped', reason } }));
+  assert.match(stopped('target_branch_mismatch'), /合回受阻 · 主目录分支与任务基线不一致/);
+  const unknown = stopped('unrecognized_diagnostic');
+  assert.match(unknown, /合回受阻 · 暂时无法合回，请查看任务详情。/);
+  assert.doesNotMatch(unknown, /unrecognized_diagnostic/);
 });
 
 test('an old report cannot revive a removed delivery binding', () => {
