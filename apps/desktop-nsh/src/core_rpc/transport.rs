@@ -129,8 +129,8 @@ impl Link {
         self.pending.insert(id, p);
         Ok(())
     }
-    fn bootstrap(&mut self) -> Result<(), RpcError> {
-        for (method, params) in crate::session::bootstrap() {
+    fn bootstrap(&mut self, attached: bool) -> Result<(), RpcError> {
+        for (method, params) in crate::session::bootstrap(attached) {
             let sent = Instant::now();
             self.submit(Pending {
                 method,
@@ -172,13 +172,13 @@ impl Core {
                     Ok((child, out, input, init)) => {
                         println!(
                             "{}",
-                            json!({"corePid":child.0.id(),"generation":generation,"daemon":init["authToken"].is_string()})
+                            json!({"corePid":child.pid(),"ownership":if child.shared(){"attached_shared"}else{"owned_spawned"},"generation":generation,"daemon":init["authToken"].is_string()})
                         );
-                        let result = serve(&shared, &halt, out, input, init);
+                        let result = serve(&shared, &halt, out, input, init, &child);
                         let old = shared.lock().unwrap().take();
                         if let Some(link) = old {
-                            if result.is_ok() {
-                                let _ = link.priority.send_timeout(json!({"jsonrpc":"2.0","id":link.next+1,"method":"core.shutdown","params":{"shutdownDaemon":true}}),Duration::from_millis(100));
+                            if result.is_ok() && !child.shared() {
+                                let _ = link.priority.send_timeout(json!({"jsonrpc":"2.0","id":link.next+1,"method":"core.shutdown","params":{"shutdownIfLast":true}}),Duration::from_millis(100));
                             }
                             drop(link.data);
                             drop(link.priority);
@@ -186,7 +186,7 @@ impl Core {
                                 publish(p.fail(RpcError::OutcomeUnknown))
                             }
                         }
-                        drop(child);
+                        child.close();
                         match result {
                             Ok(()) => return,
                             Err(why) => why,
@@ -241,7 +241,10 @@ fn serve(
     out: Reader,
     mut input: Writer,
     init: V,
+    lease: &Lease,
 ) -> Result<(), RpcError> {
+    let attached = lease.shared();
+    let daemon = init["authToken"].is_string();
     let lose_receipt =
         env::args().any(|a| a == "--lab") && env::args().any(|a| a == "--lose-receipt");
     let (mut link, priority, data) = Link::new();
@@ -285,9 +288,12 @@ fn serve(
     let started = now;
     let clock = tick(Duration::from_millis(100));
     let ping = tick(Duration::from_secs(30));
+    // If the window closes during handshake, finish authenticating an owned
+    // daemon so that the server can still make its last-client decision.
+    let defer_stop = crossbeam_channel::never();
     loop {
         select_biased! {
-            recv(halt)->_=>return Ok(()),
+            recv(if daemon && !attached && opening.is_some(){&defer_stop}else{halt})->_=>return Ok(()),
             recv(clock)->_=>{
                 let now=Instant::now();
                 if opening.is_some(){
@@ -328,10 +334,17 @@ fn serve(
                     // only this generation's child; EOF settles the still pending request.
                     println!("{}",json!({"heldReceipt":v["result"]["input"]["inputId"]}));
                 }else if let Some(p)=v["id"].as_u64().and_then(|id|link.pending.remove(&id)){
-                    let value=v.get("result").cloned().unwrap_or_else(||json!({"ok":false,"reason":v["error"]["message"]}));
+                    let mut value=v.get("result").cloned().unwrap_or_else(||json!({"ok":false,"reason":v["error"]["message"]}));
                     if p.method=="core.initialize" {
-                        if value["protocolVersion"]!=1{return Err(RpcError::InvalidFrame)}
-                        link.bootstrap()?;
+                        if value["protocolVersion"]!=1 || (daemon && (value["server"]["name"]!="peer-core" || value["pid"]!=lease.pid())){return Err(RpcError::InvalidFrame)}
+                        if halt.try_recv().is_ok() {
+                            *guard=opening.take();
+                            drop(guard);
+                            publish(p.finish(value));
+                            return Ok(())
+                        }
+                        value["attached"]=json!(attached);
+                        link.bootstrap(attached)?;
                         *guard=opening.take();
                     }
                     drop(guard);
@@ -357,7 +370,7 @@ mod tests {
     #[test]
     fn bootstrap_uses_only_repeatable_requests() {
         let (mut link, _, data) = Link::new();
-        link.bootstrap().unwrap();
+        link.bootstrap(false).unwrap();
         let methods = data
             .try_iter()
             .map(|v| v["method"].as_str().unwrap().to_owned())
@@ -368,6 +381,17 @@ mod tests {
             m.as_str(),
             "runtime.manifests.list" | "routine.list" | "project.bot.hostConfigure"
         )));
+    }
+    #[test]
+    fn attachment_never_configures_the_shared_host() {
+        let (mut link, _, data) = Link::new();
+        link.bootstrap(true).unwrap();
+        let calls = data
+            .try_iter()
+            .map(|v| v["method"].clone())
+            .collect::<Vec<_>>();
+        assert!(!calls.contains(&json!("project.bot.hostConfigure")));
+        assert_eq!(calls.last(), Some(&json!("project.bot.list")));
     }
     #[test]
     fn local_stamps_stay_out_of_rpc() {

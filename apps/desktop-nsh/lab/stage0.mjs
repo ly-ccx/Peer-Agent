@@ -2,14 +2,14 @@ import { isolated } from "./isolate.mjs";
 import { seed } from "./seed.mjs";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
-import { spawnSync } from "node:child_process";
+import { spawnSync,execFileSync } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
 import { copyFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
 
 const [suite, output = "artifacts", core] = process.argv.slice(2);
-const binary = resolve("target/release/peer-nsh");
+const binary = resolve(process.env.UI || "target/release/peer-nsh");
 mkdirSync(output, { recursive: true });
 const save = (name, value) =>
   writeFileSync(
@@ -96,7 +96,7 @@ async function run(fn) {
       const ready = await until((v) => v.ready);
       assert.equal(ready.windowFocused, false);
       assert.equal(ready.windowVisible, false);
-      result = await fn({ ready, shot, send, until, events, elapsed, root });
+      result = await fn({ ready, shot, send, until, events, elapsed, root, hostPid:child.pid });
       const stats = await until(
         (v) => v.windowFocused === false && v.windowVisible === false,
         "stats",
@@ -111,7 +111,7 @@ async function run(fn) {
     assert.equal(exit[0], 0);
     const quitMs = elapsed() - quit;
     for (const { corePid } of events.filter((v) => v.corePid)) {
-      assert.throws(() => process.kill(corePid, 0), { code: "ESRCH" });
+      assert.equal(spawnSync("/bin/ps", ["-p", String(corePid)]).status, 1);
     }
     assert.equal(box.posts(), 0);
     return { result, quitMs, events };
@@ -183,14 +183,16 @@ if (suite === "chaos") {
       reaped: true,
     });
   }
-  const chaos = await run(async ({ send, until, events }) => {
-    const pid = events.find((v) => v.corePid).corePid;
+  const chaos = await run(async ({ send, until, events, hostPid }) => {
+    const {corePid:pid,ownership}=events.find((v)=>v.corePid);
+    assert.equal(ownership,"owned_spawned");
     const ping = await until((v) => v.rpc === "core.ping", "saturate");
     const cancel = await until((v) => v.rpc === "project.bot.cancelSession");
     await wait(350);
     const overload = events.filter((v) => v.reason === "Overloaded").length;
     await until((v) => v.line === "monitor started", "monitor");
     // The child is ours. Hold a known invalid card write in flight without racing its reply.
+    assert.equal(Number(execFileSync('/bin/ps',['-p',String(pid),'-o','ppid='])),hostPid);
     process.kill(pid, "SIGSTOP");
     try {
       await until((v) => v.line === "queued stale write", "hold-write");

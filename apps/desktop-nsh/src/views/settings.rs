@@ -113,7 +113,12 @@ pub(super) fn settings(s: Session) -> View {
     let group = signal(0);
     let menu = signal(false);
     let trigger = element_ref();
-    let mut segmented = row().p_1().bg(WASH).rounded(px(12.));
+    let mut segmented = row()
+        .role(AccessibilityRole::Group)
+        .label("按引擎来源筛选")
+        .p_1()
+        .bg(WASH)
+        .rounded(px(12.));
     for (i, t) in ["全部", "内置", "外部"].into_iter().enumerate() {
         segmented = segmented.child(
             button(t, move || {

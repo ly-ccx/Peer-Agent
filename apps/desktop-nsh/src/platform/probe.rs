@@ -20,6 +20,26 @@ pub fn test(w: &NSWindow, view: &NSView, cmd: &str) {
     };
     let missing = NSRange::new(isize::MAX as usize, 0);
     match cmd {
+        _ if cmd.starts_with("preedit ") => {
+            w.makeFirstResponder(Some(&e));
+            let value = &cmd["preedit ".len()..];
+            let selection = NSRange::new(value.encode_utf16().count(), 0);
+            // SAFETY: public NSTextInputClient methods, on the main thread.
+            unsafe {
+                let _: () = msg_send![&*e,setMarkedText:&*NSString::from_str(value),selectedRange:selection,replacementRange:missing];
+            }
+        }
+        _ if cmd.starts_with("replace ") => unsafe {
+            let range = NSRange::new(0, e.string().len_utf16());
+            let _: () = msg_send![&*e,insertText:&*NSString::from_str(&cmd["replace ".len()..]),replacementRange:range];
+        },
+        "erase" => unsafe {
+            let _: () = msg_send![&*e,deleteBackward:None::<&nsh_platform_macos::objc2::runtime::AnyObject>];
+        },
+        _ if cmd.starts_with("insert ") => unsafe {
+            w.makeFirstResponder(Some(&e));
+            let _: () = msg_send![&*e,insertText:&*NSString::from_str(&cmd["insert ".len()..]),replacementRange:missing];
+        },
         "mark" => {
             w.makeFirstResponder(Some(&e));
             // NSTextView implements NSTextInputClient. No IME or keyboard is activated.
@@ -45,7 +65,7 @@ pub fn test(w: &NSWindow, view: &NSView, cmd: &str) {
     }
     println!(
         "{}",
-        json!({"ime":cmd,"marked":e.hasMarkedText(),"text":e.string().to_string(),"focusRing":e.focusRingType().0})
+        json!({"ime":cmd,"utf16":e.string().len_utf16(),"cursor":e.selectedRange().location,"marked":e.hasMarkedText(),"text":e.string().to_string(),"focusRing":e.focusRingType().0})
     );
 }
 pub fn stats(view: &NSView) -> (usize, usize) {
@@ -60,7 +80,7 @@ pub fn stats(view: &NSView) -> (usize, usize) {
 }
 pub fn mounted(view: &NSView) -> bool {
     view.accessibilityLabel()
-        .is_some_and(|s| s.to_string() == "Peer Desktop")
+        .is_some_and(|s| matches!(s.to_string().as_str(), "Peer Desktop" | "给 Peer 发消息"))
         || view.subviews().iter().any(|v| mounted(&v))
 }
 pub fn neutral_focus(view: &NSView) {
@@ -78,7 +98,7 @@ pub fn key(w: &NSWindow, cmd: &str) {
     let (code, chars) = if cmd == "esc" {
         (53, "\x1b")
     } else {
-        (48, "\t")
+        (48, if cmd == "backtab" { "\x19" } else { "\t" })
     };
     let key = NSString::from_str(chars);
     let event=NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(NSEventType::KeyDown,NSPoint::ZERO,flags,NSProcessInfo::processInfo().systemUptime(),w.windowNumber(),None,&key,&key,false,code).unwrap();
@@ -105,4 +125,28 @@ pub fn local_navigation(view: &NSView) -> bool {
         return true;
     }
     view.subviews().iter().any(|v| local_navigation(&v))
+}
+
+pub fn audit(view: &NSView) {
+    fn collect(v: &NSView, labels: &mut Vec<serde_json::Value>, web: &mut usize) {
+        if let Some(c) = nsh_platform_macos::objc2::runtime::AnyClass::get(c"WKWebView")
+            && v.isKindOfClass(c)
+        {
+            *web += 1;
+        }
+        if let Some(label) = v.accessibilityLabel() {
+            labels.push(json!({"label":label.to_string(),"role":v.accessibilityRole().map(|r|r.to_string()),"element":v.isAccessibilityElement(),"focused":v.window().and_then(|w|w.firstResponder()).is_some_and(|r|std::ptr::eq::<NSResponder>(&*r,v.as_ref()))}));
+        }
+        for child in v.subviews().iter() {
+            collect(&child, labels, web)
+        }
+    }
+    let mut labels = vec![];
+    let mut web = 0;
+    collect(view, &mut labels, &mut web);
+    let w = view.window().unwrap();
+    println!(
+        "{}",
+        json!({"accessibility":labels,"webViews":web,"windowVisible":w.isVisible(),"windowFocused":w.isKeyWindow()})
+    );
 }

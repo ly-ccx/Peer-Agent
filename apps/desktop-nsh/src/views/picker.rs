@@ -26,29 +26,31 @@ fn name(s: Session, p: &V) -> String {
 }
 pub(super) fn toggle(s: Session) -> View {
     let c = s.composer;
-    button("执行引擎", move || c.picker.update(|v| *v = !*v))
-        .p_1()
-        .child(icon(peer_svg!("terminal"), 16., SOFT))
-        .child(
-            text(move || {
-                let selected = c.selected();
-                let runtime = selected.as_ref().map(|p| name(s, p)).unwrap_or_else(|| {
-                    if c.runtime.get().is_empty() {
-                        "跟随会话".into()
-                    } else {
-                        c.runtime.get()
-                    }
-                });
-                [runtime, c.model.get(), effort_name(&c.effort.get())]
-                    .into_iter()
-                    .filter(|a| !a.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("   ·   ")
-            })
-            .text_size(px(13.))
-            .text_color(INK),
-        )
-        .child(icon(peer_svg!("chevronDown"), 13., SOFT))
+    button("选择执行引擎、模型与思考强度", move || {
+        c.picker.update(|v| *v = !*v)
+    })
+    .p_1()
+    .child(icon(peer_svg!("terminal"), 16., SOFT))
+    .child(
+        text(move || {
+            let selected = c.selected();
+            let runtime = selected.as_ref().map(|p| name(s, p)).unwrap_or_else(|| {
+                if c.runtime.get().is_empty() {
+                    "跟随会话".into()
+                } else {
+                    c.runtime.get()
+                }
+            });
+            [runtime, c.model.get(), effort_name(&c.effort.get())]
+                .into_iter()
+                .filter(|a| !a.is_empty())
+                .collect::<Vec<_>>()
+                .join("   ·   ")
+        })
+        .text_size(px(13.))
+        .text_color(INK),
+    )
+    .child(icon(peer_svg!("chevronDown"), 13., SOFT))
 }
 pub(super) fn panel(s: Session) -> impl IntoElement {
     let c = s.composer;
@@ -177,7 +179,7 @@ pub(super) fn files(s: Session) -> impl IntoElement {
     })
 }
 pub(super) fn pick(s: Session) {
-    if !std::env::args().any(|a| a == "--interactive") {
+    if !crate::core_rpc::interactive() {
         return;
     }
     let epoch = s.timeline.epoch.get_untracked();

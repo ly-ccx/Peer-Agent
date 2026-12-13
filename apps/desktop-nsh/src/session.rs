@@ -5,12 +5,16 @@ use std::sync::Mutex;
 static CORE: Mutex<Option<Core>> = Mutex::new(None);
 // Per-generation host configuration is independent of view mounting. Never
 // include a user operation in this list of repeatable bootstrap requests.
-pub(crate) fn bootstrap() -> Vec<(&'static str, V)> {
+pub(crate) fn bootstrap(attached: bool) -> Vec<(&'static str, V)> {
     let mut calls = vec![("runtime.manifests.list", json!({}))];
     if std::env::var("PEER_CORE_DAEMON").as_deref() == Ok("1") {
         calls.push(("routine.list", json!({})));
     }
-    calls.push(("project.bot.hostConfigure", json!({"enabled":true})));
+    if attached {
+        calls.push(("project.bot.list", json!({})));
+    } else {
+        calls.push(("project.bot.hostConfigure", json!({"enabled":true})));
+    }
     calls
 }
 
@@ -69,6 +73,7 @@ pub struct Session {
     pub lab_list: ElementRef,
     pub panel: Signal<bool>,
     pub dark: Signal<bool>,
+    pub shared: Signal<bool>,
     pub ready: Signal<bool>,
     pub stress: Signal<bool>,
     pub target: Signal<String>,
@@ -101,6 +106,7 @@ impl Session {
             lab_list: element_ref(),
             panel: signal(false),
             dark: signal(crate::companion_store::get(|st| st.theme == "obsidian")),
+            shared: signal(false),
             ready: signal(false),
             stress: signal(false),
             target: signal(String::new()),
@@ -292,6 +298,7 @@ impl Session {
             return;
         }
         match method {
+            "core.initialize" => self.shared.set(r["attached"] == true),
             "disconnected" => {
                 self.ready.set(false);
                 self.timeline.loading.set(false);
@@ -340,7 +347,9 @@ impl Session {
                     self.check_pending()
                 }
             }
-            "project.bot.hostConfigure" => call("project.bot.list", json!({})),
+            "project.bot.hostConfigure" | "project.bot.ensureGlobal" => {
+                call("project.bot.list", json!({}))
+            }
             "project.bot.list" => {
                 let mut bots: Vec<_> = rows(&r["items"])
                     .into_iter()
@@ -351,6 +360,11 @@ impl Session {
                         p
                     })
                     .collect();
+                if bots.is_empty() && !crate::core_rpc::mock_mode() && !self.shared.get_untracked()
+                {
+                    call("project.bot.ensureGlobal", json!({}));
+                    return;
+                }
                 bots.sort_by_key(|b| b["kind"] != "global");
                 let saved = crate::companion_store::get(|st| st.last_active_bot_id.clone());
                 if let Some(p) = bots

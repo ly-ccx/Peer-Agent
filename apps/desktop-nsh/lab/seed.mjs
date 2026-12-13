@@ -2,7 +2,13 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
 
-export async function seed({ launch, root }, binary, prepare) {
+import { setTimeout as wait } from 'node:timers/promises';
+export async function seed(
+  { launch, root },
+  binary,
+  prepare,
+  populated = false,
+) {
   const child = launch(binary, ['core', '--stdio']);
   const done = once(child, 'exit');
   const lines = createInterface({ input: child.stdout })[
@@ -62,6 +68,7 @@ export async function seed({ launch, root }, binary, prepare) {
       });
     }
     if (prepare) return await prepare(call, profiles[1], profiles);
+    if (populated) await historyTurns(call, profiles);
     for (const [title, goal, doneMeans] of [
       [
         '原生对话体验',
@@ -79,9 +86,48 @@ export async function seed({ launch, root }, binary, prepare) {
         operationId: crypto.randomUUID(),
         brief: { title, goal, doneMeans },
       });
+    return profiles;
   } finally {
     if (child.exitCode === null) await call('core.shutdown');
     child.stdin.end();
     assert.equal((await done)[0], 0);
+  }
+}
+
+export async function historyTurns(call, profiles) {
+  for (const p of profiles) {
+    const scope = {
+      workspaceId: p.workspaceId,
+      conversationId: p.agentConversationId,
+    };
+    for (let i = 1; i <= 13; i++) {
+      const inputId = crypto.randomUUID();
+      await call('project.bot.submitInput', {
+        ...scope,
+        inputId,
+        surface: 'desktop',
+        text: '历史验收第 ' + i + ' 轮，请检查索引更新。',
+      });
+      let complete = false;
+      for (let n = 0; n < 250; n++) {
+        await wait(30);
+        const page = await call('project.bot.readConversation', {
+          ...scope,
+          latest: true,
+          limit: 3,
+        });
+        if (
+          page.messages.some(
+            (m) =>
+              m.replyTo?.includes('input-' + inputId) &&
+              m.kind === 'agent_reply',
+          )
+        ) {
+          complete = true;
+          break;
+        }
+      }
+      assert(complete);
+    }
   }
 }

@@ -50,7 +50,7 @@ pub fn root() -> nsh_core::element::Root {
     if !std::env::args().any(|arg| arg == "--no-web") {
         policy["webview"] = serde_json::json!({"hosts":[]});
     }
-    if std::env::args().any(|a| a == "--interactive") {
+    if crate::core_rpc::interactive() {
         policy["picker"] = V::Bool(true)
     }
     if !cfg!(target_os = "macos") {
@@ -150,7 +150,9 @@ fn dispatch(s: Session, w: Wake) {
                     println!(
                         "{}",
                         serde_json::json!({
-                            "snapshot":s.bot_id(),"messageId":message_id,"offsetPt":pos.map(|p|p.offset.0),
+                            "snapshot":s.bot_id(),"shared":s.shared.get_untracked(),
+                            "directory":s.bots.with_untracked(|items|items.iter().map(|p|p["workspaceId"].clone()).collect::<Vec<_>>()),
+                            "messageIds":s.messages.with_untracked(|ms|ms.iter().map(|m|m["id"].clone()).collect::<Vec<_>>()),"messageId":message_id,"offsetPt":pos.map(|p|p.offset.0),
                             "draft":s.draft.get_untracked(),"files":c.files.get_untracked(),
                             "fresh":s.timeline.fresh.get_untracked(),"pinned":s.timeline.anchor.with_untracked(|a|a.pinned_to_bottom),
                             "waiting":s.waiting.get_untracked(),"dark":s.dark.get_untracked(),
@@ -472,7 +474,17 @@ fn sidebar(s: Session) -> View {
             row()
                 .p_2()
                 .child(view().size(px(7.)).rounded_full().bg(rgb(0x659c7c)))
-                .child(label("本机 Core", 13., SOFT))
+                .child(
+                    text(move || {
+                        if s.shared.get() {
+                            "本机 Core（共享）"
+                        } else {
+                            "本机 Core"
+                        }
+                    })
+                    .text_size(px(13.))
+                    .text_color(SOFT),
+                )
                 .child(view().flex_1())
                 .child(
                     button("切换主题", move || theme(s))
@@ -677,6 +689,7 @@ fn composer(s: Session) -> View {
         .child(picker::files(s))
         .child(
             input()
+                .label("给 Peer 发消息")
                 .element_ref(&s.review.editor)
                 .focus_within(keyboard_ring)
                 .multiline(true)

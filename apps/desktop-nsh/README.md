@@ -1,6 +1,6 @@
 # Peer NSH · 隔离桌面实验
 
-仅供实验分支。Rust 宿主使用 NSH 0.9.0 原生视图和既有 Peer Core RPC。主工作区、生产代码和协议不参与修改。Node 仅用于临时数据、回环 SSE 和测量。无启动器时请勿直接运行真包。
+仅供实验分支。Rust 宿主使用 NSH 0.9.0 原生视图和既有 Peer Core RPC。主工作区、生产代码和协议不参与修改。Node 仅用于临时数据、回环 SSE 和测量。macOS 内测包正常启动会连接本机数据。自动验收必须通过隔离启动器。
 
 ## 构建与三端冒烟
 
@@ -18,7 +18,7 @@ cargo build --release --locked
 
 ## macOS 真包离屏复验
 
-需 Node 25、Python 3、Git、sandbox-exec、codesign 和 Round 27 包的临时副本。设置 CORE 指向临时 peer-native、ELECTRON_APP 指向临时签名应用、O 指向空输出目录。先将这三个变量导出为绝对路径。保留宿主原始 HOME 用于沙箱拒绝列表。若外围也运行在临时 HOME，先导出 NSH_DENY_HOME 指向原始 HOME。驱动会为每个样本另建临时 HOME、数据目录、工作区和回环端口。
+需 Node 25、Python 3、Git、sandbox-exec、codesign 和 Round 28 包的临时副本。设置 CORE 指向临时 peer-native、ELECTRON_APP 指向临时签名应用、O 指向空输出目录。先将这三个变量导出为绝对路径。保留宿主原始 HOME 用于沙箱拒绝列表。若外围也运行在临时 HOME，先导出 NSH_DENY_HOME 指向原始 HOME。驱动会为每个样本另建临时 HOME、数据目录、工作区和回环端口。
 
 ```sh
 set -eu
@@ -26,8 +26,8 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 export CARGO_TARGET_DIR="$T/build" PEER_NATIVE="$CORE"
 mkdir -p "$O"
-./package.sh
-export UI="$CARGO_TARGET_DIR/Peer NSH.app/Contents/MacOS/peer-nsh"
+PYTHON=python3.14 ./package.sh "$T/beta"
+export UI="$T/beta/Peer Companion.app/Contents/MacOS/peer-nsh"
 export F="$T/fixture/debug/nsh-lab-seed"
 CARGO_TARGET_DIR="$T/fixture" cargo build --manifest-path lab/fixture/Cargo.toml
 node lab/demo.mjs "$UI" "$CORE" "$T/legacy"
@@ -78,7 +78,7 @@ python3 lab/contrast.py "$O" --stage1
 - 正常对话只读真实历史。10K 压测与离线展示面需要 `--lab`，要同时启用真实隔离 Core 还需 `--real-core`。S1 驱动仅在测试已落库但回执丢失时额外启用 `--lose-receipt`。
 - 使用 Core 的 workspaceId 作为 Bot 键。草稿、滚动位置、主题、窗口尺寸、引擎偏好及未决操作只写入 `$PEER_DATA_HOME/nsh-companion-state.v1.json`。手动提交前写入操作标识，Core 以 inputId 标识输入。恢复只核对 Core 投影，绝不重发。未确认的卡片操作需核对最新卡片。
 - 选择器读取真实实例探测结果，按请求传入 runtimeOverride。已锁定的会话仍由 Core 拒绝不兼容的切换。图片、UTF-8 文本均需本地可读，总计不超过 32 MiB，单份文本不超过 512 KiB。隐藏验收通过本地样本命令挂载文件，不弹出系统面板。
-- 使用同仓 Desktop 的官方执行引擎 SVG，来源见 `../desktop/renderer/src/assets/runtime-icons/SOURCES.md`。未安装的引擎不会伪造模型选项。外部引擎授权、长期规则、发行签名及系统输入法矩阵仍需独立验证。
+- 使用同仓 Desktop 的官方执行引擎 SVG，来源见 `../desktop/renderer/src/assets/runtime-icons/SOURCES.md`。未安装的引擎不会伪造模型选项。外部引擎授权、长期规则及系统级输入法候选窗仍需独立验证。
 
 ## S1.2 隐藏伴侣验收
 
@@ -93,3 +93,21 @@ python3 lab/contrast.py "$O" --stage2
 - 「设置」从 Core 列出本机实例。更多菜单可以保存发现的实例、启停外部实例、调整空闲释放时间和设置已准入的默认实例。写入使用 expectedRevision 并重新查询，已有对话绑定仍由 Core 判定。
 - 「工作现场」按 Bot 查询任务及事件。Round 28 的 diff.json 含文件统计，同一运行的报告若含完整 diff 或 patch 围栏，可在「改动」查看统一补丁。验收工具从隔离工作树真实提交生成报告补丁，宿主仅使用 Core 返回的产物。
 - 拍板草稿随输入按 Bot、事项、门和版本写入既有伴侣状态文件。Round 28 只接受每题 optionId 或 text。允许自由回复的题可以多选，按选项原文、独立回复、附在最后一道可回复题的全局说明组成 text。超出 2048 字节时保稿并提示精简。第二个本机客户端会验证不支持的字段、并发冲突及正常提交后的 lastGate。
+
+## S1.3 macOS 内测包
+
+在 arm64 macOS 上从临时目录中的签名副本打包。PEER_NATIVE 指向临时 peer-native，同目录应有 peer-credential-helper。O 是独立证据目录。使用 Python 3.11+、Developer ID Application 签名和时间戳，不做公证。目标路径须不存在。脚本在同一卷内暂存，核验清单和只读 DMG 后独占改名，拒绝覆盖现有交付。
+
+正常双击使用 macOS 前台窗口。数据根依次取 PEER_DATA_HOME、PEER_AGENT_HOME 和 HOME 下的 .peer-agent。启动先检查本地描述符与内核返回的对端身份，握手成功后才请求目录。共享连接不配置宿主、不关闭 daemon。自启进程以 shutdownIfLast 请求 Core 判断是否还有其他客户端，最多等待三秒，绝不强杀 daemon。其他客户端随后按自身生命周期退出。状态文件沿用 S1.1 的专用文件名。
+
+复用上方 UI、CORE、ELECTRON_APP、F、O，并将 ELECTRON_DMG 设为临时 Round 28 镜像。先完成 Stage 0 截图。驱动保留隐藏窗口、最小 PATH、临时 HOME 和回环模型限制。双端测量通过临时 Electron 副本的回环 inspector 调用已有 preload 接口。只在隔离环境使用该驱动。
+
+```sh
+node lab/s3-coexist.mjs
+node lab/s3-input.mjs
+python3 lab/contrast.py "$O" --stage3
+node lab/s3-residency.mjs
+node lab/s3-bench.mjs
+```
+
+输入矩阵在真实 NSTextView 上投递 NSTextInputClient 方法和本窗口事件。无障碍检查使用 AppKit 角色、标签和第一响应者。两项均不接管系统输入法或 VoiceOver。驻留观测单列新出现的系统 WebKit 进程，不将其全部计入应用。三轮性能对照在相同数据快照上分别启动空会话和历史会话。RSS 汇总包含共享页，CPU 使用静置后十秒的累计进程时间差。

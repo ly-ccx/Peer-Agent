@@ -4,7 +4,7 @@ exclude = [".upstream"]
 
 [package]
 name = "peer-nsh"
-version = "0.1.0"
+version = "0.1.0-rc.55-beta.1"
 edition = "2024"
 rust-version = "1.97"
 publish = false
@@ -20,6 +20,7 @@ base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 nsh-platform-macos = { version = "=0.9.0", default-features = false, features = ["svg", "highlight"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep", "NSVisualEffectView", "NSGraphicsContext"] }
 block2 = "0.6"

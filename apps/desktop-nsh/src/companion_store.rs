@@ -72,19 +72,11 @@ fn path() -> Option<PathBuf> {
     if crate::core_rpc::mock_mode() {
         return None;
     }
-    // Same isolated launcher contract as the RPC transport, even before connect.
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let data = PathBuf::from(std::env::var_os("PEER_DATA_HOME")?);
-    #[cfg(unix)]
-    let scratch = Path::new("/tmp").to_owned();
-    #[cfg(windows)]
-    let scratch = std::env::temp_dir();
-    (home.parent() == Some(&scratch)
-        && home.file_name()?.to_str()?.starts_with("peer-nsh-")
-        && data == home.join("data")
-        && !home.is_symlink()
-        && !data.is_symlink())
-    .then(|| data.join("nsh-companion-state.v1.json"))
+    Some(
+        crate::core_rpc::data_home()
+            .ok()?
+            .join("nsh-companion-state.v1.json"),
+    )
 }
 fn read(path: &Path) -> Store {
     if path.is_symlink() {

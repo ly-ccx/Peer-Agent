@@ -47,7 +47,7 @@ fn capture(view: &NSView, name: &str) {
     );
 }
 pub fn run() {
-    let visible = env::args().any(|s| s == "--interactive");
+    let visible = crate::core_rpc::interactive();
 
     let origin = Instant::now();
     let phase = |name: &str| {
@@ -62,7 +62,7 @@ pub fn run() {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(if visible {
-        NSApplicationActivationPolicy::Accessory
+        NSApplicationActivationPolicy::Regular
     } else {
         NSApplicationActivationPolicy::Prohibited
     });
@@ -115,10 +115,15 @@ pub fn run() {
     );
     glass.addSubview(&view);
     phase("surfaceCreated");
+    if !visible {
+        assert!(!window.isVisible() && !window.isKeyWindow() && !app.isActive());
+    }
+    crate::session::start();
     surface.load(platform::App::Rust(ui::root()));
     phase("surfaceLoaded");
     if visible {
-        window.orderBack(None)
+        window.center();
+        window.makeKeyAndOrderFront(None)
     }
     let (tx, rx) = mpsc::channel();
     if !visible && !crate::core_rpc::smoke() {
@@ -166,6 +171,14 @@ pub fn run() {
                     unsafe { NSDefaultRunLoopMode },
                     true,
                 ) {
+                    if event.r#type() == NSEventType::KeyDown
+                        && event
+                            .modifierFlags()
+                            .contains(NSEventModifierFlags::Command)
+                        && matches!(event.keyCode(), 12 | 13)
+                    {
+                        return true;
+                    }
                     app.sendEvent(&event)
                 }
                 app.updateWindows();
@@ -212,6 +225,14 @@ pub fn run() {
                         );
                     }
                     "tab" | "backtab" | "esc" => probe::key(&window, &command),
+                    "audit" => probe::audit(&view),
+                    "erase" => probe::test(&window, &view, &command),
+                    _ if command.starts_with("replace ")
+                        || command.starts_with("insert ")
+                        || command.starts_with("preedit ") =>
+                    {
+                        probe::test(&window, &view, &command)
+                    }
                     "stats" => println!(
                         "{}",
                         json!({"nodes":probe::stats(&view).0,"windowVisible":window.isVisible(),"windowFocused":window.isKeyWindow()})

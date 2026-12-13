@@ -21,18 +21,33 @@ const hidden = (row) => {
   assert.equal(row.windowVisible, false);
   assert.equal(row.windowFocused, false);
 };
-export async function app(box, fn, lose = false) {
+export async function app(
+  box,
+  fn,
+  lose = false,
+  { shared = false, web = false, retained = false } = {},
+) {
+  const startTime = performance.now();
   const child = box.launch(
     UI,
-    lose ? ['--lab', '--real-core', '--lose-receipt'] : [],
-    { PEER_NATIVE: CORE, PEER_CORE_DAEMON: '1' },
+    lose
+      ? ['--lab', '--real-core', '--lose-receipt']
+      : web
+        ? ['--lab', '--real-core']
+        : [],
+    {
+      ...(UI.includes('.app/Contents/') ? {} : { PEER_NATIVE: CORE }),
+      PEER_CORE_DAEMON: '1',
+    },
   );
-  child.stderr.pipe(process.stderr);
+  child.stderr?.pipe(process.stderr);
   const done = once(child, 'exit'),
     events = [];
   createInterface({ input: child.stdout }).on('line', (line) => {
     if (process.env.DEBUG) console.log(line);
-    if (line.startsWith('{')) events.push(JSON.parse(line));
+    const entry = line.startsWith('{') ? JSON.parse(line) : { line };
+    if (entry.ready) entry.readyMs = performance.now() - startTime;
+    events.push(entry);
   });
   const send = (cmd) => child.stdin.write(cmd + '\n');
   async function until(test, cmd, start = cmd ? events.length : 0) {
@@ -59,13 +74,17 @@ export async function app(box, fn, lose = false) {
     copyFileSync(box.root + '/shot-' + name + '.png', O + '/' + name + '.png');
     metrics.shots.push(capture);
   };
+  let stop;
   try {
     hidden(await until((e) => e.ready));
     await until((e) => e.probes > 0);
     await wait(200);
-    await fn({ send, until, events, shot, state });
+    const lease = events.find((e) => e.corePid);
+    assert.equal(lease.ownership, shared ? 'attached_shared' : 'owned_spawned');
+    await fn({ send, until, events, shot, state, pid: child.pid });
     hidden(await until((e) => e.windowVisible === false, 'stats'));
   } finally {
+    stop = performance.now();
     if (child.exitCode === null && !child.signalCode) child.stdin.end('quit\n');
     assert.deepEqual(await done, [0, null]);
   }
@@ -75,7 +94,11 @@ export async function app(box, fn, lose = false) {
         .trim()
         .split(/\s+/)
         .includes(String(e.corePid)),
-      false,
+      shared || retained,
     );
   }
+  return {
+    readyMs: events.find((e) => e.ready).readyMs,
+    exitMs: performance.now() - stop,
+  };
 }

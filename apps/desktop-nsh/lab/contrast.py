@@ -201,3 +201,29 @@ if sys.argv[2:] == ["--stage2"]:
                 shots[page].update(diffTokens=syntax, minDiffRatio=minimum)
         result[theme]["s2"] = shots
     (root / "s2-contrast.json").write_text(json.dumps(result, indent=2) + "\n")
+
+if sys.argv[2:] == ["--stage3"]:
+    audit = root / "s3-a11y-audit.json"
+    evidence = json.loads(audit.read_text())
+    evidence["contrast"] = {}
+    for theme, ink, soft, paper, wash in [
+        ("paper", "282825", "62625f", "ffffff", "f3f3f0"),
+        ("obsidian", "f2f1ee", "aaa9a5", "222224", "303033"),
+    ]:
+        im, profile = load(f"s3-{theme}-companion-beta", prefix="")
+        colors = region(im, (540, 60, 2500, 1670))
+        surfaces = [sample(colors, fill, 3000) for fill in (paper, wash)]
+        backgrounds = [lum(bytes.fromhex(row["sample"])) for row in surfaces]
+        focus, _ = load(f"s3-{theme}-focus", prefix="")
+        overlay = region(focus, (460, 210, 2100, 1510))
+        blue = sum(n for (r, g, b), n in overlay.items()
+                   if b - r > 48 and b - g > 24 and b > 130)
+        assert blue == 0, (theme, blue)
+        evidence["contrast"][theme] = dict(
+            profile=profile, surfaces=surfaces,
+            body=sample(colors, ink, 30, 4, backgrounds),
+            secondary=sample(colors, soft, 10, 4, backgrounds),
+            blueFocusPixels=blue,
+            focusCapture="s3-" + theme + "-focus.png",
+        )
+    audit.write_text(json.dumps(evidence, indent=2, ensure_ascii=False) + "\n")

@@ -282,6 +282,8 @@ pub(super) fn usage(s: Session) -> View {
         })
         .child(
             sheet()
+                .role(AccessibilityRole::Group)
+                .label("额度与用量")
                 .overflow_hidden()
                 .flex_row()
                 .w(px(830.))

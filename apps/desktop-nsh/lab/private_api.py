@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-binary = Path("target/release/peer-nsh")
+binary = Path(sys.argv[2] if len(sys.argv)>2 else "target/release/peer-nsh")
 root = Path(sys.argv[1])
 raw = binary.read_bytes()
 # strings also emits arbitrary printable runs in non-string binary data.

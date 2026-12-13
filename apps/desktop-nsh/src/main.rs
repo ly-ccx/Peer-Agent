@@ -15,6 +15,10 @@ fn main() {
     if std::env::args().any(|v| v == "--mock-core") {
         return core_rpc::mock();
     }
+    if std::env::args().any(|a| a == "--lab") && !core_rpc::mock_mode() && !core_rpc::isolated() {
+        eprintln!("Real Core lab mode requires a disposable home.");
+        return;
+    }
     #[cfg(not(target_os = "macos"))]
     if std::env::args().any(|arg| arg == "--lab") {
         std::thread::spawn(|| {
@@ -30,10 +34,15 @@ fn main() {
             }
         });
     }
+    #[cfg(not(target_os = "macos"))]
     session::start();
     platform::run();
     session::stop();
-    println!("Core reaped");
+    if core_rpc::mock_mode() {
+        println!("Core reaped");
+    } else {
+        println!("Core disconnected");
+    }
     #[cfg(target_os = "linux")]
     if core_rpc::smoke() {
         println!("NSH GTK loop returned, Core reaped");

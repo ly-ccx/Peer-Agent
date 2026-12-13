@@ -213,9 +213,7 @@ impl Session {
         for uri in uris {
             if let Some(path) = uri.strip_prefix("file://") {
                 let home = std::env::var("HOME").unwrap_or_default();
-                if std::env::args().any(|a| a == "--interactive")
-                    || path == format!("{home}/studio/sample.png")
-                {
+                if crate::core_rpc::interactive() || path == format!("{home}/studio/sample.png") {
                     self.add_file(path.to_owned())
                 }
             }

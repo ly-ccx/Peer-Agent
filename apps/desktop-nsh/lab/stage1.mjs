@@ -1,6 +1,6 @@
 // Round-trip the isolated Core, never the owner's daemon or a live model.
 import { isolated } from './isolate.mjs';
-import { seed } from './seed.mjs';
+import { seed, historyTurns } from './seed.mjs';
 import { once } from 'node:events';
 import { app, metrics, saved } from './companion.mjs';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -15,41 +15,7 @@ const queue = (box, id) => {
 };
 async function history(box) {
   await seed(box, CORE, async (call, _, profiles) => {
-    for (const p of profiles) {
-      const scope = {
-        workspaceId: p.workspaceId,
-        conversationId: p.agentConversationId,
-      };
-      for (let i = 1; i <= 13; i++) {
-        const inputId = crypto.randomUUID();
-        await call('project.bot.submitInput', {
-          ...scope,
-          inputId,
-          surface: 'desktop',
-          text: '历史验收第 ' + i + ' 轮，请检查索引更新。',
-        });
-        let complete = false;
-        for (let n = 0; n < 250; n++) {
-          await wait(30);
-          const page = await call('project.bot.readConversation', {
-            ...scope,
-            latest: true,
-            limit: 3,
-          });
-          if (
-            page.messages.some(
-              (m) =>
-                m.replyTo?.includes('input-' + inputId) &&
-                m.kind === 'agent_reply',
-            )
-          ) {
-            complete = true;
-            break;
-          }
-        }
-        assert(complete);
-      }
-    }
+    await historyTurns(call, profiles);
   });
   const anchor = (s) => [s.messageId, s.offsetPt];
   let original;
@@ -167,13 +133,20 @@ async function chaos(box, committed) {
   const id = await seed(box, CORE, async (_, p) => p.workspaceId);
   await app(
     box,
-    async ({ until, send, events, state }) => {
-      const { corePid } = events.find((e) => e.generation === 1 && e.daemon);
+    async ({ until, send, events, state, pid }) => {
+      const { corePid } = events.find(
+        (e) =>
+          e.generation === 1 && e.daemon && e.ownership === 'owned_spawned',
+      );
       assert.equal(
         JSON.parse(readFileSync(box.data + '/core-daemon.json')).pid,
         corePid,
       );
       send('draft 离线核对');
+      assert.equal(
+        Number(execFileSync('/bin/ps', ['-p', String(corePid), '-o', 'ppid='])),
+        pid,
+      );
       if (!committed) process.kill(corePid, 'SIGSTOP');
       let operation;
       try {

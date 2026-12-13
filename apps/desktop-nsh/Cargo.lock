@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "peer-nsh"
-version = "0.1.0"
+version = "0.1.0-rc.55-beta.1"
 dependencies = [
  "async-channel",
  "base64",
@@ -2013,6 +2013,7 @@ dependencies = [
  "crossbeam-channel",
  "dispatch2",
  "getrandom",
+ "libc",
  "nsh-base",
  "nsh-core",
  "nsh-platform-linux",

@@ -18,7 +18,7 @@ for the objc2 family uses the standard MIT terms and project attribution from
 [upstream](https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md).
 The mac crate uses its Apache alternative. The syntax loader is first-party.
 Upstream NSH source archive hashes and local edits are in lab/prepare.py.
-The source lock SHA-256 is `7c953bea364a23456954a7d84ac7d9ced4332fa4e2fdd61e41a7411541518638`.
+The source lock SHA-256 is `4274e3f5ed69442bd7ec072e753c8c137f111afadf488e95e44f4d18d70136b8`.
 
 | Platform | System and distribution boundary |
 |---|---|
