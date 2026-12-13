@@ -43,7 +43,7 @@ import type { CiteTaskRequest } from './conversation/BotConversationComposer';
 import { BotDocumentPreview } from './conversation/BotDocumentPreview';
 import { BotResourceButton, ResourceWorkspaceOpenMirror, useResourceDetailsVisible, useResourceNavigationCollapsed, useResourceWorkspaceActions, useBotResourceOwner, type BotResourceOwner } from '../workbench/ResourceWorkspaceContext';
 import { BotAccessPolicyScope } from './BotAccessControl';
-import type { DrawerRoute } from './state/drawerState';
+import type { DrawerRoute, DrawerSettingsTab } from './state/drawerState';
 import { BotProfileDrawer } from './drawer/BotProfileDrawer';
 import type { BotInspect } from './drawer/agentProcess';
 import type { TaskConversationContext, TaskConversationRequest } from './state/taskConversationState';
@@ -194,6 +194,7 @@ export function BotListShell({
   const taskInspectorId = useId();
   const drawerTriggerRef = useRef<HTMLElement | null>(null);
   const drawerIdentityRef = useRef<HTMLButtonElement | null>(null);
+  const drawerSettingsRef = useRef<HTMLButtonElement | null>(null);
   const attachDrawerIdentity = useCallback((button: HTMLButtonElement | null) => {
     if (!button) return;
     // Global settings can detach and recreate the conversation header while its drawer is open.
@@ -201,6 +202,13 @@ export function BotListShell({
       drawerTriggerRef.current = button;
     }
     drawerIdentityRef.current = button;
+  }, []);
+  const attachDrawerSettings = useCallback((button: HTMLButtonElement | null) => {
+    if (!button) return;
+    if (drawerSettingsRef.current && drawerTriggerRef.current === drawerSettingsRef.current) {
+      drawerTriggerRef.current = button;
+    }
+    drawerSettingsRef.current = button;
   }, []);
   const [replyDetailsTarget, setReplyDetailsTarget] = useState<HTMLDivElement | null>(null);
   const [newConversationTarget, setNewConversationTarget] = useState<HTMLSpanElement | null>(null);
@@ -322,9 +330,26 @@ export function BotListShell({
     setBusTimelineReveal(current => current + 1);
   }
   const currentDrawerMemory = drawerLoadedFor === opened?.workspaceId ? drawerMemory : closeDrawer(drawerMemory);
-  const settingsOpen = currentDrawerMemory.open && !inspect
+  const settingsOpen = currentDrawerMemory.open && !inspect && !split
     && currentDrawerMemory.tab !== 'watch' && currentDrawerMemory.tab !== 'timeline';
   const detailsVisible = inspect && resourceDetailsVisible !== null ? resourceDetailsVisible : currentDrawerMemory.open;
+  function openBotSettingsDrawer(
+    tab: DrawerSettingsTab,
+    trigger?: HTMLElement | null,
+    options?: { readonly toggle?: boolean },
+  ) {
+    if (trigger) drawerTriggerRef.current = trigger;
+    if (options?.toggle && settingsOpen && detailsVisible) {
+      setInspect(null);
+      setDrawerMemory(closeDrawer);
+      return;
+    }
+    setInspect(null);
+    setSplit(null);
+    setSplitRun(false);
+    revealPrimary?.();
+    setDrawerMemory((current) => openDrawer(current, tab));
+  }
   const closeInspect = () => {
     if (!inspect?.evidence || !inspect.replyId) revealPrimary?.();
     setInspect(current => current?.evidence && current.replyId
@@ -1035,8 +1060,7 @@ export function BotListShell({
                     i18n={i18n}
                     onAdjustOnBot={() => {
                       openBotView(opened.workspaceId);
-                      setInspect(null);
-                      setDrawerMemory((current) => openDrawer(current, 'brain'));
+                      openBotSettingsDrawer('brain', undefined, { toggle: false });
                     }}
                   />
                   <button
@@ -1059,16 +1083,12 @@ export function BotListShell({
                 <>
                   <div className="bot-main-identification">
                     <button ref={attachDrawerIdentity} type="button" className="bot-main-identity" aria-label={i18n.t('projectAgent.list.profile')}
-                      title={i18n.t('projectAgent.list.profile')} aria-expanded={settingsOpen}
-                      onClick={event => {
-                        drawerTriggerRef.current = event.currentTarget;
-                        setInspect(null);
-                        setDrawerMemory(current => settingsOpen && detailsVisible
-                          ? closeDrawer(current) : openDrawer(current, 'general'));
-                      }}>
+                      title={i18n.t('projectAgent.list.profile')} aria-expanded={settingsOpen && detailsVisible}
+                      onClick={(event) => openBotSettingsDrawer('general', event.currentTarget, { toggle: true })}>
                       <BotAvatar {...headerRuntime} avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}
                         animate mood={openedAvatarMood} />
                       <span className="bot-main-title">{opened.profile.displayName}</span>
+                      <PeerIcon name="chevronRight" size={12} className="bot-main-identity-chevron" />
                     </button>
                     <HostLeasePill i18n={i18n} names={botNames} onOpenTimeline={openBusTimeline} />
                     {isGlobalBotProfile(opened.profile) ? <span ref={setNewConversationTarget} /> : null}
@@ -1078,16 +1098,28 @@ export function BotListShell({
                     botName={opened.profile.displayName}
                     capabilities={capabilities}
                     i18n={i18n}
-                    onOpenDrawerCapabilities={() => {
-                      setInspect(null);
-                      setDrawerMemory((current) => openDrawer(current, 'brain'));
-                    }}
+                    onOpenDrawerCapabilities={(trigger) => openBotSettingsDrawer('brain', trigger, { toggle: false })}
                     onOpenGlobalPlugins={onOpenCapabilities}
                   />
                 </>
               )}
               <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
-              {!matterTarget && !activeTaskSessionId && <BotResourceButton isZh={isZh} />}
+              {!matterTarget && !activeTaskSessionId && (
+                <>
+                  <BotResourceButton isZh={isZh} />
+                  <button
+                    ref={attachDrawerSettings}
+                    type="button"
+                    className={`bot-profile is-icon bot-drawer-settings-toggle${settingsOpen && detailsVisible ? ' is-active' : ''}`}
+                    aria-label={i18n.t('projectAgent.list.profile')}
+                    title={i18n.t('projectAgent.list.profile')}
+                    aria-expanded={settingsOpen && detailsVisible}
+                    onClick={(event) => openBotSettingsDrawer('general', event.currentTarget, { toggle: true })}
+                  >
+                    <PeerIcon name="settings" size={16} />
+                  </button>
+                </>
+              )}
             </header>
             {!matterTarget && !activeTaskSessionId && <ComputerUseEmergencyStop i18n={i18n}
               conversationId={opened.profile.agentConversationId ?? null} />}

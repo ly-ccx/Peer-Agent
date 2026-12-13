@@ -9,7 +9,7 @@
   position: absolute;
   inset-block: 0;
   inset-inline-end: 0;
-  z-index: 3;
+  z-index: 18;
   max-width: 100%;
   margin-block-end: min(156px, 22vh);
 }
