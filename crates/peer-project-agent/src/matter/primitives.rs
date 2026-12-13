@@ -3160,32 +3160,82 @@ impl MatterService {
         expected: u64,
         event: peer_store::matter::worktree_fences::Stop<'_>,
     ) -> Result<peer_store::matter::worktree_fences::Fence> {
-        self.store.write(scope,|tx|->Result<_>{
-            let fence=tx.transition_worker(k,expected,event)?;
-            let Some(id)=tx.session_owner(&k.session_id)? else {return Ok(fence)};
-            let mut doc=tx.get(&id)?;
-            let versions=current_versions(&doc);
-            let mut run=tx.run(&id,&k.session_id,k.follow_up_epoch)?;
-            let state=match (fence.disposition.as_str(),fence.fenced){
-                ("stopping",_)=>"stopping",
-                ("abandoned",true)=>"unknown",
-                _=>"cancelled",
+        self.store.write(scope, |tx| -> Result<_> {
+            let fence = tx.transition_worker(k, expected, event)?;
+            let Some(id) = tx.session_owner(&k.session_id)? else {
+                return Ok(fence);
             };
-            run["state"]=json!(state);
-            run["hostStatus"]=json!(if state=="unknown"{"awaiting_outcome"}else{state});
-            run["updatedAt"]=json!(now());
-            if !fence.fenced{
-                run["endedAt"]=run["updatedAt"].clone();
-                if doc["activeRunId"]==k.session_id || doc["activeRunId"]==k.run_id{
-                    doc.as_object_mut().ok_or_else(invalid)?.remove("activeRunId");
+            let mut doc = match tx.get(&id) {
+                Ok(doc) => doc,
+                Err(MatterStoreError::NotFound) => return Ok(fence),
+                Err(error) => return Err(error.into()),
+            };
+            let versions = current_versions(&doc);
+            let mut run = match tx.run(&id, &k.session_id, k.follow_up_epoch) {
+                Ok(run) => run,
+                Err(MatterStoreError::NotFound) => {
+                    if require_active(&doc).is_err() {
+                        return Ok(fence);
+                    }
+                    if !fence.fenced
+                        && (doc["activeRunId"] == k.session_id || doc["activeRunId"] == k.run_id)
+                    {
+                        doc.as_object_mut()
+                            .ok_or_else(invalid)?
+                            .remove("activeRunId");
+                        bump(&mut doc, true);
+                        tx.replace(&id, versions, &doc)?;
+                    }
+                    return Ok(fence);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let state = match (fence.disposition.as_str(), fence.fenced) {
+                ("stopping", _) => "stopping",
+                ("abandoned", true) => "unknown",
+                _ => "cancelled",
+            };
+            run["state"] = json!(state);
+            run["hostStatus"] = json!(if state == "unknown" {
+                "awaiting_outcome"
+            } else {
+                state
+            });
+            run["updatedAt"] = json!(now());
+            if !fence.fenced {
+                run["endedAt"] = run["updatedAt"].clone();
+                if doc["activeRunId"] == k.session_id || doc["activeRunId"] == k.run_id {
+                    doc.as_object_mut()
+                        .ok_or_else(invalid)?
+                        .remove("activeRunId");
                 }
             }
-            tx.link_run(&id,&k.session_id,k.follow_up_epoch,&run)?;
-            let op_id=format!("worker-control-{}",crate::sha256_json(&json!([k,fence.version])));
-            let op=Operation{scope,id:&op_id,actor:Actor::Host,memory_refs:&[]};
-            op.record(tx,&doc,"status_changed","",json!({"sessionId":k.session_id,"followUpEpoch":k.follow_up_epoch,"disposition":fence.disposition,"fenced":fence.fenced,"stopProofRef":fence.proof}))?;
-            bump(&mut doc,true);
-            tx.replace(&id,versions,&doc)?;
+            tx.link_run(&id, &k.session_id, k.follow_up_epoch, &run)?;
+            let op_id = format!(
+                "worker-control-{}",
+                crate::sha256_json(&json!([k, fence.version]))
+            );
+            let op = Operation {
+                scope,
+                id: &op_id,
+                actor: Actor::Host,
+                memory_refs: &[],
+            };
+            op.record(
+                tx,
+                &doc,
+                "status_changed",
+                "",
+                json!({
+                    "sessionId": k.session_id,
+                    "followUpEpoch": k.follow_up_epoch,
+                    "disposition": fence.disposition,
+                    "fenced": fence.fenced,
+                    "stopProofRef": fence.proof,
+                }),
+            )?;
+            bump(&mut doc, true);
+            tx.replace(&id, versions, &doc)?;
             Ok(fence)
         })
     }
