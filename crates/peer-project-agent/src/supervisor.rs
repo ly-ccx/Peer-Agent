@@ -3159,6 +3159,9 @@ impl SessionSupervisor {
         }
         let matter = crate::matter::MatterService::new(&self.data_home);
         let mut all_plans = self.list_workspace_plans(workspace_id);
+        for plan in &mut all_plans {
+            let _ = self.heal_orphaned_handoff_repair_locked(workspace_id, plan);
+        }
         all_plans.retain(|plan| {
             !matches!(
                 plan["delegationOrigin"]["phase"].as_str(),
@@ -5415,7 +5418,16 @@ impl SessionSupervisor {
             "changedFiles": self.session_changed_files(&plan),
             "resultAcceptance": plan["resultAcceptance"],
             "deliveryHandoff": crate::acceptance::build_handoff_fact(&plan, session_id)
-                .map(|fact|fact.handoff).unwrap_or_else(||plan["deliveryHandoff"].clone()),
+                .map(|mut fact| {
+                    if let Some((matter_id, _)) = crate::matter::bound_matter_ref(&plan)
+                        && !crate::matter::MatterService::new(&self.data_home)
+                            .is_matter_active(workspace_id, matter_id)
+                    {
+                        fact.disallow_repair();
+                    }
+                    fact.handoff
+                })
+                .unwrap_or_else(|| plan["deliveryHandoff"].clone()),
             "deliveryReview": plan["deliveryReview"],
             "worktreeCleanup": plan["worktreeCleanup"],
         }))
@@ -5949,6 +5961,10 @@ impl SessionSupervisor {
                         continue;
                     }
                     *plan = self.read_plan(plan_id)?;
+                }
+                if self.heal_orphaned_handoff_repair_locked(workspace_id, plan)? {
+                    recovered += 1;
+                    continue;
                 }
                 let event = &plan["delegationOrigin"]["terminalEvent"];
                 if event["kind"] == "session_ended" && event["workspaceId"] == workspace_id {

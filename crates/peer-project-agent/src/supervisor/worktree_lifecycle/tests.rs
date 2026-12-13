@@ -1649,3 +1649,301 @@ fn adr160_delivered_preview_preserves_head_and_protects_real_edits() {
         assert!(!path.exists());
     }
 }
+
+fn seed_matter_conflict_plan(
+    f: &Fixture,
+    matter_state: &str,
+    prior_run_state: &str,
+) -> (String, WorkSessionSummary, Value) {
+    let repo = f.workspace.path();
+    init(repo);
+    let (summary, mut plan) = f.spawn("worktree", None, None);
+    worker_commit(&plan);
+    fs::write(repo.join("file"), "target conflict").unwrap();
+    git(repo, &["add", "file"]);
+    commit(repo, "conflicting target commit");
+    reviewed(f, &mut plan);
+
+    let service = crate::matter::MatterService::new(&f.host.supervisor().data_home);
+    let opened = service
+        .create_user(
+            &f.scope,
+            &format!("create-matter-{}", uuid::Uuid::new_v4()),
+            serde_json::from_value(json!({
+                "title": "Conflict handoff matter",
+                "goal": "Test handoff repair against matter lifecycle",
+                "doneMeans": "Verified",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+    let brief_revision = opened.receipt["briefRevision"].as_u64().unwrap();
+
+    plan["delegationOrigin"]["matterId"] = json!(&matter_id);
+    plan["delegationOrigin"]["matterBriefRevision"] = json!(brief_revision);
+    plan["delegationOrigin"]["matterExecutionMode"] = json!("write");
+    plan["deliveryHandoff"] = json!({
+        "status": "stopped",
+        "stoppedReason": "merge_conflict",
+        "updatedAt": crate::now_iso_offset_ms(2),
+    });
+    let expected_tip = git(repo, &["rev-parse", "HEAD"]);
+    plan["deliveryBinding"]["expectedTargetTip"] = json!(expected_tip);
+    f.host.supervisor().save_plan_json(&plan).unwrap();
+
+    let store = peer_store::matter::MatterStore::new(&f.host.supervisor().data_home);
+    let prior_run = json!({
+        "sessionId": summary.session_id,
+        "followUpEpoch": 0,
+        "workspaceId": f.scope,
+        "planId": summary.plan_id,
+        "role": "worker",
+        "executionMode": "write",
+        "state": prior_run_state,
+        "hostStatus": if prior_run_state == "settled" { "accepted" } else { prior_run_state },
+        "git": { "isolation": "worktree" },
+        "briefRevision": brief_revision,
+    });
+    store
+        .write(
+            &f.scope,
+            |tx| -> peer_store::matter::MatterStoreResult<()> {
+                tx.link_run(&matter_id, &summary.session_id, 0, &prior_run)?;
+                let mut doc = tx.get(&matter_id)?;
+                let versions = peer_store::matter::MatterVersions {
+                    revision: doc["revision"].as_u64().unwrap_or_default(),
+                    brief_revision: doc["briefRevision"].as_u64(),
+                };
+                match matter_state {
+                    "delivered" => {
+                        doc["status"] = json!("delivered");
+                        doc["lifecycleState"] = json!("done");
+                        doc["revision"] = json!(versions.revision + 1);
+                        tx.replace(&matter_id, versions, &doc)?;
+                    }
+                    "cancelled" => {
+                        doc["status"] = json!("cancelled");
+                        doc["lifecycleState"] = json!("cancelled");
+                        doc["revision"] = json!(versions.revision + 1);
+                        tx.replace(&matter_id, versions, &doc)?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    (matter_id, summary, plan)
+}
+
+#[test]
+fn handoff_resolve_conflict_rejected_on_terminal_matter_without_mutating_plan_or_blocking_other_actions()
+ {
+    for terminal_state in ["delivered", "cancelled"] {
+        let f = Fixture::new();
+        let (matter_id, summary, original_plan) =
+            seed_matter_conflict_plan(&f, terminal_state, "settled");
+        let supervisor = f.host.supervisor();
+        let store = peer_store::matter::MatterStore::new(&supervisor.data_home);
+        let revision_before = store
+            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .unwrap()["revision"]
+            .as_u64()
+            .unwrap();
+
+        // Card projection and verification detail must not expose resolve_conflict_in_task
+        // on a terminal Matter, while preserving other handoff actions.
+        let cards =
+            crate::cards::project_workspace_cards(&supervisor.data_home, &f.scope, &[], &now_iso())
+                .unwrap();
+        let handoff_card = cards
+            .iter()
+            .find(|c| c["handoff"].is_object() && c["refs"]["sessionId"] == summary.session_id)
+            .expect("terminal matter still exposes non-repair handoff card");
+        let handoff_actions = handoff_card["handoff"]["actions"].as_array().unwrap();
+        assert!(
+            !handoff_actions.contains(&json!("resolve_conflict_in_task")),
+            "{terminal_state}: {handoff_card}"
+        );
+        assert!(handoff_actions.contains(&json!("handle_manually")));
+        assert!(handoff_actions.contains(&json!("mark_already_landed")));
+        assert!(
+            !handoff_card["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == "resolve_conflict_in_task")
+        );
+        let detail = supervisor
+            .read_verification_detail(&f.scope, &summary.session_id)
+            .unwrap();
+        assert!(
+            !detail["deliveryHandoff"]["actions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("resolve_conflict_in_task"))
+        );
+
+        // Server-side act_handoff_card must authoritatively reject ResolveConflictInTask
+        // before mutating GoalPlan or recording a new epoch.
+        let fact =
+            crate::acceptance::build_handoff_fact(&original_plan, &summary.session_id).unwrap();
+        let request: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
+            "workspaceId": f.scope,
+            "sessionId": summary.session_id,
+            "questionId": fact.question_id,
+            "cardId": format!("card:question:{}:{}", summary.session_id, fact.question_id),
+            "action": "resolve_conflict_in_task",
+            "operationId": "reject-terminal-repair",
+        }))
+        .unwrap();
+        let rejected = f.host.act_handoff_card(&request);
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert_eq!(rejected["handled"], false, "{rejected}");
+        assert_eq!(rejected["status"], "rejected", "{rejected}");
+        assert_eq!(rejected["reason"], "MATTER_NOT_ACTIVE", "{rejected}");
+
+        let after_reject = supervisor.read_plan(&summary.plan_id).unwrap();
+        assert_eq!(after_reject["status"], "completed");
+        assert_eq!(after_reject["delegationOrigin"]["phase"], "completed");
+        assert_eq!(
+            after_reject["delegationOrigin"]["followUpEpoch"]
+                .as_u64()
+                .unwrap_or(0),
+            0
+        );
+        assert!(after_reject["handoffRepair"].is_null());
+        assert!(after_reject["handoffOperations"]["reject-terminal-repair"].is_null());
+        let revision_after = store
+            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .unwrap()["revision"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(revision_after, revision_before);
+
+        // Other handoff actions on the terminal Matter must continue working normally.
+        let manual_req: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
+            "workspaceId": f.scope,
+            "sessionId": summary.session_id,
+            "questionId": fact.question_id,
+            "cardId": format!("card:question:{}:{}", summary.session_id, fact.question_id),
+            "action": "handle_manually",
+            "operationId": "manual-still-works",
+        }))
+        .unwrap();
+        let manual = f.host.act_handoff_card(&manual_req);
+        assert_eq!(manual["ok"], true, "{manual}");
+        assert_eq!(manual["status"], "deferred", "{manual}");
+    }
+}
+
+#[test]
+fn handoff_resolve_conflict_on_active_matter_registers_epoch_settles_prior_and_promotes() {
+    let f = Fixture::new();
+    // Seed an active Matter whose prior epoch 0 is still "running" in matter_runs and holds an active lease.
+    let (matter_id, summary, plan) = seed_matter_conflict_plan(&f, "active", "running");
+    let supervisor = f.host.supervisor();
+    let store = peer_store::matter::MatterStore::new(&supervisor.data_home);
+    let now_ms = crate::parse_iso_ms(&now_iso()).unwrap_or(1_765_000_000_000);
+    store
+        .acquire_worker_run_lease(&f.scope, &matter_id, &summary.session_id, 0, now_ms)
+        .unwrap();
+
+    // Card projection on an active Matter must include resolve_conflict_in_task.
+    let cards =
+        crate::cards::project_workspace_cards(&supervisor.data_home, &f.scope, &[], &now_iso())
+            .unwrap();
+    let handoff_card = cards
+        .iter()
+        .find(|c| c["handoff"].is_object() && c["refs"]["sessionId"] == summary.session_id)
+        .expect("active matter conflict card");
+    assert!(
+        handoff_card["handoff"]["actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("resolve_conflict_in_task"))
+    );
+
+    let fact = crate::acceptance::build_handoff_fact(&plan, &summary.session_id).unwrap();
+    let request: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
+        "workspaceId": f.scope,
+        "sessionId": summary.session_id,
+        "questionId": fact.question_id,
+        "cardId": format!("card:question:{}:{}", summary.session_id, fact.question_id),
+        "action": "resolve_conflict_in_task",
+        "operationId": "active-repair-op",
+    }))
+    .unwrap();
+    let receipt = f.host.act_handoff_card(&request);
+    assert_eq!(receipt["ok"], true, "{receipt}");
+    assert_eq!(receipt["status"], "repairing", "{receipt}");
+    assert_eq!(receipt["promoted"], true, "{receipt}");
+
+    let updated = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(updated["status"], "executing");
+    assert_eq!(updated["delegationOrigin"]["followUpEpoch"], 1);
+    assert_eq!(updated["delegationOrigin"]["phase"], "running");
+    assert!(SessionSupervisor::is_handoff_repair_epoch(&updated));
+
+    // Matter store must have atomically settled epoch 0, released its lease, linked epoch 1, and updated activeRunId.
+    let matter_service = crate::matter::MatterService::new(&supervisor.data_home);
+    assert!(matter_service.execution_admitted(&f.scope, &updated));
+    store
+        .read(&f.scope, |r| -> peer_store::matter::MatterStoreResult<()> {
+            let r = r.unwrap();
+            let prior = r.run(&matter_id, &summary.session_id, 0)?;
+            assert_eq!(
+                prior["state"], "settled",
+                "prior epoch must be settled: {prior}"
+            );
+            assert!(prior["endedAt"].is_string());
+            let next = r.run(&matter_id, &summary.session_id, 1)?;
+            assert_eq!(next["state"], "queued", "{next}");
+            assert_eq!(next["executionMode"], "write", "{next}");
+            assert_eq!(next["briefRevision"], 1, "{next}");
+            assert_eq!(next["git"]["isolation"], "worktree", "{next}");
+            let doc = r.get(&matter_id)?;
+            assert_eq!(doc["activeRunId"], summary.session_id);
+            assert_eq!(doc["status"], "in_progress");
+            Ok(())
+        })
+        .unwrap();
+    // Acquiring the worker run lease for epoch 1 succeeds because epoch 0's lease was released.
+    store
+        .acquire_worker_run_lease(&f.scope, &matter_id, &summary.session_id, 1, now_ms + 10)
+        .expect("epoch 1 lease must be acquirable after epoch 0 lease release");
+}
+
+#[test]
+fn handoff_resolve_conflict_failure_in_matter_ledger_does_not_leave_dirty_executing_plan() {
+    let f = Fixture::new();
+    // Seed an active Matter where prior epoch 0 has state = "unknown", which register_handoff_repair_epoch rejects with RUN_CLOSED.
+    let (_matter_id, summary, plan) = seed_matter_conflict_plan(&f, "active", "unknown");
+    let supervisor = f.host.supervisor();
+    let fact = crate::acceptance::build_handoff_fact(&plan, &summary.session_id).unwrap();
+    let request: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
+        "workspaceId": f.scope,
+        "sessionId": summary.session_id,
+        "questionId": fact.question_id,
+        "cardId": format!("card:question:{}:{}", summary.session_id, fact.question_id),
+        "action": "resolve_conflict_in_task",
+        "operationId": "fail-ledger-op",
+    }))
+    .unwrap();
+    let receipt = f.host.act_handoff_card(&request);
+    assert_eq!(receipt["status"], "failed", "{receipt}");
+    assert_eq!(receipt["reason"], "RUN_CLOSED", "{receipt}");
+
+    let after = supervisor.read_plan(&summary.plan_id).unwrap();
+    assert_eq!(after["status"], "completed");
+    assert_eq!(after["delegationOrigin"]["phase"], "completed");
+    assert_eq!(
+        after["delegationOrigin"]["followUpEpoch"]
+            .as_u64()
+            .unwrap_or(0),
+        0
+    );
+    assert!(after["handoffRepair"].is_null());
+}

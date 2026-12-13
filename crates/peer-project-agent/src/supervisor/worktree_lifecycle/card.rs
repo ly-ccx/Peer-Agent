@@ -106,6 +106,12 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("HANDOFF_ACTION_NOT_ALLOWED"));
         }
+        if request.action == HandoffAction::ResolveConflictInTask
+            && let Some((matter_id, _)) = crate::matter::bound_matter_ref(&plan)
+        {
+            crate::matter::MatterService::new(&self.data_home)
+                .require_active_for_handoff_repair(ws, matter_id)?;
+        }
         if request.action == HandoffAction::DiscardChanges && !request.confirm_discard {
             return Err(ProjectError::code("DISCARD_CONFIRMATION_REQUIRED"));
         }
@@ -147,6 +153,7 @@ impl SessionSupervisor {
             control_matter.is_some(),
         ) {
             Ok(result) => result,
+            Err(err) if err.code == "MATTER_NOT_ACTIVE" => return Err(err),
             Err(err) => json!({"ok":false,"handled":true,"status":"failed","reason":err.code}),
         };
         receipt["operationId"] = json!(op);
@@ -163,7 +170,12 @@ impl SessionSupervisor {
         self.write_plan(&plan)?;
         drop(transition);
         if receipt["status"] == "repairing" {
-            self.promote_queued(ws, true)?;
+            let outcome = self.promote_queued(ws, true)?;
+            let promoted = outcome.start.iter().any(|started| started == sid)
+                || self
+                    .find_plan_by_session(ws, sid)
+                    .is_some_and(|current| current["delegationOrigin"]["phase"] == "running");
+            receipt["promoted"] = json!(promoted);
         }
         Ok(receipt)
     }
@@ -317,9 +329,8 @@ impl SessionSupervisor {
             branch
         );
         let origin = &plan["delegationOrigin"];
-        let epoch = origin["followUpEpoch"]
-            .as_u64()
-            .unwrap_or(0)
+        let prior = origin["followUpEpoch"].as_u64().unwrap_or(0);
+        let epoch = prior
             .checked_add(1)
             .filter(|value| *value <= 9_007_199_254_740_991)
             .ok_or_else(|| ProjectError::code("session_message_limit"))?;
@@ -344,6 +355,9 @@ impl SessionSupervisor {
         ] {
             plan[key] = Value::Null;
         }
+        if let Some(obj) = plan.as_object_mut() {
+            obj.remove("matterResultGit");
+        }
         plan["tasks"] = Value::Array(tasks);
         plan["delegationOrigin"]["phase"] = json!("queued");
         // This action authorizes work on the task branch. The next
@@ -352,6 +366,7 @@ impl SessionSupervisor {
         plan["delegationOrigin"]["handoffAuthorizedTargetTip"] = Value::Null;
         plan["delegationOrigin"]["independentVerifier"] = Value::Null;
         plan["delegationOrigin"]["followUpEpoch"] = json!(epoch);
+        plan["delegationOrigin"]["initialAttemptId"] = json!(uuid::Uuid::new_v4().to_string());
         plan["delegationOrigin"]["executionGeneration"] = json!(uuid::Uuid::new_v4().to_string());
         plan["delegationOrigin"]["continueWorkerConversation"] = Value::Null;
         plan["delegationOrigin"]["followUpPrompt"] = json!(instruction);
@@ -367,7 +382,114 @@ impl SessionSupervisor {
             "turnCount": 0,
         });
         plan["updatedAt"] = json!(at);
+        if let Some((matter_id, brief_revision)) = crate::matter::bound_matter_ref(plan) {
+            let matter_id = matter_id.to_owned();
+            if plan["delegationOrigin"]["matterExecutionMode"]
+                .as_str()
+                .is_none()
+            {
+                plan["delegationOrigin"]["matterExecutionMode"] = json!("write");
+            }
+            let ws = plan["delegationOrigin"]["workspaceId"]
+                .as_str()
+                .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
+                .to_owned();
+            let sid = plan["delegationOrigin"]["sessionId"]
+                .as_str()
+                .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
+                .to_owned();
+            let summary = self.summarize(plan);
+            crate::matter::MatterService::new(&self.data_home)
+                .register_handoff_repair_epoch(
+                    &ws,
+                    &matter_id,
+                    &sid,
+                    prior,
+                    epoch,
+                    brief_revision,
+                    plan,
+                    &summary,
+                )
+                .map_err(|err| err.project_error())?;
+        }
 
         Ok(())
+    }
+
+    /// Safely converge legacy orphaned `handoffRepair` plans that were left in
+    /// `executing`/`queued` (or `stopping` after a pre-fix failed `worker_stop`)
+    /// without a registered Matter run epoch, live episode, or SQLite fence.
+    /// Preserves the Matter record and worktree untouched.
+    pub(crate) fn heal_orphaned_handoff_repair_locked(
+        &self,
+        workspace_id: &str,
+        plan: &mut Value,
+    ) -> Result<bool, ProjectError> {
+        let Some((matter_id, _)) = crate::matter::bound_matter_ref(plan) else {
+            return Ok(false);
+        };
+        if !Self::is_handoff_repair_epoch(plan) {
+            return Ok(false);
+        }
+        let origin = &plan["delegationOrigin"];
+        let Some(session_id) = origin["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        if origin["workspaceId"].as_str() != Some(workspace_id)
+            || origin["phase"].as_str() != Some("queued")
+            || matches!(
+                plan["status"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            )
+            || origin["runtimeOutcome"] == "unknown"
+            || origin["workerTurnsUsed"].as_u64().unwrap_or(0) > 0
+            || plan["runner"]["turnCount"].as_u64().unwrap_or(0) > 0
+            || !plan["worktreeOperation"].is_null()
+            || crate::session_projection::frozen_runtime_identity(plan).is_some()
+            || self.has_live_episode(plan)
+        {
+            return Ok(false);
+        }
+        let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
+        let orphaned = peer_store::matter::MatterStore::new(&self.data_home)
+            .read(workspace_id, |read| {
+                let Some(read) = read else {
+                    return Ok(false);
+                };
+                if crate::orchestration::workbench::check_plan(read, matter_id, plan).is_err() {
+                    return Ok(false);
+                }
+                match read.run(matter_id, session_id, epoch) {
+                    Ok(_) => Ok(false),
+                    Err(peer_store::matter::MatterStoreError::NotFound) => Ok(true),
+                    Err(error) => Err(error),
+                }
+            })
+            .unwrap_or(false);
+        if !orphaned {
+            return Ok(false);
+        }
+        let at = now_iso();
+        plan["status"] = json!("cancelled");
+        plan["delegationOrigin"]["phase"] = json!("cancelled");
+        plan["delegationOrigin"]["runtimeOutcome"] = json!("cancelled");
+        if !plan["delegationOrigin"]["cancellation"].is_object() {
+            plan["delegationOrigin"]["cancellation"] = json!({});
+        }
+        plan["delegationOrigin"]["cancellation"]["phase"] = json!("completed");
+        plan["delegationOrigin"]["cancellation"]["completedAt"] = json!(&at);
+        if plan["delegationOrigin"]["cancellation"]["reason"].is_null() {
+            plan["delegationOrigin"]["cancellation"]["reason"] =
+                json!("orphaned_handoff_repair_reconciled");
+        }
+        if !plan["runner"].is_object() {
+            plan["runner"] = json!({});
+        }
+        plan["runner"]["enabled"] = json!(false);
+        plan["runner"]["status"] = json!("cancelled");
+        plan["runner"]["blockedReason"] = Value::Null;
+        plan["updatedAt"] = json!(&at);
+        self.write_plan(plan)?;
+        Ok(true)
     }
 }
