@@ -3,7 +3,7 @@ import { boundedJSON, INTERACTIVE_LIMITS as L, reject } from './limits.mjs';
 const CREDENTIAL_FIELD = /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|password|secret[_-]?access[_-]?key)$/i;
 const CREDENTIAL_TEXT = [
   /AKIA[0-9A-Z]{16}/,
-  /sk-[A-Za-z0-9_-]{20,}/,
+  /\bsk-[A-Za-z0-9_-]{8,}/i,
   /(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[A-Za-z0-9_-]{30,})/,
   /\bBearer\s+[A-Za-z0-9._~+/-]+=*/i,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,

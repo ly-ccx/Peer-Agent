@@ -200,8 +200,7 @@ pub(crate) fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact>
     if sid.is_empty()
         || plan["status"].as_str() != Some("completed")
         || plan["delegationOrigin"]["supersededBy"].is_string()
-        || (plan["worktreeCleanup"]["status"] == "cleaned"
-            && plan["deliveryHandoff"]["status"] != "closed_external")
+        || plan["worktreeCleanup"]["status"] == "cleaned"
         || !plan["worktreeOperation"].is_null()
     {
         return None;
@@ -227,14 +226,18 @@ pub(crate) fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact>
 
     if matches!(
         handoff["status"].as_str(),
-        Some("delivered" | "delivering" | "nothing_to_merge" | "reconciling")
+        Some(
+            "delivered"
+                | "delivering"
+                | "nothing_to_merge"
+                | "reconciling"
+                | "closed_external"
+                | "discarded"
+        )
     ) {
         return None;
     }
-    if !matches!(
-        handoff["status"].as_str(),
-        Some("closed_external" | "published_branch")
-    ) {
+    if handoff["status"] != "published_branch" {
         crate::worktree::diagnose(&plan["deliveryBinding"], &mut handoff);
     }
     handoff["actions"] = serde_json::json!(handoff_actions(&handoff));
@@ -754,6 +757,22 @@ pub fn decide_session_acceptance(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn terminal_plans_never_recreate_a_question_even_with_a_retained_tree() {
+        for status in [
+            "closed_external",
+            "discarded",
+            "delivered",
+            "nothing_to_merge",
+        ] {
+            let mut plan = json!({"status":"completed","resultAcceptance":{"acceptedAt":"then"},
+                "deliveryBinding":{"worktreePath":"retained"},"deliveryHandoff":{"status":status}});
+            assert!(build_handoff_fact(&plan, "session").is_none());
+            plan["worktreeCleanup"] = json!({"status":"cleaned"});
+            assert!(build_handoff_fact(&plan, "session").is_none());
+        }
+    }
 
     #[test]
     fn policy_acceptance_requires_indexed_evidence_and_reported_reply() {

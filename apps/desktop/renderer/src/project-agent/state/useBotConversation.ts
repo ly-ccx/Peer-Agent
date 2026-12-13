@@ -200,6 +200,8 @@ export function useBotConversation(
   const refreshRef = useRef<(() => void) | null>(null);
   const saveWindowRef = useRef<(anchorId?: string) => void>(() => {});
   const readingIdentity = slot?.readingIdentity() ?? workspaceId;
+  const [reloadRevision, setReloadRevision] = useState(0);
+  const receiptScope = useMemo(() => ({}), [readingIdentity, viewing, reloadRevision, messages.at(-1)?.id, pending.at(-1)?.inputId]);
 
   const dropEchoed = useCallback((next: readonly BotChatMessage[]) => {
     const userInputs = next.filter(message => message.kind === 'user_input');
@@ -634,7 +636,8 @@ export function useBotConversation(
     canRememberReading: () => slot?.generation() === generation,
     detached, resumeLatest: () => pagerRef.current?.resumeLatest(),
     recovery,
-    reload: () => refreshRef.current?.(),
+    receiptScope,
+    reload: () => { setReloadRevision(value => value + 1); refreshRef.current?.(); },
     runtimeRecovery, recoveryAttention, cardsError, refreshError, catchUpRequired, inputDelivery,
     messages: shown,
     rows,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { projectAgentFailureKind, classifyProjectAgentFailure } from './project-agent-failure.ts';
+import { readAcpDenialDiagnostic, projectAgentFailureKind, classifyProjectAgentFailure } from './project-agent-failure.ts';
 
 test('classifies host exhaustion codes and legacy cards without matching provider error bodies', () => {
   for (const reason of ['agent_tool_budget_exhausted', 'agent_loop_exhausted: limit',
@@ -117,4 +117,12 @@ test('classifies structured external engine error codes accurately from facts an
       `reason:${errorCode}`,
     );
   }
+});
+
+test('denial summaries retain safe task paths and omit actual credentials', () => {
+  const summary = (deniedTargetSummary: string) =>
+    readAcpDenialDiagnostic({ deniedTargetSummary, deniedTargetCategory: 'workspace_file' })?.deniedTargetSummary;
+  const path = 'apps/desktop/task-workspace-panel-view.tsx';
+  assert.equal(summary(path), path);
+  assert.equal(summary('path/sk-proj-a1b2c3d4e5f6g7h8'), undefined);
 });

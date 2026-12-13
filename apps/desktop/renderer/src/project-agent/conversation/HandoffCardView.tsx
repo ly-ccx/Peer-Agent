@@ -1,5 +1,6 @@
 import { OverflowMenu, type OverflowMenuItem } from '../../app/components/OverflowMenu';
-import { useRef, useState } from 'react';
+import { useContext, useRef, useState } from 'react';
+import { HandoffReceiptContext } from './HandoffReceiptScope';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { handoffReason, type HandoffAction, type HandoffCard } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -23,6 +24,8 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
   onOpenWork?: (sessionId: string) => void;
   refresh: () => Promise<void>;
 }) {
+  const showReceipt = useContext(HandoffReceiptContext);
+  const [retired, setRetired] = useState(false);
   const [copied, setCopied] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
@@ -35,9 +38,9 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
   const conflict = data.stoppedReason === 'merge_conflict';
   const landed = data.status === 'already_landed';
   const published = data.status === 'published_branch';
-  const closed = data.status === 'closed_external';
+  if (retired || data.status === 'closed_external') return null;
   const mismatch = data.branchMismatch && !conflict && !landed && !published;
-  const status = landed ? 'already_landed' : published ? 'published_branch' : closed ? 'closed_external'
+  const status = landed ? 'already_landed' : published ? 'published_branch'
     : data.status === 'delivered' ? 'delivered' : data.status === 'repairing' ? 'repairing'
     : data.status === 'discarded' ? 'discarded' : data.status === 'failed' ? 'failure'
     : ready ? 'ready' : conflict ? 'conflict' : 'paused';
@@ -65,6 +68,10 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
         ...(action === 'discard_changes' ? { confirmDiscard: true } : {}),
       });
       operation.current = null;
+      if (action === 'mark_already_landed' && result.ok && result.status === 'closed_external') {
+        setRetired(true);
+        showReceipt?.({ sessionId, cardId: card.cardId, result });
+      }
       if (!result.ok && result.status !== 'stopped') setError(i18n.t(`projectAgent.handoff.${handoffReason(result.reason)}`));
       await refresh();
     } catch {
@@ -114,12 +121,6 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
       {publish}{button('recheck_target')}</>
     : ready ? <>{button('merge_now')}{button('defer')}</>
     : <>{button('recheck_target')}{publish}{button('defer', i18n.t('projectAgent.handoff.later'))}</>;
-  if (closed) return <section className="bot-handoff" data-status={status} data-card-id={card.cardId} aria-busy={false} aria-label={title}>
-    <header><span aria-hidden="true" /><time>{i18n.t('projectAgent.handoff.closed_external')}</time>
-      {data.landedRef && <code>{data.landedRef}</code>}
-      {i18n.t(data.worktreeCleaned ? 'projectAgent.handoff.cleaned' : 'projectAgent.handoff.retained')}{view}
-    </header>
-  </section>;
   return <section className="bot-handoff" data-status={status} data-card-id={card.cardId} data-reason-code={data.stoppedReason} aria-busy={pending} aria-label={title}>
     <header><span aria-hidden="true" /><strong title={title}>{title}</strong>
       <time dateTime={data.updatedAt} title={data.updatedAt}>{i18n.t(`projectAgent.handoff.${statusLabel}`)}</time>

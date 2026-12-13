@@ -160,6 +160,8 @@ test('agentFailureDetail suppresses raw error codes and duplicates while keeping
   assert.equal(agentFailureDetail({ content: 'execution_outcome_unknown: fixture result not recorded' }, title), null);
   assert.equal(agentFailureDetail({ content: title }, title), null);
   assert.equal(agentFailureDetail({ content: '主机器人本次回复未完成' }, title), null);
+  const path = '无法读取 apps/desktop/task-workspace-panel-view.tsx';
+  assert.equal(agentFailureDetail({ content: path }, title), path);
   assert.equal(agentFailureDetail({ content: 'Bearer sk-1234567890abcdef' }, title), null);
   assert.equal(
     agentFailureDetail({ content: '请先在终端运行登录命令，再回到这里重试。' }, title),

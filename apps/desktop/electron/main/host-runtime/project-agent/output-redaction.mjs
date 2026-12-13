@@ -14,7 +14,11 @@ export function redactShellOutput(value) {
 export function redactOutputSecrets(value) {
   return String(value ?? '')
     .replace(/AKIA[0-9A-Z]{16}/g, '[REDACTED_AWS_KEY]')
-    .replace(/sk-[A-Za-z0-9_-]{20,}/g, '[REDACTED_API_KEY]')
+    .replace(/\bsk-[a-z0-9_-]{8,}/gi, '[REDACTED_API_KEY]')
+    // Match the shared shell redactor for keys joined to previous output.
+    .replace(/\Bsk-([a-z0-9_-]{20,})/gi, (token, suffix) =>
+      /^(?:[0-9]+-)?[a-z]{1,16}(?:-[a-z]{1,16})+$/.test(suffix) && !/^(proj|ant|live|test)-/.test(suffix)
+        ? token : '[REDACTED_API_KEY]')
     .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED_TOKEN]')
     .replace(/([A-Za-z_][A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|KEY)=)[^\s]+/gi, '$1[REDACTED]');
 }

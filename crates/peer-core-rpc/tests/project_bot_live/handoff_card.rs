@@ -621,16 +621,31 @@ async fn handoff_rpc_base_merge_closure_and_explicit_publication() {
                         json!({"workspaceId":ws,"view":"cards"}),
                     )
                     .await;
-                let closed = read["cards"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|c| c["handoff"]["status"] == "closed_external")
-                    .expect("closed receipt");
-                assert_eq!(closed["resolvedState"], "resolved");
-                assert_eq!(closed["handoff"]["actions"], json!([]));
+                assert!(
+                    read["cards"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|c| !c["handoff"].is_object()),
+                    "{read}"
+                );
+                let detail = client
+                    .call(
+                        "project.bot.getSession",
+                        json!({"sessionId":current["refs"]["sessionId"], "detail":"report"}),
+                    )
+                    .await;
+                let receipt = &detail["session"]["deliveryBinding"]["deliveryHandoff"];
+                assert_eq!(receipt["status"], "closed_external", "{detail}");
+                assert_eq!(receipt["worktreeCleaned"], cleanup);
+                assert!(receipt["updatedAt"].is_string());
+                for field in ["landedRef", "landedCommit", "matchKind", "updatedAt"] {
+                    assert_eq!(receipt[field], done[field], "{field}");
+                }
                 if cleanup {
                     assert_eq!(done["landedRef"], format!("origin/{BASE}"));
+                    assert_eq!(done["landedCommit"], h["alreadyLandedOn"]["commit"]);
+                    assert_eq!(done["matchKind"], h["alreadyLandedOn"]["matchKind"]);
                 }
             }
             "publish" | "missing" | "rejected" => {

@@ -1,6 +1,6 @@
 import { neutralizeToolCallSyntax } from '../sanitize-context-text.mjs';
 
-const SECRET = /sk-[A-Za-z0-9]{8,}|api[_-]?key\s*[:=]|bearer\s+[A-Za-z0-9._-]{8,}/i;
+const SECRET = /\bsk-[A-Za-z0-9_-]{8,}|api[_-]?key\s*[:=]|bearer\s+[A-Za-z0-9._-]{8,}/i;
 
 export function turnBag(input) {
   const bag = input?.turnContext;

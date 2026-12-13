@@ -48,7 +48,8 @@ pub(super) fn denial(capability: &str, args: &Value, workspace: &Path) -> Option
     let payload = match capability {
         "local.file.write" => args["content"].as_str(),
         "local.file.edit" => args["new_string"].as_str(),
-        "local.file.read" | "local.file.search" | "local.file.list" | "local.shell.exec" => None,
+        "local.file.read" => args["path"].as_str(),
+        "local.file.search" | "local.file.list" | "local.shell.exec" => None,
         _ => return None,
     };
     let canonical = std::fs::canonicalize(workspace).ok();
@@ -269,6 +270,16 @@ mod tests {
     fn protected_resources_and_new_credentials_only() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path();
+        for path in crate::manifest::ORDINARY_PATHS {
+            assert_eq!(
+                denial("local.file.read", &json!({"path":path}), workspace),
+                None,
+                "{path}"
+            );
+        }
+        for secret in crate::manifest::CREDENTIAL_VALUES {
+            assert!(denial("local.file.read", &json!({"path":secret}), workspace).is_some());
+        }
         for path in [
             "~/.aws/credentials",
             "~/.ssh/id_rsa",

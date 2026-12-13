@@ -59,8 +59,27 @@
   font-size: 12px;
   font-weight: 500;
 }
-.bot-handoff[data-status="closed_external"] header { flex-wrap: wrap; justify-content: flex-start; }
-.bot-handoff header button { margin-inline-start: auto; }
+.bot-handoff[data-status="closed_external"] { padding: 6px 10px; }
+.bot-handoff[data-status="closed_external"] header {
+  justify-content: flex-start;
+  gap: 6px;
+  white-space: nowrap;
+}
+.bot-handoff[data-status="closed_external"] code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bot-handoff header button { flex: none; margin-inline-start: auto; }
+.bot-handoff header .bot-handoff-close {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+}
+.bot-handoff header .bot-handoff-close:focus-visible { outline: 1px solid var(--graphite-base); }
 .bot-handoff-meta, .bot-handoff-files { display: grid; gap: 4px; min-width: 0; }
 .bot-handoff-meta > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }
 .bot-handoff-meta span { color: var(--handoff-warning); }

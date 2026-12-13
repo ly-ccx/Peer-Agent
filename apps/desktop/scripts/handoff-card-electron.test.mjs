@@ -8,6 +8,7 @@ const fixture = `
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { createI18n } from '@peer-agent/i18n';
+import { HandoffReceiptScope } from './renderer/src/project-agent/conversation/HandoffReceiptScope.tsx';
 import { CardView } from './renderer/src/project-agent/conversation/CardView.tsx';
 import { readBotCards } from './renderer/src/project-agent/state/botConversationState.ts';
 import './renderer/src/styles.css';
@@ -15,13 +16,28 @@ import './renderer/src/project-agent/styles/bot-conversation.css';
 const params = new URLSearchParams(location.search);
 document.documentElement.dataset.theme = params.get('theme') ?? 'light';
 const i18n = createI18n(params.get('lang') ?? 'zh-CN');
-createRoot(document.getElementById('root')).render(
+function Conversation() {
+  const [cards, setCards] = React.useState(() => readBotCards(window.cards));
+  const [scope, setScope] = React.useState({ id: 0 });
+  const showComposer = ['receipt', 'history'].includes(params.get('view'));
+  window.reread = () => setCards(readBotCards(window.cards));
+  window.nextMessage = () => setScope({ id: 1 });
+  return (
   <main style={{background:'var(--paper-base)',height:'100vh',display:'grid',placeItems:'center'}}>
     <div className="bot-system bot-system-handoff" style={{width:'min(800px, 100vw - 520px)'}}>
-      <CardView cards={readBotCards(window.cards)} i18n={i18n} workspaceId="fixture" onOpenWork={() => {}} />
+      {showComposer && <p style={{color:'var(--graphite-base)', marginBottom:24}}>
+        {scope.id ? '继续检查下一个任务。' : '任务分支已推送。'}
+      </p>}
+      <HandoffReceiptScope scope={scope} i18n={i18n} onOpenWork={session => window.opened = session}>
+        <CardView cards={cards} i18n={i18n} workspaceId="fixture" onOpenWork={() => {}} />
+      </HandoffReceiptScope>
+      {showComposer && <div className="bot-composer" style={{margin:'18px 0'}}>
+        <textarea aria-label="输入消息" placeholder="发送消息" readOnly />
+      </div>}
     </div>
-  </main>
-);
+  </main>);
+}
+createRoot(document.getElementById('root')).render(<Conversation />);
 `;
 
 function install() {
@@ -54,7 +70,7 @@ function install() {
       data.conflictFilesTotal = data.conflictFiles.length;
     }
     const base = 'PeerAgent/rc-55-train';
-    const published = view === 'published-and-closed';
+    const published = ['published', 'receipt', 'history'].includes(view);
     if (view === 'already-landed') {
       Object.assign(data, { status: 'already_landed', stoppedReason: 'already_landed',
         expectedBaseBranch: base, alreadyLandedOn: { ref: data.baseRef, matchKind: 'patch_equivalent' }, actions: ['mark_already_landed'] });
@@ -68,7 +84,7 @@ function install() {
       actions: ['recheck_target', 'publish_branch_for_pr', 'defer', 'mark_already_landed'] });
     if (published) {
       delete data.stoppedReason;
-      Object.assign(data, number === 12 ? { status: 'published_branch', publishedBranch: 'PeerAgent/task/settings-hover-12',
+      Object.assign(data, view === 'published' || view === 'receipt' && number === 12 ? { status: 'published_branch', publishedBranch: 'PeerAgent/task/settings-hover-12',
         compareUrl: 'https://github.com/example/checkout/compare/main...task?expand=1', actions: ['mark_already_landed'] }
         : { status: 'closed_external', worktreeCleaned: true, landedRef: data.baseRef, actions: [] });
     }
@@ -79,7 +95,13 @@ function install() {
     projectAgentSubmitInput: input => { window.inputs.push(input); throw Error('chat input'); },
     projectAgentActHandoffCard: async input => {
       window.actions.push(input);
-      return new Promise(resolve => { window.finish = () => resolve({ ok: true, handled: true }); });
+      return new Promise(resolve => { window.finish = () => {
+        if (view !== 'receipt') return resolve({ ok: true, handled: true });
+        window.cards = window.cards.filter(card => card.cardId !== input.cardId);
+        window.reread();
+        resolve({ ok: true, handled: true, status: 'closed_external',
+          landedRef: 'origin/PeerAgent/rc-55-train', worktreeCleaned: input.cleanupWorktree });
+      }; });
     },
     projectAgentReadConversation: async () => ({ ok: true, cards: window.cards }),
   };
@@ -98,7 +120,7 @@ function measure() {
     return under.map((x, i) => x * (1 - color[3]) + color[i] * color[3]);
   };
   const nodes = [...document.querySelectorAll('.bot-handoff *')];
-  const ratios = nodes.filter(node => [...node.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())).map(node => {
+  const ratios = nodes.filter(node => node.matches('.bot-handoff-close') || [...node.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())).map(node => {
     const a = lum(rgb(getComputedStyle(node).color)), b = lum(background(node));
     return Number(((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)).toFixed(3));
   });
@@ -115,10 +137,10 @@ function measure() {
       return parseFloat(style.borderTopWidth) || parseFloat(style.borderBottomWidth);
     }).length, hr: document.querySelectorAll('.bot-handoff hr').length,
     rawCodes: /target_workspace_dirty|target_branch_mismatch|merge_conflict|base_branch_checked_out_dirty/.test(document.body.innerText),
-    width: innerWidth, cardWidth: first.width, gap: second.top - first.bottom, minContrast: Math.min(...ratios), ratios,
+    width: innerWidth, cardWidth: first.width, gap: second ? second.top - first.bottom : null, minContrast: Math.min(...ratios), ratios,
     minButtonHeight: Math.min(...buttons.map(button => button.offsetHeight)),
     overflow: Math.max(document.documentElement.scrollWidth - innerWidth,
-      ...nodes.filter(node => node.clientWidth && node.tagName !== 'STRONG').map(node => node.scrollWidth - node.clientWidth)),
+      ...nodes.filter(node => node.clientWidth && node.tagName !== 'STRONG' && !node.matches('[data-status=closed_external] code')).map(node => node.scrollWidth - node.clientWidth)),
     blueFocusRings: focus.filter(Boolean).length };
 }
 
@@ -129,7 +151,62 @@ test('isolated handoff cards use only structured actions in both Frost themes', 
   for (const [theme, name] of [['light', 'paper'], ['dark', 'obsidian']]) {
     for (const width of [1440, 1040, 864]) {
       await app.evaluate(({ BrowserWindow }, width) => BrowserWindow.getAllWindows()[0].setContentSize(width, 800), width);
-      for (const view of ['same-branch-dirty', 'branch-mismatch-dirty', 'already-landed', 'published-and-closed', 'conflict', 'confirm']) {
+      const receipt = page.locator('[data-status=closed_external]');
+      const close = receipt.getByRole('button', { name: '关闭' });
+      const inspect = () => app.evaluate(({ BrowserWindow }) => {
+        const win = BrowserWindow.getAllWindows()[0];
+        return { windowVisible: win.isVisible(), windowFocused: win.isFocused() };
+      });
+      const empty = async view => {
+        await page.locator('.bot-handoff').waitFor({ state: 'detached' });
+        const flags = await inspect();
+        assert.equal(flags.windowVisible || flags.windowFocused, false);
+        const count = await page.locator('.bot-handoff').count();
+        assert.equal(count, 0);
+        metrics.push({ theme: name, width, view, count, ...flags });
+        await capture(name + '-' + width + '-' + view + '.png');
+      };
+      for (const dismiss of ['close', 'message']) {
+        await open('receipt', theme);
+        await page.locator('[data-action=mark_already_landed]').click();
+        assert.equal(await receipt.count(), 0);
+        await page.evaluate(() => window.finish());
+        await close.waitFor();
+        assert.equal(await page.locator('.bot-handoff').count(), 1);
+        assert.match(await receipt.innerText(), /工作树已清理/);
+        const normal = await close.evaluate(button => {
+          const css = getComputedStyle(button);
+          return { fill: css.backgroundColor, outline: css.outlineStyle, border: css.borderWidth };
+        });
+        assert.deepEqual(normal, { fill: 'rgba(0, 0, 0, 0)', outline: 'none', border: '0px' });
+        await capture(name + '-' + width + '-receipt.png');
+        await receipt.getByText('查看任务').click();
+        assert.equal(await page.evaluate(() => window.opened), 'task-12');
+        await page.keyboard.press('Tab');
+        const geometry = await close.evaluate(button => {
+          const css = getComputedStyle(button);
+          return { svg: button.querySelectorAll('svg').length, text: button.textContent, border: parseFloat(css.borderWidth),
+            focus: button.matches(':focus-visible'), ring: css.outlineColor, ringWidth: parseFloat(css.outlineWidth),
+            lineHeight: button.parentElement.offsetHeight };
+        });
+        const row = { theme: name, view: 'receipt-' + dismiss, normal, ...await page.evaluate(measure), ...geometry, ...await inspect() };
+        metrics.push(row);
+        assert.equal(row.windowVisible || row.windowFocused, false);
+        assert.ok(row.svg === 1 && !row.text && row.border === 0 && row.lineHeight === 32, JSON.stringify(row));
+        assert.ok(row.focus && row.ringWidth === 1 && row.blueFocusRings === 0, JSON.stringify(row));
+        assert.ok(row.minContrast >= 4.5 && row.rules + row.hr + row.overflow === 0, JSON.stringify(row));
+        assert.ok(row.dots.every(([r,g,b]) => g > r && g > b));
+        await capture(name + '-' + width + '-receipt-' + dismiss + '.png');
+        if (dismiss === 'close') await close.click();
+        else await page.evaluate(() => window.nextMessage());
+        await empty('after-' + dismiss);
+        await page.evaluate(() => window.reread());
+        await empty('reread-' + dismiss);
+      }
+      await open('history', theme);
+      await page.locator('.bot-system').waitFor({ state: 'attached' });
+      await empty('reopened');
+      for (const view of ['same-branch-dirty', 'branch-mismatch-dirty', 'already-landed', 'published', 'conflict', 'confirm']) {
         await open(view === 'confirm' ? 'conflict' : view, theme);
         const cards = page.locator('.bot-handoff');
         await cards.first().waitFor();
@@ -171,7 +248,7 @@ test('isolated handoff cards use only structured actions in both Frost themes', 
           await page.evaluate(() => { window.finish(); window.actions.length = 0; });
         }
         const action = { confirm: 'confirm', 'same-branch-dirty': 'recheck_target',
-          'already-landed': 'mark_already_landed', 'published-and-closed': 'mark_already_landed',
+          'already-landed': 'mark_already_landed', 'published': 'mark_already_landed',
           'branch-mismatch-dirty': 'merge_to_base_branch', conflict: 'resolve_conflict_in_task' }[view];
         await page.locator('[data-action=' + action + ']').first().click();
         assert.equal(await cards.first().getAttribute('aria-busy'), 'true');
