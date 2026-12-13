@@ -48,7 +48,7 @@ fn diff_palette_meets_aa_on_every_row() {
         for b in backgrounds {
             for f in foregrounds {
                 let (x, y) = (lum(b), lum(f));
-                assert!((x.max(y) + 0.05) / (x.min(y) + 0.05) >= 4.5, "{f:x}/{b:x}");
+                assert!((x.max(y) + 0.05) / (x.min(y) + 0.05) >= 5.0, "{f:x}/{b:x}");
             }
         }
     }

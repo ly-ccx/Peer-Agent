@@ -113,7 +113,8 @@ async fn main() {
         .unwrap();
 
     let plan = seed.supervisor().read_plan(&summary.plan_id).unwrap();
-    let tree = Path::new(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
+    let tree_path = PathBuf::from(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
+    let tree = tree_path.as_path();
     for name in ["file0", "file1"] {
         fs::write(tree.join(name), "worker\n").unwrap();
     }
@@ -172,7 +173,17 @@ async fn main() {
         }
     }
     let service = MatterService::new(&home);
-    let opened=service.matter_dispatch(&ws,&json!({"operationId":"lab-dispatch","title":"工作区索引","goal":"核对原生桌面索引与密度改动。","doneMeans":["索引包含 540 个条目。"],"specBody":"# 工作区索引\n\n将界面密度改为 8，移除旧实现，为 540 行索引生成独立函数。\n","workspaceMode":"worktree"})).unwrap();
-    service.matter_submit(&ws,&json!({"operationId":"lab-report","matterId":opened["matterId"],"runId":opened["runId"],"shortSummary":"索引已生成","reportBody":"# 交付报告\n\n已在任务分支生成 540 个索引函数。密度由 4 调整至 8，删除 legacy.rs。请复核目标分支后再合回。\n"}),false).unwrap();
+    let opened=service.matter_dispatch(&ws,&json!({"operationId":"lab-dispatch","title":"工作区索引","goal":"核对原生桌面索引与密度改动。","doneMeans":["索引包含 540 个条目。"],"specBody":"# 工作区索引\n\n将界面密度改为 8，移除旧实现，为 540 行索引生成独立函数。\n","workspaceMode":"worktree","targetRepo":tree,"baseSha":git(tree,&["rev-parse","HEAD^"])})).unwrap();
+    let mut report = String::from(
+        "# 交付报告\n\n已在任务分支生成 540 个索引函数。密度由 4 调整至 8，删除 legacy.rs。请复核目标分支后再合回。\n",
+    );
+    if std::env::args().any(|v| v == "s2") {
+        report.push_str(&format!(
+            "\n```diff\n{}\n```\n",
+            git(tree, &["diff", "HEAD^", "HEAD"])
+        ));
+    }
+    let receipt=service.matter_submit(&ws,&json!({"operationId":"lab-report","matterId":opened["matterId"],"runId":opened["runId"],"shortSummary":"索引已生成","reportBody":report}),false).unwrap();
+    assert_eq!(receipt["diffSummary"]["filesChanged"], 5);
     seed.release_all_leases();
 }

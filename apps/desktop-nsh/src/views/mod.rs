@@ -1,4 +1,4 @@
-use crate::session::{Session, string};
+use crate::session::{Session, rows, string};
 use nsh_base::{MarkdownOptions, TextViewCodeAction, input, text_view};
 use nsh_core::{
     element::{FileDropEvent, ImageSrc, KeyEvent, View},
@@ -34,7 +34,16 @@ fn theme(s: Session) {
     });
 }
 fn panel(s: Session) {
-    s.panel.update(|on| *on = !*on)
+    if s.composing.get_untracked() {
+        return;
+    }
+    s.panel.update(|on| *on = !*on);
+    if s.panel.get_untracked() {
+        s.review.page.set(String::new());
+        s.reload_matters()
+    } else {
+        s.review.work_trigger.focus()
+    }
 }
 pub fn root() -> nsh_core::element::Root {
     let mut policy = serde_json::json!({});
@@ -66,12 +75,24 @@ fn dispatch(s: Session, w: Wake) {
                 serde_json::json!({"draft":s.draft.get_untracked(),"marked":s.composing.get_untracked()})
             ),
             "task" => s.inspect_task(),
-            "diff" | "settings" | "canvas" | "web" | "gate" => s.review.page.set(cmd),
+            "settings" => s.review.page.set(cmd),
+            "diff" | "web" | "gate" | "canvas" if std::env::args().any(|a| a == "--lab") => {
+                s.review.page.set(cmd)
+            }
             "home" => s.review.page.set(String::new()),
+            "usage-logs" => s.ledger.toggle_logs(),
+            "usage-retry" => s.ledger.refresh(true),
+            "probe" => s.engines.refresh(),
+            _ if cmd.starts_with("engine ") => {
+                if let Some((action, id)) = cmd[7..].split_once(' ') {
+                    s.engines.change(id, action)
+                }
+            }
+            _ if cmd.starts_with("day ") => s.ledger.select(cmd[4..].into()),
             "usage" => s.review.usage.update(|v| *v = !*v),
-            "ask" => s.ask(),
+            "ask" if std::env::args().any(|a| a == "--lab") => s.ask(),
             "answer" => s.answer(false),
-            "race" => s.answer(true),
+            "race" if std::env::args().any(|a| a == "--lab") => s.answer(true),
             "merge_to_base_branch"
             | "mark_already_landed"
             | "publish_branch_for_pr"
@@ -184,6 +205,38 @@ fn dispatch(s: Session, w: Wake) {
                 }
             }
             "panel" => panel(s),
+            "refresh-work" => s.reload_matters(),
+            "report" => s.review.tab.set(0),
+            "spec" => s.review.tab.set(1),
+            "changes" => s.review.tab.set(2),
+            "events" => s.review.tab.set(3),
+            _ if cmd.starts_with("pick ") => {
+                if let Some((q, v)) = cmd[5..].split_once(' ') {
+                    s.pick(q, v)
+                }
+            }
+            _ if cmd.starts_with("multi ") => s.multi(&cmd[6..]),
+            _ if cmd.starts_with("reply ") => {
+                if let Some((q, v)) = cmd[6..].split_once(' ') {
+                    s.edit_gate(|d| d.questions.entry(q.into()).or_default().text = v.into())
+                }
+            }
+            _ if cmd.starts_with("notes ") => s.edit_gate(|d| d.notes = cmd[6..].into()),
+            "work-state" => {
+                let r = s.review;
+                println!(
+                    "{}",
+                    serde_json::json!({"work":s.panel.get_untracked(),"gate":r.gate.get_untracked()["gateId"],"questions":rows(&r.gate.get_untracked()["questions"]).len(),"draftCount":r.draft.get_untracked().questions.len(),"matchingDraft":s.gate_matches_store(),"reply":r.reply.get_untracked(),"diff":r.changes.get_untracked()["filesChanged"],"events":r.events.with_untracked(Vec::len),"report":s.report.with_untracked(String::len),"spec":s.spec.with_untracked(String::len)})
+                )
+            }
+            "ledger-state" => {
+                let l = s.ledger;
+                let d = l.data.get_untracked();
+                println!(
+                    "{}",
+                    serde_json::json!({"ledger":d["activity"]["totals"],"selectedRequests":crate::usage::requests(&d,&V::from(l.day.get_untracked())),"selectedDay":l.day.get_untracked(),"days":d["daily"],"cache":l.cache.get_untracked(),"windows":l.quotas.get_untracked().iter().flat_map(|v|rows(&v["windows"])).collect::<Vec<_>>()})
+                )
+            }
             "chat" => {
                 s.draft.set("帮我整理一下原生桌面端的验收清单。".into());
                 s.send()
@@ -222,12 +275,16 @@ macro_rules! peer_svg {
         include_str!(concat!("../../assets/", $name, ".svg"))
     };
 }
+mod decision;
 mod history;
+mod ledger;
 mod panels;
 mod picker;
 mod review;
 mod runtime_marks;
+mod settings;
 mod web;
+mod work;
 fn heading(t: impl Into<SharedString>) -> impl IntoElement {
     text(t.into())
         .text_color(INK)
@@ -433,72 +490,6 @@ fn sidebar(s: Session) -> View {
                         })),
                 ),
         )
-}
-fn matter(s: Session) -> View {
-    sheet()
-        .w(px(310.))
-        .p(px(22.))
-        .gap(px(20.))
-        .child(row().child(title("工作现场")).child(view().flex_1()).child(
-            button("收起", move || panel(s)).size(px(26.)).child(icon(
-                peer_svg!("close"),
-                16.,
-                SOFT,
-            )),
-        ))
-        .child(dynamic(move || {
-            let mut col = view().gap(px(16.));
-            if s.matters.with(Vec::is_empty) {
-                col = col.child(label("暂无活跃事项", 14., SOFT))
-            }
-            for m in s.matters.get() {
-                let id = m["matterId"].clone();
-                let open = s.detail.with(|d| d["matterId"] == id);
-                let name = string(&m["title"]);
-                let status = if m["status"] == "pending" {
-                    "待开始".into()
-                } else {
-                    string(&m["status"])
-                };
-                col = col.child(
-                    row()
-                        .focusable(true)
-                        .focus_visible(keyboard_ring)
-                        .role(AccessibilityRole::Button)
-                        .label(name.clone())
-                        .on_press(move || s.open(m.clone()))
-                        .child(view().size(px(8.)).rounded_full().bg(rgb(0xc79852)))
-                        .child(view().flex_1().child(title(name)))
-                        .child(label(status, 12., SOFT))
-                        .child(icon(peer_svg!("chevronDown"), 14., SOFT)),
-                );
-                if open {
-                    for (file, content) in [("spec.md", s.spec), ("report.md", s.report)] {
-                        col = col
-                            .child(
-                                row()
-                                    .child(icon(peer_svg!("fileText"), 15., SOFT))
-                                    .child(label(file, 13., SOFT)),
-                            )
-                            .child(
-                                text(move || {
-                                    let v = content.get();
-                                    if v.is_empty() {
-                                        "尚未生成".into()
-                                    } else {
-                                        v
-                                    }
-                                })
-                                .text_size(px(13.))
-                                .line_height(px(22.))
-                                .text_color(INK)
-                                .selectable(true),
-                            );
-                    }
-                }
-            }
-            col
-        }))
 }
 fn conversation(s: Session) -> impl IntoElement {
     nsh_core::element::list(
@@ -762,7 +753,7 @@ fn peer_view() -> impl IntoElement {
         let mut reported = false;
         while let Ok(w) = BUS.1.recv().await {
             dispatch(s, w);
-            if s.ready.get_untracked() && !s.engines.get_untracked().is_empty() {
+            if s.ready.get_untracked() && !s.review.manifests.get_untracked().is_empty() {
                 #[cfg(target_os = "macos")]
                 READY.store(true, Ordering::Release);
                 #[cfg(not(target_os = "macos"))]
@@ -801,6 +792,7 @@ fn peer_view() -> impl IntoElement {
         .child(view().flex_1())
         .child(
             button("工作现场", move || panel(s))
+                .element_ref(&s.review.work_trigger)
                 .p_2()
                 .child(icon(peer_svg!("listPanel"), 18., INK))
                 .child(label("工作现场", 13., INK)),
@@ -810,18 +802,24 @@ fn peer_view() -> impl IntoElement {
         for (name, page) in [
             ("对话", ""),
             ("交付", "diff"),
-            ("设置", "settings"),
             ("图表", "canvas"),
             ("仪表盘", "web"),
         ] {
             top = top.child(chip(name, move || s.review.page.set(page.into())));
         }
-        top = top.child(
+    } else {
+        top = top.child(chip("对话", move || s.review.page.set(String::new())));
+    }
+    let top = top
+        .child(chip("设置", move || {
+            s.panel.set(false);
+            s.review.page.set("settings".into())
+        }))
+        .child(
             chip("额度", move || s.review.usage.set(true))
                 .element_ref(&s.review.trigger)
                 .on_focus(|| println!("usage trigger focused")),
         );
-    }
     let transcript = move || {
         when(
             move || s.stress.get(),
@@ -854,11 +852,12 @@ fn peer_view() -> impl IntoElement {
             .flex_1()
             .child(top)
             .child(dynamic(move || match s.review.page.get().as_str() {
-                "settings" => panels::settings(s),
+                "" if s.panel.get() && s.review.gate.with(V::is_object) => decision::decision(s),
+                "settings" => settings::settings(s),
                 "canvas" => panels::chart(s),
                 "web" if !s.review.usage.get() => web::dashboard(s),
                 "web" => view().flex_1(),
-                "gate" => review::decision(s),
+                "gate" => decision::decision(s),
                 "diff" => review::delivery(s),
                 "variable" => view().flex_1().child(history::history(s)),
                 _ => view()
@@ -915,12 +914,25 @@ fn peer_view() -> impl IntoElement {
         .gap(px(12.))
         .bg(tone(0xecece8, 0x141415).opacity(0.9))
         .on_key_down(move |e: &KeyEvent| {
-            if e.modifiers.cmd && e.key.as_str() == "b" && !e.repeat {
+            if (e.modifiers.cmd && e.key.as_str() == "b" && !e.repeat)
+                || (e.key.as_str() == "Escape"
+                    && s.panel.get_untracked()
+                    && !s.review.usage.get_untracked())
+            {
                 panel(s)
             }
         })
         .child(sidebar(s))
         .child(center)
-        .child(when(move || s.panel.get(), move || matter(s)))
-        .child(when(move || s.review.usage.get(), move || panels::usage(s)))
+        .child(when(move || s.panel.get(), move || work::matter(s)))
+        .child(when(
+            move || s.review.usage.get(),
+            move || {
+                if crate::core_rpc::mock_mode() {
+                    panels::usage(s)
+                } else {
+                    ledger::usage(s)
+                }
+            },
+        ))
 }

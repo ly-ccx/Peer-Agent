@@ -1,11 +1,15 @@
 mod companion_store;
 mod composer;
 mod core_rpc;
+mod engines;
+mod gate;
+mod matter;
 mod platform;
 mod session;
 mod state;
 mod theme;
 mod timeline;
+mod usage;
 mod views;
 fn main() {
     if std::env::args().any(|v| v == "--mock-core") {

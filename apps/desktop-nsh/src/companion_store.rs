@@ -53,6 +53,8 @@ pub struct Store {
     pub last_active_bot_id: String,
     pub window_size: [u32; 2],
     pub bots: BTreeMap<String, Bot>,
+    #[serde(default)]
+    pub gate_drafts: BTreeMap<String, crate::gate::Draft>,
 }
 impl Default for Store {
     fn default() -> Self {
@@ -62,6 +64,7 @@ impl Default for Store {
             last_active_bot_id: String::new(),
             window_size: [1280, 860],
             bots: BTreeMap::new(),
+            gate_drafts: BTreeMap::new(),
         }
     }
 }

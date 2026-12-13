@@ -8,8 +8,16 @@ pub struct Review {
     pub page: Signal<String>,
     pub confirm: Signal<String>,
     pub gate: Signal<V>,
-    pub choices: Signal<Vec<String>>,
-    pub notes: Signal<String>,
+    pub draft: Signal<crate::gate::Draft>,
+    pub tab: Signal<usize>,
+    pub events: Signal<Vec<V>>,
+    pub changes: Signal<V>,
+    pub summary: Signal<String>,
+    pub request: Signal<String>,
+    pub work_trigger: ElementRef,
+    pub back: ElementRef,
+    pub list_request: Signal<String>,
+    pub cursors: Signal<V>,
     pub sending: Signal<bool>,
     pub reply: Signal<String>,
     pub diff: ComponentRef<nsh_base::DiffView>,
@@ -29,8 +37,16 @@ impl Review {
             page: signal(String::new()),
             confirm: signal(String::new()),
             gate: signal(V::Null),
-            choices: signal(vec![]),
-            notes: signal(String::new()),
+            draft: signal(Default::default()),
+            tab: signal(0),
+            events: signal(vec![]),
+            changes: signal(V::Null),
+            summary: signal(String::new()),
+            request: signal(String::new()),
+            work_trigger: element_ref(),
+            back: element_ref(),
+            list_request: signal(String::new()),
+            cursors: signal(V::Null),
             sending: signal(false),
             reply: signal(String::new()),
             diff: component_ref(),
@@ -48,20 +64,6 @@ impl Review {
 }
 fn choice(q: &str, prompt: &str, a: &str, b: &str) -> V {
     json!({"questionId":q,"prompt":prompt,"options":[{"id":"yes","label":a,"recommended":true},{"id":"no","label":b}]})
-}
-fn answers(g: &V, choices: &[String], notes: &str) -> Vec<V> {
-    rows(&g["questions"])
-        .iter()
-        .zip(choices)
-        .map(|(q, id)| {
-            if q["allowFreeText"] != false && q["questionId"] == "notes" && !notes.trim().is_empty()
-            {
-                json!({"questionId":q["questionId"],"text":notes})
-            } else {
-                json!({"questionId":q["questionId"],"optionId":id})
-            }
-        })
-        .collect()
 }
 impl Session {
     pub fn handoff(self, action: &str) {
@@ -100,68 +102,6 @@ impl Session {
         call(
             "project.matter.ask_gate",
             json!({"version":1,"workspaceId":self.scope()["workspaceId"],"operationId":id(),"matterId":m["matterId"],"revision":m["revision"],"contextMd":"桌面原生实验已生成报告。请确认试点范围和交付条件。","questions":[choice("scope","发布范围","小范围试点","暂缓发布"),choice("paper","验收范围 · Paper","纳入","跳过"),choice("dark","验收范围 · Obsidian","纳入","跳过"),choice("notes","附加条件","按当前计划","另行讨论")]}),
-        );
-    }
-    pub fn answer(self, race: bool) {
-        let r = self.review;
-        let g = r.gate.get_untracked();
-        if r.sending.get_untracked() || self.composing.get_untracked() || g.is_null() {
-            return;
-        }
-        let notes = r.notes.get_untracked();
-        let mut payload = json!({"version":1,"workspaceId":self.scope()["workspaceId"],"operationId":id(),"matterId":g["matterId"],"gateId":g["gateId"],"expectedVersion":g["version"],"expectedMatterVersion":g["expectedMatterVersion"],"answers":answers(&g,&r.choices.get_untracked(),&notes)});
-        if race {
-            payload["answers"][0]["optionId"] = json!("no");
-        }
-        r.sending.set(true);
-        call("project.matter.answer_gate", payload);
-    }
-    pub fn decision_result(self, method: &str, q: &V, v: &V) {
-        let r = self.review;
-        if method == "project.matter.ask_gate" && v["ok"] == true {
-            let mut g = v["gate"].clone();
-            g["matterId"] = q["matterId"].clone();
-            println!(
-                "{}",
-                json!({"questions":rows(&g["questions"]).len(),"version":g["version"]})
-            );
-            r.choices.set(
-                rows(&g["questions"])
-                    .iter()
-                    .map(|q| string(&q["options"][0]["id"]))
-                    .collect(),
-            );
-            r.gate.set(g);
-            r.reply.set(String::new());
-            r.notes.set(String::new());
-            r.page.set("gate".into());
-        } else {
-            r.sending.set(false);
-            println!(
-                "{}",
-                json!({"gateOutcome":v.get("code").cloned().unwrap_or(v["ok"].clone()),"draft":r.notes.get_untracked(),"answers":q["answers"]})
-            );
-            r.reply.set(if v["code"] == "VERSION_CONFLICT" {
-                "VERSION_CONFLICT   该决定已更新，草稿已保留。".into()
-            } else if v["ok"] == true {
-                "决定已提交".into()
-            } else {
-                string(&v["code"])
-            });
-        }
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn text_replaces_option() {
-        let g =
-            json!({"questions":[choice("scope","a","yes","no"),choice("notes","b","yes","no")]});
-        let a = answers(&g, &["no".into(), "yes".into()], "first\nsecond");
-        assert_eq!(
-            V::Array(a),
-            json!([{"questionId":"scope","optionId":"no"},{"questionId":"notes","text":"first\nsecond"}])
         );
     }
 }

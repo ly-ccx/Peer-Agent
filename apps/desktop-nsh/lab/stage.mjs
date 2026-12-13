@@ -40,7 +40,7 @@ await isolated(async (box) => {
   if (mode === 'dirty')
     copyFileSync(box.root + '/review.diff', O + '/review.diff');
   const initial = git('rev-parse', 'HEAD');
-  const child = box.launch(UI, mode === 'canvas' ? ['--no-web'] : ['--lab', '--real-core'], {
+  const child = box.launch(UI, mode === 'canvas' ? ['--lab', '--real-core', '--no-web'] : ['--lab', '--real-core'], {
     PEER_NATIVE: CORE,
     PEER_CORE_DAEMON: '1',
     NSH_LAB_DIFF: readFileSync(box.root + '/review.diff', 'utf8'),

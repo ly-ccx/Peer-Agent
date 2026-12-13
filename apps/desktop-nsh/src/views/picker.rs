@@ -1,7 +1,7 @@
 use super::*;
 use crate::{composer::models, session::rows};
 
-fn effort_name(s: &str) -> String {
+pub(super) fn effort_name(s: &str) -> String {
     match s {
         "off" => "关闭",
         "low" => "低",

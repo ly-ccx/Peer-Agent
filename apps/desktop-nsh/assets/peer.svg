@@ -1,0 +1,10 @@
+<!-- Peer mark from Desktop ExecutorIcon.tsx -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <defs><mask id="peer" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+              <path d="M3.2 6.8 C2.9 4.7 3.5 2.5 4.6 2.4 C5.6 2.3 6.5 3.6 7.0 4.3 C7.6 4.1 8.4 4.1 9.0 4.3 C9.5 3.6 10.4 2.3 11.4 2.4 C12.5 2.5 13.1 4.7 12.8 6.8 C13.3 7.7 13.5 8.7 13.3 9.7 C12.9 12.1 10.9 13.6 8.0 13.6 C5.1 13.6 3.1 12.1 2.7 9.7 C2.5 8.7 2.7 7.7 3.2 6.8 Z"
+                fill="white" />
+              <rect x="5.4" y="7.5" width="1.15" height="2.0" rx="0.58" fill="black" />
+              <rect x="8.8" y="7.5" width="1.15" height="2.0" rx="0.58" fill="black" />
+            </mask></defs>
+  <rect width="16" height="16" fill="currentColor" mask="url(#peer)"/>
+</svg>

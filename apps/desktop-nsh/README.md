@@ -39,7 +39,7 @@ LAB_PATCH="$O/review.diff" node lab/bench.mjs "$UI" "$ELECTRON_APP" "$O/bench.js
 
 - demo 使用 stdio。stage 和正式对照使用当前进程启动并核验 PID 的 daemon，初始化令牌只在内存中传递。UI 与后台队列有界，后台每 100 ms 检查请求截止时间，每 30 秒独立心跳。断线后最多两次重新握手，不重放变更请求。单窗口、单活动会话。实验输入命令只投递到本程序的隐藏窗口。
 - lab/fixture 是独立样本准备工具，使用仓库的项目库创建隔离工作树，提交真实变更，将测试任务置为完成，执行确定性复验，再预置接受状态。另经 MatterService 生成规格及报告。合回、冲突、卡片处理、拍板和报告回读都由签名包 Core 执行。多文件补丁来自同一工作树的 git diff，由驱动传入。此样本不证明 Matter 的 diff.json 或真实模型生成完整链路。
-- 门协议按题接收 optionId 或 text，多项选择表示为多个独立问题。race 模拟同一版本的另一次提交。额度数字、活动图和重试状态为离线样本。设置列表取自清单，参数为本地预览。历史试验使用 10,000 条合成消息，先显示后 5,000 条，再插入前半段。锚点保存消息序号与行内偏移。
+- 早期 stage.mjs 的 race 模拟同一版本的另一次提交。模拟 Core 的离线用量样本仅用于 --lab 交互验收。历史试验使用 10,000 条合成消息，先显示后 5,000 条，再插入前半段。锚点保存消息序号与行内偏移。
 - Canvas 单独用 --no-web 将 Root capabilities 设为空对象，只运行预编译模板。默认仅授予内联 WebView，hosts 为空，每次生成独立随机 CSP nonce，使用非持久化存储。禁止借此承载不可信 HTML 或任意脚本。公开 ps 子进程统计不包含 launchd 管理的 WebKit XPC 服务，不能据此断言其内存已释放。系统 WebKit 和 GTK 不随包分发。
 - bench 对同一快照交替运行。Electron 保留外层 macOS 沙箱，仅在临时回环 inspector 实验中关闭 Chromium 内层沙箱。禁止在个人环境复用这些参数。Electron 冷启和用量窗口使用真实产品，压力数据使用 renderer-control.js 的 DOM、文本补丁和隔离 iframe。它们与原生控件的工作量不同。空白组静置 5 秒，随后以进程 CPU 累计时间差测 10 秒。RSS 包含共享页。
 - 子项目 Cargo.lock 固定三端解析。syntax/ 仅提供 nsh-base 使用的单个加载接口，内含自写 Rust 子集和纯文本。默认语法包和主题资产不进入候选。THIRD_PARTY_NOTICES.md 随实验包复制。签名 Core 的准确 SBOM、操作系统库及最终安装包仍须单独复核。
@@ -78,4 +78,18 @@ python3 lab/contrast.py "$O" --stage1
 - 正常对话只读真实历史。10K 压测与离线展示面需要 `--lab`，要同时启用真实隔离 Core 还需 `--real-core`。S1 驱动仅在测试已落库但回执丢失时额外启用 `--lose-receipt`。
 - 使用 Core 的 workspaceId 作为 Bot 键。草稿、滚动位置、主题、窗口尺寸、引擎偏好及未决操作只写入 `$PEER_DATA_HOME/nsh-companion-state.v1.json`。手动提交前写入操作标识，Core 以 inputId 标识输入。恢复只核对 Core 投影，绝不重发。未确认的卡片操作需核对最新卡片。
 - 选择器读取真实实例探测结果，按请求传入 runtimeOverride。已锁定的会话仍由 Core 拒绝不兼容的切换。图片、UTF-8 文本均需本地可读，总计不超过 32 MiB，单份文本不超过 512 KiB。隐藏验收通过本地样本命令挂载文件，不弹出系统面板。
-- 使用同仓 Desktop 的官方执行引擎 SVG，来源见 `../desktop/renderer/src/assets/runtime-icons/SOURCES.md`。未安装的引擎不会伪造模型选项。外部引擎授权、长期规则、账本、发行签名及系统输入法矩阵仍需独立验证。
+- 使用同仓 Desktop 的官方执行引擎 SVG，来源见 `../desktop/renderer/src/assets/runtime-icons/SOURCES.md`。未安装的引擎不会伪造模型选项。外部引擎授权、长期规则、发行签名及系统输入法矩阵仍需独立验证。
+
+## S1.2 隐藏伴侣验收
+
+复用 S1.1 的 UI、CORE、F、O。先运行 Stage 0 的 shots。使用未加 --lab 的 Release 宿主，所有测试进程均由隔离驱动启动。需要系统 Python 3 执行仓内离线 ACP 桩。重新编译样本工具后执行下列命令。
+
+```sh
+node lab/stage2.mjs
+python3 lab/contrast.py "$O" --stage2
+```
+
+- 「额度」显示上海时区近 30 天的原币种账本、最近 21 天的活动及本机请求缓存命中率。点击柱子查看当日明细。只有点击「读取本机日志」才为本次进程开启 Codex 和 Claude Code 本机日志。订阅制参考与 API 费用分开。测试使用 schema v2 记录、本机临时 Codex 日志和离线 agy usage --json 桩。
+- 「设置」从 Core 列出本机实例。更多菜单可以保存发现的实例、启停外部实例、调整空闲释放时间和设置已准入的默认实例。写入使用 expectedRevision 并重新查询，已有对话绑定仍由 Core 判定。
+- 「工作现场」按 Bot 查询任务及事件。Round 28 的 diff.json 含文件统计，同一运行的报告若含完整 diff 或 patch 围栏，可在「改动」查看统一补丁。验收工具从隔离工作树真实提交生成报告补丁，宿主仅使用 Core 返回的产物。
+- 拍板草稿随输入按 Bot、事项、门和版本写入既有伴侣状态文件。Round 28 只接受每题 optionId 或 text。允许自由回复的题可以多选，按选项原文、独立回复、附在最后一道可回复题的全局说明组成 text。超出 2048 字节时保稿并提示精简。第二个本机客户端会验证不支持的字段、并发冲突及正常提交后的 lastGate。

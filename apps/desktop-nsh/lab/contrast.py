@@ -163,3 +163,41 @@ if sys.argv[2:] == ["--stage1"]:
             )
         result[theme]["companion"] = shots
     (root / "s1-contrast.json").write_text(json.dumps(result, indent=2) + "\n")
+
+if sys.argv[2:] == ["--stage2"]:
+    for theme, ink, soft, paper, wash, added, tokens in [
+        ("paper", "282825", "62625f", "ffffff", "f3f3f0", "e6f4e9",
+         "6639ba 0550ae 8a4500 525860 282825"),
+        ("obsidian", "f2f1ee", "aaa9a5", "222224", "303033", "2a3a30",
+         "c9a4ff 8bc4ff f5b27a a8b0b9 f2f1ee"),
+    ]:
+        shots = {}
+        for page in ["usage-real", "runtime-settings", "matter-diff-gate"]:
+            image, profile = load(f"s2-{theme}-{page}", prefix="")
+            assert image.size == (2560, 1720)
+            box = {
+                "usage-real": (460, 210, 2100, 1510),
+                "runtime-settings": (540, 160, 2500, 1650),
+                "matter-diff-gate": (530, 110, 1530, 1640),
+            }[page]
+            colors = region(image, box)
+            surfaces = [sample(colors, fill, 3000) for fill in (paper, wash)]
+            backgrounds = [lum(bytes.fromhex(row["sample"])) for row in surfaces]
+            blue = sum(n for (r, g, b), n in colors.items()
+                       if b - r > 48 and b - g > 24 and b > 130)
+            assert blue == 0, (page, blue)
+            shots[page] = dict(
+                profile=profile, surfaces=surfaces, blueFocusPixels=blue,
+                body=sample(colors, ink, 30, 4, backgrounds),
+                secondary=sample(colors, soft, 10, 4, backgrounds),
+            )
+            if page == "matter-diff-gate":
+                patch = region(image, (1640, 835, 2480, 1620))
+                bg_row = sample(patch, added, 30000)
+                bg = lum(bytes.fromhex(bg_row["sample"]))
+                syntax = [sample(patch, c, 10, 5, [bg]) for c in tokens.split()]
+                minimum = min(row["ratios"][0] for row in syntax)
+                assert minimum >= 5, (theme, minimum)
+                shots[page].update(diffTokens=syntax, minDiffRatio=minimum)
+        result[theme]["s2"] = shots
+    (root / "s2-contrast.json").write_text(json.dumps(result, indent=2) + "\n")

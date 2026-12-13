@@ -116,6 +116,9 @@ impl Link {
         if let Some(map) = v["params"].as_object_mut() {
             map.remove("_selection");
             map.remove("_decision");
+            map.remove("_flight");
+            map.remove("_poll");
+            map.remove("_force");
         }
         if (if high { &self.priority } else { &self.data })
             .try_send(v)
@@ -370,7 +373,7 @@ mod tests {
     fn local_stamps_stay_out_of_rpc() {
         let (mut link, _control, data) = Link::new();
         let mut request = pending("project.bot.actHandoffCard");
-        request.params = json!({"_decision":"op","_selection":3,"operationId":"op"});
+        request.params = json!({"_decision":"op","_selection":3,"operationId":"op","_flight":"flight","_poll":1,"_force":false});
         assert!(link.submit(request).is_ok());
         assert_eq!(
             data.try_recv().unwrap()["params"],

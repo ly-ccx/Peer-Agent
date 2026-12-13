@@ -147,69 +147,6 @@ pub(super) fn handoff_card(s: Session) -> View {
     panel
 }
 
-pub(super) fn decision(s: Session) -> View {
-    let r = s.review;
-    let g = r.gate.get();
-    let mut panel = view()
-        .gap(px(18.))
-        .p(px(32.))
-        .child(heading("需要你拍板"))
-        .child(label(string(&g["contextMd"]), 15., SOFT));
-    for (i, q) in rows(&g["questions"]).iter().enumerate() {
-        let mut line = row().child(view().w(px(215.)).child(title(string(&q["prompt"]))));
-        for o in rows(&q["options"]) {
-            let id = string(&o["id"]);
-            let active = id.clone();
-            line = line.child(
-                button("选择", move || r.choices.update(|v| v[i] = id.clone()))
-                    .px_4()
-                    .py_3()
-                    .bg(WASH)
-                    .style_when(
-                        move || r.choices.with(|v| v.get(i) == Some(&active)),
-                        |v| v.bg(tone(0xd3e8dc, 0x305045)),
-                    )
-                    .child(label(string(&o["label"]), 14., INK)),
-            );
-        }
-        panel = panel.child(line);
-    }
-    panel
-        .child(
-            view().rounded(px(14.)).bg(WASH).p_4().child(
-                input()
-                    .focus_within(keyboard_ring)
-                    .multiline(true)
-                    .placeholder("补充说明将替代附加条件选项")
-                    .placeholder_color(|| color(SOFT))
-                    .h(px(92.))
-                    .text_color(INK)
-                    .text_size(px(15.))
-                    .caret_color(|| color(INK))
-                    .value(move || r.notes.get())
-                    .on_change(move |v: &str| r.notes.set(v.into()))
-                    .on_composition_change(move |c: &Composition| {
-                        s.composing.set(c.composing);
-                        println!("{}", serde_json::json!({"gateIme":c.composing}));
-                    })
-                    .submit_behavior(SubmitBehavior::Submit)
-                    .on_submit(move |_: &str| s.answer(false)),
-            ),
-        )
-        .child(
-            row()
-                .child(label("Enter 提交      Shift + Enter 换行", 13., SOFT))
-                .child(view().flex_1())
-                .child(
-                    button("提交决定", move || s.answer(false))
-                        .px_4()
-                        .py_3()
-                        .bg(INK)
-                        .child(label("提交决定", 14., PAPER)),
-                ),
-        )
-        .child(text(move || r.reply.get()).text_color(INK))
-}
 pub(super) fn scroll(s: Session, file: &str) {
     if let Some(api) = s.review.diff.api::<DiffViewApi>() {
         if file == "middle" {
@@ -268,18 +205,27 @@ pub(super) fn delivery(s: Session) -> View {
                 ),
         );
     if !patch.is_empty() {
-        let diff=diff_view().component_ref(&s.review.diff)
-            .patch(SharedString::from(patch))
-            .layout(DiffLayout::Unified)
-            .line_numbers(true)
-            .on_scroll(|event:&DiffViewEvent|{
-                if let DiffViewEvent::Scroll(o,c,v)=event{
-                    println!("{}",serde_json::json!({"diffY":o.y.0,"content":c.height.0,"viewport":v.height.0}));
-                }
-            }).size_full();
+        let diff = patch_view(s, patch);
         body = body
             .child(nav)
             .child(view().flex_1().overflow_hidden().child(diff));
     }
     body
+}
+
+pub(super) fn patch_view(s: Session, patch: String) -> impl IntoElement {
+    diff_view()
+        .component_ref(&s.review.diff)
+        .patch(SharedString::from(patch))
+        .layout(DiffLayout::Unified)
+        .line_numbers(true)
+        .on_scroll(|event: &DiffViewEvent| {
+            if let DiffViewEvent::Scroll(o, c, v) = event {
+                println!(
+                    "{}",
+                    serde_json::json!({"diffY":o.y.0,"content":c.height.0,"viewport":v.height.0})
+                );
+            }
+        })
+        .size_full()
 }

@@ -48,7 +48,8 @@ pub struct Session {
     pub review: crate::state::Review,
     pub bots: Signal<Vec<V>>,
     pub active: Signal<V>,
-    pub engines: Signal<Vec<String>>,
+    pub engines: crate::engines::Engines,
+    pub ledger: crate::usage::Ledger,
     pub composer: crate::composer::Composer,
     pub timeline: crate::timeline::Timeline,
     pub draft: Signal<String>,
@@ -80,7 +81,8 @@ impl Session {
             review: crate::state::Review::new(),
             bots: signal(vec![]),
             active: signal(V::Null),
-            engines: signal(vec![]),
+            engines: crate::engines::Engines::new(),
+            ledger: crate::usage::Ledger::new(),
             composer: crate::composer::Composer::new(),
             timeline: crate::timeline::Timeline::new(),
             draft: signal(String::new()),
@@ -132,6 +134,8 @@ impl Session {
         }
         let changed = self.scope()["workspaceId"] != profile["workspaceId"];
         if changed {
+            self.panel.set(false);
+            self.review.summary.set(String::new());
             self.review.confirm.set(String::new());
             self.review.gate.set(V::Null);
             self.review.page.set(String::new());
@@ -155,19 +159,7 @@ impl Session {
         let mut cards = self.scope();
         cards["view"] = json!("cards");
         self.scoped("project.bot.readConversation", cards);
-        call(
-            "project.matter.list",
-            json!({"workspaceId":self.scope()["workspaceId"]}),
-        );
-    }
-    pub fn open(self, m: V) {
-        self.spec.set(String::new());
-        self.report.set(String::new());
-        self.detail.set(m.clone());
-        call(
-            "project.matter.get",
-            json!({"workspaceId":self.scope()["workspaceId"],"matterId":m["matterId"]}),
-        );
+        self.reload_matters();
     }
     pub fn approvals(self) {
         let mut req = self.scope();
@@ -216,11 +208,26 @@ impl Session {
         {
             return;
         }
+        if method.starts_with("runtime.instances.") {
+            self.engines.receive(self, method, &q, &r);
+            return;
+        }
+        if matches!(
+            method,
+            "usage.snapshot" | "classic.usage.cacheHitRate" | "classic.llm.catalog"
+        ) {
+            self.ledger.receive(method, &q, r);
+            return;
+        }
         if matches!(
             method,
             "project.matter.ask_gate" | "project.matter.answer_gate"
         ) {
             self.decision_result(method, &q, &r);
+            return;
+        }
+        if method.starts_with("project.matter.") {
+            self.matter_result(method, &q, &r);
             return;
         }
         if let Some(operation) = q["_decision"].as_str() {
@@ -292,6 +299,8 @@ impl Session {
                 self.deciding.set(false);
                 self.composer.inflight.set(String::new());
                 self.review.sending.set(false);
+                self.panel.set(false);
+                self.review.summary.set(String::new());
                 self.review.confirm.set(String::new());
                 self.status
                     .set("OutcomeUnknown · 连接中断，请核对未完成的操作".into());
@@ -312,18 +321,10 @@ impl Session {
                 let mut labels: Vec<_> = all.iter().map(|v| string(&v["displayName"])).collect();
                 labels.sort_by_key(|s| s != "Peer Core");
                 println!("{}", json!({"manifests":all.len(),"selector":labels}));
-                self.engines.set(labels);
+
                 if !crate::core_rpc::mock_mode() {
-                    call("runtime.instances.probe", json!({"all":true}))
+                    self.engines.refresh()
                 }
-            }
-            "runtime.instances.probe" => {
-                let probes = rows(&r["probes"]);
-                println!(
-                    "{}",
-                    json!({"probes":probes.len(),"models":probes.iter().map(crate::composer::models).collect::<Vec<_>>()})
-                );
-                self.composer.probes.set(probes)
             }
             "directory_changed" if self.ready.get_untracked() => {
                 call("project.bot.list", json!({}))
@@ -456,41 +457,6 @@ impl Session {
             "project.bot.decideApproval" => {
                 self.composer.approval.set(V::Null);
                 self.approvals()
-            }
-            "project.matter.list" => {
-                let active = rows(&r["active"]);
-                if let Some(m) = active
-                    .iter()
-                    .find(|v| v["latestReportArtifact"].is_object())
-                    .or(active.first())
-                {
-                    self.open(m.clone())
-                }
-                self.matters.set(active)
-            }
-            "project.matter.get" => {
-                let m = &r["matter"];
-                self.detail.set(m.clone());
-                for kind in ["specArtifact", "latestReportArtifact"] {
-                    if let Some(path) = m[kind]["relativePath"].as_str() {
-                        call(
-                            "project.matter.read_artifact",
-                            json!({"workspaceId":q["workspaceId"],"matterId":q["matterId"],"relativePath":path,"version":1}),
-                        );
-                    }
-                }
-            }
-            "project.matter.read_artifact" => {
-                let preview = string(&r["text"]);
-                println!(
-                    "{}",
-                    json!({"artifact":q["relativePath"],"bytes":preview.len()})
-                );
-                if q["relativePath"] == "spec.md" {
-                    self.spec.set(preview)
-                } else {
-                    self.report.set(preview)
-                }
             }
             _ => {}
         }
