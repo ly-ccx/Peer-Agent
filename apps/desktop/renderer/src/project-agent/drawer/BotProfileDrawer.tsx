@@ -188,12 +188,7 @@ export function BotProfileDrawer({
       if (!stillOurs || !opener?.isConnected || opener.closest('[inert]')) return;
       focusWithoutScroll(opener);
     };
-    requestAnimationFrame(() => {
-      restore();
-      // A skipped row can drop programmatic focus when its visibility override
-      // settles. One more frame puts it back if focus is still unowned.
-      requestAnimationFrame(restore);
-    });
+    requestAnimationFrame(restore);
   };
   // A closed dock has no focus root until the entry transition mounts its body.
   useBotDrawerFocus(docked && memory.open && dockPhase === 'on', bodyRef, triggerRef, close, resourceCover);

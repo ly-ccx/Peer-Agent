@@ -358,6 +358,7 @@ impl MatterStore {
         command: impl FnOnce(&MatterWrite<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         let mut db = self.connect(true)?.ok_or(MatterStoreError::Unavailable)?;
+        let started = std::time::Instant::now();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(MatterStoreError::from)?;
@@ -373,7 +374,47 @@ impl MatterStore {
             hook: self.hook,
         })?;
         tx.commit().map_err(MatterStoreError::from)?;
+        observe_write(&db, &self.path, started.elapsed());
         Ok(result)
+    }
+}
+
+// Process-wide write counters, with a physical WAL sample from the triggering database.
+// Physical slots may include old generations and are not a checkpoint backlog.
+fn observe_write(db: &Connection, path: &Path, elapsed: Duration) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static MICROS: AtomicU64 = AtomicU64::new(0);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    COUNT.fetch_add(1, Relaxed);
+    MICROS.fetch_add(elapsed.as_micros() as u64, Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let next = NEXT.load(Relaxed);
+    if now < next
+        || NEXT
+            .compare_exchange(next, now + 60, Relaxed, Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if let (Ok(bytes), Ok(pages), Ok(size)) = (
+        std::fs::metadata(wal).map(|m| m.len()),
+        db.pragma_query_value(None, "wal_autocheckpoint", |r| r.get::<_, u64>(0)),
+        db.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0)),
+    ) {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "matter_wal bytes={bytes} slots={} autocheckpoint={pages} writes={} write_us={}",
+            bytes.saturating_sub(32) / (size + 24),
+            COUNT.load(Relaxed),
+            MICROS.load(Relaxed)
+        );
     }
 }
 
@@ -1344,6 +1385,24 @@ mod tests {
         store.mutate("scope", operation, &json!({"id":id}), |tx| {
             tx.create(id, document(id))
         })
+    }
+
+    #[test]
+    fn wal_observation_preserves_integrity_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(dir.path());
+        create(&store, "sample", "operation").unwrap();
+        let db = store.connect(false).unwrap().unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            8
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "quick_check", |r| r.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
     }
 
     #[test]

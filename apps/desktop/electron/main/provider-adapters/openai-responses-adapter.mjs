@@ -1,3 +1,4 @@
+import { isUiSenderReady } from '../main-window-recovery.mjs';
 // OpenAI Responses API 流式传输适配器(ChatGPT 订阅链路)。ADR 28。
 //
 // 与 openai-chat-adapter 返回相同的契约:
@@ -157,7 +158,7 @@ function consumeResponsesEvent(parsed, state, webContents, streamId) {
         if (hasLiteralToolCallSyntax(delta)) {
           state.pseudoToolTextDetected = true;
         }
-        webContents.send('chat:stream:delta', { streamId, content: delta });
+        if (isUiSenderReady(webContents)) webContents.send('chat:stream:delta', { streamId, content: delta });
       }
       break;
     }
@@ -171,7 +172,7 @@ function consumeResponsesEvent(parsed, state, webContents, streamId) {
           ? 'summary'
           : 'reasoning';
         state.thinkingContent += delta;
-        webContents.send('chat:stream:thinking', { streamId, content: delta, kind });
+        if (isUiSenderReady(webContents)) webContents.send('chat:stream:thinking', { streamId, content: delta, kind });
       }
       break;
     }
@@ -223,7 +224,7 @@ function consumeResponsesEvent(parsed, state, webContents, streamId) {
           // 无数据（字段缺失）时留空，区别于上游明确返回的 0。
           ...(cacheWriteTokens != null ? { cacheWriteTokens } : {}),
         };
-        webContents.send('chat:stream:usage', { streamId, usage: state.usage });
+        if (isUiSenderReady(webContents)) webContents.send('chat:stream:usage', { streamId, usage: state.usage });
       }
       // 语义终态：Grok/部分代理在 completed 后可能不关 TCP，不能再死等 reader.read()。
       state.terminal = 'completed';

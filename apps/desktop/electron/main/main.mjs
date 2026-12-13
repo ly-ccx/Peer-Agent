@@ -1,3 +1,4 @@
+import { createMainWindowRecovery, diagnosticWriter, sendWhenReady, isUiSenderReady, isWindowReadyForUi, getReadyUiWindows } from './main-window-recovery.mjs';
 import { readRoutingRuntimeDirectory, recordRoutingRuntimeProbes, markRoutingProbeFailure } from './routing-runtime-directory.mjs';
 import { createBotBusIpcRegistrations } from './ipc/register-bot-bus-ipc.mjs';
 import './slow-timer-probe.mjs';
@@ -345,6 +346,10 @@ function setDockIcon(appearance = settingsStore.getAll().appearance) {
 }
 
 const dataHome = getDataHome();
+const recoveryLog = diagnosticWriter(dataHome, 'renderer-recovery.log');
+function readyWindows() {
+  return getReadyUiWindows(BrowserWindow).filter(win => !providerBillingSync.ownsContents(win.webContents));
+}
 {
   let legacyUserData = null;
   try {
@@ -420,6 +425,7 @@ const classicSessions = createSessionService(classicAdapter);
 // fan-out 广播（最小间隔 2s，payload 携带合并 scope）。治理 ~300ms 自激循环，详见
 // task-overview-broadcast.mjs 头注释与知识库 multi-task-ui-performance-remediation.md §12。
 const taskOverviewBroadcast = createTaskOverviewBroadcastScheduler({
+  hasUi: () => readyWindows().length > 0,
   broadcast: (channel, payload) => broadcastToAllWindows(channel, payload),
 });
 const stopConversationChangeSubscription = classicSessions.subscribeRevision({}, (event) => {
@@ -429,13 +435,14 @@ const stopConversationChangeSubscription = classicSessions.subscribeRevision({},
   });
   if (event.writerPid === process.pid) return;
 
+  trayController?.scheduleRefresh?.();
+  if (!readyWindows().length) return;
   const workspacePath = typeof event.workspacePath === 'string' ? event.workspacePath : null;
   if (workspacePath && existsSync(workspacePath)) {
     broadcastToAllWindows('workspaces:changed', { workspacePath });
   }
 
   broadcastToAllWindows('conversations:changed', event);
-  trayController?.scheduleRefresh?.();
 });
 
 const automationStore = createAutomationStore({
@@ -490,6 +497,11 @@ function notifyProjectBotConversationChanged({ workspaceId, conversationId } = {
 }
 const computerUseHotkey = createComputerUseHotkey({ shortcuts: globalShortcut, stop: () => classicCoreBridge.computerUseEmergencyStop() });
 const classicCoreBridge = createClassicCoreBridge({
+  hasUi: () => readyWindows().length > 0,
+  onBackgroundChange: () => {
+    trayController?.refreshBadge();
+    void trayPopoverController?.publish?.();
+  },
   getClient: () => peerCoreClient,
   computerUseHotkeyStatus: computerUseHotkey.status,
   getLocalToolHost: () => localToolHost,
@@ -749,9 +761,8 @@ function desktopContinuityContextFromProjection(projection) {
 
 // 向所有渲染窗口广播一个事件(用于全局活跃流状态等不绑定单一 streamId 的通知)。
 function broadcastToAllWindows(channel, payload) {
-  const wins = BrowserWindow.getAllWindows();
-  for (const win of wins) {
-    if (!win.isDestroyed() && !providerBillingSync.ownsContents(win.webContents)) win.webContents.send(channel, payload);
+  for (const win of readyWindows()) {
+    win.webContents.send(channel, payload);
   }
   if (channel === 'project-agent:changed') trayController?.refreshBadge();
   if (channel === 'project-agent:changed' || channel === 'automations:changed') {
@@ -789,20 +800,12 @@ function openConversationFromTaskNotification(payload = {}) {
       mainWindow.show();
       mainWindow.focus();
     }
-    if (conversationId) {
-      mainWindow.webContents.send('quick-chat:open-conversation', eventPayload);
-    }
+    if (conversationId) sendWhenReady(mainWindow, 'quick-chat:open-conversation', eventPayload);
     return true;
   }
-  // 主窗口不存在时先创建，再在 did-finish-load 后发送（简化：创建后立即 send，renderer 会挂 listener）
-  createWindow();
-  const created = getPeerAgentMainWindow();
-  if (created && !created.isDestroyed() && conversationId) {
-    created.webContents.once('did-finish-load', () => {
-      if (!created.isDestroyed()) {
-        created.webContents.send('quick-chat:open-conversation', eventPayload);
-      }
-    });
+  const created = createWindow();
+  if (conversationId) {
+    sendWhenReady(created, 'quick-chat:open-conversation', eventPayload);
     return true;
   }
   return false;
@@ -821,25 +824,18 @@ function openBotFromSurfacing(payload = {}) {
     messageId: typeof payload.messageId === 'string' ? payload.messageId : null,
     source: 'project-agent-notification',
   };
-  const send = () => {
-    if (!window.isDestroyed()) window.webContents.send('quick-chat:open-conversation', eventPayload);
-  };
-  if (window.webContents.isLoadingMainFrame()) window.webContents.once('did-finish-load', send);
-  else send();
+  sendWhenReady(window, 'quick-chat:open-conversation', eventPayload);
   return true;
 }
 
 function openAutomationRunFromNotification(payload = {}) {
-  showOrCreateMainWindow();
-  const window = getMainWindow();
+  const window = showOrCreateMainWindow();
   if (!window || window.isDestroyed()) return;
-  const send = () => window.webContents.send('automations:open-run', {
+  sendWhenReady(window, 'automations:open-run', {
     automationId: typeof payload.automationId === 'string' ? payload.automationId : '',
     runId: typeof payload.runId === 'string' ? payload.runId : '',
     conversationId: payload.conversationId ?? null,
   });
-  if (window.webContents.isLoadingMainFrame()) window.webContents.once('did-finish-load', send);
-  else send();
 }
 
 function showOrCreateMainWindow() {
@@ -857,25 +853,7 @@ function showOrCreateMainWindow() {
 }
 
 function sendMainWindowChannel(channel, payload) {
-  const existing = getPeerAgentMainWindow();
-  if (existing && !existing.isDestroyed()) {
-    if (!handleElectronTestWindowReveal(existing)) {
-      if (existing.isMinimized()) existing.restore();
-      existing.show();
-      existing.focus();
-    }
-    existing.webContents.send(channel, payload);
-    return;
-  }
-  createWindow();
-  const created = getPeerAgentMainWindow();
-  if (created && !created.isDestroyed()) {
-    created.webContents.once('did-finish-load', () => {
-      if (!created.isDestroyed()) {
-        created.webContents.send(channel, payload);
-      }
-    });
-  }
+  sendWhenReady(showOrCreateMainWindow(), channel, payload);
 }
 
 function openTrayNewChat() {
@@ -1365,9 +1343,9 @@ function getTrustedRendererLocation() {
 
 function loadRendererWindow(targetWindow) {
   if (isDev) {
-    void targetWindow.loadURL(getTrustedRendererLocation());
+    return targetWindow.loadURL(getTrustedRendererLocation());
   } else {
-    void targetWindow.loadFile(getRendererIndexPath());
+    return targetWindow.loadFile(getRendererIndexPath());
   }
 }
 
@@ -1534,7 +1512,7 @@ const providerAccessApplicationService = createProviderAccessApplicationService(
   writeClipboard: (text) => clipboard.writeText(text),
   sendOAuthEvent: (sender, channel, payload) => {
     const target = getOAuthWindowWebContents(sender, BrowserWindow.getAllWindows());
-    target?.send(channel, payload);
+    if (isUiSenderReady(target)) target.send(channel, payload);
   },
   recordBaseline: (reason, provider) => recordProviderBaseline(reason, provider),
 });
@@ -1678,7 +1656,7 @@ const browserCoreApplicationService = createBrowserCoreApplicationService({
         ? { sourceSender, recipient, conversationId: registration.conversationId, browserTabId: registration.browserTabId } : null; },
     prepare: request => resourceFeedbackPreparation.prepare(request), isZh: () => sessionStore.getSession().locale?.startsWith('zh'),
     popup: item => popupResourceFeedback(BrowserWindow.fromWebContents(sourceSender), item),
-    report: notice => { if (!sourceSender.isDestroyed()) sourceSender.send('resource-feedback:notice', notice); },
+    report: notice => { if (isUiSenderReady(sourceSender)) sourceSender.send('resource-feedback:notice', notice); },
   }),
   getActiveWebContentsId,
   registerWebContents: (registration) => {
@@ -1728,7 +1706,7 @@ const embeddedBrowserHost = createEmbeddedBrowserHost({
       && browserOwner(source.conversation) === source.bot;
   },
   publish: (source, phase) => {
-    if (!source.sender.isDestroyed()) source.sender.send('browser:control-state', { tab: source.tab, phase });
+    if (isUiSenderReady(source.sender)) source.sender.send('browser:control-state', { tab: source.tab, phase });
   },
 });
 
@@ -1949,7 +1927,7 @@ const resourceEditStorage = createResourceEditStorage({ rootDir: path.join(dataH
 const resourceEditSources = createResourceEditSources({ fileAccess: fileAccessApplicationService, resourceWindows: resourceWindowController,
   getRole: sender => trustedWindowRegistry.getRole(sender), getOwner: resourceEditOwner });
 const resourceEdits = createResourceEditApplicationService({ storage: resourceEditStorage,
-  notify: (sender, notice) => sender.send('resource-edit:changed', notice),
+  notify: (sender, notice) => isUiSenderReady(sender) && sender.send('resource-edit:changed', notice),
   getRole: sender => trustedWindowRegistry.getRole(sender), getOwner: resourceEditOwner,
   getWindowId: sender => { const window = BrowserWindow.fromWebContents(sender); return window && !window.isDestroyed() ? `window-${window.id}` : null; },
   readSource: resourceEditSources.read, isSourceCurrent: resourceEditSources.isCurrent, canReadRetained: resourceEditSources.canReadRetained,
@@ -2791,9 +2769,26 @@ function createWindow() {
     allowedLocations: [getTrustedRendererLocation()],
   });
 
+  const recovery = createMainWindowRecovery({
+    app, win: mainWindow, WebContentsView, loadRendererWindow, log: recoveryLog,
+    invalidate: sender => {
+      documentPreviewAccess.revoke(sender);
+      if (!readyWindows().length) taskOverviewBroadcast.invalidate();
+    },
+    reveal: () => revealMainWindow(),
+    nativeFallback: async (retry, close) => {
+      if (silentElectronTest || mainWindow.isDestroyed()) return;
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'error', message: '界面进程意外退出', buttons: ['重新加载界面', '关闭窗口'], cancelId: 1,
+      });
+      if (response === 0) retry();
+      else close();
+    },
+  });
+
   // Electron native fullscreen changes traffic-light spacing independently of :fullscreen.
   const sendFullscreenState = () => {
-    if (mainWindow.isDestroyed()) return;
+    if (!isWindowReadyForUi(mainWindow)) return;
     mainWindow.webContents.send('window:fullscreen-changed', {
       fullscreen: mainWindow.isFullScreen(),
     });
@@ -2817,7 +2812,7 @@ function createWindow() {
     setTimeout(revealMainWindow, 0);
   });
 
-  loadRendererWindow(mainWindow);
+  recovery.load();
   return mainWindow;
 }
 
@@ -3516,7 +3511,7 @@ function handleChatSend({
       : hasResourceFeedback
         ? 'history_resource_feedback_unsupported'
         : 'classic_core_bridge_invalid_send_params';
-    if (sender && typeof sender.send === 'function' && !sender.isDestroyed?.()) {
+    if (sender && typeof sender.send === 'function' && isUiSenderReady(sender)) {
       sender.send('chat:stream:error', {
         streamId,
         conversationId,
@@ -4096,7 +4091,7 @@ async function startAutomationRuntime() {
 
 function notifyBotBus(notice) {
   const mainWindow = getPeerAgentMainWindow();
-  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+  if (isWindowReadyForUi(mainWindow)) {
     mainWindow.webContents.send('bot-bus:changed', notice);
   }
 }
@@ -4110,6 +4105,7 @@ async function startPeerCoreBridge() {
   });
   const externalCapabilities = collectDesktopExternalCapabilities();
   const client = createPeerCoreClient({
+    onFrameWarning: diagnosticWriter(dataHome, 'core-frames.log'),
     binaryPath,
     dataHome,
     transport: isPeerCoreDaemonEnabled() ? 'daemon' : 'stdio',

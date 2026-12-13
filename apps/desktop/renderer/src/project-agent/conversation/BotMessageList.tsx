@@ -250,7 +250,6 @@ export function BotMessageList({
       {scroll.visibleRows.map((row) => (
         <ConversationRowView key={conversationRowKey(row)} rowKey={conversationRowKey(row)}
           settled={!(row.type === 'reply' && replyRowRunning(row))}
-          intrinsicSize={scroll.rowBlockSize(conversationRowKey(row))}
           entering={!previousRows.current.keys.has(conversationRowKey(row)) && row.type === 'message'
             && row.message.kind === 'user_input' && (['sending', 'received'].includes(row.message.pending ?? '') || followingNewInput)}
           className={`bot-thread-row${row.type === 'message' && isRetiredRecovery(row.message.cards) && !row.narration?.length ? ' is-recovery-history' : ''}`}>

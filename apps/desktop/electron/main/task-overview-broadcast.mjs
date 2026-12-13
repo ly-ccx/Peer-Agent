@@ -30,6 +30,7 @@ export const TASK_OVERVIEW_MAX_SCOPE_IDS = 8;
  */
 export function createTaskOverviewBroadcastScheduler({
   broadcast,
+  hasUi = () => true,
   minIntervalMs = TASK_OVERVIEW_MIN_INTERVAL_MS,
   maxScopeIds = TASK_OVERVIEW_MAX_SCOPE_IDS,
   now = () => Date.now(),
@@ -76,6 +77,7 @@ export function createTaskOverviewBroadcastScheduler({
      * @param {{ reason?: string, planId?: string | null, conversationId?: string | null }} [request]
      */
     request(request = {}) {
+      if (!hasUi()) return;
       if (flushed) return;
       const reasons = pending ? pending.reasons : new Set();
       const planIds = pending ? pending.planIds : new Set();
@@ -111,6 +113,12 @@ export function createTaskOverviewBroadcastScheduler({
         timer = null;
       }
       if (pending) emit();
+    },
+
+    invalidate() {
+      if (timer !== null) clearTimer(timer);
+      timer = null;
+      pending = null;
     },
 
     /** 停止调度（app quit）。 */

@@ -1,3 +1,4 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 import { updateComputerUsePolicy } from './computer-use-hotkey.mjs';
 import { PARENT_COORDINATION_VERSION } from '@peer-agent/protocol';
 import { randomUUID } from 'node:crypto';
@@ -110,7 +111,9 @@ export function createClassicCoreBridge({
   getClient,
   computerUseHotkeyStatus = () => false,
   getLocalToolHost = () => null,
-  broadcast = null,
+  broadcast: publish = null,
+  hasUi = () => true,
+  onBackgroundChange = null,
   onGoalPlanChanged = null,
   onProjectBotConversationChanged = null,
   onProjectBotHostStateChanged = null,
@@ -119,6 +122,10 @@ export function createClassicCoreBridge({
   compactionRegistry = null,
   logger = console,
 } = {}) {
+  const broadcast = (channel, payload) => {
+    if (hasUi()) publish?.(channel, payload);
+  };
+
   const activeStreams = new Map();
   const pendingPermissions = new Map();
   const activeGoals = new Set();
@@ -225,6 +232,7 @@ export function createClassicCoreBridge({
   let globalPreferencesRevision;
   let globalPreferencesRead = 0;
   async function refreshGlobalBotPreferences({ force = false } = {}) {
+    if (!hasUi()) return;
     const request = ++globalPreferencesRead;
     if (!isAvailable()) return;
     const result = await projectBotGlobalPreferencesGet();
@@ -237,6 +245,7 @@ export function createClassicCoreBridge({
   let botTeamsRevision;
   let botTeamsRead = 0;
   async function refreshBotTeams({ force = false } = {}) {
+    if (!hasUi()) return;
     const request = ++botTeamsRead;
     if (!isAvailable()) return;
     const result = await botTeamsGet();
@@ -261,12 +270,18 @@ export function createClassicCoreBridge({
   }
 
   function pushBotChanges(workspaceIds, memoryPolicyChanged = false) {
+    if (!hasUi()) {
+      if (workspaceIds.length || pendingBotChanges.size) onBackgroundChange?.();
+      pendingBotChanges.clear();
+      pendingMemoryPolicyChange = false;
+      return;
+    }
     for (const id of workspaceIds) pendingBotChanges.add(id);
     pendingMemoryPolicyChange ||= memoryPolicyChanged;
     if (hostStatusRefresh || pendingBotChanges.size === 0) return;
     const generation = hostStatusGeneration;
     hostStatusRefresh = Promise.resolve().then(async () => {
-      while (generation === hostStatusGeneration && pendingBotChanges.size > 0) {
+      while (generation === hostStatusGeneration && pendingBotChanges.size > 0 && hasUi()) {
         const ids = [...pendingBotChanges];
         const memory = pendingMemoryPolicyChange;
         pendingBotChanges.clear();
@@ -343,7 +358,7 @@ export function createClassicCoreBridge({
 
   function sendToStreamSurface(record, method, params) {
     const wc = record?.webContents;
-    if (wc && typeof wc.send === 'function' && !wc.isDestroyed?.()) {
+    if (wc && typeof wc.send === 'function' && isUiSenderReady(wc)) {
       wc.send(method, params);
       return;
     }

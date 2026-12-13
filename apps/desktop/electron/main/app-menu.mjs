@@ -1,3 +1,4 @@
+import { isWindowReadyForUi } from './main-window-recovery.mjs';
 import { Menu } from 'electron';
 import { FIXED_SHORTCUTS, acceleratorFromInput } from '../shared/desktop-shortcuts.mjs';
 
@@ -130,13 +131,13 @@ export function buildAppMenu({ isDev = false, locale = 'en', hasActiveBrowser = 
         accelerator,
         registerAccelerator: false,
         click: () => {
-          if (!mainWindow?.isDestroyed() && mainWindow?.isFocused()) {
+          if (isWindowReadyForUi(mainWindow) && mainWindow.isFocused()) {
             mainWindow.webContents.send('shortcuts:action', action);
           }
         },
       })),
     });
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('shortcuts:changed', shortcuts);
+    if (isWindowReadyForUi(mainWindow)) mainWindow.webContents.send('shortcuts:changed', shortcuts);
   }
 
   // 编辑菜单：全部用 role，保证 macOS 下 ⌘C/⌘V/⌘X/⌘A/撤销/重做正常

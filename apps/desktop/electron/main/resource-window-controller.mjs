@@ -1,3 +1,4 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 import { silentElectronTest, handleElectronTestWindowReveal } from './electron-test-window.cjs';
 import { bindNativeFullscreen, nativeInsetChrome } from './native-window-chrome.mjs';
 import { createResourceWindowEditSource } from './resource-window-edit-source.mjs';
@@ -95,14 +96,14 @@ export function createResourceWindowController({ BrowserWindow, trustedWindows, 
         if (authorizedClose) { authorizedClose = false; return; }
         if (disposed || !binding.ok || binding.context.phase !== 'ready') return;
         event.preventDefault(); if (closing) return; closing = true;
-        void handoffs.request(win.webContents, context, 'checkpoint', requestId => win.webContents.send('resource-window:checkpoint-request', { requestId, identity: context }))
+        void handoffs.request(win.webContents, context, 'checkpoint', requestId => isUiSenderReady(win.webContents) && win.webContents.send('resource-window:checkpoint-request', { requestId, identity: context }))
           .then(status => {
             closing = false;
             if (win.isDestroyed() || disposed) return;
             const latest = registry.bootstrap(win.webContents);
             if (!latest.ok) return;
             if (status !== 'confirmed') {
-              win.webContents.send('resource-window:close-blocked', { identity: context, reason: status === 'blocked' ? 'save_failed' : 'unconfirmed' });
+              if (isUiSenderReady(win.webContents)) win.webContents.send('resource-window:close-blocked', { identity: context, reason: status === 'blocked' ? 'save_failed' : 'unconfirmed' });
               return;
             }
             // A rejected old reading position can only become durable through a new

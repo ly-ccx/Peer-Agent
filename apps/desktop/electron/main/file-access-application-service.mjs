@@ -1,3 +1,4 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 import path from 'node:path';
 import { realpathSync } from 'node:fs';
 import { documentIdentity, observeDocumentRead, validExpectedObservation } from './document-observation.mjs';
@@ -617,7 +618,13 @@ export function createFileAccessApplicationService(options = {}) {
 
     if (!watchersBySender.has(senderId)) {
       watchersBySender.set(senderId, new Map());
-      sender.once('destroyed', () => stopSenderWatchers(senderId));
+      const stop = () => {
+        sender.removeListener?.('destroyed', stop);
+        sender.removeListener?.('render-process-gone', stop);
+        stopSenderWatchers(senderId);
+      };
+      sender.once('destroyed', stop);
+      sender.once('render-process-gone', stop);
     }
     const current = watchersBySender.get(senderId);
     const desired = new Map();
@@ -641,11 +648,11 @@ export function createFileAccessApplicationService(options = {}) {
         let throttleTimer = null;
         let pendingBurst = false;
         const emit = () => {
-          if (sender.isDestroyed()) return;
+          if (!isUiSenderReady(sender)) return;
           sender.send('fs:dir-changed', { dirPath });
         };
         const watcher = watchDirectory(dirPath, { persistent: false, recursive: false }, () => {
-          if (sender.isDestroyed()) return;
+          if (!isUiSenderReady(sender)) return;
           if (throttleTimer === null) {
             emit();
             throttleTimer = setTimeout(() => {
