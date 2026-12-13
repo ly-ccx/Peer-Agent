@@ -281,7 +281,7 @@ fn has_git_component(path: &Path) -> bool {
     })
 }
 
-fn resolve_prefix(path: &Path, allow_missing: bool) -> Option<PathBuf> {
+pub(super) fn resolve_prefix(path: &Path, allow_missing: bool) -> Option<PathBuf> {
     let mut prefix = path;
     let mut suffix = Vec::new();
     let mut canonical = loop {

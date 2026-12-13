@@ -81,3 +81,20 @@ test('each failure code is shown once in both languages, including projected del
     }
   }
 });
+
+test('conversation receipts explain blockers without exposing diagnostic codes', () => {
+  for (const [failureCode, expected] of [
+    ['execution_stalled', /多次受阻.*自动停止/],
+    ['permission_denied', /权限未通过/],
+    ['protected_tool_target_denied', /受保护路径/],
+    ['timeout', /响应超时/],
+    ['runtime_protocol_timeout', /响应超时/],
+    ['unknown_worker_error', /打开任务书查看过程记录/],
+  ] as const) {
+    for (const locale of ['zh-CN', 'en-US'] as const) {
+      const copy = matterFailureCopy(createI18n(locale), { failureCode }, 'failed', 'receipt');
+      if (locale === 'zh-CN') assert.match(copy.reason, expected);
+      assert.ok(!copy.reason.includes(failureCode));
+    }
+  }
+});

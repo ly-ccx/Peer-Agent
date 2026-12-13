@@ -209,6 +209,44 @@ pub(super) fn slice_lines(content: &str, args: &Value) -> Result<Value, HostErro
     )
 }
 
+// Both conversation turns and plan episodes enter here before preparation.
+// Mounts apply to a single read, never to a directory scan or a write.
+pub(super) fn mounted_read(root: &Path, raw: &Path) -> Option<PathBuf> {
+    if raw
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let path = if raw.is_absolute() {
+        let real = std::fs::canonicalize(raw).ok()?;
+        let suffix = real.strip_prefix(root).ok()?;
+        if !raw.ends_with(suffix) || symlink_inside(root, raw) {
+            return None;
+        }
+        real
+    } else {
+        existing_matter_relative(root, raw.strip_prefix(".").unwrap_or(raw)).ok()??
+    };
+    let relative = path.strip_prefix(root).ok()?;
+    let name = relative.to_str()?.replace('\\', "/");
+    let parts = name.split('/').collect::<Vec<_>>();
+    let published = match parts.as_slice() {
+        ["spec.md" | "report.md" | "diff.json" | "run-brief.md"] => true,
+        ["context" | "spec", file] => file.ends_with(".md"),
+        ["runs", _, file] => {
+            matches!(*file, "report.md" | "run-brief.md" | "diff.json")
+                || (file.starts_with("report.v") && file.ends_with(".md"))
+        }
+        _ => false,
+    };
+    (published
+        && path.is_file()
+        && !crate::harness::permissions::protected_runtime_path(relative)
+        && !crate::manifest::contains_high_confidence_secret(&name))
+    .then_some(path)
+}
+
 impl CapabilityProvider for FileProvider {
     fn mount_matter_reads(&mut self, root: &Path) {
         self.matter_root = Some(root.to_path_buf());
@@ -292,9 +330,20 @@ impl CapabilityProvider for FileProvider {
                 Err(error) => return Err(error.into()),
             }
         };
-        if crate::harness::permissions::protected_runtime_path(
-            path.strip_prefix(&canonical_workspace).unwrap_or(&path),
-        ) {
+        let mounted = operation == Operation::Read
+            && self.matter_root.as_deref().is_some_and(|root| {
+                path.starts_with(root)
+                    && mounted_read(root, Path::new(raw_path.trim())).as_ref() == Some(&path)
+            });
+        if !mounted
+            && (self
+                .matter_root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root))
+                || crate::harness::permissions::protected_runtime_path(
+                    path.strip_prefix(&canonical_workspace).unwrap_or(&path),
+                ))
+        {
             return Err(HostError("protected_tool_target_denied").into());
         }
         if operation.write()
@@ -690,14 +739,16 @@ fn resolve_matter_read(
                 return Err(HostError("file_unavailable"));
             }
         } else if matter_alias(input) {
-            match existing_real(workspace, &workspace.join(raw))? {
-                Some(path) => return Ok(path),
-                None => {
-                    if let Some(path) = existing_matter_relative(matter, raw)? {
-                        return Ok(path);
-                    }
-                }
+            let local = existing_real(workspace, &workspace.join(raw))?;
+            if input.trim_start_matches("./") != "spec.md"
+                && let Some(path) = local
+            {
+                return Ok(path);
             }
+            if let Some(path) = mounted_read(matter, raw) {
+                return Ok(path);
+            }
+            return Err(HostError("file_unavailable"));
         }
     }
     let resolved = resolve(workspace, input)?;

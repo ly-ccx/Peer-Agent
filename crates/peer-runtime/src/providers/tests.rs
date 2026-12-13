@@ -435,3 +435,92 @@ async fn classic_registry_awaits_browser_cleanup_and_owns_only_one_manager() {
     assert!(!path.exists());
     assert!(manager.target(&owner).is_err());
 }
+
+#[test]
+fn managed_mount_confines_state_and_rejects_alias_writes_and_links() {
+    for data in [".peer-agent", "custom-data"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap().join(data);
+        let managed = home.join("projects/managed");
+        let work = managed.join("self");
+        let sibling = managed.join("self-2");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let files = peer_store::MatterFiles::new(&home);
+        files.write_spec("bound", 1, "original").unwrap();
+        files.write_spec("other", 1, "other").unwrap();
+        let root = canonical_matter_root(&home, "bound").unwrap();
+        let mut registry = ProviderRegistry::default();
+        registry.mount_matter_reads(root.clone());
+        let projection = registry.project().unwrap();
+        let mut deny = |tool: &str, args: Value| {
+            assert_eq!(
+                registry
+                    .prepare(&projection, tool, args.clone(), &work, &home)
+                    .err(),
+                Some(HostError("protected_tool_target_denied")),
+                "{tool} {args}"
+            );
+        };
+        for path in [
+            PathBuf::from("spec.md"),
+            root.join("spec.md"),
+            work.join("spec.md"),
+        ] {
+            deny("write_file", json!({"path":path,"content":"overwrite"}));
+            deny(
+                "edit_file",
+                json!({"path":path,"old_string":"original","new_string":"overwrite"}),
+            );
+        }
+        for path in [
+            root.join("../other/spec.md"),
+            home.join("project-runtime/matters/other/spec.md"),
+            root.join("private.txt"),
+            sibling.join("file"),
+            work.join(".env"),
+            home.join("projects/registry.json"),
+            home.join("settings.json"),
+        ] {
+            deny("read_file", json!({"path":path}));
+            deny("list_files", json!({"path":path}));
+            deny("search_files", json!({"path":path,"query":"private"}));
+            deny(
+                "batch_search",
+                json!({"queries":[{"path":path,"query":"private"}]}),
+            );
+        }
+        for name in [
+            "credentials.vault.json",
+            "llm-providers.json",
+            "project-runtime/matters.sqlite",
+        ] {
+            let path = home.join(name);
+            std::fs::write(&path, "private").unwrap();
+            deny("read_file", json!({"path":format!("../../../{name}")}));
+            #[cfg(unix)]
+            {
+                let link = work.join("link");
+                std::os::unix::fs::symlink(&path, &link).unwrap();
+                deny("read_file", json!({"path":"link"}));
+                deny("bash", json!({"command":"cat link"}));
+                std::fs::remove_file(link).unwrap();
+            }
+        }
+        assert!(
+            registry
+                .prepare(
+                    &projection,
+                    "bash",
+                    json!({"command":"pwd","cwd":work}),
+                    &work,
+                    &home
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("spec.md")).unwrap(),
+            "original"
+        );
+    }
+}
