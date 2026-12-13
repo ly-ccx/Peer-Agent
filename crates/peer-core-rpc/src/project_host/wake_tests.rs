@@ -1093,3 +1093,492 @@ for raw in sys.stdin:
     );
     engine.shutdown_and_drain().await;
 }
+
+fn seed_awaiting_review_matter(
+    home: &Path,
+    scope: &str,
+    op: &str,
+    title: &str,
+    session_id: &str,
+    activity_id: &str,
+) -> String {
+    use peer_project_agent::matter::{Brief, MatterService};
+    use peer_store::matter::{Activity, MatterStore, MatterStoreResult, MatterVersions};
+
+    let service = MatterService::new(home);
+    let brief: Brief = serde_json::from_value(json!({
+        "title": title,
+        "goal": "Exercise concurrent candidate review scheduling",
+        "constraints": [],
+        "doneMeans": "Verify candidate review completes"
+    }))
+    .unwrap();
+    let opened = service.create_user(scope, op, brief).unwrap();
+    let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+    let at = "2026-12-13T11:00:00.000Z";
+    let run = json!({
+        "sessionId": session_id,
+        "state": "settled",
+        "hostStatus": "result_ready",
+        "executionMode": "write",
+        "role": "worker",
+        "briefRevision": 1,
+        "followUpEpoch": 0,
+        "candidateVerifierOutcome": "passed",
+        "resultRevision": at,
+    });
+    MatterStore::new(home)
+        .write(scope, |tx| -> MatterStoreResult<()> {
+            let mut doc = tx.get(&matter_id)?;
+            let versions = MatterVersions {
+                revision: doc["revision"].as_u64().unwrap_or_default(),
+                brief_revision: doc["briefRevision"].as_u64(),
+            };
+            doc["activeRunId"] = json!(session_id);
+            tx.replace(&matter_id, versions, &doc)?;
+            tx.link_run(&matter_id, session_id, 0, &run)?;
+            tx.activity(
+                &matter_id,
+                &mut Activity {
+                    activity_id: activity_id.into(),
+                    seq: 0,
+                    kind: "run_settled".into(),
+                    actor_kind: "host".into(),
+                    body: String::new(),
+                    payload: run.clone(),
+                    operation_id: format!("op-{activity_id}"),
+                    created_at: at.into(),
+                },
+            )?;
+            tx.enqueue(
+                &matter_id,
+                activity_id,
+                "wake_matter_thread",
+                &json!({
+                    "sessionId": session_id,
+                    "followUpEpoch": 0,
+                    "status": "result_ready",
+                    "wakeKind": "session_ended",
+                    "resultRevision": at,
+                    "briefRevision": 1,
+                }),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    matter_id
+}
+
+#[tokio::test]
+async fn concurrent_candidate_reviews_respect_cap_dedupe_and_never_block_main_chat() {
+    use crate::ResolvedTurnModel;
+    use peer_project_agent::{
+        host::MAX_CONCURRENT_CANDIDATE_REVIEWS,
+        matter::{DetailPage, MatterService},
+    };
+    use peer_runtime::model::{ModelConfig, wire::Wire};
+    use tokio::{io::AsyncReadExt, net::TcpListener, sync::Barrier};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let review_barrier = Arc::new(Barrier::new(MAX_CONCURRENT_CANDIDATE_REVIEWS));
+    let three_in_flight = Arc::new(Notify::new());
+    let release_reviews = Arc::new(Notify::new());
+    let review_entered = Arc::new(AtomicUsize::new(0));
+    let review_in_flight = Arc::new(AtomicUsize::new(0));
+    let review_max = Arc::new(AtomicUsize::new(0));
+
+    let server = tokio::spawn({
+        let review_barrier = Arc::clone(&review_barrier);
+        let three_in_flight = Arc::clone(&three_in_flight);
+        let release_reviews = Arc::clone(&release_reviews);
+        let review_entered = Arc::clone(&review_entered);
+        let review_in_flight = Arc::clone(&review_in_flight);
+        let review_max = Arc::clone(&review_max);
+        async move {
+            let mut handlers = Vec::new();
+            // Expect 4 candidate reviews + 1 foreground main-chat user turn = 5 requests.
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let review_barrier = Arc::clone(&review_barrier);
+                let three_in_flight = Arc::clone(&three_in_flight);
+                let release_reviews = Arc::clone(&release_reviews);
+                let review_entered = Arc::clone(&review_entered);
+                let review_in_flight = Arc::clone(&review_in_flight);
+                let review_max = Arc::clone(&review_max);
+                handlers.push(tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (body_start, content_len) = loop {
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let header = std::str::from_utf8(&buf[..pos]).unwrap();
+                            let len = header
+                                .lines()
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if buf.len() >= pos + 4 + len {
+                                break (pos + 4, len);
+                            }
+                        }
+                    };
+                    let body = String::from_utf8_lossy(&buf[body_start..body_start + content_len]);
+                    let reply_text = if body.contains("Urgent main chat question") {
+                        "Main chat answered without blocking."
+                    } else {
+                        let cur = review_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        review_max.fetch_max(cur, Ordering::SeqCst);
+                        let seq = review_entered.fetch_add(1, Ordering::SeqCst) + 1;
+                        if seq <= MAX_CONCURRENT_CANDIDATE_REVIEWS {
+                            review_barrier.wait().await;
+                            if seq == MAX_CONCURRENT_CANDIDATE_REVIEWS {
+                                three_in_flight.notify_waiters();
+                            }
+                            release_reviews.notified().await;
+                        }
+                        review_in_flight.fetch_sub(1, Ordering::SeqCst);
+                        "Candidate review confirmed ready."
+                    };
+                    let sse = format!(
+                        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+                        json!(reply_text)
+                    );
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }));
+            }
+            for task in handlers {
+                task.await.unwrap();
+            }
+        }
+    });
+
+    let loader: ModelLoader = Arc::new(move |_, _, _, _, _| {
+        let endpoint = endpoint.clone();
+        Box::pin(async move {
+            Ok(ResolvedTurnModel {
+                model: NativeModel::new(
+                    ModelConfig {
+                        endpoint,
+                        model: "mock-concurrent".into(),
+                        provider: "openai".into(),
+                        wire: Wire::Chat,
+                        generation: Default::default(),
+                    },
+                    None,
+                    Duration::from_secs(10),
+                )
+                .unwrap(),
+                provider_id: "mock-provider".into(),
+                effort: "default".into(),
+            })
+        })
+    });
+
+    let engine = start_engine(home.path(), Some(loader));
+    let runtime = &engine.project_host;
+    let (entry, _) = runtime
+        .host
+        .bind_workspace(project.path(), Some("Concurrent Bot"))
+        .unwrap();
+    let workspace = entry.workspace_id;
+
+    let matters: Vec<String> = (1..=4)
+        .map(|idx| {
+            seed_awaiting_review_matter(
+                home.path(),
+                &workspace,
+                &format!("create-rpc-m{idx}"),
+                &format!("RPC Matter {idx}"),
+                &format!("rpc-sess-{idx}"),
+                &format!("rpc-act-{idx}"),
+            )
+        })
+        .collect();
+
+    let three_ready = three_in_flight.notified();
+    tokio::pin!(three_ready);
+    three_ready.as_mut().enable();
+
+    runtime.wake_workspace(&workspace);
+    timeout(DEADLINE, &mut three_ready)
+        .await
+        .expect("three candidate reviews should run concurrently");
+
+    let service = MatterService::new(home.path());
+    for id in &matters[..3] {
+        let detail = service.get(&workspace, id, &DetailPage::default()).unwrap();
+        assert_eq!(detail["matter"]["candidateReview"]["phase"], "reviewing");
+    }
+    let m4 = service
+        .get(&workspace, &matters[3], &DetailPage::default())
+        .unwrap();
+    assert_eq!(m4["matter"]["candidateReview"]["phase"], "awaiting_review");
+    assert_eq!(
+        runtime.host.active_candidate_review_count(&workspace),
+        MAX_CONCURRENT_CANDIDATE_REVIEWS
+    );
+    // Repeated dispatch while at cap must neither double-launch any matter nor exceed the cap.
+    assert_eq!(runtime.dispatch_candidate_reviews(&workspace), 0);
+    assert_eq!(
+        review_max.load(Ordering::SeqCst),
+        MAX_CONCURRENT_CANDIDATE_REVIEWS
+    );
+
+    // While all 3 candidate reviews are still blocked in-flight, user input on main chat
+    // must complete immediately without being blocked and without cancelling the reviews.
+    runtime
+        .host
+        .submit_user_input(
+            &workspace,
+            "main-unblocked-input",
+            "Urgent main chat question",
+            None,
+        )
+        .unwrap();
+    runtime.wake_workspace_for_user_input(&workspace);
+    let reply = timeout(DEADLINE, async {
+        loop {
+            if let Ok(Some(msg)) = runtime
+                .host
+                .find_reply_for_input(&workspace, "main-unblocked-input")
+            {
+                return msg;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("main chat user input must not be blocked by concurrent candidate reviews");
+    assert_eq!(reply["content"], "Main chat answered without blocking.");
+    assert_eq!(
+        runtime.host.active_candidate_review_count(&workspace),
+        MAX_CONCURRENT_CANDIDATE_REVIEWS,
+        "main chat input must not preempt independent matter candidate reviews"
+    );
+
+    // Release the 3 concurrent reviews; the 4th queued matter must auto-advance and finish.
+    release_reviews.notify_waiters();
+    timeout(DEADLINE, async {
+        loop {
+            let all_settled = matters.iter().all(|id| {
+                service
+                    .get(&workspace, id, &DetailPage::default())
+                    .is_ok_and(|detail| {
+                        detail["matter"]["candidateReview"]["phase"] == "awaiting_confirmation"
+                    })
+            });
+            if all_settled && runtime.host.active_candidate_review_count(&workspace) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("all 4 matters should complete candidate review");
+    assert_eq!(
+        review_max.load(Ordering::SeqCst),
+        MAX_CONCURRENT_CANDIDATE_REVIEWS
+    );
+
+    server.await.unwrap();
+    engine.shutdown_and_drain().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_hung_candidate_review_times_out_backs_off_and_advances_queued_matter_in_project_host()
+{
+    use peer_project_agent::matter::{DetailPage, MatterService};
+    use peer_protocol::{
+        runtime_harness::{RuntimeBinding, RuntimeKind},
+        runtime_manifest::RuntimeInstanceUpsertInput,
+    };
+    use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
+    use peer_store::matter::MatterStore;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let hung_pid_file = home.path().join("hung-rpc-acp.pid");
+    let binary = home.path().join("acp-concurrent-timeout-fixture");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+if "--version" in sys.argv:
+    print("fixture v2.4.5")
+    sys.exit(0)
+
+hung_pid_file = {hung_pid_file:?}
+session = "session-rpc-timeout"
+
+def emit(**fields):
+    print(json.dumps({{"jsonrpc": "2.0", **fields}}), flush=True)
+
+def reply(id_, **result):
+    emit(id=id_, result=result)
+
+def update(variant, **fields):
+    emit(method="session/update", params={{
+        "sessionId": session, "update": {{"sessionUpdate": variant, **fields}}
+    }})
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method, id_ = frame.get("method"), frame.get("id")
+    if method == "initialize":
+        reply(id_, protocolVersion=1, agentCapabilities={{"loadSession": True}},
+              agentInfo={{"name": "fixture", "version": "2.4.5"}})
+    elif method in ("session/new", "session/load"):
+        reply(id_, sessionId=session, models={{"currentModelId": "fixture-model",
+              "availableModels": [{{"modelId": "fixture-model", "name": "Fixture"}}]}})
+    elif method == "session/prompt":
+        text = "".join(part.get("text", "") for part in frame["params"]["prompt"])
+        if "acp-hung-1" in text:
+            with open(hung_pid_file, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            time.sleep(30)
+        else:
+            update("agent_message_chunk", content={{"type": "text", "text": "ACP review complete."}})
+            reply(id_, stopReason="end_turn")
+    elif method == "session/cancel":
+        pass
+    elif id_ is not None:
+        reply(id_)
+"#
+    );
+    fs::write(&binary, &script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = RuntimeInstanceStore::new(home.path());
+    let mut settings = preset(ManifestCatalog::get("opencode").unwrap()).settings;
+    settings.binary_path = Some(binary.to_str().unwrap().into());
+    let instance_id = settings.instance_id.clone();
+    store
+        .upsert(RuntimeInstanceUpsertInput {
+            expected_revision: Some(store.list().unwrap().revision),
+            instance: settings,
+        })
+        .unwrap();
+
+    // Failing Peer Core model loader proves ACP concurrent reviews do not need Peer Core model.
+    let failing_loader: ModelLoader = Arc::new(|_, _, _, _, _| {
+        Box::pin(async { Err(RpcError::internal_error("MODEL_UNAVAILABLE")) })
+    });
+    let engine = start_engine(home.path(), Some(failing_loader));
+    let runtime = &engine.project_host;
+    let (entry, _) = runtime
+        .host
+        .bind_workspace(project.path(), Some("ACP Concurrent Bot"))
+        .unwrap();
+    let workspace = entry.workspace_id;
+    runtime
+        .host
+        .profiles()
+        .set_runtime_binding(
+            &workspace,
+            Some(RuntimeBinding {
+                kind: RuntimeKind::Acp,
+                instance_id: Some(instance_id),
+                acp_product_id: Some("opencode".into()),
+                model: Some("fixture-model".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    runtime.host.runner().set_acp_turn_timeouts(
+        Some(Duration::from_millis(1000)),
+        Some(Duration::from_millis(700)),
+    );
+
+    let m1 = seed_awaiting_review_matter(
+        home.path(),
+        &workspace,
+        "create-acp-m1",
+        "Hung ACP Matter 1",
+        "acp-hung-1",
+        "acp-act-1",
+    );
+    let healthy: Vec<String> = (2..=4)
+        .map(|idx| {
+            seed_awaiting_review_matter(
+                home.path(),
+                &workspace,
+                &format!("create-acp-m{idx}"),
+                &format!("Healthy ACP Matter {idx}"),
+                &format!("acp-ok-{idx}"),
+                &format!("acp-act-{idx}"),
+            )
+        })
+        .collect();
+
+    runtime.wake_workspace(&workspace);
+    let service = MatterService::new(home.path());
+    timeout(DEADLINE, async {
+        loop {
+            let healthy_done = healthy.iter().all(|id| {
+                service
+                    .get(&workspace, id, &DetailPage::default())
+                    .is_ok_and(|detail| {
+                        detail["matter"]["candidateReview"]["phase"] == "awaiting_confirmation"
+                    })
+            });
+            if healthy_done && runtime.host.active_candidate_review_count(&workspace) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("healthy ACP candidate reviews should all complete while hung matter backs off");
+
+    // Verify matter 1 backed off with runtime_turn_timeout and did not leak any RuntimePool slot.
+    let intents = MatterStore::new(home.path())
+        .read(&workspace, |read| read.unwrap().outbox(100))
+        .unwrap();
+    let m1_intent = intents
+        .iter()
+        .find(|intent| intent.activity_id == "acp-act-1")
+        .expect("matter 1 wake intent should remain pending in backoff");
+    let retry = &m1_intent.payload["wakeRetry"];
+    assert_eq!(retry["attempts"], 1);
+    assert_eq!(retry["status"], "backoff");
+    assert_eq!(retry["lastError"], "runtime_turn_timeout");
+    let hung_pid: u32 = fs::read_to_string(&hung_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let pool = peer_runtime::harness::RuntimePool::global().status(home.path());
+    assert!(
+        pool.slots.iter().all(|slot| {
+            slot.pid != hung_pid
+                && slot.state == peer_protocol::runtime_manifest::RuntimePoolState::Idle
+        }),
+        "hung ACP process {hung_pid} must be evicted from RuntimePool: {pool:?}"
+    );
+    let _ = peer_runtime::harness::RuntimePool::global()
+        .release(home.path(), None)
+        .await;
+    let m1_detail = service
+        .get(&workspace, &m1, &DetailPage::default())
+        .unwrap();
+    assert_eq!(
+        m1_detail["matter"]["candidateReview"]["phase"],
+        "awaiting_review"
+    );
+    engine.shutdown_and_drain().await;
+}

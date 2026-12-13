@@ -8,7 +8,43 @@ use peer_runtime::harness::{
     RuntimePermissionTranslator, acp_permission_denied_text, acp_tool_error, acp_tool_input,
     acp_tool_name, acp_tool_terminal,
 };
+
+const ACP_WAKE_TURN_TIMEOUT: Duration = Duration::from_secs(6 * 60);
+const ACP_DIRECT_TURN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const ACP_WAKE_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+const ACP_DIRECT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+fn acp_env_timeout_ms(key: &str) -> Option<Duration> {
+    std::env::var(key)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+}
+
 impl ProjectAgentRunner {
+    fn acp_turn_budgets(&self, is_wake: bool) -> (Duration, Duration) {
+        let turn_override = self.acp_turn_timeout.lock().ok().and_then(|v| *v);
+        let idle_override = self.acp_idle_timeout.lock().ok().and_then(|v| *v);
+        let turn_budget = turn_override.unwrap_or_else(|| {
+            if is_wake {
+                acp_env_timeout_ms("PEER_ACP_WAKE_TURN_TIMEOUT_MS").unwrap_or(ACP_WAKE_TURN_TIMEOUT)
+            } else {
+                acp_env_timeout_ms("PEER_ACP_DIRECT_TURN_TIMEOUT_MS")
+                    .unwrap_or(ACP_DIRECT_TURN_TIMEOUT)
+            }
+        });
+        let idle_budget = idle_override.unwrap_or_else(|| {
+            if is_wake {
+                acp_env_timeout_ms("PEER_ACP_WAKE_IDLE_TIMEOUT_MS").unwrap_or(ACP_WAKE_IDLE_TIMEOUT)
+            } else {
+                acp_env_timeout_ms("PEER_ACP_DIRECT_IDLE_TIMEOUT_MS")
+                    .unwrap_or(ACP_DIRECT_IDLE_TIMEOUT)
+            }
+        });
+        (turn_budget, idle_budget)
+    }
+
     pub(super) async fn run_acp_turn(
         &self,
         opts: &RunTurnOptions<'_>,
@@ -105,21 +141,24 @@ impl ProjectAgentRunner {
             attempt_id: turn_id.clone(),
         });
         let mut content = TurnContent::default();
-        self.init_activity(ProjectAgentActivity {
-            workspace_id: opts.workspace_id.into(),
-            conversation_id: opts.conversation_id.into(),
-            turn_id: turn_id.clone(),
-            work_id: None,
-            revision: 1,
-            started_at: now_iso(),
-            finished_at: None,
-            reply_to: prepared_input.reply_to.clone(),
-            phase: "thinking".into(),
-            reply_text: String::new(),
-            segments: Vec::new(),
-            model_spans: Vec::new(),
-            prior_work_trace: None,
-        });
+        self.init_activity_with_priority(
+            ProjectAgentActivity {
+                workspace_id: opts.workspace_id.into(),
+                conversation_id: opts.conversation_id.into(),
+                turn_id: turn_id.clone(),
+                work_id: None,
+                revision: 1,
+                started_at: now_iso(),
+                finished_at: None,
+                reply_to: prepared_input.reply_to.clone(),
+                phase: "thinking".into(),
+                reply_text: String::new(),
+                segments: Vec::new(),
+                model_spans: Vec::new(),
+                prior_work_trace: None,
+            },
+            !prepared_input.is_wake,
+        );
         let mut activity_guard = ExternalActivityGuard::new(self, opts.workspace_id, cancel);
 
         let global_bot = profile.is_global();
@@ -269,20 +308,29 @@ impl ProjectAgentRunner {
                     }
                 };
                 tokio::pin!(revoked);
+                let (turn_budget, idle_budget) = self.acp_turn_budgets(prepared_input.is_wake);
+                let mut turn_deadline = tokio::time::Instant::now() + turn_budget;
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err("CANCELLED"),
                     _ = &mut revoked => return Err("runtime_authority_changed"),
                     dispatch = driver.start(frozen.clone(), transcript, &prompt, &prepared_attachments.images) => dispatch?,
+                    _ = tokio::time::sleep_until(turn_deadline) => return Err("runtime_turn_timeout"),
                 }
                 dispatched = true;
                 self.begin_external_trace(opts.workspace_id, &mut content);
+                let mut idle_deadline = tokio::time::Instant::now() + idle_budget;
                 loop {
+                    if tokio::time::Instant::now() >= turn_deadline {
+                        return Err("runtime_turn_timeout");
+                    }
+                    let wait_deadline = turn_deadline.min(idle_deadline);
                     let event = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err("CANCELLED"),
                         _ = &mut revoked => return Err("runtime_authority_changed"),
                         event = peer_runtime::harness::drive_managed_engine(host, driver.next()) => event?,
+                        _ = tokio::time::sleep_until(wait_deadline) => return Err("runtime_turn_timeout"),
                     };
                     match event {
                         AcpEvent::Completed { reason } => return match reason.as_str() {
@@ -292,6 +340,7 @@ impl ProjectAgentRunner {
                             _ => Err("runtime_acp_turn_failed"),
                         },
                         AcpEvent::Permission(request) => {
+                            let approval_started = tokio::time::Instant::now();
                             self.project_external_approval(opts.workspace_id, &mut content, true);
                             let mut observe = |event| self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
                             tokio::select! {
@@ -303,8 +352,14 @@ impl ProjectAgentRunner {
                                 review = bridge.review_observed(driver, host, request, permissions, &approval_cancel, &mut observe) => review?,
                             }
                             self.project_external_approval(opts.workspace_id, &mut content, false);
+                            let now = tokio::time::Instant::now();
+                            turn_deadline += now.saturating_duration_since(approval_started);
+                            idle_deadline = now + idle_budget;
                         }
-                        event => self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event),
+                        event => {
+                            idle_deadline = tokio::time::Instant::now() + idle_budget;
+                            self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
+                        }
                     }
                 }
             }.await;
@@ -313,7 +368,15 @@ impl ProjectAgentRunner {
             peer_runtime::harness::revoke_managed_launch();
             let cancelled = cancel.is_cancelled() || matches!(turn, Err("CANCELLED"));
             let explicitly_stopped = matches!(turn, Err("CANCELLED" | "runtime_authority_changed"));
-            let stopped = if explicitly_stopped || matches!(turn, Err("runtime_approval_cancelled" | "runtime_approval_expired")) {
+            let stopped = if explicitly_stopped
+                || matches!(
+                    turn,
+                    Err(
+                        "runtime_turn_timeout"
+                            | "runtime_approval_cancelled"
+                            | "runtime_approval_expired"
+                    )
+                ) {
                 driver.cancel().await
             } else {
                 Ok(())
@@ -970,5 +1033,473 @@ mod tests {
         );
         assert_eq!(failed["input"], json!({}));
         assert!(content.permission_denied);
+    }
+
+    #[test]
+    fn acp_turn_timeout_code_is_preserved_after_engine_progress() {
+        let content = TurnContent {
+            engine_progress: true,
+            streamed: "Partial review output".into(),
+            ..TurnContent::default()
+        };
+        let preserved =
+            classify_acp_interruption(ProjectError::code("runtime_turn_timeout"), &content, false);
+        assert_eq!(preserved.code, "runtime_turn_timeout");
+        let preserved_empty =
+            classify_acp_interruption(ProjectError::code("runtime_turn_timeout"), &content, true);
+        assert_eq!(preserved_empty.code, "runtime_turn_timeout");
+    }
+
+    #[cfg(unix)]
+    fn install_acp_fixture(home: &Path, name: &str, script: &str) -> String {
+        use peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput;
+        use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let binary = home.join(name);
+        fs::write(&binary, script).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = RuntimeInstanceStore::new(home);
+        let mut settings = preset(ManifestCatalog::get("opencode").unwrap()).settings;
+        settings.binary_path = Some(binary.to_str().unwrap().into());
+        let instance_id = settings.instance_id.clone();
+        store
+            .upsert(RuntimeInstanceUpsertInput {
+                expected_revision: Some(store.list().unwrap().revision),
+                instance: settings,
+            })
+            .unwrap();
+        instance_id
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_wake_timeout_cancels_hung_driver_backs_off_and_advances_next_matter() {
+        use crate::matter::{Brief, DetailPage, MatterService};
+        use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
+        use peer_store::matter::{MATTER_DATABASE, MatterStore, MatterStoreResult};
+        use std::time::Duration;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let pid_file = home.path().join("hung-acp.pid");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+if "--version" in sys.argv:
+    print("fixture v2.4.5")
+    sys.exit(0)
+
+pid_file = {pid_file:?}
+session = "session-timeout"
+
+def emit(**fields):
+    print(json.dumps({{"jsonrpc": "2.0", **fields}}), flush=True)
+
+def reply(id_, **result):
+    emit(id=id_, result=result)
+
+def update(variant, **fields):
+    emit(method="session/update", params={{
+        "sessionId": session, "update": {{"sessionUpdate": variant, **fields}}
+    }})
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method, id_ = frame.get("method"), frame.get("id")
+    if method == "initialize":
+        reply(id_, protocolVersion=1, agentCapabilities={{"loadSession": True}},
+              agentInfo={{"name": "fixture", "version": "2.4.5"}})
+    elif method in ("session/new", "session/load"):
+        reply(id_, sessionId=session, models={{"currentModelId": "fixture-model",
+              "availableModels": [{{"modelId": "fixture-model", "name": "Fixture"}}]}})
+    elif method == "session/prompt":
+        text = "".join(part.get("text", "") for part in frame["params"]["prompt"])
+        if "hung-session-1" in text:
+            with open(pid_file, "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            update("agent_message_chunk", content={{"type": "text", "text": "Starting review..."}})
+            # Intentionally hang without sending Completed and ignore session/cancel.
+            time.sleep(30)
+        else:
+            update("agent_message_chunk", content={{"type": "text", "text": "Matter 2 candidate reviewed."}})
+            reply(id_, stopReason="end_turn")
+    elif method == "session/cancel":
+        pass
+    elif id_ is not None:
+        reply(id_)
+"#
+        );
+        let instance_id = install_acp_fixture(home.path(), "acp-wake-timeout-fixture", &script);
+        let host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("ACP Timeout Bot"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main_conv = profile.agent_conversation_id.unwrap();
+        host.profiles()
+            .set_runtime_binding(
+                scope,
+                Some(RuntimeBinding {
+                    kind: RuntimeKind::Acp,
+                    instance_id: Some(instance_id),
+                    acp_product_id: Some("opencode".into()),
+                    model: Some("fixture-model".into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        host.runner().set_acp_turn_timeouts(
+            Some(Duration::from_millis(500)),
+            Some(Duration::from_millis(350)),
+        );
+        host.ensure_lease(scope).unwrap();
+
+        let service = MatterService::new(home.path());
+        let create_candidate_matter = |op: &str, title: &str, session_id: &str, act_id: &str| {
+            let brief: Brief = serde_json::from_value(json!({
+                "title": title,
+                "goal": "Verify ACP wake timeout and backoff",
+                "constraints": [],
+                "doneMeans": "Review completes cleanly"
+            }))
+            .unwrap();
+            let opened = service.create_user(scope, op, brief).unwrap();
+            let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+            let at = "2026-12-13T10:00:00.000Z";
+            let run = json!({
+                "sessionId": session_id,
+                "state": "settled",
+                "hostStatus": "result_ready",
+                "executionMode": "write",
+                "role": "worker",
+                "briefRevision": 1,
+                "followUpEpoch": 0,
+                "candidateVerifierOutcome": "passed",
+                "resultRevision": at,
+            });
+            MatterStore::new(home.path())
+                .write(scope, |tx| -> MatterStoreResult<()> {
+                    let mut doc = tx.get(&matter_id)?;
+                    let versions = peer_store::matter::MatterVersions {
+                        revision: doc["revision"].as_u64().unwrap_or_default(),
+                        brief_revision: doc["briefRevision"].as_u64(),
+                    };
+                    doc["activeRunId"] = json!(session_id);
+                    tx.replace(&matter_id, versions, &doc)?;
+                    tx.link_run(&matter_id, session_id, 0, &run)?;
+                    tx.activity(
+                        &matter_id,
+                        &mut peer_store::matter::Activity {
+                            activity_id: act_id.into(),
+                            seq: 0,
+                            kind: "run_settled".into(),
+                            actor_kind: "host".into(),
+                            body: String::new(),
+                            payload: run.clone(),
+                            operation_id: format!("op-{act_id}"),
+                            created_at: at.into(),
+                        },
+                    )?;
+                    tx.enqueue(
+                        &matter_id,
+                        act_id,
+                        "wake_matter_thread",
+                        &json!({
+                            "sessionId": session_id,
+                            "followUpEpoch": 0,
+                            "status": "result_ready",
+                            "wakeKind": "session_ended",
+                            "resultRevision": at,
+                            "briefRevision": 1,
+                        }),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            matter_id
+        };
+
+        let matter_1 =
+            create_candidate_matter("create-m1", "Hung Matter 1", "hung-session-1", "act-hung-1");
+        let matter_2 = create_candidate_matter(
+            "create-m2",
+            "Healthy Matter 2",
+            "healthy-session-2",
+            "act-healthy-2",
+        );
+
+        let cancel = CancellationToken::new();
+        let tick_1 = host
+            .tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None)
+            .await
+            .unwrap();
+        let failed = tick_1.last_turn.expect("first wake should run matter 1");
+        assert_eq!(
+            failed.end,
+            TurnEndKind::Failed {
+                code: "runtime_turn_timeout".into()
+            }
+        );
+        assert!(
+            peer_runtime::harness::RuntimePool::global()
+                .status(home.path())
+                .slots
+                .is_empty(),
+            "timed-out ACP driver must be stopped and removed from RuntimePool"
+        );
+        assert!(pid_file.is_file(), "fixture should have started");
+
+        // Verify matter_1 outbox recorded wakeRetry backoff with runtime_turn_timeout.
+        let conn = rusqlite::Connection::open(home.path().join(MATTER_DATABASE)).unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT payload_json FROM matter_outbox WHERE activity_id='act-hung-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let retry = &serde_json::from_str::<Value>(&raw).unwrap()["wakeRetry"];
+        assert_eq!(retry["attempts"], 1);
+        assert_eq!(retry["status"], "backoff");
+        assert_eq!(retry["lastError"], "runtime_turn_timeout");
+        assert!(
+            retry["nextAttemptMs"].as_i64().unwrap() > retry["lastAttemptMs"].as_i64().unwrap()
+        );
+
+        // Next tick skips backed-off matter_1 and immediately completes matter_2!
+        let tick_2 = host
+            .tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None)
+            .await
+            .unwrap();
+        let ok = tick_2
+            .last_turn
+            .expect("second wake should advance to matter 2");
+        assert!(matches!(ok.end, TurnEndKind::ReplyCommitted { .. }));
+        let m2_detail = service
+            .get(scope, &matter_2, &DetailPage::default())
+            .unwrap();
+        assert_eq!(
+            m2_detail["matter"]["candidateReview"]["phase"],
+            "awaiting_confirmation"
+        );
+        let m1_detail = service
+            .get(scope, &matter_1, &DetailPage::default())
+            .unwrap();
+        assert_eq!(
+            m1_detail["matter"]["candidateReview"]["phase"],
+            "awaiting_review"
+        );
+        let _ = main_conv;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_wall_clock_timeout_stops_continuously_streaming_hung_turn() {
+        use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
+        use std::time::Duration;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let script = r#"#!/usr/bin/env python3
+import json, sys, time
+
+if "--version" in sys.argv:
+    print("fixture v2.4.5")
+    sys.exit(0)
+
+session = "session-stream-hang"
+
+def emit(**fields):
+    print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
+
+def reply(id_, **result):
+    emit(id=id_, result=result)
+
+def update(variant, **fields):
+    emit(method="session/update", params={
+        "sessionId": session, "update": {"sessionUpdate": variant, **fields}
+    })
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method, id_ = frame.get("method"), frame.get("id")
+    if method == "initialize":
+        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True},
+              agentInfo={"name": "fixture", "version": "2.4.5"})
+    elif method in ("session/new", "session/load"):
+        reply(id_, sessionId=session, models={"currentModelId": "fixture-model",
+              "availableModels": [{"modelId": "fixture-model", "name": "Fixture"}]})
+    elif method == "session/prompt":
+        for i in range(200):
+            update("agent_message_chunk", content={"type": "text", "text": f"chunk-{i} "})
+            time.sleep(0.03)
+    elif id_ is not None:
+        reply(id_)
+"#;
+        let instance_id = install_acp_fixture(home.path(), "acp-wall-timeout-fixture", script);
+        let host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+        let (entry, _) = host
+            .bind_workspace(workspace.path(), Some("ACP Wall Timeout"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        host.profiles()
+            .set_runtime_binding(
+                scope,
+                Some(RuntimeBinding {
+                    kind: RuntimeKind::Acp,
+                    instance_id: Some(instance_id),
+                    acp_product_id: Some("opencode".into()),
+                    model: Some("fixture-model".into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        // Idle timeout is long (2s), wall-clock timeout is tight (220ms).
+        host.runner().set_acp_turn_timeouts(
+            Some(Duration::from_millis(220)),
+            Some(Duration::from_secs(2)),
+        );
+        host.ensure_lease(scope).unwrap();
+        host.submit_user_input(scope, "wall-timeout-input", "Keep streaming", None)
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let report = host
+            .tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            report.last_turn.unwrap().end,
+            TurnEndKind::Failed {
+                code: "runtime_turn_timeout".into()
+            }
+        );
+        assert!(
+            peer_runtime::harness::RuntimePool::global()
+                .status(home.path())
+                .slots
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_idle_timeout_does_not_kill_turn_waiting_for_permission_approval() {
+        use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
+        use peer_runtime::session_host::LocalPermissionDecision;
+        use std::{future::Future, pin::Pin, time::Duration};
+
+        struct DelayedApprovePermission(Duration);
+        impl PermissionInput for DelayedApprovePermission {
+            fn decide<'a>(
+                &'a mut self,
+                _prompt: Value,
+                _cancel: &'a CancellationToken,
+            ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+                let delay = self.0;
+                Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    LocalPermissionDecision::Approve
+                })
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let target_file = workspace.path().join("notes.txt");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+if "--version" in sys.argv:
+    print("fixture v2.4.5")
+    sys.exit(0)
+
+target = {target_file:?}
+session = "session-perm-wait"
+prompt_id = None
+
+def emit(**fields):
+    print(json.dumps({{"jsonrpc": "2.0", **fields}}), flush=True)
+
+def reply(id_, **result):
+    emit(id=id_, result=result)
+
+def update(variant, **fields):
+    emit(method="session/update", params={{
+        "sessionId": session, "update": {{"sessionUpdate": variant, **fields}}
+    }})
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method, id_ = frame.get("method"), frame.get("id")
+    if method == "initialize":
+        reply(id_, protocolVersion=1, agentCapabilities={{"loadSession": True}},
+              agentInfo={{"name": "fixture", "version": "2.4.5"}})
+    elif method in ("session/new", "session/load"):
+        reply(id_, sessionId=session, models={{"currentModelId": "fixture-model",
+              "availableModels": [{{"modelId": "fixture-model", "name": "Fixture"}}]}})
+    elif method == "session/prompt":
+        prompt_id = id_
+        call = {{"toolCallId": "edit-1", "kind": "edit", "title": "Edit notes.txt",
+                "locations": [{{"path": target}}],
+                "rawInput": {{"toolName": "edit_file", "path": target}},
+                "status": "pending"}}
+        update("tool_call", **call)
+        emit(id="perm-1", method="session/request_permission", params={{
+            "sessionId": session, "toolCall": call, "options": [
+                {{"optionId": "accept", "name": "Accept", "kind": "allow_once"}},
+                {{"optionId": "deny", "name": "Deny", "kind": "reject_once"}},
+            ]
+        }})
+    elif id_ == "perm-1":
+        update("tool_call_update", toolCallId="edit-1", status="completed")
+        update("agent_message_chunk", content={{"type": "text", "text": "Approved edit finished."}})
+        reply(prompt_id, stopReason="end_turn")
+    elif id_ is not None:
+        reply(id_)
+"#
+        );
+        let instance_id = install_acp_fixture(home.path(), "acp-perm-wait-fixture", &script);
+        let host = crate::NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+        let (entry, _) = host
+            .bind_workspace(workspace.path(), Some("ACP Perm Wait"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        host.profiles()
+            .set_runtime_binding(
+                scope,
+                Some(RuntimeBinding {
+                    kind: RuntimeKind::Acp,
+                    instance_id: Some(instance_id),
+                    acp_product_id: Some("opencode".into()),
+                    model: Some("fixture-model".into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        // Approval waits 700ms, longer than both the 250ms idle timeout and the 550ms turn budget if unpaused.
+        host.runner().set_direct_permission_factory(Arc::new(|_| {
+            Box::new(DelayedApprovePermission(Duration::from_millis(700)))
+        }));
+        host.runner().set_acp_turn_timeouts(
+            Some(Duration::from_millis(550)),
+            Some(Duration::from_millis(250)),
+        );
+        host.ensure_lease(scope).unwrap();
+        host.submit_user_input(scope, "perm-wait-input", "Edit notes.txt", None)
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let report = host
+            .tick_foreground_after_delivery(scope, (None, None), Value::Null, &cancel, None)
+            .await
+            .unwrap();
+        let outcome = report.last_turn.unwrap();
+        assert!(
+            matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }),
+            "permission wait must not trigger runtime_turn_timeout: {:?}",
+            outcome.end
+        );
     }
 }

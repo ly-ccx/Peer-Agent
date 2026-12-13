@@ -64,6 +64,8 @@ pub const FAMILIARIZE_READ_CAPABILITIES: [&str; 5] = [
     "local.search.aggregate",
 ];
 pub const RESPONSIBILITY_QUESTION: &str = "这个机器人主要负责什么";
+/// Maximum concurrent read-only candidate review wakes per workspace (distinct `matter_id`s).
+pub const MAX_CONCURRENT_CANDIDATE_REVIEWS: usize = 3;
 
 pub struct IsolatedBotTurn<'a> {
     pub workspace_id: &'a str,
@@ -203,6 +205,42 @@ impl Drop for ActiveWakeGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut active) = self.active.lock() {
             active.remove(self.workspace_id);
+        }
+    }
+}
+
+/// Host-owned RAII permit bounding concurrent candidate reviews per workspace and
+/// enforcing single-flight per `(workspace_id, matter_id)`.
+pub struct CandidateReviewPermit {
+    active: Arc<Mutex<HashMap<(String, String), ActiveWakeEntry>>>,
+    workspace_id: String,
+    matter_id: String,
+    cancel: CancellationToken,
+    preempted: Arc<AtomicBool>,
+}
+
+impl CandidateReviewPermit {
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    pub fn matter_id(&self) -> &str {
+        &self.matter_id
+    }
+
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub fn was_preempted(&self) -> bool {
+        self.preempted.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CandidateReviewPermit {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&(self.workspace_id.clone(), self.matter_id.clone()));
         }
     }
 }
@@ -351,6 +389,7 @@ pub struct NativeProjectHost {
     account_admission_holds: Mutex<HashMap<String, AccountAdmissionHold>>,
     active_wake_trials: Mutex<HashSet<String>>,
     active_wakes: Mutex<HashMap<String, ActiveWakeEntry>>,
+    active_candidate_reviews: Arc<Mutex<HashMap<(String, String), ActiveWakeEntry>>>,
     active_conversations: Mutex<HashMap<String, String>>,
     directory: BotDirectory,
     conversations: ConversationStore,
@@ -556,6 +595,7 @@ impl NativeProjectHost {
             account_admission_holds: Mutex::new(HashMap::new()),
             active_wake_trials: Mutex::new(HashSet::new()),
             active_wakes: Mutex::new(HashMap::new()),
+            active_candidate_reviews: Arc::new(Mutex::new(HashMap::new())),
             active_conversations: Mutex::new(HashMap::new()),
             host_identity,
             data_home: home,
@@ -672,9 +712,12 @@ impl NativeProjectHost {
     }
 
     fn publish_matter_changes(&self, workspace: &str, receipts: &[Value]) {
-        if let Ok(slot) = self.matter_changed_listener.lock()
-            && let Some(listener) = slot.as_ref()
-        {
+        let listener = self
+            .matter_changed_listener
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(listener) = listener {
             for receipt in receipts {
                 if let (Some(id), Some(revision)) =
                     (receipt["matterId"].as_str(), receipt["revision"].as_u64())
@@ -937,6 +980,25 @@ impl NativeProjectHost {
                 .supervisor
                 .has_due_coordination_wakes(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
             || self.has_due_delivery(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
+    }
+
+    /// Pending work that must run on the serialized foreground workspace pump
+    /// (excluding independent `matter_id` candidate review wakes handled concurrently).
+    pub fn has_pending_foreground_work(&self, workspace_id: &str) -> bool {
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        self.has_runnable_input(workspace_id).unwrap_or(true)
+            || self
+                .supervisor
+                .list_sessions(workspace_id)
+                .iter()
+                .any(|s| s.status == "queued")
+            || self.inbox.has_pending(workspace_id)
+            || MatterService::new(&self.data_home)
+                .has_non_candidate_review_work_at(workspace_id, now_ms)
+            || self
+                .supervisor
+                .has_due_coordination_wakes(workspace_id, now_ms)
+            || self.has_due_delivery(workspace_id, now_ms)
     }
 
     pub fn active_lease(
@@ -1224,6 +1286,12 @@ impl NativeProjectHost {
                 || self.conversation_busy(input_conversation)
                 || self.is_wake_held(&hold_key, parse_iso_ms(&now_iso()).unwrap_or(0))
             {
+                if input_conversation != conv_id
+                    && self.conversation_busy(input_conversation)
+                    && self.preempt_candidate_review(workspace_id, input_conversation)
+                {
+                    report.continue_user_inputs = true;
+                }
                 continue;
             }
             if idx > 0
@@ -1551,6 +1619,8 @@ impl NativeProjectHost {
 
     /// Preempt any in-flight background `wake` turn for `workspace_id` so fresh user input
     /// takes priority immediately without emitting a user-stopped card or advancing inbox cursor.
+    /// Independent `matter_id` candidate reviews run off the workspace serial slot and are not
+    /// preempted by main-chat input.
     pub fn preempt_active_wake(&self, workspace_id: &str) -> bool {
         let Ok(guard) = self.active_wakes.lock() else {
             return false;
@@ -1561,6 +1631,199 @@ impl NativeProjectHost {
         entry.preempted.store(true, Ordering::SeqCst);
         entry.cancel.cancel();
         true
+    }
+
+    pub fn active_candidate_review_count(&self, workspace_id: &str) -> usize {
+        self.active_candidate_reviews
+            .lock()
+            .map(|active| active.keys().filter(|(ws, _)| ws == workspace_id).count())
+            .unwrap_or(0)
+    }
+
+    pub fn active_candidate_review_workspaces(&self) -> Vec<String> {
+        self.active_candidate_reviews
+            .lock()
+            .map(|active| {
+                active
+                    .keys()
+                    .map(|(ws, _)| ws.clone())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn is_candidate_review_active(&self, workspace_id: &str, matter_id: &str) -> bool {
+        self.active_candidate_reviews.lock().is_ok_and(|active| {
+            active.contains_key(&(workspace_id.to_owned(), matter_id.to_owned()))
+        })
+    }
+
+    pub fn preempt_candidate_review(&self, workspace_id: &str, matter_id: &str) -> bool {
+        let Ok(guard) = self.active_candidate_reviews.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.get(&(workspace_id.to_owned(), matter_id.to_owned())) else {
+            return false;
+        };
+        entry.preempted.store(true, Ordering::SeqCst);
+        entry.cancel.cancel();
+        true
+    }
+
+    pub fn cancel_candidate_reviews(&self, workspace_id: Option<&str>) {
+        if let Ok(guard) = self.active_candidate_reviews.lock() {
+            for ((ws, _), entry) in guard.iter() {
+                if workspace_id.is_none_or(|scope| ws == scope) {
+                    entry.cancel.cancel();
+                }
+            }
+        }
+    }
+
+    /// Atomically claim up to the remaining `MAX_CONCURRENT_CANDIDATE_REVIEWS` slots for
+    /// distinct due `matter_id` candidate reviews in `workspace_id`.
+    pub fn claim_candidate_review_permits(
+        &self,
+        workspace_id: &str,
+        parent_cancel: &CancellationToken,
+    ) -> Vec<CandidateReviewPermit> {
+        if parent_cancel.is_cancelled()
+            || !self.holds_lease(workspace_id)
+            || self.takeover_requested(workspace_id)
+        {
+            return Vec::new();
+        }
+        let Some(main_id) = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .and_then(|profile| profile.agent_conversation_id)
+        else {
+            return Vec::new();
+        };
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let Ok(matters) = MatterService::new(&self.data_home)
+            .due_candidate_review_matter_ids(workspace_id, now_ms)
+        else {
+            return Vec::new();
+        };
+        if matters.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut active) = self.active_candidate_reviews.lock() else {
+            return Vec::new();
+        };
+        let mut current = active.keys().filter(|(ws, _)| ws == workspace_id).count();
+        let mut permits = Vec::new();
+        for matter_id in matters {
+            if current >= MAX_CONCURRENT_CANDIDATE_REVIEWS {
+                break;
+            }
+            if matter_id == main_id {
+                continue;
+            }
+            let key = (workspace_id.to_owned(), matter_id.clone());
+            if active.contains_key(&key)
+                || self.conversation_busy(&matter_id)
+                || self.is_wake_held(
+                    &Self::thread_hold_key(workspace_id, &main_id, &matter_id),
+                    now_ms,
+                )
+                || self
+                    .inputs
+                    .has_pending_for_conversation(workspace_id, &main_id, &matter_id)
+            {
+                continue;
+            }
+            let cancel = parent_cancel.child_token();
+            let preempted = Arc::new(AtomicBool::new(false));
+            active.insert(
+                key,
+                ActiveWakeEntry {
+                    cancel: cancel.clone(),
+                    preempted: Arc::clone(&preempted),
+                },
+            );
+            current += 1;
+            permits.push(CandidateReviewPermit {
+                active: Arc::clone(&self.active_candidate_reviews),
+                workspace_id: workspace_id.to_owned(),
+                matter_id,
+                cancel,
+                preempted,
+            });
+        }
+        permits
+    }
+
+    pub fn try_claim_candidate_review(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+        parent_cancel: &CancellationToken,
+    ) -> Option<CandidateReviewPermit> {
+        if parent_cancel.is_cancelled() {
+            return None;
+        }
+        let mut active = self.active_candidate_reviews.lock().ok()?;
+        let key = (workspace_id.to_owned(), matter_id.to_owned());
+        if active.contains_key(&key) {
+            return None;
+        }
+        let current = active.keys().filter(|(ws, _)| ws == workspace_id).count();
+        if current >= MAX_CONCURRENT_CANDIDATE_REVIEWS {
+            return None;
+        }
+        let cancel = parent_cancel.child_token();
+        let preempted = Arc::new(AtomicBool::new(false));
+        active.insert(
+            key,
+            ActiveWakeEntry {
+                cancel: cancel.clone(),
+                preempted: Arc::clone(&preempted),
+            },
+        );
+        Some(CandidateReviewPermit {
+            active: Arc::clone(&self.active_candidate_reviews),
+            workspace_id: workspace_id.to_owned(),
+            matter_id: matter_id.to_owned(),
+            cancel,
+            preempted,
+        })
+    }
+
+    pub fn record_candidate_review_failure(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+        reason: &str,
+    ) -> Result<usize, ProjectError> {
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let matter_service = MatterService::new(&self.data_home);
+        let events: Vec<_> = matter_service
+            .wake_events_at(workspace_id, now_ms)
+            .map_err(|err| err.project_error())?
+            .into_iter()
+            .filter(|event| {
+                event["targetConversationId"] == matter_id
+                    && crate::matter::is_candidate_review_wake(event)
+            })
+            .take(4)
+            .collect();
+        let updated = matter_service
+            .record_wake_failure(workspace_id, &events, now_ms, reason)
+            .map_err(|err| err.project_error())?;
+        if let Some(parent_id) = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .and_then(|profile| profile.agent_conversation_id)
+        {
+            self.pump_matter(workspace_id, &parent_id);
+        }
+        Ok(updated)
     }
 
     /// Persist a visible `agent_unavailable` card when host-level setup (e.g. model loading or
@@ -2051,6 +2314,7 @@ impl NativeProjectHost {
                 .filter_map(|event| event["targetConversationId"].as_str())
                 .find(|target| {
                     *target != main_id
+                        && !self.is_candidate_review_active(workspace_id, target)
                         && !self.conversation_busy(target)
                         && !self.is_wake_held(
                             &Self::thread_hold_key(workspace_id, &main_id, target),
@@ -2063,6 +2327,251 @@ impl NativeProjectHost {
         };
         self.resolve_conversation_runtime_selection(workspace_id, &target)
             .ok()
+    }
+
+    /// Run one read-only candidate review wake for a specific `matter_id` thread under a
+    /// pre-claimed [`CandidateReviewPermit`], without contending on the workspace's serial
+    /// main-conversation wake slot.
+    pub async fn run_candidate_review_wake(
+        &self,
+        workspace_id: &str,
+        permit: &CandidateReviewPermit,
+        models: (Option<&NativeModel>, Option<&NativeModel>),
+        worker_model_selection: Value,
+    ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
+        if permit.workspace_id != workspace_id {
+            return Err(ProjectError::code("INVALID_WORKSPACE"));
+        }
+        let matter_id = permit.matter_id();
+        let wake_cancel = &permit.cancel;
+        if wake_cancel.is_cancelled()
+            || !self.holds_lease(workspace_id)
+            || self.takeover_requested(workspace_id)
+        {
+            return Ok(None);
+        }
+        let Some(epoch) = self.lease_epoch(workspace_id) else {
+            return Ok(None);
+        };
+        if !self.holds_lease_generation(workspace_id, &epoch) {
+            return Ok(None);
+        }
+        let profile = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let parent_id = profile
+            .agent_conversation_id
+            .clone()
+            .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
+        if matter_id == parent_id {
+            return Ok(None);
+        }
+        if self
+            .inputs
+            .has_pending_for_conversation(workspace_id, &parent_id, matter_id)
+        {
+            return Ok(None);
+        }
+        let ws_entry = self
+            .registry
+            .get(workspace_id)?
+            .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
+        let ws_path = PathBuf::from(&ws_entry.path);
+        self.ensure_matter_thread(workspace_id, matter_id)?;
+        let Some(_conversation) = self.admit_conversation(workspace_id, matter_id, None)? else {
+            return Ok(None);
+        };
+        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
+        let matter_service = MatterService::new(&self.data_home);
+        let mut events: Vec<_> = matter_service
+            .wake_events_at(workspace_id, now_ms)
+            .map_err(|err| err.project_error())?
+            .into_iter()
+            .filter(|event| {
+                event["targetConversationId"] == matter_id
+                    && crate::matter::is_candidate_review_wake(event)
+            })
+            .take(4)
+            .collect();
+        if events.is_empty() {
+            return Ok(None);
+        }
+        matter_service
+            .reconcile_wake_receipts(workspace_id, matter_id, &mut events)
+            .map_err(|error| error.project_error())?;
+        if events.is_empty() {
+            return Ok(None);
+        }
+        let hold_key = Self::thread_hold_key(workspace_id, &parent_id, matter_id);
+        if self.is_wake_held(&hold_key, now_ms) || wake_cancel.is_cancelled() {
+            return Ok(None);
+        }
+        if self
+            .inputs
+            .has_pending_for_conversation(workspace_id, &parent_id, matter_id)
+        {
+            return Ok(None);
+        }
+        let timed_trial = self.begin_timed_failure_trial(&hold_key);
+        let wake_selection = match self
+            .resolve_conversation_runtime_selection(workspace_id, matter_id)
+        {
+            Ok(selection) => selection,
+            Err(err) => {
+                let _ = matter_service.record_wake_failure(workspace_id, &events, now_ms, err.code);
+                self.pump_matter(workspace_id, &parent_id);
+                return Err(err);
+            }
+        };
+        let candidate_review = matter_service
+            .begin_candidate_review(&self.supervisor, workspace_id, &mut events)
+            .map_err(|err| err.project_error())?;
+        let review_changes: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                let facts = &event["payload"]["candidateReview"];
+                Some(json!({
+                    "matterId": facts["candidate"]["matterId"].as_str()?,
+                    "revision": facts["matterRevision"].as_u64()?,
+                }))
+            })
+            .collect();
+        self.publish_matter_changes(workspace_id, &review_changes);
+        let (model, verifier_model) = models;
+        let outcome = Box::pin(self.runner.run_foreground_wake_turn(
+            &RunTurnOptions {
+                workspace_id,
+                workspace_path: &ws_path,
+                conversation_id: matter_id,
+                kind: "wake",
+                user_inputs: &[],
+                wake_events: &events,
+                worker_model_selection,
+                holds_lease: true,
+                manual_trial: timed_trial,
+            },
+            model,
+            verifier_model,
+            TurnAdmission {
+                preempted: Some(&permit.preempted),
+                ..Default::default()
+            },
+            &wake_selection,
+            wake_cancel,
+        ))
+        .await;
+        drop(candidate_review);
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if !wake_cancel.is_cancelled() {
+                    let _ = matter_service.record_wake_failure(
+                        workspace_id,
+                        &events,
+                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                        error.code,
+                    );
+                    self.pump_matter(workspace_id, &parent_id);
+                }
+                return Err(error);
+            }
+        };
+        if !self.holds_lease_generation(workspace_id, &epoch) {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        self.record_failure_hold(
+            &hold_key,
+            &outcome,
+            parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+        );
+        if matches!(outcome.end, TurnEndKind::Preempted) {
+            return Ok(Some(outcome));
+        }
+        self.publish_matter_changes(workspace_id, &outcome.matter_changes);
+        self.settle_matter_thread_wake_outcome(
+            &matter_service,
+            workspace_id,
+            &parent_id,
+            matter_id,
+            &events,
+            &outcome,
+            wake_cancel,
+            now_ms,
+        )?;
+        Ok(Some(outcome))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_matter_thread_wake_outcome(
+        &self,
+        matter_service: &MatterService,
+        workspace_id: &str,
+        parent_id: &str,
+        conv_id: &str,
+        events: &[Value],
+        outcome: &AgentTurnOutcome,
+        wake_cancel: &CancellationToken,
+        now_ms: i64,
+    ) -> Result<(), ProjectError> {
+        let quiet = matches!(outcome.end, TurnEndKind::QuietSettled { .. });
+        let observed = outcome.failure_hold.is_none()
+            && !matches!(
+                outcome.end,
+                TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen | TurnEndKind::UserStopped
+            );
+        let rendered: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event["eventId"].as_str().is_some_and(|id| {
+                    outcome
+                        .coordination_event_ids
+                        .iter()
+                        .any(|rendered| rendered == id)
+                })
+            })
+            .cloned()
+            .collect();
+        if observed && !wake_cancel.is_cancelled() && !rendered.is_empty() {
+            let mut delivered = rendered;
+            if quiet {
+                let unresolved = matter_service
+                    .unresolved_review_wakes(workspace_id, conv_id, &delivered)
+                    .map_err(|error| error.project_error())?;
+                delivered.retain(|event| !unresolved.contains(&event["eventId"]));
+                let missing: Vec<_> = events
+                    .iter()
+                    .filter(|event| unresolved.contains(&event["eventId"]))
+                    .cloned()
+                    .collect();
+                matter_service
+                    .record_wake_failure(
+                        workspace_id,
+                        &missing,
+                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                        "review_disposition_missing",
+                    )
+                    .map_err(|error| error.project_error())?;
+            }
+            matter_service
+                .settle_wakes(workspace_id, &delivered)
+                .map_err(|error| error.project_error())?;
+        } else if !wake_cancel.is_cancelled() && !matches!(outcome.end, TurnEndKind::UserStopped) {
+            let reason = match &outcome.end {
+                TurnEndKind::Failed { code } => code.as_str(),
+                TurnEndKind::CircuitOpen => "circuit_open",
+                _ => "wake_not_observed",
+            };
+            let _ = matter_service.record_wake_failure(
+                workspace_id,
+                events,
+                parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                reason,
+            );
+        }
+        self.pump_matter(workspace_id, parent_id);
+        Ok(())
     }
 
     async fn maybe_run_wake_turn(
@@ -2146,18 +2655,24 @@ impl NativeProjectHost {
             .any(|event| event["targetConversationId"] == conv_id)
             || !root_batch.events.is_empty()
             || self.has_due_delivery(workspace_id, now_ms);
+        let review_slots_full =
+            self.active_candidate_review_count(workspace_id) >= MAX_CONCURRENT_CANDIDATE_REVIEWS;
         if (!main_work || main_held)
-            && let Some(thread) = pending
-                .iter()
-                .filter_map(|event| event["targetConversationId"].as_str())
-                .find(|target| {
-                    *target != conv_id
-                        && !self.conversation_busy(target)
-                        && !self.is_wake_held(
-                            &Self::thread_hold_key(workspace_id, conv_id, target),
-                            now_ms,
-                        )
-                })
+            && let Some(thread) = pending.iter().find_map(|event| {
+                let target = event["targetConversationId"].as_str()?;
+                if target == conv_id
+                    || self.is_candidate_review_active(workspace_id, target)
+                    || (crate::matter::is_candidate_review_wake(event) && review_slots_full)
+                    || self.conversation_busy(target)
+                    || self.is_wake_held(
+                        &Self::thread_hold_key(workspace_id, conv_id, target),
+                        now_ms,
+                    )
+                {
+                    return None;
+                }
+                Some(target)
+            })
         {
             target = thread.to_owned();
         }
@@ -2371,20 +2886,39 @@ impl NativeProjectHost {
             .filter(|failed| failed.retry_requested)
             .map(|failed| failed.turn_id.as_str());
         let (model, verifier_model) = models;
-        let wake_cancel = cancel.child_token();
-        let preempted = Arc::new(AtomicBool::new(false));
-        if let Ok(mut active) = self.active_wakes.lock() {
-            active.insert(
-                workspace_id.to_owned(),
-                ActiveWakeEntry {
-                    cancel: wake_cancel.clone(),
-                    preempted: Arc::clone(&preempted),
-                },
-            );
-        }
-        let _wake_guard = ActiveWakeGuard {
-            active: &self.active_wakes,
-            workspace_id,
+        let is_matter_candidate_review =
+            matter_thread && events.iter().any(crate::matter::is_candidate_review_wake);
+        let candidate_permit = if is_matter_candidate_review {
+            let Some(permit) = self.try_claim_candidate_review(workspace_id, conv_id, cancel)
+            else {
+                return Ok(None);
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let (wake_cancel, preempted, _wake_guard) = if let Some(permit) = &candidate_permit {
+            (permit.cancel.clone(), Arc::clone(&permit.preempted), None)
+        } else {
+            let wake_cancel = cancel.child_token();
+            let preempted = Arc::new(AtomicBool::new(false));
+            if let Ok(mut active) = self.active_wakes.lock() {
+                active.insert(
+                    workspace_id.to_owned(),
+                    ActiveWakeEntry {
+                        cancel: wake_cancel.clone(),
+                        preempted: Arc::clone(&preempted),
+                    },
+                );
+            }
+            (
+                wake_cancel,
+                preempted,
+                Some(ActiveWakeGuard {
+                    active: &self.active_wakes,
+                    workspace_id,
+                }),
+            )
         };
         if self.has_runnable_input(workspace_id)? || cancel.is_cancelled() {
             return Ok(None);
@@ -2505,46 +3039,16 @@ impl NativeProjectHost {
         )?;
         self.publish_matter_changes(workspace_id, &outcome.matter_changes);
         if matter_thread {
-            if observed && !wake_cancel.is_cancelled() && !rendered.is_empty() {
-                let mut delivered = rendered;
-                if quiet {
-                    let unresolved = matter_service
-                        .unresolved_review_wakes(workspace_id, conv_id, &delivered)
-                        .map_err(|error| error.project_error())?;
-                    delivered.retain(|event| !unresolved.contains(&event["eventId"]));
-                    let missing: Vec<_> = events
-                        .iter()
-                        .filter(|event| unresolved.contains(&event["eventId"]))
-                        .cloned()
-                        .collect();
-                    matter_service
-                        .record_wake_failure(
-                            workspace_id,
-                            &missing,
-                            parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                            "review_disposition_missing",
-                        )
-                        .map_err(|error| error.project_error())?;
-                }
-                matter_service
-                    .settle_wakes(workspace_id, &delivered)
-                    .map_err(|error| error.project_error())?;
-            } else if !wake_cancel.is_cancelled()
-                && !matches!(outcome.end, TurnEndKind::UserStopped)
-            {
-                let reason = match &outcome.end {
-                    TurnEndKind::Failed { code } => code.as_str(),
-                    TurnEndKind::CircuitOpen => "circuit_open",
-                    _ => "wake_not_observed",
-                };
-                let _ = matter_service.record_wake_failure(
-                    workspace_id,
-                    &events,
-                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                    reason,
-                );
-            }
-            self.pump_matter(workspace_id, parent_id);
+            self.settle_matter_thread_wake_outcome(
+                &matter_service,
+                workspace_id,
+                parent_id,
+                conv_id,
+                &events,
+                &outcome,
+                &wake_cancel,
+                now_ms,
+            )?;
             return Ok(Some(outcome));
         }
         if events.iter().any(|event| event["botWaitId"].is_string()) {

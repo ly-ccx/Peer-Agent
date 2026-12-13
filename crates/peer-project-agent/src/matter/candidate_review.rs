@@ -222,10 +222,13 @@ impl MatterService {
             let id = event["targetConversationId"].as_str().ok_or_else(invalid)?;
             let wake = event["eventId"].as_str().ok_or_else(invalid)?;
             let key = wake_key(&self.home, id, wake);
-            if let Ok(mut active) = ACTIVE_REVIEWS.lock() {
-                active.insert(key.clone());
-                guard.0.push(key);
+            let inserted = ACTIVE_REVIEWS
+                .lock()
+                .is_ok_and(|mut active| active.insert(key.clone()));
+            if !inserted {
+                continue;
             }
+            guard.0.push(key);
             let candidate_facts = self.store.write(scope, |tx| -> Result<Value> {
                 let mut doc = tx.get(id)?;
                 let Some(run) = tx.runs(id, 0, 1, false)?.into_iter().next() else {
@@ -753,5 +756,251 @@ mod tests {
             "Candidate ready. Please confirm."
         );
         assert_eq!(safe_excerpt(&"中".repeat(400)).chars().count(), 240);
+    }
+
+    #[tokio::test]
+    async fn candidate_review_permits_bound_concurrency_dedupe_same_matter_and_overlap_reviewing() {
+        use peer_runtime::{
+            CancellationToken,
+            model::{ModelConfig, NativeModel, wire::Wire},
+        };
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{Barrier, Notify},
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = std::sync::Arc::new(
+            crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap(),
+        );
+        let (entry, _) = host
+            .bind_workspace(workspace.path(), Some("Concurrent Review"))
+            .unwrap();
+        let scope = entry.workspace_id.clone();
+        host.ensure_lease(&scope).unwrap();
+        let service = MatterService::new(home.path());
+        let at = "2026-12-13T10:30:00.000Z";
+        let mut matters = Vec::new();
+        for idx in 1..=4 {
+            let created = service
+                .create_user(
+                    &scope,
+                    &format!("create-m-{idx}"),
+                    parse(json!({
+                        "title": format!("Concurrent Matter {idx}"),
+                        "goal": "Verify bounded concurrent candidate review",
+                        "doneMeans": "Confirm candidate evidence"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            let id = created.receipt["matterId"].as_str().unwrap().to_owned();
+            let activity = created.receipt["activityId"].as_str().unwrap().to_owned();
+            let session = format!("sess-review-{idx}");
+            let run = json!({
+                "sessionId": session,
+                "state": "settled",
+                "hostStatus": "result_ready",
+                "executionMode": "write",
+                "role": "worker",
+                "briefRevision": 1,
+                "followUpEpoch": 0,
+                "candidateVerifierOutcome": "passed",
+                "resultRevision": at,
+            });
+            service
+                .store
+                .write(&scope, |tx| -> Result<()> {
+                    let mut doc = tx.get(&id)?;
+                    let versions = current_versions(&doc);
+                    doc["activeRunId"] = json!(session);
+                    tx.replace(&id, versions, &doc)?;
+                    tx.link_run(&id, &session, 0, &run)?;
+                    tx.enqueue(
+                        &id,
+                        &activity,
+                        "wake_matter_thread",
+                        &json!({
+                            "sessionId": session,
+                            "status": "result_ready",
+                            "followUpEpoch": 0,
+                            "resultRevision": at,
+                        }),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            matters.push(id);
+        }
+
+        let cancel = CancellationToken::new();
+        let permits = host.claim_candidate_review_permits(&scope, &cancel);
+        assert_eq!(
+            permits.len(),
+            crate::host::MAX_CONCURRENT_CANDIDATE_REVIEWS,
+            "should claim exactly MAX_CONCURRENT_CANDIDATE_REVIEWS distinct matters"
+        );
+        let claimed_ids: Vec<String> = permits.iter().map(|p| p.matter_id().to_owned()).collect();
+        assert_eq!(claimed_ids, matters[..3]);
+        // Same matter cannot be claimed twice, and 4th matter waits until a slot frees up.
+        assert!(
+            host.try_claim_candidate_review(&scope, &matters[0], &cancel)
+                .is_none()
+        );
+        assert!(
+            host.claim_candidate_review_permits(&scope, &cancel)
+                .is_empty()
+        );
+
+        // Start a concurrent mock SSE server that synchronizes all 3 reviews at a barrier.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let barrier = std::sync::Arc::new(Barrier::new(3));
+        let all_in_flight = std::sync::Arc::new(Notify::new());
+        let release = std::sync::Arc::new(Notify::new());
+        let entered = std::sync::Arc::new(AtomicUsize::new(0));
+        let max_concurrent = std::sync::Arc::new(AtomicUsize::new(0));
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let server = tokio::spawn({
+            let barrier = std::sync::Arc::clone(&barrier);
+            let all_in_flight = std::sync::Arc::clone(&all_in_flight);
+            let release = std::sync::Arc::clone(&release);
+            let entered = std::sync::Arc::clone(&entered);
+            let max_concurrent = std::sync::Arc::clone(&max_concurrent);
+            let in_flight = std::sync::Arc::clone(&in_flight);
+            async move {
+                let mut tasks = Vec::new();
+                for _ in 0..4 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let all_in_flight = std::sync::Arc::clone(&all_in_flight);
+                    let release = std::sync::Arc::clone(&release);
+                    let entered = std::sync::Arc::clone(&entered);
+                    let max_concurrent = std::sync::Arc::clone(&max_concurrent);
+                    let in_flight = std::sync::Arc::clone(&in_flight);
+                    tasks.push(tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header = std::str::from_utf8(&buf[..pos]).unwrap();
+                                let len = header
+                                    .lines()
+                                    .filter_map(|l| l.split_once(':'))
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if buf.len() >= pos + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_concurrent.fetch_max(cur, Ordering::SeqCst);
+                        let count = entered.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count <= 3 {
+                            barrier.wait().await;
+                            if count == 3 {
+                                all_in_flight.notify_waiters();
+                            }
+                            release.notified().await;
+                        }
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Candidate reviewed and ready.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        stream.write_all(resp.as_bytes()).await.unwrap();
+                    }));
+                }
+                for task in tasks {
+                    task.await.unwrap();
+                }
+            }
+        });
+
+        let model = NativeModel::new(
+            ModelConfig {
+                endpoint,
+                model: "mock-review".into(),
+                provider: "openai".into(),
+                wire: Wire::Chat,
+                generation: Default::default(),
+            },
+            None,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+
+        let [p1, p2, p3]: [crate::host::CandidateReviewPermit; 3] =
+            permits.try_into().ok().unwrap();
+        let all_entered = all_in_flight.notified();
+        tokio::pin!(all_entered);
+        all_entered.as_mut().enable();
+
+        let (r1, r2, r3, ()) = tokio::join!(
+            host.run_candidate_review_wake(&scope, &p1, (Some(&model), None), Value::Null),
+            host.run_candidate_review_wake(&scope, &p2, (Some(&model), None), Value::Null),
+            host.run_candidate_review_wake(&scope, &p3, (Some(&model), None), Value::Null),
+            async {
+                tokio::time::timeout(Duration::from_secs(10), &mut all_entered)
+                    .await
+                    .expect("all 3 candidate reviews must run concurrently");
+                for id in &matters[..3] {
+                    let detail = service.get(&scope, id, &DetailPage::default()).unwrap();
+                    assert_eq!(
+                        detail["matter"]["candidateReview"]["phase"], "reviewing",
+                        "matter {id} should be in Reviewing concurrently"
+                    );
+                }
+                let m4 = service
+                    .get(&scope, &matters[3], &DetailPage::default())
+                    .unwrap();
+                assert_eq!(m4["matter"]["candidateReview"]["phase"], "awaiting_review");
+                release.notify_waiters();
+            }
+        );
+        assert!(r1.unwrap().is_some());
+        assert!(r2.unwrap().is_some());
+        assert!(r3.unwrap().is_some());
+        drop((p1, p2, p3));
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 3);
+
+        // Once the first 3 finish, the 4th matter is immediately claimable and settles.
+        let next = host.claim_candidate_review_permits(&scope, &cancel);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].matter_id(), matters[3]);
+        assert!(
+            host.run_candidate_review_wake(&scope, &next[0], (Some(&model), None), Value::Null)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        drop(next);
+        server.await.unwrap();
+
+        for id in &matters {
+            let detail = service.get(&scope, id, &DetailPage::default()).unwrap();
+            assert_eq!(
+                detail["matter"]["candidateReview"]["phase"], "awaiting_confirmation",
+                "matter {id} should have settled into awaiting_confirmation"
+            );
+        }
     }
 }
