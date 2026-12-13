@@ -1,3 +1,4 @@
+import { HandoffReceiptScope } from './HandoffReceiptScope';
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
 import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
 import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
@@ -56,6 +57,7 @@ function messageAvatarRuntime(row: BotConversationViewRow, fallback: {
 }
 
 export function BotMessageList({
+  receiptScope,
   workspaceId,
   readingIdentity = workspaceId, historyRevision,
   rememberReading, canRememberReading, detached, onFollowLatest, actionsReady = true,
@@ -92,6 +94,7 @@ export function BotMessageList({
   leading = null,
 }: {
   readonly workspaceId: string;
+  readonly receiptScope: object;
   readonly readingIdentity?: string;
   readonly historyRevision?: number;
   readonly rememberReading?: (anchorId?: string) => void;
@@ -243,6 +246,7 @@ export function BotMessageList({
         </div>
       ) : null}
       {scroll.view.before > 0 ? <div className="bot-thread-spacer" style={{ height: scroll.view.before }} /> : null}
+      <HandoffReceiptScope scope={receiptScope} i18n={i18n} onOpenWork={onLocateSession}>
       {scroll.visibleRows.map((row) => (
         <ConversationRowView key={conversationRowKey(row)} rowKey={conversationRowKey(row)}
           settled={!(row.type === 'reply' && replyRowRunning(row))}
@@ -348,6 +352,7 @@ export function BotMessageList({
         )}
         </ConversationRowView>
       ))}
+      </HandoffReceiptScope>
       {scroll.view.after > 0 ? (
         <div className="bot-thread-spacer" style={{ height: scroll.view.after }} />
       ) : null}

@@ -2,6 +2,11 @@ import { normalizeBotMessage, type BotChatMessage } from './botConversationState
 
 const isReplyAttemptCard = (card: Readonly<Record<string, unknown>>) => card.kind === 'agent_unavailable' || card.kind === 'agent_stopped';
 
+function retiredHandoff(card: { handoff?: unknown }) {
+  const status = (card.handoff as { status?: string } | undefined)?.status;
+  return status === 'closed_external' || status === 'discarded';
+}
+
 /** A card snapshot enriches public messages without owning or replacing their history. */
 export function mergeConversationCards(messages: readonly BotChatMessage[], cards: readonly Record<string, unknown>[]): BotChatMessage[] {
   const byId = new Map(cards.filter(card => typeof card.cardId === 'string').map(card => [card.cardId, card]));
@@ -12,7 +17,7 @@ export function mergeConversationCards(messages: readonly BotChatMessage[], card
     const session = (card.refs as { sessionId?: string } | undefined)?.sessionId;
     return card.handoff && session ? [[session, card] as const] : [];
   }));
-  const result = messages.map(message => {
+  const result = messages.flatMap(message => {
     const linked = cards.filter(card => {
       const refs = card.refs as { replyMessageId?: string; turnId?: string } | undefined;
       return refs?.replyMessageId === message.id || isReplyAttemptCard(card) && message.kind === 'system_card'
@@ -25,7 +30,8 @@ export function mergeConversationCards(messages: readonly BotChatMessage[], card
       return [String(next.cardId), next] as const;
     });
     const combined = [...new Map([...existing,
-      ...linked.map(card => [String(card.cardId), card] as const)]).values()];
+      ...linked.map(card => [String(card.cardId), card] as const)]).values()].filter(card => !retiredHandoff(card));
+    if (!combined.length && message.kind === 'system_card' && !message.content && message.cards.some(card => card.handoff)) return [];
     for (const card of combined) attached.add(String(card.cardId));
     if (JSON.stringify(combined) === JSON.stringify(message.cards)) return message;
     return normalizeBotMessage({ ...message, cards: combined }) || message;
@@ -35,8 +41,8 @@ export function mergeConversationCards(messages: readonly BotChatMessage[], card
     // historical failure is not a new failure of the latest successful reply.
     if (isReplyAttemptCard(card)) continue;
     const status = (card.handoff as { status?: string } | undefined)?.status;
-    const deliveryReceipt = status === 'published_branch' || status === 'closed_external';
-    if (attached.has(String(card.cardId)) || (card.resolvedState === 'resolved' && !deliveryReceipt) || (card.refs as { replyMessageId?: string } | undefined)?.replyMessageId) continue;
+    if (retiredHandoff(card)) continue;
+    if (attached.has(String(card.cardId)) || (card.resolvedState === 'resolved' && status !== 'published_branch') || (card.refs as { replyMessageId?: string } | undefined)?.replyMessageId) continue;
     const message = normalizeBotMessage({ id: card.cardId, kind: 'system_card', role: 'assistant', content: '', cards: [card] });
     if (message) result.push(message);
   }

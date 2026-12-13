@@ -264,6 +264,7 @@ fn adr160_dirty_handoff_uses_only_the_reviewed_task_tree() {
     for mode in [
         "merge_to_base_branch",
         "mark_already_landed",
+        "retain_landed",
         "publish_branch_for_pr",
         "non_fast_forward",
     ] {
@@ -308,7 +309,7 @@ fn adr160_dirty_handoff_uses_only_the_reviewed_task_tree() {
         plan["successCriteria"] =
             json!([{"id":"scope","kind":"file-contains","path":"file","expect":"worker"}]);
         sup.review_handoff_fixture(&mut plan);
-        if mode == "mark_already_landed" {
+        if matches!(mode, "mark_already_landed" | "retain_landed") {
             git(&root, &["branch", "-f", "main", &head]);
             git(&root, &["push", "origin", "main"]);
         }
@@ -346,9 +347,10 @@ fn adr160_dirty_handoff_uses_only_the_reviewed_task_tree() {
         assert_eq!(check["data"]["handoff"]["branchMismatch"], true);
         assert_eq!(
             check["data"]["handoff"]["alreadyLanded"],
-            mode == "mark_already_landed"
+            matches!(mode, "mark_already_landed" | "retain_landed")
         );
         let args = match mode {
+            "retain_landed" => json!({"action":"mark_already_landed"}),
             "mark_already_landed" => {
                 fs::write(tree.join("dirty.rs"), "uncommitted").unwrap();
                 let request = json!({"action":mode,"cleanup_worktree":true});
@@ -377,9 +379,24 @@ fn adr160_dirty_handoff_uses_only_the_reviewed_task_tree() {
             before.0
         );
         match mode {
-            "mark_already_landed" => {
+            "mark_already_landed" | "retain_landed" => {
                 assert_eq!(result["data"]["status"], "closed_external");
-                assert!(!tree.exists());
+                assert_eq!(tree.exists(), mode == "retain_landed");
+                if tree.exists() {
+                    let shown = cli(&format!("worktree show {tree_id}"), Value::Null, 0);
+                    let history = &shown["data"]["worktree"]["handoff"];
+                    assert_eq!(history["status"], "closed_external");
+                    assert_eq!(history["alreadyLanded"], true);
+                    assert_eq!(history["availableActions"], json!([]));
+                }
+                let again = cli(
+                    &format!(
+                        "worktree handoff-resolve --matter {id} --input - --idempotency-key second"
+                    ),
+                    args.clone(),
+                    1,
+                );
+                assert_eq!(again["code"], "NOT_FOUND", "{again}");
             }
             "merge_to_base_branch" => {
                 assert_eq!(git(&root, &["rev-parse", "main"]), head);

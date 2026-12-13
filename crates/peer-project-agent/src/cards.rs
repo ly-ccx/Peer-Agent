@@ -1340,9 +1340,6 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
             });
         let reason = row.handoff["stoppedReason"].as_str().unwrap_or("");
         let (cn, english) = match reason {
-            _ if row.handoff["status"] == "closed_external" => {
-                ("已另行合入并结清", "Closed after external delivery")
-            }
             _ if row.handoff["status"] == "published_branch" => {
                 ("已推送任务分支", "Task branch published")
             }
@@ -1412,19 +1409,9 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
             card_id,
             "question",
             content,
-            row.deferred
-                || matches!(
-                    row.handoff["status"].as_str(),
-                    Some("published_branch" | "closed_external")
-                ),
-            if matches!(
-                row.handoff["status"].as_str(),
-                Some("published_branch" | "closed_external")
-            ) {
-                row.handoff["status"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned()
+            row.deferred || row.handoff["status"] == "published_branch",
+            if row.handoff["status"] == "published_branch" {
+                "published_branch".to_owned()
             } else if row.deferred {
                 "deferred".to_owned()
             } else {

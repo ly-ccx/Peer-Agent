@@ -433,6 +433,7 @@ function BotConversationContent({
           avatarMood={avatarMood}
           executorKind={channel.executorKind}
           runtimeManifestId={channel.runtimeManifestId}
+          receiptScope={conversation.receiptScope}
           rows={conversation.viewRows}
           followRequestId={conversation.followRequestId}
           onReload={conversation.reload}

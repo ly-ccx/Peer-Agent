@@ -63,6 +63,7 @@ export function TaskBranchLineageDetails({ binding, i18n }: {
   if (!binding) return null;
   const base = baseline(binding);
   const isolation = isolationLabel(binding, i18n);
+  const closed = binding.deliveryHandoff?.status === 'closed_external' ? binding.deliveryHandoff : undefined;
   const diagnostic = binding.isolationDiagnostic;
   const requested = binding.requestedIsolation;
   const repo = binding.repoRoot ?? diagnostic?.repoInput;
@@ -100,6 +101,11 @@ export function TaskBranchLineageDetails({ binding, i18n }: {
         reconciling: 'projectAgent.lineage.reconciling',
       } as const)[binding.deliveryHandoff.status])}
         {binding.deliveryHandoff.reason ? <> · {i18n.t(`projectAgent.handoff.${handoffReason(binding.deliveryHandoff.reason)}`)}</> : null}
+        {closed?.landedRef && <> · <code>{closed.landedRef}</code></>}
+        {closed?.landedCommit && <> · <code>{closed.landedCommit}</code></>}
+        {closed?.matchKind && <> · {i18n.t(closed.matchKind === 'ancestor' ? 'projectAgent.handoff.ancestor' : 'projectAgent.handoff.equivalent')}</>}
+        {closed?.worktreeCleaned !== undefined && !binding.worktreeCleanup && <> · {i18n.t(closed.worktreeCleaned ? 'projectAgent.handoff.cleaned' : 'projectAgent.handoff.retained')}</>}
+        {closed?.updatedAt && <> · <time dateTime={closed.updatedAt}>{closed.updatedAt}</time></>}
       </dd>
     </div> : null}
     {binding.worktreeCleanup ? <div>

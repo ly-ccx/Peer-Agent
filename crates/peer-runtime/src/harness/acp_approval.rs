@@ -1072,8 +1072,8 @@ fn classify_resolved_path(
 }
 
 fn payload_secret(tool: &Value) -> bool {
-    let mut texts = Vec::new();
-    for key in ["command", "cmd", "path", "Path", "file_path", "url"] {
+    let mut texts: Vec<_> = file_targets(tool, true).filter_map(Value::as_str).collect();
+    for key in ["command", "cmd", "url"] {
         if let Some(text) = tool["rawInput"][key].as_str() {
             texts.push(text);
         }
@@ -1176,6 +1176,49 @@ fn proposal(
 mod tests {
     use super::*;
     use crate::harness::RuntimePermissionTranslator;
+
+    #[test]
+    fn read_file_distinguishes_workspace_paths_from_credentials_and_protected_targets() {
+        let (_dir, workspace) = workspace();
+        let admit = |path: &str| {
+            let request = permission(
+                json!({
+                    "toolCallId":"read-1", "kind":"read", "title":"read_file",
+                    "rawInput":{"toolName":"read_file","path":path},
+                    "locations":[{"path":workspace.join(path)}]
+                }),
+                &["allow_once", "reject_once"],
+            );
+            admit_acp_tool(
+                &workspace,
+                &request,
+                RuntimePermissionTranslator::FullAccess.generic_acp(),
+            )
+        };
+        for path in crate::manifest::ORDINARY_PATHS {
+            let file = workspace.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "fixture").unwrap();
+            assert!(matches!(admit(path), AcpAdmission::Allow), "{path}");
+        }
+        for path in crate::manifest::CREDENTIAL_VALUES {
+            assert!(
+                matches!(admit(path), AcpAdmission::Deny(d) if d.denial_reason_code == "protected_payload_denied")
+            );
+        }
+        for fields in [
+            json!({"locations":[{"path":"sk-proj-a1b2c3d4e5f6g7h8"}]}),
+            json!({"rawInput":{"filePath":"sk-proj-a1b2c3d4e5f6g7h8"}}),
+        ] {
+            assert!(payload_secret(&fields));
+        }
+        for path in [".env", ".ssh/id_rsa", "credentials.json"] {
+            assert!(
+                matches!(admit(path), AcpAdmission::Deny(d) if d.denial_reason_code == "protected_tool_target_denied"),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn managed_worktree_denial_exposes_only_policy_reason_and_tool_kind() {

@@ -76,18 +76,23 @@ test('a recheck replaces only that task’s prior decision and never duplicates 
     ['card:question:one:handoff-2', 'card:question:two:handoff-1']);
 });
 
-test('resolved handoff receipts replace stale pauses without reviving a question', () => {
+test('published branches stay actionable, closed handoffs retire on both refresh and reopen', () => {
   const card = { kind: 'question', refs: { sessionId: 's' }, cardId: 'card:question:s:handoff-old',
     handoff: { title: 'Task', actions: ['recheck_target'], stoppedReason: 'target_workspace_dirty' } };
-  let messages = mergeConversationCards([], [card]);
-  for (const status of ['published_branch', 'closed_external']) {
-    const receipt = { ...card, cardId: 'card:question:s:handoff-' + status, resolvedState: 'resolved',
-      handoff: { title: 'Task', actions: status === 'published_branch' ? ['mark_already_landed'] : [], status } };
-    messages = mergeConversationCards(messages, [receipt]);
-    for (const view of [messages, mergeConversationCards([], [receipt])]) {
-      assert.equal(view.length, 1);
-      assert.equal(view[0]?.cards[0]?.handoff?.status, status);
-      assert.equal(view[0]?.cards[0]?.resolvedState, 'resolved');
-    }
+  const before = mergeConversationCards([], [card]);
+  const published = { ...card, cardId: 'published', resolvedState: 'resolved',
+    handoff: { title: 'Task', actions: ['mark_already_landed'], status: 'published_branch' } };
+  const messages = mergeConversationCards(before, [published]);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].cards[0]?.handoff?.status, 'published_branch');
+  assert.equal(mergeConversationCards([], [published]).length, 1);
+  const reply = normalizeBotMessage({ id: 'later', kind: 'agent_reply', content: '新的回复' })!;
+  for (const status of ['closed_external', 'discarded']) {
+    const receipt = { ...published, cardId: 'closed', handoff: { title: 'Task', actions: [], status } };
+    assert.deepEqual(mergeConversationCards([], [receipt]), []);
+    assert.deepEqual(mergeConversationCards([...messages, reply], [receipt]), [reply]);
+    const old = normalizeBotMessage({ id: 'old', kind: 'system_card', content: '', cards: [receipt] })!;
+    assert.deepEqual(mergeConversationCards([old, reply], []), [reply]);
+    assert.deepEqual(mergeConversationCards([reply], [{ ...receipt, refs: { replyMessageId: reply.id } }]), [reply]);
   }
 });

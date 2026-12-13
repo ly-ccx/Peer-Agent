@@ -101,3 +101,8 @@ test('sanitizeDiagnosticDetail redacts secrets', () => {
   assert.equal(text.includes('sk-abcdefghijklmnop'), false);
   assert.ok(text.includes('***'));
 });
+
+test('diagnostic copies retain filenames and mask the complete key', () => {
+  assert.equal(sanitizeDiagnosticDetail('task-workspace-panel-view.tsx sk-proj-a1b2c3d4e5f6g7h8'),
+    'task-workspace-panel-view.tsx sk-***');
+});

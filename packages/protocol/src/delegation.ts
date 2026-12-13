@@ -4,6 +4,7 @@
  */
 
 import { controlPhasesForOrigin } from './session-control.ts';
+import type { HandoffSnapshot } from './handoff-card.ts';
 import type { GoalDeliveryBinding } from './goal.ts';
 import type { MatterRunFailure } from './project-matter.ts';
 import type { ModelSelectionSnapshot } from './model-routing.ts';
@@ -108,7 +109,8 @@ export type WorkSessionDeliveryBinding = Partial<Pick<GoalDeliveryBinding, 'exec
     readonly mainTreeDirty?: boolean | null;
     readonly isolationDiagnostic?: WorkSessionIsolationDiagnostic;
     readonly worktreeCleanup?: { readonly status: 'cleaned' | 'reconciling'; readonly reason?: string };
-    readonly deliveryHandoff?: { readonly status: 'already_landed' | 'published_branch' | 'closed_external' | 'delivered' | 'nothing_to_merge' | 'stopped' | 'reconciling'; readonly reason?: string };
+    readonly deliveryHandoff?: Pick<HandoffSnapshot, 'landedRef' | 'landedCommit' | 'matchKind' | 'worktreeCleaned' | 'updatedAt'>
+      & { readonly status: 'already_landed' | 'published_branch' | 'closed_external' | 'delivered' | 'nothing_to_merge' | 'stopped' | 'reconciling'; readonly reason?: string };
   };
 
 function projectWorktreeReceipt<T extends string>(value: unknown, allowed: readonly T[]) {
@@ -116,6 +118,17 @@ function projectWorktreeReceipt<T extends string>(value: unknown, allowed: reado
   const { status, reason } = value as Record<string, unknown>;
   const match = allowed.find(candidate => candidate === status);
   if (match) return { status: match, ...(typeof reason === 'string' && reason ? { reason } : {}) };
+}
+
+function externalDeliveryFacts(value: unknown): HandoffSnapshot {
+  const { landedRef, landedCommit, matchKind, worktreeCleaned, updatedAt } = value as Record<string, unknown>;
+  return {
+    ...(typeof landedRef === 'string' ? { landedRef } : {}),
+    ...(typeof landedCommit === 'string' ? { landedCommit } : {}),
+    ...(matchKind === 'ancestor' || matchKind === 'patch_equivalent' ? { matchKind } : {}),
+    ...(typeof worktreeCleaned === 'boolean' ? { worktreeCleaned } : {}),
+    ...(typeof updatedAt === 'string' ? { updatedAt } : {}),
+  };
 }
 
 export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDeliveryBinding | undefined {
@@ -152,7 +165,8 @@ export function projectWorkSessionDeliveryBinding(value: unknown): WorkSessionDe
     ...(typeof mainTreeDirty === 'boolean' || mainTreeDirty === null ? { mainTreeDirty } : {}),
     ...(isolationDiagnostic ? { isolationDiagnostic } : {}),
     ...(worktreeCleanup ? { worktreeCleanup } : {}),
-    ...(deliveryHandoff ? { deliveryHandoff } : {}),
+    ...(deliveryHandoff ? { deliveryHandoff: deliveryHandoff.status === 'closed_external'
+      ? { ...externalDeliveryFacts(raw.deliveryHandoff), ...deliveryHandoff } : deliveryHandoff } : {}),
   };
   return Object.keys(projected).length ? projected : undefined;
 }

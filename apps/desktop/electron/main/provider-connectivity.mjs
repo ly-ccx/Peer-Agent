@@ -408,7 +408,7 @@ function suggestedActionsFor(errorCategory, connectionState) {
 export function sanitizeDiagnosticDetail(detail) {
   return String(detail || '')
     .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer ***')
-    .replace(/sk-[A-Za-z0-9]{8,}/g, 'sk-***')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/ig, 'sk-***')
     .replace(/ya29\.[A-Za-z0-9._\-]+/g, 'ya29.***')
     .slice(0, 500);
 }

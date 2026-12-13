@@ -11,6 +11,13 @@ import {
   createDefaultPromptSourceRegistry as createDesktopRegistry,
 } from '../../../apps/desktop/electron/main/prompt/index.mjs';
 
+import { looksSensitive } from './sources/project-context.mjs';
+
+test('paths do not contain a key prefix inside a word', () => {
+  assert.equal(looksSensitive('task-workspace-panel-view.tsx'), false);
+  assert.equal(looksSensitive('sk-proj-a1b2c3d4e5f6g7h8'), true);
+});
+
 const DEFAULT_SOURCE_IDS = [
   'core.identity',
   'agent.brainstorming',

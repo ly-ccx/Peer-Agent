@@ -35,7 +35,7 @@ export interface AcpDenialDiagnostic {
   readonly upstreamRpcCode?: number;
 }
 
-const CREDENTIAL_PREVIEW = /(?:sk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}|akia[a-z0-9]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}|-----BEGIN .*PRIVATE KEY-----|bearer\s+|(?:api[_-]?key|token|password|secret|cookie)\s*[:=])/i;
+const CREDENTIAL_PREVIEW = /(?:\bsk-(?:proj-|ant-|live-|test-)?[a-z0-9_-]{8,}|gh[pousr]_[a-z0-9_]{8,}|github_pat_[a-z0-9_]{8,}|xox[baprs]-[a-z0-9-]{8,}|akia[a-z0-9]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}|-----BEGIN .*PRIVATE KEY-----|bearer\s+|(?:api[_-]?key|token|password|secret|cookie)\s*[:=])/i;
 const PROTECTED_COMPONENT = /^(?:\.git|\.claude|\.peer-agent|\.ssh|credentials(?:\.json|\.vault\.json)?|\.git-credentials|\.netrc|\.aws|id_rsa(?:\..*)?|\.env.*)$/i;
 const ENV_TEMPLATES = new Set(['.env.example', '.env.sample', '.env.template']);
 

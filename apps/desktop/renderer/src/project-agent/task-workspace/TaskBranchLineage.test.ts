@@ -103,3 +103,11 @@ test('verified isolation displays the selected ref and preserves detached and di
   assert.match(details(binding), /当前提交未关联到有名称的分支.*origin\/stable@15f4a144/);
   assert.match(details(binding), /主目录里未提交的改动没有带入这个独立工作目录/);
 });
+
+test('external closure retains only the recorded audit fields in task details', () => {
+  const receipt = { status: 'closed_external', landedRef: 'origin/train', landedCommit: sha,
+    matchKind: 'patch_equivalent', worktreeCleaned: false, updatedAt: '2026-12-13T10:15:00Z' };
+  const binding = lineage({ deliveryHandoff: { ...receipt, private: 'ignored' } });
+  assert.deepEqual(binding?.deliveryHandoff, receipt);
+  assert.match(details(binding), new RegExp(`已另行合入并结清.*origin/train.*${sha}.*补丁等价.*工作树已保留.*2026-12-13`));
+});

@@ -71,8 +71,7 @@ pub(super) fn resolve(
             }
             let sid = crate::matter::spec_files::canonical_matter_run_id(&plan)?;
             let fact = build_handoff_fact(&plan, sid)?;
-            (!fact.deferred && fact.handoff["status"] != "closed_external")
-                .then(|| (sid.to_owned(), fact))
+            (!fact.deferred).then(|| (sid.to_owned(), fact))
         });
     let (sid, fact) = candidates
         .next()
@@ -158,4 +157,46 @@ pub(super) fn resolve(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktree_show_keeps_history_and_resolve_rejects_another_operation() {
+        let home = tempfile::tempdir().unwrap();
+        let supervisor = SessionSupervisor::new(home.path(), None);
+        let plan = json!({
+            "planId":"plan-1", "sessionId":"task-1", "workspaceId":"ws", "status":"completed",
+            "delegationOrigin":{"sessionId":"task-1","workspaceId":"ws","matterId":"matter-1",
+                "parentConversationId":"parent","phase":"completed"},
+            "resultAcceptance":{"acceptedAt":"2026-12-13T10:00:00Z"},
+            "deliveryBinding":{"worktreePath":"retained"},
+            "deliveryHandoff":{"status":"closed_external","landedRef":"origin/main",
+                "landedCommit":"abc123","matchKind":"ancestor","worktreeCleaned":false}
+        });
+        supervisor.save_plan_json(&plan).unwrap();
+        let stored = supervisor.list_workspace_plans("ws");
+        assert_eq!(stored.len(), 1);
+        let diagnostic = inspect(&stored[0]);
+        assert_eq!(diagnostic["status"], "closed_external");
+        assert_eq!(diagnostic["alreadyLanded"], true);
+        assert_eq!(diagnostic["availableActions"], json!([]));
+        let err = resolve(
+            &supervisor,
+            home.path(),
+            "ws",
+            "matter-1",
+            &json!({"action":"mark_already_landed"}),
+            "second",
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "NOT_FOUND");
+        assert_eq!(
+            supervisor.read_plan("plan-1").unwrap()["deliveryHandoff"],
+            plan["deliveryHandoff"]
+        );
+    }
 }

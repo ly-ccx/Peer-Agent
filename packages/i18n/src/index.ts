@@ -400,6 +400,8 @@ export type TranslationKey =
   | 'projectAgent.handoff.open'
   | 'projectAgent.handoff.copy'
   | 'projectAgent.handoff.copied'
+  | 'projectAgent.handoff.ancestor'
+  | 'projectAgent.handoff.equivalent'
   | 'projectAgent.handoff.cleaned'
   | 'projectAgent.handoff.retained'
   | 'projectAgent.handoff.published'
@@ -2790,6 +2792,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.handoff.open': '打开提 PR 链接',
     'projectAgent.handoff.copy': '复制分支名',
     'projectAgent.handoff.copied': '已复制分支名',
+    'projectAgent.handoff.ancestor': '包含原提交',
+    'projectAgent.handoff.equivalent': '补丁等价',
     'projectAgent.handoff.cleaned': '工作树已清理',
     'projectAgent.handoff.retained': '工作树已保留',
     'projectAgent.handoff.published': '已推送分支',
@@ -4891,6 +4895,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.handoff.open': 'Open PR link',
     'projectAgent.handoff.copy': 'Copy branch name',
     'projectAgent.handoff.copied': 'Branch name copied',
+    'projectAgent.handoff.ancestor': 'Includes original commit',
+    'projectAgent.handoff.equivalent': 'Equivalent patch',
     'projectAgent.handoff.cleaned': 'Worktree removed',
     'projectAgent.handoff.retained': 'Worktree retained',
     'projectAgent.handoff.published': 'Published branch',

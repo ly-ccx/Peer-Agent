@@ -509,6 +509,19 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_read_targets_are_allowed_but_key_arguments_are_protected() {
+        for path in crate::manifest::ORDINARY_PATHS {
+            assert!(!protected_runtime_path(Path::new(path)));
+            assert!(!command_accesses_protected_resource(&format!("cat {path}")));
+        }
+        for secret in crate::manifest::CREDENTIAL_VALUES {
+            assert!(command_accesses_protected_resource(&format!(
+                "echo {secret}"
+            )));
+        }
+    }
+
+    #[test]
     fn refuses_traversal_and_links() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();

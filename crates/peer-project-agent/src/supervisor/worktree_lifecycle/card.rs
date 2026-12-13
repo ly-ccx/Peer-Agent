@@ -89,10 +89,7 @@ impl SessionSupervisor {
             && !crate::is_handoff_conflict(&fact.handoff)
             && (fact.handoff["branchMismatch"] == true
                 || fact.handoff["stoppedReason"] == "target_workspace_dirty");
-        let pending = !matches!(
-            fact.handoff["status"].as_str(),
-            Some("published_branch" | "closed_external")
-        );
+        let pending = fact.handoff["status"] != "published_branch";
         let base_request = pending
             && request.action == HandoffAction::MergeToBaseBranch
             && !crate::is_handoff_conflict(&fact.handoff)

@@ -1784,9 +1784,17 @@ pub(crate) fn session_delivery_binding(plan: &Value) -> Option<Value> {
     for key in ["worktreeCleanup", "deliveryHandoff"] {
         if plan[key].is_object() {
             let receipt = &plan[key];
-            facts.insert(key.to_owned(), json!({
+            let mut projected = json!({
                 "status":receipt["status"], "reason":receipt["reason"], "updatedAt":receipt["updatedAt"],
-            }));
+            });
+            if key == "deliveryHandoff" && receipt["status"] == "closed_external" {
+                for field in ["landedRef", "landedCommit", "matchKind", "worktreeCleaned"] {
+                    if let Some(value) = receipt.get(field) {
+                        projected[field] = value.clone();
+                    }
+                }
+            }
+            facts.insert(key.to_owned(), projected);
         }
     }
     if binding["isolationDiagnostic"].is_object() {

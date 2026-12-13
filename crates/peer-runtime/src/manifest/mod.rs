@@ -4,6 +4,8 @@ mod acp_registry;
 pub(crate) mod install_plan;
 mod instances;
 pub use install_plan::attach_managed_install;
+#[cfg(test)]
+pub(crate) use instances::{CREDENTIAL_VALUES, ORDINARY_PATHS};
 pub use instances::{
     FrozenRuntimeInstance, InstanceStoreError, RuntimeInstanceStore, check_revision, find_enabled,
     preset,

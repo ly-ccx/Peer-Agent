@@ -65,9 +65,7 @@ pub fn redact_credential_text(raw: &str) -> String {
     static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         [
             (AWS_KEY.to_owned(), "[REDACTED_AWS_KEY]"),
-            // Shell chunks may join an earlier word. Retain the original long
-            // token rule there, but require a boundary for short sk- identifiers.
-            (format!("(?i){OPENAI_KEY}|sk-[A-Za-z0-9_-]{{20,}}"), "[REDACTED_API_KEY]"),
+            (format!("(?i){OPENAI_KEY}"), "[REDACTED_API_KEY]"),
             (r"(?-u:\b)(?:gh[porsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{35})".to_owned(), "[REDACTED]"),
             (format!(r"((?i-u:Bearer)[{WS}]+)[A-Za-z0-9._~+/=-]+"), "${1}[REDACTED_TOKEN]"),
             (format!(
@@ -87,5 +85,61 @@ pub fn redact_credential_text(raw: &str) -> String {
             text = std::borrow::Cow::Owned(redacted);
         }
     }
-    text.into_owned()
+    // Shell chunks can join a key to a word. Only spare descriptive, lowercase
+    // path segments here. Standalone keys were already removed above.
+    static JOINED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?-u:\B)sk-([a-z0-9_-]{20,})").unwrap());
+    static SLUG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[0-9]+-)?[a-z]{1,16}(?:-[a-z]{1,16})+$").unwrap());
+    let joined = JOINED.replace_all(&text, |caps: &regex::Captures<'_>| {
+        let suffix = &caps[1];
+        if SLUG.is_match(suffix)
+            && !["proj-", "ant-", "live-", "test-"]
+                .iter()
+                .any(|prefix| suffix.starts_with(prefix))
+        {
+            caps[0].to_owned()
+        } else {
+            "[REDACTED_API_KEY]".to_owned()
+        }
+    });
+    match joined {
+        std::borrow::Cow::Owned(redacted) => redacted,
+        std::borrow::Cow::Borrowed(_) => text.into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_paths_without_disclosing_joined_shell_keys() {
+        for path in [
+            "apps/desktop/renderer/src/project-agent/task-workspace-panel-view.tsx",
+            "PeerAgent/task-440-handoff-card-upgrade",
+            "disk-cache-reconciliation-store.rs",
+            "mask-preview-controller-view.ts",
+            "ask-gate-decision-panel.tsx",
+            "desk-layout-configuration.json",
+            "flask-session-middleware-auth.py",
+        ] {
+            assert_eq!(credential_kind(path), None);
+            assert_eq!(redact_credential_text(path), path);
+        }
+        for key in [
+            "sk-abcdefghijklmnopqrst",
+            "sk-proj-a1b2c3d4e5f6g7h8",
+            "sk-test-long-synthetic-value",
+        ] {
+            assert_eq!(
+                redact_credential_text(&format!("a{key}")),
+                "a[REDACTED_API_KEY]"
+            );
+        }
+        assert_eq!(
+            redact_credential_text("sk-workspace-panel-view"),
+            "[REDACTED_API_KEY]"
+        );
+    }
 }

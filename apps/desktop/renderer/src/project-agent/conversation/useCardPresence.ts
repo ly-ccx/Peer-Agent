@@ -2,8 +2,9 @@ import { useState } from 'react';
 import type { BotChatCard } from '../state/botConversationState';
 
 function visibleOnRead(card: BotChatCard) {
+  if (card.handoff?.status === 'closed_external' || card.handoff?.status === 'discarded') return false;
   return card.kind !== 'question' || card.resolvedState !== 'resolved'
-    || card.handoff?.status === 'published_branch' || card.handoff?.status === 'closed_external';
+    || card.handoff?.status === 'published_branch';
 }
 
 /** A host may remove an answered card before the presentation finishes closing it. */
@@ -12,8 +13,8 @@ export function useCardPresence(cards: readonly BotChatCard[]) {
   let visible = state.visible;
   if (state.source !== cards) {
     visible = cards.filter(card => visibleOnRead(card)
-      || state.visible.some(previous => previous.cardId === card.cardId));
-    visible = [...visible, ...state.visible.filter(card => card.kind === 'question' && card.resolvedState !== 'resolved'
+      || !card.handoff && state.visible.some(previous => previous.cardId === card.cardId));
+    visible = [...visible, ...state.visible.filter(card => !card.handoff && card.kind === 'question' && card.resolvedState !== 'resolved'
       && !cards.some(next => next.cardId === card.cardId)).map(card => ({ ...card, resolvedState: 'resolved' as const }))];
     setState({ source: cards, visible });
   }
