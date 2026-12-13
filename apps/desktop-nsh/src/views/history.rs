@@ -52,12 +52,12 @@ pub(super) fn history(s: Session) -> impl IntoElement {
         .on_scroll(move|e:&nsh_core::element::ScrollEvent|{
             r.offset.set(e.offset.y.0);
             println!("{}",json!({"offset":e.offset.y.0,"height":e.content_size.height.0,"viewport":e.size.height.0}));
-        }).element_ref(&s.list).flex_1()
+        }).element_ref(&s.lab_list).flex_1()
 }
 pub(super) fn position(s: Session, cmd: String) {
     let r = s.review;
     spawn(async move {
-        if let Some(pos) = s.list.measure_scroll_position().await {
+        if let Some(pos) = s.lab_list.measure_scroll_position().await {
             let id = r.first.get() + pos.index as usize;
             println!(
                 "{}",
@@ -78,7 +78,7 @@ pub(super) fn position(s: Session, cmd: String) {
 }
 pub(super) fn restore(s: Session) {
     let r = s.review;
-    s.list.scroll_to_index(
+    s.lab_list.scroll_to_index(
         r.anchor
             .get_untracked()
             .saturating_sub(r.first.get_untracked()) as u32,

@@ -64,6 +64,8 @@ pub struct Session {
     pub status: Signal<String>,
     pub waiting: Signal<bool>,
     pub list: ElementRef,
+    // A late Core history restoration must never scroll the lab benchmark.
+    pub lab_list: ElementRef,
     pub panel: Signal<bool>,
     pub dark: Signal<bool>,
     pub ready: Signal<bool>,
@@ -94,6 +96,7 @@ impl Session {
             status: signal(String::new()),
             waiting: signal(false),
             list: element_ref(),
+            lab_list: element_ref(),
             panel: signal(false),
             dark: signal(crate::companion_store::get(|st| st.theme == "obsidian")),
             ready: signal(false),

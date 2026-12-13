@@ -92,7 +92,9 @@ fn dispatch(s: Session, w: Wake) {
                 s.review.page.set(cmd);
                 println!("history state committed");
             }
-            "up" => s.list.scroll_to_index(12, percentage(0.), px(-9.), false),
+            "up" => s
+                .lab_list
+                .scroll_to_index(12, percentage(0.), px(-9.), false),
             "prepend" | "save" | "inspect-position" => history::position(s, cmd),
             "restore" => history::restore(s),
             "away" | "return" => {
@@ -106,6 +108,9 @@ fn dispatch(s: Session, w: Wake) {
                 }) {
                     s.select(p)
                 }
+            }
+            "latest" if s.review.page.get_untracked() == "variable" => {
+                s.lab_list.scroll_to_end(true)
             }
             "latest" => s.latest(true),
             "picker" => s.composer.picker.update(|p| *p = !*p),
@@ -152,7 +157,7 @@ fn dispatch(s: Session, w: Wake) {
 
             _ if cmd.starts_with("down-") => {
                 if let Ok(i) = cmd[5..].parse() {
-                    s.list.scroll_to_index(i, percentage(0.), px(0.), false)
+                    s.lab_list.scroll_to_index(i, percentage(0.), px(0.), false)
                 }
             }
             "ping" => crate::session::heartbeat(),
@@ -199,8 +204,12 @@ fn dispatch(s: Session, w: Wake) {
             "reject" => s.decide("deny"),
             "stale" => s.probe_stale(),
             "list" if std::env::args().any(|a| a == "--lab") => s.stress.set(true),
-            "end" => s.list.scroll_to_index(9999, percentage(1.), px(0.), false),
-            "back" => s.list.scroll_to_index(401, percentage(0.), px(0.), false),
+            "end" => s
+                .lab_list
+                .scroll_to_index(9999, percentage(1.), px(0.), false),
+            "back" => s
+                .lab_list
+                .scroll_to_index(401, percentage(0.), px(0.), false),
             _ => {}
         }
     } else {
@@ -828,7 +837,7 @@ fn peer_view() -> impl IntoElement {
                 println!("{}", metrics);
             })
             .estimated_item_size(px(38.))
-            .element_ref(&s.list)
+            .element_ref(&s.lab_list)
             .flex_1()
             },
         )
