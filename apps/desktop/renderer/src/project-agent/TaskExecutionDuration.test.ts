@@ -93,6 +93,8 @@ test('style and refresh contracts keep labels visible and subscribe only while e
   const sidebarColumns = sidebarCss.match(/\.bot-sidebar-task \{[^}]*grid-template-columns:\s*([^;]+);/)?.[1];
   const timedColumns = sidebarCss.match(/\.bot-sidebar-task:has\(> \.bot-sidebar-task-duration\) \{[^}]*grid-template-columns:\s*([^;]+);/)?.[1];
   assert.ok(sidebarColumns);
+  const leadingTrackPx = Number(sidebarColumns.match(/^(\d+(?:\.\d+)?)px\b/)?.[1]);
+  assert.ok(leadingTrackPx >= 14, `Expected leading sidebar task column >= 14px, got ${sidebarColumns}`);
   assert.equal(timedColumns, `${sidebarColumns} max-content`);
   const timer = source('TaskExecutionDuration.tsx');
   assert.match(timer, /function LiveExecutionDuration[\s\S]*?\? 1000 : 15000/);
