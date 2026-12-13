@@ -116,46 +116,92 @@ export function readPeerCoreDaemonDescriptor(dataHome) {
   }
 }
 
-function attachLineReader(stream, { isActive, onLine, onOverflow }) {
-  let chunks = [];
-  let bytes = 0;
+export const FRAME_DISPATCH_BUDGET_MS = 4;
 
-  stream?.on('data', (chunk) => {
-    if (!isActive()) return;
-    let offset = 0;
-    while (offset < chunk.length) {
-      const nl = chunk.indexOf(0x0a, offset);
-      if (nl === -1) {
-        const tail = offset === 0 ? chunk : chunk.subarray(offset);
-        if (bytes + tail.length > PEER_CORE_MAX_FRAME_BYTES) {
-          chunks = [];
-          bytes = 0;
-          onOverflow(new Error('Peer Core outbound frame exceeded max limit'));
-          return;
+// Keep the cursor in the original read buffer. Pausing at the slice boundary
+// leaves subsequent reads in the stream's bounded native buffer.
+export function attachLineReader(stream, { isActive, onLine, onOverflow, onWarning, budget = FRAME_DISPATCH_BUDGET_MS }) {
+  const stats = { maxFrameBytes: 0, depth: 0, maxDepth: 0, tickMs: 0, yields: 0, methods: Object.create(null) };
+  let queue = [];
+  let partial;
+  let bytes = 0;
+  let queued = 0;
+  let offset = 0;
+  let pending;
+  let stopped = false;
+  let lastWarning = -Infinity;
+  function stop() {
+    stopped = true;
+    clearImmediate(pending);
+    stream?.off('data', receive);
+    queue = [];
+    partial = undefined;
+    stats.depth = queued = bytes = 0;
+  }
+  function overflow() {
+    stop();
+    onOverflow(new Error('Peer Core outbound frame exceeded max limit'));
+  }
+  function drain() {
+    const start = performance.now();
+    pending = null;
+    while (queue.length) {
+      if (stopped || !isActive()) return stop();
+      const chunk = queue[0];
+      const nl = chunk.indexOf(10, offset);
+      const piece = chunk.subarray(offset, nl < 0 ? chunk.length : nl);
+      bytes += piece.length;
+      if (bytes > PEER_CORE_MAX_FRAME_BYTES) return overflow();
+      offset += piece.length + Number(nl >= 0);
+      if (offset === chunk.length) {
+        queue.shift();
+        queued -= chunk.length;
+        offset = 0;
+      }
+      if (nl < 0) {
+        // Geometric growth bounds metadata even for one-byte fragments.
+        if (!partial || partial.length < bytes) {
+          const capacity = Math.min(PEER_CORE_MAX_FRAME_BYTES, Math.max(bytes, (partial?.length ?? 4096) * 2));
+          const grown = Buffer.allocUnsafe(capacity);
+          partial?.copy(grown, 0, 0, bytes - piece.length);
+          partial = grown;
         }
-        chunks.push(tail);
-        bytes += tail.length;
-        break;
-      }
-      const piece = chunk.subarray(offset, nl);
-      if (bytes + piece.length > PEER_CORE_MAX_FRAME_BYTES) {
-        chunks = [];
+        piece.copy(partial, bytes - piece.length);
+      } else {
+        stats.maxFrameBytes = Math.max(stats.maxFrameBytes, bytes);
+        const full = partial ? Buffer.concat([partial.subarray(0, bytes - piece.length), piece], bytes) : piece;
+        partial = undefined;
         bytes = 0;
-        onOverflow(new Error('Peer Core outbound frame exceeded max limit'));
-        return;
+        const line = full.toString('utf8').replace(/\r$/, '');
+        if (line.trim()) onLine(line);
       }
-      const fullBuf = chunks.length > 0
-        ? Buffer.concat([...chunks, piece], bytes + piece.length)
-        : piece;
-      chunks = [];
-      bytes = 0;
-      const line = fullBuf.toString('utf8').replace(/\r$/, '');
-      if (line.trim() !== '') {
-        onLine(line);
-      }
-      offset = nl + 1;
+      stats.depth = queue.length + Number(Boolean(partial));
+      stats.maxDepth = Math.max(stats.depth, stats.maxDepth);
+      stats.tickMs = performance.now() - start;
+      if (stats.tickMs >= budget) break;
     }
-  });
+    if (stats.tickMs > 32 && start - lastWarning > 60_000) {
+      lastWarning = start;
+      onWarning?.({ timestamp: new Date().toISOString(), ...stats, methods: { ...stats.methods } });
+    }
+    if (queue.length) {
+      stats.yields++;
+      stream.pause?.();
+      pending = setImmediate(drain);
+    } else if (!stopped && stream.isPaused?.()) stream.resume();
+  }
+  function receive(chunk) {
+    if (stopped || !isActive()) return stop();
+    if (!chunk.length) return;
+    queued += chunk.length;
+    if (queue.length >= 128 || queued > 2 * (PEER_CORE_MAX_FRAME_BYTES + 1)) return overflow();
+    queue.push(chunk);
+    stats.maxDepth = Math.max(stats.maxDepth, queue.length);
+    if (!pending) drain();
+  }
+  stream?.on('data', receive);
+  stream?.once('close', stop);
+  return { stop, stats };
 }
 
 export function createPeerCoreClient(options = {}) {
@@ -428,6 +474,11 @@ export function createPeerCoreClient(options = {}) {
     let msg;
     try {
       msg = JSON.parse(rawLine);
+      const counts = targetChannel.reader?.stats.methods;
+      if (counts && typeof msg?.method === 'string' && /^[a-zA-Z$][a-zA-Z0-9_./-]{0,79}$/.test(msg.method)) {
+        const key = counts[msg.method] || Object.keys(counts).length < 128 ? msg.method : 'other';
+        counts[key] = (counts[key] ?? 0) + 1;
+      }
     } catch (error) {
       logger?.warn?.('[peer-core] ignoring malformed JSON frame from core:', error?.message || error);
       return;
@@ -502,6 +553,7 @@ export function createPeerCoreClient(options = {}) {
   }
 
   function finalizeChannel(targetChannel, generation, { code = null, signal = null, error = null } = {}) {
+    targetChannel.reader?.stop();
     if (targetChannel.browserConnection) embeddedBrowserHost?.disconnect(targetChannel.browserConnection);
     for (const controller of targetChannel.reverseRequests.values()) controller.abort();
     targetChannel.reverseRequests.clear();
@@ -538,8 +590,9 @@ export function createPeerCoreClient(options = {}) {
 
   function attachChildStreams(targetChannel, generation) {
     const spawned = targetChannel.child;
-    attachLineReader(spawned.stdout, {
+    targetChannel.reader = attachLineReader(spawned.stdout, {
       isActive: () => generation === childGeneration,
+      onWarning: options.onFrameWarning,
       onLine: (line) => handleInboundMessage(targetChannel, generation, line),
       onOverflow: (err) => {
         logger?.error?.('[peer-core] protocol framing violation:', err.message);
@@ -588,8 +641,9 @@ export function createPeerCoreClient(options = {}) {
 
   function attachSocketStreams(targetChannel, generation) {
     const socket = targetChannel.socket;
-    attachLineReader(socket, {
+    targetChannel.reader = attachLineReader(socket, {
       isActive: () => generation === childGeneration,
+      onWarning: options.onFrameWarning,
       onLine: (line) => handleInboundMessage(targetChannel, generation, line),
       onOverflow: (err) => {
         logger?.error?.('[peer-core] daemon protocol framing violation:', err.message);
@@ -1275,6 +1329,7 @@ export function createPeerCoreClient(options = {}) {
   return Object.freeze({
     start,
     ensureStarted,
+    frameStats: () => channel?.reader?.stats,
     isReady,
     ping,
     listCapabilities,

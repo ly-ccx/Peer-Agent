@@ -1,3 +1,4 @@
+import { isUiSenderReady } from '../main-window-recovery.mjs';
 import { createPendingPermissionWait } from './pending-permission-wait.mjs';
 import { createOneTimeApprovalBook } from '../host-runtime/index.mjs';
 export { createOneTimeApprovalBook } from '../host-runtime/index.mjs';
@@ -502,6 +503,7 @@ export function createChatPermissionGate({
       approval, signal, deadlineAt,
     });
     if (!pendingPermissionRequests.get(call.toolCallId)) return;
+    if (!isUiSenderReady(webContents)) return;
     try { webContents.send('chat:stream:permission-request', { streamId, call, deadlineAt }); }
     catch { settlePermissionRequest(call.toolCallId, { granted: false, duration: 'denied' }, { reason: 'permission_unavailable', terminal: true }); }
   }

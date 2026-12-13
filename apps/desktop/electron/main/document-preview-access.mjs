@@ -22,11 +22,11 @@ export function createDocumentPreviewAccess({ resolveScoped, currentContext, has
     if (!session) {
       session = { generation: 0, records: new Map() };
       bySender.set(sender, session);
-      const revoke = () => { session.generation++; session.records.clear(); };
+      const invalidate = () => revoke(sender);
       sender.on?.('did-start-navigation', details => {
-        if (details?.isMainFrame && !details.isSameDocument) revoke();
+        if (details?.isMainFrame && !details.isSameDocument) invalidate();
       });
-      sender.on?.('render-process-gone', revoke);
+      sender.on?.('render-process-gone', invalidate);
     }
     return session;
   }
@@ -104,5 +104,9 @@ export function createDocumentPreviewAccess({ resolveScoped, currentContext, has
       readBytes: limit => readPreviewBytes(file.target, file.identity, limit) };
   }
 
-  return { request, resolve };
+  function revoke(sender) {
+    const session = bySender.get(sender);
+    if (session) { session.generation++; session.records.clear(); }
+  }
+  return { request, resolve, revoke };
 }

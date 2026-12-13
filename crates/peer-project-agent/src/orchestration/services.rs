@@ -423,6 +423,37 @@ pub(crate) fn execute(
                 .control_create(supervisor, state, args)
                 .map_err(|e| e.project_error());
         }
+        ControlTool::ProjectSearch if args["scope"] == "conversations" => {
+            // Single retained slot across calls. Never hold the lock during disk or SQLite work.
+            struct Slot {
+                home: std::path::PathBuf,
+                principal: String,
+                turn: String,
+                engine: BotSearch,
+            }
+            static SLOT: std::sync::Mutex<Option<Slot>> = std::sync::Mutex::new(None);
+            let prior = SLOT.lock().ok().and_then(|mut slot| slot.take());
+            let mut engine = prior
+                .filter(|s| s.home == home && s.principal == principal && s.turn == state.turn_id)
+                .map(|s| s.engine)
+                .unwrap_or_else(|| BotSearch::new(home));
+            let result = search(
+                &mut engine,
+                std::slice::from_ref(ws),
+                &principal,
+                args,
+                files,
+            );
+            if let Ok(mut slot) = SLOT.lock() {
+                *slot = Some(Slot {
+                    home: home.to_owned(),
+                    principal,
+                    turn: state.turn_id.clone(),
+                    engine,
+                });
+            }
+            result
+        }
         ControlTool::ProjectSearch => search(
             &mut BotSearch::new(home),
             std::slice::from_ref(ws),

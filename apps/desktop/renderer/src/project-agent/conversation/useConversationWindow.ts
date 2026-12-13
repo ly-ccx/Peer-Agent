@@ -13,13 +13,6 @@ const sourceId = (row: BotConversationViewRow | undefined) => row?.type === 'rep
 const isVisibleScroller = (node: HTMLDivElement | null): node is HTMLDivElement =>
   node !== null && node.isConnected !== false && node.clientWidth > 0 && node.clientHeight > 0;
 
-/** A skipped settled row reports its intrinsic placeholder, not the box the window stored. */
-const skippedByContentVisibility = (element: Element | null): boolean => {
-  const node = element as HTMLElement | null;
-  return node !== null && typeof node.checkVisibility === 'function'
-    && node.checkVisibility({ contentVisibilityAuto: true }) === false;
-};
-
 /** Geometry/reading only. Navigation memory is bounded and never persists conversation facts. */
 export function useConversationWindow(rows: readonly BotConversationViewRow[], highlightedId: string | null, highlightRequestId: number, followRequestId = 0,
   options: { identity: string; ready: boolean; hasOlder: boolean; detached?: boolean; historyRevision?: number; preserveMessageId?: string | null;
@@ -343,7 +336,6 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
       };
       if (entries && entries.length > 0) {
         for (const entry of entries) {
-          if (skippedByContentVisibility(entry.target)) continue;
           const block = entry.borderBoxSize?.[0]?.blockSize;
           const measured = typeof block === 'number' ? block : entry.contentRect?.height ?? 0;
           if (tailNode && entry.target === tailNode) {
@@ -354,9 +346,8 @@ export function useConversationWindow(rows: readonly BotConversationViewRow[], h
           if (key) applyRow(key, measured);
         }
       } else {
-        if (tailNode && !skippedByContentVisibility(tailNode)) applyTail(tailNode.getBoundingClientRect().height);
+        if (tailNode) applyTail(tailNode.getBoundingClientRect().height);
         for (const row of node.querySelectorAll<HTMLElement>('[data-conversation-row]')) {
-          if (skippedByContentVisibility(row)) continue;
           applyRow(row.dataset.conversationRow!, row.getBoundingClientRect().height);
         }
       }

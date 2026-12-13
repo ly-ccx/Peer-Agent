@@ -192,8 +192,7 @@
   .bot-trace-step { interpolate-size: allow-keywords; }
   .bot-trace-step::details-content {
     block-size: 0; opacity: 0;
-    transition: block-size var(--za-motion-fast) var(--za-ease-standard), opacity var(--za-motion-fast) var(--za-ease-standard),
-      content-visibility var(--za-motion-fast) allow-discrete;
+    transition: block-size var(--za-motion-fast) var(--za-ease-standard), opacity var(--za-motion-fast) var(--za-ease-standard);
   }
   .bot-trace-step[open]::details-content { block-size: auto; opacity: 1; }
 }

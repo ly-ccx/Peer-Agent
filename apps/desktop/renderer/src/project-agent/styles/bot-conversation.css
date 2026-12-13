@@ -127,30 +127,6 @@
   box-shadow: none;
 }
 
-/* Settled history rows skip offscreen style and layout. Focus and open menus
-   drop containment so popovers are not clipped. Hover must not: the cursor
-   sits on the row being measured, and a hover-sized border box feeds back
-   into the virtual window until React stops the update. */
-.bot-thread-row[data-settled="true"] {
-  content-visibility: auto;
-  contain: layout style;
-  /* The stored row size is the border box and already includes this row's
-     trailing gap. contain-intrinsic-size is the content box, so the gap stays
-     outside it. Counting the gap twice makes the placeholder taller than the
-     rendered row and walks the virtual window. */
-  contain-intrinsic-block-size: auto calc(var(--row-intrinsic-size, 72px) - var(--motion-layout-space, 16px));
-}
-
-.bot-thread-row[data-settled="true"]:focus-within,
-.bot-thread-row[data-settled="true"]:has([aria-expanded="true"]),
-.bot-thread-row[data-settled="true"]:has([data-failed]),
-.bot-thread-row[data-settled="true"]:has([data-copied]),
-.bot-thread-row[data-settled="true"]:has(.bot-message-actions[data-pinned="true"]),
-.bot-thread-row[data-settled="true"].motion-enter-layout {
-  content-visibility: visible;
-  contain: none;
-}
-
 /* A one-line status follows the message it belongs to. It does not take a full paragraph gap. */
 .bot-thread-row:has(> .bot-agent-activity),
 .bot-thread-row:has(> .bot-separator),

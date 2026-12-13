@@ -1,7 +1,8 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 /** Return the renderer that should receive Goal Runner chat stream events. */
 export function getMainWindowWebContents(windows) {
   const mainWindow = windows.find(
-    (window) => window.__peerAgentMainWindow === true && !window.isDestroyed(),
+    (window) => window.__peerAgentMainWindow === true && !window.isDestroyed() && isUiSenderReady(window.webContents),
   );
   return mainWindow?.webContents ?? null;
 }
@@ -12,6 +13,6 @@ export function getMainWindowWebContents(windows) {
  * the tagged main window rather than an arbitrary utility window.
  */
 export function getOAuthWindowWebContents(sender, windows) {
-  if (sender && !sender.isDestroyed?.()) return sender;
+  if (isUiSenderReady(sender)) return sender;
   return getMainWindowWebContents(windows);
 }

@@ -1,3 +1,4 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 /** macOS hiddenInset chrome for native resource and browser windows.
  * Traffic-light y is the top of the 12px lights: 18 + 6 = 24, the center of the 48px header.
  * Cold-start color matches Paper / Obsidian `--paper-sheet` so the inset bar does not flash white.
@@ -16,7 +17,7 @@ export function nativeInsetChrome(platform, appearance, nativeTheme) {
 /** Read-only fullscreen signal. Reuses the main-window channel; no new capability port. */
 export function bindNativeFullscreen(win) {
   const send = () => {
-    if (win.isDestroyed?.() || win.webContents?.isDestroyed?.()) return;
+    if (win.isDestroyed?.() || !isUiSenderReady(win.webContents)) return;
     win.webContents.send('window:fullscreen-changed', { fullscreen: !!win.isFullScreen?.() });
   };
   win.on?.('enter-full-screen', send);
