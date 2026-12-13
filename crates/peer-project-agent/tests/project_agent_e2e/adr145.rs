@@ -67,6 +67,12 @@ pub(super) fn assert_direct_tool_set(names: &[String]) {
         "worktree_ref_add",
         "worktree_ref_rm",
         "worktree_show",
+        "matter_spec_write",
+        "worktree_handoff_resolve",
+        "host_lease_request",
+        "host_lease_release",
+        "host_lease_status",
+        "bus_broadcast",
     ];
     let mut actual: Vec<_> = names.iter().map(String::as_str).collect();
     actual.sort_unstable();
@@ -172,6 +178,18 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
         let matter_names = tool_names_from_request(second);
         // ADR 160 only admits creation from main chat. All preceding
         // definitions, including matter_ask, must remain byte-identical.
+        assert_eq!(
+            &names[58..],
+            &[
+                "matter_spec_write",
+                "worktree_handoff_resolve",
+                "host_lease_request",
+                "host_lease_release",
+                "host_lease_status",
+                "bus_broadcast",
+                "matter_create",
+            ]
+        );
         assert_eq!(names.last().unwrap(), "matter_create");
         assert!(!matter_names.iter().any(|name| name == "matter_create"));
         let shared = names.len() - 1;

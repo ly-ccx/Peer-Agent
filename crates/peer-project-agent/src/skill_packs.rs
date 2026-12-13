@@ -386,9 +386,6 @@ pub(crate) fn direct_allowlist(
         "local.bus.bus_list_bots".to_owned(),
         "local.bus.mail_send".to_owned(),
     ]);
-    // The runner removes this user-request-only tool on Matter threads.
-    // Append it after the shared definitions to preserve the ADR 145 prefix.
-    capabilities.push("local.matter.matter_create".to_owned());
     capabilities.extend([
         "local.matter.matter_spec_write".to_owned(),
         "local.worktree.worktree_handoff_resolve".to_owned(),
@@ -397,6 +394,9 @@ pub(crate) fn direct_allowlist(
         "local.host.lease.status".to_owned(),
         "local.bus.bus_broadcast".to_owned(),
     ]);
+    // The runner removes this user-request-only tool on Matter threads.
+    // Append it after the shared definitions to preserve the ADR 145 prefix.
+    capabilities.push("local.matter.matter_create".to_owned());
     let mut extras = if mode == ToolProjectionMode::Full {
         let mut tools = registered_project_tools.to_vec();
         tools.sort_unstable();
@@ -570,13 +570,13 @@ mod tests {
             [
                 "local.bus.bus_list_bots",
                 "local.bus.mail_send",
-                "local.matter.matter_create",
                 "local.matter.matter_spec_write",
                 "local.worktree.worktree_handoff_resolve",
                 "local.bus.host_lease_request",
                 "local.bus.host_lease_release",
                 "local.host.lease.status",
                 "local.bus.bus_broadcast",
+                "local.matter.matter_create",
             ]
         );
         for gone in [
