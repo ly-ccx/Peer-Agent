@@ -30,14 +30,36 @@ pub const SAFE: &str = "safe";
 pub const STRICT: &str = "strict_no_ignored";
 pub const CLEANUP_POLICIES: &[&str] = &[SAFE, STRICT];
 
+pub const CREATE_DESCRIPTION: &str = "Create a Matter and register spec.md from spec_body or brief. Returns specRef and revision. Optionally revise with matter_spec_write, then pass the latest specRef as spec_ref to worker_start.";
+pub const START_DESCRIPTION: &str = "Start a supervised Worker with the latest revision and spec_ref (specRef returned by matter_create or matter_spec_write).";
+pub const HANDOFF_ACTIONS: &[&str] = &[
+    "recheck",
+    "merge_to_base_branch",
+    "publish_branch_for_pr",
+    "mark_already_landed",
+];
+pub const HOST_RESOURCES: &[&str] = &[
+    "gpu_exclusive",
+    "heavy_build_slots",
+    "audio_realtime",
+    "local_port",
+];
 pub fn tool_schema(name: &str) -> Value {
     let fields = match name {
-        "matter_create" => "!brief !operation_id",
+        "matter_create" => "!brief spec_body !operation_id",
+        "matter_spec_write" => "!matter_id !spec_body expected_revision operation_id",
+        "worktree_handoff_resolve" => "!matter_id !action cleanup_worktree remote operation_id",
+        "host_lease_request" => "!resource port ttl_ms wait operation_id",
+        "host_lease_release" => "!lease_id !fencing_token operation_id",
+        "host_lease_status" => "resource port",
+        "bus_broadcast" => {
+            "!topic !severity !requested_action !target_filter !title !summary !expects_reply ttl_ms lease_ref reply_deadline_ms structured_payload idempotency_key"
+        }
         "bus_list_bots" => "status cursor limit",
         "mail_send" => "!to_bot_id !kind !subject !body idempotency_key matter_id reply_to",
         "mail_inbox" => "cursor limit",
         "mail_reply" => "!delivery_id !disposition !summary eta_ms !operation_id",
-        "project_search" => "!query cursor limit",
+        "project_search" => "!query scope cursor limit",
         "matter_ask" => "!matter_id !revision !context_md !questions !operation_id",
         "worker_list" => "matter_id cursor limit",
         "worker_show" => "!run_id",
@@ -66,6 +88,29 @@ pub fn tool_schema(name: &str) -> Value {
             required.push(k);
         }
         properties[k] = match k {
+            "action" => json!({"type":"string","enum":HANDOFF_ACTIONS}),
+            "remote" => json!({"type":"string","enum":["origin"]}),
+            "resource" => json!({"type":"string","enum":HOST_RESOURCES}),
+            "port" => json!({"type":"integer","minimum":1,"maximum":65535}),
+            "wait" | "cleanup_worktree" => json!({"type":"boolean","default":false}),
+            "expects_reply" => json!({"type":"boolean"}),
+            "ttl_ms" if name == "bus_broadcast" => {
+                json!({"type":"integer","minimum":10000,"maximum":3600000})
+            }
+            "ttl_ms" => json!({"type":"integer","minimum":1,"maximum":1800000,"default":600000}),
+            "topic" => {
+                json!({"type":"string","enum":["host.gpu.exclusive","host.compute.heavy_build","host.audio.exclusive","host.port.conflict","host.env.changed","repo.shared.updated","release.train.status"]})
+            }
+            "severity" => json!({"type":"string","enum":["advisory","coordination","urgent"]}),
+            "requested_action" => {
+                json!({"type":"string","enum":["inform_only","report_eta","pause_heavy_workers","drain_and_ack","resume_queued"]})
+            }
+            "target_filter" => broadcast_filter(),
+            "structured_payload" => json!({"type":"object"}),
+            "spec_body" => json!({"type":"string","minLength":1,"maxLength":32768}),
+            "scope" => {
+                json!({"type":"string","enum":["all","conversations","files"],"default":"all"})
+            }
             "brief" => {
                 json!({"type":"object","required":["title","goal","done_means"],"additionalProperties":false,"properties":{"title":{"type":"string"},"goal":{"type":"string"},"constraints":{"type":"array","items":{"type":"string"}},"done_means":{"type":"string"}}})
             }
@@ -89,13 +134,14 @@ pub fn tool_schema(name: &str) -> Value {
             "after_seq" | "eta_ms" => {
                 json!({"type":"integer","minimum":0,"maximum":super::MAX_SAFE})
             }
-            "revision" | "expected_version" => {
+            "revision" | "expected_version" | "expected_revision" | "fencing_token"
+            | "reply_deadline_ms" => {
                 json!({"type":"integer","minimum":1,"maximum":super::MAX_SAFE})
             }
             "once" => {
                 json!({"type":"boolean","default":true,"description":"One-shot only. Omit or set true."})
             }
-            "runtime_spec" => crate::runtime_harness::worker_runtime_spec_schema(),
+            "runtime_spec" => crate::runtime_harness::control_runtime_schema(),
             "filter_json" => {
                 json!({"type":"object","description":"Required except for timer_once. Use the fields for the selected kind."})
             }
@@ -104,6 +150,21 @@ pub fn tool_schema(name: &str) -> Value {
         }
     }
     let mut schema = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    match name {
+        "matter_create" => schema["description"] = json!(CREATE_DESCRIPTION),
+        "worker_start" => schema["description"] = json!(START_DESCRIPTION),
+        "host_lease_request" | "host_lease_status" => {
+            schema["if"] = json!({"required":["resource"],"properties":{"resource":{"type":"string","enum":["local_port"]}}});
+            schema["then"] = json!({"required":["port"]});
+            schema["else"] = json!({"properties":{"port":false}});
+        }
+        "worktree_handoff_resolve" => {
+            schema["if"] = json!({"required":["cleanup_worktree"]});
+            schema["then"] = json!({"properties":{"action":{"type":"string","enum":["mark_already_landed"]},"remote":false}});
+            schema["else"] = json!({"if":{"required":["remote"]},"then":{"properties":{"action":{"type":"string","enum":["publish_branch_for_pr"]}}}});
+        }
+        _ => (),
+    }
     if name == "wait_create" {
         schema["description"] = json!(
             "timer_once requires deadline_at and an empty or absent filter_json. Other kinds require filter_json. Supply matter_id and revision together."
@@ -158,5 +219,14 @@ fn questions_schema() -> Value {
         "items":{"type":"object","additionalProperties":false,"required":["id","label"],"properties":{
             "id":{"type":"string","minLength":1},"label":{"type":"string","minLength":1},"recommended":{"type":"boolean"}
         }}}}
+    }})
+}
+
+fn broadcast_filter() -> Value {
+    let ids = json!({"type":"array","items":{"type":"string"}});
+    json!({"type":"object","additionalProperties":false,"properties":{
+        "activity_states":{"type":"array","items":{"type":"string","enum":["idle","running_heavy_worker","running_any_worker"]}},
+        "resource_tags_any":ids,"team_ids":ids,"include_bot_ids":{"type":"array","items":{"type":"string"},"maxItems":32},
+        "exclude_bot_ids":ids,"include_global_bot":{"type":"boolean"}
     }})
 }

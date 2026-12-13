@@ -224,6 +224,7 @@ pub(super) fn skip_directory(name: &std::ffi::OsStr) -> bool {
         "node_modules",
         "target",
         "dist",
+        "dist-electron",
         "out",
         "build",
         ".next",
@@ -291,12 +292,22 @@ pub(super) fn files(path: &Path, run: &RunGuard, batched: bool) -> Result<Vec<Pa
     });
     Ok(files)
 }
+mod project;
+
 pub(super) fn search(
     path: &Path,
     workspace: &Path,
     args: &Value,
     run: &RunGuard,
 ) -> Result<Value, HostError> {
+    if run.port.project_search {
+        let (files, truncated) = project::collect(path, run)?;
+        let mut result = search_with_files(path, workspace, args, run, true, || Ok(&files))?;
+        result["filesScanned"] = json!(files.len());
+        result["fileCollectionLimit"] = json!(ITEMS);
+        result["filesTruncated"] = json!(truncated);
+        return Ok(result);
+    }
     search_with_files(path, workspace, args, run, false, || {
         files(path, run, false)
     })
@@ -332,7 +343,7 @@ pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
     #[cfg(unix)]
     let mut parent_handle = None;
     let files = files()?;
-    for file in files.as_ref() {
+    'scan: for file in files.as_ref() {
         let _rechecked = checks.before_item()?;
         if matches.len() >= maximum {
             break;
@@ -374,6 +385,23 @@ pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
                 std::borrow::Cow::Owned(locale.lower(line))
             };
             if haystack.contains(&needle) {
+                if run.port.project_search {
+                    let mut end = 8192.min(line.len());
+                    while !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let text = &line[..end];
+                    let row = json!({"path":display(workspace,file),"line":index+1,"text":text});
+                    bytes += row.to_string().len() + 1;
+                    if bytes > RESULT_BYTES - 16 * 1024 {
+                        break 'scan;
+                    }
+                    matches.push(row);
+                    if matches.len() >= maximum {
+                        break;
+                    }
+                    continue;
+                }
                 bytes = bytes
                     .saturating_add(line.len())
                     .saturating_add(file.as_os_str().len());

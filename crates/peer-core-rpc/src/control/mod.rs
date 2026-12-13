@@ -22,6 +22,12 @@ pub(crate) fn local_only(method: &str) -> bool {
             | "bus.send"
             | "bus.inbox"
             | "bus.reply"
+            | "project.matter.spec_write"
+            | "project.worktree.handoff_resolve"
+            | "bus.host_lease_request"
+            | "bus.host_lease_release"
+            | "bus.host_lease_status"
+            | "bus.broadcast"
             | "project.matter.ask_gate"
             | "project.matter.answer_gate"
     ) || ["project.worker.", "project.worktree.", "project.wait."]
@@ -36,7 +42,7 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Valu
         mail::dispatch(ctx, method, p)
     } else if method.starts_with("project.wait.") {
         waits::handle(ctx, method, p)
-    } else if method.starts_with("project.matter.") {
+    } else if method.starts_with("project.matter.") && method != "project.matter.spec_write" {
         gates::handle(ctx, method, p)
     } else {
         workbench::handle(ctx, method, p)
@@ -53,7 +59,7 @@ fn routes_match_the_static_control_catalog() {
         .filter_map(|c| c.rpc)
         .filter(|m| local_only(m))
         .collect();
-    assert_eq!(methods.len(), 24);
+    assert_eq!(methods.len(), 30);
     for method in methods {
         assert!(
             crate::project_io::operation(method, &json!({})).is_some(),

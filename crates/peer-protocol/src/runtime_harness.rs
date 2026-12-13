@@ -48,6 +48,7 @@ pub enum RuntimeKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkerRuntimeSpec {
+    #[serde(alias = "instance_id")]
     pub instance_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -56,8 +57,14 @@ pub struct WorkerRuntimeSpec {
 }
 
 pub fn worker_runtime_spec_schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["instanceId"],
-        "properties":{"instanceId":{"type":"string","minLength":1,"maxLength":64},
+    runtime_schema("instanceId")
+}
+pub fn control_runtime_schema() -> Value {
+    runtime_schema("instance_id")
+}
+fn runtime_schema(key: &str) -> Value {
+    json!({"type":"object","additionalProperties":false,"required":[key],
+        "properties":{(key):{"type":"string","minLength":1,"maxLength":64},
             "model":{"type":"string","minLength":1,"maxLength":256},
             "effort":{"type":"string","minLength":1,"maxLength":256}}})
 }

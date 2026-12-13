@@ -104,6 +104,24 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.bot.getSession" => (Background, project_bot_read::handle_bot_get_session),
         "project.bot.listApprovals" => (Background, project_bot::handle_bot_list_approvals),
         "project.bot.listHistory" => (Background, project_bot::handle_bot_list_history),
+        "project.matter.spec_write" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.matter.spec_write", p)
+        }),
+        "project.worktree.handoff_resolve" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "project.worktree.handoff_resolve", p)
+        }),
+        "bus.host_lease_request" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "bus.host_lease_request", p)
+        }),
+        "bus.host_lease_release" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "bus.host_lease_release", p)
+        }),
+        "bus.host_lease_status" => (Background, |ctx, p| {
+            crate::control::handle(ctx, "bus.host_lease_status", p)
+        }),
+        "bus.broadcast" => (Write, |ctx, p| {
+            crate::control::handle(ctx, "bus.broadcast", p)
+        }),
         "project.matter.ask_gate" => (Write, |ctx, p| {
             crate::control::handle(ctx, "project.matter.ask_gate", p)
         }),

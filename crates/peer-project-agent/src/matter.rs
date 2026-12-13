@@ -667,7 +667,23 @@ impl MatterService {
     }
 
     fn create_with_operation(&self, op: &Operation<'_>, brief: Brief) -> Result<MatterCommit> {
-        self.create_with_origin(op, brief, None, None)
+        self.create_with_origin(op, brief, None, None, None)
+    }
+
+    pub fn create_with_spec(
+        &self,
+        scope: &str,
+        operation: &str,
+        brief: Brief,
+        body: &str,
+    ) -> Result<MatterCommit> {
+        let op = Operation {
+            scope,
+            id: operation,
+            actor: Actor::User,
+            memory_refs: &[],
+        };
+        self.create_with_origin(&op, brief, None, None, Some(body))
     }
 
     fn create_with_origin(
@@ -676,7 +692,11 @@ impl MatterService {
         brief: Brief,
         origin_chat: Option<String>,
         group_origin: Option<&GroupMatterOrigin>,
+        body: Option<&str>,
     ) -> Result<MatterCommit> {
+        if let Some(text) = body {
+            spec_files::validate_control_spec(text)?;
+        }
         let origin = match op.actor {
             Actor::MainBot(source) => {
                 validate_key(source)?;
@@ -684,16 +704,22 @@ impl MatterService {
             }
             _ => json!({"kind":"explicit_user","ref":op.id}),
         };
-        let fingerprint = if let Some(group) = group_origin {
+        let mut fingerprint = if let Some(group) = group_origin {
             json!(["create", brief, origin, group])
         } else {
             json!(["create", brief, origin])
         };
-        let commit = self.mutate(op, &fingerprint, |tx| {
+        if let Some(text) = body {
+            fingerprint
+                .as_array_mut()
+                .unwrap()
+                .push(json!(crate::sha256_hex(text.as_bytes())));
+        }
+        self.mutate(op, &fingerprint, |tx| {
             if let Actor::MainBot(source) = op.actor
                 && let Some(existing) = find_duplicate(tx, &brief, source, group_origin)?
             {
-                return Ok(duplicate_receipt(&existing));
+                return spec_files::duplicate_spec(tx, &existing, body);
             }
             let (mut doc, activity) = op.create(tx, &brief, origin)?;
             if let (Some(chat), Actor::MainBot(source)) = (origin_chat, op.actor) {
@@ -715,10 +741,17 @@ impl MatterService {
                 doc["originMessageId"] = json!(group.message_id);
                 tx.replace(matter_id(&doc)?, current_versions(&doc), &doc)?;
             }
-            Ok(receipt(&doc, &activity))
-        })?;
-        self.publish_committed_spec(op.scope, &commit)?;
-        Ok(commit)
+            let mut result = receipt(&doc, &activity);
+            let initial;
+            let text = if let Some(text) = body {
+                text
+            } else {
+                initial = spec_files::render_matter_spec(&doc, "");
+                &initial
+            };
+            spec_files::register_spec(&self.home, tx, &doc, text, &mut result)?;
+            Ok(result)
+        })
     }
 
     fn publish_committed_spec(&self, scope: &str, commit: &MatterCommit) -> Result<()> {

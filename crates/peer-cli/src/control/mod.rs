@@ -155,7 +155,7 @@ async fn execute(
         })
     })?;
     let method = d.rpc.unwrap();
-    if p["scope"] != "all" {
+    if p["scope"] != "all" || ws.is_some() {
         let resolved = workspace(&home, ws.as_deref())?;
         if let Some(id) = ws
             .as_deref()

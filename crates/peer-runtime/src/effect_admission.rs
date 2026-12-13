@@ -90,8 +90,16 @@ pub struct EffectAdmission {
     revocation: Option<EffectRevocation>,
     pub(crate) owner: Option<Recorder>,
     pub(crate) confined_reads: bool,
+    pub(crate) project_search: bool,
 }
 impl EffectAdmission {
+    /// Narrow host-only project search to confined, bounded partial reads.
+    pub fn for_project_search(mut self) -> Self {
+        self.confined_reads = true;
+        self.project_search = true;
+        self
+    }
+
     /// Bounded read-only Host admission port for `project_agent` turns:
     /// allows `Check`, `ReadScope`, and fixed read-only `git_query` command
     /// observation while `cancel` is active and `still_admitted()` returns true;
@@ -143,6 +151,7 @@ impl EffectAdmission {
                 revocation: None,
                 owner: None,
                 confined_reads: false,
+                project_search: false,
             },
             handle,
         )
@@ -179,6 +188,7 @@ impl EffectAdmission {
                 revocation: None,
                 owner: None,
                 confined_reads: false,
+                project_search: false,
             },
             receiver,
         )

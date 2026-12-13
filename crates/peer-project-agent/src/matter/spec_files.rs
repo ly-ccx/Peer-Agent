@@ -291,6 +291,132 @@ pub(crate) fn ensure_matter_delivery(
     Err(MISSING_DELIVERY.to_owned())
 }
 
+pub(super) fn validate_control_spec(text: &str) -> Result<()> {
+    if text.len() > 32768 {
+        return Err(invalid());
+    }
+    validate_artifact_text(text, "specBody")
+}
+
+fn spec_pointer(result: &mut Value, version: u64, bytes: u64) {
+    result["specRevision"] = json!(version);
+    result["specRef"] = json!(format!("spec/v{version}.md"));
+    result["bytes"] = json!(bytes);
+}
+
+pub(super) fn duplicate_spec(
+    tx: &MatterRead<'_>,
+    doc: &Value,
+    body: Option<&str>,
+) -> Result<Value> {
+    let revision = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
+    let spec = tx
+        .latest_matter_artifacts(matter_id(doc)?)?
+        .into_iter()
+        .find(|a| a.kind == "spec" && a.version == revision as i64)
+        .ok_or(MatterError::Rejected("SOURCE_UNAVAILABLE"))?;
+    if body.is_some_and(|s| crate::sha256_hex(s.as_bytes()) != spec.sha256) {
+        return Err(MatterError::Rejected("VERSION_CONFLICT"));
+    }
+    let mut result = duplicate_receipt(doc);
+    spec_pointer(&mut result, revision, spec.bytes as u64);
+    Ok(result)
+}
+
+pub(super) fn register_spec(
+    home: &Path,
+    tx: &MatterWrite<'_>,
+    doc: &Value,
+    text: &str,
+    result: &mut Value,
+) -> Result<()> {
+    let id = matter_id(doc)?;
+    let revision = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
+    validate_artifact_text(text, "spec")?;
+    let written = MatterFiles::new(home)
+        .write_spec(id, revision, text)
+        .map_err(|_| MatterError::Rejected("SOURCE_UNAVAILABLE"))?;
+    tx.register_matter_artifact(spec_record(id, revision, &written))?;
+    spec_pointer(result, revision, written.bytes);
+    Ok(())
+}
+
+impl MatterService {
+    pub(crate) fn revise_spec(
+        &self,
+        scope: &str,
+        id: &str,
+        op_id: &str,
+        p: &Value,
+        owner: bool,
+    ) -> Result<Value> {
+        let text = p["spec_body"].as_str().ok_or_else(invalid)?;
+        validate_control_spec(text)?;
+        let expected = p
+            .get("expected_revision")
+            .map(|v| v.as_u64().filter(|n| *n > 0).ok_or_else(invalid))
+            .transpose()?;
+        let op = Operation {
+            scope,
+            id: op_id,
+            actor: if owner {
+                Actor::User
+            } else {
+                Actor::MainBot(op_id)
+            },
+            memory_refs: &[],
+        };
+        let fingerprint = json!([
+            "spec_write",
+            id,
+            expected,
+            crate::sha256_hex(text.as_bytes())
+        ]);
+        let commit = self.mutate(&op, &fingerprint, |tx| {
+            let mut doc = tx.get(id)?;
+            if require_active(&doc).is_err() || doc["settledAt"].is_string() {
+                return Err(MatterError::Rejected("ALREADY_TERMINAL"));
+            }
+            let versions = current_versions(&doc);
+            if expected.is_some_and(|v| v != versions.revision) {
+                return Err(MatterError::Rejected("VERSION_CONFLICT"));
+            }
+            crate::orchestration::workbench::guard_matter(tx, id)?;
+            if tx.has_dispatch_intent(id)? || !tx.runs(id, 0, 1, true)?.is_empty() {
+                return Err(MatterError::Rejected("EXECUTION_CONFLICT"));
+            }
+            decision_gate::brief_changed(tx, id, &mut doc)?;
+            reset_verified_criteria(&mut doc);
+            doc["briefRevision"] = json!(versions.brief_revision.ok_or_else(invalid)? + 1);
+            bump(&mut doc, true);
+            let evidence = json!({
+                "targetRevision": doc["briefRevision"],
+                "specSha256": crate::sha256_hex(text.as_bytes()),
+                "bytes": text.len()
+            });
+            let activity = op.record(tx, &doc, "brief_updated", "", evidence)?;
+            tx.replace(id, versions, &doc)?;
+            let mut result = receipt(&doc, &activity);
+            register_spec(&self.home, tx, &doc, text, &mut result)?;
+            Ok(result)
+        })?;
+        Ok(commit.receipt)
+    }
+}
+
+fn spec_record(id: &str, revision: u64, written: &WrittenArtifact) -> MatterArtifactRecord {
+    MatterArtifactRecord {
+        matter_id: id.to_owned(),
+        kind: "spec".into(),
+        run_id: String::new(),
+        version: revision as i64,
+        relative_path: written.relative_path.clone(),
+        sha256: written.sha256.clone(),
+        bytes: written.bytes as i64,
+        created_at: crate::now_iso(),
+    }
+}
+
 pub(super) fn publish_spec(
     home: &Path,
     scope: &str,
@@ -305,19 +431,7 @@ pub(super) fn publish_spec(
         .write_spec(id, revision, &markdown)
         .map_err(|error| map_file("spec", error))?;
     MatterStore::new(home)
-        .register_matter_artifact(
-            scope,
-            MatterArtifactRecord {
-                matter_id: id.to_owned(),
-                kind: "spec".into(),
-                run_id: String::new(),
-                version: i64::try_from(revision).unwrap_or(i64::MAX),
-                relative_path: written.relative_path.clone(),
-                sha256: written.sha256.clone(),
-                bytes: i64::try_from(written.bytes).unwrap_or(i64::MAX),
-                created_at: crate::now_iso(),
-            },
-        )
+        .register_matter_artifact(scope, spec_record(id, revision, &written))
         .map_err(MatterError::from)?;
     Ok(written)
 }

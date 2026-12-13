@@ -7,7 +7,7 @@ publish = false
 default-run = "peer-native"
 
 [features]
-test-fixtures = ["peer-runtime/test-fixtures", "dep:sha2"]
+test-fixtures = ["peer-project-agent/test-fixtures","peer-runtime/test-fixtures", "dep:sha2"]
 
 [[bin]]
 name = "peer-native"

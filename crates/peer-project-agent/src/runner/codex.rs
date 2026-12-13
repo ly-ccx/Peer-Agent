@@ -525,12 +525,12 @@ impl ProjectAgentRunner {
         &self,
         opts: &RunTurnOptions<'_>,
         selection: &crate::host::DirectRuntimeSelection,
-        retry: Option<&str>,
+        admission: &super::TurnAdmission<'_>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
         let binding = &selection.binding;
         let instance = &selection.instance;
-        let prepared_input = self.prepare_external_turn_input(opts, retry)?;
+        let prepared_input = self.prepare_external_turn_input(opts, admission.retry_turn)?;
         let input = &prepared_input.input;
         let epoch = self
             .coordination
@@ -661,6 +661,9 @@ impl ProjectAgentRunner {
                 coordination: Arc::clone(&self.coordination),
                 epoch: epoch.clone(),
                 holds_lease: opts.holds_lease,
+                bus_parent: admission
+                    .isolated
+                    .and_then(|ctx| ctx.bus_origin.as_ref().map(|(_, id)| id.clone())),
                 anchors: prepared_input.reply_to.clone(),
                 control: external_control::LeadControl::for_turn(opts, remote_turn),
             }),

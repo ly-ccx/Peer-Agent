@@ -265,6 +265,16 @@ impl PartitionedSearchIndex {
         workspace: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ConversationSearchHit>, ProjectError> {
+        self.search_kinds(parts, query, workspace, None, limit)
+    }
+    pub(crate) fn search_kinds(
+        &mut self,
+        parts: Partitions,
+        query: &str,
+        workspace: Option<&str>,
+        kinds: Option<&[&str]>,
+        limit: usize,
+    ) -> Result<Vec<ConversationSearchHit>, ProjectError> {
         const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
         let previous = self.indexed.take();
         let index = match previous {
@@ -281,7 +291,7 @@ impl PartitionedSearchIndex {
                         .as_ref()
                         .expect("restored index")
                         .1
-                        .search(query, workspace, None, limit);
+                        .search(query, workspace, kinds, limit);
                 }
                 if self.update(&index, &old, &parts)? {
                     index
@@ -291,7 +301,7 @@ impl PartitionedSearchIndex {
             }
             None => self.rebuild(&parts)?,
         };
-        let hits = index.search(query, workspace, None, limit)?;
+        let hits = index.search(query, workspace, kinds, limit)?;
         if parts.iter().map(|(_, part)| part.bytes).sum::<usize>() <= MAX_INDEX_BYTES
             && index
                 .sqlite_bytes()

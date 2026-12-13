@@ -56,6 +56,12 @@ pub enum ControlTool {
     ProjectSearch,
     BusListBots,
     MailSend,
+    MatterSpecWrite,
+    WorktreeHandoffResolve,
+    HostLeaseRequest,
+    HostLeaseRelease,
+    HostLeaseStatus,
+    BusBroadcast,
 }
 
 impl ControlTool {
@@ -67,7 +73,7 @@ impl ControlTool {
             .all(|d| d.availability == Availability::Available)
     }
 
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 49] = [
         Self::WorkspaceRead,
         Self::MemoryRead,
         Self::MemoryPropose,
@@ -111,6 +117,12 @@ impl ControlTool {
         Self::ProjectSearch,
         Self::BusListBots,
         Self::MailSend,
+        Self::MatterSpecWrite,
+        Self::WorktreeHandoffResolve,
+        Self::HostLeaseRequest,
+        Self::HostLeaseRelease,
+        Self::HostLeaseStatus,
+        Self::BusBroadcast,
     ];
 
     pub fn wire_name(self) -> &'static str {
@@ -140,6 +152,13 @@ impl ControlTool {
             Self::ProjectSearch => "project_search",
             Self::BusListBots => "bus_list_bots",
             Self::MailSend => "mail_send",
+            Self::MatterSpecWrite => "matter_spec_write",
+            Self::WorktreeHandoffResolve => "worktree_handoff_resolve",
+            Self::HostLeaseRequest => "host_lease_request",
+            Self::HostLeaseRelease => "host_lease_release",
+            Self::HostLeaseStatus => "host_lease_status",
+            Self::BusBroadcast => "bus_broadcast",
+
             Self::WorkspaceRead => "workspace_read",
             Self::MemoryRead => "memory_read",
             Self::MemoryPropose => "memory_propose",
@@ -170,7 +189,8 @@ impl ControlTool {
     pub fn is_read_only(self) -> bool {
         matches!(
             self,
-            Self::MailInbox
+            Self::HostLeaseStatus
+                | Self::MailInbox
                 | Self::BusListBots
                 | Self::ProjectSearch
                 | Self::WaitList
@@ -195,7 +215,13 @@ impl ControlTool {
     pub fn is_lead_only(self) -> bool {
         matches!(
             self,
-            Self::MatterCreate
+            Self::MatterSpecWrite
+                | Self::WorktreeHandoffResolve
+                | Self::HostLeaseRequest
+                | Self::HostLeaseRelease
+                | Self::HostLeaseStatus
+                | Self::BusBroadcast
+                | Self::MatterCreate
                 | Self::MailSend
                 | Self::BusListBots
                 | Self::WaitCreate
@@ -228,7 +254,22 @@ impl ControlTool {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::MatterCreate => "Create a Matter from the current user request.",
+            Self::MatterCreate => peer_protocol::orchestration::CREATE_DESCRIPTION,
+            Self::MatterSpecWrite => {
+                "Revise spec.md under the Matter write lease. Use the returned revision and specRef with worker_start."
+            }
+            Self::WorktreeHandoffResolve => {
+                "Recheck or resolve an accepted managed worktree handoff. Only origin is supported for publication."
+            }
+            Self::HostLeaseRequest => {
+                "Request a managed host resource lease. Wait for active status before exclusive use."
+            }
+            Self::HostLeaseRelease => "Release this Bot’s lease with its fencing token.",
+            Self::HostLeaseStatus => "Inspect current host resource reservations and FIFO waiters.",
+            Self::BusBroadcast => {
+                "Publish a targeted host coordination broadcast. Delivery grants no authority."
+            }
+
             Self::ProjectSearch => "Search authorized conversations and project files.",
             Self::BusListBots => "List visible local peer Bots without reading their messages.",
             Self::MailSend => {
@@ -239,9 +280,7 @@ impl ControlTool {
             Self::WorkerList => "List authorized worker attempts.",
             Self::WorkerShow => "Read a worker and its stop disposition.",
             Self::WorkerRead => "Read a page of worker events and report pointers.",
-            Self::WorkerStart => {
-                "Start supervised work on an existing Matter and its registered specification."
-            }
+            Self::WorkerStart => peer_protocol::orchestration::START_DESCRIPTION,
             Self::WorkerStop => "Stop an attempt and verify process recovery.",
             Self::WorkerAbandon => "Fence an attempt whose stop cannot be confirmed.",
             Self::WorktreeList => "List managed worktrees.",
@@ -270,7 +309,7 @@ impl ControlTool {
             Self::RoutineManage => "Request an action through the Core routine permission host.",
             Self::GlobalBotsList => "List local project Bots and their bounded public status.",
             Self::GlobalBotInspect => {
-                "Read one local project Bot's status, active work, and latest public messages. Pass olderBeforeSeq as beforeSeq to read older messages."
+                "Read one local project Bot's status, active work, and latest public messages. Pass olderBeforeSeq as before_seq to read older messages."
             }
             Self::GlobalBotCreate => {
                 "Request one-time approval to bind a local folder or create a managed project Bot."
@@ -316,18 +355,7 @@ impl ControlTool {
             }
             json!({"type":"string","enum":domains})
         };
-        let runtime_spec_schema = || {
-            json!({
-                "type":"object",
-                "additionalProperties":false,
-                "required":["instance_id"],
-                "properties":{
-                    "instance_id":{"type":"string","minLength":1,"maxLength":64},
-                    "model":{"type":"string","minLength":1,"maxLength":256},
-                    "effort":{"type":"string","minLength":1,"maxLength":256}
-                }
-            })
-        };
+        let runtime_spec_schema = peer_protocol::runtime_harness::control_runtime_schema;
         let (properties, required) = match self {
             Self::MatterCreate
             | Self::MatterAsk
@@ -353,6 +381,12 @@ impl ControlTool {
             | Self::MailReply
             | Self::BusListBots
             | Self::MailSend
+            | Self::MatterSpecWrite
+            | Self::WorktreeHandoffResolve
+            | Self::HostLeaseRequest
+            | Self::HostLeaseRelease
+            | Self::HostLeaseStatus
+            | Self::BusBroadcast
             | Self::ProjectSearch => return self.orchestration_schema(),
             Self::WorkspaceRead => (
                 json!({
@@ -398,18 +432,18 @@ impl ControlTool {
             ),
             Self::GlobalBotInspect => (
                 json!({
-                    "workspaceId":{"type":"string","maxLength":128,"description":"Exact project Bot workspace UUID (provide exactly one of workspaceId or displayName)."},
-                    "displayName":{"type":"string","maxLength":40,"description":"Exact project Bot display name (provide exactly one of workspaceId or displayName)."},
+                    "workspace_id":{"type":"string","maxLength":128,"description":"Exact project Bot workspace UUID (provide exactly one of workspace_id or display_name)."},
+                    "display_name":{"type":"string","maxLength":40,"description":"Exact project Bot display name (provide exactly one of workspace_id or display_name)."},
                     "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
-                    "beforeSeq":{"type":"integer","minimum":1,"maximum":9_007_199_254_740_991u64,"description":"Exclusive sequence from olderBeforeSeq. Omit for the latest window."}
+                    "before_seq":{"type":"integer","minimum":1,"maximum":9_007_199_254_740_991u64,"description":"Exclusive sequence from olderBeforeSeq. Omit for the latest window."}
                 }),
                 json!([]),
             ),
             Self::GlobalBotCreate => (
                 json!({
                     "mode":{"type":"string","enum":["bind","managed"]},
-                    "folderPath":{"type":"string","maxLength":4096,"description":"Required when mode is 'bind'; omit when mode is 'managed'."},
-                    "displayName":{"type":"string","maxLength":40},
+                    "folder_path":{"type":"string","maxLength":4096,"description":"Required when mode is 'bind'; omit when mode is 'managed'."},
+                    "display_name":{"type":"string","maxLength":40},
                     "avatar":{"type":"object"}
                 }),
                 json!(["mode"]),
@@ -434,6 +468,7 @@ impl ControlTool {
                         "after_seq":{"type":"integer","minimum":0},
                         "limit":{"type":"integer","minimum":1,"maximum":200},
                         "include_report":{"type":"boolean","description":"Include a UTF-8 page of the latest Matter report."},
+                        "artifact":{"type":"string","enum":["spec","report"]},
                         "include_spec":{"type":"boolean","description":"Include a UTF-8 page of the current Matter specification."},
                         "report_offset":{"type":"integer","minimum":0,"description":"Report byte offset. Use reportNextOffset to continue."},
                         "spec_offset":{"type":"integer","minimum":0,"description":"Specification byte offset. Use specNextOffset to continue."}
@@ -525,9 +560,9 @@ impl ControlTool {
                     "result_revision":{"type":"string","maxLength":160},
                     "evidence_refs":{"type":"array","items":{"type":"string","maxLength":240},"maxItems":100},
                     "verified_criteria":{"type":"array","maxItems":16,"items":{"type":"object",
-                        "properties":{"criterionId":{"type":"string"},"status":{"type":"string","enum":["met","waived"]},
-                        "summary":{"type":"string"},"evidenceRefs":{"type":"array","items":{"type":"string"}},
-                        "waiverReceiptRef":{"type":"string"}},"required":["criterionId","status","summary"]}}
+                        "properties":{"criterion_id":{"type":"string"},"status":{"type":"string","enum":["met","waived"]},
+                        "summary":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"string"}},
+                        "waiver_receipt_ref":{"type":"string"}},"required":["criterion_id","status","summary"]}}
                 }),
                 json!([
                     "matter_id",
@@ -903,7 +938,7 @@ fn decode_string_list(
     }
 }
 
-fn decode_runtime_spec(
+pub(super) fn decode_runtime_spec(
     input: &Value,
     key: &str,
 ) -> Result<Option<WorkerRuntimeSpec>, ControlError> {
@@ -913,13 +948,26 @@ fn decode_runtime_spec(
     let Some(fields) = raw.as_object() else {
         return Err(ControlError::InvalidArguments);
     };
-    if fields
-        .keys()
-        .any(|field| !matches!(field.as_str(), "instance_id" | "model" | "effort"))
+    if fields.keys().any(|field| {
+        !matches!(
+            field.as_str(),
+            "instance_id" | "instanceId" | "model" | "effort"
+        )
+    }) {
+        return Err(ControlError::InvalidArguments);
+    }
+    if fields.contains_key("instance_id")
+        && fields.contains_key("instanceId")
+        && raw["instance_id"] != raw["instanceId"]
     {
         return Err(ControlError::InvalidArguments);
     }
-    let Some(instance_id) = optional_text(raw, "instance_id", 64)? else {
+    let key = if fields.contains_key("instance_id") {
+        "instance_id"
+    } else {
+        "instanceId"
+    };
+    let Some(instance_id) = optional_text(raw, key, 64)? else {
         return Err(ControlError::InvalidArguments);
     };
     let model = optional_text(raw, "model", 256)?;
@@ -979,6 +1027,23 @@ fn mail_call(
     })
 }
 
+// Convert MCP spellings to the existing host DTO before validation. Never
+// choose silently between conflicting legacy and canonical values.
+fn host_fields(value: &mut Value, pairs: &[(&str, &str)]) -> Result<(), ControlError> {
+    let fields = value
+        .as_object_mut()
+        .ok_or(ControlError::InvalidArguments)?;
+    for &(snake, camel) in pairs {
+        if let Some(v) = fields.remove(snake) {
+            if fields.get(camel).is_some_and(|old| *old != v) {
+                return Err(ControlError::InvalidArguments);
+            }
+            fields.insert(camel.into(), v);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn call(
     tool: ControlTool,
     scope: &McpScopeSpec,
@@ -1009,6 +1074,12 @@ pub(super) fn call(
         | ControlTool::MailReply
         | ControlTool::BusListBots
         | ControlTool::MailSend
+        | ControlTool::MatterSpecWrite
+        | ControlTool::WorktreeHandoffResolve
+        | ControlTool::HostLeaseRequest
+        | ControlTool::HostLeaseRelease
+        | ControlTool::HostLeaseStatus
+        | ControlTool::BusBroadcast
         | ControlTool::ProjectSearch => {
             if tool == ControlTool::MatterAsk
                 && !matches!(scope.role, crate::harness::HarnessRole::Direct)
@@ -1016,6 +1087,13 @@ pub(super) fn call(
                 return Err(ControlError::ToolNotAllowed);
             }
             tool.validate_orchestration(&input)?;
+            if tool == ControlTool::BusBroadcast {
+                let mail = scope.mail.as_ref().ok_or(ControlError::ToolNotAllowed)?;
+                if mail.parent_delivery_id.is_some() {
+                    bot_bus::validate_hops(mail.hop_count.saturating_add(1), mail.max_hops)
+                        .map_err(|_| ControlError::MailLoop)?;
+                }
+            }
             if tool == ControlTool::MailSend {
                 let to = input["to_bot_id"]
                     .as_str()
@@ -1038,11 +1116,15 @@ pub(super) fn call(
                     input["reply_to"] = json!(parent);
                 }
             }
-            if tool == ControlTool::MatterAsk
-                && scope
-                    .matter_id
-                    .as_deref()
-                    .is_some_and(|id| input["matter_id"] != id)
+            if matches!(
+                tool,
+                ControlTool::MatterAsk
+                    | ControlTool::MatterSpecWrite
+                    | ControlTool::WorktreeHandoffResolve
+            ) && scope
+                .matter_id
+                .as_deref()
+                .is_some_and(|id| input["matter_id"] != id)
             {
                 return Err(ControlError::InvalidArguments);
             }
@@ -1166,6 +1248,17 @@ pub(super) fn call(
             }
         }
         ControlTool::MatterRead => {
+            if let Some(artifact) = input.as_object_mut().and_then(|o| o.remove("artifact")) {
+                let key = match artifact.as_str() {
+                    Some("spec") => "include_spec",
+                    Some("report") => "include_report",
+                    _ => return Err(ControlError::InvalidArguments),
+                };
+                if input.get(key).is_some_and(|v| v != true) {
+                    return Err(ControlError::InvalidArguments);
+                }
+                input[key] = true.into();
+            }
             check_allowed_keys(
                 &input,
                 &[
@@ -1533,7 +1626,20 @@ pub(super) fn call(
                     json!(decode_string_list(&input, "evidence_refs", 100, 240)?),
                 );
             }
-            if let Some(criteria) = input.get("verified_criteria") {
+            if let Some(criteria) = input.get_mut("verified_criteria") {
+                for row in criteria
+                    .as_array_mut()
+                    .ok_or(ControlError::InvalidArguments)?
+                {
+                    host_fields(
+                        row,
+                        &[
+                            ("criterion_id", "criterionId"),
+                            ("evidence_refs", "evidenceRefs"),
+                            ("waiver_receipt_ref", "waiverReceiptRef"),
+                        ],
+                    )?;
+                }
                 let criteria: Vec<peer_protocol::project_matter::MatterCriterionReview> =
                     serde_json::from_value(criteria.clone())
                         .map_err(|_| ControlError::InvalidArguments)?;
@@ -1599,6 +1705,14 @@ pub(super) fn call(
             ControlCall::GlobalBotsList { limit, cursor }
         }
         ControlTool::GlobalBotInspect => {
+            host_fields(
+                &mut input,
+                &[
+                    ("workspace_id", "workspaceId"),
+                    ("display_name", "displayName"),
+                    ("before_seq", "beforeSeq"),
+                ],
+            )?;
             if input.as_object().is_none_or(|fields| {
                 fields.keys().any(|key| {
                     !matches!(
@@ -1640,6 +1754,13 @@ pub(super) fn call(
             }
         }
         ControlTool::GlobalBotCreate => {
+            host_fields(
+                &mut input,
+                &[
+                    ("folder_path", "folderPath"),
+                    ("display_name", "displayName"),
+                ],
+            )?;
             if !input.is_object() || requests_authority(&input) || !create_shape(&input) {
                 return Err(ControlError::InvalidArguments);
             }
@@ -1876,6 +1997,25 @@ mod host_binding {
                 Err(ControlError::InvalidArguments)
             ));
         }
+        assert!(matches!(
+            call(
+                ControlTool::GlobalBotInspect,
+                &scope,
+                json!({"display_name":"Notes","before_seq":4})
+            ),
+            Ok(ControlCall::GlobalBotInspect {
+                before_seq: Some(4),
+                ..
+            })
+        ));
+        assert!(matches!(
+            call(
+                ControlTool::GlobalBotCreate,
+                &scope,
+                json!({"mode":"managed","display_name":"Notes","displayName":"Other"})
+            ),
+            Err(ControlError::InvalidArguments)
+        ));
         let created = call(
             ControlTool::GlobalBotCreate,
             &scope,
@@ -1919,6 +2059,63 @@ mod host_binding {
     }
 
     #[test]
+    fn adr160_runtime_schema_and_legacy_aliases_are_shared() {
+        let mut s = scope();
+        s.role = crate::harness::HarnessRole::Direct;
+        s.matter_id = None;
+        let canonical = peer_protocol::runtime_harness::control_runtime_schema();
+        assert_eq!(canonical["required"], json!(["instance_id"]));
+        assert!(
+            canonical["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|k| k.to_ascii_lowercase() == *k)
+        );
+        for (tool, key, mut args) in [
+            (
+                ControlTool::MatterDispatch,
+                "runtime_spec",
+                json!({"operation_id":"d","title":"Build","goal":"Ship","done_means":["Works"],"spec_body":"Check"}),
+            ),
+            (
+                ControlTool::WorkerStart,
+                "runtime_spec",
+                json!({"operation_id":"w","matter_id":"test","revision":1,"spec_ref":"spec/v1.md"}),
+            ),
+            (
+                ControlTool::MatterHandoffRun,
+                "target_runtime",
+                json!({"operation_id":"h","matter_id":"test","brief":"Next"}),
+            ),
+        ] {
+            assert_eq!(tool.input_schema(&s)["properties"][key], canonical);
+            for name in ["instance_id", "instanceId"] {
+                args[key] = json!({(name):"peer-builtin","model":"fixture","effort":"high"});
+                assert!(call(tool, &s, args.clone()).is_ok(), "{tool:?} {name}");
+            }
+            args[key]["instance_id"] = "peer-builtin".into();
+            assert!(call(tool, &s, args.clone()).is_ok());
+            args[key]["instance_id"] = "other".into();
+            assert!(matches!(
+                call(tool, &s, args),
+                Err(ControlError::InvalidArguments)
+            ));
+        }
+        assert!(matches!(
+            call(
+                ControlTool::MatterRead,
+                &s,
+                json!({"matter_id":"m","artifact":"spec"})
+            ),
+            Ok(ControlCall::MatterRead {
+                include_spec: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn all_control_tool_schemas_are_flat_and_within_length_limits() {
         for role in [
             crate::harness::HarnessRole::Direct,
@@ -1936,7 +2133,12 @@ mod host_binding {
                 let name = tool.wire_name();
                 assert!(
                     name.len() <= 18
-                        || matches!(name, "worktree_cleanup_preview" | "worktree_cleanup_run"),
+                        || matches!(
+                            name,
+                            "worktree_cleanup_preview"
+                                | "worktree_cleanup_run"
+                                | "worktree_handoff_resolve"
+                        ),
                     "tool name too long: {name}"
                 );
                 assert_eq!(ControlTool::from_wire_name(name), Some(tool));
@@ -1960,6 +2162,14 @@ mod host_binding {
                 assert_eq!(
                     schema["additionalProperties"], false,
                     "tool {name} root schema must forbid additionalProperties"
+                );
+                assert!(
+                    schema["properties"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .all(|key| key.bytes().all(|byte| !byte.is_ascii_uppercase())),
+                    "noncanonical MCP field on {name}"
                 );
                 assert_schema_cross_engine_safe(name, schema, "$");
             }

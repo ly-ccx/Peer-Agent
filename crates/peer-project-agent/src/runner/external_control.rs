@@ -88,6 +88,7 @@ pub(crate) struct MatterControlHost {
     pub epoch: String,
     pub holds_lease: bool,
     pub anchors: Vec<String>,
+    pub bus_parent: Option<String>,
     pub control: LeadControl,
 }
 
@@ -158,7 +159,7 @@ impl CapabilityProvider for ExternalControlProvider {
             {
                 return Err(CapabilityError("LEASE_REQUIRED"));
             }
-            let state = self.execution_state(None);
+            let state = self.execution_state(host.bus_parent.clone());
             {
                 let mut state = state
                     .lock()
@@ -2219,6 +2220,7 @@ mod tests {
                 epoch: epoch.clone(),
                 holds_lease: true,
                 control: LeadControl::UserRequest,
+                bus_parent: None,
                 anchors: vec![],
             }),
         };
@@ -2645,6 +2647,7 @@ mod tests {
                 epoch: epoch.clone(),
                 holds_lease: true,
                 control: LeadControl::UserRequest,
+                bus_parent: None,
                 anchors: vec![],
             }),
         };
@@ -2996,6 +2999,7 @@ mod tests {
                 epoch: epoch_a.clone(),
                 holds_lease: true,
                 control: LeadControl::UserRequest,
+                bus_parent: None,
                 anchors: vec!["msg-direct-1".into()],
             }),
         };
@@ -3816,7 +3820,7 @@ mod tests {
         let instance_store = peer_runtime::manifest::RuntimeInstanceStore::new(home.path());
         let instance = instance_store.freeze(Some(&binding)).unwrap();
         // A Matter Lead has no user-request-only matter_create. Verify its
-        // complete 24-tool inventory over the authenticated loopback as well.
+        // complete 30-tool inventory over the authenticated loopback as well.
         let matter_server = PeerControlMcpServer::mount(
             instance.manifest(),
             lead_scope(true),
@@ -3844,7 +3848,7 @@ mod tests {
         let matter_tools: Value = serde_json::from_str(&listed).unwrap();
         assert_eq!(
             matter_tools["result"]["tools"].as_array().unwrap().len(),
-            24
+            30
         );
         let allowlist = project_control_capabilities(&scope_spec);
         let broker = std::sync::Arc::new(ControlBroker::new(project_control_output));
@@ -3872,6 +3876,7 @@ mod tests {
                 epoch: epoch_a.clone(),
                 holds_lease: true,
                 control: LeadControl::UserRequest,
+                bus_parent: None,
                 anchors: vec!["msg-direct-1".into()],
             }),
         };
@@ -3906,7 +3911,11 @@ mod tests {
             ),
             (
                 "matter_create",
-                json!({"brief":{"title":"A","goal":"Check","done_means":"checked"},"operation_id":"create1"}),
+                json!({"brief":{"title":"A","goal":"Check","done_means":"checked"},"spec_body":"Original","operation_id":"create1"}),
+            ),
+            (
+                "matter_spec_write",
+                json!({"matter_id":null,"spec_body":"Updated","expected_revision":1,"operation_id":"spec1"}),
             ),
             (
                 "matter_ask",
@@ -3919,7 +3928,6 @@ mod tests {
                 "mail_reply",
                 json!({"delivery_id":sent["deliveryId"],"summary":"yes","disposition":"answered","operation_id":"reply1"}),
             ),
-            ("mail_inbox", json!({"limit":1})),
             (
                 "wait_create",
                 json!({"operation_id":"clock-1","kind":"timer_once","once":true,"filter_json":{},"deadline_at":"2099-01-01T00:00:00Z"}),
@@ -3933,6 +3941,23 @@ mod tests {
             ("worker_list", json!({"limit":5})),
             ("worktree_list", json!({"limit":5})),
             ("worktree_ps", json!({})),
+            (
+                "host_lease_request",
+                json!({"resource":"local_port","port":7845,"operation_id":"lease1"}),
+            ),
+            ("host_lease_release", json!({"operation_id":"release1"})),
+            (
+                "host_lease_status",
+                json!({"resource":"local_port","port":7845}),
+            ),
+            (
+                "bus_broadcast",
+                json!({"topic":"host.env.changed","severity":"advisory",
+                "requested_action":"inform_only","target_filter":{"include_bot_ids":[ws_b.workspace_id]},
+                "title":"Build","summary":"Ready","expects_reply":false,"idempotency_key":"broadcast1"}),
+            ),
+            // Lease release emits a host notice. Compare snapshots after it.
+            ("mail_inbox", json!({"limit":1})),
         ];
         let state = provider.execution_state(None);
         {
@@ -3969,7 +3994,15 @@ mod tests {
                 .await
                 .unwrap();
             let mut subject = Value::Null;
+            let mut host_lease = Value::Null;
             for (name, args) in &mut cases {
+                if *name == "matter_spec_write" {
+                    args["matter_id"] = subject["matterId"].clone();
+                }
+                if *name == "host_lease_release" {
+                    args["lease_id"] = host_lease["leaseId"].clone();
+                    args["fencing_token"] = host_lease["fencingToken"].clone();
+                }
                 if *name == "matter_ask" {
                     args["matter_id"] = subject["matterId"].clone();
                     args["revision"] = subject["revision"].clone();
@@ -3990,8 +4023,12 @@ mod tests {
                 assert!(!record.evidence_ref.is_empty());
                 let out = record.result["output"].clone();
                 assert_ne!(out["ok"], false, "{name}: {out}");
-                if *name == "matter_create" {
+                if matches!(*name, "matter_create" | "matter_spec_write") {
+                    assert!(out["specRef"].is_string());
                     subject = out.clone();
+                }
+                if *name == "host_lease_request" {
+                    host_lease = out.clone();
                 }
                 if *name == "project_search" {
                     assert_eq!(out["items"][0]["path"], "symbol.rs", "{out}");
@@ -4071,7 +4108,7 @@ mod tests {
             assert_eq!(names,peer_runtime::control_mcp::installed().map(|t|t.wire_name()).collect());
             let native=crate::orchestration::services::manifests().collect::<std::collections::BTreeMap<_,_>>();
             let context=peer_protocol::orchestration::agent_context("test");
-            assert_eq!(native.len(),25); // 24 available in Matter turns, plus user-request-only matter_create.
+            assert_eq!(native.len(),31); // 30 available in Matter turns, plus user-request-only matter_create.
             for tool in listed["result"]["tools"].as_array().unwrap().iter().chain(matter_tools["result"]["tools"].as_array().unwrap()){
                 let name=tool["name"].as_str().unwrap();
                 assert_eq!(tool["inputSchema"],native[name]["inputSchema"],"{name}");
@@ -4090,7 +4127,7 @@ mod tests {
                 let receipt=parse_tool_payload(&response);
                 assert!(receipt["evidenceRef"].as_str().unwrap().starts_with("tool-result://mcp-"));
                 let mut actual=receipt["output"].clone();
-                if matches!(*name,"matter_ask"|"mail_send"|"mail_reply"|"wait_create"|"wait_cancel"){assert_eq!(actual["replayed"],true);actual["replayed"]=false.into();}
+                if matches!(*name,"matter_ask"|"mail_send"|"mail_reply"|"wait_create"|"wait_cancel"|"matter_spec_write"|"host_lease_request"|"host_lease_release"|"bus_broadcast"){assert_eq!(actual["replayed"],true);actual["replayed"]=false.into();}
                 assert_eq!(actual,original,"{name}");
             }
             let denied=mcp_rpc("tools/call",json!({"name":"project_search","arguments":{"query":"q","workspace_id":ws_b.workspace_id}})).await;

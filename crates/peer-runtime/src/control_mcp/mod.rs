@@ -270,6 +270,7 @@ impl PeerControlMcpServer {
             ControlTool::InterBotMail
                 | ControlTool::BusListBots
                 | ControlTool::MailSend
+                | ControlTool::BusBroadcast
                 | ControlTool::MailInbox
                 | ControlTool::MailReply
         ) || scope.mail.is_some()
@@ -305,8 +306,17 @@ impl PeerControlMcpServer {
         if !tool.mounted() {
             return Err(ControlError::UnsupportedMethod);
         }
-        if matches!(tool, ControlTool::BusListBots | ControlTool::MailSend)
-            && matches!(self.scope.spec.role, HarnessRole::Worker)
+        if matches!(
+            tool,
+            ControlTool::BusListBots
+                | ControlTool::MailSend
+                | ControlTool::MatterSpecWrite
+                | ControlTool::WorktreeHandoffResolve
+                | ControlTool::HostLeaseRequest
+                | ControlTool::HostLeaseRelease
+                | ControlTool::HostLeaseStatus
+                | ControlTool::BusBroadcast
+        ) && matches!(self.scope.spec.role, HarnessRole::Worker)
         {
             return Err(ControlError::Forbidden);
         }
@@ -463,6 +473,12 @@ mod visibility_tests {
     #[tokio::test]
     async fn worker_cannot_see_or_call_lead_matter_tools() {
         let all_matter = [
+            ControlTool::MatterSpecWrite,
+            ControlTool::WorktreeHandoffResolve,
+            ControlTool::HostLeaseRequest,
+            ControlTool::HostLeaseRelease,
+            ControlTool::HostLeaseStatus,
+            ControlTool::BusBroadcast,
             ControlTool::MailSend,
             ControlTool::BusListBots,
             ControlTool::WaitList,
@@ -485,7 +501,16 @@ mod visibility_tests {
             &all_matter,
         );
         let visible: BTreeSet<_> = worker.visible_tools().collect();
-        for tool in [ControlTool::BusListBots, ControlTool::MailSend] {
+        for tool in [
+            ControlTool::BusListBots,
+            ControlTool::MailSend,
+            ControlTool::MatterSpecWrite,
+            ControlTool::WorktreeHandoffResolve,
+            ControlTool::HostLeaseRequest,
+            ControlTool::HostLeaseRelease,
+            ControlTool::HostLeaseStatus,
+            ControlTool::BusBroadcast,
+        ] {
             assert!(!visible.contains(&tool));
             assert_eq!(
                 worker.execute(tool, json!({})).await,
