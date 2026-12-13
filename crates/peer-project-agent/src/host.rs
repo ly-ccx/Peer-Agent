@@ -2291,6 +2291,13 @@ impl NativeProjectHost {
             {
                 continue;
             }
+            // Failed and interrupted workers bypass result delivery. Consume
+            // their repair events locally while preserving the durable inbox.
+            if let Some(session) = session
+                && self.is_card_repair(session)?
+            {
+                continue;
+            }
             if session.is_some_and(|s| {
                 matches!(
                     s.status.as_str(),

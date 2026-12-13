@@ -1184,6 +1184,11 @@ impl SessionSupervisor {
             let Ok((bound, plan)) = self.checked_plan_for_row(workspace, parent, wake) else {
                 continue;
             };
+            if matches!(kind, "worker_notice" | "worker_question")
+                && Self::is_handoff_repair_epoch(&plan)
+            {
+                continue;
+            }
             let id = wake["id"].as_str().unwrap_or("");
             let seq = wake["seq"].as_str().unwrap_or("");
             let row = if kind == "worker_notice" {

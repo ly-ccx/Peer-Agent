@@ -194,13 +194,13 @@ test('quota channels name GLM and Grok windows and keep a healthy reset', () => 
       quotaWindow({ id: 'glm-0', kind: 'rolling_5h', remainingPercent: 72, resetsAt: hours(6) }),
       quotaWindow({ id: 'glm-1', kind: 'weekly', remainingPercent: 40, resetsAt: hours(24 * 6 + 1) }),
     ],
-  })]).cards[0]!, zh, 'zh-CN', now);
+  })], { now }).cards[0]!, zh, 'zh-CN', now);
   assert.equal(glm.rows.map(row => row.label).join('|'), '5h 窗口|每周窗口');
   assert.match(glm.summary, /后重置/);
   assert.equal(groupQuotaEntriesByChannel([quotaCard('glm', 'GLM Coding Plan', {
     channelId: 'glm-coding-plan-cn', sourceKind: 'provider', planTier: 'Max', freshness: 'fresh',
     windows: [quotaWindow({ id: 'glm-0', kind: 'rolling_5h', remainingPercent: 72, resetsAt: hours(6) })],
-  })]).cards[0]?.planTier, 'Max');
+  })], { now }).cards[0]?.planTier, 'Max');
   assert.doesNotMatch(glm.rows.map(row => row.label).join(' '), /glm-0|子池/);
   const grok = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('grok', 'Grok', {
     channelId: 'grok', sourceKind: 'provider', freshness: 'fresh',

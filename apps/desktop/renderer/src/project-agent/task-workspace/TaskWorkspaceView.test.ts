@@ -24,6 +24,7 @@ const jsx = await import('react/jsx-runtime');
 const icon = { PeerIcon: () => null };
 const nothing = () => null;
 const lineage = loadComponent('./TaskBranchLineage.tsx', {
+  '@peer-agent/protocol': await import('@peer-agent/protocol'),
   'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-branch-lineage.css': {},
 });
 const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
@@ -241,10 +242,13 @@ test('stored branch lineage appears in the unified stage and its scope tab', () 
     targetBranch: 'PeerAgent/dev/0.1.0', baseCommit: '1bf19de88496bddb5715286d98a8813964db8ff7',
     taskBranch: 'feat/git-pill', executionIsolation: 'worktree', worktreePath: '/tmp/worker',
     targetWorkspacePath: '/workspace/Peer-Agent',
+    deliveryHandoff: { status: 'stopped', reason: 'merge_conflict' },
   });
   assert.match(markup, /class="task-branch-lineage-trigger".*PeerAgent\/dev\/0\.1\.0@1bf19de8.*feat\/git-pill.*bot-task-conversation-stage/s);
   assert.match(markup, /<dt>Branching baseline<\/dt>.*title="1bf19de88496bddb5715286d98a8813964db8ff7"/s);
   assert.match(markup, /<dt>Worktree path<\/dt><dd><code title="\/tmp\/worker">\/tmp\/worker<\/code>/);
+  assert.match(markup, /<dt>Handoff<\/dt><dd>Handoff blocked · Merge conflict<\/dd>/);
+  assert.doesNotMatch(markup, /merge_conflict/);
 });
 
 test('task failures report concurrent state changes and show the details action', () => {

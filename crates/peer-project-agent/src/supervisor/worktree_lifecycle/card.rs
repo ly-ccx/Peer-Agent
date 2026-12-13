@@ -4,6 +4,15 @@ use super::*;
 use crate::acceptance::{HandoffAction, HandoffCardRequest, handoff_actions};
 
 impl SessionSupervisor {
+    // A repair returns to the task for review. Its receipt outlives the worker,
+    // so a later explicit follow-up must not inherit the card's wake policy.
+    pub(crate) fn is_handoff_repair_epoch(plan: &Value) -> bool {
+        let repair = &plan["handoffRepair"];
+        repair["targetTip"].is_string()
+            && (repair["followUpEpoch"].is_null() // Legacy repair receipt.
+                || repair["followUpEpoch"] == plan["delegationOrigin"]["followUpEpoch"])
+    }
+
     pub(crate) fn act_handoff_card(
         &self,
         request: &HandoffCardRequest,
@@ -295,7 +304,7 @@ impl SessionSupervisor {
         plan["qualityReview"] = Value::Null;
         plan["handoffRepair"] = json!({
             "requestedAt":at, "priorHandoff":std::mem::take(&mut plan["deliveryHandoff"]),
-            "targetTip": repair_tip,
+            "targetTip": repair_tip, "followUpEpoch": epoch,
         });
         for key in [
             "deliveryReview",

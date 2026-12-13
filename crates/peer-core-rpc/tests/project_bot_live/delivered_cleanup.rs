@@ -219,7 +219,24 @@ async fn check(restart: bool, workbench: bool) {
                         a["capabilityId"] == "local.matter.matter_cancel" && a["state"] == "open"
                     })
                 {
-                    break row;
+                    // The store opens the row before the live decision waiter is
+                    // registered. Only act once the client can approve this call.
+                    let cards = daemon
+                        .rpc(
+                            "project.bot.listApprovals",
+                            json!({"workspaceId":ws,"conversationId":row["conversationId"],"directTurn":true}),
+                        )
+                        .await;
+                    if cards["directCards"].as_array().is_some_and(|cards| {
+                        cards.iter().any(|card| {
+                            card["refs"]["approvalId"] == row["approvalId"]
+                                && card["allowedDecisions"]
+                                    .as_array()
+                                    .is_some_and(|choices| choices.iter().any(|d| d == "allow_once"))
+                        })
+                    }) {
+                        break row;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -229,6 +246,7 @@ async fn check(restart: bool, workbench: bool) {
         assert!(checkout.exists());
         let decision=daemon.rpc("project.bot.decideApproval",json!({"workspaceId":ws,"approvalId":approval["approvalId"],"decision":"approve","duration":"once"})).await;
         assert_eq!(decision["ok"], true, "{decision}");
+        assert_eq!(decision["approval"]["state"], "approved", "{decision}");
         let receipt = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(result) = observed
