@@ -296,3 +296,64 @@ test('Decision Gate free text is nonempty and scoped to 2048 UTF-8 bytes per ans
   assert.equal(valid('界'.repeat(682) + 'xx'), true);
   assert.equal(valid('界'.repeat(683)), false);
 });
+
+test('MatterDossier timeline shows live workerEvents progress bar for active running runs and folds repeated running spam', () => {
+  const { MatterDossier } = load(join(rendererSrc, 'project-agent/matter/MatterDossier.tsx')) as {
+    MatterDossier: React.ComponentType<Record<string, unknown>>;
+  };
+  const runningSpam: MatterActivity[] = [
+    { activityId: 'a1', seq: 1, kind: 'created', actorKind: 'user', body: '', payload: {}, createdAt: '2026-12-13T09:00:00.000Z' },
+    { activityId: 'a2', seq: 2, kind: 'status_changed', actorKind: 'host', body: '', payload: { state: 'running', hostStatus: 'running' }, createdAt: '2026-12-13T09:01:00.000Z' },
+    { activityId: 'a3', seq: 3, kind: 'status_changed', actorKind: 'host', body: '', payload: { state: 'running', hostStatus: 'running' }, createdAt: '2026-12-13T09:01:05.000Z' },
+    { activityId: 'a4', seq: 4, kind: 'status_changed', actorKind: 'host', body: '', payload: { state: 'running', hostStatus: 'running' }, createdAt: '2026-12-13T09:01:10.000Z' },
+  ];
+  const html = renderToStaticMarkup(React.createElement(MatterDossier, {
+    workspaceId: 'ws-1',
+    matter: baseMatter,
+    isZh: true,
+    dossier: 'timeline',
+    activities: runningSpam,
+    runs: [{
+      sessionId: 'run-live-1',
+      followUpEpoch: 0,
+      role: 'worker',
+      state: 'running',
+      hostStatus: 'running',
+      engine: 'antigravity_acp',
+      model: 'gemini-4-neon',
+      workerEvents: [
+        { kind: 'tool', stepId: 's1', name: 'run_command', state: 'running' },
+        { kind: 'text', preview: '正在核对 reconcile_runs 变更' },
+      ],
+    }],
+    onRun: () => {},
+    onRefresh: () => {},
+  }));
+  assert.match(html, /data-matter-live-progress/);
+  assert.match(html, /<button[^>]*class="matter-live-progress is-interactive"/);
+  assert.match(html, /当前执行进展/);
+  assert.match(html, /antigravity_acp · gemini-4-neon/);
+  assert.match(html, /正在调用工具 run_command/);
+  assert.match(html, /正在核对 reconcile_runs 变更/);
+  assert.match(html, /查看执行/);
+  assert.match(html, /已合并 2 条重复状态同步/);
+  assert.equal((html.match(/<li /g) ?? []).length, 2);
+
+  const settledHtml = renderToStaticMarkup(React.createElement(MatterDossier, {
+    workspaceId: 'ws-1',
+    matter: baseMatter,
+    isZh: true,
+    dossier: 'timeline',
+    activities: runningSpam,
+    runs: [{
+      sessionId: 'run-done-1',
+      followUpEpoch: 0,
+      role: 'worker',
+      state: 'settled',
+      hostStatus: 'result_ready',
+    }],
+    onRun: () => {},
+    onRefresh: () => {},
+  }));
+  assert.doesNotMatch(settledHtml, /data-matter-live-progress/);
+});

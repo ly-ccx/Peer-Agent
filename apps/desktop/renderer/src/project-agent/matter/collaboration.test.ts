@@ -3,10 +3,12 @@ import test from 'node:test';
 import {
   artifactEmptyCopy,
   artifactFailureCopy,
+  buildLiveRunProgress,
   canQuickCancelMatter,
   diffArtifactPath,
   foldMatterTimelineMilestones,
   foldedStatusUpdatesLabel,
+  formatWorkerEvent,
   matterCancelConfirmCopy,
   matterCancelReason,
   matterDossierVisible,
@@ -17,12 +19,14 @@ import {
   mergeMatterEvents,
   openTimelineArtifact,
   parseDiffDocument,
+  parseWorkerEvents,
   readMatterArtifact,
   reportReadTarget,
   resolveDossierTab,
   resolveReportPath,
   statusChangeSummary,
   submitMatterRevision,
+  workerEventsSummary,
   type RevisionDraft,
 } from './collaboration.ts';
 
@@ -254,4 +258,158 @@ test('foldMatterTimelineMilestones keeps status transition info, bodies, evidenc
   assert.equal(withBody?.body, '工作树写入被策略拦截');
   assert.ok(merged.some(item => item.kind === 'run_settled'));
   assert.ok(merged.some(item => item.kind === 'created'));
+});
+
+test('foldMatterTimelineMilestones folds consecutive repeated running status_changed spam from historical records', () => {
+  const activities = [
+    {
+      activityId: 'act-created', seq: 1, kind: 'created', actorKind: 'user', body: '',
+      payload: {}, createdAt: '2026-12-13T09:00:00.000Z',
+    },
+    {
+      activityId: 'act-queued-to-running', seq: 2, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: { previousState: 'queued', previousHostStatus: 'queued', from: 'queued', to: 'running', state: 'running', hostStatus: 'running' },
+      createdAt: '2026-12-13T09:00:05.000Z',
+    },
+    ...Array.from({ length: 6 }, (_, index) => ({
+      activityId: `act-running-spam-${index}`,
+      seq: 3 + index,
+      kind: 'status_changed',
+      actorKind: 'host',
+      body: '',
+      payload: { state: 'running', hostStatus: 'running', updatedAt: `2026-12-13T09:01:0${index}.000Z` },
+      createdAt: `2026-12-13T09:01:0${index}.000Z`,
+    })),
+    {
+      activityId: 'act-tool-1', seq: 9, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: {
+        state: 'running',
+        hostStatus: 'running',
+        workerEvents: [{ kind: 'tool', stepId: 's1', name: 'run_command', state: 'running' }],
+      },
+      createdAt: '2026-12-13T09:02:00.000Z',
+    },
+    {
+      activityId: 'act-tool-2', seq: 10, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: {
+        state: 'running',
+        hostStatus: 'running',
+        workerEvents: [{ kind: 'tool', stepId: 's1', name: 'run_command', state: 'running' }],
+      },
+      createdAt: '2026-12-13T09:02:05.000Z',
+    },
+    {
+      activityId: 'act-approval', seq: 11, kind: 'status_changed', actorKind: 'host', body: '',
+      payload: {
+        previousState: 'running',
+        previousHostStatus: 'running',
+        state: 'waiting',
+        hostStatus: 'awaiting_approval',
+      },
+      createdAt: '2026-12-13T09:03:00.000Z',
+    },
+  ];
+
+  const folded = foldMatterTimelineMilestones({ activities, events: [], isZh: true, botName: 'peer-dev' });
+  assert.equal(folded.length, 5);
+  assert.equal(folded[0]?.body, '推进中 → 等待审批');
+  assert.equal(folded[0]?.foldedCount, 0);
+  assert.equal(folded[1]?.body, '正在调用工具 run_command');
+  assert.equal(folded[1]?.foldedCount, 1);
+  assert.equal(folded[2]?.body, '推进中');
+  assert.equal(folded[2]?.foldedCount, 5);
+  assert.equal(foldedStatusUpdatesLabel(folded[2]!.foldedCount, true), '已合并 5 条重复状态同步');
+  assert.equal(folded[3]?.body, '排队中 → 推进中');
+  assert.equal(folded[3]?.foldedCount, 0);
+  assert.equal(folded[4]?.kind, 'created');
+});
+
+test('workerEvents helpers and statusChangeSummary produce readable progress for tool, text, and approval events', () => {
+  const longText = '正在分析 '.repeat(30);
+  const parsed = parseWorkerEvents([
+    { kind: 'text', preview: `第一行\n  第二行  ${longText}` },
+    { kind: 'tool', stepId: 's1', name: 'edit_file', state: 'completed' },
+    { kind: 'tool', stepId: 's2', name: 'run_command', state: 'running' },
+    { kind: 'approval', approvalId: 'ap-1' },
+    { kind: 'text', preview: '   ' },
+    { kind: 'tool', stepId: 's3', name: '', state: 'running' },
+  ]);
+  assert.equal(parsed.length, 4);
+  assert.equal(formatWorkerEvent({ kind: 'tool', stepId: 's1', name: 'run_command', state: 'running' }, true), '正在调用工具 run_command');
+  assert.equal(formatWorkerEvent({ kind: 'tool', stepId: 's1', name: 'edit_file', state: 'completed' }, true), '工具 edit_file 已完成');
+  assert.equal(formatWorkerEvent({ kind: 'tool', stepId: 's1', name: 'cargo_test', state: 'failed' }, false), 'Tool cargo_test failed');
+  assert.equal(formatWorkerEvent({ kind: 'approval', approvalId: 'ap-1' }, true), '等待审批');
+  assert.equal(formatWorkerEvent({ kind: 'approval', approvalId: 'ap-1' }, false), 'Awaiting approval');
+
+  const textSummary = workerEventsSummary([{ kind: 'text', preview: longText }], true);
+  assert.ok(textSummary.endsWith('…'));
+  assert.ok([...textSummary].length <= 96);
+
+  assert.equal(
+    workerEventsSummary([
+      { kind: 'text', preview: '检查 host.rs 逻辑' },
+      { kind: 'tool', stepId: 's1', name: 'run_command', state: 'running' },
+    ], true),
+    '正在调用工具 run_command · 检查 host.rs 逻辑',
+  );
+  assert.equal(
+    workerEventsSummary([
+      { kind: 'tool', stepId: 's1', name: 'run_command', state: 'running' },
+      { kind: 'approval', approvalId: 'ap-1' },
+    ], true),
+    '等待审批 · 正在调用工具 run_command',
+  );
+
+  // Real transitions win over workerEvents; same-state historical rows extract workerEvents.
+  assert.equal(
+    statusChangeSummary({
+      previousState: 'running',
+      previousHostStatus: 'running',
+      state: 'running',
+      hostStatus: 'verifying',
+      workerEvents: [{ kind: 'tool', stepId: 's1', name: 'edit_file', state: 'completed' }],
+    }, true),
+    '推进中 → 核验中',
+  );
+  assert.equal(
+    statusChangeSummary({
+      state: 'running',
+      hostStatus: 'running',
+      workerEvents: [{ kind: 'tool', stepId: 's1', name: 'edit_file', state: 'completed' }],
+    }, true),
+    '工具 edit_file 已完成',
+  );
+
+  const live = buildLiveRunProgress([
+    {
+      sessionId: 'run-settled',
+      followUpEpoch: 0,
+      role: 'worker',
+      state: 'settled',
+      hostStatus: 'result_ready',
+    },
+    {
+      sessionId: 'run-live',
+      followUpEpoch: 0,
+      role: 'worker',
+      state: 'running',
+      hostStatus: 'running',
+      engine: 'antigravity_acp',
+      model: 'gemini-4-neon',
+      effort: 'xhigh',
+      workerEvents: [
+        { kind: 'text', preview: '正在运行前端与 Rust 验证' },
+        { kind: 'tool', stepId: 's9', name: 'run_command', state: 'running' },
+      ],
+    },
+  ], true);
+  assert.ok(live);
+  assert.equal(live.run.sessionId, 'run-live');
+  assert.equal(live.runtimeLabel, 'antigravity_acp · gemini-4-neon · xhigh');
+  assert.equal(live.tool?.label, '正在调用工具 run_command');
+  assert.equal(live.preview, '正在运行前端与 Rust 验证');
+
+  assert.equal(buildLiveRunProgress([
+    { sessionId: 'run-done', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'accepted' },
+  ], true), null);
 });
