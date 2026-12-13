@@ -1,4 +1,5 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
+import { getCachedAttachmentThumb, invalidateAttachmentThumb, loadAttachmentThumb } from '../../chat/state/attachmentThumbCache';
 import { inputImageReference, loadInputImageDataUrl } from '../../chat/state/inputImagePreview';
 import { useResourceRead } from '../../ui/resources/useResourceState';
 import type { ChatAttachment } from '../../chat/state/types';
@@ -9,32 +10,104 @@ import { formatBytes } from '../../chat/state/format';
 import { PeerIcon } from '../../ui/icons';
 import type { I18nRuntime } from '@peer-agent/i18n';
 
-function BotImageThumbnail({ item, workspaceId, i18n }: {
-  readonly item: ChatAttachment;
+interface BotImageThumbnailProps {
+  readonly attachmentId: string;
+  readonly name: string;
+  readonly size: number;
+  readonly dataUrl?: string;
+  readonly blobDigest?: string;
+  readonly mimeType: string;
+  readonly filePath?: string;
   readonly workspaceId?: string;
-  readonly i18n: I18nRuntime;
-}) {
-  const ref = inputImageReference(item, workspaceId);
-  const filePath = ref ? undefined : item.filePath;
-  const identity = useMemo(() => ({ workspaceId, digest: item.blobDigest, mime: item.mimeType, filePath }),
-    [workspaceId, item.blobDigest, item.mimeType, filePath]);
+  readonly loadingLabel: string;
+  readonly eager: boolean;
+}
+
+const BotImageThumbnail = memo(function BotImageThumbnail({
+  attachmentId,
+  name,
+  size,
+  dataUrl,
+  blobDigest,
+  mimeType,
+  filePath: itemFilePath,
+  workspaceId,
+  loadingLabel,
+  eager,
+}: BotImageThumbnailProps) {
+  const ref = useMemo(
+    () => (workspaceId && blobDigest
+      ? inputImageReference({ id: attachmentId, kind: 'image', name, size, mimeType, blobDigest }, workspaceId)
+      : undefined),
+    [attachmentId, name, size, mimeType, blobDigest, workspaceId],
+  );
+  const filePath = ref ? undefined : itemFilePath;
+  const identity = useMemo(() => ({ workspaceId, digest: blobDigest, mime: mimeType, filePath }),
+    [workspaceId, blobDigest, mimeType, filePath]);
   const cached = filePath ? getCachedLocalImageDataUrl(filePath) : null;
-  const shouldLoad = !item.dataUrl && !cached && Boolean(ref || filePath);
+  const shouldLoad = !dataUrl && !cached && Boolean(ref || filePath);
   const image = useResourceRead(identity,
     () => ref ? loadInputImageDataUrl(ref) : filePath ? loadLocalImageDataUrl(filePath) : Promise.resolve(null), shouldLoad);
   const [brokenSrc, setBrokenSrc] = useState<string | null>(null);
-  const src = item.dataUrl || cached || image.value;
-  if (src && brokenSrc !== src) {
-    return <img src={src} alt={item.name} loading="lazy" decoding="async" onError={() => setBrokenSrc(src)} />;
+  const src = dataUrl || cached || image.value || null;
+  const cachedThumb = src ? getCachedAttachmentThumb(attachmentId, src) : null;
+  const [thumbEntry, setThumbEntry] = useState<{ readonly source: string; readonly thumbnail: string } | null>(
+    () => (src && cachedThumb ? { source: src, thumbnail: cachedThumb } : null),
+  );
+  const [thumbFailedSource, setThumbFailedSource] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!src) {
+      setThumbEntry(null);
+      return;
+    }
+    const hit = getCachedAttachmentThumb(attachmentId, src);
+    if (hit) {
+      setThumbEntry((prev) => (prev?.source === src && prev.thumbnail === hit ? prev : { source: src, thumbnail: hit }));
+      return;
+    }
+    let cancelled = false;
+    void loadAttachmentThumb(attachmentId, src).then((thumbnail) => {
+      if (!cancelled) setThumbEntry({ source: src, thumbnail });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [attachmentId, src]);
+
+  const resolvedThumb = src && thumbFailedSource !== src
+    ? (cachedThumb ?? (thumbEntry?.source === src ? thumbEntry.thumbnail : null))
+    : null;
+  const displaySrc = resolvedThumb || src;
+
+  if (displaySrc && brokenSrc !== displaySrc) {
+    const syncDecode = eager || Boolean(resolvedThumb);
+    return (
+      <img
+        src={displaySrc}
+        alt={name}
+        loading={syncDecode ? 'eager' : 'lazy'}
+        decoding={syncDecode ? 'sync' : 'async'}
+        draggable={false}
+        onError={() => {
+          if (src && displaySrc !== src) {
+            invalidateAttachmentThumb(attachmentId);
+            setThumbFailedSource(src);
+            return;
+          }
+          setBrokenSrc(displaySrc);
+        }}
+      />
+    );
   }
   if (shouldLoad && !image.loaded && !image.error) {
-    return <span className="bot-attachment-meta" role="status"><span>{item.name}</span><small>{i18n.t('resources.loading')}</small></span>;
+    return <span className="bot-attachment-meta" role="status"><span>{name}</span><small>{loadingLabel}</small></span>;
   }
   return <><PeerIcon name="fileText" size={20} /><span className="bot-attachment-meta">
-    <span title={item.name}>{item.name}</span>
-    <small>{formatBytes(item.size)}</small>
+    <span title={name}>{name}</span>
+    <small>{formatBytes(size)}</small>
   </span></>;
-}
+});
 
 /** Drafts and durable messages share one preview; metadata never implies an available body. */
 export const BotAttachments = memo(function BotAttachments({ attachments, workspaceId, i18n, onRemove }: {
@@ -44,13 +117,26 @@ export const BotAttachments = memo(function BotAttachments({ attachments, worksp
   readonly onRemove?: (id: string) => void;
 }) {
   const [preview, setPreview] = useState<ChatAttachment | null>(null);
+  const loadingLabel = i18n.t('resources.loading');
+  const eager = Boolean(onRemove);
   return <>
     <div className="bot-attachments">
       {attachments.map(item => <div className={`bot-attachment ${item.kind}`} key={item.id}>
         <button type="button" className={item.kind === 'image' ? 'bot-attachment-image' : 'bot-attachment-preview'}
           aria-label={`${i18n.t('projectAgent.chat.previewAttachment')} ${item.name}`} onClick={() => setPreview(item)}>
           {item.kind === 'image'
-            ? <BotImageThumbnail item={item} workspaceId={workspaceId} i18n={i18n} />
+            ? <BotImageThumbnail
+                attachmentId={item.id}
+                name={item.name}
+                size={item.size}
+                dataUrl={item.dataUrl}
+                blobDigest={item.blobDigest}
+                mimeType={item.mimeType}
+                filePath={item.filePath}
+                workspaceId={workspaceId}
+                loadingLabel={loadingLabel}
+                eager={eager}
+              />
             : <><PeerIcon name="fileText" size={20} /><span className="bot-attachment-meta">
               <span title={item.name}>{item.name}</span>
               <small>{item.kind === 'unsupported' ? i18n.t('projectAgent.chat.attachmentMetadataOnly') : formatBytes(item.size)}</small>

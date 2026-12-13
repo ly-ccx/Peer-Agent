@@ -1510,9 +1510,9 @@
 .bot-composer { position: relative; }
 .bot-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 8px; max-width: 100%; }
 .bot-attachment { position: relative; display: flex; align-items: center; gap: 8px; padding: 9px 12px; max-width: min(260px, 100%); min-width: 0; border: 1px solid var(--chrome-hairline); border-radius: var(--ui-radius-control); background: var(--paper-sunken); color: var(--graphite-base); }
-.bot-attachment.image { padding: 0; width: 64px; height: 64px; }
+.bot-attachment.image { padding: 0; width: 64px; height: 64px; contain: layout paint; overflow-clip-margin: 10px; }
 .bot-attachment-image { padding: 0; border: 0; border-radius: inherit; background: transparent; width: 100%; height: 100%; cursor: zoom-in; overflow: hidden; }
-.bot-attachment-image img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.bot-attachment-image img { width: 100%; height: 100%; object-fit: cover; display: block; contain: paint; }
 .bot-attachment-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .bot-attachment-meta > span { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bot-attachment-meta small { font-size: 10px; color: var(--graphite-soft); }
