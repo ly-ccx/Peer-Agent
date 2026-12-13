@@ -108,10 +108,12 @@ fn broadcast(args: &Value, key: &str) -> Result<wire::BroadcastPublishRequest> {
     .map_err(reject)
 }
 
+/// Leases belong to the writer generation, broadcasts to the issuing turn.
+/// Both identities come from the host after lease admission.
 pub fn host_control(
     bus: &BotBus,
     ws: &str,
-    epoch: &str,
+    run_id: &str,
     parent: Option<&str>,
     tool: ControlTool,
     args: &Value,
@@ -122,7 +124,7 @@ pub fn host_control(
     if tool == ControlTool::HostLeaseStatus {
         return status(bus, args).map_err(|_| failure("SOURCE_UNAVAILABLE"));
     }
-    if epoch.is_empty() {
+    if run_id.is_empty() {
         return Err(failure("LEASE_REQUIRED"));
     }
     let op = args
@@ -148,7 +150,7 @@ pub fn host_control(
             ControlTool::HostLeaseRequest => {
                 let result = leases.reserve(
                     ws,
-                    epoch,
+                    run_id,
                     resource(args)?,
                     args["ttl_ms"].as_u64().unwrap_or(600_000),
                     args["wait"] == true,
@@ -182,7 +184,7 @@ pub fn host_control(
             ControlTool::BusBroadcast => {
                 let key = crate::sha256_json(&json!(["broadcast", ws, principal, op]));
                 let mut receipt =
-                    HostBroadcastBus(bus).publish(ws, epoch, parent, broadcast(args, &key)?)?;
+                    HostBroadcastBus(bus).publish(ws, run_id, parent, broadcast(args, &key)?)?;
                 receipt["sourceOrigin"] =
                     json!(peer_protocol::memory::MemorySourceOrigin::HostBroadcast);
                 Ok(receipt)

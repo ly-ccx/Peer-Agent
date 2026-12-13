@@ -151,6 +151,25 @@ fn adr160_host_leases_and_broadcast() {
     eprintln!("bus_broadcast {result}");
     assert_eq!(result["data"]["recipients"], 1);
     assert_eq!(result["data"]["sourceOrigin"], "host_broadcast");
+    // Broadcast delivery can be held in the host coalescing window.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let inbox = control(&home, &b, "mail inbox", Value::Null, 0);
+        let items = inbox["data"]["items"].as_array().unwrap();
+        if let Some(item) = items
+            .iter()
+            .find(|row| row["correlationId"] == result["data"]["correlationId"])
+        {
+            assert_eq!(item["sourceOrigin"], "host_broadcast");
+            assert_eq!(item["sender"]["botId"], one.workspace_id);
+            let issuer = item["sender"]["runId"].as_str().unwrap();
+            assert!(uuid::Uuid::parse_str(issuer).is_ok());
+            eprintln!("bus_broadcast recipient {item}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{inbox}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]

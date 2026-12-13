@@ -436,7 +436,11 @@ pub(crate) fn execute(
         | ControlTool::BusBroadcast => crate::bot_bus::host_control(
             supervisor.scheduler().bus()?,
             ws,
-            epoch,
+            if tool == ControlTool::BusBroadcast {
+                &state.turn_id
+            } else {
+                epoch
+            },
             state.bus_parent.as_deref(),
             tool,
             args,

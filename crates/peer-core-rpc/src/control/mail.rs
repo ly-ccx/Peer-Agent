@@ -48,14 +48,14 @@ pub(super) fn dispatch(ctx: &ServerContext, method: &str, p: Value) -> Result<Va
                 "operation_id"
             }] = op;
         }
+        // As for owner mail, never put the writer epoch in a recipient envelope.
+        let run = if name == "broadcast" {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            epoch.unwrap_or_default()
+        };
         return peer_project_agent::bot_bus::host_control(
-            bus,
-            ws,
-            epoch.as_deref().unwrap_or_default(),
-            None,
-            tool,
-            &input,
-            "owner",
+            bus, ws, &run, None, tool, &input, "owner",
         );
     }
     let allowed: &[&str] = match method {

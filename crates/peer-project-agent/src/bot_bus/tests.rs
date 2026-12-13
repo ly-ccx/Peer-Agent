@@ -1363,6 +1363,7 @@ fn adr160_control_broadcast_guardrails() {
     assert_eq!(messages.len(), 1);
     let envelope = &messages[0];
     assert_eq!(envelope.envelope_kind, wire::EnvelopeKind::Broadcast);
+    assert_eq!(envelope.verified_sender.run_id.as_deref(), Some("test"));
     let mut limited = BotBus::open(f.home.path()).unwrap();
     limited.set_max_hops(0).unwrap();
     args["target_filter"]["include_bot_ids"] = json!([f.ids[2]]);
