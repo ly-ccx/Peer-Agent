@@ -199,11 +199,16 @@ struct ActiveWakeEntry {
 struct ActiveWakeGuard<'a> {
     active: &'a Mutex<HashMap<String, ActiveWakeEntry>>,
     workspace_id: &'a str,
+    preempted: Arc<AtomicBool>,
 }
 
 impl Drop for ActiveWakeGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
+        if let Ok(mut active) = self.active.lock()
+            && active
+                .get(self.workspace_id)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.preempted, &self.preempted))
+        {
             active.remove(self.workspace_id);
         }
     }
@@ -1257,6 +1262,7 @@ impl NativeProjectHost {
             let mut settled = Vec::new();
             for thread in threads {
                 if self.conversation_busy(thread)
+                    || (thread != conv_id && self.is_candidate_review_active(workspace_id, thread))
                     || self.is_wake_held(
                         &Self::thread_hold_key(workspace_id, &conv_id, thread),
                         parse_iso_ms(&now_iso()).unwrap_or(0),
@@ -1282,12 +1288,15 @@ impl NativeProjectHost {
         for (idx, input) in pending.iter().enumerate() {
             let input_conversation = input.thread_target.conversation(&conv_id);
             let hold_key = Self::thread_hold_key(workspace_id, &conv_id, input_conversation);
+            let review_active = input_conversation != conv_id
+                && self.is_candidate_review_active(workspace_id, input_conversation);
             if blocked_threads.contains(input_conversation)
                 || self.conversation_busy(input_conversation)
+                || review_active
                 || self.is_wake_held(&hold_key, parse_iso_ms(&now_iso()).unwrap_or(0))
             {
                 if input_conversation != conv_id
-                    && self.conversation_busy(input_conversation)
+                    && (self.conversation_busy(input_conversation) || review_active)
                     && self.preempt_candidate_review(workspace_id, input_conversation)
                 {
                     report.continue_user_inputs = true;
@@ -1660,6 +1669,9 @@ impl NativeProjectHost {
         })
     }
 
+    /// Preempt an active concurrent candidate review for `(workspace_id, matter_id)`.
+    /// Returns `true` only on the first preemption transition (`false -> true`) so callers
+    /// avoid spinning while the previous candidate review unwinds.
     pub fn preempt_candidate_review(&self, workspace_id: &str, matter_id: &str) -> bool {
         let Ok(guard) = self.active_candidate_reviews.lock() else {
             return false;
@@ -1667,7 +1679,76 @@ impl NativeProjectHost {
         let Some(entry) = guard.get(&(workspace_id.to_owned(), matter_id.to_owned())) else {
             return false;
         };
-        entry.preempted.store(true, Ordering::SeqCst);
+        let newly_preempted = !entry.preempted.swap(true, Ordering::SeqCst);
+        entry.cancel.cancel();
+        newly_preempted
+    }
+
+    /// Preempt only those active concurrent candidate reviews in `workspace_id` whose own
+    /// `matter_id` currently has pending user input. Main-chat inputs and unrelated Matters
+    /// are left untouched.
+    pub fn preempt_candidate_reviews_for_pending_inputs(&self, workspace_id: &str) -> usize {
+        let active_matters: Vec<String> = self
+            .active_candidate_reviews
+            .lock()
+            .map(|active| {
+                active
+                    .keys()
+                    .filter(|(ws, _)| ws == workspace_id)
+                    .map(|(_, matter_id)| matter_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if active_matters.is_empty() {
+            return 0;
+        }
+        let Some(main_id) = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .and_then(|profile| profile.agent_conversation_id)
+        else {
+            return 0;
+        };
+        let mut preempted = 0;
+        for matter_id in active_matters {
+            if matter_id != main_id
+                && self
+                    .inputs
+                    .has_pending_for_conversation(workspace_id, &main_id, &matter_id)
+                && self.preempt_candidate_review(workspace_id, &matter_id)
+            {
+                preempted += 1;
+            }
+        }
+        preempted
+    }
+
+    pub fn has_pending_input_for_matter(&self, workspace_id: &str, matter_id: &str) -> bool {
+        let Some(main_id) = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .and_then(|profile| profile.agent_conversation_id)
+        else {
+            return false;
+        };
+        if matter_id == main_id {
+            return false;
+        }
+        self.inputs
+            .has_pending_for_conversation(workspace_id, &main_id, matter_id)
+    }
+
+    /// Cancel one specific active concurrent candidate review (for explicit user stop)
+    /// without marking it as user-input preemption or affecting other turns.
+    pub fn cancel_candidate_review(&self, workspace_id: &str, matter_id: &str) -> bool {
+        let Ok(guard) = self.active_candidate_reviews.lock() else {
+            return false;
+        };
+        let Some(entry) = guard.get(&(workspace_id.to_owned(), matter_id.to_owned())) else {
+            return false;
+        };
         entry.cancel.cancel();
         true
     }
@@ -2200,6 +2281,7 @@ impl NativeProjectHost {
                 let target = input.thread_target.conversation(parent);
                 let key = Self::thread_hold_key(workspace_id, parent, target);
                 !self.conversation_busy(target)
+                    && !(target != parent && self.is_candidate_review_active(workspace_id, target))
                     && !self.is_wake_held(&key, now_ms)
                     && *thread_ready
                         .entry(key)
@@ -2309,18 +2391,21 @@ impl NativeProjectHost {
             || self.inbox.has_pending(workspace_id)
             || self.has_due_delivery(workspace_id, now_ms);
         let target = if (!main_work || main_held)
-            && let Some(thread) = pending
-                .iter()
-                .filter_map(|event| event["targetConversationId"].as_str())
-                .find(|target| {
-                    *target != main_id
-                        && !self.is_candidate_review_active(workspace_id, target)
-                        && !self.conversation_busy(target)
-                        && !self.is_wake_held(
-                            &Self::thread_hold_key(workspace_id, &main_id, target),
-                            now_ms,
-                        )
-                }) {
+            && let Some(thread) = pending.iter().find_map(|event| {
+                let target = event["targetConversationId"].as_str()?;
+                if target == main_id
+                    || crate::matter::is_candidate_review_wake(event)
+                    || self.is_candidate_review_active(workspace_id, target)
+                    || self.conversation_busy(target)
+                    || self.is_wake_held(
+                        &Self::thread_hold_key(workspace_id, &main_id, target),
+                        now_ms,
+                    )
+                {
+                    return None;
+                }
+                Some(target)
+            }) {
             thread.to_owned()
         } else {
             main_id
@@ -2574,6 +2659,7 @@ impl NativeProjectHost {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn maybe_run_wake_turn(
         &self,
         workspace_id: &str,
@@ -2582,6 +2668,7 @@ impl NativeProjectHost {
         models: (Option<&NativeModel>, Option<&NativeModel>),
         worker_model_selection: Value,
         cancel: &CancellationToken,
+        allow_candidate_review_wake: bool,
     ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
         // User-input priority preemption: skip wake turns if fresh user inputs await execution.
         if self.has_runnable_input(workspace_id)?
@@ -2662,7 +2749,8 @@ impl NativeProjectHost {
                 let target = event["targetConversationId"].as_str()?;
                 if target == conv_id
                     || self.is_candidate_review_active(workspace_id, target)
-                    || (crate::matter::is_candidate_review_wake(event) && review_slots_full)
+                    || (crate::matter::is_candidate_review_wake(event)
+                        && (!allow_candidate_review_wake || review_slots_full))
                     || self.conversation_busy(target)
                     || self.is_wake_held(
                         &Self::thread_hold_key(workspace_id, conv_id, target),
@@ -2697,7 +2785,12 @@ impl NativeProjectHost {
         };
         let mut coordination_events: Vec<_> = pending
             .into_iter()
-            .filter(|event| event["targetConversationId"] == conv_id)
+            .filter(|event| {
+                event["targetConversationId"] == conv_id
+                    && (allow_candidate_review_wake
+                        || !matter_thread
+                        || !crate::matter::is_candidate_review_wake(event))
+            })
             .take(if matter_thread { 4 } else { usize::MAX })
             .collect();
         let hold_key = Self::thread_hold_key(workspace_id, parent_id, conv_id);
@@ -2886,8 +2979,9 @@ impl NativeProjectHost {
             .filter(|failed| failed.retry_requested)
             .map(|failed| failed.turn_id.as_str());
         let (model, verifier_model) = models;
-        let is_matter_candidate_review =
-            matter_thread && events.iter().any(crate::matter::is_candidate_review_wake);
+        let is_matter_candidate_review = allow_candidate_review_wake
+            && matter_thread
+            && events.iter().any(crate::matter::is_candidate_review_wake);
         let candidate_permit = if is_matter_candidate_review {
             let Some(permit) = self.try_claim_candidate_review(workspace_id, conv_id, cancel)
             else {
@@ -2897,28 +2991,24 @@ impl NativeProjectHost {
         } else {
             None
         };
-        let (wake_cancel, preempted, _wake_guard) = if let Some(permit) = &candidate_permit {
-            (permit.cancel.clone(), Arc::clone(&permit.preempted), None)
+        let (wake_cancel, preempted) = if let Some(permit) = &candidate_permit {
+            (permit.cancel.clone(), Arc::clone(&permit.preempted))
         } else {
-            let wake_cancel = cancel.child_token();
-            let preempted = Arc::new(AtomicBool::new(false));
-            if let Ok(mut active) = self.active_wakes.lock() {
-                active.insert(
-                    workspace_id.to_owned(),
-                    ActiveWakeEntry {
-                        cancel: wake_cancel.clone(),
-                        preempted: Arc::clone(&preempted),
-                    },
-                );
-            }
-            (
-                wake_cancel,
-                preempted,
-                Some(ActiveWakeGuard {
-                    active: &self.active_wakes,
-                    workspace_id,
-                }),
-            )
+            (cancel.child_token(), Arc::new(AtomicBool::new(false)))
+        };
+        if let Ok(mut active) = self.active_wakes.lock() {
+            active.insert(
+                workspace_id.to_owned(),
+                ActiveWakeEntry {
+                    cancel: wake_cancel.clone(),
+                    preempted: Arc::clone(&preempted),
+                },
+            );
+        }
+        let _wake_guard = ActiveWakeGuard {
+            active: &self.active_wakes,
+            workspace_id,
+            preempted: Arc::clone(&preempted),
         };
         if self.has_runnable_input(workspace_id)? || cancel.is_cancelled() {
             return Ok(None);
@@ -2990,12 +3080,14 @@ impl NativeProjectHost {
                     false,
                     false,
                 )?;
-                let _ = matter_service.record_wake_failure(
-                    workspace_id,
-                    &events,
-                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                    error.code,
-                );
+                if !wake_cancel.is_cancelled() {
+                    let _ = matter_service.record_wake_failure(
+                        workspace_id,
+                        &events,
+                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                        error.code,
+                    );
+                }
                 return Err(error);
             }
         };
@@ -3139,10 +3231,52 @@ impl NativeProjectHost {
     pub async fn tick_foreground_after_delivery(
         &self,
         workspace_id: &str,
+        models: (Option<&NativeModel>, Option<&NativeModel>),
+        worker_model_selection: Value,
+        cancel: &CancellationToken,
+        prepared: Option<PreparedInputDelivery>,
+    ) -> Result<ForegroundTickReport, ProjectError> {
+        self.tick_foreground_after_delivery_inner(
+            workspace_id,
+            models,
+            worker_model_selection,
+            cancel,
+            prepared,
+            true,
+        )
+        .await
+    }
+
+    /// Foreground tick variant for runtimes (such as `ProjectHostRuntime`) that dispatch
+    /// concurrent Matter candidate reviews off `workspace_lock`: skips synchronous candidate
+    /// review wakes inside the serialized foreground tick.
+    pub async fn tick_foreground_after_delivery_without_candidate_reviews(
+        &self,
+        workspace_id: &str,
+        models: (Option<&NativeModel>, Option<&NativeModel>),
+        worker_model_selection: Value,
+        cancel: &CancellationToken,
+        prepared: Option<PreparedInputDelivery>,
+    ) -> Result<ForegroundTickReport, ProjectError> {
+        self.tick_foreground_after_delivery_inner(
+            workspace_id,
+            models,
+            worker_model_selection,
+            cancel,
+            prepared,
+            false,
+        )
+        .await
+    }
+
+    async fn tick_foreground_after_delivery_inner(
+        &self,
+        workspace_id: &str,
         (model, verifier_model): (Option<&NativeModel>, Option<&NativeModel>),
         worker_model_selection: Value,
         cancel: &CancellationToken,
         prepared: Option<PreparedInputDelivery>,
+        allow_candidate_review_wake: bool,
     ) -> Result<ForegroundTickReport, ProjectError> {
         let Some((conv_id, ws_path, mut report, stopped)) = self
             .run_user_input_phase(
@@ -3182,6 +3316,7 @@ impl NativeProjectHost {
                 (model, verifier_model),
                 worker_model_selection,
                 cancel,
+                allow_candidate_review_wake,
             )
             .await?
         {
@@ -3419,6 +3554,7 @@ impl NativeProjectHost {
                 (Some(model), None),
                 worker_model_selection,
                 cancel,
+                true,
             )
             .await?
         {
@@ -6248,6 +6384,7 @@ mod tests {
                 (None, None),
                 Value::Null,
                 &cancel,
+                true,
             )
             .await
             .unwrap_err();
@@ -6268,6 +6405,7 @@ mod tests {
                 (None, None),
                 Value::Null,
                 &cancel,
+                true,
             )
             .await
             .unwrap()
@@ -6285,6 +6423,7 @@ mod tests {
                 (None, None),
                 Value::Null,
                 &cancel,
+                true,
             )
             .await
             .unwrap_err();
@@ -6307,6 +6446,7 @@ mod tests {
                 (None, None),
                 Value::Null,
                 &cancel,
+                true,
             )
             .await
             .unwrap_err();

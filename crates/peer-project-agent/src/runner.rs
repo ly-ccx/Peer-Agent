@@ -3642,7 +3642,12 @@ impl ProjectAgentRunner {
             Vec::new()
         };
 
-        let visible_activity = opts.kind == "user" || !unanswered_wake_anchors.is_empty();
+        let visible_activity = opts.kind == "user"
+            || !unanswered_wake_anchors.is_empty()
+            || opts
+                .wake_events
+                .iter()
+                .any(crate::matter::is_candidate_review_wake);
         if visible_activity {
             let activity_reply_to = if opts.kind == "user" {
                 current_input_anchors.clone()
