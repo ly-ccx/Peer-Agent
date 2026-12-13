@@ -346,6 +346,9 @@
 .bot-memory-pane .bot-memory-list > li + li { border-block-start: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent); }
 .bot-memory-pane .bot-memory-list > li:not(:first-child) { border-start-start-radius: 0; border-start-end-radius: 0; }
 .bot-memory-pane .bot-memory-list > li:not(:last-child) { border-end-start-radius: 0; border-end-end-radius: 0; }
+.bot-drawer-body .bot-memory-section {
+  padding: 10px 14px 12px;
+}
 .bot-drawer-body .bot-memory-empty { border: 0; background: var(--paper-sunken); box-shadow: none; }
 
 .bot-access-sheet { padding: 0 0 8px; }
@@ -401,7 +404,40 @@
 .bot-permissions-tab .ws-approval-rules > .ws-line code { color: var(--graphite-soft); font-size: var(--ui-font-meta); }
 .bot-permissions-tab .ws-approval-rules > .ws-line button { color: var(--bot-settings-danger-ink); }
 
-.bot-permissions-tab .ws-bot-rules .ws-browser-controls { margin: 0; }
+.bot-permissions-tab .ws-bot-rules .ws-browser-controls {
+  padding: 0;
+  margin: 0;
+}
+.bot-permissions-tab .ws-bot-rules .ws-browser-controls > .ws-browser-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 36px;
+  padding: 10px 0;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--chrome-hairline) 75%, transparent);
+  border-radius: 0;
+  background: transparent;
+  color: var(--graphite-base);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.bot-permissions-tab .ws-bot-rules .ws-browser-controls > .ws-browser-toggle:hover {
+  background: var(--paper-hover);
+  color: var(--graphite-base);
+}
+.bot-permissions-tab .ws-bot-rules .ws-browser-controls > .ws-browser-toggle[aria-expanded='true'] {
+  background: transparent;
+}
+.bot-permissions-tab .ws-bot-rules .ws-browser-controls > .ws-browser-toggle[aria-expanded='true']:hover {
+  background: var(--paper-hover);
+}
+.bot-permissions-tab .ws-bot-rules .ws-browser-controls > .ws-browser-toggle:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
+}
 .bot-permissions-tab .ws-browser-controls .ws-browser-fields { background: var(--bot-settings-group); }
 .bot-permissions-tab .ws-bot-rules .bot-permissions-global {
   justify-content: space-between;

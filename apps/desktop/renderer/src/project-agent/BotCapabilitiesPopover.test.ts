@@ -585,11 +585,344 @@ test('BotCapabilitiesButton mounts popover through Overlay portal outside .bot-m
   assert.equal(findPopover(), null);
   assert.equal(fakeDocument.activeElement, findTrigger(), 'Escape must return focus to trigger button');
 
-  // 4. Reopen and click footer manage button -> closes smoothly and invokes manage callback.
+  // 4. Reopen and click footer manage button -> closes immediately and invokes manage callback with trigger ref.
   findTrigger().props.onClick();
   const manageBtn = findPopover()?.find((el) => el.className.includes('bot-cap-foot-btn'));
   assert.ok(manageBtn);
   manageBtn.props.onClick();
   assert.equal(findPopover(), null);
   assert.equal(manageCount, 1);
+
+  // 5. Reopening and clicking manage again fires reliably a second time without dropping.
+  findTrigger().props.onClick();
+  const secondManageBtn = findPopover()?.find((el) => el.className.includes('bot-cap-foot-btn'));
+  assert.ok(secondManageBtn);
+  secondManageBtn.props.onClick();
+  assert.equal(findPopover(), null);
+  assert.equal(manageCount, 2);
+});
+
+test('BotCapabilitiesButton reliably invokes manage even when Overlay exit motion stays pending or is interrupted', () => {
+  const docListeners = new Map<string, Set<(event: Record<string, any>) => void>>();
+  const winListeners = new Map<string, Set<(event: Record<string, any>) => void>>();
+
+  class FakeElement {
+    children: FakeElement[] = [];
+    parentElement: FakeElement | null = null;
+    isConnected = true;
+    tabIndex: number;
+    readonly tagName: string;
+    props: Record<string, any>;
+    className = '';
+    id = '';
+    style: Record<string, any> = {};
+    offsetWidth = 288;
+    offsetHeight = 180;
+    private rect = { left: 950, right: 1238, top: 0, bottom: 39, width: 288, height: 39 };
+    constructor(tagName: string, props: Record<string, any> = {}, children: unknown[] = []) {
+      this.tagName = tagName;
+      this.props = props;
+      this.className = typeof props.className === 'string' ? props.className : '';
+      this.id = typeof props.id === 'string' ? props.id : '';
+      this.style = props.style ?? {};
+      this.tabIndex = props.tabIndex !== undefined ? props.tabIndex : (tagName === 'BUTTON' ? 0 : -1);
+      this.appendChildren(children);
+    }
+    appendChildren(items: unknown[]) {
+      for (const item of items.flat(Infinity)) {
+        if (item instanceof FakeElement) {
+          item.parentElement = this;
+          this.children.push(item);
+        }
+      }
+    }
+    contains(node: unknown): boolean {
+      return node === this || this.children.some((child) => child.contains(node));
+    }
+    closest() { return null; }
+    matches() { return false; }
+    hasAttribute() { return false; }
+    setAttribute() {}
+    removeAttribute() {}
+    querySelectorAll(): FakeElement[] { return []; }
+    getClientRects() { return [this.rect]; }
+    getBoundingClientRect() { return this.rect; }
+    getAnimations() { return [{}]; }
+    addEventListener() {}
+    removeEventListener() {}
+    focus() { fakeDocument.activeElement = this; }
+    find(predicate: (el: FakeElement) => boolean): FakeElement | null {
+      if (predicate(this)) return this;
+      for (const child of this.children) {
+        const hit = child.find(predicate);
+        if (hit) return hit;
+      }
+      return null;
+    }
+  }
+
+  const body = new FakeElement('BODY');
+  const header = new FakeElement('HEADER', { className: 'bot-main-head' });
+  body.appendChildren([header]);
+  const fakeDocument = {
+    body,
+    activeElement: body as FakeElement,
+    addEventListener: (type: string, listener: (event: Record<string, any>) => void) => {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type)!.add(listener);
+    },
+    removeEventListener: (type: string, listener: (event: Record<string, any>) => void) => {
+      docListeners.get(type)?.delete(listener);
+    },
+  };
+  const fakeWindow = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: (type: string, listener: (event: Record<string, any>) => void) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)!.add(listener);
+    },
+    removeEventListener: (type: string, listener: (event: Record<string, any>) => void) => {
+      winListeners.get(type)?.delete(listener);
+    },
+  };
+
+  interface Instance {
+    fn: (props: Record<string, any>) => unknown;
+    states: unknown[];
+    refs: { current: unknown }[];
+    effects: { deps: unknown[] | undefined; fn: () => void | (() => void); cleanup?: () => void }[];
+    layoutEffects: { deps: unknown[] | undefined; fn: () => void | (() => void); cleanup?: () => void }[];
+    idCounter: number;
+    ids: string[];
+  }
+  const instances = new Map<string, Instance>();
+  const mounted = new Set<string>();
+  const elements = new Map<string, FakeElement>();
+  const portals: FakeElement[] = [];
+  let currentInstance: Instance | null = null;
+  let stateCursor = 0;
+  let refCursor = 0;
+  let effectCursor = 0;
+  let layoutCursor = 0;
+  let idCursor = 0;
+  let contextValue: unknown = null;
+  let rerender = () => {};
+
+  const sameDeps = (a: unknown[] | undefined, b: unknown[] | undefined) =>
+    Boolean(a && b && a.length === b.length && a.every((item, idx) => Object.is(item, b[idx])));
+
+  const fakeReact = {
+    Fragment: Symbol('Fragment'),
+    createContext: () => ({ Provider: Symbol('Provider') }),
+    useContext: () => contextValue,
+    useId: () => {
+      const inst = currentInstance!;
+      if (inst.ids[idCursor] === undefined) inst.ids[idCursor] = `id-${++inst.idCounter}`;
+      return inst.ids[idCursor++];
+    },
+    useRef: (initial: unknown) => {
+      const inst = currentInstance!;
+      if (inst.refs[refCursor] === undefined) inst.refs[refCursor] = { current: initial };
+      return inst.refs[refCursor++];
+    },
+    useState: (initial: unknown) => {
+      const inst = currentInstance!;
+      const slot = stateCursor++;
+      if (!(slot in inst.states)) inst.states[slot] = typeof initial === 'function' ? (initial as () => unknown)() : initial;
+      const setState = (next: unknown) => {
+        const value = typeof next === 'function' ? (next as (prev: unknown) => unknown)(inst.states[slot]) : next;
+        if (!Object.is(inst.states[slot], value)) {
+          inst.states[slot] = value;
+          rerender();
+        }
+      };
+      return [inst.states[slot], setState];
+    },
+    useCallback: <T>(fn: T) => fn,
+    useLayoutEffect: (fn: () => void | (() => void), deps?: unknown[]) => {
+      const inst = currentInstance!;
+      const slot = layoutCursor++;
+      const prev = inst.layoutEffects[slot];
+      if (!prev || !sameDeps(prev.deps, deps)) {
+        inst.layoutEffects[slot] = { deps, fn, cleanup: prev?.cleanup };
+        (inst.layoutEffects[slot] as any).dirty = true;
+      }
+    },
+    useEffect: (fn: () => void | (() => void), deps?: unknown[]) => {
+      const inst = currentInstance!;
+      const slot = effectCursor++;
+      const prev = inst.effects[slot];
+      if (!prev || !sameDeps(prev.deps, deps)) {
+        inst.effects[slot] = { deps, fn, cleanup: prev?.cleanup };
+        (inst.effects[slot] as any).dirty = true;
+      }
+    },
+  };
+
+  interface VNode { type: any; props: Record<string, any> }
+  const jsx = (type: any, props: Record<string, any>): VNode => ({ type, props: props ?? {} });
+  const renderNode = (node: unknown, path: string): FakeElement[] => {
+    if (node == null || typeof node === 'boolean' || typeof node === 'string' || typeof node === 'number') return [];
+    if (Array.isArray(node)) return node.flatMap((child, idx) => renderNode(child, `${path}.${idx}`));
+    if (node instanceof FakeElement) return [node];
+    const vnode = node as VNode;
+    if (vnode.type === fakeReact.Fragment) return renderNode(vnode.props.children, `${path}.f`);
+    if (typeof vnode.type === 'symbol') {
+      const prev = contextValue;
+      contextValue = vnode.props.value;
+      const out = renderNode(vnode.props.children, `${path}.p`);
+      contextValue = prev;
+      return out;
+    }
+    if (typeof vnode.type === 'function') {
+      const key = `${path}:${vnode.type.name || 'fn'}`;
+      mounted.add(key);
+      let inst = instances.get(key);
+      if (!inst || inst.fn !== vnode.type) {
+        inst = { fn: vnode.type, states: [], refs: [], effects: [], layoutEffects: [], idCounter: 0, ids: [] };
+        instances.set(key, inst);
+      }
+      const prevInst = currentInstance;
+      const prevCursors = [stateCursor, refCursor, effectCursor, layoutCursor, idCursor];
+      currentInstance = inst;
+      stateCursor = refCursor = effectCursor = layoutCursor = idCursor = 0;
+      const out = vnode.type(vnode.props);
+      currentInstance = prevInst;
+      [stateCursor, refCursor, effectCursor, layoutCursor, idCursor] = prevCursors;
+      return renderNode(out, key);
+    }
+    const hostKey = `${path}:${String(vnode.type)}`;
+    const children = renderNode(vnode.props.children, hostKey);
+    let el = elements.get(hostKey);
+    if (!el || el.tagName !== String(vnode.type).toUpperCase()) {
+      el = new FakeElement(String(vnode.type).toUpperCase(), vnode.props, children);
+      elements.set(hostKey, el);
+    } else {
+      el.props = vnode.props;
+      el.className = typeof vnode.props.className === 'string' ? vnode.props.className : '';
+      el.id = typeof vnode.props.id === 'string' ? vnode.props.id : '';
+      el.style = vnode.props.style ?? {};
+      el.children = [];
+      el.appendChildren(children);
+    }
+    if (vnode.props.ref) vnode.props.ref.current = el;
+    return [el];
+  };
+
+  // Deliberately never resolves watchVisualMotion synchronously to simulate real CSS exit animation.
+  const modules: Record<string, any> = {
+    react: fakeReact,
+    'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: fakeReact.Fragment },
+    'react-dom': {
+      createPortal: (node: unknown, container: FakeElement) => {
+        const els = renderNode(node, 'portal');
+        for (const el of els) {
+          el.parentElement = container;
+          portals.push(el);
+        }
+        return null;
+      },
+    },
+    '../ui/icons': { PeerIcon: ({ name }: { name: string }) => jsx('svg', { 'data-icon': name }) },
+    '../../chat/state/compositionGuard': { isImeKey: () => false },
+    '../hooks/useMotionSettled': { useMotionSettled: () => true },
+    './overlayCloseTarget': { overlayCloseTarget: () => ({}) },
+    '../state/visualMotion': { watchVisualMotion: () => ({ finish() {}, cancel() {} }) },
+  };
+  const loadModule = (key: string, rel: string) => {
+    const source = readFileSync(new URL(rel, import.meta.url), 'utf8');
+    const code = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const modExports: Record<string, any> = {};
+    runInNewContext(code, {
+      exports: modExports,
+      document: fakeDocument,
+      window: fakeWindow,
+      HTMLElement: FakeElement,
+      Node: FakeElement,
+      getComputedStyle: () => ({ display: 'flex', visibility: 'visible' }),
+      requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+      cancelAnimationFrame() {},
+      require(id: string) {
+        if (id in modules) return modules[id];
+        if (id.endsWith('.css')) return {};
+        throw new Error(`Unexpected import ${id} in ${rel}`);
+      },
+    });
+    modules[key] = modExports;
+    return modExports;
+  };
+  const interactionLayersMod = loadModule('./interactionLayers', '../app/components/interactionLayers.ts');
+  modules['../components/interactionLayers'] = interactionLayersMod;
+  loadModule('./focusScope', '../app/hooks/focusScope.ts');
+  loadModule('../state/closePreparation', '../app/state/closePreparation.ts');
+  loadModule('./anchoredOverlay', '../app/components/anchoredOverlay.ts');
+  loadModule('../hooks/useInteractionLayer', '../app/hooks/useInteractionLayer.ts');
+  loadModule('../hooks/useFocusScope', '../app/hooks/useFocusScope.ts');
+  loadModule('../app/components/Overlay', '../app/components/Overlay.tsx');
+  const { BotCapabilitiesButton } = loadModule('./BotCapabilitiesPopover', './BotCapabilitiesPopover.tsx');
+
+  const triggers: unknown[] = [];
+  let committing = false;
+  let dirty = false;
+  const commit = () => {
+    if (committing) { dirty = true; return; }
+    committing = true;
+    try {
+      do {
+        dirty = false;
+        const prevKeys = new Set(instances.keys());
+        mounted.clear();
+        portals.length = 0;
+        header.children = renderNode(
+          jsx(BotCapabilitiesButton, {
+            mode: 'bot',
+            botName: 'Peer',
+            capabilities: state(),
+            i18n: runtime('zh-CN'),
+            onOpenDrawerCapabilities: (trigger?: unknown) => { triggers.push(trigger); },
+          }),
+          'root',
+        );
+        header.children.forEach((child) => { child.parentElement = header; });
+        body.children = [header, ...portals];
+        for (const oldKey of prevKeys) {
+          if (!mounted.has(oldKey)) {
+            const old = instances.get(oldKey)!;
+            old.layoutEffects.forEach((e) => e.cleanup?.());
+            old.effects.forEach((e) => e.cleanup?.());
+            instances.delete(oldKey);
+          }
+        }
+        for (const inst of instances.values()) {
+          for (const e of inst.layoutEffects) {
+            if ((e as any).dirty) { e.cleanup?.(); (e as any).dirty = false; e.cleanup = e.fn() || undefined; }
+          }
+          for (const e of inst.effects) {
+            if ((e as any).dirty) { e.cleanup?.(); (e as any).dirty = false; e.cleanup = e.fn() || undefined; }
+          }
+        }
+      } while (dirty);
+    } finally {
+      committing = false;
+    }
+  };
+  rerender = commit;
+  commit();
+
+  const findTrigger = () => header.find((el) => el.className.split(/\s+/).includes('bot-cap-trigger'))!;
+  const findPopover = () => body.find((el) => el.className.split(/\s+/).includes('bot-cap-popover'));
+
+  findTrigger().props.onClick();
+  const manageBtn = findPopover()?.find((el) => el.className.includes('bot-cap-foot-btn'));
+  assert.ok(manageBtn);
+
+  // Even without Overlay exit animation completing, clicking manage closes the popover and invokes callback once.
+  manageBtn.props.onClick();
+  manageBtn.props.onClick();
+  assert.equal(findPopover(), null);
+  assert.equal(triggers.length, 1);
+  assert.equal(triggers[0], findTrigger());
 });

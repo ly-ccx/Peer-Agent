@@ -1082,15 +1082,49 @@
   min-width: 0;
   min-height: 36px;
   margin-inline-end: auto;
-  padding: 0;
+  padding: 3px 8px 3px 4px;
   color: inherit;
   font: inherit;
   background: transparent;
   border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  cursor: pointer;
+  transition: background-color var(--za-motion-fast) var(--za-ease-standard);
   -webkit-app-region: no-drag;
 }
 
+.bot-main-identity:hover {
+  background: var(--control-fill-hover);
+}
+
+.bot-main-identity[aria-expanded='true'] {
+  background: var(--control-fill-active);
+}
+
+.bot-main-identity:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
+}
+
 .bot-main-identity > .bot-avatar { width: 32px; height: 32px; flex-basis: 32px; }
+
+.bot-main-identity-chevron {
+  flex: none;
+  color: var(--graphite-fade);
+  transition: color var(--za-motion-fast) var(--za-ease-standard);
+}
+
+.bot-main-identity:hover .bot-main-identity-chevron,
+.bot-main-identity[aria-expanded='true'] .bot-main-identity-chevron {
+  color: var(--graphite-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bot-main-identity,
+  .bot-main-identity-chevron {
+    transition: none;
+  }
+}
 
 .bot-main-title {
   flex: 1;
@@ -1164,6 +1198,12 @@
 .bot-profile[aria-expanded='true'] {
   background: var(--control-fill-active);
   border-color: transparent;
+}
+
+.bot-drawer-settings-toggle.is-active,
+.bot-drawer-settings-toggle[aria-expanded='true'] {
+  background: var(--control-fill-active);
+  color: var(--graphite-base);
 }
 
 .bot-profile:focus-visible {

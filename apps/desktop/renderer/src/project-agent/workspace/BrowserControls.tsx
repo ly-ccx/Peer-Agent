@@ -13,8 +13,9 @@ type Props = { workspaceId: string; conversationId: string; zh: boolean; onOpenC
 export function BrowserControls(props: Props) {
   const [open, setOpen] = useState(false);
   return <section className="ws-browser-controls">
-    <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
-      {props.zh ? '浏览器会话与配置' : 'Browser sessions and profiles'}
+    <button type="button" className="ws-browser-toggle" aria-expanded={open} onClick={() => setOpen((current) => !current)}>
+      <span>{props.zh ? '浏览器会话与配置' : 'Browser sessions and profiles'}</span>
+      <PeerIcon name="chevronRight" size={14} className="ws-browser-toggle-chevron" />
     </button>
     {open && <BrowserSelection key={JSON.stringify([props.workspaceId, props.conversationId])} {...props} />}
   </section>;

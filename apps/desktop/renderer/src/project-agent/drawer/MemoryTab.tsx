@@ -180,10 +180,13 @@ function MemoryScope({
   const partial = receipt?.ok === false && commitStatuses.includes('applied');
   const conflict = commitStatuses.includes('conflict');
 
+  const activeCount = items.filter(item => item.status === 'active').length;
+  const pendingCount = resource.value?.pendingCount ?? 0;
+  const conflictCount = items.filter(item => item.status === 'conflicted').length;
   const health = canUse ? i18n.t('projectAgent.drawer.memory.health', {
-    active: items.filter(item => item.status === 'active').length,
-    pending: resource.value?.pendingCount ?? 0,
-    conflicts: items.filter(item => item.status === 'conflicted').length,
+    active: activeCount,
+    pending: pendingCount,
+    conflicts: conflictCount,
   }) : null;
   const policyControls = (
         <section className="bot-memory-policy" aria-labelledby={policyTitleId}>
@@ -260,9 +263,14 @@ function MemoryScope({
           : policy?.projectEnabled === false ? <p role="status">{i18n.t('globalBot.memory.botDisabled')}</p> : null}
       </section> : null}
       {canUse && (!settingsLayout || recordsExpanded) ? <section className="bot-memory-section">
-        <div className="bot-memory-health">
-          {!settingsLayout && <span>{health}</span>}
-          <button type="button" className="ui-button" disabled={locked || !policy?.autoCurate || actions.get('consolidate').pending}
+        <div className="bot-memory-health" data-has-conflicts={conflictCount > 0 ? 'true' : undefined}>
+          {!settingsLayout && (
+            <div className="bot-memory-health-meta">
+              {conflictCount > 0 ? <PeerIcon name="warning" size={12} className="bot-memory-health-warn-icon" /> : null}
+              <span className="bot-memory-health-summary">{health}</span>
+            </div>
+          )}
+          <button type="button" className="ui-button bot-memory-health-action" disabled={locked || !policy?.autoCurate || actions.get('consolidate').pending}
             onClick={() => void command('consolidate', () => clientApi.projectMemoryConsolidate({ workspaceId }))}>
             {i18n.t('projectAgent.drawer.memory.consolidate')}
           </button>
