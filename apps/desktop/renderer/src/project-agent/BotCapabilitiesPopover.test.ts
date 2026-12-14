@@ -14,19 +14,29 @@ function PeerIcon({ name, size }: { name: string; size?: number }) {
   return createElement('svg', { className: 'peer-icon', 'data-icon': name, width: size ?? 16, height: size ?? 16 });
 }
 
-function loadPopover() {
+function loadPopoverModule() {
   const compiled = ts.transpileModule(readFileSync(new URL('./BotCapabilitiesPopover.tsx', import.meta.url), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  const exports: { BotCapabilitiesPopoverView?: (props: {
-    mode: 'bot' | 'inherited';
-    botName: string;
-    capabilities: BotCapabilitiesState;
-    i18n: I18nRuntime;
-    popoverId: string;
-    onManage?: () => void;
-    onRetry: () => void;
-  }) => ReactNode } = {};
+  const exports: {
+    BotCapabilitiesPopoverView?: (props: {
+      mode: 'bot' | 'inherited';
+      botName: string;
+      capabilities: BotCapabilitiesState;
+      i18n: I18nRuntime;
+      popoverId: string;
+      onManage?: () => void;
+      onRetry: () => void;
+    }) => ReactNode;
+    BotCapabilitiesButton?: (props: {
+      mode: 'bot' | 'inherited';
+      botName: string;
+      capabilities: BotCapabilitiesState;
+      i18n: I18nRuntime;
+      onOpenDrawerCapabilities?: (trigger?: HTMLButtonElement | null) => void;
+      onAdjustOnBot?: () => void;
+    }) => ReactNode;
+  } = {};
   runInNewContext(compiled, {
     exports,
     require(id: string) {
@@ -39,10 +49,14 @@ function loadPopover() {
     },
   });
   assert.equal(typeof exports.BotCapabilitiesPopoverView, 'function');
-  return exports.BotCapabilitiesPopoverView!;
+  assert.equal(typeof exports.BotCapabilitiesButton, 'function');
+  return {
+    BotCapabilitiesPopoverView: exports.BotCapabilitiesPopoverView!,
+    BotCapabilitiesButton: exports.BotCapabilitiesButton!,
+  };
 }
 
-const View = loadPopover();
+const { BotCapabilitiesPopoverView: View, BotCapabilitiesButton: TriggerButton } = loadPopoverModule();
 
 function runtime(locale: 'zh-CN' | 'en-US'): I18nRuntime {
   const zh = locale === 'zh-CN';
@@ -176,6 +190,39 @@ test('errors, loading, and inherited sessions stay on the quiet sheet', () => {
   const inherited = render({ mode: 'inherited', botName: '研究助手' });
   assert.match(inherited, /bot-cap-popover-source/);
   assert.match(inherited, /继承自 研究助手/);
+});
+
+test('inherited trigger with zero capabilities uses 32x32 is-icon and drops static gray box chrome', () => {
+  const emptyInherited = renderToStaticMarkup(createElement(TriggerButton, {
+    mode: 'inherited',
+    botName: '研究助手',
+    capabilities: state({ mountedTotalCount: 0 }),
+    i18n: runtime('zh-CN'),
+  }));
+  assert.match(emptyInherited, /class="bot-profile bot-cap-trigger is-icon is-inherited"/);
+  assert.match(emptyInherited, /data-icon="agentFacet"/);
+  assert.doesNotMatch(emptyInherited, /bot-cap-trigger-count/);
+
+  const populatedInherited = renderToStaticMarkup(createElement(TriggerButton, {
+    mode: 'inherited',
+    botName: '研究助手',
+    capabilities: state({ mountedTotalCount: 2, mountedSkillCount: 2 }),
+    i18n: runtime('zh-CN'),
+  }));
+  assert.match(populatedInherited, /class="bot-profile bot-cap-trigger is-inherited"/);
+  assert.doesNotMatch(populatedInherited, /\bis-icon\b/);
+  assert.match(populatedInherited, /bot-cap-trigger-count">2</);
+
+  const emptyBot = renderToStaticMarkup(createElement(TriggerButton, {
+    mode: 'bot',
+    botName: '研究助手',
+    capabilities: state({ mountedTotalCount: 0 }),
+    i18n: runtime('zh-CN'),
+  }));
+  assert.match(emptyBot, /class="bot-profile bot-cap-trigger is-icon"/);
+
+  const css = readFileSync(new URL('./styles/bot-capabilities.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /\.bot-cap-trigger\.is-inherited\b/);
 });
 
 test('capabilities popover css keeps the frost sheet borderless at the footer and uses Overlay positioning', () => {

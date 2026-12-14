@@ -1053,6 +1053,7 @@ export function BotListShell({
                       </button>
                     ) : null}
                   </nav>
+                  <HostLeasePill i18n={i18n} names={botNames} onOpenTimeline={openBusTimeline} />
                   <BotCapabilitiesButton
                     mode="inherited"
                     botName={opened.profile.displayName}
@@ -1063,21 +1064,6 @@ export function BotListShell({
                       openBotSettingsDrawer('brain', undefined, { toggle: false });
                     }}
                   />
-                  <button
-                    ref={inspectorButtonRef}
-                    type="button"
-                    className={`bot-profile bot-inspector-toggle${inspectorOpen ? ' is-active' : ''}`}
-                    aria-expanded={inspectorOpen}
-                    aria-controls={inspectorOpen ? taskInspectorId : undefined}
-                    aria-label={isZh ? '任务详情' : 'Task details'}
-                    title={isZh ? '任务详情' : 'Task details'}
-                    onClick={toggleInspector}
-                  >
-                    <PeerIcon name="panelRight" size={15} />
-                    <span>{isZh ? '任务详情' : 'Details'}</span>
-                  </button>
-                  <HostLeasePill i18n={i18n} names={botNames} onOpenTimeline={openBusTimeline} />
-                  <BotResourceButton isZh={isZh} />
                 </>
               ) : (
                 <>
@@ -1104,20 +1090,35 @@ export function BotListShell({
                 </>
               )}
               <span className="bot-work-panel-header-slot" ref={setWorkPanelTarget} />
-              {!matterTarget && !activeTaskSessionId && (
+              {!matterTarget && (
                 <>
                   <BotResourceButton isZh={isZh} />
-                  <button
-                    ref={attachDrawerSettings}
-                    type="button"
-                    className={`bot-profile is-icon bot-drawer-settings-toggle${settingsOpen && detailsVisible ? ' is-active' : ''}`}
-                    aria-label={i18n.t('projectAgent.list.profile')}
-                    title={i18n.t('projectAgent.list.profile')}
-                    aria-expanded={settingsOpen && detailsVisible}
-                    onClick={(event) => openBotSettingsDrawer('general', event.currentTarget, { toggle: true })}
-                  >
-                    <PeerIcon name="settings" size={16} />
-                  </button>
+                  {activeTaskSessionId ? (
+                    <button
+                      ref={inspectorButtonRef}
+                      type="button"
+                      className={`bot-profile is-icon bot-inspector-toggle${inspectorOpen ? ' is-active' : ''}`}
+                      aria-expanded={inspectorOpen}
+                      aria-controls={inspectorOpen ? taskInspectorId : undefined}
+                      aria-label={isZh ? '任务详情' : 'Task details'}
+                      title={isZh ? '任务详情' : 'Task details'}
+                      onClick={toggleInspector}
+                    >
+                      <PeerIcon name="info" size={16} />
+                    </button>
+                  ) : (
+                    <button
+                      ref={attachDrawerSettings}
+                      type="button"
+                      className={`bot-profile is-icon bot-drawer-settings-toggle${settingsOpen && detailsVisible ? ' is-active' : ''}`}
+                      aria-label={i18n.t('projectAgent.list.profile')}
+                      title={i18n.t('projectAgent.list.profile')}
+                      aria-expanded={settingsOpen && detailsVisible}
+                      onClick={(event) => openBotSettingsDrawer('general', event.currentTarget, { toggle: true })}
+                    >
+                      <PeerIcon name="settings" size={16} />
+                    </button>
+                  )}
                 </>
               )}
             </header>

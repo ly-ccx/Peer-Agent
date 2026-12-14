@@ -37,14 +37,13 @@ export function MatterBreadcrumb({ workspaceId, botName, matter, run, session, i
     {run ? <>
       <span className="matter-chip matter-breadcrumb-model">{matterRunModel(session, isZh)}</span>
       {onEvidence ? <button ref={detailsButtonRef} type="button"
-        className={`bot-profile bot-inspector-toggle matter-breadcrumb-details${inspectorOpen ? ' is-active' : ''}`}
+        className={`bot-profile is-icon bot-inspector-toggle matter-breadcrumb-details${inspectorOpen ? ' is-active' : ''}`}
         aria-expanded={Boolean(inspectorOpen)}
         aria-controls={inspectorOpen ? inspectorId : undefined}
         aria-label={isZh ? '详情' : 'Details'}
         title={isZh ? '详情' : 'Details'}
         onClick={onEvidence}>
-        <PeerIcon name="panelRight" size={14} />
-        <span>{isZh ? '详情' : 'Details'}</span>
+        <PeerIcon name="info" size={16} />
       </button> : null}
     </> : <>
       <button type="button" className="matter-ghost" disabled={copy === 'pending'} onClick={() => void copyMarkdown()}>

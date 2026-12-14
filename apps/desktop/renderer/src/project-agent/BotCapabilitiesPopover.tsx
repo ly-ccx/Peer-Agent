@@ -236,7 +236,7 @@ export function BotCapabilitiesButton({
       <button
         ref={triggerRef}
         type="button"
-        className={`bot-profile bot-cap-trigger${count === 0 && !isInherited ? ' is-icon' : ''}${isInherited ? ' is-inherited' : ''}`}
+        className={`bot-profile bot-cap-trigger${count === 0 ? ' is-icon' : ''}${isInherited ? ' is-inherited' : ''}`}
         aria-label={triggerTitle}
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
