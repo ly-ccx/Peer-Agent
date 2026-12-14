@@ -384,7 +384,8 @@ pub(super) fn search_with_files<F: AsRef<[PathBuf]>>(
             } else {
                 std::borrow::Cow::Owned(locale.lower(line))
             };
-            if haystack.contains(&needle) {
+            if haystack.contains(&needle) && !crate::manifest::contains_high_confidence_secret(line)
+            {
                 if run.port.project_search {
                     let mut end = 8192.min(line.len());
                     while !line.is_char_boundary(end) {

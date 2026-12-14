@@ -1,3 +1,6 @@
+#[path = "project_agent_e2e/managed_matter.rs"]
+mod managed_matter;
+
 #[path = "project_agent_e2e/adr145.rs"]
 mod adr145;
 

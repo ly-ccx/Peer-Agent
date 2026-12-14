@@ -1,3 +1,4 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 import { silentElectronTest, handleElectronTestWindowReveal } from './electron-test-window.cjs';
 import { bindNativeFullscreen, nativeInsetChrome } from './native-window-chrome.mjs';
 import { bindBrowserSelectionFeedback } from './browser-selection-feedback.mjs';
@@ -23,7 +24,7 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
     canBack: r.view.webContents.navigationHistory.canGoBack(), canForward: r.view.webContents.navigationHistory.canGoForward(),
     failure: r.failure, sequence: r.sequence, copy: true });
   const publish = r => {
-    if (r.closed || !alive(r.view.webContents) || !alive(r.win.webContents)) return;
+    if (r.closed || !alive(r.view.webContents) || !isUiSenderReady(r.win.webContents)) return;
     r.sequence += 1; r.win.webContents.send('browser-window:state', snapshot(r));
     // Metadata cannot activate an instance that has since yielded to another tab/window.
     const current = getEntry(r.owner.conversationId);
@@ -89,7 +90,7 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
           return !r.closed && recipient && (!r.owner.workspaceId || recipient.workspaceId === r.owner.workspaceId) ? { sourceSender: r.sourceSender,
             recipient, conversationId: r.owner.conversationId, browserTabId: r.tabId, identity: r.identity } : null;
         }, prepare: prepareFeedback, popup: item => popupFeedback(r.win, item),
-        report: notice => { if (!r.closed && alive(win.webContents)) win.webContents.send('resource-feedback:notice', notice); } });
+        report: notice => { if (!r.closed && isUiSenderReady(win.webContents)) win.webContents.send('resource-feedback:notice', notice); } });
       wc.setWindowOpenHandler(() => ({ action: 'deny' }));
       const guard = (event, url) => { if (!normalizeBrowserWindowUrl(typeof url === 'string' ? url : event.url)) { event.preventDefault(); r.failure = 'unsupported_address'; publish(r); } };
       wc.on('will-navigate', guard); wc.on('will-redirect', guard);
@@ -98,7 +99,7 @@ export function createBrowserWindowController({ BrowserWindow, WebContentsView, 
       wc.on('did-start-loading', () => { r.failure = null; publish(r); });
       wc.on('did-fail-load', (_event, code, _desc, _url, isMainFrame) => { if (isMainFrame !== false && code !== -3) { r.failure = 'page_load_failed'; publish(r); } });
       wc.on('render-process-gone', () => { r.failure = 'page_crashed'; publish(r);
-        if (alive(win.webContents)) { r.sequence += 1; win.webContents.send('browser-window:state', { ...snapshot(r), failure: r.failure }); } });
+        if (isUiSenderReady(win.webContents)) { r.sequence += 1; win.webContents.send('browser-window:state', { ...snapshot(r), failure: r.failure }); } });
       wc.once('destroyed', () => { if (!r.closed) { r.retiring = true; cleanup(r); if (!win.isDestroyed()) win.destroy(); } });
       let timer, onClosed;
       try {

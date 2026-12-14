@@ -1019,7 +1019,6 @@
   max-width: 100%;
   /* 与输入热路径绘制隔离：textarea 重排时尽量不连带重绘缩略图层 */
   contain: layout paint;
-  content-visibility: auto;
   transform: translateZ(0);
   backface-visibility: hidden;
 }

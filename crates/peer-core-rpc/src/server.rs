@@ -341,16 +341,20 @@ impl PeerHub {
             "method": method,
             "params": params,
         });
-        if writers.len() == 1 {
-            return writers[0].send_value(&payload).await;
-        }
-        let encoded = encode_frame(&payload)?;
-        for writer in writers {
-            let _ = tokio::time::timeout(
+        let encoded = Arc::new(encode_frame(&payload)?);
+        let results = futures_util::future::join_all(writers.iter().map(|writer| {
+            tokio::time::timeout(
                 MULTI_CLIENT_NOTIFY_TIMEOUT,
                 writer.send_preencoded(encoded.clone()),
             )
-            .await;
+        }))
+        .await;
+        if results.len() == 1 {
+            return results
+                .into_iter()
+                .next()
+                .unwrap()
+                .map_err(|_| io::ErrorKind::TimedOut)?;
         }
         Ok(())
     }

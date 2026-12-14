@@ -32,6 +32,7 @@ mod skill;
 pub(crate) use skill::PREFIX as SKILL_PREFIX;
 pub use skill::{skill_id, wire_skill_name};
 mod tool_artifact;
+pub(crate) mod tool_security;
 mod web;
 pub use crate::effect_admission::EffectAdmission;
 pub(crate) use crate::recorder::group_absent;
@@ -494,6 +495,13 @@ impl ProviderRegistry {
         let tool = projection
             .lookup(alias)
             .ok_or(HostError("tool_not_projected"))?;
+        tool_security::check_target(
+            &tool.capability,
+            &args,
+            workspace,
+            home,
+            self.matter_reads.as_deref(),
+        )?;
         let provider = self
             .providers
             .get_mut(tool.provider)
@@ -569,13 +577,7 @@ pub(crate) fn canonical_matter_root(home: &Path, matter_id: &str) -> Option<Path
     }
     let home = std::fs::canonicalize(home).ok()?;
     let root = home.join("project-runtime").join("matters").join(matter_id);
-    let root = std::fs::canonicalize(&root).ok()?;
-    let parent = root.parent()?;
-    if parent.file_name() == Some(std::ffi::OsStr::new("matters")) && root.starts_with(&home) {
-        Some(root)
-    } else {
-        None
-    }
+    (std::fs::canonicalize(&root).ok()? == root && root.is_dir()).then_some(root)
 }
 
 pub(super) fn resolve(workspace: &Path, input: &str) -> Result<PathBuf, HostError> {

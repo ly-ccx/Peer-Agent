@@ -672,3 +672,65 @@ fn public_ordinary_mcp_reuses_one_native_connection_and_drains_it_after_two_know
         Err(rustix::io::Errno::SRCH)
     );
 }
+
+#[test]
+fn ordinary_and_plan_file_preflight_match() {
+    for (name, denial) in [
+        ("task-123456789012345.rs", None),
+        ("spec.md", None),
+        ("secret-content.txt", Some("REDACTED_API_KEY")),
+        (".env", Some("protected_tool_target_denied")),
+        (
+            "sk-proj-01234567890123456789",
+            Some("protected_payload_denied"),
+        ),
+    ] {
+        for plan in [false, true] {
+            let mut replies = vec![reply_tool("read_file", json!({"path":name}))];
+            let secret_content = name == "secret-content.txt";
+            let content = if secret_content {
+                "sk-proj-00000000000000000000"
+            } else {
+                "file-proof"
+            };
+            if denial.is_none() || !plan || secret_content {
+                replies.push(reply_text("Done."));
+            }
+            let server = Server::new(replies);
+            let run = if plan {
+                let f = Fixture::new(&server);
+                std::fs::write(f.root.path().join("workspace").join(name), content).unwrap();
+                f.run()
+            } else {
+                let f = Ordinary::new();
+                std::fs::write(f.workspace().join(name), content).unwrap();
+                f.run(
+                    Some(&server),
+                    &[
+                        "--output-format",
+                        "json",
+                        "--tools",
+                        "file",
+                        "--access",
+                        "full",
+                        "Read",
+                    ],
+                    None,
+                )
+            };
+            let requests = server.requests.lock().unwrap();
+            let trace = format!(
+                "{} {} {:?}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr),
+                requests.last().unwrap()["messages"]
+            );
+            if let Some(code) = denial {
+                assert!(trace.contains(code), "{name} plan={plan}: {trace}");
+                assert!(!trace.contains(content));
+            } else {
+                assert!(trace.contains("file-proof"), "{name} plan={plan}: {trace}");
+            }
+        }
+    }
+}

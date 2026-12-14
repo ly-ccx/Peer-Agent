@@ -1,3 +1,4 @@
+import { isUiSenderReady } from './main-window-recovery.mjs';
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -236,7 +237,7 @@ export function createEmbeddedBrowserHost({
               isCurrent,
             }),
           notice: (phase) => {
-            if (current(r)) {
+            if (current(r) && isUiSenderReady(source.sender)) {
               source.sender.send('resource-feedback:notice', {
                 webContentsId: wc.id,
                 conversationId: lease.conversation,

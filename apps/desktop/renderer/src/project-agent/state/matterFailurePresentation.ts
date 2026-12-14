@@ -9,6 +9,10 @@ export const matterFailureReasonKeys = {
   model_stream_interrupted: 'projectAgent.matterFailure.model_stream_interrupted',
   model_http_rejected: 'projectAgent.matterFailure.model_http_rejected',
   BACKGROUND_VERSION_CHANGED: 'projectAgent.matterFailure.BACKGROUND_VERSION_CHANGED',
+  execution_stalled: 'projectAgent.matterFailure.execution_stalled',
+  runtime_protocol_timeout: 'projectAgent.matterFailure.runtime_protocol_timeout',
+  timeout: 'projectAgent.matterFailure.runtime_protocol_timeout',
+  protected_tool_target_denied: 'projectAgent.matterFailure.permission_denied',
   permission_denied: 'projectAgent.matterFailure.permission_denied',
   git_path_not_found: 'projectAgent.matterFailure.git_path_not_found',
   verifier_timeout: 'projectAgent.matterFailure.verifier_timeout',
@@ -59,6 +63,7 @@ export function matterFailureCopy(
   i18n: I18nRuntime,
   fact?: MatterRunFailure & { hostStatus?: string; state?: string },
   status?: string,
+  surface: 'detail' | 'receipt' = 'detail',
 ): { title: string; reason: string } {
   const signal = fact?.hostStatus ?? status;
   const stage = fact?.failureStage;
@@ -77,7 +82,8 @@ export function matterFailureCopy(
   const reasonCode = deliveryCode ?? checkoutCode ?? code;
   const displayedCode = deliveryCode ?? code ?? checkoutCode;
   const key = reasonCode && Object.hasOwn(matterFailureReasonKeys, reasonCode)
-    ? matterFailureReasonKeys[reasonCode as keyof typeof matterFailureReasonKeys] : fallback;
+    ? matterFailureReasonKeys[reasonCode as keyof typeof matterFailureReasonKeys]
+    : surface === 'receipt' && classified === 'failed' ? 'projectAgent.matterFailure.receiptDescription' : fallback;
   const denial = fact?.workerDenial;
   const tool = denial?.deniedTool === 'file_read' || denial?.deniedTool === 'search'
     ? 'workerToolRead'
@@ -90,7 +96,7 @@ export function matterFailureCopy(
     : i18n.t(key);
   return {
     title: i18n.t(title),
-    reason: displayedCode ? i18n.t('projectAgent.matterFailure.withCode', { reason, code: displayedCode }) : reason,
+    reason: surface === 'detail' && displayedCode ? i18n.t('projectAgent.matterFailure.withCode', { reason, code: displayedCode }) : reason,
   };
 }
 

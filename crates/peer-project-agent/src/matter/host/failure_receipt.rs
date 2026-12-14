@@ -24,6 +24,74 @@ fn safe_code(value: &Value) -> Option<&str> {
 }
 
 impl MatterService {
+    // Keep the wake and its settlement in the Matter thread. Only a parent
+    // that already received this exact episode's card can see the reply.
+    pub(crate) fn publish_failure_reply(
+        &self,
+        scope: &str,
+        parent: &str,
+        thread: &str,
+        events: &[Value],
+        reply_id: &str,
+    ) -> Result<()> {
+        let store = ConversationStore::new(&self.home);
+        if events.is_empty() || !reply_id.starts_with("reply-") {
+            return Ok(());
+        }
+        let read = |id: &str, msg: &str| {
+            store
+                .read_committed_message(id, msg)
+                .map(|s| s.history.messages.into_iter().next())
+                .map_err(|_| MatterStoreError::Unavailable)
+        };
+        for event in events {
+            let payload = &event["payload"];
+            if event["kind"] != "session_ended"
+                || payload["status"] != "failed"
+                || event["targetConversationId"] != thread
+                || !event["matterOutboxId"].is_number()
+            {
+                return Ok(());
+            }
+            let key = crate::sha256_json(&json!([
+                scope,
+                thread,
+                event["sessionId"],
+                payload["followUpEpoch"].as_u64().unwrap_or(0)
+            ]));
+            let Some(card) = read(parent, &format!("matter-run-failure-{key}"))? else {
+                return Ok(());
+            };
+            if card["card"] != "matter_run_failure" || card["cards"][0]["matterId"] != thread {
+                return Ok(());
+            }
+        }
+        let Some(reply) = read(thread, reply_id)? else {
+            return Ok(());
+        };
+        let Some(at) = reply["createdAt"].as_str() else {
+            return Ok(());
+        };
+        if reply["role"] != "assistant"
+            || reply["kind"] != "agent_reply"
+            || !reply["content"].is_string()
+        {
+            return Ok(());
+        }
+        let id = crate::sha256_json(&json!([thread, reply_id]));
+        let message = json!({
+            "id": format!("matter-failure-reply-{id}"),
+            "role": "assistant",
+            "kind": "agent_reply",
+            "content": reply["content"],
+            "createdAt": at,
+        });
+        store
+            .append_message_idempotent(parent, &message, at, None)
+            .map_err(|_| MatterStoreError::Unavailable)?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::matter) fn enqueue_run_failure_receipt(
         &self,

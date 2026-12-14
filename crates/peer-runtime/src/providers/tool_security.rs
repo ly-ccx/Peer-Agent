@@ -1,5 +1,6 @@
 //! Non-overridable restrictions apply before preparation (which can inspect
 //! the target), and before any approval or session grant can take effect.
+use super::HostError;
 use crate::harness::permissions::{command_accesses_protected_resource, protected_runtime_path};
 use peer_store::memory_markdown::redact_credential_text;
 use serde_json::{Value, json};
@@ -44,12 +45,127 @@ fn mask_workspace(command: &str, root: &Path) -> Option<String> {
     Some(masked)
 }
 
-pub(super) fn denial(capability: &str, args: &Value, workspace: &Path) -> Option<&'static str> {
+pub(crate) fn hard_denial(code: &str) -> bool {
+    matches!(
+        code,
+        "protected_tool_target_denied" | "protected_payload_denied" | "protected_command_denied"
+    )
+}
+
+pub(super) fn check_target(
+    capability: &str,
+    args: &Value,
+    workspace: &Path,
+    home: &Path,
+    matter: Option<&Path>,
+) -> Result<(), HostError> {
+    if !capability.starts_with("local.file.") && capability != "local.shell.exec" {
+        return Ok(());
+    }
+    let denied = HostError("protected_tool_target_denied");
+    let raw = Path::new(
+        args["path"]
+            .as_str()
+            .or_else(|| args["cwd"].as_str())
+            .unwrap_or(".")
+            .trim(),
+    );
+    if let Some(root) = matter {
+        if capability == "local.file.read"
+            && raw.is_absolute()
+            && super::file::mounted_read(root, raw).is_some()
+        {
+            return Ok(());
+        }
+        if matches!(capability, "local.file.edit" | "local.file.write")
+            && raw
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .eq_ignore_ascii_case("spec.md")
+        {
+            return Err(denied);
+        }
+    }
+    if let Some(code) = denial(capability, args, workspace) {
+        return Err(HostError(code));
+    }
+    // A custom data home may have no .peer-agent component.
+    if let (Ok(home), Ok(work)) = (home.canonicalize(), workspace.canonicalize()) {
+        let managed = home.join("projects/managed");
+        if work.starts_with(&managed) && work.parent() != Some(&managed) {
+            return Err(denied);
+        }
+        let managed_self = work.parent() == Some(&managed);
+        let joined = work.join(raw);
+        let real = super::write_scope::resolve_prefix(&joined, true);
+        if managed_self
+            && (raw.components().any(|c| c == Component::ParentDir)
+                || real.as_ref().is_none_or(|path| !path.starts_with(&work)))
+        {
+            return Err(denied);
+        }
+        if let Some(path) = &real {
+            // Custom data homes can also contain separately authorized user
+            // paths and saved tool results. Protect the host-owned namespaces.
+            if let Ok(relative) = path.strip_prefix(&home) {
+                let first = relative
+                    .components()
+                    .next()
+                    .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase());
+                if matches!(
+                    first.as_deref(),
+                    Some(
+                        "project-runtime"
+                            | "global-bot-bootstrap.json"
+                            | "settings.json"
+                            | "llm-providers.json"
+                            | "credentials.vault.json"
+                    )
+                ) || (first.as_deref() == Some("projects")
+                    && !(managed_self && path.starts_with(&work)))
+                {
+                    return Err(denied);
+                }
+            }
+            if matter.is_some()
+                && matches!(capability, "local.file.write" | "local.file.edit")
+                && path
+                    .strip_prefix(&work)
+                    .is_ok_and(|p| p.to_string_lossy().eq_ignore_ascii_case("spec.md"))
+            {
+                return Err(denied);
+            }
+        }
+        if managed_self && let Some(command) = args["command"].as_str() {
+            // Check literal operands relative to the requested working directory.
+            // The scoped command parser and OS sandbox still govern execution.
+            let cwd = real.as_deref().ok_or(denied)?;
+            for word in command
+                .split(|c: char| c.is_whitespace() || "'\";|&<>=()".contains(c))
+                .filter(|part| !part.is_empty())
+            {
+                let operand = Path::new(word);
+                if operand.components().any(|c| c == Component::ParentDir) {
+                    return Err(denied);
+                }
+                if let Some(target) = super::write_scope::resolve_prefix(&cwd.join(operand), true)
+                    && ((target.starts_with(&home) && !target.starts_with(&work))
+                        || target.strip_prefix(&work).is_ok_and(protected_runtime_path))
+                {
+                    return Err(denied);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn denial(capability: &str, args: &Value, workspace: &Path) -> Option<&'static str> {
     let payload = match capability {
         "local.file.write" => args["content"].as_str(),
         "local.file.edit" => args["new_string"].as_str(),
-        "local.file.read" => args["path"].as_str(),
-        "local.file.search" | "local.file.list" | "local.shell.exec" => None,
+        "local.file.read" | "local.file.search" | "local.file.list" | "local.shell.exec" => None,
         _ => return None,
     };
     let canonical = std::fs::canonicalize(workspace).ok();
@@ -84,13 +200,16 @@ pub(super) fn denial(capability: &str, args: &Value, workspace: &Path) -> Option
         if protected_runtime_path(target) {
             return Some("protected_tool_target_denied");
         }
+        if crate::manifest::contains_high_confidence_secret(&target.to_string_lossy()) {
+            return Some("protected_payload_denied");
+        }
     }
     payload
         .is_some_and(crate::manifest::contains_high_confidence_secret)
         .then_some("protected_payload_denied")
 }
 
-pub(super) fn target(args: &Value, workspace: &Path) -> String {
+pub(crate) fn target(args: &Value, workspace: &Path) -> String {
     let protected = args["command"].as_str().and_then(|line| {
         line.split_whitespace()
             .map(|part| part.trim_matches(['\'', '"', ';']))
@@ -126,19 +245,10 @@ pub(super) fn target(args: &Value, workspace: &Path) -> String {
     redact_credential_text(display).chars().take(256).collect()
 }
 
-pub(super) fn diagnose(result: &mut Value, name: &str, args: &Value, workspace: &Path) {
+pub(crate) fn diagnose(result: &mut Value, name: &str, args: &Value, workspace: &Path) {
     let target = args["target"]
         .as_str()
-        .filter(|_| {
-            matches!(
-                result["error"]["code"].as_str(),
-                Some(
-                    "protected_command_denied"
-                        | "protected_tool_target_denied"
-                        | "protected_payload_denied"
-                )
-            )
-        })
+        .filter(|_| result["error"]["code"].as_str().is_some_and(hard_denial))
         .map(str::to_owned)
         .unwrap_or_else(|| target(args, workspace));
     for key in ["error", "output"] {
@@ -149,7 +259,7 @@ pub(super) fn diagnose(result: &mut Value, name: &str, args: &Value, workspace: 
     }
 }
 
-pub(super) fn redact(value: &mut Value) {
+pub(crate) fn redact(value: &mut Value) {
     match value {
         Value::String(text) => *text = redact_credential_text(text),
         Value::Array(items) => items.iter_mut().for_each(redact),

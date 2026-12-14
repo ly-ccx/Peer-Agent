@@ -1,0 +1,207 @@
+use super::{ProjectAgentActivity, RpcPeer};
+use peer_runtime::CancellationToken;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+type Key = (String, String, String);
+type Event = (ProjectAgentActivity, String);
+const MAX_KEYS: usize = 128;
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct Mailbox {
+    display: VecDeque<(Key, usize, Event)>,
+    reliable: VecDeque<Event>,
+    revisions: HashMap<Key, (u64, bool, u64, String)>,
+    sequence: u64,
+    bytes: usize,
+    dropped: u64,
+}
+
+fn weight(v: &serde_json::Value) -> usize {
+    use serde_json::Value::*;
+    64 + match v {
+        String(s) => s.capacity(),
+        Array(a) => a.iter().map(weight).sum(),
+        Object(o) => o.iter().map(|(k, v)| 64 + k.capacity() + weight(v)).sum(),
+        _ => 0,
+    }
+}
+
+impl Mailbox {
+    fn push(&mut self, act: ProjectAgentActivity, status: String, bytes: usize) -> bool {
+        let key = (
+            act.workspace_id.clone(),
+            act.conversation_id.clone(),
+            act.turn_id.clone(),
+        );
+        let terminal = act.finished_at.is_some()
+            || matches!(
+                act.phase.as_str(),
+                "done" | "error" | "stopped" | "disposed" | "cancelled" | "canceled"
+            );
+        // A phase edge (e.g. responding before a permission prompt) is observable even
+        // when both callbacks run synchronously in one turn of the executor.
+        let immediate = terminal
+            || self
+                .revisions
+                .get(&key)
+                .is_some_and(|entry| entry.3 != act.phase)
+            || matches!(
+                act.phase.as_str(),
+                "awaiting_permission" | "settling" | "idle"
+            );
+        if self
+            .revisions
+            .get(&key)
+            .is_some_and(|&(rev, ended, _, _)| rev >= act.revision || (ended && !terminal))
+        {
+            return false;
+        }
+        self.sequence += 1;
+        self.revisions.insert(
+            key.clone(),
+            (act.revision, terminal, self.sequence, act.phase.clone()),
+        );
+        if self.revisions.len() > MAX_KEYS * 4 {
+            self.revisions
+                .retain(|_, (_, _, seq, _)| self.sequence - *seq < (MAX_KEYS * 2) as u64);
+        }
+        let idle = self.display.is_empty();
+        if let Some(i) = self.display.iter().position(|(k, _, _)| k == &key) {
+            self.bytes -= self.display.remove(i).unwrap().1;
+        }
+        if immediate {
+            self.reliable.push_back((act, status));
+        } else if bytes > MAX_BYTES {
+            self.dropped += 1;
+        } else {
+            while self.display.len() >= MAX_KEYS || self.bytes + bytes > MAX_BYTES {
+                self.bytes -= self.display.pop_front().unwrap().1;
+                self.dropped += 1;
+            }
+            self.bytes += bytes;
+            self.display.push_back((key, bytes, (act, status)));
+        }
+        immediate || idle
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Forwarder {
+    pending: Arc<Mutex<Mailbox>>,
+    wake: mpsc::Sender<()>,
+}
+
+impl Forwarder {
+    pub(super) fn new() -> (Self, mpsc::Receiver<()>) {
+        let (wake, rx) = mpsc::channel(1);
+        (
+            Self {
+                pending: Default::default(),
+                wake,
+            },
+            rx,
+        )
+    }
+    pub(super) fn submit(&self, act: ProjectAgentActivity, status: String) {
+        // Account nested JSON outside the lock. Trace metadata is uncommon but can be large.
+        let bytes = 1024
+            + act.reply_text.capacity()
+            + act.segments.iter().map(weight).sum::<usize>()
+            + act
+                .reply_to
+                .iter()
+                .map(|s| s.capacity() + 32)
+                .sum::<usize>()
+            + 2 * (act.workspace_id.len() + act.conversation_id.len() + act.turn_id.len())
+            + act
+                .model_spans
+                .iter()
+                .map(|span| 128 + span.text.as_ref().map_or(0, String::capacity))
+                .sum::<usize>()
+            + act.prior_work_trace.as_ref().map_or(0, |trace| {
+                trace.started_at.len() + trace.previous_turn_id.as_ref().map_or(0, String::capacity)
+            })
+            + act.work_id.as_ref().map_or(0, String::capacity)
+            + act.phase.len()
+            + status.len();
+        if self.pending.lock().unwrap().push(act, status, bytes) {
+            let _ = self.wake.try_send(());
+        }
+    }
+    pub(super) async fn run(
+        self,
+        mut rx: mpsc::Receiver<()>,
+        peer: RpcPeer,
+        cancel: CancellationToken,
+    ) {
+        let mut deadline = tokio::time::Instant::now();
+        loop {
+            let has_display = !self.pending.lock().unwrap().display.is_empty();
+            let mut count = tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = rx.recv() => 0,
+                _ = tokio::time::sleep_until(deadline), if has_display => {
+                    deadline = tokio::time::Instant::now()+Duration::from_millis(32);
+                    self.pending.lock().unwrap().display.len()
+                }
+            };
+            loop {
+                let next = {
+                    let mut q = self.pending.lock().unwrap();
+                    q.reliable.pop_front().or_else(|| {
+                        if count == 0 {
+                            return None;
+                        }
+                        count -= 1;
+                        let (_, size, event) = q.display.pop_front()?;
+                        q.bytes -= size;
+                        Some(event)
+                    })
+                };
+                let Some((act, status)) = next else { break };
+                let params = serde_json::json!({
+                    "workspaceId":act.workspace_id,
+                    "activity":act,
+                    "status":status,
+                });
+                let _ = peer.notify("project.bot.activity", params).await;
+                if cancel.is_cancelled() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coalesces_before_wake_and_fences_terminal_revisions() {
+    let (tx, rx) = Forwarder::new();
+    let emit = |id: u64, revision: u64, phase: &str| {
+        let event = serde_json::json!({
+            "workspaceId":"ws","conversationId":id.to_string(),"turnId":"t","revision":revision,"phase":phase,
+            "startedAt":"","replyTo":[],"replyText":"x".repeat(65536)
+        });
+        tx.submit(serde_json::from_value(event).unwrap(), "thinking".into());
+    };
+    for i in 0..2000 {
+        emit(i / 4, i, "thinking");
+    }
+    for (i, phase) in ["awaiting_permission", "error", "disposed"]
+        .iter()
+        .enumerate()
+    {
+        emit(499, 2000 + i as u64, phase);
+    }
+    emit(499, 1999, "thinking");
+    let q = tx.pending.lock().unwrap();
+    assert!(q.bytes <= MAX_BYTES && q.display.len() <= MAX_KEYS && q.dropped > 0);
+    assert!(q.display.iter().all(|(k, _, _)| k.1 != "499"));
+    assert_eq!(rx.len(), 1);
+    assert_eq!(q.reliable.len(), 3);
+}

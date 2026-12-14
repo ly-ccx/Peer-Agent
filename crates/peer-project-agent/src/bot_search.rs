@@ -366,6 +366,17 @@ impl BotSearch {
         messages_only: bool,
     ) -> (Vec<BotListItem>, Vec<ConversationSearchHit>) {
         let data_home = &self.data_home;
+        if messages_only && let Some(workspace) = workspace_id {
+            let parts = self
+                .directory
+                .messages(&BotDirectory::new(data_home), workspace);
+            return (
+                vec![],
+                self.index
+                    .search_kinds(parts, query, workspace_id, Some(&["message"]), limit)
+                    .unwrap_or_default(),
+            );
+        }
         let sessions = SessionSupervisor::new(data_home, None).list_all_bot_sessions();
         let mut parts = Vec::new();
         let rows = self.directory.collect(
@@ -550,6 +561,22 @@ mod tests {
         ];
         rows.extend((0..20).map(|i| message(&format!("m-{i}"), "ordinary words")));
         write_rows(&chat, &rows);
+        let mut scoped = BotSearch::new(home);
+        let expected = BotSearch::new(home)
+            .search_domain("needle", None, 50, true)
+            .1;
+        for _ in 0..8 {
+            let hits = scoped.search_domain("needle", Some(WS), 50, true).1;
+            assert_eq!(json!(hits), json!(expected));
+        }
+        assert_eq!(scoped.index.rebuilds, 1);
+        assert_eq!(scoped.directory.history_reads, [WS]);
+        assert!(
+            scoped
+                .search_domain("needle", Some("quiet"), 50, true)
+                .1
+                .is_empty()
+        );
         let goal = home.join("goal-plans/plan-a.json");
         let goal_index = home.join("goal-plans/index.jsonl");
         write_rows(
@@ -609,6 +636,13 @@ mod tests {
             Some("a")
         );
         assert_eq!(search.index.last_delta, (0, 1));
+        assert_eq!(
+            scoped
+                .search_domain("Patch word", Some(WS), 50, true)
+                .1
+                .len(),
+            1
+        );
 
         let mut body = fs::OpenOptions::new().append(true).open(&chat).unwrap();
         writeln!(body, "{}", message("added", "brand new row")).unwrap();
@@ -645,6 +679,12 @@ mod tests {
         assert_eq!(search.index.last_delta, (0, 1));
         assert_eq!(search.search("weekly report", None, 50).1.len(), 1);
         fs::remove_dir_all(home.join("projects").join(WS)).unwrap();
+        assert!(
+            scoped
+                .search_domain("Patch word", Some(WS), 50, true)
+                .1
+                .is_empty()
+        );
         assert!(search.search("weekly report", None, 50).1.is_empty());
         assert!(search.search("MULTI word", None, 50).1.is_empty());
         assert_eq!(search.search("", None, 50).0.len(), 1);
