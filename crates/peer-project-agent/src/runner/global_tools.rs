@@ -1713,11 +1713,6 @@ mod tests {
                 assert_eq!(list.result["status"], "success");
                 assert_eq!(list.result["output"]["items"], json!([]));
             }
-            let expected_path = if index == 4 {
-                managed_root.join("Native reports")
-            } else {
-                path.clone()
-            };
             let args = if index == 4 {
                 json!({"mode":"managed","displayName":"Native reports"})
             } else {
@@ -1737,10 +1732,6 @@ mod tests {
             native.finish().await.unwrap();
             let prompts = prompts.lock().unwrap();
             assert_eq!(prompts.len(), if index == 0 { 2 } else { 1 });
-            assert_eq!(
-                prompts.last().unwrap()["scopes"][0]["path"],
-                expected_path.to_string_lossy().as_ref()
-            );
             assert_eq!(prompts.last().unwrap()["approval"]["planId"], Value::Null);
             assert_eq!(
                 prompts.last().unwrap()["approval"]["sessionId"],
@@ -1751,10 +1742,35 @@ mod tests {
                 assert_eq!(receipt.result["output"]["ok"], true, "{:?}", receipt.result);
                 let workspace = receipt.result["output"]["workspaceId"].as_str().unwrap();
                 assert!(is_uuid_v4(workspace));
+                let expected_path = if index == 4 {
+                    managed_root.join(format!("bot-{}", &workspace[..8]))
+                } else {
+                    path.clone()
+                };
+                assert_eq!(
+                    prompts.last().unwrap()["scopes"][0]["path"],
+                    expected_path.to_string_lossy().as_ref()
+                );
+                assert_eq!(
+                    prompts.last().unwrap()["scopes"][0]["displayName"],
+                    if index == 4 {
+                        "Native reports"
+                    } else {
+                        "Reviewed"
+                    }
+                );
                 assert_eq!(count, index - 1);
                 assert_eq!(
                     receipt.result["output"]["path"],
                     expected_path.to_string_lossy().as_ref()
+                );
+                assert_eq!(
+                    receipt.result["output"]["displayName"],
+                    if index == 4 {
+                        "Native reports"
+                    } else {
+                        "Reviewed"
+                    }
                 );
                 assert!(expected_path.is_dir());
                 assert!(prompts.last().unwrap()["scopes"][0]["avatar"].is_object());
@@ -1774,6 +1790,10 @@ mod tests {
                     "ALREADY_BOUND"
                 );
             } else {
+                assert_eq!(
+                    prompts.last().unwrap()["scopes"][0]["path"],
+                    path.to_string_lossy().as_ref()
+                );
                 assert_eq!(count, 1);
                 assert_ne!(receipt.result["status"], "success");
             }

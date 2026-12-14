@@ -393,7 +393,9 @@ impl NativeProjectHost {
                 &lock,
                 sandbox.to_str().ok_or_else(identity_conflict)?,
                 None,
-                Some(&record.workspace_id),
+                Some(crate::registry::PreallocatedWorkspaceId::Global(
+                    &record.workspace_id,
+                )),
             )?,
         };
         #[cfg(test)]
@@ -763,7 +765,14 @@ mod tests {
         let entry = {
             let lock = host.registry().lock().unwrap();
             host.registry()
-                .register_locked(&lock, sandbox.to_str().unwrap(), None, Some(&workspace_id))
+                .register_locked(
+                    &lock,
+                    sandbox.to_str().unwrap(),
+                    None,
+                    Some(crate::registry::PreallocatedWorkspaceId::Global(
+                        &workspace_id,
+                    )),
+                )
                 .unwrap()
         };
         let (existing, _) = host

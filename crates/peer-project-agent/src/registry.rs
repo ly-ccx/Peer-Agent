@@ -46,6 +46,12 @@ impl RegistryDocument {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreallocatedWorkspaceId<'a> {
+    Global(&'a str),
+    Managed(&'a str),
+}
+
 pub struct ProjectRegistry {
     file_path: PathBuf,
 }
@@ -270,18 +276,26 @@ impl ProjectRegistry {
         self.register_locked(&lock, folder, remote_alias, None)
     }
 
-    // A preallocated ID belongs to the durable global bootstrap transaction.
+    // Preallocated IDs distinguish the global bootstrap transaction (which owns the
+    // protected global sandbox path) from managed bots (which still obey all path
+    // and global-bot protections and must never collide with an existing workspace).
     pub(crate) fn register_locked(
         &self,
         lock: &DirectoryLock,
         folder: &str,
         remote_alias: Option<&str>,
-        global_id: Option<&str>,
+        preallocated: Option<PreallocatedWorkspaceId<'_>>,
     ) -> Result<ProjectRegistryEntry, ProjectError> {
         lock.check_owned()?;
         let norm = normalize_path(folder).ok_or_else(|| ProjectError::code("INVALID_PATH"))?;
-        if global_id.is_none() {
+        let is_global = matches!(preallocated, Some(PreallocatedWorkspaceId::Global(_)));
+        if !is_global {
             self.check_project_path(Path::new(&norm))?;
+        }
+        if let Some(PreallocatedWorkspaceId::Managed(id)) = preallocated
+            && !is_uuid_v4(id)
+        {
+            return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
         if let Some(alias) = remote_alias
             && !is_valid_workspace_id(alias)
@@ -296,7 +310,7 @@ impl ProjectRegistry {
             .iter_mut()
             .find(|e| e.path == norm || e.real_path == real)
         {
-            if global_id.is_none()
+            if !is_global
                 && let Some(home) = self.data_home()
                 && BotProfileStore::new(home)
                     .read_strict(&entry.workspace_id)?
@@ -304,8 +318,14 @@ impl ProjectRegistry {
             {
                 return Err(ProjectError::code(crate::BUILTIN_GLOBAL_BOT_PROTECTED));
             }
-            if global_id.is_some_and(|id| id != entry.workspace_id) {
-                return Err(ProjectError::code("GLOBAL_BOT_IDENTITY_CONFLICT"));
+            match preallocated {
+                Some(PreallocatedWorkspaceId::Global(id)) if id != entry.workspace_id => {
+                    return Err(ProjectError::code("GLOBAL_BOT_IDENTITY_CONFLICT"));
+                }
+                Some(PreallocatedWorkspaceId::Managed(_)) => {
+                    return Err(ProjectError::code("WORKSPACE_ID_CONFLICT"));
+                }
+                _ => {}
             }
             if entry.path != norm {
                 if !entry.previous_paths.contains(&entry.path) {
@@ -327,14 +347,19 @@ impl ProjectRegistry {
             }
             return Ok(out);
         }
-        let workspace_id =
-            global_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+        let (workspace_id, conflict_code) = match preallocated {
+            Some(PreallocatedWorkspaceId::Global(id)) => {
+                (id.to_owned(), "GLOBAL_BOT_IDENTITY_CONFLICT")
+            }
+            Some(PreallocatedWorkspaceId::Managed(id)) => (id.to_owned(), "WORKSPACE_ID_CONFLICT"),
+            None => (uuid::Uuid::new_v4().to_string(), "WORKSPACE_ID_CONFLICT"),
+        };
         if doc
             .projects
             .iter()
             .any(|entry| entry.workspace_id == workspace_id)
         {
-            return Err(ProjectError::code("GLOBAL_BOT_IDENTITY_CONFLICT"));
+            return Err(ProjectError::code(conflict_code));
         }
         let entry = ProjectRegistryEntry {
             workspace_id,
@@ -493,5 +518,121 @@ mod tests {
             reg.get(&entry_b.workspace_id).unwrap().unwrap().path,
             entry_b.path
         );
+    }
+
+    #[test]
+    fn register_locked_managed_enforces_path_global_and_id_protections() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let reg = ProjectRegistry::new(&home);
+        let valid_id = uuid::Uuid::new_v4().to_string();
+
+        // 1. Managed preallocated ID still enforces check_project_path (no global_id exemption).
+        let global_sandbox = home.join("global-workspace");
+        fs::create_dir_all(&global_sandbox).unwrap();
+        {
+            let lock = reg.lock().unwrap();
+            let err = reg
+                .register_locked(
+                    &lock,
+                    global_sandbox.to_str().unwrap(),
+                    None,
+                    Some(PreallocatedWorkspaceId::Managed(&valid_id)),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, "PROTECTED_PATH");
+        }
+
+        // 2. Managed preallocated ID rejects non-UUIDv4 identifiers.
+        let ws_a = home.join("bots/bot-a");
+        fs::create_dir_all(&ws_a).unwrap();
+        {
+            let lock = reg.lock().unwrap();
+            let err = reg
+                .register_locked(
+                    &lock,
+                    ws_a.to_str().unwrap(),
+                    None,
+                    Some(PreallocatedWorkspaceId::Managed("not-a-uuid")),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, "INVALID_WORKSPACE");
+        }
+
+        // 3. Managed preallocated ID writes exact workspace_id on fresh path and rejects ID/path conflicts.
+        let registered = {
+            let lock = reg.lock().unwrap();
+            reg.register_locked(
+                &lock,
+                ws_a.to_str().unwrap(),
+                None,
+                Some(PreallocatedWorkspaceId::Managed(&valid_id)),
+            )
+            .unwrap()
+        };
+        assert_eq!(registered.workspace_id, valid_id);
+
+        let ws_b = home.join("bots/bot-b");
+        fs::create_dir_all(&ws_b).unwrap();
+        {
+            let lock = reg.lock().unwrap();
+            let dup_id = reg
+                .register_locked(
+                    &lock,
+                    ws_b.to_str().unwrap(),
+                    None,
+                    Some(PreallocatedWorkspaceId::Managed(&valid_id)),
+                )
+                .unwrap_err();
+            assert_eq!(dup_id.code, "WORKSPACE_ID_CONFLICT");
+
+            let another_id = uuid::Uuid::new_v4().to_string();
+            let dup_path = reg
+                .register_locked(
+                    &lock,
+                    ws_a.to_str().unwrap(),
+                    None,
+                    Some(PreallocatedWorkspaceId::Managed(&another_id)),
+                )
+                .unwrap_err();
+            assert_eq!(dup_path.code, "WORKSPACE_ID_CONFLICT");
+        }
+
+        // 4. Managed preallocated ID enforces BUILTIN_GLOBAL_BOT_PROTECTED when path belongs to a global bot.
+        let fake_global_ws = home.join("custom-global");
+        fs::create_dir_all(&fake_global_ws).unwrap();
+        let global_id = uuid::Uuid::new_v4().to_string();
+        {
+            let lock = reg.lock().unwrap();
+            reg.register_locked(
+                &lock,
+                fake_global_ws.to_str().unwrap(),
+                None,
+                Some(PreallocatedWorkspaceId::Global(&global_id)),
+            )
+            .unwrap();
+        }
+        BotProfileStore::new(&home)
+            .bootstrap_global(&crate::CreateBotProfile {
+                workspace_id: &global_id,
+                display_name: "Peer",
+                managed: true,
+                agent_conversation_id: "global-conv",
+                avatar_salt: "",
+            })
+            .unwrap();
+        {
+            let lock = reg.lock().unwrap();
+            let fresh_id = uuid::Uuid::new_v4().to_string();
+            let err = reg
+                .register_locked(
+                    &lock,
+                    fake_global_ws.to_str().unwrap(),
+                    None,
+                    Some(PreallocatedWorkspaceId::Managed(&fresh_id)),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, crate::BUILTIN_GLOBAL_BOT_PROTECTED);
+        }
     }
 }

@@ -103,21 +103,18 @@ pub fn generate_avatar(key: &str) -> BotAvatar {
     }
 }
 
-/// Strip control characters, bidi controls, and path separators; cap at 40 Unicode scalars.
+/// Strip control characters and zero-width/bidi controls; trim and cap at 40 Unicode scalars.
 pub fn clean_display_name(value: &str) -> String {
     let stripped: String = value
         .chars()
         .filter(|&c| {
             let code = c as u32;
             !((code <= 0x1f || code == 0x7f)
-                || c == '/'
-                || c == '\\'
                 || (0x200b..=0x200f).contains(&code)
                 || (0x202a..=0x202e).contains(&code))
         })
         .collect();
-    let trimmed = stripped.trim().trim_end_matches(['.', ' ']).trim();
-    trimmed.chars().take(NAME_MAX).collect()
+    stripped.trim().chars().take(NAME_MAX).collect()
 }
 
 /// Bot-level Skill & MCP mounting overrides inherited by all derived child work sessions.
@@ -1281,7 +1278,20 @@ mod tests {
         let a1 = generate_avatar("ws-1");
         let a2 = generate_avatar("ws-1");
         assert_eq!(a1, a2);
-        assert_eq!(clean_display_name("  /foo\\bar\x07... "), "foobar");
+        assert_eq!(clean_display_name("  /foo\\bar\x07... "), "/foo\\bar...");
+        assert_eq!(
+            clean_display_name("UI/UX: 客服? <v2>*"),
+            "UI/UX: 客服? <v2>*"
+        );
+        assert_eq!(clean_display_name("  笔记. "), "笔记.");
+        assert_eq!(clean_display_name("a\\b."), "a\\b.");
+        assert_eq!(clean_display_name(".."), "..");
+        assert_eq!(clean_display_name("CON"), "CON");
+        assert_eq!(clean_display_name(" \u{200b}\u{202e}\x00\x7f "), "");
+        assert_eq!(
+            clean_display_name(&format!("\x01{}", "甲".repeat(41))),
+            "甲".repeat(40)
+        );
 
         let dir = tempdir().unwrap();
         let store = BotProfileStore::new(dir.path());
