@@ -16,7 +16,7 @@ use crate::{
     model_config::{read, resolve_model},
 };
 use peer_protocol::{
-    DecimalAmount, RequestSpend, RuntimeTurnUsage,
+    DecimalAmount, RequestSpend,
     model_pricing::{CostBasis, PricingContext, Quote, catalog_quote},
     runtime_harness::RuntimeFrozenIdentity,
     runtime_manifest::RuntimeAuthMode,
@@ -155,6 +155,7 @@ impl ExternalLaunchResources {
             state: Mutex::new(ObservationState {
                 usage: UsageObservations::new(identity.clone()),
                 error: None,
+                breakdown: Vec::new(),
             }),
         });
         let vault = HelperClient::for_home(request.home).map_err(|_| denied)?;
@@ -237,6 +238,9 @@ impl ExternalLaunchResources {
 impl Drop for ExternalLaunchResources {
     fn drop(&mut self) {
         self.lifetime.cancel();
+        if let Some(mount) = &self.gateway {
+            mount.observer.finish();
+        }
     }
 }
 
@@ -459,20 +463,10 @@ fn configure_open_code_control(
 
 // Drivers report lifetime or rollup counters without an upstream request ID.
 // Only the gateway has per-request provider identity on a managed launch.
-pub(super) fn gateway_accounting() -> Option<Result<(), &'static str>> {
+pub(super) fn gateway_accounting() -> bool {
     LAUNCH_RESOURCES
-        .try_with(|resources| {
-            resources.gateway.as_ref().map(|mount| {
-                let state = mount
-                    .observer
-                    .state
-                    .lock()
-                    .map_err(|_| "runtime_usage_unsettled")?;
-                state.error.map_or(Ok(()), Err)
-            })
-        })
-        .ok()
-        .flatten()
+        .try_with(|resources| resources.gateway.is_some())
+        .unwrap_or(false)
 }
 
 struct GatewayRates {
@@ -566,6 +560,7 @@ impl GatewayRates {
 }
 
 struct ObservationState {
+    breakdown: Vec<RequestSpend>,
     usage: UsageObservations,
     error: Option<&'static str>,
 }
@@ -604,24 +599,41 @@ impl GatewayObserver for LedgerObserver {
                 return;
             }
         }
-        if self.record(&event, cost).is_err() {
-            state.error = Some("runtime_usage_unsettled");
+        if let Some(spend) = self.spend(&event, cost) {
+            state.breakdown.push(spend);
         }
     }
 }
 
 impl LedgerObserver {
-    fn record(&self, event: &GatewayUsageEvent, actual: Option<Quote>) -> Result<(), &'static str> {
-        let at = crate::capability::now();
-        let request_id = event.usage_dedup_key();
-        let id = format!("gateway-{request_id}");
+    // A grant owns one frozen attempt. Provider callbacks only update its
+    // in-memory aggregate. Revocation closes that aggregate even on Stop.
+    fn finish(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let mut usage = state.usage.snapshot().turn_total;
+        if usage.provider_request_count == 0 {
+            return;
+        }
+        usage.request_breakdown = std::mem::take(&mut state.breakdown);
+        drop(state);
         let mut attrs = json!({
-            "id": id, "streamId": self.identity.turn_id, "role": self.role, "workspaceId": self.workspace,
-            "model": event.model, "modelProviderId": self.model_provider_id, "providerName": self.catalog_provider,
-            "groupId": self.provider_id, "at": at, "costBasis": CostBasis::ApiActual,
+            "id":format!("gateway-{}",self.identity.turn_id),"streamId":self.identity.turn_id,
+            "role":self.role,"workspaceId":self.workspace,"model":self.model,
+            "modelProviderId":self.model_provider_id,"providerName":self.catalog_provider,
+            "groupId":self.provider_id,"costBasis":CostBasis::ApiActual,
         });
         self.identity
             .attribute(&mut attrs, &self.workspace, self.matter.as_deref());
+        let _ = self
+            .store
+            .finish_runtime_usage(&self.conversation, &usage, &attrs);
+    }
+
+    fn spend(&self, event: &GatewayUsageEvent, actual: Option<Quote>) -> Option<RequestSpend> {
+        let at = crate::capability::now();
+        let request_id = event.usage_dedup_key();
         let quote = actual
             .or_else(|| {
                 self.configured_rates
@@ -648,35 +660,21 @@ impl LedgerObserver {
                     &context,
                 )
             });
-        let request_breakdown = quote
-            .map(|quote| RequestSpend {
-                id: request_id,
-                at,
-                group_id: self.provider_id.clone(),
-                model: event.model.clone(),
-                model_version: None,
-                raw_prompt_tokens: Some(event.prompt_tokens),
-                usage: Some(event.amounts.clone()),
-                estimated_cost_usd: (quote.currency == "USD").then_some(quote.amount),
-                estimated_cost: Some(quote.amount),
-                pricing_source: Some(quote.source.into()),
-                catalog_version: quote.catalog_version.map(str::to_owned),
-                currency: Some(quote.currency),
-                cost_basis: Some(CostBasis::ApiActual),
-            })
-            .into_iter()
-            .collect();
-        let usage = RuntimeTurnUsage {
-            provider_request_count: 1,
-            amounts: event.amounts.clone(),
-            request_breakdown,
-        };
-        self.store
-            .record_runtime_turn_usage(&self.conversation, &usage, &attrs, None)
-            .ok()
-            .flatten()
-            .ok_or("runtime_usage_unsettled")
-            .map(|_| ())
+        quote.map(|quote| RequestSpend {
+            id: request_id,
+            at,
+            group_id: self.provider_id.clone(),
+            model: event.model.clone(),
+            model_version: None,
+            raw_prompt_tokens: Some(event.prompt_tokens),
+            usage: Some(event.amounts.clone()),
+            estimated_cost_usd: (quote.currency == "USD").then_some(quote.amount),
+            estimated_cost: Some(quote.amount),
+            pricing_source: Some(quote.source.into()),
+            catalog_version: quote.catalog_version.map(str::to_owned),
+            currency: Some(quote.currency),
+            cost_basis: Some(CostBasis::ApiActual),
+        })
     }
 }
 

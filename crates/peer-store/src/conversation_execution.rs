@@ -1015,9 +1015,9 @@ impl ConversationStore {
         if self.write_directory()? != token.directory {
             return Err(StoreError::ExecutionChanged);
         }
-        let run = self
-            .read_conversation_execution(&token.identity.conversation_id)?
-            .ok_or(StoreError::ExecutionChanged)?;
+        let (run, meta) =
+            self.read_conversation_execution_and_metadata(&token.identity.conversation_id)?;
+        let run = run.ok_or(StoreError::ExecutionChanged)?;
         if run.identity != token.identity
             || run.owner != token.owner
             || run.revision != token.revision
@@ -1029,22 +1029,22 @@ impl ConversationStore {
         {
             return Err(StoreError::ExecutionChanged);
         }
-        let receipt = match run
-            .usage
-            .clone()
-            .filter(RuntimeTurnUsage::billable_observation)
-        {
-            Some(usage) => Some(
-                self.record_runtime_turn_usage(
-                    &run.identity.conversation_id,
-                    &usage,
-                    &run.attribution,
-                    None,
-                )?
-                .ok_or(StoreError::UsageConflict)?,
-            ),
+        let receipt = match run.usage.clone().filter(|usage| {
+            usage.billable_observation() || (usage.provider_request_count > 0 && !run.unknown_usage)
+        }) {
+            Some(usage) => self
+                .finish_runtime_usage(&run.identity.conversation_id, &usage, &run.attribution)
+                .ok(),
             None => None,
         };
+        let receipt = receipt.map(|mut value| {
+            if let Some(mut prior) = meta.get("lifetimeUsage").filter(|v| v.is_object()).cloned() {
+                prior["usageScope"] = serde_json::json!("conversation_lifetime");
+                prior["runtimeTurnCount"] = meta["runtimeTurnCount"].clone();
+                value["lifetimeUsage"] = prior;
+            }
+            value
+        });
         Ok(ConversationUsageReceipt {
             directory: token.directory.clone(),
             owner: token.owner.clone(),

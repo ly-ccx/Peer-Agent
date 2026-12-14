@@ -149,6 +149,9 @@ fn collect_local(home_local: &Path, query: Query) -> LocalResult {
         None => None,
     };
     let mut local = json!({"l1":l1, "l2":l2});
+    local["l1"]["pendingSettlement"] =
+        peer_store::ConversationStore::pending_usage_status(home_local)
+            .unwrap_or_else(|_| json!({"status":"unavailable"}));
     if let Some(daily) = daily {
         local["daily"] = json!(daily);
     }

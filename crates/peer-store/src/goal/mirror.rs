@@ -110,7 +110,7 @@ impl GoalStore {
         }
         let index_path = self.directory.join("index.jsonl");
         let index_before = files::identity(&index_path)?.ok_or(StoreError::NotFound)?;
-        let index = log::read(&index_path, cancel)?;
+        let index = super::index_rows(&index_path, cancel, |row| row["planId"] == id)?;
         if index.iter().filter(|r| r["planId"] == id).count() != 1 {
             return Err(GoalError::Projection("GOAL_INDEX_RECONCILIATION_REQUIRED"));
         }
@@ -305,15 +305,12 @@ impl GoalMirrorTransaction<'_> {
             });
         }
         let body = encode(&self.raw)?;
-        let index = log::encode(&self.index)?;
+        let index = super::stage_plan(&self.directory.join("index.jsonl"), cancel, &self.index[0])?;
         let event = json!({"reason":"persist","planId":self.plan_id,"conversationId":self.facts["conversationId"],"changeKind":"persist","revision":format!("{}-{}",at.unix_timestamp_nanos()/1_000_000,uuid::Uuid::new_v4()),"writerPid":std::process::id(),"changedAt":now});
-        let event = log::encode(&[event])?;
+        let event = log::encode_record(&event)?;
         // Validate the existing append tail before modifying any source.
         let changes = self.directory.join(".changes.jsonl");
-        let old_events = log::read(&changes, cancel)?;
-        if old_events.len() >= 4096 {
-            return Err(GoalError::Limit);
-        }
+        log::scan_records(&changes, cancel, |_, _| Ok(()))?;
         self.guard(cancel)?;
         if changed {
             log::replace(
@@ -337,7 +334,7 @@ impl GoalMirrorTransaction<'_> {
             if current != self.index_revision {
                 return Err(GoalError::Changed);
             }
-            log::replace(&self.directory.join("index.jsonl"), &index, cancel)?;
+            index.publish(cancel)?;
             log::append(&changes, &event, cancel)?;
             Ok(())
         })();

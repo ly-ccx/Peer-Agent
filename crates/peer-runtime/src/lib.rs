@@ -61,3 +61,7 @@ pub use cognition::{
 pub use tokio_util::sync::CancellationToken;
 
 pub mod parent_coordination;
+
+#[cfg(test)]
+#[path = "../../peer-store/tests/support/pending.rs"]
+mod pending;

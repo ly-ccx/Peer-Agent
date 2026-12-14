@@ -176,15 +176,15 @@ impl HarnessTranscript {
         reference: Option<f64>,
         model: Option<&str>,
     ) -> Result<(), &'static str> {
-        if let Some(result) = super::launch_resources::gateway_accounting() {
-            result?;
-            return self.gateway_driver_diagnostic(
+        if super::launch_resources::gateway_accounting() {
+            let _ = self.gateway_driver_diagnostic(
                 f,
                 session,
                 Some(event),
                 &amounts,
                 provider_request_count,
             );
+            return Ok(());
         }
         let role = match self.role {
             super::HarnessRole::Direct => "project_agent",
@@ -203,11 +203,10 @@ impl HarnessTranscript {
             amounts,
             request_breakdown: vec![],
         };
-        self.store
-            .record_runtime_turn_usage(&self.conversation, &usage, &attrs, None)
-            .map_err(|_| "runtime_usage_unsettled")?
-            .ok_or("runtime_usage_unsettled")
-            .map(|_| ())
+        let _ = self
+            .store
+            .finish_runtime_usage(&self.conversation, &usage, &attrs);
+        Ok(())
     }
 
     fn gateway_driver_diagnostic(
@@ -244,15 +243,15 @@ impl HarnessTranscript {
             model_pricing::{CostBasis, PricingContext, catalog_quote},
             runtime_harness::RuntimeKind,
         };
-        if let Some(result) = super::launch_resources::gateway_accounting() {
-            result?;
-            return self.gateway_driver_diagnostic(
+        if super::launch_resources::gateway_accounting() {
+            let _ = self.gateway_driver_diagnostic(
                 f,
                 session,
                 event,
                 &usage.amounts,
                 usage.provider_request_count,
             );
+            return Ok(());
         }
         let role = match self.role {
             super::HarnessRole::Direct => "project_agent",
@@ -297,10 +296,9 @@ impl HarnessTranscript {
                 });
             }
         }
-        self.store
-            .record_runtime_turn_usage(&self.conversation, &priced, &attrs, None)
-            .map_err(|_| "runtime_usage_unsettled")?
-            .ok_or("runtime_usage_unsettled")
-            .map(|_| ())
+        let _ = self
+            .store
+            .finish_runtime_usage(&self.conversation, &priced, &attrs);
+        Ok(())
     }
 }

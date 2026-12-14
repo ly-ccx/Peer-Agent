@@ -249,6 +249,8 @@ proptest! {
                 .unwrap()
                 .unwrap();
             seen.insert(id, tokens);
+            prop_assert!(result["pending"] == true);
+            let result = pending_totals(dir.path());
             prop_assert_eq!(
                 &result["lifetimeUsage"]["totalTokens"],
                 &json!(seen.values().sum::<u64>())
@@ -472,7 +474,10 @@ fn property_io_usage_replay_after_history_compaction() {
     };
     for index in 0..charges.len() {
         assert_eq!(
-            record(index)["lifetimeUsage"]["totalTokens"],
+            {
+                record(index);
+                pending_totals(home.path())["lifetimeUsage"]["totalTokens"].clone()
+            },
             charges[..=index].iter().sum::<u64>()
         );
     }
@@ -480,8 +485,8 @@ fn property_io_usage_replay_after_history_compaction() {
         let compact = json!({"id":"summary","role":"user","_compaction":{"summary":summary}});
         fs::write(logs.join("chat.jsonl"), format!("{compact}\n")).unwrap();
         let result = record(index);
-        prop_assert_eq!(&result["lifetimeUsage"]["totalTokens"], &json!(28));
-        prop_assert_eq!(&result["lifetimeUsage"]["runtimeTurnCount"], &json!(5));
+        prop_assert_eq!(&pending_totals(home.path())["lifetimeUsage"]["totalTokens"], &json!(28));
+        prop_assert_eq!(&pending_totals(home.path())["lifetimeUsage"]["runtimeTurnCount"], &json!(5));
         prop_assert_eq!(&result["ledgerRow"]["totalTokens"], &json!(charges[index]));
     });
 }
@@ -717,3 +722,19 @@ proptest! {
         prop_assert_eq!(first.model, again.model);
     }
 }
+
+fn pending_totals(home: &std::path::Path) -> serde_json::Value {
+    let rows = pending::pending_rows(home);
+    let sum = rows
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["totalTokens"]
+                .as_u64()
+                .unwrap()
+        })
+        .sum::<u64>();
+    json!({"lifetimeUsage":{"totalTokens":sum,"runtimeTurnCount":rows.lines().count()}})
+}
+
+#[path = "../../peer-store/tests/support/pending.rs"]
+mod pending;

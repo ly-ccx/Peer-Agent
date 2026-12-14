@@ -1582,9 +1582,8 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
     assert_eq!(tick.bot_turns_run, 1);
     let turn_id = tick.last_turn.unwrap().turn_id;
 
-    let ledger_path = home.path().join("usage/requests.jsonl");
-    assert!(ledger_path.is_file(), "usage/requests.jsonl must exist");
-    let ledger_raw = fs::read_to_string(&ledger_path).unwrap();
+    assert!(!home.path().join("usage/requests.jsonl").exists());
+    let ledger_raw = pending::pending_rows(home.path());
     let rows: Vec<Value> = ledger_raw
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -1618,7 +1617,7 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
         .unwrap()
         .unwrap();
     assert_eq!(replay["ledgerRow"], *bot_row);
-    assert_eq!(fs::read_to_string(&ledger_path).unwrap(), ledger_raw);
+    assert_eq!(pending::pending_rows(home.path()), ledger_raw);
 
     let raw = host
         .conversations()
@@ -2460,7 +2459,7 @@ async fn failed_bot_reply_bills_observed_usage_once() {
         .unwrap();
     let turn = tick.last_turn.unwrap();
     assert!(matches!(turn.end, TurnEndKind::Failed { .. }));
-    let raw = fs::read_to_string(home.path().join("usage/requests.jsonl")).unwrap();
+    let raw = pending::pending_rows(home.path());
     assert_eq!(raw.lines().count(), 1);
     let row: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(row["streamId"], turn.turn_id);
@@ -2553,7 +2552,7 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
     );
 
     let turn_id = &tick1.last_turn.as_ref().unwrap().turn_id;
-    let ledger = fs::read_to_string(home.path().join("usage/requests.jsonl")).unwrap();
+    let ledger = pending::pending_rows(home.path());
     let charged = ledger
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -13447,3 +13446,6 @@ async fn direct_resource_hold_queues_native_worker_even_after_scheduler_promotio
 #[cfg(feature = "test-fixtures")]
 #[path = "project_agent_e2e/execution_concurrency.rs"]
 mod execution_concurrency;
+
+#[path = "../../peer-store/tests/support/pending.rs"]
+mod pending;

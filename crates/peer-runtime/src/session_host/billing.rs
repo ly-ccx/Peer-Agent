@@ -9,11 +9,6 @@ use crate::{
 use peer_protocol::RuntimeTurnUsage;
 use peer_store::ConversationStore;
 use serde_json::Value;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-
 pub(super) struct BillingScope<'a> {
     pub conversation: &'a str,
     pub attribution: &'a Value,
@@ -252,17 +247,13 @@ impl NativeSessionHost {
                 return Err(HostError("CANCELLED"));
             }
             let snapshot = self.pending_usage(&work, &raw)?;
-            let owned = cancel.child_token();
-            let receipt = self
-                .persist_turn_usage(
-                    &snapshot.conversation_id,
-                    snapshot.usage,
-                    snapshot.attribution,
-                    &owned,
-                    cancel,
-                )
-                .await?
-                .ok_or(HostError("native_usage_conversation_missing"))?;
+            let Some(receipt) = self.persist_turn_usage(
+                &snapshot.conversation_id,
+                &snapshot.usage,
+                &snapshot.attribution,
+            ) else {
+                continue;
+            };
             self.validate_usage_receipt(&work, &raw, &receipt)?;
             confirmed.push((work, attempt, raw));
         }
@@ -273,16 +264,6 @@ impl NativeSessionHost {
             settled,
             remaining: total - settled,
         })
-    }
-    pub(super) async fn prepare_episode_usage(
-        &mut self,
-        cancel: &CancellationToken,
-    ) -> Result<(), HostError> {
-        self.prepare_usage_ledger(cancel).await?;
-        if self.recover_pending_usage(cancel).await?.remaining != 0 {
-            return Err(HostError("native_usage_recovery_required"));
-        }
-        Ok(())
     }
     pub(super) fn observe_model_usage(
         &mut self,
@@ -340,57 +321,14 @@ impl NativeSessionHost {
         }
         Ok(())
     }
-    /// The blocking scan never blocks lease heartbeat. Before a new intent,
-    /// cancelled admission may stop its read; an existing intent stays recoverable.
-    pub(super) async fn prepare_usage_ledger(
-        &mut self,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Value>, HostError> {
-        let flag = Arc::new(AtomicBool::new(false));
-        let worker_flag = flag.clone();
-        let home = self.home.clone();
-        let owned = cancel.child_token();
-        let notify = owned.clone();
-        let future = async move {
-            let mut job = tokio::task::spawn_blocking(move || {
-                ConversationStore::new(home).recover_runtime_usage(Some(&worker_flag))
-            });
-            let result = tokio::select! {biased;result=&mut job=>result,_=notify.cancelled()=>{flag.store(true,Ordering::Release);job.await}};
-            result
-                .map_err(|_| HostError("native_usage_worker_failed"))?
-                .map_err(HostError::from)
-        };
-        self.wait_owned(future, &owned, cancel).await?
-    }
-    /// Cleanup must persist already observed usage even after cancellation. It
-    /// does not dispatch a new capability, and the caller still drains execution
-    /// if this returns an error. The worker is always awaited while heartbeating.
-    pub(super) async fn persist_turn_usage(
-        &mut self,
+    pub(super) fn persist_turn_usage(
+        &self,
         conversation: &str,
-        usage: RuntimeTurnUsage,
-        attribution: Value,
-        owned: &CancellationToken,
-        external: &CancellationToken,
-    ) -> Result<Option<Value>, HostError> {
-        if !usage.billable_observation() {
-            return Ok(None);
-        }
-        let home = self.home.clone();
-        let conversation = conversation.to_owned();
-        let future = async move {
-            tokio::task::spawn_blocking(move || {
-                ConversationStore::new(home).record_runtime_turn_usage(
-                    &conversation,
-                    &usage,
-                    &attribution,
-                    None,
-                )
-            })
-            .await
-            .map_err(|_| HostError("native_usage_worker_failed"))?
-            .map_err(HostError::from)
-        };
-        self.wait_owned(future, owned, external).await?
+        usage: &RuntimeTurnUsage,
+        attribution: &Value,
+    ) -> Option<Value> {
+        ConversationStore::new(&self.home)
+            .finish_runtime_usage(conversation, usage, attribution)
+            .ok()
     }
 }
