@@ -217,8 +217,10 @@ pub async fn snapshot(
     mut query: Query,
     cancel: &CancellationToken,
 ) -> Result<UnifiedUsageSnapshot, &'static str> {
+    let unique_logs: HashSet<Source> = query.local_logs.iter().copied().collect();
     if query.schema_version.unwrap_or(1) != 1
-        || query.local_logs.len() > 2
+        || query.local_logs.len() > 3
+        || unique_logs.len() != query.local_logs.len()
         || query.local_logs.contains(&Source::Peer)
         || query.filters.limit.is_some_and(|n| !(1..=500).contains(&n))
     {
@@ -873,6 +875,39 @@ mod tests {
             assert_projected_window(window, id, kind);
             assert_eq!(window["remainingPercent"].as_f64(), Some(remaining));
             assert!(window["usedPercent"].as_f64().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn local_logs_admits_three_distinct_cli_sources_and_rejects_duplicates_or_peer() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        let valid: Query = serde_json::from_value(json!({
+            "localLogs": ["codex", "claude_code", "antigravity"],
+            "includeDaily": true,
+            "timezone": "UTC"
+        }))
+        .unwrap();
+        let ok =
+            serde_json::to_value(snapshot(root.path(), valid, &cancel).await.unwrap()).unwrap();
+        let l2 = ok["l2"].as_array().unwrap();
+        assert_eq!(l2.len(), 3);
+        assert_eq!(l2[0]["source"], "codex");
+        assert_eq!(l2[1]["source"], "claude_code");
+        assert_eq!(l2[2]["source"], "antigravity");
+
+        for invalid in [
+            json!({"localLogs": ["antigravity", "antigravity"]}),
+            json!({"localLogs": ["peer"]}),
+            json!({"localLogs": ["codex", "peer"]}),
+            json!({"localLogs": ["codex", "claude_code", "antigravity", "codex"]}),
+        ] {
+            let query: Query = serde_json::from_value(invalid).unwrap();
+            assert_eq!(
+                snapshot(root.path(), query, &cancel).await.err(),
+                Some("invalid_usage_query")
+            );
         }
     }
 }

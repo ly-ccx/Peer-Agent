@@ -3,7 +3,7 @@ import type { LlmProviderConfigView } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { Overlay } from '../../app/components/Overlay';
 import { PeerIcon, type PeerIconName } from '../../ui/icons/PeerIcon';
-import { readLocalUsageLogsOptIn, useLocalUsageLogsOptIn, writeLocalUsageLogsOptIn } from '../../settings/unifiedUsage';
+import { readLocalUsageLogsOptIn, useLocalUsageLogsOptIn, writeLocalUsageLogsOptIn, type LocalUsageLog } from '../../settings/unifiedUsage';
 import { UsageActivityChart, type UsageMetric } from './UsageActivityChart';
 import { QuotaChannelGrid, QuotaOfflinePanel } from './QuotaChannelCard';
 import { QuotaChannelBrandIcon } from './QuotaChannelBrandIcon';
@@ -20,7 +20,12 @@ const noProviders: readonly LlmProviderConfigView[] = [];
 const periods = ['30d', '7d', 'daily'] as const;
 const periodKeys = { '30d': 'projectAgent.usageQuota.days30', '7d': 'projectAgent.usageQuota.days7', daily: 'projectAgent.usageQuota.today' } as const;
 const sourceIcons: Record<ActivitySource | 'overview', PeerIconName> = {
-  overview: 'blocks', peer: 'usagePeer', codex: 'usageCodex', claude_code: 'usageClaude',
+  overview: 'blocks', peer: 'usagePeer', codex: 'usageCodex', claude_code: 'usageClaude', antigravity: 'usageAntigravity',
+};
+const localLogPaths: Record<LocalUsageLog, string> = {
+  codex: '~/.codex/sessions',
+  claude_code: '~/.claude/projects',
+  antigravity: '~/.gemini/antigravity-cli/brain',
 };
 
 export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, onOpenUsageSettings, providers = noProviders }: {
@@ -42,14 +47,15 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
   const { read, accounts, refresh, retry, invalidate } = useUsageQuotaRead(period, logs, providers);
   const t = i18n.t;
   const locale = isZh ? 'zh-CN' : 'en-US';
-  const names = {
+  const names: Record<ActivitySource | 'overview', string> = {
     overview: t('projectAgent.usageQuota.overview'), peer: t('projectAgent.usageQuota.peer'),
-    codex: 'Codex', claude_code: 'Claude Code',
+    codex: 'Codex', claude_code: 'Claude Code', antigravity: 'Antigravity',
   };
-  const titles = {
+  const titles: Record<ActivitySource, string> = {
     peer: t('projectAgent.usageQuota.peerTitle'),
     codex: t('projectAgent.usageQuota.cliTitle', { name: 'Codex CLI' }),
     claude_code: t('projectAgent.usageQuota.cliTitle', { name: names.claude_code }),
+    antigravity: t('projectAgent.usageQuota.cliTitle', { name: names.antigravity }),
   };
   const rangeLabel = t(periodKeys[period]);
   const snapshot = read.snapshot;
@@ -73,8 +79,9 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
   const selectedEngine = activitySources.find(source => selection === `engine:${source}`);
   useEffect(() => {
     if (!selection.startsWith('channel:')) return;
+    if (read.loading || accounts.loading) return;
     if (!cards.some(card => selection === `channel:${card.id}`)) setSelection('overview');
-  }, [cards, selection]);
+  }, [accounts.loading, cards, read.loading, selection]);
   const hasUpcomingReset = items.some(item => item.kind === 'window' && timestamp(item.reset) > now)
     || cards.some(card => card.subItems.some(item => item.kind === 'window' && timestamp(item.resetAt) > now));
   useEffect(() => {
@@ -102,7 +109,7 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
   const showBudgetSetup = budgetNeeded && (selection === 'overview' || selectedEngine === 'peer');
   const showCacheLine = selectedEngine === 'peer' && totals.cacheHitRate !== undefined;
   const logScope = selectedEngine ?? selectedCard?.activitySource;
-  const logDisabled = logScope === 'codex' || logScope === 'claude_code' ? localLogOff(logScope, logs) : false;
+  const offLog = logScope && localLogOff(logScope, logs) ? logScope : undefined;
   useEffect(() => {
     if (alert || !loading) onAlertChange(alert);
   }, [alert, loading, onAlertChange]);
@@ -143,8 +150,8 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
       || relevantLocal.length > 0 && relevantLocal.every(layer => layer.status === 'unavailable')),
   );
   const enableLog = () => {
-    if (logDisabled && (logScope === 'codex' || logScope === 'claude_code')) {
-      setSaveFailed(!writeLocalUsageLogsOptIn([...readLocalUsageLogsOptIn(), logScope]));
+    if (offLog) {
+      setSaveFailed(!writeLocalUsageLogsOptIn([...readLocalUsageLogsOptIn(), offLog]));
     }
   };
   const title = selectedCard
@@ -296,9 +303,9 @@ export function UsageQuotaModal({ i18n, isZh, trigger, onClose, onAlertChange, o
                 </button>
               </li>)}</ul>
             </details>}
-            {logDisabled && logScope && <div className="usage-quota-opt-in">
-              <div><strong>{t('projectAgent.usageQuota.logsTitle', { name: names[logScope] })}</strong>
-                <p>{t('projectAgent.usageQuota.logsBeforePath')} <code>{logScope === 'codex' ? '~/.codex/sessions' : '~/.claude/projects'}</code>{t('projectAgent.usageQuota.logsAfterPath')}</p>
+            {offLog && <div className="usage-quota-opt-in">
+              <div><strong>{t('projectAgent.usageQuota.logsTitle', { name: names[offLog] })}</strong>
+                <p>{t('projectAgent.usageQuota.logsBeforePath')} <code>{localLogPaths[offLog]}</code>{t('projectAgent.usageQuota.logsAfterPath')}</p>
                 {saveFailed && <p role="status">{t('projectAgent.usageQuota.saveFailed')}</p>}
               </div>
               <button type="button" onClick={enableLog}>{t('projectAgent.usageQuota.enableLogs')}</button>

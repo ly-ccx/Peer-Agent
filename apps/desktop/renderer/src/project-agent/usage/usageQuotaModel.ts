@@ -1,6 +1,6 @@
 import type { LlmProviderConfigView, UnifiedUsageSnapshot, UsageDailyBucket, UsageDailySourceBucket, UsageCurrencyTotals } from '@peer-agent/protocol';
 
-export const activitySources = ['peer', 'codex', 'claude_code'] as const;
+export const activitySources = ['peer', 'codex', 'claude_code', 'antigravity'] as const;
 export type ActivitySource = typeof activitySources[number];
 export type UsageScope = 'overview' | ActivitySource | 'vendor';
 export type UsagePeriod = '30d' | '7d' | 'daily';
@@ -57,9 +57,10 @@ function string(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
-function subscriptionScope(provider: LlmProviderConfigView, fields: Readonly<Record<string, unknown>>): 'codex' | 'claude_code' | 'vendor' {
+function subscriptionScope(provider: LlmProviderConfigView, fields: Readonly<Record<string, unknown>>): 'codex' | 'claude_code' | 'antigravity' | 'vendor' {
   if (fields.runtimeKind === 'claude_code' || provider.channelId === 'claude-code') return 'claude_code';
   if (fields.runtimeKind === 'codex' || provider.authMethod === 'oauth_chatgpt' || provider.channelId === 'codex') return 'codex';
+  if (fields.runtimeKind === 'antigravity' || provider.channelId === 'antigravity' || provider.channelId === 'antigravity-acp') return 'antigravity';
   return 'vendor';
 }
 
@@ -138,8 +139,8 @@ export function hasQuotaAlert(snapshot: UnifiedUsageSnapshot | undefined, channe
       value?.l4.warning === 'local_budget_warning' || Boolean(value?.interruptions.length));
 }
 
-export function localLogOff(source: UsageScope, logs: readonly ActivitySource[]): source is 'codex' | 'claude_code' {
-  return (source === 'codex' || source === 'claude_code') && !logs.includes(source);
+export function localLogOff(source: UsageScope, logs: readonly ActivitySource[]): source is 'codex' | 'claude_code' | 'antigravity' {
+  return (source === 'codex' || source === 'claude_code' || source === 'antigravity') && !logs.includes(source);
 }
 
 export function balanceTotals(items: readonly QuotaItem[]): ReadonlyMap<string, number> {
@@ -193,7 +194,7 @@ export function activityTotals(days: readonly UsageDailyBucket[], source?: Activ
       cacheRead += row?.cacheReadTokens ?? 0;
     }
     const legacy = entry.estimatedCostUsd == null ? {} : { USD: entry.estimatedCostUsd };
-    const cli = source === 'codex' || source === 'claude_code';
+    const cli = source === 'codex' || source === 'claude_code' || source === 'antigravity';
     add(apiActual, entry.apiActualByCurrency ?? (cli ? {} : legacy));
     add(subscriptionEquivalent, entry.subscriptionEquivalentByCurrency ?? (cli ? legacy : {}));
   }

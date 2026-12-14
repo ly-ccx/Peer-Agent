@@ -4,7 +4,7 @@ import { clientApi } from '../clientApi';
 import { readSettledUsageSnapshot, waitForUsageRefresh } from './usageRefresh';
 
 export type LocalUsageLog = NonNullable<UnifiedUsageQuery['localLogs']>[number];
-export const LOCAL_USAGE_LOGS = ['codex', 'claude_code'] as const satisfies readonly LocalUsageLog[];
+export const LOCAL_USAGE_LOGS = ['codex', 'claude_code', 'antigravity'] as const satisfies readonly LocalUsageLog[];
 const optInKey = 'peer.usage.local-logs';
 const optInEvent = 'peer-usage-local-logs-changed';
 

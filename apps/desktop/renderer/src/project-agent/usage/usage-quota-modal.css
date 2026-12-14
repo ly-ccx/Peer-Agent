@@ -391,6 +391,7 @@
 .usage-quota-modal [data-series="peer"] { --usage-series: var(--azure-seal); }
 .usage-quota-modal [data-series="codex"] { --usage-series: var(--state-thinking); }
 .usage-quota-modal [data-series="claude_code"] { --usage-series: var(--usage-claude); }
+.usage-quota-modal [data-series="antigravity"] { --usage-series: var(--state-iridescent-lilac); }
 .usage-quota-modal [data-series="vendor"] { --usage-series: var(--state-success); }
 
 .usage-quota-ring {

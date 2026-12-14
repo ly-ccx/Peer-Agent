@@ -175,17 +175,66 @@ pub(super) fn codex_non_usage_prefix(prefix: &[u8]) -> bool {
     ignored
 }
 
+/// Classify a bounded prefix of an oversized Antigravity transcript record.
+/// Only top-level `"PLANNER_RESPONSE"` entries carry token usage; large
+/// `USER_INPUT`, `TOOL_RESULT`, `CHECKPOINT`, or other non-planner entries are
+/// skipped without marking the file damaged. An unrecognized or incomplete
+/// prefix remains potentially relevant to usage.
+pub(super) fn antigravity_non_usage_prefix(prefix: &[u8]) -> bool {
+    use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor};
+
+    struct Discriminator<'a> {
+        ignored: &'a mut bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for Discriminator<'_> {
+        type Value = ();
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, input: D) -> Result<(), D::Error> {
+            input.deserialize_map(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Discriminator<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an Antigravity transcript record header")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "type" {
+                    let kind = map.next_value::<String>()?;
+                    *self.ignored = !kind.is_empty() && kind != "PLANNER_RESPONSE";
+                    return Err(M::Error::custom("Antigravity record header classified"));
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut ignored = false;
+    let _ = Discriminator {
+        ignored: &mut ignored,
+    }
+    .deserialize(&mut serde_json::Deserializer::from_slice(prefix));
+    ignored
+}
+
 impl Fact {
     pub fn price_subscription(&mut self, source: Source, dimensions: PricingDimensions) {
         self.cost_basis = Some(CostBasis::SubscriptionEquivalent);
         let provider = match source {
-            Source::Codex => "openai",
-            Source::Claude => "anthropic",
+            Source::Codex => Some("openai"),
+            Source::Claude => Some("anthropic"),
+            Source::Antigravity => None,
             Source::Peer => return,
         };
         let quote = self.model.as_deref().and_then(|model| {
             catalog_quote(
-                Some(provider),
+                provider,
                 model,
                 &self.at,
                 &UsageAmounts {
@@ -219,14 +268,14 @@ impl Fact {
         }
     }
 }
+fn valid_id(s: &str) -> Option<String> {
+    ((1..=256).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:.@/".contains(&b)))
+    .then(|| s.to_owned())
+}
 fn id(v: &Value) -> Option<String> {
-    v.as_str()
-        .filter(|s| {
-            (1..=256).contains(&s.len())
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_:.@/".contains(&b))
-        })
-        .map(str::to_owned)
+    v.as_str().and_then(valid_id)
 }
 fn n(v: &Value) -> Result<u64, ()> {
     v.as_u64().filter(|&n| n <= 9_007_199_254_740_991).ok_or(())
@@ -247,7 +296,11 @@ fn at(v: &Value) -> Result<String, ()> {
         })
         .map_err(|_| ())
 }
-pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
+pub(super) fn project(
+    source: Source,
+    v: &Value,
+    conversation_hint: Option<&str>,
+) -> Result<Option<Fact>, ()> {
     let mut f = Fact::default();
     match source {
         Source::Peer => {
@@ -396,6 +449,39 @@ pub(super) fn project(source: Source, v: &Value) -> Result<Option<Fact>, ()> {
             f.output_tokens = n(&u["output_tokens"])?;
             f.cache_write_tokens = optional(&u["cache_write_input_tokens"])?;
             // The scanner subtracts a prior confirmed observation on this file generation.
+        }
+        Source::Antigravity => {
+            if v["type"] != "PLANNER_RESPONSE"
+                || (v["input_tokens"].is_null() && v["output_tokens"].is_null())
+            {
+                return Ok(None);
+            }
+            f.at = at(&v["created_at"])?;
+            let step = n(&v["step_index"])?;
+            let event_id = format!("step-{step}");
+            f.event_id = Some(event_id.clone());
+            f.conversation_id = conversation_hint
+                .and_then(valid_id)
+                .or_else(|| id(&v["conversation_id"]));
+            if let Some(session) = &f.conversation_id {
+                f.upstream_key =
+                    Some(serde_json::json!(["local:antigravity", session, event_id]).to_string());
+            }
+            f.runtime_kind = Some("antigravity".into());
+            f.model = id(&v["model"]);
+            f.input_tokens = optional(&v["input_tokens"])?;
+            f.output_tokens = optional(&v["output_tokens"])?;
+            f.cache_read_tokens = optional(&v["cache_read_tokens"])?;
+            f.cache_write_tokens = optional(&v["cache_write_tokens"])?;
+            if f.input_tokens == 0
+                && f.output_tokens == 0
+                && f.cache_read_tokens == 0
+                && f.cache_write_tokens == 0
+            {
+                return Ok(None);
+            }
+            f.provider_request_count = Some(1);
+            f.price_subscription(source, PricingDimensions::default());
         }
     }
     Ok(Some(f))

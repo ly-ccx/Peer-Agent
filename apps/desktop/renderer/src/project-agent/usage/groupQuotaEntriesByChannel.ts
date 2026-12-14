@@ -8,7 +8,7 @@ import {
 } from './usageQuotaModel.ts';
 
 export type QuotaHealth = 'ok' | 'warn' | 'danger' | 'muted';
-export type ChannelRuntime = 'peer' | 'codex' | 'claude_code';
+export type ChannelRuntime = 'peer' | 'codex' | 'claude_code' | 'antigravity';
 type LabelKey = 'fiveHours' | 'weekly' | 'monthly' | 'session' | 'dailyWindow' | 'budget' | 'balance' | 'window';
 
 export type QuotaSubItemModel = {
@@ -60,7 +60,7 @@ export type QuotaChannelCardModel = {
   readonly subItems: readonly QuotaSubItemModel[];
   readonly preview: readonly QuotaSubItemModel[];
   readonly hiddenCount: number;
-  readonly activitySource?: 'codex' | 'claude_code';
+  readonly activitySource?: 'codex' | 'claude_code' | 'antigravity';
   readonly runtime: ChannelRuntime;
   readonly order: number;
   readonly stale: boolean;
@@ -79,6 +79,7 @@ const runtimeNames: Readonly<Record<string, string>> = {
   'claude-code': 'Claude Code',
   cursor: 'Cursor',
   antigravity: 'Antigravity',
+  'antigravity-acp': 'Antigravity',
 };
 
 const bareLabels = new Set([
@@ -194,6 +195,7 @@ function inferKind(name: string | undefined, id?: string): UsageQuotaKind | unde
 function channelRuntime(provider: LlmProviderConfigView | undefined, channelId: string): ChannelRuntime {
   if (provider?.channelId === 'claude-code' || channelId === 'claude-code') return 'claude_code';
   if (provider?.authMethod === 'oauth_chatgpt' || provider?.channelId === 'codex' || channelId === 'codex' || channelId === 'openai') return 'codex';
+  if (provider?.channelId === 'antigravity' || provider?.channelId === 'antigravity-acp' || channelId === 'antigravity' || channelId === 'antigravity-acp') return 'antigravity';
   return 'peer';
 }
 
@@ -319,7 +321,7 @@ type CardDraft = {
   readonly balances?: UsageQuotaChannel['balances'];
   readonly order: number;
   readonly runtime: ChannelRuntime;
-  readonly activitySource?: 'codex' | 'claude_code';
+  readonly activitySource?: 'codex' | 'claude_code' | 'antigravity';
   readonly stale: boolean;
   readonly subItems: QuotaSubItemModel[];
 };

@@ -142,7 +142,7 @@ export interface ConversationLifetimeUsage extends UsageAmounts {
 export interface UnifiedUsageQuery {
   readonly schemaVersion?: 1;
   readonly filters?: {
-    readonly runtimeKind?: import('./project.ts').RuntimeKind;
+    readonly runtimeKind?: import('./project.ts').RuntimeKind | 'antigravity';
     readonly botId?: string;
     readonly matterId?: string;
     readonly workspaceId?: string;
@@ -154,7 +154,7 @@ export interface UnifiedUsageQuery {
     readonly offset?: number;
     readonly limit?: number;
   };
-  readonly localLogs?: readonly ('codex' | 'claude_code')[];
+  readonly localLogs?: readonly ('codex' | 'claude_code' | 'antigravity')[];
   readonly window?: '5h' | 'daily' | 'weekly' | 'monthly' | '7d' | '30d';
   readonly includeDaily?: boolean;
   readonly includeActivity?: boolean;
@@ -170,7 +170,7 @@ export interface UnifiedUsageQuery {
 }
 
 export interface UsageObservationPage {
-  readonly source?: 'peer' | 'codex' | 'claude_code';
+  readonly source?: 'peer' | 'codex' | 'claude_code' | 'antigravity';
   readonly status: 'observed' | 'partial' | 'unavailable';
   readonly freshness: 'current' | 'unavailable';
   readonly missingReason?: string;
@@ -222,7 +222,7 @@ export interface UsageDailyBucket extends UsageCostTotals {
   readonly missingPrices: number;
   readonly sessions: number;
   readonly observations: number;
-  readonly bySource: Readonly<Partial<Record<'peer' | 'codex' | 'claude_code', UsageDailySourceBucket>>>;
+  readonly bySource: Readonly<Partial<Record<'peer' | 'codex' | 'claude_code' | 'antigravity', UsageDailySourceBucket>>>;
 }
 
 export interface UsageActivityMetrics extends UsageAmounts, UsageCostTotals {
@@ -254,7 +254,7 @@ export interface UsageActivity {
   readonly byChannel: readonly UsageActivityRow[];
   readonly interval: 'hour' | 'day';
   readonly trend: readonly UsageActivityBucket[];
-  readonly unverifiedLocal: Readonly<Partial<Record<'codex' | 'claude_code', UsageActivityMetrics>>>;
+  readonly unverifiedLocal: Readonly<Partial<Record<'codex' | 'claude_code' | 'antigravity', UsageActivityMetrics>>>;
 }
 
 export type UsageQuotaKind =
@@ -322,7 +322,7 @@ export interface UnifiedUsageSnapshot {
   readonly daily?: readonly UsageDailyBucket[];
   readonly activity?: UsageActivity;
   readonly l1: UsageObservationPage;
-  readonly l2: readonly { readonly source: 'codex' | 'claude_code'; readonly observation: UsageObservationPage }[];
+  readonly l2: readonly { readonly source: 'codex' | 'claude_code' | 'antigravity'; readonly observation: UsageObservationPage }[];
   readonly l3: {
     readonly status: 'observed' | 'unavailable';
     readonly source?: 'official_subscription' | 'official_api';

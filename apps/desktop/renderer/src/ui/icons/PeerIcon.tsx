@@ -51,6 +51,7 @@ export type PeerIconName =
   | 'usagePeer'
   | 'usageCodex'
   | 'usageClaude'
+  | 'usageAntigravity'
   | 'usageVendor'
   | 'history'
   | 'historyLog'
@@ -152,6 +153,7 @@ const PATHS: Record<Exclude<PeerIconName, 'arrowLeft'>, ReactNode> = {
   usagePeer: <path d="M5 9 7 4l3.5 3h3L17 4l2 5c.6 1.5.5 4.2-.2 5.8C17.8 17.2 15.2 18.5 12 18.5s-5.8-1.3-6.8-3.7C4.5 13.2 4.4 10.5 5 9Z" strokeWidth={1.8} />,
   usageCodex: <><circle cx="8" cy="8" r="5.5" strokeWidth={1.5} /><path d="M6.2 6 4.6 8l1.6 2m3.6-4 1.6 2-1.6 2" strokeWidth={1.4} /></>,
   usageClaude: <path d="M8 2.4v11.2M2.4 8h11.2M4.1 4.1l7.8 7.8m0-7.8-7.8 7.8" />,
+  usageAntigravity: <path d="M14.1452 14.6818C14.9937 15.3182 16.2664 14.894 15.0997 13.7273C11.5998 10.3333 12.3421 1 7.99366 1C3.64518 1 4.3876 10.3333 0.887603 13.7273C-0.385123 15 0.993664 15.3182 1.84215 14.6818C5.13002 12.4545 4.9179 8.5303 7.99366 8.5303C11.0694 8.5303 10.8573 12.4545 14.1452 14.6818Z" fill="currentColor" stroke="none" />,
   usageVendor: <><rect x="2.5" y="3.5" width="11" height="9" rx="2" /><path d="M2.5 6.8h11m-3.3 2.8h1.6" /></>,
   gitBranch: <><circle cx="6" cy="5" r="2" /><circle cx="6" cy="19" r="2" /><circle cx="18" cy="6" r="2" /><path d="M6 7v10m12-9a7 7 0 0 1-7 7H6" /></>,
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
@@ -235,7 +237,7 @@ export function PeerIcon({
   readonly name: PeerIconName;
   readonly size?: number;
 } & SVGProps<SVGSVGElement>) {
-  const compactUsageIcon = name === 'usageChart' || name === 'usageCodex' || name === 'usageClaude' || name === 'usageVendor';
+  const compactUsageIcon = name === 'usageChart' || name === 'usageCodex' || name === 'usageClaude' || name === 'usageAntigravity' || name === 'usageVendor';
   return (
     <svg
       className={['peer-icon', className].filter(Boolean).join(' ')}

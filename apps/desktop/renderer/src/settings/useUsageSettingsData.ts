@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { LlmProviderConfigView, RuntimeKind, UnifiedUsageQuery, UnifiedUsageSnapshot } from '@peer-agent/protocol';
+import type { LlmProviderConfigView, UnifiedUsageQuery, UnifiedUsageSnapshot } from '@peer-agent/protocol';
 import { accountUsageViewIdentity } from '../app/components/accountUsageIdentity';
 import { useChannelSpendBudgets } from '../app/hooks/useChannelSpendBudgets';
 import { clientApi } from '../clientApi';
@@ -7,15 +7,18 @@ import { groupUsageChannels, readUsageChannels } from '../project-agent/usage/us
 import type { ChannelUsage } from '../project-agent/usage/usageQuotaModel';
 import { useLocalUsageLogsOptIn, useUnifiedUsage } from './unifiedUsage';
 
+import type { UsageEngine } from './UsageAttribution';
+
 type Choice = { value: string; label: string };
 
-export function usageChannelRuntime(provider: LlmProviderConfigView): RuntimeKind {
+export function usageChannelRuntime(provider: LlmProviderConfigView): UsageEngine {
   if (provider.channelId === 'codex' || provider.authMethod === 'oauth_chatgpt') return 'codex';
   if (provider.channelId === 'claude-code') return 'claude_code';
+  if (provider.channelId === 'antigravity' || provider.channelId === 'antigravity-acp') return 'antigravity';
   return 'peer';
 }
 
-export function useUsageSettingsData(window: UnifiedUsageQuery['window'], runtime: RuntimeKind | '', bot: string, group: string, includeMonth: boolean) {
+export function useUsageSettingsData(window: UnifiedUsageQuery['window'], runtime: UsageEngine | '', bot: string, group: string, includeMonth: boolean) {
   const logs = useLocalUsageLogsOptIn();
   const [bots, setBots] = useState<Choice[]>([]);
   const [providers, setProviders] = useState<readonly LlmProviderConfigView[]>([]);
