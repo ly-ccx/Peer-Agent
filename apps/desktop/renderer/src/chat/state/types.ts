@@ -192,10 +192,24 @@ export type CompactionState =
 
 export const IDLE_COMPACTION_STATE: CompactionState = Object.freeze({ phase: 'idle' });
 
+export type ChatMessageSenderRole = 'parent_bot' | 'user';
+export type ChatMessageSenderKind = 'task_brief' | 'parent_steer' | 'user_followup';
+
+export interface SubtaskTranscriptContext {
+  readonly kind: 'subtask';
+  readonly leadBotName: string;
+  readonly workerLabel: string;
+  readonly taskTitle?: string;
+}
+
+export type ChatTranscriptContext = SubtaskTranscriptContext;
+
 /** 一条聊天消息的视图模型。 */
 export interface ChatMsg {
   id: string;
   role: 'user' | 'assistant' | 'system';
+  senderRole?: ChatMessageSenderRole;
+  senderKind?: ChatMessageSenderKind;
   content: string;
   segments?: ContentSegment[];
   timestamp?: number;

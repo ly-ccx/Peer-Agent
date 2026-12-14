@@ -1,5 +1,6 @@
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { memo } from 'react';
+import type { ChatTranscriptContext } from '../../chat/state/types';
 import { PeerIcon } from '../../ui/icons';
 import { BotDocumentPreview } from '../conversation/BotDocumentPreview';
 import { ReadOnlyConversationView } from '../../app/components/deferredPanels';
@@ -11,6 +12,7 @@ export const ConversationSceneDrawer = memo(function ConversationSceneDrawer({
   conversationRevision,
   isLive = false,
   title,
+  transcriptContext,
   i18n,
   isZh,
   onClose,
@@ -28,6 +30,7 @@ export const ConversationSceneDrawer = memo(function ConversationSceneDrawer({
   readonly conversationId: string;
   readonly conversationRevision?: string | null;
   readonly title: string;
+  readonly transcriptContext?: ChatTranscriptContext;
   readonly i18n: I18nRuntime;
   readonly isZh: boolean;
   readonly onClose: () => void;
@@ -41,6 +44,7 @@ export const ConversationSceneDrawer = memo(function ConversationSceneDrawer({
           conversationRevision={conversationRevision}
           workspacePath={workspacePath}
           title={title}
+          transcriptContext={transcriptContext}
           showHeader={!seamless}
           externalStreaming={isLive}
           isActive={active}

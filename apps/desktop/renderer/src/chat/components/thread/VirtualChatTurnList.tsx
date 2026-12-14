@@ -9,7 +9,7 @@ import {
   isLiveChatTurn,
   type ChatTurn as ChatTurnModel,
 } from '../../state/chatTurns';
-import type { ChatAttachment, ChatMsg } from '../../state/types';
+import type { ChatAttachment, ChatMsg, ChatTranscriptContext } from '../../state/types';
 import { ChatTurn } from './ChatTurn';
 import type { MessageActionId } from './MessageActionBar';
 
@@ -30,6 +30,7 @@ interface VirtualChatTurnListProps {
   readonly i18n: I18nRuntime;
   readonly enabled: boolean;
   readonly readOnly?: boolean;
+  readonly transcriptContext?: ChatTranscriptContext;
   readonly scrollRef: RefObject<HTMLDivElement | null>;
   readonly onMessageAction: (messageIndex: number, action: MessageActionId) => void;
   readonly onBeginEdit: (
@@ -54,6 +55,7 @@ const VirtualChatTurnListImpl = forwardRef<VirtualChatTurnListHandle, VirtualCha
     i18n,
     enabled,
     readOnly = false,
+    transcriptContext,
     scrollRef,
     onMessageAction,
     onBeginEdit,
@@ -106,6 +108,7 @@ const VirtualChatTurnListImpl = forwardRef<VirtualChatTurnListHandle, VirtualCha
               isZh={isZh}
               i18n={i18n}
               readOnly={readOnly}
+              transcriptContext={transcriptContext}
               onMessageAction={onMessageAction}
               onBeginEdit={onBeginEdit}
               onRegenerate={onRegenerate}

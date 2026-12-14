@@ -715,6 +715,7 @@ impl MatterService {
                         },
                         binding,
                         request.handoff,
+                        crate::supervisor::SessionMessageSender::ParentBot,
                     )
                     .map(|sent| sent.summary)
             }

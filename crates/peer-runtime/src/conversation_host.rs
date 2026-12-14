@@ -1212,6 +1212,14 @@ impl NativeConversationRuntime {
         )
         .await?;
         let delegated_materials = self.delegated_materials.as_ref().filter(|_| delegated);
+        if delegated {
+            user_message["senderRole"] = json!("parent_bot");
+            user_message["senderKind"] = json!(if options.resume_from.is_none() {
+                "task_brief"
+            } else {
+                "parent_steer"
+            });
+        }
         if options.resume_from.is_none()
             && let Some(materials) = delegated_materials
             && !materials.opening_attachments.is_empty()

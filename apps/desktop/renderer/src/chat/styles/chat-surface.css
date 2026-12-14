@@ -239,6 +239,192 @@
   overflow-wrap: anywhere;
 }
 
+/* ── Sub-task transcript participant differentiation (Frost v2 Paper / Obsidian) ── */
+.chat-msg-role-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-sans);
+  font-size: var(--ui-font-caption, 11px);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.4;
+  padding: 2px var(--space-2);
+  border-radius: var(--ui-radius-pill);
+}
+.chat-msg-role-icon {
+  flex-shrink: 0;
+}
+.chat-msg-user .chat-msg-role-badge--parent_brief {
+  color: var(--state-confirm);
+  background: color-mix(in srgb, var(--azure-seal) 10%, var(--paper-raised));
+}
+.chat-msg-user .chat-msg-role-badge--parent_brief .chat-msg-role-icon {
+  color: var(--azure-seal);
+}
+.chat-msg-user .chat-msg-role-badge--parent_steer {
+  color: var(--graphite-base);
+  background: color-mix(in srgb, var(--azure-seal) 8%, var(--paper-raised));
+}
+.chat-msg-user .chat-msg-role-badge--parent_steer .chat-msg-role-icon {
+  color: var(--azure-seal);
+}
+.chat-msg-user .chat-msg-role-badge--user_followup {
+  color: var(--graphite-base);
+  background: var(--control-fill);
+}
+.chat-msg-assistant .chat-msg-role-badge--subagent {
+  color: var(--graphite-soft);
+  background: transparent;
+  padding-inline: 0;
+  font-family: var(--font-mono);
+}
+.chat-msg-assistant .chat-msg-role-badge--subagent .chat-msg-role-icon {
+  color: var(--azure-seal);
+}
+
+.chat-msg-subtask-dispatch,
+.chat-msg-subtask-steer {
+  position: relative;
+  overflow: hidden;
+  background: var(--paper-sunken);
+  border: 1px solid var(--ui-border-subtle, var(--chrome-hairline));
+  border-radius: var(--ui-radius-message);
+  padding: var(--space-3) var(--space-4) var(--space-3) calc(var(--space-4) + 3px);
+}
+.chat-msg-subtask-dispatch::before,
+.chat-msg-subtask-steer::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--azure-seal);
+}
+.chat-msg-subtask-steer::before {
+  background: var(--azure-soft);
+}
+.chat-msg-subtask-dispatch .chat-msg-meta,
+.chat-msg-subtask-steer .chat-msg-meta {
+  align-items: center;
+  margin-bottom: var(--space-2);
+}
+
+.chat-msg-subtask-user {
+  position: relative;
+  overflow: hidden;
+  background: var(--paper-base);
+  border: 1px solid var(--ui-border-default, var(--chrome-hairline-strong));
+  border-radius: var(--ui-radius-message);
+  padding: var(--space-3) var(--space-4) var(--space-3) calc(var(--space-4) + 3px);
+}
+.chat-msg-subtask-user::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--graphite-soft);
+}
+.chat-msg-subtask-user .chat-msg-meta {
+  align-items: center;
+  margin-bottom: var(--space-2);
+}
+
+.chat-msg-assistant.chat-msg-subtask-agent .chat-msg-meta {
+  align-items: center;
+}
+.chat-msg-assistant.chat-msg-subtask-process {
+  background: transparent;
+  border: 1px solid var(--ui-border-subtle, var(--chrome-hairline));
+  border-radius: var(--ui-radius-row);
+  padding: var(--space-2) var(--space-3);
+}
+.chat-msg-assistant.chat-msg-subtask-process .chat-msg-meta {
+  margin-bottom: var(--space-1);
+}
+.chat-msg-assistant.chat-msg-subtask-process .assistant-segments {
+  gap: var(--space-2);
+}
+.chat-msg-assistant.chat-msg-subtask-process .chat-msg-footer {
+  margin-top: 0;
+}
+
+.chat-subtask-brief {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.chat-subtask-brief-title {
+  font-size: var(--ui-font-body, 14px);
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--graphite-base);
+  overflow-wrap: anywhere;
+}
+.chat-subtask-brief-objective {
+  font-size: var(--ui-font-control, 13px);
+  line-height: 1.6;
+  color: var(--graphite-base);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.chat-subtask-brief-objective.is-summary {
+  color: var(--graphite-soft);
+}
+.chat-subtask-brief-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.chat-subtask-brief-section-label {
+  font-size: var(--ui-font-caption, 11px);
+  font-weight: 600;
+  color: var(--graphite-soft);
+}
+.chat-subtask-brief-criteria {
+  margin: 0;
+  padding-left: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--ui-font-control, 13px);
+  line-height: 1.5;
+  color: var(--graphite-base);
+}
+.chat-subtask-brief-criterion {
+  overflow-wrap: anywhere;
+}
+.chat-subtask-brief-meta {
+  font-size: var(--ui-font-caption, 11px);
+  font-family: var(--font-mono);
+  color: var(--graphite-soft);
+}
+.chat-subtask-brief-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 3px var(--space-2);
+  border: 1px solid var(--ui-border-subtle, var(--chrome-hairline));
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--paper-raised);
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-meta, 12px);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--za-motion-fast), background-color var(--za-motion-fast), border-color var(--za-motion-fast);
+}
+.chat-subtask-brief-toggle:hover {
+  color: var(--graphite-base);
+  background: var(--control-fill-hover);
+  border-color: var(--chrome-hairline-strong);
+}
+.chat-subtask-brief-toggle:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
+}
+
 .streaming-cursor {
   display: inline-block;
   color: var(--azure-seal);

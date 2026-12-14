@@ -18,6 +18,7 @@ import {
   migrateToSegments,
   parseSerializedToolSegments,
 } from './streamSegments';
+import { readMessageSenderMeta } from './subtaskMessageIdentity';
 import { mapInChunks } from './yieldToMain';
 import type { ContextAccountingSnapshot } from '@peer-agent/protocol';
 import type {
@@ -95,6 +96,7 @@ export async function loadConversationMessages(conversationId: string, options?:
       const msg: ChatMsg = {
         id: (m.id as string) || nextId(),
         role: roleRaw === 'tool' ? 'assistant' : role,
+        ...readMessageSenderMeta(m),
         content: (m.content as string) || '',
         timestamp: Number.isFinite(rawTs) ? rawTs : undefined,
       };
