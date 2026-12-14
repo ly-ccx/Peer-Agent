@@ -4602,22 +4602,12 @@ async fn check_adr145_desktop_direct_approval(
     let workspace = created["profile"]["workspaceId"].as_str().unwrap();
     let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
     if legacy_bot {
-        let index = home.join("conversations/index.jsonl");
-        let contents = fs::read_to_string(&index).unwrap();
-        let mut changed = false;
-        let mut updated = String::new();
-        for row in contents.lines() {
-            let mut metadata: Value = serde_json::from_str(row).unwrap();
-            if metadata["id"] == conversation {
+        peer_store::ConversationStore::new(&home)
+            .fixture_edit_metadata(conversation, |metadata| {
                 assert_eq!(metadata["role"], "project_agent");
                 metadata["mode"] = json!("chat");
-                changed = true;
-            }
-            updated.push_str(&metadata.to_string());
-            updated.push('\n');
-        }
-        assert!(changed);
-        fs::write(index, updated).unwrap();
+            })
+            .unwrap();
     }
     client
         .call("project.bot.hostConfigure", json!({"enabled":true}))
