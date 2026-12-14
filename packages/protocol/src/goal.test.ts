@@ -429,16 +429,22 @@ test('handoff reasons, legacy target fallback and actions agree with native and 
 });
 
 test('handoff terminal receipts and stopped reasons never format internal codes', async () => {
-  const { handoffActions } = await import('./handoff-card.ts');
+  const { handoffActions, handoffReason } = await import('./handoff-card.ts');
   const deliveryBinding: GoalDeliveryBinding = { executionIsolation: 'worktree', repoId: 'r',
     targetBranch: 'settings', targetBranchSource: 'workspace_head', boundAt: 't' };
+  assert.equal(handoffReason('lifecycle_hook_denied'), 'securityCheck');
   for (const stoppedReason of ['target_branch_mismatch', 'base_branch_checked_out_dirty', 'base_branch_missing',
-    'publish_remote_missing', 'publish_push_failed', 'worktree_has_uncommitted_changes', 'unexpected_code']) {
+    'publish_remote_missing', 'publish_push_failed', 'worktree_has_uncommitted_changes',
+    'lifecycle_hook_denied', 'unexpected_code']) {
     for (const locale of ['zh', 'en'] as const) {
       const deliveryHandoff = { status: 'stopped' as const, stoppedReason, updatedAt: 't' };
       assert.doesNotMatch(formatGoalDeliveryHandoff({ deliveryBinding, deliveryHandoff }, { locale })!, /_/);
     }
   }
+  assert.match(
+    formatGoalDeliveryHandoff({ deliveryBinding, deliveryHandoff: { status: 'stopped', stoppedReason: 'lifecycle_hook_denied', updatedAt: 't' } }, { locale: 'en' })!,
+    /Pre-handoff security scan failed/,
+  );
   assert.deepEqual(handoffActions('closed_external'), []);
   assert.deepEqual(handoffActions('published_branch'), ['mark_already_landed']);
   assert.deepEqual(handoffActions('already_landed'), ['mark_already_landed']);

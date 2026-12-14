@@ -89,6 +89,7 @@ export function handoffReason(reason?: string) {
     case 'worktree_dirty': return 'worktree';
     case 'candidate_evidence_missing':
     case 'handoff_evidence_required': return 'evidence';
+    case 'lifecycle_hook_denied': return 'securityCheck';
     case 'git_merge_failed': return 'failed';
     case 'handoff_confirmation_required':
     case 'acceptance_required': return 'ready';

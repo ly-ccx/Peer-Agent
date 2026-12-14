@@ -148,6 +148,7 @@ function handoffStoppedReasonLabel(reason: string | undefined, locale: 'zh' | 'e
     case 'conflict': return label('存在合并冲突。', 'Merge conflicts detected.');
     case 'worktree': return label('任务工作树有未提交改动或未完成的 Git 操作。', 'The task worktree is not clean.');
     case 'evidence': return label('缺少候选提交的核验证据。', 'Candidate review evidence is missing.');
+    case 'securityCheck': return label('合回前安全扫描未通过（新增改动包含疑似敏感凭证、二进制文件或超出扫描上限），请核查改动内容。', 'Pre-handoff security scan failed (possible secret, binary file, or diff limit exceeded in added lines). Inspect the changed files.');
     case 'failed': return label('Git 合并失败。', 'Git merge failed.');
     case 'ready': return label('待合回改动', 'Ready to merge');
   }

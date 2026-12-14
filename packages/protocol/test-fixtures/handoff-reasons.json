@@ -8,6 +8,7 @@
   ["worktree_dirty", "worktree", "任务工作树", "recheck_target"],
   ["candidate_evidence_missing", "evidence", "缺少候选提交的核验证据", "recheck_target"],
   ["handoff_evidence_required", "evidence", "缺少候选提交的核验证据", "recheck_target"],
+  ["lifecycle_hook_denied", "securityCheck", "合回前安全扫描未通过", "recheck_target"],
   ["git_merge_failed", "failed", "Git 合并失败", "recheck_target"],
   ["unexpected_code", "unknown", "合回已暂停", "recheck_target"],
   ["handoff_confirmation_required", "ready", "待合回改动", "merge_now"]

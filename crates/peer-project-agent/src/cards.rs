@@ -1395,6 +1395,10 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
                 "缺少候选提交的核验证据",
                 "Candidate review evidence is missing",
             ),
+            "lifecycle_hook_denied" => (
+                "合回前安全扫描未通过（新增改动包含疑似敏感凭证、二进制文件或超出扫描上限），请核查改动内容",
+                "Pre-handoff security scan failed (possible secret, binary file, or diff limit exceeded in added lines). Inspect the changed files",
+            ),
             "git_merge_failed" => ("Git 合并失败", "Git merge failed"),
             _ if row.actions.contains(&HandoffAction::MergeNow) => ("待合回改动", "Ready to merge"),
             _ => ("合回已暂停，请重新检查", "Merge paused. Check again"),

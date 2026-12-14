@@ -432,6 +432,7 @@ export type TranslationKey =
   | 'projectAgent.handoff.changed'
   | 'projectAgent.handoff.worktree'
   | 'projectAgent.handoff.evidence'
+  | 'projectAgent.handoff.securityCheck'
   | 'projectAgent.handoff.failed'
   | 'projectAgent.handoff.unknown'
   | 'projectAgent.handoff.unavailable'
@@ -2866,6 +2867,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.handoff.changed': '目标分支或提交已变化，请核对原目标后重新检查。',
     'projectAgent.handoff.worktree': '任务工作树有未提交改动或未完成的 Git 操作。',
     'projectAgent.handoff.evidence': '缺少候选提交的核验证据，暂时无法合回。',
+    'projectAgent.handoff.securityCheck': '合回前安全扫描未通过（新增改动包含疑似敏感凭证、二进制文件或超出扫描上限），请核查改动内容。',
     'projectAgent.handoff.failed': 'Git 合并失败，请核对目标分支和任务状态。',
     'projectAgent.handoff.unknown': '暂时无法合回，请查看任务详情。',
     'projectAgent.handoff.unavailable': '卡片状态已变化或操作不可用，请刷新后重试。',
@@ -5011,6 +5013,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.handoff.changed': 'The target branch or commit changed. Verify the original target and recheck.',
     'projectAgent.handoff.worktree': 'The task worktree has local changes or an unfinished Git operation.',
     'projectAgent.handoff.evidence': 'Review evidence for the candidate commit is missing.',
+    'projectAgent.handoff.securityCheck': 'Pre-handoff security scan failed (possible secret, binary file, or diff limit exceeded in added lines). Inspect the changed files.',
     'projectAgent.handoff.failed': 'Git could not merge the changes. Check the target branch and task status.',
     'projectAgent.handoff.unknown': 'Merge paused. Check the task details.',
     'projectAgent.handoff.unavailable': 'The card has changed or the action is unavailable. Refresh and try again.',
