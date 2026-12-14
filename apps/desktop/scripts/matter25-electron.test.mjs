@@ -146,7 +146,11 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
   await resize(1200, 1060);
   await open('icons');
   await page.locator('.spec').first().waitFor();
-  const fallback = await page.locator('.spec').first().screenshot();
+  // A valid 1×1 PNG keeps gallery setup independent of hidden-window frame timing.
+  const fallback = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  );
   const photos = await Promise.all(photoFiles.map(async name => 'data:image/png;base64,' + (process.env.PEER_CRAFT_GALLERY_INPUT
     ? await readFile(path.join(process.env.PEER_CRAFT_GALLERY_INPUT, name)) : fallback).toString('base64')));
   await page.addInitScript(photos => { window.photos = photos; }, photos);

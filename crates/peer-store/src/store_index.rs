@@ -52,6 +52,41 @@ fn lease(root: &Path, exclusive: bool) -> Result<File> {
     .map_err(io)?;
     Ok(f)
 }
+
+/// Reset a disposable fixture root after its host has been dropped.
+#[cfg(feature = "test-fixtures")]
+pub fn reset_for_test(root: &Path) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let _guard = loop {
+        // A checkout can return to the global pool while we wait for maintenance.
+        pool::evict(root);
+        match lease(root, true) {
+            Ok(guard) => break guard,
+            Err(error) if Instant::now() >= deadline => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("store-index fixture lease at {}: {error:?}", root.display()),
+                ));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    pool::evict(root);
+    for name in [DB, "store-index.sqlite-wal", "store-index.sqlite-shm"] {
+        let path = root.join(name);
+        if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+    }
+    let events = root.join("store-events/conversation");
+    if events.try_exists()? {
+        fs::remove_dir_all(events)?;
+    }
+    Ok(())
+}
+
 fn connect(path: &Path, new: bool) -> Result<Connection> {
     use rusqlite::OpenFlags as F;
     for ext in ["", "-wal", "-shm"] {
