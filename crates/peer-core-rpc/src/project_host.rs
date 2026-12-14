@@ -1288,6 +1288,7 @@ impl ProjectHostRuntime {
                         if report.flushed_digest
                             || report.recovered_verifications > 0
                             || report.settled_deliveries > 0
+                            || report.reclaimed_worktrees > 0
                         {
                             rt.emit_conversation_changed(&ws, None);
                             rt.emit_changed(vec![ws.clone()]);

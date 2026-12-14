@@ -217,8 +217,9 @@ pub use skill_packs::{
     render_unactivated_pack_catalog,
 };
 pub use supervisor::{
-    DEFAULT_WORKER_MAX_TURNS, MessageSessionOutcome, MessageSessionRequest, SessionSupervisor,
-    SpawnCriterion, SpawnSessionRequest, WorkSessionReport, WorkSessionSummary,
+    DEFAULT_WORKER_MAX_TURNS, DEFAULT_WORKTREE_GC_MIN_IDLE_SECS, MessageSessionOutcome,
+    MessageSessionRequest, SessionSupervisor, SpawnCriterion, SpawnSessionRequest,
+    WorkSessionReport, WorkSessionSummary, WorktreeGcSweepReport,
 };
 pub use system_context::{ProjectAgentContextInput, assemble_project_agent_context};
 pub use verifier::{

@@ -5,7 +5,10 @@ use crate::worktree::{CleanupIntent, MergeIntent};
 mod card;
 mod claims;
 mod delivery;
+mod gc;
 mod review;
+
+pub use gc::{DEFAULT_WORKTREE_GC_MIN_IDLE_SECS, WorktreeGcSweepReport};
 
 pub(crate) const WORKTREE_WRITE_RECONCILIATION: &str = "worktree_write_reconciliation_required";
 
@@ -148,6 +151,12 @@ impl SessionSupervisor {
     }
 
     pub(super) fn has_unsettled_write(&self, plan: &Value) -> Result<bool, ProjectError> {
+        let origin = &plan["delegationOrigin"];
+        let recovery = &plan["worktreeWriteRecovery"];
+        let recovered_unknown = recovery["priorBlockedReason"] == "execution_outcome_unknown"
+            && recovery["disposition"] == "discard"
+            && recovery["priorExecutionGeneration"] == origin["executionGeneration"]
+            && plan["worktreeCleanup"]["status"] == "cleaned";
         if matches!(
             plan["runner"]["blockedReason"].as_str(),
             Some(
@@ -155,10 +164,21 @@ impl SessionSupervisor {
                     | "cancelled_outcome_unknown"
                     | "coordination_reconciliation_required"
             )
-        ) || matches!(
-            derive_session_status(plan).as_str(),
-            "stopping" | "awaiting_outcome" | "interrupted" | "verifying"
-        ) {
+        ) || (origin["runtimeOutcome"] == "unknown" && !recovered_unknown)
+            || origin["phase"] == "awaiting_outcome"
+            || matches!(
+                origin["cancellation"]["phase"].as_str(),
+                Some("stopping" | "awaiting_outcome")
+            )
+            || matches!(
+                origin["takeover"]["phase"].as_str(),
+                Some("stopping" | "awaiting_outcome")
+            )
+            || matches!(
+                derive_session_status(plan).as_str(),
+                "stopping" | "awaiting_outcome" | "interrupted" | "verifying"
+            )
+        {
             return Ok(true);
         }
         self.has_unsettled_conversation_write(plan)
@@ -168,19 +188,35 @@ impl SessionSupervisor {
         for id in ["workerConversationId", "verifierConversationId"]
             .into_iter()
             .filter_map(|key| plan["delegationOrigin"][key].as_str())
+            .filter(|id| !id.is_empty())
         {
-            if self
-                .conversations
-                .read_conversation_execution(id)?
-                // Missing provider token counts do not imply an outstanding write.
-                // permits_new_run requires a valid stopped execution, no pending
-                // tools, and committed accounting even when counts are unknown.
-                .is_some_and(|run| !run.permits_new_run())
-            {
-                return Ok(true);
+            match self.conversations.read_conversation_execution(id) {
+                // Missing provider token counts or uncommitted usage accounting do not
+                // imply an outstanding write once a valid stop observation confirms
+                // runner idle, admission closed, zero pending tools, and zero handles.
+                Ok(Some(run))
+                    if !run.permits_new_run()
+                        && !(run.valid()
+                            && run.stop.is_some()
+                            && run.pending_tools.is_empty()
+                            && run.handles.is_empty()) =>
+                {
+                    return Ok(true);
+                }
+                Ok(_) | Err(peer_store::StoreError::NotFound) => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(false)
+    }
+
+    fn has_live_host_execution(&self, plan: &Value) -> bool {
+        self.has_live_episode(plan)
+            || self.verifying_sessions.lock().map_or(true, |active| {
+                plan["delegationOrigin"]["sessionId"]
+                    .as_str()
+                    .is_some_and(|sid| active.contains_key(sid))
+            })
     }
 
     fn native_worker_stop_confirmed(&self, plan: &Value) -> Result<bool, ProjectError> {
@@ -896,14 +932,18 @@ impl SessionSupervisor {
                 "worktree_cleanup_reconciliation_required",
             ));
         }
+        let auto_gc = operation.operation_id.starts_with("auto-gc-");
         let mut receipt = json!({
             "status":"cleaned", "discarded":cleanup.discard, "taskHead":cleanup.task_head,
             "changedFiles":changed_files, "updatedAt":now_iso(),
         });
+        if auto_gc {
+            receipt["reason"] = json!("auto_gc");
+        }
         if cleanup.force_target.is_some() {
             receipt["forced"] = json!(true);
         }
-        let retain_branch = operation.operation_id.starts_with("workbench-")
+        let retain_branch = (operation.operation_id.starts_with("workbench-") || auto_gc)
             && (cleanup.matter_target.is_none() || cleanup.task_head != handle.baseline_commit);
         if retain_branch {
             receipt["branchReason"] = json!(if cleanup.task_head != handle.baseline_commit {
@@ -1048,6 +1088,7 @@ impl SessionSupervisor {
                     // A still-present checkout may have changed after the
                     // original owner decision. Never repeat destructive work.
                     if (operation.operation_id.starts_with("workbench-")
+                        || operation.operation_id.starts_with("auto-gc-")
                         || plan["externalClosure"].is_object())
                         && handle.worktree_path.try_exists().unwrap_or(true)
                     {
@@ -1174,7 +1215,10 @@ impl SessionSupervisor {
         inspect_claims: bool,
     ) -> Result<Value, ProjectError> {
         let mut reasons = Vec::new();
-        if !session_execution_ended(plan) || self.paused_or_unknown_write(plan)? {
+        if !session_execution_ended(plan)
+            || self.has_live_host_execution(plan)
+            || self.paused_or_unknown_write(plan)?
+        {
             reasons.push("active_or_unknown");
         }
         if !plan["worktreeOperation"].is_null() {
@@ -1223,18 +1267,28 @@ impl SessionSupervisor {
         let delivered = git["commit"].is_string()
             && worktree::workbench::delivered_head(&self.data_home, plan)
                 .is_some_and(|sha| git["commit"] == sha);
+        let closed_external_landed = worktree::workbench::handoff_closed_external_landed(plan);
         if git["merged"] == false && !delivered {
             reasons.push("unmerged_commits");
         }
         if git["ignoredFilesCount"].as_u64().unwrap_or(0) > 0 {
+            let terminal_status = matches!(
+                plan["status"].as_str(),
+                Some("cancelled" | "failed" | "abandoned")
+            ) || matches!(
+                derive_session_status(plan).as_str(),
+                "accepted" | "cancelled" | "failed" | "superseded"
+            ) || plan["resultAcceptance"]["acceptedAt"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+                || plan["deliveryHandoff"]["status"] == "delivered"
+                || self
+                    .worker_view(plan)
+                    .is_ok_and(|w| w["disposition"] == "abandoned");
             let settled = delivered
-                || git["merged"] == true
-                    && (git["branchWillBeRetained"] == true
-                        || plan["status"] == "cancelled"
-                        || plan["deliveryHandoff"]["status"] == "delivered"
-                        || self
-                            .worker_view(plan)
-                            .is_ok_and(|w| w["disposition"] == "abandoned"));
+                || closed_external_landed
+                || (git["merged"] == true
+                    && (git["branchWillBeRetained"] == true || terminal_status));
             if !settled {
                 reasons.push("unsettled_worktree");
             }

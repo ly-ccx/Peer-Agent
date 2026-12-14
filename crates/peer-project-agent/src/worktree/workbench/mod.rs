@@ -5,7 +5,9 @@ use peer_store::matter::{
 };
 mod cleanup;
 pub(super) use cleanup::ignored_output;
-pub(crate) use cleanup::{Previews, delivered_head, git_snapshot, observed_head};
+pub(crate) use cleanup::{
+    Previews, delivered_head, git_snapshot, handoff_closed_external_landed, observed_head,
+};
 pub(crate) mod ports;
 mod refs;
 

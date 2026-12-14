@@ -84,6 +84,48 @@ impl Previews {
         Ok(preview.clone())
     }
 }
+pub(crate) fn handoff_closed_external_landed(plan: &Value) -> bool {
+    let handoff = &plan["deliveryHandoff"];
+    handoff["status"] == "closed_external"
+        && (handoff["alreadyLanded"] == true
+            || handoff["alreadyLandedOn"].is_object()
+            || handoff["landedCommit"].as_str().is_some_and(valid_oid))
+}
+
+fn push_unique_commit(tips: &mut Vec<String>, tip: Option<String>) {
+    if let Some(tip) = tip
+        && !tips.contains(&tip)
+    {
+        tips.push(tip);
+    }
+}
+
+fn resolve_authoritative_branch_tips(
+    repo: &Path,
+    reference: &str,
+    task_branch: &str,
+    tips: &mut Vec<String>,
+) {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return;
+    }
+    let normalized = expected_branch(reference);
+    if normalized == Some(task_branch) {
+        return;
+    }
+    if reference.starts_with("refs/remotes/") && safe_base_ref(reference) {
+        push_unique_commit(tips, resolve_commit(repo, reference));
+    }
+    if let Some(branch) = normalized {
+        push_unique_commit(tips, resolve_commit(repo, &format!("refs/heads/{branch}")));
+        push_unique_commit(
+            tips,
+            resolve_commit(repo, &format!("refs/remotes/origin/{branch}")),
+        );
+    }
+}
+
 pub(crate) fn git_snapshot(
     adapter: &GoalWorktreeAdapter,
     plan: &Value,
@@ -106,23 +148,72 @@ pub(crate) fn git_snapshot(
     {
         return Err(invalid());
     }
-    let tip = resolve_commit(
-        &handle.repository_root,
-        &format!("refs/heads/{}", handle.target_branch),
-    )
-    .ok_or_else(invalid)?;
+    let repo = &handle.repository_root;
+    let target_tip = resolve_commit(repo, &format!("refs/heads/{}", handle.target_branch));
+    let mut authoritative_tips = Vec::new();
+    push_unique_commit(&mut authoritative_tips, target_tip.clone());
+    if let Some(base_ref) = plan["deliveryBinding"]["baseRef"].as_str() {
+        resolve_authoritative_branch_tips(repo, base_ref, &handle.branch, &mut authoritative_tips);
+    }
+    let handoff = &plan["deliveryHandoff"];
+    for field in ["targetBranch", "deliveredTargetBranch", "landedRef"] {
+        if let Some(reference) = handoff[field].as_str() {
+            resolve_authoritative_branch_tips(
+                repo,
+                reference,
+                &handle.branch,
+                &mut authoritative_tips,
+            );
+        }
+    }
+    let closed_external_landed = handoff_closed_external_landed(plan);
+    let handoff_delivered = handoff["status"] == "delivered";
+    let mut landed_commit_tip = None;
+    if handoff_delivered || closed_external_landed {
+        if let Some(sha) = handoff["landedCommit"].as_str().filter(|s| valid_oid(s))
+            && let Some(resolved) = resolve_commit(repo, sha)
+        {
+            landed_commit_tip = Some(resolved.clone());
+            push_unique_commit(&mut authoritative_tips, Some(resolved));
+        }
+        if handoff_delivered {
+            for field in ["commitSha", "deliveredCommit"] {
+                if let Some(sha) = handoff[field].as_str().filter(|s| valid_oid(s)) {
+                    push_unique_commit(&mut authoritative_tips, resolve_commit(repo, sha));
+                }
+            }
+        }
+    }
     let mut git = candidate_worktree_revision(&plan["deliveryBinding"]).ok_or_else(invalid)?;
+    let head_commit = git["commit"].as_str().ok_or_else(invalid)?.to_owned();
+    let no_new_commits = head_commit == handle.baseline_commit;
+    if target_tip.is_none() && authoritative_tips.is_empty() && !no_new_commits {
+        return Err(invalid());
+    }
     let (count, digest) = ignored_output(path)?;
     git["ignoredFilesCount"] = json!(count);
     git["ignoredDigest"] = json!(digest);
     git["dirty"] = json!(lifecycle::dirty_summary(path)?);
-    git["merged"] = json!(run_git(path, &["merge-base", "--is-ancestor", "HEAD", &tip]).is_ok());
+    let ancestor_of_target = authoritative_tips
+        .iter()
+        .any(|tip| run_git(path, &["merge-base", "--is-ancestor", "HEAD", tip]).is_ok());
+    let patch_equivalent_landed = !no_new_commits
+        && !ancestor_of_target
+        && closed_external_landed
+        && landed_commit_tip.as_deref().is_some_and(|tip| {
+            local_checkout_git(
+                repo,
+                &["cherry", tip, &head_commit, &handle.baseline_commit],
+            )
+            .is_ok_and(|out| !out.is_empty() && out.lines().all(|line| line.starts_with("- ")))
+        });
+    git["merged"] = json!(no_new_commits || ancestor_of_target || patch_equivalent_landed);
     let intent = adapter.plan_matter_cleanup(handle, id, Some(true), None, None, None)?;
     if git["commit"] != intent.task_head {
         return Err(invalid());
     }
     git["branchWillBeRetained"] = json!(intent.has_task_commits(handle));
-    git["targetTip"] = json!(tip);
+    git["targetTip"] = json!(target_tip.or_else(|| authoritative_tips.into_iter().next()));
     Ok(git)
 }
 

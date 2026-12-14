@@ -69,6 +69,7 @@ mod runtime_identity;
 mod verification;
 mod worker_fence;
 mod worktree_lifecycle;
+pub use worktree_lifecycle::{DEFAULT_WORKTREE_GC_MIN_IDLE_SECS, WorktreeGcSweepReport};
 pub(crate) use worktree_lifecycle::{
     WORKTREE_WRITE_RECONCILIATION, worktree_write_reconciliation_pending,
 };
