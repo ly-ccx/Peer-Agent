@@ -518,7 +518,7 @@ impl NativeConversationRuntime {
         if !access.follows_bot()
             && peer_browser::managed::TargetManager::recover_after_restart(home.as_ref()).is_err()
         {
-            eprintln!("browser_profile_cleanup_incomplete");
+            crate::diagnostics::stderr_line(format_args!("browser_profile_cleanup_incomplete"));
         }
         Self {
             home: home.as_ref().into(),
@@ -2578,7 +2578,7 @@ fn finish_diagnostic(
         return detail;
     };
     let phases = format!("loop={primary} cleanup={}", cleanup.0);
-    eprintln!("conversation {phases}");
+    crate::diagnostics::stderr_line(format_args!("conversation {phases}"));
     Some(match detail {
         Some(detail) => format!("{detail} ({phases})"),
         None => phases,

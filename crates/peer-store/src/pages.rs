@@ -659,13 +659,16 @@ fn publish(
     write_json(directory, "meta.json", head, lock)?;
     // HEAD and its verified revision already committed. A later get repairs the projection.
     if let Err(error) = write_raw(directory, "content", content.as_bytes(), lock) {
-        eprintln!("{} store=pages phase=content_projection", error.code());
+        crate::stderr_diagnostic(format_args!(
+            "{} store=pages phase=content_projection",
+            error.code()
+        ));
     }
     lock.check_owned().map_err(|_| PageError::CommitUncertain)?;
     if revision > RETAIN
         && let Err(error) = revisions.remove_file(&format!("{}.json", revision - RETAIN))
     {
-        eprintln!("{error:?} store=pages phase=revision_prune");
+        crate::stderr_diagnostic(format_args!("{error:?} store=pages phase=revision_prune"));
     }
     Ok(receipt(head, true))
 }

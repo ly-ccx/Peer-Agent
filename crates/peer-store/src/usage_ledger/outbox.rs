@@ -167,7 +167,7 @@ fn warn(hash: &str, stage: &str, error: StoreError, retry: &Retry, backlog: usiz
     let diagnostic = json!({"key_hash":hash,"stage":stage,"code":error.code(),"attempt":retry.attempt,
         "next_retry_ms":retry.next.saturating_duration_since(Instant::now()).as_millis() as u64,
         "oldest_pending_ms":retry.started.elapsed().as_millis() as u64,"backlog":backlog,"manual":retry.attempt>=10});
-    let _ = writeln!(std::io::stderr(), "{diagnostic}");
+    crate::stderr_diagnostic(format_args!("{diagnostic}"));
 }
 fn attempt(job: Job, retries: &mut HashMap<Job, Retry>) {
     let now = Instant::now();

@@ -409,14 +409,12 @@ fn observe_write(db: &Connection, path: &Path, elapsed: Duration) {
         db.pragma_query_value(None, "wal_autocheckpoint", |r| r.get::<_, u64>(0)),
         db.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0)),
     ) {
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr(),
+        crate::stderr_diagnostic(format_args!(
             "matter_wal bytes={bytes} slots={} autocheckpoint={pages} writes={} write_us={}",
             bytes.saturating_sub(32) / (size + 24),
             COUNT.load(Relaxed),
             MICROS.load(Relaxed)
-        );
+        ));
     }
 }
 

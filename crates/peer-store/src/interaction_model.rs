@@ -1469,7 +1469,10 @@ fn schedule(reader: &InteractionReader<'_>) -> Result<(), StoreError> {
                                 | StoreError::NotFound
                         )
                     {
-                        eprintln!("{} store=interaction phase=build", error.code());
+                        crate::stderr_diagnostic(format_args!(
+                            "{} store=interaction phase=build",
+                            error.code()
+                        ));
                     }
                     if let Err(
                         error @ (StoreError::HistoryCorrupt

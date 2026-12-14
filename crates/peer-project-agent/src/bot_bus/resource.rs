@@ -200,7 +200,7 @@ pub struct WorkerPermit {
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
         if let Err(e) = self.bus.store.transaction(|tx| tx.finish_worker(&self.id)) {
-            eprintln!("bus worker settlement: {e}");
+            peer_runtime::diagnostics::stderr_line(format_args!("bus worker settlement: {e}"));
         }
         self.bus.committed();
     }

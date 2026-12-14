@@ -404,7 +404,10 @@ impl PeerControlHost for ControlBroker {
             "INVALID_ENVELOPE" | "INVALID_META" | "INVALID_ARGUMENTS"
         ) {
             let tool = event.tool.map_or("-", ControlTool::wire_name);
-            eprintln!("peer_control tool={tool} code={}", event.code);
+            crate::diagnostics::stderr_line(format_args!(
+                "peer_control tool={tool} code={}",
+                event.code
+            ));
         }
     }
 }

@@ -256,7 +256,7 @@ pub(crate) fn refresh_published(home: &Path) {
         .and_then(|mut index| index.refresh(home, Source::Peer))
         .is_err()
     {
-        eprintln!("usage-index peer refresh pending");
+        crate::stderr_diagnostic(format_args!("usage-index peer refresh pending"));
     }
 }
 impl UsageIndex {
