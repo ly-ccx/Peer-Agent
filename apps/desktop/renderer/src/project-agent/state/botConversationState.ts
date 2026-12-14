@@ -2,7 +2,7 @@ import { readMatterRunFailureReceipt } from './matterFailurePresentation.ts';
 import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { isMemoryRevision, isMemoryScopeKey, type MemoryRef } from '@peer-agent/protocol';
 import { readTraceModelSpans, readTraceSummary, readTraceTool, readWorkReplyTrace, traceNumber } from './replyTraceFacts.ts';
-import { BOT_CONTEXT_BOUNDARY_KIND, readAcpDenialDiagnostic } from '@peer-agent/protocol';
+import { BOT_CONTEXT_BOUNDARY_KIND, BOT_TIMEOUT_METHODS, type BotProtocolTimeout, readAcpDenialDiagnostic } from '@peer-agent/protocol';
 import { readDirectSteps } from './botDirectSteps.ts';
 /**
  * 机器人对话的纯投影。分页、乐观发送和时间分隔都不碰 IPC。
@@ -74,7 +74,7 @@ export interface BotChatCard {
   readonly recoveryWorkState?: ProjectWorkState;
   readonly failureStatus?: ProjectReplyFailureStatus;
   readonly recoveryAction?: ProjectReplyRecoveryAction;
-  readonly meta?: ProjectAgentFailureFacts & { readonly timeout?: ProtocolTimeout; readonly restoreTimeout?: ProtocolTimeout };
+  readonly meta?: ProjectAgentFailureFacts & { readonly timeout?: BotProtocolTimeout; readonly restoreTimeout?: BotProtocolTimeout };
 }
 
 export { agentFailurePresentation } from './recoveryPresentation.ts';
@@ -920,25 +920,15 @@ function safeFailureParam(value: unknown): string | undefined {
     ? value : undefined;
 }
 
-const protocolMethods = ['initialize', 'session/load', 'session/resume', 'session/new', 'session/set_model',
-  'session/set_config_option', 'session/close', 'session/prompt'] as const;
-
-interface ProtocolTimeout {
-  method: typeof protocolMethods[number];
-  phase: 'write' | 'response';
-  elapsed: number;
-  budget: number;
-}
-
-function readProtocolTimeout(value: unknown): ProtocolTimeout | undefined {
+function readProtocolTimeout(value: unknown): BotProtocolTimeout | undefined {
   if (!value || typeof value !== 'object') return;
   const record = value as Record<string, unknown>;
-  const method = protocolMethods.find(name => name === record.method);
+  const method = BOT_TIMEOUT_METHODS.find(name => name === record.method);
   const { phase, elapsed_ms: elapsed, budget_ms: budget } = record;
   if (!method || (phase !== 'write' && phase !== 'response')
     || typeof elapsed !== 'number' || !Number.isSafeInteger(elapsed) || elapsed < 0
     || typeof budget !== 'number' || !Number.isSafeInteger(budget) || budget <= 0) return;
-  return { method, phase, elapsed, budget };
+  return { method, phase, elapsedMs: elapsed, budgetMs: budget };
 }
 
 function readFailureFacts(value: unknown): BotChatCard['meta'] {
@@ -954,7 +944,8 @@ function readFailureFacts(value: unknown): BotChatCard['meta'] {
   const facts = record.diagnostic as Record<string, unknown> | undefined;
   const timeout = readProtocolTimeout(facts?.timeout);
   const restoreTimeout = readProtocolTimeout(facts?.restoreTimeout);
-  if (!errorCode && !providerCode && !httpDetail && !providerParam && httpStatus === undefined && !diagnostic) return undefined;
+  if (!errorCode && !providerCode && !httpDetail && !providerParam && httpStatus === undefined
+    && !diagnostic && !timeout && !restoreTimeout) return undefined;
   return {
     ...(errorCode ? { errorCode } : {}),
     ...(providerCode ? { providerCode } : {}),

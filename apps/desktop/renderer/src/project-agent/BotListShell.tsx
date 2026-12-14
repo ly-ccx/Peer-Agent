@@ -3,7 +3,7 @@ import { HostLeasePill } from './bot-bus/HostLeasePill';
 import { getAutomationCopy } from '../automations/automationI18n';
 import { useWorkspaceDirectory } from './workspace/workspaceDirectory';
 import { useRosterCommands } from './workspace/useRosterCommands';
-import { stripPreviewMarkdown } from './workspace/rosterPreviewFormat';
+import { botPreview } from './state/botPreview';
 import { WorkspaceWorkDirectory, type WorkDirectory } from './workspace/WorkspaceWorkDirectory';
 import { GroupEditor } from './workspace/GroupEditor';
 import { GroupThread } from './workspace/GroupThread';
@@ -1302,7 +1302,7 @@ export function BotListShell({
                     {list.visible.slice(0, 4).map((item) => {
                       const timeLabel = formatBotListTime(item.lastActiveAt);
                       const cardMood = botAvatarMood(item.state);
-                      const previewText = stripPreviewMarkdown(item.preview).trim()
+                      const previewText = botPreview(item, i18n)
                         || (isZh ? '随时开始新的对话或交代任务' : 'Start a conversation or assign a task');
                       return (
                         <button
