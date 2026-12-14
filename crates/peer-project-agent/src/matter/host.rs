@@ -7,6 +7,7 @@ use peer_store::{
     matter::{OutboxIntent, RunLeaseExpiry},
 };
 
+mod delivery_reply;
 mod failure_receipt;
 
 impl MatterError {

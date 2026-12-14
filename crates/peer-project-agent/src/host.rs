@@ -2626,13 +2626,14 @@ impl NativeProjectHost {
             })
             .cloned()
             .collect();
-        if observed && !wake_cancel.is_cancelled() && !rendered.is_empty() {
+        let should_settle = observed && !wake_cancel.is_cancelled() && !rendered.is_empty();
+        if should_settle {
             if let TurnEndKind::ReplyCommitted { message_id } = &outcome.end {
                 matter_service
                     .publish_failure_reply(workspace_id, parent_id, conv_id, &rendered, message_id)
                     .map_err(|error| error.project_error())?;
             }
-            let mut delivered = rendered;
+            let mut delivered = rendered.clone();
             if quiet {
                 let unresolved = matter_service
                     .unresolved_review_wakes(workspace_id, conv_id, &delivered)
@@ -2669,6 +2670,18 @@ impl NativeProjectHost {
             );
         }
         self.pump_matter(workspace_id, parent_id);
+        if should_settle && let TurnEndKind::ReplyCommitted { message_id } = &outcome.end {
+            matter_service
+                .publish_delivery_reply(
+                    workspace_id,
+                    parent_id,
+                    conv_id,
+                    &rendered,
+                    &outcome.matter_changes,
+                    message_id,
+                )
+                .map_err(|error| error.project_error())?;
+        }
         Ok(())
     }
 

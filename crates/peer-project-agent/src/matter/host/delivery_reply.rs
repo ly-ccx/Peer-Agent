@@ -1,0 +1,894 @@
+use super::*;
+use peer_store::ConversationStore;
+
+/// Accept committed assistant reply IDs from both Peer Core (`reply-*`)
+/// and external engines (`{turn_id}-reply`).
+pub(super) fn is_committed_reply_id(reply_id: &str) -> bool {
+    reply_id.starts_with("reply-") || reply_id.ends_with("-reply")
+}
+
+/// Strip terminal `NO_REPLY` quiet markers and return the visible trimmed reply text, if any.
+pub(super) fn visible_reply_content(raw: &str) -> Option<String> {
+    let parsed = crate::quiet_reply::parse_quiet_reply(raw);
+    let visible = parsed.leading_text.trim();
+    (!visible.is_empty()).then(|| visible.to_owned())
+}
+
+pub(super) fn read_committed_message(
+    store: &ConversationStore,
+    conversation_id: &str,
+    message_id: &str,
+) -> Result<Option<Value>> {
+    match store.read_committed_message(conversation_id, message_id) {
+        Ok(snapshot) => Ok(snapshot.history.messages.into_iter().next()),
+        Err(peer_store::StoreError::NotFound) => Ok(None),
+        Err(_) => Err(MatterStoreError::Unavailable.into()),
+    }
+}
+
+fn wake_matches_candidate(thread: &str, event: &Value, candidate: &Value) -> bool {
+    if !candidate.is_object() {
+        return false;
+    }
+    let wake_candidate = &event["payload"]["candidateReview"]["candidate"];
+    if wake_candidate.is_object() {
+        return wake_candidate == candidate;
+    }
+    let payload = &event["payload"];
+    let Some(session) = payload["sessionId"]
+        .as_str()
+        .or_else(|| event["sessionId"].as_str())
+    else {
+        return false;
+    };
+    let Some(revision) = payload["resultRevision"].as_str() else {
+        return false;
+    };
+    let epoch = payload["followUpEpoch"].as_u64().unwrap_or_default();
+    candidate["matterId"].as_str() == Some(thread)
+        && candidate["runId"].as_str() == Some(session)
+        && candidate["followUpEpoch"].as_u64().unwrap_or_default() == epoch
+        && candidate["resultRevision"].as_str() == Some(revision)
+}
+
+fn matter_changes_matches_delivery(
+    matter_changes: &[Value],
+    thread: &str,
+    activity_id: &str,
+) -> bool {
+    matter_changes.iter().any(|change| {
+        change["matterId"].as_str() == Some(thread)
+            && (change["status"].as_str() == Some("delivered")
+                || change["lifecycleState"].as_str() == Some("done"))
+            && change["activityId"]
+                .as_str()
+                .is_none_or(|id| id == activity_id)
+    })
+}
+
+fn latest_delivered_activity_id(read: &MatterRead<'_>, id: &str) -> Result<Option<String>> {
+    let mut through = i64::MAX as u64;
+    loop {
+        let page = read.activities_before(id, through, 100)?;
+        if let Some(activity) = page.iter().find(|activity| activity.kind == "delivered") {
+            return Ok(Some(activity.activity_id.clone()));
+        }
+        let Some(oldest) = page.last().map(|activity| activity.seq) else {
+            return Ok(None);
+        };
+        if page.len() < 100 || oldest <= 1 {
+            return Ok(None);
+        }
+        through = oldest - 1;
+    }
+}
+
+fn delivery_reply_timestamp<'a>(reply_at: &'a str, card_at: Option<&'a str>) -> &'a str {
+    match card_at {
+        Some(card_at) => match (crate::parse_iso_ms(reply_at), crate::parse_iso_ms(card_at)) {
+            (Some(reply_ms), Some(card_ms)) if reply_ms < card_ms => card_at,
+            (Some(_), Some(_)) => reply_at,
+            _ if reply_at < card_at => card_at,
+            _ => reply_at,
+        },
+        None => reply_at,
+    }
+}
+
+impl MatterService {
+    /// Bridge the main Bot's final natural-language review reply into the target
+    /// parent chat immediately after the `matter_delivery` light card has landed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn publish_delivery_reply(
+        &self,
+        scope: &str,
+        parent: &str,
+        thread: &str,
+        events: &[Value],
+        matter_changes: &[Value],
+        reply_id: &str,
+    ) -> Result<()> {
+        if events.is_empty() || !is_committed_reply_id(reply_id) {
+            return Ok(());
+        }
+        let review_wakes: Vec<&Value> = events
+            .iter()
+            .filter(|event| {
+                event["targetConversationId"] == thread && is_candidate_review_wake(event)
+            })
+            .collect();
+        if review_wakes.is_empty() {
+            return Ok(());
+        }
+        let Some((doc, activity_id)) = self.read(scope, |read| {
+            let Some(read) = read else {
+                return Ok(None);
+            };
+            let doc = match read.get(thread) {
+                Ok(doc) => doc,
+                Err(MatterStoreError::NotFound) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            if doc["status"] != "delivered" {
+                return Ok(None);
+            }
+            let Some(activity_id) = latest_delivered_activity_id(read, thread)? else {
+                return Ok(None);
+            };
+            let saved_candidate = &doc["candidateReview"]["candidate"];
+            let candidate_matches = review_wakes
+                .iter()
+                .any(|event| wake_matches_candidate(thread, event, saved_candidate));
+            let receipt_matches =
+                matter_changes_matches_delivery(matter_changes, thread, &activity_id);
+            if !candidate_matches && !receipt_matches {
+                return Ok(None);
+            }
+            Ok(Some((doc, activity_id)))
+        })?
+        else {
+            return Ok(());
+        };
+        let target = doc["delivery"]["targetConversationId"]
+            .as_str()
+            .filter(|target| *target != thread)
+            .unwrap_or(parent);
+        let store = ConversationStore::new(&self.home);
+        if !self.delivery_target_owned(scope, parent, target, &store)? {
+            return Ok(());
+        }
+        let card_id = format!("matter-delivery-{activity_id}");
+        let Some(card) = read_committed_message(&store, target, &card_id)? else {
+            return Ok(());
+        };
+        if card["card"] != "matter_delivery"
+            || card["matterId"] != thread
+            || card["activityId"] != activity_id
+        {
+            return Ok(());
+        }
+        let Some(reply) = read_committed_message(&store, thread, reply_id)? else {
+            return Ok(());
+        };
+        let Some(reply_at) = reply["createdAt"].as_str() else {
+            return Ok(());
+        };
+        if reply["role"] != "assistant" || reply["kind"] != "agent_reply" {
+            return Ok(());
+        }
+        let Some(raw_content) = reply["content"].as_str() else {
+            return Ok(());
+        };
+        let Some(visible) = visible_reply_content(raw_content) else {
+            return Ok(());
+        };
+        let at = delivery_reply_timestamp(reply_at, card["createdAt"].as_str());
+        let id = crate::sha256_json(&json!([thread, activity_id]));
+        let message = json!({
+            "id": format!("matter-delivery-reply-{id}"),
+            "role": "assistant",
+            "kind": "agent_reply",
+            "content": visible,
+            "createdAt": at,
+        });
+        store
+            .append_message_idempotent(target, &message, at, None)
+            .map_err(|_| MatterStoreError::Unavailable)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peer_protocol::runtime_harness::RuntimeBinding;
+    use peer_store::NewProjectConversation;
+
+    struct Fixture {
+        _home: tempfile::TempDir,
+        _workspace: tempfile::TempDir,
+        host: crate::NativeProjectHost,
+        service: MatterService,
+        scope: String,
+        main: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+            let (entry, profile) = host
+                .bind_workspace(workspace.path(), Some("DeliveryReply"))
+                .unwrap();
+            let scope = entry.workspace_id;
+            let main = profile.agent_conversation_id.unwrap();
+            let service = MatterService::new(home.path());
+            Self {
+                _home: home,
+                _workspace: workspace,
+                host,
+                service,
+                scope,
+                main,
+            }
+        }
+
+        fn seed_candidate(&self, op: &str, session: &str, at: &str) -> (String, Value, Vec<Value>) {
+            let created = self
+                .service
+                .create_user(
+                    &self.scope,
+                    op,
+                    parse(json!({
+                        "title": format!("Matter {op}"),
+                        "goal": "Bridge delivery reply",
+                        "doneMeans": "Delivery card and reply match",
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            let matter_id = created.receipt["matterId"].as_str().unwrap().to_owned();
+            let activity = created.receipt["activityId"].as_str().unwrap().to_owned();
+            let run = json!({
+                "sessionId": session,
+                "state": "settled",
+                "hostStatus": "result_ready",
+                "executionMode": "write",
+                "role": "worker",
+                "briefRevision": 1,
+                "followUpEpoch": 0,
+                "candidateVerifierOutcome": "passed",
+                "resultRevision": at,
+            });
+            let candidate = json!({
+                "matterId": matter_id,
+                "runId": session,
+                "followUpEpoch": 0,
+                "resultRevision": at,
+                "briefRevision": 1,
+            });
+            self.service
+                .store
+                .write(&self.scope, |tx| -> Result<()> {
+                    let mut doc = tx.get(&matter_id)?;
+                    let versions = current_versions(&doc);
+                    doc["activeRunId"] = json!(session);
+                    doc["candidateReview"] = json!({
+                        "phase": "reviewing",
+                        "candidate": candidate,
+                    });
+                    tx.replace(&matter_id, versions, &doc)?;
+                    tx.link_run(&matter_id, session, 0, &run)?;
+                    tx.enqueue(
+                        &matter_id,
+                        &activity,
+                        "wake_matter_thread",
+                        &json!({
+                            "sessionId": session,
+                            "status": "result_ready",
+                            "followUpEpoch": 0,
+                            "resultRevision": at,
+                        }),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            self.host
+                .ensure_matter_thread(&self.scope, &matter_id)
+                .unwrap();
+            let mut events = self.service.wake_events(&self.scope).unwrap();
+            events.retain(|e| e["targetConversationId"] == matter_id);
+            for event in &mut events {
+                event["payload"]["candidateReview"] = json!({
+                    "candidate": candidate,
+                    "matterRevision": 1,
+                });
+            }
+            (matter_id, candidate, events)
+        }
+
+        fn deliver_matter(
+            &self,
+            matter_id: &str,
+            op_id: &str,
+            delivered_at: &str,
+            target_conversation: Option<&str>,
+            preserve_candidate_review: bool,
+        ) -> String {
+            let mut delivered_activity = String::new();
+            self.service
+                .store
+                .write(&self.scope, |tx| -> Result<()> {
+                    let mut doc = tx.get(matter_id)?;
+                    let versions = current_versions(&doc);
+                    let op = Operation {
+                        scope: &self.scope,
+                        id: op_id,
+                        actor: Actor::MainBot(matter_id),
+                        memory_refs: &[],
+                    };
+                    doc["status"] = json!("delivered");
+                    if preserve_candidate_review {
+                        doc["candidateReview"]["phase"] = json!("delivered");
+                    } else {
+                        doc["candidateReview"] = json!({"phase": "delivered"});
+                    }
+                    let mut delivery = json!({
+                        "summary": "Delivered summary",
+                        "deliveredAt": delivered_at,
+                    });
+                    if let Some(target) = target_conversation {
+                        delivery["targetConversationId"] = json!(target);
+                    }
+                    let activity = MatterService::record_delivery(
+                        &op,
+                        tx,
+                        &mut doc,
+                        "Delivered summary",
+                        delivery,
+                    )?;
+                    delivered_activity = activity.activity_id;
+                    bump(&mut doc, true);
+                    tx.replace(matter_id, versions, &doc)?;
+                    Ok(())
+                })
+                .unwrap();
+            delivered_activity
+        }
+
+        fn append_thread_reply(&self, matter_id: &str, reply_id: &str, content: &str, at: &str) {
+            self.host
+                .conversations()
+                .append_message_idempotent(
+                    matter_id,
+                    &json!({
+                        "id": reply_id,
+                        "role": "assistant",
+                        "kind": "agent_reply",
+                        "content": content,
+                        "createdAt": at,
+                    }),
+                    at,
+                    None,
+                )
+                .unwrap();
+        }
+
+        fn messages(&self, conversation_id: &str) -> Vec<Value> {
+            self.host
+                .conversations()
+                .read_execution_history(conversation_id)
+                .map(|s| s.history.messages)
+                .unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn bridges_peer_core_and_external_engine_replies_idempotently_with_non_earlier_timestamp() {
+        let fx = Fixture::new();
+
+        // 1. Peer Core `reply-*` format + idempotency + timestamp clamped to >= card createdAt.
+        let (m1, _, events1) = fx.seed_candidate("core", "sess-core", "2026-12-14T01:00:00.000Z");
+        let act1 = fx.deliver_matter(&m1, "deliver-core", "2026-12-14T01:05:00.000Z", None, true);
+        fx.service
+            .pump(fx.host.supervisor(), &fx.scope, &fx.main)
+            .unwrap();
+        // Reply timestamp intentionally earlier than card createdAt to verify clamping.
+        fx.append_thread_reply(
+            &m1,
+            "reply-core-1",
+            "核心逻辑已验收通过，可按需合入。",
+            "2026-12-14T01:04:00.000Z",
+        );
+        for _ in 0..3 {
+            fx.service
+                .publish_delivery_reply(&fx.scope, &fx.main, &m1, &events1, &[], "reply-core-1")
+                .unwrap();
+        }
+        let expected_id_1 = format!(
+            "matter-delivery-reply-{}",
+            crate::sha256_json(&json!([m1, act1]))
+        );
+        let msgs = fx.messages(&fx.main);
+        let card_pos = msgs
+            .iter()
+            .position(|m| m["id"] == format!("matter-delivery-{act1}"))
+            .expect("delivery card must exist");
+        let reply_rows: Vec<(usize, &Value)> = msgs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m["id"] == expected_id_1)
+            .collect();
+        assert_eq!(reply_rows.len(), 1, "replays must be strictly idempotent");
+        assert!(reply_rows[0].0 > card_pos);
+        assert_eq!(reply_rows[0].1["role"], "assistant");
+        assert_eq!(reply_rows[0].1["kind"], "agent_reply");
+        assert_eq!(
+            reply_rows[0].1["content"],
+            "核心逻辑已验收通过，可按需合入。"
+        );
+        assert_eq!(
+            reply_rows[0].1["createdAt"], "2026-12-14T01:05:00.000Z",
+            "reply timestamp must not be earlier than the delivery card"
+        );
+
+        // 2. External engine `{turn_id}-reply` format + `matter_changes` receipt match without saved candidate.
+        let (m2, _, events2) = fx.seed_candidate("ext", "sess-ext", "2026-12-14T01:10:00.000Z");
+        let act2 = fx.deliver_matter(&m2, "deliver-ext", "2026-12-14T01:11:00.000Z", None, false);
+        fx.service
+            .pump(fx.host.supervisor(), &fx.scope, &fx.main)
+            .unwrap();
+        fx.append_thread_reply(
+            &m2,
+            "turn-acp-42-reply",
+            "外部引擎验收完成，全部检查通过。",
+            "2026-12-14T01:12:00.000Z",
+        );
+        // Without saved candidate and without matter_changes, fence skips.
+        fx.service
+            .publish_delivery_reply(&fx.scope, &fx.main, &m2, &events2, &[], "turn-acp-42-reply")
+            .unwrap();
+        let expected_id_2 = format!(
+            "matter-delivery-reply-{}",
+            crate::sha256_json(&json!([m2, act2]))
+        );
+        assert!(
+            !fx.messages(&fx.main)
+                .iter()
+                .any(|m| m["id"] == expected_id_2)
+        );
+        // With matching matter_changes delivery receipt, fence admits and bridges once.
+        let changes = [json!({
+            "matterId": m2,
+            "activityId": act2,
+            "status": "delivered",
+            "lifecycleState": "done",
+        })];
+        // Invalid reply_id format must be ignored.
+        fx.service
+            .publish_delivery_reply(&fx.scope, &fx.main, &m2, &events2, &changes, "turn-acp-42")
+            .unwrap();
+        assert!(
+            !fx.messages(&fx.main)
+                .iter()
+                .any(|m| m["id"] == expected_id_2)
+        );
+        for _ in 0..2 {
+            fx.service
+                .publish_delivery_reply(
+                    &fx.scope,
+                    &fx.main,
+                    &m2,
+                    &events2,
+                    &changes,
+                    "turn-acp-42-reply",
+                )
+                .unwrap();
+        }
+        let ext_rows: Vec<_> = fx
+            .messages(&fx.main)
+            .into_iter()
+            .filter(|m| m["id"] == expected_id_2)
+            .collect();
+        assert_eq!(ext_rows.len(), 1);
+        assert_eq!(ext_rows[0]["content"], "外部引擎验收完成，全部检查通过。");
+        assert_eq!(ext_rows[0]["createdAt"], "2026-12-14T01:12:00.000Z");
+    }
+
+    #[test]
+    fn skips_quiet_and_blank_replies_and_strips_trailing_no_reply_marker() {
+        let fx = Fixture::new();
+
+        for (case, content) in [
+            ("pure-no-reply", "NO_REPLY"),
+            ("formatted-no-reply", "**NO_REPLY**."),
+            ("blank-only", "   \n\t  "),
+        ] {
+            let (matter_id, _, events) =
+                fx.seed_candidate(case, &format!("sess-{case}"), "2026-12-14T02:00:00.000Z");
+            let act = fx.deliver_matter(
+                &matter_id,
+                &format!("deliver-{case}"),
+                "2026-12-14T02:01:00.000Z",
+                None,
+                true,
+            );
+            fx.service
+                .pump(fx.host.supervisor(), &fx.scope, &fx.main)
+                .unwrap();
+            let reply_id = format!("turn-{case}-reply");
+            fx.append_thread_reply(&matter_id, &reply_id, content, "2026-12-14T02:02:00.000Z");
+            fx.service
+                .publish_delivery_reply(&fx.scope, &fx.main, &matter_id, &events, &[], &reply_id)
+                .unwrap();
+            let bridged_id = format!(
+                "matter-delivery-reply-{}",
+                crate::sha256_json(&json!([matter_id, act]))
+            );
+            assert!(
+                !fx.messages(&fx.main).iter().any(|m| m["id"] == bridged_id),
+                "case {case} should stay silent"
+            );
+        }
+
+        // Leading visible text followed by NO_REPLY keeps only the visible trimmed prefix.
+        let (matter_id, _, events) =
+            fx.seed_candidate("prefix", "sess-prefix", "2026-12-14T02:10:00.000Z");
+        let act = fx.deliver_matter(
+            &matter_id,
+            "deliver-prefix",
+            "2026-12-14T02:11:00.000Z",
+            None,
+            true,
+        );
+        fx.service
+            .pump(fx.host.supervisor(), &fx.scope, &fx.main)
+            .unwrap();
+        fx.append_thread_reply(
+            &matter_id,
+            "turn-prefix-reply",
+            "  已完成交付，请留意边界回测。\n**NO_REPLY**.  ",
+            "2026-12-14T02:12:00.000Z",
+        );
+        fx.service
+            .publish_delivery_reply(
+                &fx.scope,
+                &fx.main,
+                &matter_id,
+                &events,
+                &[],
+                "turn-prefix-reply",
+            )
+            .unwrap();
+        let bridged_id = format!(
+            "matter-delivery-reply-{}",
+            crate::sha256_json(&json!([matter_id, act]))
+        );
+        let bridged = fx
+            .messages(&fx.main)
+            .into_iter()
+            .find(|m| m["id"] == bridged_id)
+            .expect("visible prefix before NO_REPLY should be bridged");
+        assert_eq!(bridged["content"], "已完成交付，请留意边界回测。");
+    }
+
+    #[test]
+    fn never_bridges_undelivered_or_cardless_matters() {
+        let fx = Fixture::new();
+
+        // 1. awaiting_confirmation (status != delivered)
+        let (m_await, _, events_await) =
+            fx.seed_candidate("await", "sess-await", "2026-12-14T03:00:00.000Z");
+        fx.service
+            .store
+            .write(&fx.scope, |tx| -> Result<()> {
+                let mut doc = tx.get(&m_await)?;
+                let versions = current_versions(&doc);
+                doc["candidateReview"]["phase"] = json!("awaiting_confirmation");
+                tx.replace(&m_await, versions, &doc)?;
+                Ok(())
+            })
+            .unwrap();
+        fx.append_thread_reply(
+            &m_await,
+            "reply-await",
+            "Waiting for confirmation.",
+            "2026-12-14T03:01:00.000Z",
+        );
+        fx.service
+            .publish_delivery_reply(
+                &fx.scope,
+                &fx.main,
+                &m_await,
+                &events_await,
+                &[],
+                "reply-await",
+            )
+            .unwrap();
+
+        // 2. needs_you
+        let (m_needs, _, events_needs) =
+            fx.seed_candidate("needs", "sess-needs", "2026-12-14T03:05:00.000Z");
+        fx.service
+            .matter_post(
+                &fx.scope,
+                &json!({
+                    "matterId": m_needs,
+                    "operationId": "op-needs-you",
+                    "kind": "needs_you",
+                    "body": "Need user decision before delivery.",
+                    "options": ["Proceed", "Revise"],
+                    "recommended": "option-1",
+                }),
+                "parent_bot",
+            )
+            .unwrap();
+        fx.append_thread_reply(
+            &m_needs,
+            "reply-needs",
+            "Please pick an option.",
+            "2026-12-14T03:06:00.000Z",
+        );
+        fx.service
+            .publish_delivery_reply(
+                &fx.scope,
+                &fx.main,
+                &m_needs,
+                &events_needs,
+                &[],
+                "reply-needs",
+            )
+            .unwrap();
+
+        // 3. revision_request
+        let (m_rev, _, events_rev) =
+            fx.seed_candidate("rev", "sess-rev", "2026-12-14T03:10:00.000Z");
+        fx.service
+            .matter_post(
+                &fx.scope,
+                &json!({
+                    "matterId": m_rev,
+                    "operationId": "op-revision",
+                    "kind": "revision_request",
+                    "body": "Please add missing unit tests.",
+                    "mustFix": ["Add tests"],
+                }),
+                "parent_bot",
+            )
+            .unwrap();
+        fx.append_thread_reply(
+            &m_rev,
+            "reply-rev",
+            "Sent back for revision.",
+            "2026-12-14T03:11:00.000Z",
+        );
+        fx.service
+            .publish_delivery_reply(&fx.scope, &fx.main, &m_rev, &events_rev, &[], "reply-rev")
+            .unwrap();
+
+        // 4. Delivered in MatterStore, but pump has NOT emitted `matter-delivery-*` card yet.
+        let (m_nocard, _, events_nocard) =
+            fx.seed_candidate("nocard", "sess-nocard", "2026-12-14T03:15:00.000Z");
+        let act_nocard = fx.deliver_matter(
+            &m_nocard,
+            "deliver-nocard",
+            "2026-12-14T03:16:00.000Z",
+            None,
+            true,
+        );
+        fx.append_thread_reply(
+            &m_nocard,
+            "reply-nocard",
+            "Delivered but card not emitted yet.",
+            "2026-12-14T03:17:00.000Z",
+        );
+        fx.service
+            .publish_delivery_reply(
+                &fx.scope,
+                &fx.main,
+                &m_nocard,
+                &events_nocard,
+                &[],
+                "reply-nocard",
+            )
+            .unwrap();
+
+        assert!(
+            !fx.messages(&fx.main).iter().any(|m| {
+                m["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("matter-delivery-reply-"))
+            }),
+            "undelivered or cardless matters must never bridge replies"
+        );
+
+        // Once pump emits the delivery card, the same reply bridges cleanly right after it.
+        fx.service
+            .pump(fx.host.supervisor(), &fx.scope, &fx.main)
+            .unwrap();
+        fx.service
+            .publish_delivery_reply(
+                &fx.scope,
+                &fx.main,
+                &m_nocard,
+                &events_nocard,
+                &[],
+                "reply-nocard",
+            )
+            .unwrap();
+        let expected_id = format!(
+            "matter-delivery-reply-{}",
+            crate::sha256_json(&json!([m_nocard, act_nocard]))
+        );
+        assert_eq!(
+            fx.messages(&fx.main)
+                .iter()
+                .filter(|m| m["id"] == expected_id)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn routes_delivery_reply_only_to_handoff_conversation_without_leaking_to_main() {
+        let fx = Fixture::new();
+        let handoff = "handoff-delivery-reply";
+        fx.host
+            .conversations()
+            .create_direct_conversation(
+                &NewProjectConversation {
+                    id: Some(handoff),
+                    title: "Handoff chat",
+                    workspace_id: &fx.scope,
+                    workspace_path: None,
+                    role: "project_agent",
+                    mode: "project_agent",
+                    parent_conversation_id: None,
+                    created_at: "2026-12-14T04:00:00.000Z",
+                },
+                &fx.main,
+                &RuntimeBinding::default(),
+                None,
+            )
+            .unwrap();
+
+        let (matter_id, _, events) =
+            fx.seed_candidate("handoff", "sess-handoff", "2026-12-14T04:01:00.000Z");
+        let act = fx.deliver_matter(
+            &matter_id,
+            "deliver-handoff",
+            "2026-12-14T04:02:00.000Z",
+            Some(handoff),
+            true,
+        );
+        fx.service
+            .pump(fx.host.supervisor(), &fx.scope, &fx.main)
+            .unwrap();
+        fx.append_thread_reply(
+            &matter_id,
+            "turn-handoff-reply",
+            "已在 handoff 会话完成验收交付。",
+            "2026-12-14T04:03:00.000Z",
+        );
+        fx.service
+            .publish_delivery_reply(
+                &fx.scope,
+                &fx.main,
+                &matter_id,
+                &events,
+                &[],
+                "turn-handoff-reply",
+            )
+            .unwrap();
+
+        let handoff_msgs = fx.messages(handoff);
+        let expected_card_id = format!("matter-delivery-{act}");
+        let expected_reply_id = format!(
+            "matter-delivery-reply-{}",
+            crate::sha256_json(&json!([matter_id, act]))
+        );
+        let card_idx = handoff_msgs
+            .iter()
+            .position(|m| m["id"] == expected_card_id)
+            .expect("handoff must receive delivery card");
+        let reply_idx = handoff_msgs
+            .iter()
+            .position(|m| m["id"] == expected_reply_id)
+            .expect("handoff must receive bridged reply");
+        assert_eq!(reply_idx, card_idx + 1);
+        assert_eq!(
+            handoff_msgs[reply_idx]["content"],
+            "已在 handoff 会话完成验收交付。"
+        );
+
+        let main_msgs = fx.messages(&fx.main);
+        assert!(
+            !main_msgs.iter().any(|m| {
+                m["id"] == expected_card_id
+                    || m["id"] == expected_reply_id
+                    || m["content"] == "已在 handoff 会话完成验收交付。"
+            }),
+            "handoff delivery card and reply must never leak to main"
+        );
+    }
+
+    #[test]
+    fn failure_reply_also_accepts_external_reply_ids_and_respects_quiet_marker() {
+        let fx = Fixture::new();
+        let (matter_id, _, _) =
+            fx.seed_candidate("fail-ext", "sess-fail-ext", "2026-12-14T05:00:00.000Z");
+        let key = crate::sha256_json(&json!([fx.scope, matter_id, "sess-fail-ext", 0u64]));
+        let at = "2026-12-14T05:01:00.000Z";
+        fx.host
+            .conversations()
+            .append_message_idempotent(
+                &fx.main,
+                &json!({
+                    "id": format!("matter-run-failure-{key}"),
+                    "kind": "system_card",
+                    "role": "assistant",
+                    "card": "matter_run_failure",
+                    "content": "",
+                    "createdAt": at,
+                    "cards": [{"kind": "matter_run_failure", "matterId": matter_id}],
+                }),
+                at,
+                None,
+            )
+            .unwrap();
+        let events = [json!({
+            "eventId": "ev-fail-ext",
+            "kind": "session_ended",
+            "sessionId": "sess-fail-ext",
+            "targetConversationId": matter_id,
+            "matterOutboxId": 99,
+            "payload": {"status": "failed", "followUpEpoch": 0},
+        })];
+
+        // Quiet NO_REPLY from external engine must not publish a failure reply.
+        fx.append_thread_reply(&matter_id, "turn-fail-quiet-reply", "**NO_REPLY**.", at);
+        fx.service
+            .publish_failure_reply(
+                &fx.scope,
+                &fx.main,
+                &matter_id,
+                &events,
+                "turn-fail-quiet-reply",
+            )
+            .unwrap();
+        assert!(!fx.messages(&fx.main).iter().any(|m| {
+            m["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("matter-failure-reply-"))
+        }));
+
+        // External `*-reply` with prefix + NO_REPLY publishes only the visible prefix.
+        fx.append_thread_reply(
+            &matter_id,
+            "turn-fail-visible-reply",
+            "执行失败，请检查工作区权限。\nNO_REPLY",
+            "2026-12-14T05:02:00.000Z",
+        );
+        fx.service
+            .publish_failure_reply(
+                &fx.scope,
+                &fx.main,
+                &matter_id,
+                &events,
+                "turn-fail-visible-reply",
+            )
+            .unwrap();
+        let bridged: Vec<_> = fx
+            .messages(&fx.main)
+            .into_iter()
+            .filter(|m| {
+                m["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("matter-failure-reply-"))
+            })
+            .collect();
+        assert_eq!(bridged.len(), 1);
+        assert_eq!(bridged[0]["content"], "执行失败，请检查工作区权限。");
+    }
+}
