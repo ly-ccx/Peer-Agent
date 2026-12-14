@@ -194,7 +194,7 @@ test('the Release artifact and Rust-only fallback use the same desktop-prep rout
   assert.ok(prep.includes(`if: ${prepRoute}\n`));
   assert.ok(prep.includes(`name: ${binaries}\n`));
   assert.ok(prep.includes('cargo build --locked --release -p peer-cli -p peer-credential-helper --bins --examples'));
-  assert.match(prep, /desktop-binaries\.tar.*target\/release\/\{peer-native,peer-credential-helper,examples\/terminal-lifecycle\} target\/debug\/examples\/vault-fixture/);
+  assert.match(prep, /desktop-binaries\.tar.*target\/release\/\{peer-native,peer-credential-helper,examples\/terminal-lifecycle,examples\/bot-history-fixture\} target\/debug\/examples\/vault-fixture/);
   assert.ok(contracts.includes('needs: desktop-prep'));
   assert.ok(contracts.includes("always() && (inputs.rust || inputs.l2) && needs.desktop-prep.result != 'failure' && needs.desktop-prep.result != 'cancelled'"));
   assert.ok(contracts.includes(`if: ${prepRoute}\n        with:\n          name: ${binaries}\n`));
