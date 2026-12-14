@@ -591,3 +591,142 @@ fn legacy_publication_during_import_keeps_first_event_at_revision_one() {
         1
     );
 }
+
+mod disk_pressure {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    const LOW: DiskSpace = space(18 * GIB, 140 * GIB);
+    const CRITICAL: DiskSpace = space(128 * MIB, 4 * GIB);
+    const TOO_SMALL: DiskSpace = space(8 * MIB, 40 * MIB);
+
+    const fn space(available_bytes: u64, total_bytes: u64) -> DiskSpace {
+        DiskSpace {
+            available_bytes,
+            total_bytes,
+        }
+    }
+
+    #[test]
+    fn rebuild_admission_by_reason_and_headroom() {
+        use RebuildReason::*;
+        let reasons = [Missing, Corrupt, SchemaUnready, StaleSource, NonEssential];
+        let essential = [true, true, true, true, false];
+        let recovery = [true, true, false, false, false];
+        for (disk, bytes, expected) in [
+            (space(50 * GIB, 200 * GIB), 0, [true; 5]),
+            (space(15 * GIB, 100 * GIB), 0, [true; 5]),
+            (space(18 * GIB, 143 * GIB), 0, essential),
+            (space(108 * GIB, 1000 * GIB), 0, essential),
+            (space(128 * MIB, 2560 * MIB), 0, essential),
+            (space(512 * MIB, 20 * GIB), 0, essential),
+            (CRITICAL, 0, recovery),
+            (space(128 * MIB, 0), 0, recovery),
+            (TOO_SMALL, 0, [false; 5]),
+            (space(16 * MIB, 40 * MIB), 0, [true; 5]),
+            (space(30 * MIB, 100 * MIB), 20 * MIB, [false; 5]),
+            (space(44 * MIB, 100 * MIB), 20 * MIB, [true; 5]),
+            (LOW, u64::MAX, [false; 5]),
+        ] {
+            assert_eq!(
+                reasons.map(|reason| can_rebuild(disk, bytes, reason)),
+                expected,
+                "{disk:?}, db_bytes={bytes}"
+            );
+        }
+        assert_eq!(space(128 * MIB, 0).free_ratio(), 0.0);
+    }
+
+    fn run(home: &Path, disk: DiskSpace, force: bool) -> Result<()> {
+        let result = maintain_with_space(home, |_| Ok(disk), force);
+        for entry in fs::read_dir(home).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().starts_with(".store-index-"),
+                "{name:?}"
+            );
+        }
+        result
+    }
+
+    fn generation(home: &Path) -> i64 {
+        open(home)
+            .unwrap()
+            .0
+            .query_row("SELECT generation FROM schema_meta", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn missing_required_index_waits_only_at_critical_pressure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        run(home, LOW, false).unwrap();
+        open(home)
+            .unwrap()
+            .0
+            .execute_batch("DROP INDEX goals_by_id")
+            .unwrap();
+        assert_eq!(run(home, CRITICAL, false), Err(StoreError::ReadFailed));
+        assert!(matches!(open(home), Err(StoreError::VersionChanged)));
+        run(home, LOW, false).unwrap();
+        assert!(open(home).is_ok());
+    }
+
+    #[test]
+    fn first_snapshot_catches_up_after_critical_pressure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        run(home, LOW, false).unwrap();
+        let before = generation(home);
+        let row = ConversationStore::new(home)
+            .create(
+                &crate::NewConversation {
+                    title: "first",
+                    workspace_path: None,
+                    mode: "chat",
+                    created_at: "2026-12-14T12:00:00Z",
+                },
+                None,
+            )
+            .unwrap();
+        let id = row["id"].as_str().unwrap();
+        let file = home.join("conversations/index.jsonl");
+        assert!(needs_refresh(home));
+        assert_eq!(run(home, CRITICAL, false), Err(StoreError::ReadFailed));
+        assert_eq!(generation(home), before);
+        assert!(needs_refresh(home));
+        assert!(metadata(&file, id).is_none());
+        run(home, LOW, false).unwrap();
+        assert!(metadata(&file, id).is_some());
+        assert!(!needs_refresh(home));
+    }
+
+    #[test]
+    fn current_generation_skips_optional_rebuild_on_low_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        run(home, LOW, false).unwrap();
+        let before = generation(home);
+        run(home, LOW, false).unwrap();
+        assert_eq!(run(home, LOW, true), Err(StoreError::ReadFailed));
+        assert_eq!(generation(home), before);
+    }
+
+    #[test]
+    fn insufficient_headroom_blocks_creation_and_preserves_corrupt_file_for_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let path = home.join(DB);
+        assert_eq!(run(home, TOO_SMALL, false), Err(StoreError::ReadFailed));
+        assert!(!path.exists());
+        for bytes in [vec![], vec![89; 4096]] {
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(run(home, TOO_SMALL, false), Err(StoreError::ReadFailed));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        run(home, CRITICAL, false).unwrap();
+        assert!(open(home).is_ok());
+    }
+}
