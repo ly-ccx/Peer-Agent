@@ -41,6 +41,22 @@ fn write_exact_rows(path: &Path, mut rows: Vec<Value>, bytes: usize) {
 
 pub fn seed_conversation(root: &Path, id: &str, mut metadata: Value) {
     let directory = root.join("conversations");
+    // Seed a cold legacy snapshot. Wave 2 events pin the previous index fingerprint.
+    for path in [root.join("store-events/conversation"), directory.join(id)] {
+        if path.try_exists().unwrap() {
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+    for name in [
+        "store-index.sqlite",
+        "store-index.sqlite-wal",
+        "store-index.sqlite-shm",
+    ] {
+        let path = root.join(name);
+        if path.try_exists().unwrap() {
+            fs::remove_file(path).unwrap();
+        }
+    }
     fs::create_dir_all(&directory).unwrap();
     metadata["id"] = json!(id);
     metadata["contentRevision"] = json!(ROWS);

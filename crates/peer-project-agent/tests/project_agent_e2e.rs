@@ -1920,7 +1920,11 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
         .unwrap()
         .metadata
         .unwrap();
+    host.close();
+    drop(host);
     kxt_history::seed_conversation(home.path(), &conv_id, metadata);
+    let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
+    host.runner().set_retry_delays_ms(vec![5, 10]);
 
     assert!(matches!(
         host.ensure_lease(&entry.workspace_id).unwrap(),

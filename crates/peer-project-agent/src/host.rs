@@ -5810,8 +5810,11 @@ mod tests {
             .unwrap()
             .metadata
             .unwrap();
+        host.close();
+        drop(host);
         kxt_history::seed_conversation(home.path(), &id, metadata);
         kxt_history::seed_input_queue(home.path(), ws);
+        let host = NativeProjectHost::new(home.path(), "0.1.0-test", None).unwrap();
         assert!(matches!(
             host.ensure_lease(ws).unwrap(),
             LeaseStatus::Acquired { .. }
