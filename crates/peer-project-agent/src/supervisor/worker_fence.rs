@@ -196,6 +196,21 @@ impl SessionSupervisor {
                 .store(true, std::sync::atomic::Ordering::Release)
         }
     }
+    pub(super) fn has_live_episode(&self, plan: &Value) -> bool {
+        let origin = &plan["delegationOrigin"];
+        let generation = origin["executionGeneration"].as_str();
+        let session_id = origin["sessionId"].as_str();
+        let Ok(live) = self.worker_episodes.lock() else {
+            return true;
+        };
+        live.iter().any(|(episode_generation, episode)| {
+            let active = episode.done.0.lock().map_or(true, |done| !*done);
+            active
+                && (generation == Some(episode_generation.as_str())
+                    || session_id == Some(episode.key.session_id.as_str()))
+        })
+    }
+
     pub(crate) fn process_group(&self, plan: &Value) -> Option<WorkerProcesses> {
         let k = worker_key(plan, None).ok()?;
         let live = self.worker_episodes.lock().ok()?;
@@ -298,6 +313,9 @@ impl SessionSupervisor {
                 e.cancel.cancel();
             }
             self.cancel_live_verification(&k.session_id);
+            if episode.is_none() && pending.is_err() {
+                return Err(unknown());
+            }
             if abandon {
                 external_worker::mark_unknown(&mut plan);
                 plan["delegationOrigin"]["cancellation"]["phase"] = json!("awaiting_outcome");
@@ -709,6 +727,272 @@ async fn adr160_stop_abandon_restart_and_owner_reconciliation() {
             "removed"
         );
         assert!(!path.exists());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn transition_worker_tolerates_unregistered_epoch_for_terminal_and_active_matters() {
+    use super::isolation_tests::{Fixture, init};
+
+    // Case A: Terminal ("delivered") Matter — unregistered epoch keeps fence, never mutates Matter doc or revision.
+    {
+        let f = Fixture::new();
+        init(f.workspace.path());
+        let sup = f.host.supervisor();
+        let service = crate::matter::MatterService::new(&sup.data_home);
+        let opened = service
+            .create_user(
+                &f.scope,
+                "create-terminal-transition",
+                serde_json::from_value(json!({
+                    "title": "Delivered matter",
+                    "goal": "Ensure transition_worker tolerates unregistered epoch",
+                    "doneMeans": "Done",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+        let store = MatterStore::new(&sup.data_home);
+        store
+            .write(&f.scope, |tx| -> peer_store::matter::MatterStoreResult<()> {
+                tx.link_run(
+                    &matter_id,
+                    "sess-term",
+                    0,
+                    &json!({"sessionId":"sess-term","followUpEpoch":0,"role":"worker","state":"settled","executionMode":"write"}),
+                )?;
+                let mut doc = tx.get(&matter_id)?;
+                let versions = peer_store::matter::MatterVersions {
+                    revision: doc["revision"].as_u64().unwrap_or_default(),
+                    brief_revision: doc["briefRevision"].as_u64(),
+                };
+                doc["status"] = json!("delivered");
+                doc["lifecycleState"] = json!("done");
+                doc["revision"] = json!(versions.revision + 1);
+                tx.replace(&matter_id, versions, &doc)?;
+                Ok(())
+            })
+            .unwrap();
+        let doc_before = store
+            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .unwrap();
+
+        let key = WorkerKey {
+            session_id: "sess-term".into(),
+            follow_up_epoch: 1, // NOT registered in matter_runs
+            attempt_id: "att-1".into(),
+            run_id: "sess-term-1-att-1".into(),
+            generation: "gen-1".into(),
+            worktree_id: None,
+        };
+        let requested = service
+            .transition_worker(&f.scope, &key, 1, Stop::Request("stop orphan"))
+            .expect("transition_worker must tolerate unregistered epoch");
+        assert_eq!(requested.disposition, "stopping");
+        assert!(requested.fenced);
+        assert_eq!(requested.version, 2);
+
+        let abandoned = service
+            .transition_worker(&f.scope, &key, 2, Stop::Abandon("no live episode"))
+            .expect("abandon on unregistered epoch must succeed");
+        assert_eq!(abandoned.disposition, "abandoned");
+        assert!(abandoned.fenced);
+        assert_eq!(abandoned.version, 3);
+
+        let persisted = store
+            .read(&f.scope, |r| r.unwrap().worker_fence(&key))
+            .unwrap()
+            .expect("fence must be persisted");
+        assert_eq!(persisted.disposition, "abandoned");
+        assert!(persisted.fenced);
+        assert_eq!(persisted.version, 3);
+
+        let doc_after = store
+            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .unwrap();
+        assert_eq!(
+            doc_after, doc_before,
+            "terminal matter doc and revision must stay untouched"
+        );
+    }
+
+    // Case B: Active Matter — unregistered epoch does not fail; clears activeRunId only when unfenced.
+    {
+        let f = Fixture::new();
+        init(f.workspace.path());
+        let sup = f.host.supervisor();
+        let service = crate::matter::MatterService::new(&sup.data_home);
+        let opened = service
+            .create_user(
+                &f.scope,
+                "create-active-transition",
+                serde_json::from_value(json!({
+                    "title": "Active matter",
+                    "goal": "Clear activeRunId when unfenced",
+                    "doneMeans": "Done",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+        let store = MatterStore::new(&sup.data_home);
+        store
+            .write(&f.scope, |tx| -> peer_store::matter::MatterStoreResult<()> {
+                tx.link_run(
+                    &matter_id,
+                    "sess-act",
+                    0,
+                    &json!({"sessionId":"sess-act","followUpEpoch":0,"role":"worker","state":"settled","executionMode":"write"}),
+                )?;
+                let mut doc = tx.get(&matter_id)?;
+                let versions = peer_store::matter::MatterVersions {
+                    revision: doc["revision"].as_u64().unwrap_or_default(),
+                    brief_revision: doc["briefRevision"].as_u64(),
+                };
+                doc["status"] = json!("in_progress");
+                doc["activeRunId"] = json!("sess-act");
+                doc["revision"] = json!(versions.revision + 1);
+                tx.replace(&matter_id, versions, &doc)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let key = WorkerKey {
+            session_id: "sess-act".into(),
+            follow_up_epoch: 1, // NOT registered in matter_runs
+            attempt_id: "att-act-1".into(),
+            run_id: "sess-act-1-att-act-1".into(),
+            generation: "gen-act-1".into(),
+            worktree_id: None,
+        };
+        let stopping = service
+            .transition_worker(&f.scope, &key, 1, Stop::Request("stop"))
+            .unwrap();
+        assert!(stopping.fenced);
+        let mid_doc = store
+            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .unwrap();
+        assert_eq!(
+            mid_doc["activeRunId"], "sess-act",
+            "fenced stop must keep activeRunId"
+        );
+
+        let reaped = service
+            .transition_worker(&f.scope, &key, 2, Stop::Reaped("worker-stop:verified"))
+            .unwrap();
+        assert!(!reaped.fenced);
+        assert_eq!(reaped.disposition, "stopped");
+        let final_doc = store
+            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .unwrap();
+        assert!(
+            final_doc.get("activeRunId").is_none() || final_doc["activeRunId"].is_null(),
+            "unfenced stop on active matter must clear activeRunId: {final_doc}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stop_worker_handles_orphaned_unregistered_queued_and_stopping_attempt_without_outcome_unknown() {
+    use super::isolation_tests::{Fixture, init};
+
+    for pre_stopping in [false, true] {
+        let f = Fixture::new();
+        init(f.workspace.path());
+        let sup = f.host.supervisor();
+        let (summary, mut plan) = f.spawn("worktree", None, None);
+        let service = crate::matter::MatterService::new(&sup.data_home);
+        let opened = service
+            .create_user(
+                &f.scope,
+                &format!("create-orphan-stop-{pre_stopping}"),
+                serde_json::from_value(json!({
+                    "title": "Matter #11 reproduction",
+                    "goal": "Stop orphaned unregistered repair epoch without OUTCOME_UNKNOWN",
+                    "doneMeans": "Done",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+        let store = MatterStore::new(&sup.data_home);
+        store
+            .write(&f.scope, |tx| -> peer_store::matter::MatterStoreResult<()> {
+                tx.link_run(
+                    &matter_id,
+                    &summary.session_id,
+                    0,
+                    &json!({"sessionId":summary.session_id,"followUpEpoch":0,"role":"worker","state":"settled","executionMode":"write"}),
+                )?;
+                let mut doc = tx.get(&matter_id)?;
+                let versions = peer_store::matter::MatterVersions {
+                    revision: doc["revision"].as_u64().unwrap_or_default(),
+                    brief_revision: doc["briefRevision"].as_u64(),
+                };
+                doc["status"] = json!("delivered");
+                doc["lifecycleState"] = json!("done");
+                doc["revision"] = json!(versions.revision + 1);
+                tx.replace(&matter_id, versions, &doc)?;
+                Ok(())
+            })
+            .unwrap();
+        let doc_before = store
+            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .unwrap();
+
+        // Reproduce the exact #11 GoalPlan state: epoch 1 unregistered, executing/queued, no live episode.
+        let generation = uuid::Uuid::new_v4().to_string();
+        plan["status"] = json!("executing");
+        plan["delegationOrigin"]["matterId"] = json!(&matter_id);
+        plan["delegationOrigin"]["matterBriefRevision"] = json!(1);
+        plan["delegationOrigin"]["matterExecutionMode"] = json!("write");
+        plan["delegationOrigin"]["phase"] = json!("queued");
+        plan["delegationOrigin"]["followUpEpoch"] = json!(1);
+        plan["delegationOrigin"]["executionGeneration"] = json!(&generation);
+        plan["handoffRepair"] = json!({
+            "requestedAt": now_iso(),
+            "targetTip": "deadbeef",
+            "followUpEpoch": 1,
+        });
+        plan["runner"] = json!({"enabled": true, "status": "running", "turnCount": 0});
+        if pre_stopping {
+            // Pre-fix failed stop_worker left cancellation.phase = "stopping" while SQLite rolled back.
+            plan["delegationOrigin"]["workerAdmissionClosed"] = json!(&generation);
+            plan["delegationOrigin"]["cancellation"] = json!({
+                "phase": "stopping",
+                "requestedAt": now_iso(),
+                "reason": "previous failed stop",
+            });
+        }
+        sup.save_plan_json(&plan).unwrap();
+
+        let view = sup.worker_view(&plan).unwrap();
+        assert_eq!(view["version"], 1);
+        assert_eq!(view["disposition"], "active");
+        assert_eq!(
+            view["executionState"],
+            if pre_stopping { "stopping" } else { "queued" }
+        );
+
+        // Must NOT return OUTCOME_UNKNOWN; without a live host episode, must safely fence as abandoned.
+        let stopped = sup
+            .stop_worker(&f.scope, &view, 1, "owner stop", false)
+            .expect("stop_worker must not return OUTCOME_UNKNOWN on unregistered epoch");
+        assert_eq!(stopped["disposition"], "abandoned", "{stopped}");
+        assert_eq!(stopped["fenced"], true, "{stopped}");
+        assert_eq!(stopped["executionState"], "awaiting_outcome", "{stopped}");
+        assert_eq!(stopped["version"], 3, "{stopped}");
+
+        let doc_after = store
+            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .unwrap();
+        assert_eq!(
+            doc_after, doc_before,
+            "terminal matter must not be modified by stopping orphan attempt"
+        );
     }
 }
 

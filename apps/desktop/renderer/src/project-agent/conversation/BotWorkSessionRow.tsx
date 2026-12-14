@@ -3,7 +3,7 @@ import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import type { I18nRuntime, TranslationKey } from '@peer-agent/i18n';
 import { formatDrawerSessionStatus } from '../state/drawerState';
-import { matterDisplayKey, matterPresentation, type MatterDisplayState } from '../state/matterDisplayState';
+import { isActiveMatterStatus, matterDisplayKey, matterPresentation, type MatterDisplayState } from '../state/matterDisplayState';
 import { canQuickCancelMatter } from '../matter/collaboration';
 import { workPanelRelativeTime, type WorkPanelRow, type WorkPanelStatus } from '../state/botWorkPanelState';
 
@@ -64,6 +64,8 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
     : null;
   const matterStatus = presented ? i18n.t(presented.labelKey) : i18n.t(matterDisplayKey(matterState(row.status)));
   const matterHint = presented?.hintKey ? i18n.t(presented.hintKey) : '';
+  const dotStatus = presented?.display ?? row.status;
+  const dotActive = isActiveMatterStatus(dotStatus, presented?.reviewPhase);
   const stamp = relative && absoluteTime ? new Date(row.timestamp).toLocaleTimeString(i18n.locale,
     { hour: '2-digit', minute: '2-digit' }) : relative;
   const title = isMatter ? `#${row.matterNumber} ${row.title}` : row.title || status;
@@ -74,7 +76,7 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
       <circle cx="8" cy="8" r={row.status === 'attention' ? 5.6 : 5.5} />{paths[row.status]}
     </svg>}
     <span className="bot-work-panel-row-title"><FrozenExecutorBadge identity={row.session?.runtimeIdentity} />{title}</span>
-    {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={presented?.display ?? row.status} data-lifecycle={presented?.lifecycle} aria-hidden="true" />
+    {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={dotStatus} data-lifecycle={presented?.lifecycle} data-review-phase={presented?.reviewPhase} data-active={dotActive ? 'true' : undefined} aria-hidden="true" />
       {matterStatus}{matterHint ? <span className="matter-lifecycle-hint">{matterHint}</span> : null}<PeerIcon className="bot-work-matter-chevron" name="chevronRight" size={12} /></span>
       : row.status === 'attention' ? <span className="bot-work-panel-pending">{status}</span>
       : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}

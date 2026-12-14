@@ -10,6 +10,7 @@ import { MatterTime } from './MatterPrimitives';
 import {
   artifactEmptyCopy,
   artifactFailureCopy,
+  buildLiveRunProgress,
   diffArtifactPath,
   diffLinePrefix,
   diffLines,
@@ -30,6 +31,7 @@ import {
   type DiffFileView,
   type DossierTab,
   type FoldedTimelineEntry,
+  type LiveRunProgress,
   type TimelineMessageHint,
 } from './collaboration';
 
@@ -350,6 +352,64 @@ function DiffBody({ file, isZh }: { file?: DiffFileView; isZh: boolean }) {
   </div>;
 }
 
+function LiveProgressBanner({ progress, isZh, onRun }: {
+  progress: LiveRunProgress;
+  isZh: boolean;
+  onRun?: (run: MatterRun) => void;
+}) {
+  const content = <>
+    <span className="matter-live-progress-head">
+      <span className="matter-live-progress-title">
+        <PeerIcon name="loader" size={12} className="motion-spin" />
+        <span>{isZh ? '当前执行进展' : 'Live execution progress'}</span>
+      </span>
+      <span className="matter-live-progress-meta">
+        {progress.runtimeLabel ? <span className="matter-live-progress-runtime">{progress.runtimeLabel}</span> : null}
+        {onRun ? (
+          <span className="matter-live-progress-cta">
+            <span>{isZh ? '查看执行' : 'View run'}</span>
+            <PeerIcon name="chevronRight" size={12} />
+          </span>
+        ) : null}
+      </span>
+    </span>
+    <span className="matter-live-progress-body">
+      {progress.approval ? (
+        <span className="matter-live-progress-event" data-event-kind="approval">
+          <PeerIcon name="shieldAlert" size={12} />
+          <span>{progress.approval.label}</span>
+        </span>
+      ) : null}
+      {progress.tool ? (
+        <span className="matter-live-progress-event" data-event-kind="tool" data-tool-state={progress.tool.state}>
+          <PeerIcon name="terminal" size={12} />
+          <span>{progress.tool.label}</span>
+        </span>
+      ) : null}
+      {progress.preview ? (
+        <span className="matter-live-progress-preview">{progress.preview}</span>
+      ) : (!progress.approval && !progress.tool) ? (
+        <span className="matter-live-progress-preview">{progress.summary}</span>
+      ) : null}
+    </span>
+  </>;
+
+  if (onRun) {
+    return <button
+      type="button"
+      className="matter-live-progress is-interactive"
+      data-matter-live-progress
+      onClick={() => onRun(progress.run)}
+    >
+      {content}
+    </button>;
+  }
+
+  return <div className="matter-live-progress" data-matter-live-progress role="status">
+    {content}
+  </div>;
+}
+
 function TimelinePane({
   workspaceId,
   matterId,
@@ -383,9 +443,12 @@ function TimelinePane({
   threadError?: string | null;
   hasPendingMessage: boolean;
 }) {
+  const liveProgress = useMemo(() => buildLiveRunProgress(runs, isZh), [runs, isZh]);
+
   return <div className="matter-dossier-pane" data-matter-timeline>
+    {liveProgress ? <LiveProgressBanner progress={liveProgress} isZh={isZh} onRun={onRun} /> : null}
     {error ? <p className="matter-diff-note" role="status">{isZh ? '时间线暂时读不出来。' : 'The timeline could not be read.'} ({error})</p> : null}
-    {entries.length === 0 && !error ? (
+    {entries.length === 0 && !error && !liveProgress ? (
       <div className="matter-doc-empty" role="status">
         <div className="matter-doc-empty-badge" aria-hidden="true">
           <PeerIcon name="clock" size={15} />
@@ -393,7 +456,7 @@ function TimelinePane({
         <p className="matter-doc-empty-title">{isZh ? '暂无动态记录' : 'No activity yet'}</p>
         <p className="matter-doc-empty-sub">{isZh ? '任务书开始推进后，关键进展与状态同步会显示在这里。' : 'Milestones and status updates will appear here once work starts.'}</p>
       </div>
-    ) : (
+    ) : entries.length > 0 ? (
       <ol className="matter-ledger-feed matter-timeline-list">
         {entries.map(entry => {
           const payload = entry.activity?.payload ?? entry.event?.payload ?? {};
@@ -449,7 +512,7 @@ function TimelinePane({
           </li>;
         })}
       </ol>
-    )}
+    ) : null}
     {hasMoreActivities && onLoadMoreActivities ? (
       <button className="matter-text-button" type="button" onClick={onLoadMoreActivities}>
         {isZh ? '加载更多进展' : 'Load more milestones'}

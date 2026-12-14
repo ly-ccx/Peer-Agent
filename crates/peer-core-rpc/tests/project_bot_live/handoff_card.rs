@@ -737,3 +737,245 @@ async fn handoff_rpc_base_merge_closure_and_explicit_publication() {
         client.shutdown(server).await;
     }
 }
+
+fn attach_matter_to_conflict_fixture(
+    home: &Path,
+    ws: &str,
+    matter_state: &str,
+    extra_live_writer: bool,
+) -> (String, String, String) {
+    let seed =
+        NativeProjectHost::new_for_surface(home, HostSurface::Desktop, "0.1.0-test", None).unwrap();
+    let supervisor = seed.supervisor();
+    let mut plan = supervisor.list_workspace_plans(ws).pop().unwrap();
+    let plan_id = plan["planId"].as_str().unwrap().to_owned();
+    let session_id = plan["delegationOrigin"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let service = peer_project_agent::matter::MatterService::new(home);
+    let opened = service
+        .create_user(
+            ws,
+            &format!("create-rpc-handoff-matter-{matter_state}-{extra_live_writer}"),
+            serde_json::from_value(json!({
+                "title": "RPC handoff matter",
+                "goal": "Verify live handoff card repair with Matter lifecycle",
+                "doneMeans": "Verified",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+    let brief_revision = opened.receipt["briefRevision"].as_u64().unwrap();
+
+    plan["delegationOrigin"]["matterId"] = json!(&matter_id);
+    plan["delegationOrigin"]["matterBriefRevision"] = json!(brief_revision);
+    plan["delegationOrigin"]["matterExecutionMode"] = json!("write");
+    supervisor.save_plan_json(&plan).unwrap();
+
+    let store = peer_store::matter::MatterStore::new(home);
+    store
+        .write(ws, |tx| -> peer_store::matter::MatterStoreResult<()> {
+            tx.link_run(
+                &matter_id,
+                &session_id,
+                0,
+                &json!({
+                    "sessionId": session_id,
+                    "followUpEpoch": 0,
+                    "workspaceId": ws,
+                    "planId": plan_id,
+                    "role": "worker",
+                    "executionMode": "write",
+                    "state": "settled",
+                    "hostStatus": "accepted",
+                    "git": { "isolation": "worktree" },
+                    "briefRevision": brief_revision,
+                }),
+            )?;
+            if extra_live_writer {
+                tx.link_run(
+                    &matter_id,
+                    "other-live-writer",
+                    0,
+                    &json!({
+                        "sessionId": "other-live-writer",
+                        "followUpEpoch": 0,
+                        "workspaceId": ws,
+                        "planId": "plan-other-live-writer",
+                        "role": "worker",
+                        "executionMode": "write",
+                        "state": "running",
+                        "hostStatus": "running",
+                        "git": { "isolation": "worktree" },
+                        "briefRevision": brief_revision,
+                    }),
+                )?;
+            }
+            if matter_state == "delivered" {
+                let mut doc = tx.get(&matter_id)?;
+                let versions = peer_store::matter::MatterVersions {
+                    revision: doc["revision"].as_u64().unwrap_or_default(),
+                    brief_revision: doc["briefRevision"].as_u64(),
+                };
+                doc["status"] = json!("delivered");
+                doc["lifecycleState"] = json!("done");
+                doc["revision"] = json!(versions.revision + 1);
+                tx.replace(&matter_id, versions, &doc)?;
+            }
+            tx.settle_matter_wakes(&matter_id)?;
+            Ok(())
+        })
+        .unwrap();
+    drop(seed);
+    (matter_id, plan_id, session_id)
+}
+
+#[tokio::test]
+async fn handoff_rpc_terminal_matter_blocks_repair_without_spawning_worker() {
+    let (_temp, home, _repo, ws) = fixture(true);
+    let (_matter_id, plan_id, _session_id) =
+        attach_matter_to_conflict_fixture(&home, &ws, "delivered", false);
+    let (endpoint, posts, stop) = spawn_mock_sse_queue(vec![], "Should never spawn").await;
+    let (mut client, handle) = start(&home, &endpoint, &ws).await;
+
+    let current = card(&mut client, &ws).await;
+    let actions = current["handoff"]["actions"].as_array().unwrap();
+    assert!(
+        !actions.contains(&json!("resolve_conflict_in_task")),
+        "terminal matter card must omit resolve_conflict_in_task: {current}"
+    );
+    assert!(actions.contains(&json!("handle_manually")));
+
+    let rpc = "project.bot.actHandoffCard";
+    let rejected = client
+        .call(
+            rpc,
+            action(&ws, &current, "resolve_conflict_in_task", "terminal-repair"),
+        )
+        .await;
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert_eq!(rejected["status"], "rejected", "{rejected}");
+    assert_eq!(rejected["reason"], "MATTER_NOT_ACTIVE", "{rejected}");
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.shutdown(handle).await;
+    stop.cancel();
+
+    assert!(
+        posts.lock().await.is_empty(),
+        "rejected repair must never spawn a worker"
+    );
+    let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
+        .unwrap();
+    let plan = host.supervisor().read_plan(&plan_id).unwrap();
+    assert_eq!(plan["status"], "completed");
+    assert_eq!(plan["delegationOrigin"]["phase"], "completed");
+    assert_eq!(
+        plan["delegationOrigin"]["followUpEpoch"]
+            .as_u64()
+            .unwrap_or(0),
+        0
+    );
+    assert!(plan["handoffRepair"].is_null());
+}
+
+#[tokio::test]
+async fn handoff_rpc_active_matter_repair_spawns_worker_only_when_promoted() {
+    // Case A: Active Matter with no conflicting writer -> registers epoch 1, promotes to running, and spawns worker.
+    {
+        let (_temp, home, repo, ws) = fixture(true);
+        let before = git(&repo, &["rev-parse", "HEAD"]);
+        let (matter_id, _plan_id, session_id) =
+            attach_matter_to_conflict_fixture(&home, &ws, "active", false);
+        let (endpoint, posts, stop) = spawn_mock_sse_queue(vec![], "Active matter repair").await;
+        let (mut client, handle) = start(&home, &endpoint, &ws).await;
+
+        let current = card(&mut client, &ws).await;
+        assert!(
+            current["handoff"]["actions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("resolve_conflict_in_task")),
+            "active matter card should allow resolve_conflict_in_task: {current}"
+        );
+        let rpc = "project.bot.actHandoffCard";
+        let result = client
+            .call(
+                rpc,
+                action(&ws, &current, "resolve_conflict_in_task", "active-repair"),
+            )
+            .await;
+        assert_eq!(result["status"], "repairing", "{result}");
+        assert_eq!(result["promoted"], true, "{result}");
+
+        wait_for_repair_delivery(&home, &ws, &json!(&session_id)).await;
+        client.shutdown(handle).await;
+        stop.cancel();
+
+        let posts = posts.lock().await;
+        let worker_posts: Vec<_> = posts
+            .iter()
+            .filter(|post| {
+                post["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|system| system.contains(&session_id))
+            })
+            .collect();
+        assert_eq!(
+            worker_posts.len(),
+            1,
+            "expected promoted repair worker to run once (all posts: {})",
+            posts.len()
+        );
+        assert_repair_request(worker_posts[0], &json!(&session_id), &before, &home);
+        let store = peer_store::matter::MatterStore::new(&home);
+        let epoch1 = store
+            .read(&ws, |r| r.unwrap().run(&matter_id, &session_id, 1))
+            .unwrap();
+        assert_eq!(epoch1["followUpEpoch"], 1);
+    }
+
+    // Case B: Active Matter with another live writer -> registers epoch 1 as queued, does NOT promote, and handle_handoff_card does NOT spawn worker.
+    {
+        let (_temp, home, _repo, ws) = fixture(true);
+        let (matter_id, plan_id, session_id) =
+            attach_matter_to_conflict_fixture(&home, &ws, "active", true);
+        let (endpoint, posts, stop) =
+            spawn_mock_sse_queue(vec![], "Must not spawn while queued").await;
+        let (mut client, handle) = start(&home, &endpoint, &ws).await;
+
+        let current = card(&mut client, &ws).await;
+        let rpc = "project.bot.actHandoffCard";
+        let result = client
+            .call(
+                rpc,
+                action(&ws, &current, "resolve_conflict_in_task", "queued-repair"),
+            )
+            .await;
+        assert_eq!(result["status"], "repairing", "{result}");
+        assert_eq!(result["promoted"], false, "{result}");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        client.shutdown(handle).await;
+        stop.cancel();
+
+        assert!(
+            posts.lock().await.is_empty(),
+            "handle_handoff_card must not spawn worker when promote_queued did not advance to running"
+        );
+        let host =
+            NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
+                .unwrap();
+        let plan = host.supervisor().read_plan(&plan_id).unwrap();
+        assert_eq!(plan["delegationOrigin"]["phase"], "queued");
+        assert_eq!(plan["delegationOrigin"]["followUpEpoch"], 1);
+        let store = peer_store::matter::MatterStore::new(&home);
+        let epoch1 = store
+            .read(&ws, |r| r.unwrap().run(&matter_id, &session_id, 1))
+            .unwrap();
+        assert_eq!(epoch1["state"], "queued");
+    }
+}

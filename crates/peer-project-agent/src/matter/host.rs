@@ -145,6 +145,70 @@ fn expiry_classifies_transport_evidence_for_the_current_follow_up_epoch() {
     );
 }
 
+const SUBSTANTIVE_RUN_FIELDS: &[&str] = &[
+    "state",
+    "hostStatus",
+    "acceptance",
+    "resultRevision",
+    "approvalId",
+    "failureCode",
+    "failureStage",
+    "failureReasonCode",
+    "deliveryReasonCode",
+    "deliveryReportBytes",
+    "failureSummary",
+    "workerDenial",
+    "blockReason",
+    "stopReason",
+    "verificationStatus",
+    "candidateVerifierOutcome",
+    "candidateMainTreeDirty",
+    "resultClean",
+    "resultCommit",
+    "nextAction",
+];
+
+fn has_substantive_run_change(old: &Value, run: &Value) -> bool {
+    if old["liveIsolationLost"].as_bool().unwrap_or(false)
+        != run["liveIsolationLost"].as_bool().unwrap_or(false)
+    {
+        return true;
+    }
+    SUBSTANTIVE_RUN_FIELDS
+        .iter()
+        .any(|key| old[*key] != run[*key])
+}
+
+fn status_changed_payload(old: &Value, run: &Value) -> Value {
+    let mut payload = run.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(prev_state) = old["state"].as_str().filter(|s| !s.is_empty()) {
+            obj.insert("previousState".into(), json!(prev_state));
+        }
+        if let Some(prev_host_status) = old["hostStatus"].as_str().filter(|s| !s.is_empty()) {
+            obj.insert("previousHostStatus".into(), json!(prev_host_status));
+        }
+        let transition = match (
+            old["hostStatus"].as_str().filter(|s| !s.is_empty()),
+            run["hostStatus"].as_str().filter(|s| !s.is_empty()),
+        ) {
+            (Some(prev), Some(next)) if prev != next => Some((prev, next)),
+            _ => match (
+                old["state"].as_str().filter(|s| !s.is_empty()),
+                run["state"].as_str().filter(|s| !s.is_empty()),
+            ) {
+                (Some(prev), Some(next)) if prev != next => Some((prev, next)),
+                _ => None,
+            },
+        };
+        if let Some((from, to)) = transition {
+            obj.insert("from".into(), json!(from));
+            obj.insert("to".into(), json!(to));
+        }
+    }
+    payload
+}
+
 fn run_wait(doc: &Value, human: Option<&Value>, runs: &[Value]) -> Option<Waiting> {
     if unresolved_decision(doc) {
         let decision = &doc["needsYouDecision"];
@@ -179,14 +243,126 @@ fn run_wait(doc: &Value, human: Option<&Value>, runs: &[Value]) -> Option<Waitin
 }
 
 impl MatterService {
+    pub(crate) fn is_matter_active(&self, scope: &str, matter_id: &str) -> bool {
+        self.read(scope, |read| {
+            let Some(read) = read else {
+                return Ok(false);
+            };
+            match read.get(matter_id) {
+                Ok(doc) => Ok(require_active(&doc).is_ok()),
+                Err(MatterStoreError::NotFound) => Ok(false),
+                Err(error) => Err(error.into()),
+            }
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn require_active_for_handoff_repair(
+        &self,
+        scope: &str,
+        matter_id: &str,
+    ) -> std::result::Result<(), ProjectError> {
+        self.read(scope, |read| {
+            let Some(read) = read else {
+                return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+            };
+            let doc = match read.get(matter_id) {
+                Ok(doc) => doc,
+                Err(MatterStoreError::NotFound) => {
+                    return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if require_active(&doc).is_err() {
+                return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+            }
+            Ok(())
+        })
+        .map_err(MatterError::project_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_handoff_repair_epoch(
+        &self,
+        scope: &str,
+        matter_id: &str,
+        session_id: &str,
+        prior_epoch: u64,
+        next_epoch: u64,
+        brief_revision: u64,
+        plan: &Value,
+        summary: &crate::WorkSessionSummary,
+    ) -> Result<()> {
+        self.store.write(scope, |tx| {
+            let mut doc = match tx.get(matter_id) {
+                Ok(doc) => doc,
+                Err(MatterStoreError::NotFound) => {
+                    return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if require_active(&doc).is_err() {
+                return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+            }
+            crate::orchestration::workbench::guard_matter(tx, matter_id)?;
+            let versions = current_versions(&doc);
+            let mut prior_mode = None;
+            match tx.run(matter_id, session_id, prior_epoch) {
+                Ok(mut previous) => {
+                    if previous["state"] == "unknown" {
+                        return Err(MatterError::Rejected("RUN_CLOSED"));
+                    }
+                    prior_mode = previous["executionMode"].as_str().map(str::to_owned);
+                    if previous["state"] != "settled" {
+                        previous["state"] = json!("settled");
+                        previous["endedAt"] = json!(now());
+                        tx.link_run(matter_id, session_id, prior_epoch, &previous)?;
+                    }
+                    tx.release_settled_run_lease(
+                        matter_id,
+                        session_id,
+                        prior_epoch,
+                        crate::parse_iso_ms(&now()).unwrap_or_default(),
+                    )?;
+                }
+                Err(MatterStoreError::NotFound) => {}
+                Err(error) => return Err(error.into()),
+            }
+            let mode = plan["delegationOrigin"]["matterExecutionMode"]
+                .as_str()
+                .or(prior_mode.as_deref())
+                .unwrap_or("write");
+            let mut run = execution::run_fact(plan, summary, mode, brief_revision);
+            run["state"] = json!("queued");
+            tx.link_run(matter_id, session_id, next_epoch, &run)?;
+            let other_live_active = doc["activeRunId"]
+                .as_str()
+                .filter(|active| *active != session_id)
+                .is_some_and(|active| {
+                    tx.runs(matter_id, 0, 100, true)
+                        .map(|runs| {
+                            runs.iter().any(|other| {
+                                other["sessionId"] == active
+                                    && !(other["sessionId"] == session_id
+                                        && other["followUpEpoch"] == next_epoch)
+                            })
+                        })
+                        .unwrap_or(false)
+                });
+            if !other_live_active {
+                activate_run(&mut doc, session_id)?;
+            }
+            bump(&mut doc, true);
+            tx.replace(matter_id, versions, &doc)?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn execution_admitted(&self, scope: &str, plan: &Value) -> bool {
-        let origin = &plan["delegationOrigin"];
-        if !origin["matterBriefRevision"].is_number() {
-            return true;
-        }
-        let Some(id) = origin["matterId"].as_str() else {
+        let Some((id, _)) = super::bound_matter_ref(plan) else {
             return true;
         };
+        let origin = &plan["delegationOrigin"];
         let Some(session) = origin["sessionId"].as_str() else {
             return false;
         };
@@ -267,6 +443,52 @@ impl MatterService {
                 }
             })
         })
+    }
+
+    pub(crate) fn has_non_candidate_review_work_at(&self, scope: &str, now_ms: i64) -> bool {
+        let at = now_ms.to_string();
+        if self
+            .read(scope, |read| match read {
+                Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()
+                    || read.has_unclassified_candidate_review()?),
+                None => Ok(false),
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.outbox(scope).is_ok_and(|intents| {
+            intents.iter().any(|intent| {
+                if intent.kind == "wake_matter_thread" {
+                    wake_intent_is_due(intent, now_ms) && !intent_is_candidate_review_wake(intent)
+                } else {
+                    intent.state == "pending" && intent.kind != "memory_delivery_candidate"
+                        || intent.kind == "dispatch_run"
+                            && matches!(intent.state.as_str(), "dispatched" | "unknown")
+                            && self
+                                .rejected_initial_dispatch(scope, intent)
+                                .unwrap_or(false)
+                }
+            })
+        })
+    }
+
+    pub(crate) fn due_candidate_review_matter_ids(
+        &self,
+        scope: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>> {
+        let mut seen = HashSet::new();
+        let mut matters = Vec::new();
+        for intent in self.outbox(scope)? {
+            if intent_is_candidate_review_wake(&intent)
+                && wake_intent_is_due(&intent, now_ms)
+                && seen.insert(intent.matter_id.clone())
+            {
+                matters.push(intent.matter_id);
+            }
+        }
+        Ok(matters)
     }
 
     pub(crate) fn reclaim_expired_runs(
@@ -607,15 +829,8 @@ impl MatterService {
         let mut changes = Vec::new();
         let mut recent_worker_events = None;
         let _transition = supervisor.transition_lock_for_matter()?;
-        for plan in supervisor.workspace_matter_plans(scope) {
-            let origin = &plan["delegationOrigin"];
-            let Some(id) = origin["matterId"].as_str() else {
-                continue;
-            };
-            let Some(mode) = origin["matterExecutionMode"].as_str() else {
-                continue;
-            };
-            let Some(revision) = origin["matterBriefRevision"].as_u64() else {
+        for mut plan in supervisor.workspace_matter_plans(scope) {
+            let Some((id, revision)) = super::bound_matter_ref(&plan) else {
                 continue;
             };
             let summary = supervisor.summarize(&plan);
@@ -628,7 +843,14 @@ impl MatterService {
                     Err(error) => Err(error.into()),
                 }
             })?;
-            let Some(old) = old else { continue };
+            let Some(old) = old else {
+                let _ = supervisor.heal_orphaned_handoff_repair_locked(scope, &mut plan);
+                continue;
+            };
+            let origin = &plan["delegationOrigin"];
+            let Some(mode) = origin["matterExecutionMode"].as_str() else {
+                continue;
+            };
             let mut run = execution::run_fact(&plan, &summary, mode, revision);
             if old["hostStatus"] == "interrupted" && run["hostStatus"] == "awaiting_outcome" {
                 // The lease sweep proved the worker ended. Its effects can remain
@@ -722,6 +944,17 @@ impl MatterService {
                 }
                 continue;
             }
+            if !has_substantive_run_change(&comparable, &run) {
+                // Live in-flight signals (workerEvents, updatedAt, evidenceRefs) refresh the run
+                // record quietly without appending status_changed spam or bumping Matter.revision.
+                // Still emit a change notification with the current revision so live UI refreshes.
+                let revision = self.store.write(scope, |tx| -> Result<Value> {
+                    tx.link_run(id, &summary.session_id, epoch, &run)?;
+                    Ok(tx.get(id)?["revision"].clone())
+                })?;
+                changes.push(json!({"matterId": id, "revision": revision}));
+                continue;
+            }
             let operation = format!(
                 "run:{}",
                 crate::sha256_hex(
@@ -778,7 +1011,12 @@ impl MatterService {
                 } else {
                     "status_changed"
                 };
-                let updated = op.record(tx, &doc, kind, "", run.clone())?;
+                let activity_payload = if kind == "status_changed" {
+                    status_changed_payload(&old, &run)
+                } else {
+                    run.clone()
+                };
+                let updated = op.record(tx, &doc, kind, "", activity_payload)?;
                 let live = tx.runs(id, 0, 100, true)?;
                 if run["state"] == "settled"
                     && matches!(run["hostStatus"].as_str(), Some("failed" | "cancelled"))
@@ -1184,7 +1422,13 @@ impl MatterService {
     }
 }
 
-fn is_candidate_review_wake(event: &Value) -> bool {
+fn intent_is_candidate_review_wake(intent: &OutboxIntent) -> bool {
+    intent.kind == "wake_matter_thread"
+        && intent.payload["status"] == "result_ready"
+        && intent.payload["resultRevision"].is_string()
+}
+
+pub(crate) fn is_candidate_review_wake(event: &Value) -> bool {
     event["matterOutboxId"].is_number()
         && event["payload"]["status"] == "result_ready"
         && event["payload"]["resultRevision"].is_string()
@@ -2027,6 +2271,660 @@ mod fair_delivery_tests {
                 .iter()
                 .any(|ev| ev["kind"] == "matter_run_interrupted" && ev["sessionId"] == session_id),
             "expected matter_run_interrupted wake, got {wakes:?}"
+        );
+    }
+
+    #[test]
+    fn reconcile_runs_updates_worker_events_quietly_without_status_changed_spam() {
+        use peer_protocol::runtime_harness::{RuntimeFrozenIdentity, RuntimeKind, WorkerEvent};
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("LiveProgressBot"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main = profile.agent_conversation_id.as_deref().unwrap();
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create-live-progress",
+                Brief {
+                    title: "Live workerEvents refresh".into(),
+                    goal: "Refresh workerEvents quietly without status_changed spam".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("No redundant status_changed activities".into()),
+                },
+            )
+            .unwrap();
+        let matter = matter_id(&opened.receipt).unwrap();
+        let session_id = "run-live-1";
+        let plan_id = "plan-live-1";
+        let attempt_id = "attempt-live-1";
+        let t0 = "2026-12-13T10:00:00.000Z";
+        let t1 = "2026-12-13T10:00:10.000Z";
+        let t2 = "2026-12-13T10:00:20.000Z";
+
+        let frozen = RuntimeFrozenIdentity {
+            run_runtime_kind: RuntimeKind::Acp,
+            runtime_instance_id: "fixture-acp".into(),
+            manifest_id: Some("antigravity_acp".into()),
+            instance_config_fingerprint: None,
+            model_provider_id: None,
+            model: Some("gemini-4-neon".into()),
+            effort: Some("xhigh".into()),
+            profile_revision: None,
+            account_scope: None,
+            account_usage_revision: None,
+            worktree_id: None,
+            run_id: plan_id.into(),
+            turn_id: "turn-1".into(),
+            attempt_id: attempt_id.into(),
+        };
+        let mut plan = json!({
+            "planId": plan_id,
+            "title": "Live ACP worker",
+            "status": "executing",
+            "createdAt": t0,
+            "updatedAt": t0,
+            "tasks": [],
+            "runner": { "status": "running" },
+            "delegationOrigin": {
+                "workspaceId": scope,
+                "sessionId": session_id,
+                "parentConversationId": main,
+                "phase": "running",
+                "matterId": matter,
+                "matterExecutionMode": "write",
+                "matterBriefRevision": 1,
+                "followUpEpoch": 0,
+                "workerRuntimeSelection": {
+                    "manifestId": "antigravity_acp",
+                    "binding": { "kind": "acp", "model": "gemini-4-neon", "effort": "xhigh" }
+                },
+                "runtimeAdmission": {
+                    "epoch": 0,
+                    "identity": frozen
+                }
+            }
+        });
+        host.supervisor().save_plan_json(&plan).unwrap();
+
+        let summary = host.supervisor().summarize(&plan);
+        let initial_run = execution::run_fact(&plan, &summary, "write", 1);
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                let mut doc = tx.get(matter)?;
+                let versions = current_versions(&doc);
+                set_state(&mut doc, Status::InProgress, None)?;
+                doc["activeRunId"] = json!(session_id);
+                bump(&mut doc, true);
+                tx.replace(matter, versions, &doc)?;
+                tx.link_run(matter, session_id, 0, &initial_run)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let before = service.get(scope, matter, &DetailPage::default()).unwrap();
+        let initial_revision = before["matter"]["revision"].as_u64().unwrap();
+        let initial_activity_count = before["activities"].as_array().unwrap().len();
+
+        // First live workerEvent + updatedAt refresh.
+        let inbox = crate::ProjectInbox::new(home.path());
+        inbox
+            .append(
+                scope,
+                &[
+                    json!({
+                        "eventId": "ev-live-text-1",
+                        "kind": "session_progress",
+                        "workspaceId": scope,
+                        "sessionId": session_id,
+                        "at": t1,
+                        "payload": {
+                            "runId": plan_id,
+                            "attemptId": attempt_id,
+                            "followUpEpoch": 0,
+                            "workerEvent": WorkerEvent::Text { preview: "Inspecting reconcile_runs" }
+                        }
+                    }),
+                    json!({
+                        "eventId": "ev-live-tool-1",
+                        "kind": "session_progress",
+                        "workspaceId": scope,
+                        "sessionId": session_id,
+                        "at": t1,
+                        "payload": {
+                            "runId": plan_id,
+                            "attemptId": attempt_id,
+                            "followUpEpoch": 0,
+                            "workerEvent": WorkerEvent::Tool {
+                                step_id: "step-1",
+                                name: "run_command",
+                                state: "running"
+                            }
+                        }
+                    }),
+                ],
+            )
+            .unwrap();
+        plan["updatedAt"] = json!(t1);
+        host.supervisor().save_plan_json(&plan).unwrap();
+
+        let changes_1 = service.pump(host.supervisor(), scope, main).unwrap();
+        assert!(
+            changes_1
+                .iter()
+                .any(|c| c["matterId"] == matter && c["revision"] == initial_revision),
+            "expected quiet refresh change notification with unchanged revision, got {changes_1:?}"
+        );
+        let after_1 = service.get(scope, matter, &DetailPage::default()).unwrap();
+        assert_eq!(after_1["matter"]["revision"], initial_revision);
+        assert_eq!(
+            after_1["activities"].as_array().unwrap().len(),
+            initial_activity_count
+        );
+        assert!(
+            !after_1["activities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["kind"] == "status_changed")
+        );
+        let events_1 = after_1["runs"][0]["workerEvents"].as_array().unwrap();
+        assert!(events_1.iter().any(|e| {
+            e["kind"] == "tool" && e["name"] == "run_command" && e["state"] == "running"
+        }));
+        assert!(
+            events_1
+                .iter()
+                .any(|e| { e["kind"] == "text" && e["preview"] == "Inspecting reconcile_runs" })
+        );
+
+        // Second live workerEvent + updatedAt refresh.
+        inbox
+            .append(
+                scope,
+                &[json!({
+                    "eventId": "ev-live-tool-2",
+                    "kind": "session_progress",
+                    "workspaceId": scope,
+                    "sessionId": session_id,
+                    "at": t2,
+                    "payload": {
+                        "runId": plan_id,
+                        "attemptId": attempt_id,
+                        "followUpEpoch": 0,
+                        "workerEvent": WorkerEvent::Tool {
+                            step_id: "step-2",
+                            name: "edit_file",
+                            state: "completed"
+                        }
+                    }
+                })],
+            )
+            .unwrap();
+        plan["updatedAt"] = json!(t2);
+        host.supervisor().save_plan_json(&plan).unwrap();
+
+        let changes_2 = service.pump(host.supervisor(), scope, main).unwrap();
+        assert!(
+            changes_2
+                .iter()
+                .any(|c| c["matterId"] == matter && c["revision"] == initial_revision),
+            "expected second quiet refresh notification, got {changes_2:?}"
+        );
+        let after_2 = service.get(scope, matter, &DetailPage::default()).unwrap();
+        assert_eq!(after_2["matter"]["revision"], initial_revision);
+        assert_eq!(
+            after_2["activities"].as_array().unwrap().len(),
+            initial_activity_count
+        );
+        let events_2 = after_2["runs"][0]["workerEvents"].as_array().unwrap();
+        assert!(events_2.iter().any(|e| {
+            e["kind"] == "tool" && e["name"] == "edit_file" && e["state"] == "completed"
+        }));
+
+        // Idempotent pump when nothing changed emits no extra notifications.
+        let changes_idle = service.pump(host.supervisor(), scope, main).unwrap();
+        assert!(
+            changes_idle.is_empty(),
+            "idle pump should emit no changes, got {changes_idle:?}"
+        );
+    }
+
+    #[test]
+    fn reconcile_runs_records_previous_state_and_host_status_on_real_transition() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("TransitionRecordBot"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main = profile.agent_conversation_id.as_deref().unwrap();
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create-transition-record",
+                Brief {
+                    title: "Real transition metadata".into(),
+                    goal: "Record previousState and from/to on real transitions".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Record real status transitions".into()),
+                },
+            )
+            .unwrap();
+        let matter = matter_id(&opened.receipt).unwrap();
+        let session_id = "run-transition-1";
+        let plan_id = "plan-transition-1";
+        let t0 = "2026-12-13T10:10:00.000Z";
+        let t1 = "2026-12-13T10:10:05.000Z";
+        let t2 = "2026-12-13T10:10:10.000Z";
+
+        let queued_run = json!({
+            "sessionId": session_id,
+            "followUpEpoch": 0,
+            "workspaceId": scope,
+            "planId": plan_id,
+            "role": "worker",
+            "executionMode": "write",
+            "state": "queued",
+            "hostStatus": "queued",
+            "startedAt": t0,
+            "endedAt": null,
+            "git": { "isolation": "worktree" },
+            "briefRevision": 1,
+        });
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                tx.link_run(matter, session_id, 0, &queued_run)?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Transition 1: queued -> running.
+        let mut plan = json!({
+            "planId": plan_id,
+            "title": "Transition worker",
+            "status": "executing",
+            "createdAt": t0,
+            "updatedAt": t1,
+            "tasks": [],
+            "runner": { "status": "running" },
+            "delegationOrigin": {
+                "workspaceId": scope,
+                "sessionId": session_id,
+                "parentConversationId": main,
+                "phase": "running",
+                "matterId": matter,
+                "matterExecutionMode": "write",
+                "matterBriefRevision": 1,
+                "followUpEpoch": 0,
+            }
+        });
+        host.supervisor().save_plan_json(&plan).unwrap();
+
+        service.pump(host.supervisor(), scope, main).unwrap();
+        let detail_1 = service.get(scope, matter, &DetailPage::default()).unwrap();
+        let status_activities_1: Vec<_> = detail_1["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["kind"] == "status_changed")
+            .collect();
+        assert_eq!(status_activities_1.len(), 1);
+        let payload_1 = &status_activities_1[0]["payload"];
+        assert_eq!(payload_1["previousState"], "queued");
+        assert_eq!(payload_1["previousHostStatus"], "queued");
+        assert_eq!(payload_1["from"], "queued");
+        assert_eq!(payload_1["to"], "running");
+        assert_eq!(payload_1["state"], "running");
+        assert!(detail_1["runs"][0].get("previousState").is_none());
+        assert!(detail_1["runs"][0].get("from").is_none());
+
+        // Transition 2: running -> verifying (hostStatus transition while state stays running).
+        plan["updatedAt"] = json!(t2);
+        plan["delegationOrigin"]["phase"] = json!("verifying");
+        host.supervisor().save_plan_json(&plan).unwrap();
+
+        service.pump(host.supervisor(), scope, main).unwrap();
+        let detail_2 = service.get(scope, matter, &DetailPage::default()).unwrap();
+        let status_activities_2: Vec<_> = detail_2["activities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["kind"] == "status_changed")
+            .collect();
+        assert_eq!(status_activities_2.len(), 2);
+        let payload_2 = &status_activities_2[1]["payload"];
+        assert_eq!(payload_2["previousState"], "running");
+        assert_eq!(payload_2["previousHostStatus"], "running");
+        assert_eq!(payload_2["from"], "running");
+        assert_eq!(payload_2["to"], "verifying");
+        assert_eq!(payload_2["hostStatus"], "verifying");
+    }
+
+    #[tokio::test]
+    async fn heal_orphaned_handoff_repair_converges_legacy_zombies_and_clears_active_badge() {
+        for (mode, pre_stopping) in [
+            ("recover_workspace", false),
+            ("recover_workspace", true),
+            ("pump", false),
+            ("pump", true),
+            ("promote_queued", false),
+            ("promote_queued", true),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let worktree_dir = home.path().join("retained-worktree");
+            std::fs::create_dir_all(&worktree_dir).unwrap();
+            std::fs::write(worktree_dir.join("keep.txt"), "preserve worktree").unwrap();
+
+            let host = crate::NativeProjectHost::new(home.path(), "test", Some(2)).unwrap();
+            let (entry, profile) = host
+                .bind_workspace(workspace.path(), Some("ZombieHealBot"))
+                .unwrap();
+            let scope = &entry.workspace_id;
+            let main = profile.agent_conversation_id.as_deref().unwrap();
+            host.ensure_lease(scope).unwrap();
+
+            let service = MatterService::new(home.path());
+            let opened = service
+                .create_user(
+                    scope,
+                    "create-zombie-matter",
+                    Brief {
+                        title: "Delivered matter with zombie repair".into(),
+                        goal: "Heal orphaned handoffRepair safely".into(),
+                        constraints: vec![],
+                        done_means: DoneMeans::Text("Done".into()),
+                    },
+                )
+                .unwrap();
+            let matter_id = matter_id(&opened.receipt).unwrap().to_owned();
+            let session_id = "sess-zombie-11";
+            let plan_id = "plan-zombie-11";
+            let generation = "gen-zombie-11";
+            service
+                .store
+                .write(scope, |tx| -> Result<()> {
+                    tx.link_run(
+                        &matter_id,
+                        session_id,
+                        0,
+                        &json!({
+                            "sessionId": session_id,
+                            "followUpEpoch": 0,
+                            "role": "worker",
+                            "executionMode": "write",
+                            "state": "settled",
+                            "hostStatus": "accepted",
+                            "briefRevision": 1,
+                        }),
+                    )?;
+                    let mut doc = tx.get(&matter_id)?;
+                    let versions = current_versions(&doc);
+                    doc["status"] = json!("delivered");
+                    doc["lifecycleState"] = json!("done");
+                    bump(&mut doc, true);
+                    tx.replace(&matter_id, versions, &doc)?;
+                    Ok(())
+                })
+                .unwrap();
+            let doc_before = service
+                .store
+                .read(scope, |r| r.unwrap().get(&matter_id))
+                .unwrap();
+
+            let mut zombie_plan = json!({
+                "planId": plan_id,
+                "title": "Legacy zombie repair",
+                "status": "executing",
+                "createdAt": "2026-12-12T00:00:00Z",
+                "updatedAt": "2026-12-12T01:00:00Z",
+                "tasks": [{"taskId": "repair-1", "title": "Repair", "status": "pending"}],
+                "handoffRepair": {
+                    "requestedAt": "2026-12-12T01:00:00Z",
+                    "targetTip": "abcdef0123456789",
+                    "followUpEpoch": 1,
+                },
+                "deliveryBinding": {
+                    "executionIsolation": "worktree",
+                    "worktreePath": worktree_dir,
+                    "branch": "PeerAgent/task/zombie-11",
+                },
+                "runner": {
+                    "enabled": true,
+                    "status": "running",
+                    "phase": "orient",
+                    "intent": "execute",
+                    "turnCount": 0,
+                },
+                "delegationOrigin": {
+                    "workspaceId": scope,
+                    "sessionId": session_id,
+                    "parentConversationId": main,
+                    "matterId": matter_id,
+                    "matterBriefRevision": 1,
+                    "matterExecutionMode": "write",
+                    "phase": "queued",
+                    "followUpEpoch": 1,
+                    "initialAttemptId": "att-zombie-1",
+                    "executionGeneration": generation,
+                    "workerTurnsUsed": 0,
+                },
+            });
+            if pre_stopping {
+                zombie_plan["delegationOrigin"]["workerAdmissionClosed"] = json!(generation);
+                zombie_plan["delegationOrigin"]["cancellation"] = json!({
+                    "phase": "stopping",
+                    "requestedAt": "2026-12-12T02:00:00Z",
+                    "reason": "pre-fix failed stop",
+                });
+            }
+            host.supervisor().save_plan_json(&zombie_plan).unwrap();
+
+            // Before healing: projected as active in current list -> sidebar badge = 1.
+            let before_lifecycle =
+                crate::session_projection::decide_lifecycle(&zombie_plan, false, false, None, None);
+            assert!(
+                before_lifecycle.follow_up.in_current_list,
+                "{mode}/{pre_stopping}: expected zombie to be in current list before healing"
+            );
+            let before_bots = host
+                .directory()
+                .list(&host.supervisor().list_all_bot_sessions());
+            let before_bot = before_bots
+                .iter()
+                .find(|bot| bot.workspace_id == *scope)
+                .unwrap();
+            assert_eq!(before_bot.active_session_total, 1, "{mode}/{pre_stopping}");
+
+            // Trigger healing through the target recovery / reconciliation seam.
+            match mode {
+                "recover_workspace" => {
+                    let count = host
+                        .supervisor()
+                        .recover_workspace(scope, &tokio_util::sync::CancellationToken::new(), true)
+                        .await
+                        .unwrap();
+                    assert!(count >= 1, "{mode}/{pre_stopping}");
+                }
+                "pump" => {
+                    service.pump(host.supervisor(), scope, main).unwrap();
+                }
+                "promote_queued" => {
+                    let outcome = host.supervisor().promote_queued(scope, true).unwrap();
+                    assert!(
+                        outcome.start.is_empty(),
+                        "{mode}/{pre_stopping}: {outcome:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+
+            let healed = host.supervisor().read_plan(plan_id).unwrap();
+            assert_eq!(
+                healed["status"], "cancelled",
+                "{mode}/{pre_stopping}: {healed}"
+            );
+            assert_eq!(healed["delegationOrigin"]["phase"], "cancelled");
+            assert_eq!(
+                healed["delegationOrigin"]["cancellation"]["phase"],
+                "completed"
+            );
+            assert_eq!(healed["runner"]["status"], "cancelled");
+            assert_eq!(healed["runner"]["enabled"], false);
+
+            // UI projection must show terminal cancelled and sidebar active badge = 0.
+            let after_lifecycle =
+                crate::session_projection::decide_lifecycle(&healed, false, false, None, None);
+            assert_eq!(after_lifecycle.status, "cancelled");
+            assert_eq!(after_lifecycle.action_right, "terminal");
+            assert!(!after_lifecycle.follow_up.in_current_list);
+            let after_bots = host
+                .directory()
+                .list(&host.supervisor().list_all_bot_sessions());
+            let after_bot = after_bots
+                .iter()
+                .find(|bot| bot.workspace_id == *scope)
+                .unwrap();
+            assert_eq!(after_bot.active_session_total, 0, "{mode}/{pre_stopping}");
+
+            // Delivered Matter and worktree on disk must remain preserved.
+            assert!(worktree_dir.join("keep.txt").is_file());
+            let doc_after = service
+                .store
+                .read(scope, |r| r.unwrap().get(&matter_id))
+                .unwrap();
+            assert_eq!(doc_after, doc_before);
+
+            // Idempotency: running the seam a second time must not rewrite the healed plan.
+            let healed_updated_at = healed["updatedAt"].clone();
+            match mode {
+                "recover_workspace" => {
+                    let count = host
+                        .supervisor()
+                        .recover_workspace(scope, &tokio_util::sync::CancellationToken::new(), true)
+                        .await
+                        .unwrap();
+                    assert_eq!(count, 0, "{mode}/{pre_stopping}");
+                }
+                "pump" => {
+                    service.pump(host.supervisor(), scope, main).unwrap();
+                }
+                "promote_queued" => {
+                    let _ = host.supervisor().promote_queued(scope, true).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                host.supervisor().read_plan(plan_id).unwrap()["updatedAt"],
+                healed_updated_at
+            );
+        }
+    }
+
+    #[test]
+    fn heal_orphaned_handoff_repair_skips_fenced_and_registered_repairs() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(2)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("SafetyBot"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let main = profile.agent_conversation_id.as_deref().unwrap();
+        host.ensure_lease(scope).unwrap();
+
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create-safety-matter",
+                Brief {
+                    title: "Guard safety invariants".into(),
+                    goal: "Never heal fenced or registered repairs".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Safe".into()),
+                },
+            )
+            .unwrap();
+        let matter_id = matter_id(&opened.receipt).unwrap().to_owned();
+
+        // 1) Registered repair epoch in matter_runs -> must NOT be healed.
+        let registered_plan = json!({
+            "planId": "plan-registered",
+            "title": "Registered repair",
+            "status": "executing",
+            "updatedAt": "2026-12-12T01:00:00Z",
+            "handoffRepair": {"requestedAt": "2026-12-12T01:00:00Z", "targetTip": "aaa", "followUpEpoch": 1},
+            "runner": {"enabled": true, "status": "running", "turnCount": 0},
+            "delegationOrigin": {
+                "workspaceId": scope, "sessionId": "sess-reg", "parentConversationId": main,
+                "matterId": matter_id, "matterBriefRevision": 1, "matterExecutionMode": "write",
+                "phase": "queued", "followUpEpoch": 1, "initialAttemptId": "att-reg",
+                "executionGeneration": "gen-reg", "workerTurnsUsed": 0,
+            },
+        });
+        host.supervisor().save_plan_json(&registered_plan).unwrap();
+
+        // 2) Unregistered repair epoch WITH an unreconciled SQLite worker fence -> must NOT be healed.
+        let fenced_plan = json!({
+            "planId": "plan-fenced",
+            "title": "Fenced repair",
+            "status": "executing",
+            "updatedAt": "2026-12-12T01:00:00Z",
+            "handoffRepair": {"requestedAt": "2026-12-12T01:00:00Z", "targetTip": "bbb", "followUpEpoch": 1},
+            "runner": {"enabled": true, "status": "running", "turnCount": 0},
+            "delegationOrigin": {
+                "workspaceId": scope, "sessionId": "sess-fenced", "parentConversationId": main,
+                "matterId": matter_id, "matterBriefRevision": 1, "matterExecutionMode": "write",
+                "phase": "queued", "followUpEpoch": 1, "initialAttemptId": "att-fenced",
+                "executionGeneration": "gen-fenced", "workerTurnsUsed": 0,
+            },
+        });
+        host.supervisor().save_plan_json(&fenced_plan).unwrap();
+
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                tx.link_run(
+                    &matter_id,
+                    "sess-reg",
+                    1,
+                    &json!({"sessionId":"sess-reg","followUpEpoch":1,"role":"worker","state":"queued","executionMode":"write"}),
+                )?;
+                tx.transition_worker(
+                    &peer_store::matter::worktree_fences::WorkerKey {
+                        session_id: "sess-fenced".into(),
+                        follow_up_epoch: 1,
+                        attempt_id: "att-fenced".into(),
+                        run_id: "sess-fenced-1-att-fenced".into(),
+                        generation: "gen-fenced".into(),
+                        worktree_id: None,
+                    },
+                    1,
+                    peer_store::matter::worktree_fences::Stop::Abandon("active fence"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        service.pump(host.supervisor(), scope, main).unwrap();
+        assert_eq!(
+            host.supervisor().read_plan("plan-registered").unwrap()["status"],
+            "executing"
+        );
+        assert_eq!(
+            host.supervisor().read_plan("plan-fenced").unwrap()["status"],
+            "executing"
         );
     }
 }

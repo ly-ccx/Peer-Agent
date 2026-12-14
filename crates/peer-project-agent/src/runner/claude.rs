@@ -165,21 +165,24 @@ impl ProjectAgentRunner {
             turn_id: turn_id.clone(),
             attempt_id: turn_id.clone(),
         });
-        self.init_activity(ProjectAgentActivity {
-            workspace_id: opts.workspace_id.into(),
-            conversation_id: opts.conversation_id.into(),
-            turn_id: turn_id.clone(),
-            work_id: None,
-            revision: 1,
-            started_at: now_iso(),
-            prior_work_trace: None,
-            finished_at: None,
-            reply_to: prepared_input.reply_to.clone(),
-            phase: "thinking".into(),
-            reply_text: String::new(),
-            segments: vec![],
-            model_spans: vec![],
-        });
+        self.init_activity_with_priority(
+            ProjectAgentActivity {
+                workspace_id: opts.workspace_id.into(),
+                conversation_id: opts.conversation_id.into(),
+                turn_id: turn_id.clone(),
+                work_id: None,
+                revision: 1,
+                started_at: now_iso(),
+                prior_work_trace: None,
+                finished_at: None,
+                reply_to: prepared_input.reply_to.clone(),
+                phase: "thinking".into(),
+                reply_text: String::new(),
+                segments: vec![],
+                model_spans: vec![],
+            },
+            !prepared_input.is_wake,
+        );
         let mut activity_guard = ExternalActivityGuard::new(self, opts.workspace_id, cancel);
         let mut content = TurnContent::default();
         let global_bot = profile.is_global();
@@ -209,6 +212,7 @@ impl ProjectAgentRunner {
                     .and_then(|ctx| ctx.bus_origin.as_ref().map(|(_, id)| id.clone())),
                 anchors: prepared_input.reply_to.clone(),
                 control: external_control::LeadControl::for_turn(opts, remote_turn),
+                effects: Arc::clone(&content.matter_effects),
             }),
         }
         .launch_resources(&selection.instance, &frozen, cancel)

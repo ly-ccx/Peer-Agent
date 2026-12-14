@@ -35,19 +35,27 @@ function render(isZh: boolean, inspectorOpen: boolean) {
   }));
 }
 
-test('the matter run header uses a toggle labeled 详情 instead of Evidence', () => {
+test('the matter run header uses a 32x32 icon-only info toggle labeled 详情 instead of Evidence', () => {
   const open = render(true, true);
   assert.equal(open.includes('>Evidence<'), false);
+  assert.match(open, /class="bot-profile is-icon bot-inspector-toggle matter-breadcrumb-details is-active"/);
   assert.match(open, /aria-expanded="true"/);
-  assert.match(open, /matter-breadcrumb-details is-active/);
-  assert.match(open, /data-icon="panelRight"/);
-  assert.match(open, /width="14"/);
-  assert.match(open, /<span>详情<\/span>/);
-  assert.ok(open.indexOf('Claude Opus 4.6 · 高') < open.indexOf('详情'));
+  assert.match(open, /aria-controls="inspector"/);
+  assert.match(open, /aria-label="详情"/);
+  assert.match(open, /title="详情"/);
+  assert.match(open, /data-icon="info"/);
+  assert.match(open, /width="16"/);
+  assert.doesNotMatch(open, /data-icon="panelRight"/);
+  assert.doesNotMatch(open, /<span>详情<\/span>/);
+  assert.ok(open.indexOf('Claude Opus 4.6 · 高') < open.indexOf('matter-breadcrumb-details'));
   const closed = render(false, false);
   assert.equal(closed.includes('>Evidence<'), false);
+  assert.match(closed, /class="bot-profile is-icon bot-inspector-toggle matter-breadcrumb-details"/);
   assert.match(closed, /aria-expanded="false"/);
-  assert.match(closed, /<span>Details<\/span>/);
+  assert.match(closed, /aria-label="Details"/);
+  assert.match(closed, /title="Details"/);
+  assert.match(closed, /data-icon="info"/);
+  assert.doesNotMatch(closed, /<span>Details<\/span>/);
   assert.doesNotMatch(closed, /is-active/);
   const source = readFileSync(new URL('./MatterBreadcrumb.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(source, />Evidence</);

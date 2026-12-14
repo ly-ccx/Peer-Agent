@@ -113,6 +113,9 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   });
   const [choices, setChoices] = useState<{ wide?: boolean; compact?: boolean }>({});
   const [paintedMode, setPaintedMode] = useState<'wide' | 'compact' | null>(null);
+  const prevWideRef = useRef(wide);
+  const prevPaintedModeRef = useRef<'wide' | 'compact' | null>(null);
+  const staysOpenWhenNarrowRef = useRef(false);
   const cards = useMemo(() => workPanelCards(messages), [messages]);
   const groups = useMemo(() => workPanelGroups(matters.value, workIndex, cards, obligationGrants),
     [matters.value, workIndex, cards, obligationGrants]);
@@ -124,6 +127,11 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const relay = useInlineCanvasRelay();
   const baseOpen = detailOpen || (!suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true));
   const open = baseOpen || (!suppressed && relay !== null);
+  staysOpenWhenNarrowRef.current = detailOpen || (!suppressed && relay !== null);
+  const layoutSnap = !open && (
+    (paintedMode !== null && (paintedMode === 'wide') !== wide)
+    || (prevWideRef.current !== wide && prevPaintedModeRef.current !== null)
+  );
   const relayKey = relay ? `${relay.id}:${relay.bytes}:${relay.title}` : '';
   useEffect(() => {
     if (!relayKey) return;
@@ -186,6 +194,11 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
       // A wide visit ends the compact visit, even if a resource later shrinks the body again.
       if (canMakeRoom) setChoices(current => current.compact ? { ...current, compact: false } : current);
       if (!canMakeRoom && choices.compact !== true && panel.current?.contains(document.activeElement)) trigger.current?.focus({ preventScroll: true });
+      if (!canMakeRoom && choices.compact !== true && !staysOpenWhenNarrowRef.current) {
+        // Passive breakpoint collapse (e.g. ResourceWorkspace expanding): drop wide paintedMode
+        // synchronously so the closed panel never fades out as a ghost over the expanded thread.
+        setPaintedMode(current => current === 'wide' ? null : current);
+      }
       const geometry = switchSlot?.read('layout')?.value;
       if (switchSlot && (geometry?.windowWidth !== window.innerWidth || geometry.wide !== canMakeRoom)) {
         switchSlot.begin('layout').commit({ windowWidth: window.innerWidth, wide: canMakeRoom });
@@ -201,11 +214,17 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
     if (open && explicitFocus.current) { explicitFocus.current = false; closeButton.current?.focus({ preventScroll: true }); }
   }, [open]);
   useLayoutEffect(() => {
+    prevWideRef.current = wide;
+    prevPaintedModeRef.current = paintedMode;
     if (open) {
       setPaintedMode(wide ? 'wide' : 'compact');
       return;
     }
     if (!paintedMode) return;
+    if ((paintedMode === 'wide') !== wide) {
+      setPaintedMode(null);
+      return;
+    }
     // Keep the exit painted until CSS finishes. Closing removes interaction immediately.
     const motion = watchVisualMotion([...(panel.current?.getAnimations() ?? []), ...(scrim.current?.getAnimations() ?? [])],
       () => setPaintedMode(null), { preserveFinalFrame: true, preserveAnimationOnCancel: true });
@@ -331,7 +350,9 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
       else { onRevealWorkPanel?.(); explicitFocus.current = true; chooseOpen(true); }
     }}><PeerIcon name="listPanel" size={16} />{badgeCount > 0 ? <span className="bot-work-panel-badge" data-work-badge aria-hidden="true">{workPanelBadgeText(badgeCount)}</span> : null}</button>;
   const panelContent = <aside ref={panel} id={id} inert={!open} aria-hidden={!open}
-      data-motion-open={open} data-matter-phase={matterPhase} data-warm-entry={warmEntry.current || undefined} data-work-panel-wide={wide} hidden={!open && !paintedMode}
+      data-motion-open={open} data-matter-phase={matterPhase} data-warm-entry={warmEntry.current || undefined}
+      data-work-panel-wide={wide} data-work-panel-relay={relay ? 'true' : undefined}
+      data-layout-snap={layoutSnap ? 'true' : undefined} hidden={!open && (!paintedMode || layoutSnap)}
       className="bot-work-panel" aria-label={i18n.t('projectAgent.workPanel.title')} onKeyDown={event => {
         if (wide && event.key === 'Escape' && !event.defaultPrevented && !isImeKey(event.nativeEvent)
           && !interactionLayers.topInteractive() && panel.current?.contains(event.target as Node)) { event.preventDefault(); event.stopPropagation(); close(); }

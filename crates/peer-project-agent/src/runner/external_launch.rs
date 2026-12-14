@@ -693,6 +693,7 @@ mod tests {
             control: crate::runner::external_control::LeadControl::UserRequest,
             bus_parent: None,
             anchors: vec!["msg-1".into()],
+            effects: Default::default(),
         };
 
         // Direct + FullAccess: all 7 Matter tools + active Matter summary injected.

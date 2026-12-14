@@ -816,7 +816,16 @@ pub fn handle_handoff_card(ctx: &ServerContext, params: Value) -> Result<Value, 
         );
     }
     let result = ctx.project_host.host().act_handoff_card(&request);
-    if result["status"] == "repairing" && result["replayed"] != true {
+    if result["status"] == "repairing"
+        && result["replayed"] != true
+        && result["promoted"] == true
+        && ctx
+            .project_host
+            .host()
+            .supervisor()
+            .find_plan_by_session(&request.workspace_id, &request.session_id)
+            .is_some_and(|plan| plan["delegationOrigin"]["phase"] == "running")
+    {
         ctx.project_host
             .spawn_worker_session(&request.workspace_id, &request.session_id);
     }

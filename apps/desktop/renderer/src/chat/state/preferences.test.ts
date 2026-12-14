@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ACCESS_LEVELS,
   BASE_EFFORT_LEVELS,
   LAST_MODEL_PROVIDER_KEY,
+  accessLevelMenuDescription,
+  accessLevelTitle,
   effortLabel,
   effortShortLabel,
   hasTunableEffortLevels,
@@ -263,5 +266,32 @@ describe('resolveProviderById / resolveDraftModelProviderId', () => {
     );
     assert.equal(resolveDraftModelProviderId(providers, 'uuid-disabled'), null);
     assert.equal(resolveDraftModelProviderId(providers, null), null);
+  });
+});
+
+describe('accessLevelMenuDescription / accessLevelTitle', () => {
+  it('uses a compact menu description for full_local while preserving the OS isolation warning and full title disclosure', () => {
+    const zhMenu = accessLevelMenuDescription('full_local', true);
+    const enMenu = accessLevelMenuDescription('full_local', false);
+    const zhTitle = accessLevelTitle('full_local', true);
+    const enTitle = accessLevelTitle('full_local', false);
+
+    assert.match(zhMenu, /无系统级隔离/);
+    assert.match(zhMenu, /越界仍拦截/);
+    assert.ok(zhMenu.length < zhTitle.length && zhMenu.length <= 36, `zh menu description too long: ${zhMenu.length}`);
+
+    assert.match(enMenu, /no OS isolation/i);
+    assert.ok(enMenu.length < enTitle.length && enMenu.length <= 72, `en menu description too long: ${enMenu.length}`);
+
+    assert.match(zhTitle, /符合规则.*工作目录.*重新签署后的复核.*没有操作系统级的文件隔离保护/);
+    assert.match(enTitle, /admitted.*worktree.*reissue checks.*lack OS filesystem isolation/);
+  });
+
+  it('keeps other access level menu descriptions identical to accessLevelTitle', () => {
+    for (const level of [...ACCESS_LEVELS, 'restricted_local'] as const) {
+      if (level === 'full_local') continue;
+      assert.equal(accessLevelMenuDescription(level, true), accessLevelTitle(level, true));
+      assert.equal(accessLevelMenuDescription(level, false), accessLevelTitle(level, false));
+    }
   });
 });

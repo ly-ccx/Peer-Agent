@@ -575,3 +575,118 @@ test('workerStatus renders interrupted and awaiting_outcome tasks honestly as In
     assert.deepEqual(status.workerStatus({ status: state }, en), { text: 'Interrupted', tone: 'waiting' });
   }
 });
+
+test('sidebar external engine tasks keep both engine icon and status dot across tones while peer tasks keep bare dot', () => {
+  const cases = [
+    {
+      sessionId: 'ag-active',
+      title: 'Antigravity 执行中',
+      status: 'running',
+      tone: 'active',
+      runtimeIdentity: { runRuntimeKind: 'acp' as const, manifestId: 'antigravity-acp' },
+      brand: 'antigravity-acp',
+    },
+    {
+      sessionId: 'codex-warn',
+      title: 'Codex 待确认',
+      status: 'waiting_user',
+      tone: 'warn',
+      runtimeIdentity: { runRuntimeKind: 'codex' as const },
+      brand: 'codex-acp',
+    },
+    {
+      sessionId: 'claude-danger',
+      title: 'Claude 失败',
+      status: 'failed',
+      tone: 'danger',
+      runtimeIdentity: { runRuntimeKind: 'claude_code' as const },
+      brand: 'claude-acp',
+    },
+    {
+      sessionId: 'codex-queued',
+      title: 'Codex 排队中',
+      status: 'queued',
+      tone: 'queued',
+      runtimeIdentity: { runRuntimeKind: 'codex' as const },
+      brand: 'codex-acp',
+    },
+    {
+      sessionId: 'peer-active',
+      title: 'Peer 运行中',
+      status: 'running',
+      tone: 'active',
+      runtimeIdentity: { runRuntimeKind: 'peer' as const },
+      brand: null,
+    },
+  ] as const;
+
+  const tasks = cases.map((item) => ({
+    sessionId: item.sessionId,
+    title: item.title,
+    status: item.status,
+    updatedAt: '',
+    runtimeIdentity: item.runtimeIdentity,
+  }));
+
+  const markup = renderToStaticMarkup(createElement(BotSidebarTasks, {
+    workspaceId: 'ws', botName: 'Bot', tasks, total: tasks.length, activeSessionId: null,
+    i18n, expandedMore: true, onOpenTask() {}, onToggleMore() {},
+  }));
+  assert.doesNotMatch(markup, /motion-spin/);
+
+  const rows = [...markup.matchAll(/<button\b[^>]*data-session-id[^>]*>.*?<\/button>/g)].map(match => match[0]);
+  assert.equal(rows.length, cases.length);
+  for (const [index, item] of cases.entries()) {
+    const row = rows[index]!;
+    assert.ok(row.includes(`data-task-tone="${item.tone}"`), row);
+    if (item.brand) {
+      assert.match(row, /<span class="bot-sidebar-task-executor" aria-hidden="true">/);
+      assert.match(row, new RegExp(`<svg[^>]*data-runtime-brand="${item.brand}"`));
+      assert.match(row, /<span class="bot-subtask-glyph bot-subtask-glyph--badge" aria-hidden="true"><\/span>/);
+      assert.match(row, /<\/span><span class="bot-sidebar-task-title">/);
+    } else {
+      assert.doesNotMatch(row, /bot-sidebar-task-executor|<svg/);
+      assert.match(row, /<span class="bot-subtask-glyph" aria-hidden="true"><\/span><span class="bot-sidebar-task-title">/);
+    }
+  }
+
+  // Non-interactive peek variant renders the same external executor + status dot structure.
+  const peekMarkup = renderToStaticMarkup(createElement(BotSidebarTasks, {
+    workspaceId: 'ws', botName: 'Bot', tasks: [tasks[0]!], total: 1, activeSessionId: null,
+    i18n, expandedMore: false,
+  }));
+  assert.match(peekMarkup, /<div class="bot-sidebar-task" data-task-tone="active"><span class="bot-sidebar-task-executor" aria-hidden="true"><svg[^>]*data-runtime-brand="antigravity-acp"[\s\S]*?<span class="bot-subtask-glyph bot-subtask-glyph--badge" aria-hidden="true"><\/span><\/span><span class="bot-sidebar-task-title">/);
+});
+
+test('sidebar-subtasks CSS reserves >= 14px leading track, animates only active tone, and disables pulse on reduced motion', () => {
+  const css = readFileSync(new URL('./styles/sidebar-subtasks.css', import.meta.url), 'utf8');
+  const firstTrack = css.match(/\.bot-sidebar-task \{[^}]*grid-template-columns:\s*(\d+(?:\.\d+)?)px\s+minmax\(0,\s*1fr\);/);
+  assert.ok(firstTrack, 'Expected fixed px first grid column on .bot-sidebar-task');
+  assert.ok(Number(firstTrack[1]) >= 14, `Leading column must fit 14px executor badge, got ${firstTrack[1]}px`);
+
+  assert.doesNotMatch(css, /@keyframes\s/, 'sidebar-subtasks.css must reuse motion.css primitives instead of local @keyframes');
+  assert.doesNotMatch(css, /motion-spin/);
+
+  const activeGlyphRule = css.match(/:is\(\[data-tone="active"\],\s*\[data-task-tone="active"\]\)\s*\.bot-subtask-glyph[^{]*\{([^}]+)\}/);
+  assert.ok(activeGlyphRule, 'Expected active .bot-subtask-glyph rule');
+  assert.match(activeGlyphRule[1]!, /--bot-subtask-dot:\s*var\(--state-success\)/);
+  assert.match(activeGlyphRule[1]!, /animation:\s*motion-pulse-soft\b/);
+
+  const activeRippleRule = css.match(/:is\(\[data-tone="active"\],\s*\[data-task-tone="active"\]\)\s*\.bot-subtask-glyph::after[^{]*\{([^}]+)\}/);
+  assert.ok(activeRippleRule, 'Expected active .bot-subtask-glyph::after ripple rule');
+  assert.match(activeRippleRule[1]!, /animation:\s*motion-ripple\b/);
+
+  for (const staticRule of [
+    css.match(/:is\(\[data-tone="warn"\][^}]*\}/)?.[0] ?? '',
+    css.match(/\[data-task-tone="good"\][^}]*\}/)?.[0] ?? '',
+    css.match(/\[data-task-tone="danger"\][^}]*\}/)?.[0] ?? '',
+  ]) {
+    assert.ok(staticRule.length > 0);
+    assert.doesNotMatch(staticRule, /\banimation\s*:/);
+  }
+
+  const reducedMotion = css.match(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/);
+  assert.ok(reducedMotion, 'Expected @media (prefers-reduced-motion: reduce) rule in sidebar-subtasks.css');
+  assert.match(reducedMotion[1]!, /\.bot-subtask-glyph[\s\S]*?animation:\s*none/);
+  assert.match(reducedMotion[1]!, /\.bot-subtask-glyph::after[\s\S]*?animation:\s*none/);
+});

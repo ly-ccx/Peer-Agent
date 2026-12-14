@@ -36,6 +36,7 @@ pub use runtime_handoff::RuntimeHandoffInput;
 mod host;
 pub use execution::ClaimSession;
 pub(crate) use execution::RunBinding;
+pub(crate) use host::is_candidate_review_wake;
 pub(crate) mod memory;
 mod projection;
 pub(crate) use projection::matter_run_engine;
@@ -560,6 +561,19 @@ fn require_active(doc: &Value) -> Result<()> {
         return Err(MatterError::Rejected("MATTER_CLOSED"));
     }
     Ok(())
+}
+
+pub(crate) fn is_doc_active(doc: &Value) -> bool {
+    require_active(doc).is_ok()
+}
+
+/// Returns `(matter_id, brief_revision)` when a plan is bound to a Matter run
+/// under the same criteria used by `MatterService::execution_admitted`.
+pub(crate) fn bound_matter_ref(plan: &Value) -> Option<(&str, u64)> {
+    let origin = &plan["delegationOrigin"];
+    let brief_revision = origin["matterBriefRevision"].as_u64()?;
+    let matter_id = origin["matterId"].as_str()?;
+    Some((matter_id, brief_revision))
 }
 
 fn unresolved_decision(doc: &Value) -> bool {

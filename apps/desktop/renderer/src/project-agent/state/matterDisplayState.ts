@@ -101,7 +101,24 @@ export type MatterPresentation = {
   readonly labelKey: TranslationKey;
   readonly hintKey?: TranslationKey;
   readonly lifecycle?: MatterLifecycleState;
+  readonly reviewPhase?: MatterReviewPhase;
 };
+
+const ACTIVE_REVIEW_PHASES = new Set<MatterReviewPhase>(['reviewing', 'verifying', 'submitting']);
+
+export function isActiveReviewPhase(phase: MatterReviewPhase | null | undefined): boolean {
+  return Boolean(phase && ACTIVE_REVIEW_PHASES.has(phase));
+}
+
+export function isActiveMatterStatus(
+  display: MatterDisplayState | string | null | undefined,
+  reviewPhase?: MatterReviewPhase | null,
+): boolean {
+  if (display === 'delivered' || display === 'cancelled' || display === 'verification_failed' || display === 'blocked') {
+    return false;
+  }
+  return display === 'running' || isActiveReviewPhase(reviewPhase);
+}
 
 const REVIEW_KEYS: Partial<Record<MatterReviewPhase, TranslationKey>> = {
   submitting: 'projectAgent.matterReview.submitting',
@@ -116,11 +133,16 @@ const REVIEW_KEYS: Partial<Record<MatterReviewPhase, TranslationKey>> = {
 export function matterPresentation(matter: MatterDisplayInput): MatterPresentation {
   const display = deriveMatterDisplayState(matter);
   const phase = matter.candidateReview?.phase;
-  const reviewLabel = phase && REVIEW_KEYS[phase];
-  if (reviewLabel && display !== 'delivered' && display !== 'cancelled' && display !== 'verification_failed') {
-    return { display, labelKey: reviewLabel, lifecycle: matter.lifecycleState };
+  const reviewPhase = phase && display !== 'delivered' && display !== 'cancelled' && display !== 'verification_failed'
+    ? phase
+    : undefined;
+  const reviewLabel = reviewPhase && REVIEW_KEYS[reviewPhase];
+  if (reviewLabel) {
+    return { display, labelKey: reviewLabel, lifecycle: matter.lifecycleState, reviewPhase };
   }
-  if (!isMatterLifecycleState(matter.lifecycleState)) return { display, labelKey: matterDisplayKey(display) };
+  if (!isMatterLifecycleState(matter.lifecycleState)) {
+    return { display, labelKey: matterDisplayKey(display), ...(reviewPhase ? { reviewPhase } : {}) };
+  }
   const waiting = collaborationWaitingOn(matter.waitingOn);
   const unstarted = matter.lifecycleState === 'queued' && isUnstartedMatterDraft(matter);
   const labelKey = display === 'verification_failed' ? matterDisplayKey('verification_failed')
@@ -133,6 +155,7 @@ export function matterPresentation(matter: MatterDisplayInput): MatterPresentati
     display,
     lifecycle: matter.lifecycleState,
     labelKey,
+    ...(reviewPhase ? { reviewPhase } : {}),
     hintKey: display !== 'verification_failed' && display !== 'blocked' && display !== 'attention' && matter.lifecycleState === 'waiting_input' && waiting ? WAIT_KEYS[waiting] : undefined,
   };
 }

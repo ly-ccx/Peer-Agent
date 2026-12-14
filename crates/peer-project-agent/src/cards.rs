@@ -9,7 +9,7 @@
 use crate::{
     BotListSession, BotProfileStore, InputQueue, MemoryFilter, MemoryStore, ObjectiveActions,
     ObjectiveStore, ProjectError, QueuedInputMeta,
-    acceptance::{HandoffAction, HandoffFact, build_handoff_fact, handoff_actions},
+    acceptance::{HandoffAction, HandoffFact, build_handoff_fact},
     directory::{
         QuestionState, is_answer_recorded, project_reply_questions,
         project_reply_questions_with_queued,
@@ -1125,11 +1125,17 @@ pub fn project_workspace_cards(
             }
 
             if let Some(mut handoff_draft) = build_handoff_fact(p, sid) {
-                if let Some(id) = handoff_draft.handoff["matterId"].as_str()
-                    && let Ok(Some(doc)) = peer_store::matter::MatterStore::new(data_home)
-                        .read(workspace_id, |tx| tx.map(|tx| tx.get(id)).transpose())
-                {
-                    handoff_draft.handoff["matterNumber"] = doc["number"].clone();
+                if let Some(id) = handoff_draft.handoff["matterId"].as_str() {
+                    let doc = peer_store::matter::MatterStore::new(data_home)
+                        .read(workspace_id, |tx| tx.map(|tx| tx.get(id)).transpose());
+                    if let Ok(Some(doc)) = &doc {
+                        handoff_draft.handoff["matterNumber"] = doc["number"].clone();
+                    }
+                    if crate::matter::bound_matter_ref(p).is_some()
+                        && !matches!(doc, Ok(Some(ref d)) if crate::matter::is_doc_active(d))
+                    {
+                        handoff_draft.disallow_repair();
+                    }
                 }
                 handoffs.push(handoff_draft);
             }
@@ -1386,9 +1392,7 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
                 "Candidate review evidence is missing",
             ),
             "git_merge_failed" => ("Git 合并失败", "Git merge failed"),
-            _ if handoff_actions(&row.handoff).contains(&HandoffAction::MergeNow) => {
-                ("待合回改动", "Ready to merge")
-            }
+            _ if row.actions.contains(&HandoffAction::MergeNow) => ("待合回改动", "Ready to merge"),
             _ => ("合回已暂停，请重新检查", "Merge paused. Check again"),
         };
         let content = if en {
@@ -1396,12 +1400,16 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
         } else {
             format!("「{}」目标分支：{target}。{cn}。", row.title)
         };
-        let actions=handoff_actions(&row.handoff).iter().map(|action| {
-            json!({
-                "id":action, "channel":"project-agent:act-handoff-card",
-                "payload":{"action":action,"sessionId":row.session_id,"questionId":qid,"cardId":card_id},
+        let actions = row
+            .actions
+            .iter()
+            .map(|action| {
+                json!({
+                    "id":action, "channel":"project-agent:act-handoff-card",
+                    "payload":{"action":action,"sessionId":row.session_id,"questionId":qid,"cardId":card_id},
+                })
             })
-        }).collect();
+            .collect();
         let mut refs = Map::new();
         insert_bounded_ref(&mut refs, "sessionId", Some(&row.session_id), None);
         insert_bounded_ref(&mut refs, "questionId", Some(qid), None);

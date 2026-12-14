@@ -192,8 +192,17 @@ pub(crate) struct HandoffFact {
     pub session_id: String,
     pub title: String,
     pub handoff: Value,
+    pub actions: Vec<HandoffAction>,
     pub deferred: bool,
     pub question_id: String,
+}
+
+impl HandoffFact {
+    pub(crate) fn disallow_repair(&mut self) {
+        self.actions
+            .retain(|action| *action != HandoffAction::ResolveConflictInTask);
+        self.handoff["actions"] = serde_json::json!(&self.actions);
+    }
 }
 
 pub(crate) fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact> {
@@ -240,7 +249,8 @@ pub(crate) fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact>
     if handoff["status"] != "published_branch" {
         crate::worktree::diagnose(&plan["deliveryBinding"], &mut handoff);
     }
-    handoff["actions"] = serde_json::json!(handoff_actions(&handoff));
+    let actions = handoff_actions(&handoff).to_vec();
+    handoff["actions"] = serde_json::json!(&actions);
     let conflict = is_handoff_conflict(&handoff);
     let updated_at = plan["deliveryHandoff"]["updatedAt"]
         .as_str()
@@ -264,6 +274,7 @@ pub(crate) fn build_handoff_fact(plan: &Value, sid: &str) -> Option<HandoffFact>
         session_id: sid.to_owned(),
         title: plan["title"].as_str().unwrap_or("").to_owned(),
         handoff,
+        actions,
         deferred,
         question_id,
     })

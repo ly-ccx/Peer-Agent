@@ -3,14 +3,15 @@ use crate::SessionSupervisor;
 use peer_protocol::project_matter::MatterReviewPhase as Phase;
 use peer_store::{ConversationStore, matter::OutboxIntent};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{LazyLock, Mutex},
 };
 
 const INTENT: &str = "emit_candidate_review_receipt";
 type ActiveReviewKey = (PathBuf, String, String);
-static ACTIVE_REVIEWS: LazyLock<Mutex<HashSet<ActiveReviewKey>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static ACTIVE_REVIEWS: LazyLock<Mutex<HashMap<ActiveReviewKey, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The durable phase is paired with a host-owned live guard. A daemon restart
 /// cannot make a persisted in-flight phase look like an active turn.
@@ -89,6 +90,17 @@ fn phase(review: &Value, value: Phase) -> bool {
     review["phase"] == json!(value)
 }
 
+fn run_phase_started_at(run: &Value) -> Option<&str> {
+    run["updatedAt"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            run["startedAt"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+        })
+}
+
 pub(super) fn review_projection(
     home: &Path,
     tx: &MatterRead<'_>,
@@ -102,10 +114,18 @@ pub(super) fn review_projection(
         return Ok(Value::Null);
     }
     if run["hostStatus"] == "verifying" || run["phase"] == "verifying" {
-        return Ok(json!({"phase":Phase::Verifying}));
+        let mut review = json!({"phase":Phase::Verifying});
+        if let Some(started_at) = run_phase_started_at(run) {
+            review["startedAt"] = json!(started_at);
+        }
+        return Ok(review);
     }
     if run["state"] == "running" && run["hostStatus"] == "result_ready" {
-        return Ok(json!({"phase":Phase::Submitting}));
+        let mut review = json!({"phase":Phase::Submitting});
+        if let Some(started_at) = run_phase_started_at(run) {
+            review["startedAt"] = json!(started_at);
+        }
+        return Ok(review);
     }
     let Some(candidate) = identity(doc, run) else {
         if phase(&doc["candidateReview"], Phase::RevisionRequested)
@@ -150,9 +170,12 @@ pub(super) fn review_projection(
     };
     let wake_id = format!("matter-wake-{activity}");
     if let Ok(active) = ACTIVE_REVIEWS.lock()
-        && active.contains(&wake_key(home, id, &wake_id))
+        && let Some(started_at) = active.get(&wake_key(home, id, &wake_id))
     {
         review["phase"] = json!(Phase::Reviewing);
+        if !started_at.trim().is_empty() {
+            review["startedAt"] = json!(started_at);
+        }
         return Ok(review);
     }
     if state == "unknown" && payload["wakeRetry"]["exhausted"] == true {
@@ -222,10 +245,18 @@ impl MatterService {
             let id = event["targetConversationId"].as_str().ok_or_else(invalid)?;
             let wake = event["eventId"].as_str().ok_or_else(invalid)?;
             let key = wake_key(&self.home, id, wake);
-            if let Ok(mut active) = ACTIVE_REVIEWS.lock() {
-                active.insert(key.clone());
-                guard.0.push(key);
+            let inserted = ACTIVE_REVIEWS.lock().is_ok_and(|mut active| {
+                if active.contains_key(&key) {
+                    false
+                } else {
+                    active.insert(key.clone(), now());
+                    true
+                }
+            });
+            if !inserted {
+                continue;
             }
+            guard.0.push(key);
             let candidate_facts = self.store.write(scope, |tx| -> Result<Value> {
                 let mut doc = tx.get(id)?;
                 let Some(run) = tx.runs(id, 0, 1, false)?.into_iter().next() else {
@@ -753,5 +784,739 @@ mod tests {
             "Candidate ready. Please confirm."
         );
         assert_eq!(safe_excerpt(&"中".repeat(400)).chars().count(), 240);
+    }
+
+    #[test]
+    fn active_review_verifying_and_submitting_expose_started_at_and_drop_clears_guard() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, _) = host
+            .bind_workspace(workspace.path(), Some("ReviewTiming"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let service = MatterService::new(home.path());
+        let created = service
+            .create_user(
+                scope,
+                "create-timing",
+                parse(json!({
+                    "title": "Expose review startedAt",
+                    "goal": "Project active timestamps",
+                    "doneMeans": "Verify active review phases",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let id = created.receipt["matterId"].as_str().unwrap();
+        let activity = created.receipt["activityId"].as_str().unwrap();
+        let at = "2026-12-13T10:00:00.000Z";
+
+        // Verifying & Submitting prefer run.updatedAt, fall back to run.startedAt, and omit when absent.
+        service
+            .read(scope, |read| {
+                let read = read.unwrap();
+                let doc = read.get(id)?;
+                let verifying_updated = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({
+                        "hostStatus": "verifying",
+                        "startedAt": "2026-12-13T09:50:00.000Z",
+                        "updatedAt": "2026-12-13T09:55:00.000Z",
+                    }),
+                )?;
+                assert_eq!(verifying_updated["phase"], "verifying");
+                assert_eq!(verifying_updated["startedAt"], "2026-12-13T09:55:00.000Z");
+
+                let verifying_fallback = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({
+                        "phase": "verifying",
+                        "updatedAt": "   ",
+                        "startedAt": "2026-12-13T09:50:00.000Z",
+                    }),
+                )?;
+                assert_eq!(verifying_fallback["phase"], "verifying");
+                assert_eq!(verifying_fallback["startedAt"], "2026-12-13T09:50:00.000Z");
+
+                let verifying_none = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({ "hostStatus": "verifying" }),
+                )?;
+                assert_eq!(verifying_none, json!({ "phase": "verifying" }));
+
+                let submitting_updated = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({
+                        "state": "running",
+                        "hostStatus": "result_ready",
+                        "startedAt": "2026-12-13T09:40:00.000Z",
+                        "updatedAt": "2026-12-13T09:58:00.000Z",
+                    }),
+                )?;
+                assert_eq!(submitting_updated["phase"], "submitting");
+                assert_eq!(submitting_updated["startedAt"], "2026-12-13T09:58:00.000Z");
+
+                let submitting_fallback = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({
+                        "state": "running",
+                        "hostStatus": "result_ready",
+                        "startedAt": "2026-12-13T09:40:00.000Z",
+                    }),
+                )?;
+                assert_eq!(submitting_fallback["phase"], "submitting");
+                assert_eq!(submitting_fallback["startedAt"], "2026-12-13T09:40:00.000Z");
+
+                let submitting_none = review_projection(
+                    home.path(),
+                    read,
+                    &doc,
+                    &json!({ "state": "running", "hostStatus": "result_ready" }),
+                )?;
+                assert_eq!(submitting_none, json!({ "phase": "submitting" }));
+                Ok(())
+            })
+            .unwrap();
+
+        // Reviewing exposes startedAt while the live guard is held and clears cleanly on drop.
+        let run = json!({
+            "sessionId": "run-timing",
+            "state": "settled",
+            "hostStatus": "result_ready",
+            "executionMode": "write",
+            "role": "worker",
+            "briefRevision": 1,
+            "followUpEpoch": 0,
+            "candidateVerifierOutcome": "passed",
+            "resultRevision": at,
+        });
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                let mut doc = tx.get(id)?;
+                let versions = current_versions(&doc);
+                doc["activeRunId"] = json!("run-timing");
+                tx.replace(id, versions, &doc)?;
+                tx.link_run(id, "run-timing", 0, &run)?;
+                tx.enqueue(
+                    id,
+                    activity,
+                    "wake_matter_thread",
+                    &json!({
+                        "sessionId": "run-timing",
+                        "status": "result_ready",
+                        "followUpEpoch": 0,
+                        "resultRevision": at,
+                    }),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut events = service.wake_events(scope).unwrap();
+        assert_eq!(events.len(), 1);
+        let guard = service
+            .begin_candidate_review(host.supervisor(), scope, &mut events)
+            .unwrap();
+
+        let during = service.get(scope, id, &DetailPage::default()).unwrap();
+        let review_during = &during["matter"]["candidateReview"];
+        assert_eq!(review_during["phase"], "reviewing");
+        let started_at = review_during["startedAt"]
+            .as_str()
+            .expect("reviewing phase must include startedAt");
+        assert!(
+            crate::parse_iso_ms(started_at).is_some(),
+            "startedAt must be valid ISO timestamp, got {started_at}"
+        );
+
+        drop(guard);
+
+        let after = service.get(scope, id, &DetailPage::default()).unwrap();
+        assert_eq!(
+            after["matter"]["candidateReview"]["phase"],
+            "awaiting_review"
+        );
+        assert!(after["matter"]["candidateReview"]["startedAt"].is_null());
+    }
+
+    #[tokio::test]
+    async fn candidate_review_permits_bound_concurrency_dedupe_same_matter_and_overlap_reviewing() {
+        use peer_runtime::{
+            CancellationToken,
+            model::{ModelConfig, NativeModel, wire::Wire},
+        };
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{Barrier, Notify},
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = std::sync::Arc::new(
+            crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap(),
+        );
+        let (entry, _) = host
+            .bind_workspace(workspace.path(), Some("Concurrent Review"))
+            .unwrap();
+        let scope = entry.workspace_id.clone();
+        host.ensure_lease(&scope).unwrap();
+        let service = MatterService::new(home.path());
+        let at = "2026-12-13T10:30:00.000Z";
+        let mut matters = Vec::new();
+        for idx in 1..=4 {
+            let created = service
+                .create_user(
+                    &scope,
+                    &format!("create-m-{idx}"),
+                    parse(json!({
+                        "title": format!("Concurrent Matter {idx}"),
+                        "goal": "Verify bounded concurrent candidate review",
+                        "doneMeans": "Confirm candidate evidence"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            let id = created.receipt["matterId"].as_str().unwrap().to_owned();
+            let activity = created.receipt["activityId"].as_str().unwrap().to_owned();
+            let session = format!("sess-review-{idx}");
+            let run = json!({
+                "sessionId": session,
+                "state": "settled",
+                "hostStatus": "result_ready",
+                "executionMode": "write",
+                "role": "worker",
+                "briefRevision": 1,
+                "followUpEpoch": 0,
+                "candidateVerifierOutcome": "passed",
+                "resultRevision": at,
+            });
+            service
+                .store
+                .write(&scope, |tx| -> Result<()> {
+                    let mut doc = tx.get(&id)?;
+                    let versions = current_versions(&doc);
+                    doc["activeRunId"] = json!(session);
+                    tx.replace(&id, versions, &doc)?;
+                    tx.link_run(&id, &session, 0, &run)?;
+                    tx.enqueue(
+                        &id,
+                        &activity,
+                        "wake_matter_thread",
+                        &json!({
+                            "sessionId": session,
+                            "status": "result_ready",
+                            "followUpEpoch": 0,
+                            "resultRevision": at,
+                        }),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            matters.push(id);
+        }
+
+        let cancel = CancellationToken::new();
+        let permits = host.claim_candidate_review_permits(&scope, &cancel);
+        assert_eq!(
+            permits.len(),
+            crate::host::MAX_CONCURRENT_CANDIDATE_REVIEWS,
+            "should claim exactly MAX_CONCURRENT_CANDIDATE_REVIEWS distinct matters"
+        );
+        let claimed_ids: Vec<String> = permits.iter().map(|p| p.matter_id().to_owned()).collect();
+        assert_eq!(claimed_ids, matters[..3]);
+        // Same matter cannot be claimed twice, and 4th matter waits until a slot frees up.
+        assert!(
+            host.try_claim_candidate_review(&scope, &matters[0], &cancel)
+                .is_none()
+        );
+        assert!(
+            host.claim_candidate_review_permits(&scope, &cancel)
+                .is_empty()
+        );
+
+        // Start a concurrent mock SSE server that synchronizes all 3 reviews at a barrier.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let barrier = std::sync::Arc::new(Barrier::new(3));
+        let all_in_flight = std::sync::Arc::new(Notify::new());
+        let release = std::sync::Arc::new(Notify::new());
+        let entered = std::sync::Arc::new(AtomicUsize::new(0));
+        let max_concurrent = std::sync::Arc::new(AtomicUsize::new(0));
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let server = tokio::spawn({
+            let barrier = std::sync::Arc::clone(&barrier);
+            let all_in_flight = std::sync::Arc::clone(&all_in_flight);
+            let release = std::sync::Arc::clone(&release);
+            let entered = std::sync::Arc::clone(&entered);
+            let max_concurrent = std::sync::Arc::clone(&max_concurrent);
+            let in_flight = std::sync::Arc::clone(&in_flight);
+            async move {
+                let mut tasks = Vec::new();
+                for _ in 0..4 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let all_in_flight = std::sync::Arc::clone(&all_in_flight);
+                    let release = std::sync::Arc::clone(&release);
+                    let entered = std::sync::Arc::clone(&entered);
+                    let max_concurrent = std::sync::Arc::clone(&max_concurrent);
+                    let in_flight = std::sync::Arc::clone(&in_flight);
+                    tasks.push(tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header = std::str::from_utf8(&buf[..pos]).unwrap();
+                                let len = header
+                                    .lines()
+                                    .filter_map(|l| l.split_once(':'))
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if buf.len() >= pos + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_concurrent.fetch_max(cur, Ordering::SeqCst);
+                        let count = entered.fetch_add(1, Ordering::SeqCst) + 1;
+                        if count <= 3 {
+                            barrier.wait().await;
+                            if count == 3 {
+                                all_in_flight.notify_waiters();
+                            }
+                            release.notified().await;
+                        }
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Candidate reviewed and ready.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sse}",
+                            sse.len()
+                        );
+                        stream.write_all(resp.as_bytes()).await.unwrap();
+                    }));
+                }
+                for task in tasks {
+                    task.await.unwrap();
+                }
+            }
+        });
+
+        let model = NativeModel::new(
+            ModelConfig {
+                endpoint,
+                model: "mock-review".into(),
+                provider: "openai".into(),
+                wire: Wire::Chat,
+                generation: Default::default(),
+            },
+            None,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+
+        let [p1, p2, p3]: [crate::host::CandidateReviewPermit; 3] =
+            permits.try_into().ok().unwrap();
+        let all_entered = all_in_flight.notified();
+        tokio::pin!(all_entered);
+        all_entered.as_mut().enable();
+
+        let (r1, r2, r3, ()) = tokio::join!(
+            host.run_candidate_review_wake(&scope, &p1, (Some(&model), None), Value::Null),
+            host.run_candidate_review_wake(&scope, &p2, (Some(&model), None), Value::Null),
+            host.run_candidate_review_wake(&scope, &p3, (Some(&model), None), Value::Null),
+            async {
+                tokio::time::timeout(Duration::from_secs(10), &mut all_entered)
+                    .await
+                    .expect("all 3 candidate reviews must run concurrently");
+                for id in &matters[..3] {
+                    let detail = service.get(&scope, id, &DetailPage::default()).unwrap();
+                    assert_eq!(
+                        detail["matter"]["candidateReview"]["phase"], "reviewing",
+                        "matter {id} should be in Reviewing concurrently"
+                    );
+                }
+                let m4 = service
+                    .get(&scope, &matters[3], &DetailPage::default())
+                    .unwrap();
+                assert_eq!(m4["matter"]["candidateReview"]["phase"], "awaiting_review");
+                release.notify_waiters();
+            }
+        );
+        assert!(r1.unwrap().is_some());
+        assert!(r2.unwrap().is_some());
+        assert!(r3.unwrap().is_some());
+        drop((p1, p2, p3));
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 3);
+
+        // Once the first 3 finish, the 4th matter is immediately claimable and settles.
+        let next = host.claim_candidate_review_permits(&scope, &cancel);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].matter_id(), matters[3]);
+        assert!(
+            host.run_candidate_review_wake(&scope, &next[0], (Some(&model), None), Value::Null)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        drop(next);
+        server.await.unwrap();
+
+        for id in &matters {
+            let detail = service.get(&scope, id, &DetailPage::default()).unwrap();
+            assert_eq!(
+                detail["matter"]["candidateReview"]["phase"], "awaiting_confirmation",
+                "matter {id} should have settled into awaiting_confirmation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn synchronous_candidate_review_fallback_registers_active_wake_and_is_preemptable() {
+        use crate::{
+            TurnEndKind,
+            test_model::{mock_model, sse_text, start_mock_server},
+        };
+        use peer_runtime::CancellationToken;
+        use std::time::Duration;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::Notify,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = std::sync::Arc::new(
+            crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap(),
+        );
+        let (entry, _) = host
+            .bind_workspace(workspace.path(), Some("Fallback Preempt"))
+            .unwrap();
+        let scope = entry.workspace_id.clone();
+        host.ensure_lease(&scope).unwrap();
+
+        let service = MatterService::new(home.path());
+        let seed_matter = |op: &str, title: &str, session: &str| -> String {
+            let created = service
+                .create_user(
+                    &scope,
+                    op,
+                    parse(json!({
+                        "title": title,
+                        "goal": "Test synchronous candidate review fallback preemption",
+                        "doneMeans": "Candidate review is preemptable and skips when off-lock"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            let id = created.receipt["matterId"].as_str().unwrap().to_owned();
+            let activity = created.receipt["activityId"].as_str().unwrap().to_owned();
+            let at = "2026-12-13T11:30:00.000Z";
+            let run = json!({
+                "sessionId": session,
+                "state": "settled",
+                "hostStatus": "result_ready",
+                "executionMode": "write",
+                "role": "worker",
+                "briefRevision": 1,
+                "followUpEpoch": 0,
+                "candidateVerifierOutcome": "passed",
+                "resultRevision": at,
+            });
+            service
+                .store
+                .write(&scope, |tx| -> Result<()> {
+                    let mut doc = tx.get(&id)?;
+                    let versions = current_versions(&doc);
+                    doc["activeRunId"] = json!(session);
+                    tx.replace(&id, versions, &doc)?;
+                    tx.link_run(&id, session, 0, &run)?;
+                    tx.enqueue(
+                        &id,
+                        &activity,
+                        "wake_matter_thread",
+                        &json!({
+                            "sessionId": session,
+                            "status": "result_ready",
+                            "followUpEpoch": 0,
+                            "resultRevision": at,
+                        }),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            id
+        };
+
+        let m1 = seed_matter("create-fallback-m1", "Fallback Matter 1", "sess-fallback-1");
+
+        // Verify the off-lock foreground tick variant never executes candidate review wakes
+        // synchronously under the serialized foreground tick.
+        let cancel = CancellationToken::new();
+        let dummy_model = mock_model("http://127.0.0.1:9/v1/chat/completions");
+        let skipped = host
+            .tick_foreground_after_delivery_without_candidate_reviews(
+                &scope,
+                (Some(&dummy_model), None),
+                Value::Null,
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(skipped.wake_turns_run, 0);
+        assert!(skipped.last_turn.is_none());
+        assert_eq!(
+            service.get(&scope, &m1, &DetailPage::default()).unwrap()["matter"]["candidateReview"]
+                ["phase"],
+            "awaiting_review"
+        );
+
+        // Now exercise the synchronous fallback path (`tick_foreground`) with a stalled server
+        // and verify `preempt_active_wake` cancels it promptly and cleans up active registrations.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let review_started = std::sync::Arc::new(Notify::new());
+        let review_started_srv = std::sync::Arc::clone(&review_started);
+        let release_srv = CancellationToken::new();
+        let release_srv_task = release_srv.clone();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                review_started_srv.notify_one();
+                release_srv_task.cancelled().await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let local = tokio::task::LocalSet::new();
+        let preempted_tick = local
+            .run_until(async {
+                let host_wake = std::sync::Arc::clone(&host);
+                let scope_wake = scope.clone();
+                let cancel_wake = cancel.clone();
+                let slow_model = mock_model(&slow_endpoint);
+                let wake_task = tokio::task::spawn_local(async move {
+                    host_wake
+                        .tick_foreground(&scope_wake, &slow_model, Value::Null, &cancel_wake)
+                        .await
+                        .unwrap()
+                });
+
+                tokio::time::timeout(Duration::from_secs(10), review_started.notified())
+                    .await
+                    .expect("synchronous candidate review fallback should reach mock server");
+                assert!(
+                    host.is_candidate_review_active(&scope, &m1),
+                    "synchronous fallback must claim candidate review permit"
+                );
+                host.submit_user_input(&scope, "fallback-preempt-u1", "Handle user input now", None)
+                    .unwrap();
+                assert!(
+                    host.preempt_active_wake(&scope),
+                    "synchronous candidate review fallback must register in active_wakes so preempt_active_wake succeeds"
+                );
+
+                tokio::time::timeout(Duration::from_secs(3), wake_task)
+                    .await
+                    .expect("preempted synchronous candidate review must exit promptly")
+                    .unwrap()
+            })
+            .await;
+        release_srv.cancel();
+        let _ = srv.await;
+
+        assert_eq!(
+            preempted_tick.last_turn.as_ref().map(|t| &t.end),
+            Some(&TurnEndKind::Preempted)
+        );
+        assert!(
+            !host.is_candidate_review_active(&scope, &m1),
+            "candidate review permit must be cleaned up on preemption exit"
+        );
+        assert!(
+            !host.preempt_active_wake(&scope),
+            "active_wakes entry must be cleaned up on preemption exit"
+        );
+        assert_eq!(
+            service.get(&scope, &m1, &DetailPage::default()).unwrap()["matter"]["candidateReview"]
+                ["phase"],
+            "awaiting_review"
+        );
+
+        // Next synchronous tick answers the user input first and then settles the deferred review.
+        let fast = start_mock_server(vec![
+            Box::new(|_| sse_text("User input answered first.")),
+            Box::new(|_| sse_text("Candidate review settled after preemption.")),
+        ]);
+        let next = host
+            .tick_foreground(&scope, &mock_model(&fast.endpoint), Value::Null, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(next.bot_turns_run, 1);
+        assert_eq!(next.wake_turns_run, 1);
+        assert_eq!(
+            host.find_reply_for_input(&scope, "fallback-preempt-u1")
+                .unwrap()
+                .unwrap()["content"],
+            "User input answered first."
+        );
+        assert_eq!(
+            service.get(&scope, &m1, &DetailPage::default()).unwrap()["matter"]["candidateReview"]
+                ["phase"],
+            "awaiting_confirmation"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_matter_preemption_transitions_once_while_unwinding_without_hot_spin() {
+        use crate::{
+            SubmitInputRequest,
+            test_model::{mock_model, sse_text, start_mock_server},
+        };
+        use peer_runtime::CancellationToken;
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, _) = host
+            .bind_workspace(workspace.path(), Some("Preempt Swap"))
+            .unwrap();
+        let scope = entry.workspace_id;
+        host.ensure_lease(&scope).unwrap();
+
+        let service = MatterService::new(home.path());
+        let created = service
+            .create_user(
+                &scope,
+                "create-swap-m1",
+                parse(json!({
+                    "title": "Swap Preempt Matter",
+                    "goal": "Ensure same-matter preemption toggles once",
+                    "doneMeans": "No repeated continue_user_inputs during unwind"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let m1 = created.receipt["matterId"].as_str().unwrap().to_owned();
+
+        let cancel = CancellationToken::new();
+        let permit = host
+            .try_claim_candidate_review(&scope, &m1, &cancel)
+            .expect("should claim candidate review permit");
+
+        host.submit_matter_input(
+            &SubmitInputRequest {
+                workspace_id: &scope,
+                input_id: "swap-m1-u1",
+                surface: "desktop",
+                text: "Take over this matter",
+                anchor_refs: vec![],
+                quote_refs: vec![],
+                task_refs: vec![],
+                attachment_refs: vec![],
+                attachments: vec![],
+                answer_to: None,
+                history_ref: None,
+                history_snapshot_id: None,
+                history_confirmed: None,
+            },
+            &m1,
+        )
+        .unwrap();
+
+        let server = start_mock_server(vec![Box::new(|_| sse_text("Handled after unwind."))]);
+        let model = mock_model(&server.endpoint);
+
+        // Tick 1: first preemption transition swaps false -> true and sets continue_user_inputs.
+        let tick1 = host
+            .tick_foreground_after_delivery_without_candidate_reviews(
+                &scope,
+                (Some(&model), None),
+                Value::Null,
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(permit.was_preempted());
+        assert!(permit.cancel_token().is_cancelled());
+        assert!(
+            tick1.continue_user_inputs,
+            "first preemption transition should request continuation once"
+        );
+        assert_eq!(tick1.bot_turns_run, 0);
+
+        // Tick 2 (permit still held to simulate slow unwind): swap sees true -> false,
+        // so continue_user_inputs stays false and preempt_candidate_review returns false.
+        let tick2 = host
+            .tick_foreground_after_delivery_without_candidate_reviews(
+                &scope,
+                (Some(&model), None),
+                Value::Null,
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !tick2.continue_user_inputs,
+            "repeated ticks during unwind must not re-set continue_user_inputs"
+        );
+        assert!(!host.preempt_candidate_review(&scope, &m1));
+
+        // Once unwind completes and drops the permit, the next tick immediately completes input.
+        drop(permit);
+        let tick3 = host
+            .tick_foreground_after_delivery_without_candidate_reviews(
+                &scope,
+                (Some(&model), None),
+                Value::Null,
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tick3.bot_turns_run, 1);
+        let history = host
+            .conversations()
+            .read_committed(&m1, None, 1024 * 1024)
+            .unwrap()
+            .history
+            .messages;
+        assert!(history.iter().any(|row| {
+            row["kind"] == "agent_reply" && row["content"] == "Handled after unwind."
+        }));
     }
 }

@@ -3,6 +3,58 @@
   padding: var(--space-2);
   min-width: 0;
 }
+.ws-browser-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--chrome-hairline);
+  border-radius: var(--ui-radius-control-compact);
+  background: var(--control-fill);
+  color: var(--graphite-base);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.35;
+  text-align: start;
+  cursor: pointer;
+  transition:
+    background-color var(--za-motion-fast) var(--za-ease-standard),
+    color var(--za-motion-fast) var(--za-ease-standard);
+}
+.ws-browser-toggle:hover {
+  background: var(--control-fill-hover);
+}
+.ws-browser-toggle[aria-expanded='true'] {
+  background: var(--control-fill-active);
+}
+.ws-browser-toggle:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: var(--ui-focus-offset);
+}
+.ws-browser-toggle-chevron {
+  flex: none;
+  color: var(--graphite-soft);
+  transition:
+    transform var(--za-motion-fast) var(--za-ease-standard),
+    color var(--za-motion-fast) var(--za-ease-standard);
+}
+.ws-browser-toggle:hover .ws-browser-toggle-chevron,
+.ws-browser-toggle[aria-expanded='true'] .ws-browser-toggle-chevron {
+  color: var(--graphite-base);
+}
+.ws-browser-toggle[aria-expanded='true'] .ws-browser-toggle-chevron {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .ws-browser-toggle,
+  .ws-browser-toggle-chevron {
+    transition: none;
+  }
+}
 .ws-browser-fields {
   display: grid;
   gap: var(--space-2);

@@ -185,7 +185,10 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             if before.is_none() {
                 attach_matter_activity(
                     &mut page,
-                    ctx.project_host.host().runner().activity_for(workspace_id),
+                    ctx.project_host
+                        .host()
+                        .runner()
+                        .activity_for_conversation(workspace_id, id),
                     id,
                 );
             }
@@ -559,5 +562,101 @@ mod tests {
         let mut empty_page = json!({ "ok": true, "messages": [] });
         attach_matter_activity(&mut empty_page, None, "matter-42");
         assert_eq!(empty_page["activity"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn read_matter_conversation_returns_exact_matter_activity_when_other_sessions_are_active()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let engine =
+            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
+        let ctx = engine.context_for_client(1);
+        let host = ctx.project_host.host();
+        let (workspace, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
+        let ws = workspace.workspace_id;
+        let main_conv = profile.agent_conversation_id.unwrap();
+        let service = peer_project_agent::matter::MatterService::new(home.path());
+        let create = |op: &str, title: &str| {
+            service
+                .create_user(
+                    &ws,
+                    op,
+                    serde_json::from_value(json!({
+                        "title": title,
+                        "goal": "Verify concurrent activity lookup",
+                        "doneMeans": "Return exact matter activity",
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+                .receipt["matterId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let matter_a = create("create-a", "Matter A");
+        let matter_b = create("create-b", "Matter B");
+
+        let mk_activity =
+            |conv: &str, turn: &str, phase: &str, started_at: &str| ProjectAgentActivity {
+                workspace_id: ws.clone(),
+                conversation_id: conv.into(),
+                turn_id: turn.into(),
+                work_id: None,
+                revision: 2,
+                started_at: started_at.into(),
+                finished_at: None,
+                reply_to: vec![],
+                phase: phase.into(),
+                reply_text: String::new(),
+                segments: vec![],
+                model_spans: vec![],
+                prior_work_trace: None,
+            };
+
+        // Start Matter A review first, then start concurrent main chat and Matter B turns so `latest` moves away.
+        host.runner().seed_activity_for_test(mk_activity(
+            &matter_a,
+            "turn-review-a",
+            "tool",
+            "2026-12-13T10:00:00.000Z",
+        ));
+        host.runner().seed_activity_for_test(mk_activity(
+            &main_conv,
+            "turn-main",
+            "thinking",
+            "2026-12-13T10:00:02.000Z",
+        ));
+        host.runner().seed_activity_for_test(mk_activity(
+            &matter_b,
+            "turn-review-b",
+            "responding",
+            "2026-12-13T10:00:04.000Z",
+        ));
+
+        let read_a = handle_bot_read_conversation(
+            &ctx,
+            json!({ "workspaceId": ws, "matterId": matter_a, "limit": 30 }),
+        )
+        .unwrap();
+        assert_eq!(read_a["ok"], true, "{read_a}");
+        assert_eq!(read_a["activity"]["conversationId"], matter_a);
+        assert_eq!(read_a["activity"]["turnId"], "turn-review-a");
+        assert_eq!(read_a["activity"]["phase"], "tool");
+        assert_eq!(read_a["activity"]["startedAt"], "2026-12-13T10:00:00.000Z");
+
+        let read_b = handle_bot_read_conversation(
+            &ctx,
+            json!({ "workspaceId": ws, "matterId": matter_b, "limit": 30 }),
+        )
+        .unwrap();
+        assert_eq!(read_b["ok"], true, "{read_b}");
+        assert_eq!(read_b["activity"]["conversationId"], matter_b);
+        assert_eq!(read_b["activity"]["turnId"], "turn-review-b");
+        assert_eq!(read_b["activity"]["phase"], "responding");
+
+        engine.shutdown_and_drain().await;
     }
 }

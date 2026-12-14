@@ -11,9 +11,9 @@ interface BotCapabilitiesButtonProps {
   readonly readOnlyTask?: boolean;
   readonly capabilities: BotCapabilitiesState;
   readonly i18n: I18nRuntime;
-  readonly onOpenDrawerCapabilities?: () => void;
+  readonly onOpenDrawerCapabilities?: (trigger?: HTMLButtonElement | null) => void;
   readonly onOpenGlobalPlugins?: () => void;
-  readonly onAdjustOnBot?: () => void;
+  readonly onAdjustOnBot?: (trigger?: HTMLButtonElement | null) => void;
 }
 
 const PREVIEW_LIMIT = 4;
@@ -211,7 +211,7 @@ export function BotCapabilitiesButton({
   const manage = onOpenDrawerCapabilities ?? onAdjustOnBot;
   const edgeRef = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const pendingManage = useRef(false);
+  const manageDispatched = useRef(false);
   const popoverId = useId();
   const isInherited = mode === 'inherited';
 
@@ -236,14 +236,14 @@ export function BotCapabilitiesButton({
       <button
         ref={triggerRef}
         type="button"
-        className={`bot-profile bot-cap-trigger${count === 0 && !isInherited ? ' is-icon' : ''}${isInherited ? ' is-inherited' : ''}`}
+        className={`bot-profile bot-cap-trigger${count === 0 ? ' is-icon' : ''}${isInherited ? ' is-inherited' : ''}`}
         aria-label={triggerTitle}
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
         aria-haspopup="dialog"
         title={triggerTitle}
         onClick={() => {
-          pendingManage.current = false;
+          manageDispatched.current = false;
           setOpen((current) => !current);
         }}
       >
@@ -262,26 +262,23 @@ export function BotCapabilitiesButton({
           ariaLabel={dialogTitle(mode, botName, i18n)}
           panelClassName="bot-cap-popover"
           onClose={() => {
+            manageDispatched.current = false;
             setOpen(false);
-            if (pendingManage.current) {
-              pendingManage.current = false;
-              manage?.();
-            }
           }}
         >
-          {({ requestClose }) => (
-            <BotCapabilitiesPopoverContent
-              mode={mode}
-              botName={botName}
-              capabilities={capabilities}
-              i18n={i18n}
-              onManage={manage ? () => {
-                pendingManage.current = true;
-                requestClose();
-              } : undefined}
-              onRetry={() => { void capabilities.refresh(); }}
-            />
-          )}
+          <BotCapabilitiesPopoverContent
+            mode={mode}
+            botName={botName}
+            capabilities={capabilities}
+            i18n={i18n}
+            onManage={manage ? () => {
+              if (manageDispatched.current) return;
+              manageDispatched.current = true;
+              setOpen(false);
+              manage(triggerRef.current);
+            } : undefined}
+            onRetry={() => { void capabilities.refresh(); }}
+          />
         </Overlay>
       ) : null}
     </div>

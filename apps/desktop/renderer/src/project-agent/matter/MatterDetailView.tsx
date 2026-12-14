@@ -7,15 +7,20 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
+import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { MatterObjects } from './MatterObjects';
 import { CraftedObjectIcon, PeerIcon } from '../../ui/icons';
 import { BotInputDeliveryControl } from '../conversation/BotRecoveryControl';
+import { useLiveToolReveal } from '../conversation/useLiveToolReveal';
+import { isActivityRunning } from '../state/botActivityState';
 import { suppressExecutionFailureBanner } from '../state/deliveryBanner';
 import type { BotWorkIndex } from '../state/botWorkState';
+import { activityToolProgress, replyActivityLabel } from '../state/replyActivityLabel';
+import { traceDuration } from '../state/replyTraceState';
 import { MatterTime, matterRunStatusLabel } from './MatterPrimitives';
-import { createMatterOperationIds, matterDisplayTitle, matterRunKey, type useMatterDetail } from './matterState';
-import { deriveMatterDisplayState, latestMatterRunFailure, matterPresentation } from '../state/matterDisplayState';
+import { createMatterOperationIds, matterDisplayTitle, matterRunKey, resolveReviewStartedAt, type useMatterDetail } from './matterState';
+import { deriveMatterDisplayState, isActiveMatterStatus, isActiveReviewPhase, latestMatterRunFailure, matterPresentation } from '../state/matterDisplayState';
 import {
   matterCancelConfirmCopy,
   matterCancelReason,
@@ -63,6 +68,18 @@ function runFoldSummary(runs: readonly MatterRun[], matter: Matter, isZh: boolea
   const isolation = runs[0]?.git?.isolation ?? runs[0]?.deliveryBinding?.effectiveIsolation;
   if (isolation === 'worktree') return `${runsPart} · worktree`;
   return runsPart;
+}
+
+function useReviewClock(running: boolean): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!running) return;
+    return subscribeVisibleClock(tickNow => {
+      setNow(tickNow);
+      return 1_000;
+    });
+  }, [running]);
+  return now;
 }
 
 export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence, askCancelRef }: {
@@ -191,7 +208,10 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const actions = matter?.actions;
   const presented = matter ? matterPresentation({ ...matter, runs: detail?.runs ?? [] }) : null;
   const botReview = presented?.display === 'review';
-  const reviewPhase = matter?.candidateReview?.phase;
+  const reviewPhase = presented?.reviewPhase;
+  const isReviewActive = isActiveReviewPhase(reviewPhase);
+  const isReviewFailed = reviewPhase === 'review_failed';
+  const showReviewCallout = Boolean(presented && (botReview || (presented.display === 'running' && isReviewActive)));
   const awaitingConfirmation = reviewPhase === 'awaiting_confirmation';
   const ownerWait = presented?.display === 'attention' && (!matter?.openGate || awaitingConfirmation);
   const delivered = presented?.display === 'delivered';
@@ -267,6 +287,31 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
       run.sessionId === deliveryCandidate.sessionId && run.followUpEpoch === deliveryCandidate.followUpEpoch))
     : undefined;
   const latestRun = detail?.runs[0];
+  const liveActivity = isReviewActive && isActivityRunning(read.activity ?? null) ? (read.activity ?? undefined) : undefined;
+  const showLiveTool = useLiveToolReveal(liveActivity);
+  const liveReviewAction = useMemo(() => {
+    if (!liveActivity) return null;
+    const base = replyActivityLabel(liveActivity, i18n, { showActiveTool: showLiveTool, includeProgress: true });
+    if (!base) return null;
+    const { failures } = activityToolProgress(liveActivity);
+    return failures > 0 ? `${base} · ${i18n.t('projectAgent.trace.issuesCount', { count: failures })}` : base;
+  }, [liveActivity, i18n, showLiveTool]);
+  const reviewStartedAt = showReviewCallout && isReviewActive
+    ? resolveReviewStartedAt({
+      activity: read.activity ?? null,
+      candidateReview: matter?.candidateReview,
+      latestRun,
+    })
+    : undefined;
+  const reviewNow = useReviewClock(Boolean(reviewStartedAt && !hidden));
+  const reviewElapsed = reviewStartedAt
+    ? traceDuration(Math.max(0, reviewNow - Date.parse(reviewStartedAt)))
+    : undefined;
+  const reviewLiveFallback = reviewPhase === 'verifying'
+    ? i18n.t('projectAgent.matterReview.verifyingHint')
+    : reviewPhase === 'submitting'
+      ? i18n.t('projectAgent.matterReview.submittingHint')
+      : i18n.t('projectAgent.matterReview.reviewingFallback', { host });
   const failureCopy = matterFailureCopy(i18n, failedRun, presented?.display);
 
   return <main className="matter-detail" hidden={hidden} aria-label={target ?? i18n.t('projectAgent.matterDetail.label')}>
@@ -302,18 +347,42 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
             createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt}
             notice={<>
               {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
-              {botReview ? <div className="matter-callout-card is-review">
+              {showReviewCallout && presented ? <div
+                className={`matter-callout-card is-review${isReviewFailed ? ' is-review-failed' : ''}`}
+                data-review-phase={reviewPhase ?? 'awaiting_review'}
+                data-active={isReviewActive ? 'true' : undefined}
+                role={isReviewFailed ? 'alert' : undefined}
+              >
                 <div className="matter-callout-copy">
-                  <strong className="matter-callout-title"><PeerIcon name="clock" size={14} /><span>{
-                    reviewPhase === 'reviewing' ? i18n.t('projectAgent.matterDetail.hostReviewTitle', { host }) : i18n.t(presented.labelKey)
-                  }</span></strong>
+                  <div className="matter-callout-head">
+                    <strong className="matter-callout-title">
+                      {isReviewActive
+                        ? <span className="matter-review-pulse" aria-hidden="true" />
+                        : <PeerIcon name={isReviewFailed ? 'warning' : 'clock'} size={14} />}
+                      <span>{
+                        reviewPhase === 'reviewing' ? i18n.t('projectAgent.matterDetail.hostReviewTitle', { host }) : i18n.t(presented.labelKey)
+                      }</span>
+                    </strong>
+                    {reviewElapsed ? <span className="matter-review-elapsed"
+                      title={i18n.t('projectAgent.matterReview.elapsed', { duration: reviewElapsed })}
+                      aria-label={i18n.t('projectAgent.matterReview.elapsed', { duration: reviewElapsed })}>
+                      {reviewElapsed}
+                    </span> : null}
+                  </div>
+                  {isReviewActive ? <div className="matter-review-live"
+                    data-live-source={liveReviewAction ? 'activity' : 'phase'}
+                    role="status"
+                    aria-label={i18n.t('projectAgent.matterReview.liveProgressLabel')}>
+                    <span className="matter-review-live-text">{liveReviewAction ?? reviewLiveFallback}</span>
+                  </div> : null}
                   {awaitingConfirmation ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.confirmHint', { host })}</span>
                     : reviewPhase === 'reviewing' ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterDetail.hostReviewDescription')}</span>
+                    : isReviewFailed ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.failedDescription', { host })}</span>
                     : !reviewPhase || reviewPhase === 'awaiting_review' ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.waitHint', { host })}</span>
                     : null}
                   {matter.candidateReview?.leadSummary ? <span className="matter-callout-desc">{matter.candidateReview.leadSummary}</span> : null}
-                  {reviewPhase === 'review_failed' && matter.candidateReview?.reasonCode
-                    ? <span className="matter-callout-desc">{matter.candidateReview.reasonCode}</span> : null}
+                  {isReviewFailed && matter.candidateReview?.reasonCode
+                    ? <span className="matter-callout-desc matter-review-reason">{i18n.t('projectAgent.matterReview.failedReason', { code: matter.candidateReview.reasonCode })}</span> : null}
                 </div>
               </div> : null}
               {ownerWait ? <div className="matter-callout-card is-owner">
@@ -473,6 +542,7 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, 
   useEffect(() => { setCriteriaExpanded(criteriaDefaultOpen); }, [matter.matterId, criteriaDefaultOpen]);
   const presented = matterPresentation({ ...matter, runs });
   const status = presented.display;
+  const statusActive = isActiveMatterStatus(status, presented.reviewPhase);
   const source = matter.source;
   const message = source?.validity === 'available'
     ? source.originKind === 'group_chat' ? source.originMessageId : source.messageId
@@ -490,6 +560,7 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, 
       <div><CraftedObjectIcon kind="matter" size={20} /><h2><code>#{matter.number}</code> {matter.title}</h2></div>
       <div className="matter-ledger-meta">
         <span className="matter-ledger-status" data-status={status} data-lifecycle={presented.lifecycle}
+          data-review-phase={presented.reviewPhase} data-active={statusActive ? 'true' : undefined}
           title={presented.hintKey ? i18n.t(presented.hintKey) : undefined}>{i18n.t(presented.labelKey)}
           {presented.hintKey ? <span className="matter-lifecycle-hint">{i18n.t(presented.hintKey)}</span> : null}
         </span>

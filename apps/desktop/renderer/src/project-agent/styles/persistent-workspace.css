@@ -326,7 +326,7 @@ html[data-vibrancy='true'] .bot-column .ws-roster {
   margin-block: 20px;
 }
 .ws-paper button:where(:not(.peer-switch)):not([role='menuitem']),
-.ws-bot-rules button:not(.matter-text-button):not([role='menuitem']),
+.ws-bot-rules button:not(.matter-text-button):not(.ws-browser-toggle):not([role='menuitem']),
 .ws-actions button:not([role='menuitem']),
 .ws-dialog button:not([role='menuitem']),
 .ws-composer button:not([role='menuitem']),
