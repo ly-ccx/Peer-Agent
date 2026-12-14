@@ -9,9 +9,10 @@ export function MatterVerification({ run, workspaceId, zh, reload }: {
   const [failed, setFailed] = useState(false);
   const status = useRef<HTMLDivElement>(null);
   const restore = useRef(false);
+  const keyboard = useRef(false);
   const v = run.verificationV2;
   const decision = v ? v.semantic_verification : run.legacyVerification;
-  const suspect = v?.delivery_validity === 'error_stub_rejected' || !!run.deliveryValidity;
+  const suspect = v?.delivery_validity === 'error_stub_rejected' || run.deliveryValidity === 'error_stub_rejected';
   const blocked = v?.deterministic_gate.state === 'blocked';
   const retry = !suspect && !blocked && decision?.state === 'infra_unavailable' && decision.retryable;
   useLayoutEffect(() => {
@@ -30,8 +31,9 @@ export function MatterVerification({ run, workspaceId, zh, reload }: {
     ? [decision.summary, ...decision.failed_criteria, ...decision.missing_evidence].join(' · ')
     : decision?.state === 'infra_unavailable' ? text('核验服务暂未完成，尚未评判代码质量', 'Code quality has not been assessed.')
     : decision?.state === 'skipped' ? decision.reason : '';
-  async function reverify() {
+  async function reverify(fromKeyboard: boolean) {
     if (busy) return;
+    keyboard.current = fromKeyboard;
     restore.current = !!status.current?.contains(document.activeElement);
     setBusy(true);
     setFailed(false);
@@ -45,11 +47,11 @@ export function MatterVerification({ run, workspaceId, zh, reload }: {
       setBusy(false);
     }
   }
-  return <div ref={status} className="matter-verification" tabIndex={-1} role="status">
+  return <div ref={status} className="matter-verification" data-state={suspect || blocked ? 'blocked' : decision?.state} data-keyboard={keyboard.current} tabIndex={-1} role="status">
     <span><strong>{title}</strong>
       <small>{failed ? text('重验未完成，请稍后再试', 'Retry later') : detail}</small>
     </span>
     {retry && <button className="matter-text-button" type="button" aria-disabled={busy}
-      onClick={() => void reverify()}>{busy ? text('正在重验…', 'Verifying…') : text('一键重验', 'Retry')}</button>}
+      onClick={event => void reverify(event.detail === 0)}>{busy ? text('正在重验…', 'Verifying…') : text('一键重验', 'Retry')}</button>}
   </div>;
 }

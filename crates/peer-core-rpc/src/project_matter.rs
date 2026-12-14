@@ -248,6 +248,35 @@ fn dispatch(
         denied["version"] = json!(VERSION);
         return denied;
     }
+    if matches!(method, "read_isolated_output" | "upgrade_request") {
+        // These are local owner actions. Neither control clients nor model
+        // capabilities can mint an approval by setting fields on their input.
+        if control {
+            return failure("OWNER_REQUIRED");
+        }
+        let action = || {
+            if method == "read_isolated_output" {
+                service.read_isolated_output(
+                    host,
+                    workspace,
+                    string(&params, "matterId")?,
+                    string(&params, "runId")?,
+                    parse(&params["epoch"])?,
+                )
+            } else {
+                service.upgrade_request(host, workspace, &params)
+            }
+        };
+        return match action() {
+            Ok(value) => {
+                if value["runId"].is_string() && method == "upgrade_request" {
+                    committed(workspace, &value)
+                }
+                value
+            }
+            Err(e) => error(e),
+        };
+    }
     if method == "handoff_runtime_preview" {
         let preview = || {
             service.preview_runtime_handoff(

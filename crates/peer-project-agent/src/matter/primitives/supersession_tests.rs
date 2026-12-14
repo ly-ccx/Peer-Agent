@@ -1040,3 +1040,275 @@ fn same_anchor_replays_and_research_handoff_keeps_read_only() {
         "read_only_research"
     );
 }
+
+#[test]
+fn restart_single_successor_at_every_boundary() {
+    for phase in [
+        "requested",
+        "prepared",
+        "stopping_old",
+        "stopped",
+        "spawned",
+        "activated",
+    ] {
+        let f = Fixture::new();
+        f.host.ensure_lease(&f.scope).unwrap();
+        let args =
+            json!({"matterId":f.matter,"operationId":"restart","brief":"Resume the assignment."});
+        let turn = LiveDispatch {
+            scope: &f.scope,
+            workspace: f.workspace.path(),
+            conversation_id: &f.parent,
+            anchors: &["input".to_owned()],
+            holds_lease: true,
+        };
+        successor::INTERRUPT.set(phase);
+        let first = f.service.handoff_supervised(f.supervisor(), &turn, &args);
+        assert!(
+            matches!(first, Err(MatterError::Rejected("simulated_restart"))),
+            "{phase}: {first:?}"
+        );
+        let pending = f.document()["pendingHandoff"].clone();
+        assert_eq!(
+            pending["phase"],
+            match phase {
+                "stopped" | "spawned" => "stopping_old",
+                p => p,
+            }
+        );
+        if matches!(phase, "requested" | "prepared" | "stopping_old") {
+            assert_ne!(f.plan(&f.run)["status"], "cancelled");
+            assert_eq!(f.document()["activeRunId"], f.run);
+        }
+        let mut other = args.clone();
+        other["operationId"] = json!("competing-operation");
+        assert!(
+            f.service
+                .handoff_supervised(f.supervisor(), &turn, &other)
+                .is_err()
+        );
+        let service = MatterService::new(f.home.path());
+        let sup = SessionSupervisor::new(f.home.path(), Some(1));
+        {
+            let _busy = f.service.successor_guard(&f.scope, &f.matter).unwrap();
+            assert!(matches!(
+                service.handoff_supervised(&sup, &turn, &args),
+                Err(MatterError::Rejected("handoff_pending"))
+            ));
+            assert!(service.resume_handoffs(&sup, &f.scope).unwrap().is_empty());
+        }
+        let recovered = service.resume_handoffs(&sup, &f.scope).unwrap();
+        assert_eq!(
+            recovered.len(),
+            1,
+            "{phase}: {:?}",
+            service.handoff_supervised(&sup, &turn, &args)
+        );
+        let next = recovered[0]["runId"].as_str().unwrap();
+        assert_ne!(next, f.run);
+        assert_eq!(f.document()["activeRunId"], next);
+        assert!(f.document()["pendingHandoff"].is_null());
+        assert!(service.resume_handoffs(&sup, &f.scope).unwrap().is_empty());
+        let replay = service.handoff_supervised(&sup, &turn, &args).unwrap();
+        assert_eq!(replay["runId"], next);
+        assert_eq!(replay["deduped"], true);
+        let runs = service
+            .store
+            .read(&f.scope, |r| r.unwrap().runs(&f.matter, 0, 100, true))
+            .unwrap();
+        assert_eq!(runs.len(), 1, "{phase}: {runs:?}");
+        assert_eq!(runs[0]["sessionId"], next);
+        assert_eq!(sup.list_sessions(&f.scope).len(), 2);
+        assert!(!service.execution_admitted(&f.scope, &f.plan(&f.run)));
+        assert_eq!(service.meta(&f.matter, &f.run)["closed"], true);
+    }
+}
+
+#[test]
+fn restart_unknown_preserves_claim_and_reservation() {
+    let f = Fixture::new();
+    f.host.ensure_lease(&f.scope).unwrap();
+    let turn = LiveDispatch {
+        scope: &f.scope,
+        workspace: f.workspace.path(),
+        conversation_id: &f.parent,
+        anchors: &[],
+        holds_lease: true,
+    };
+    let args = json!({"matterId":f.matter,"operationId":"restart-unknown","brief":"Continue."});
+    f.service
+        .store
+        .acquire_run_lease(&f.scope, &f.matter, &f.run, now_ms())
+        .unwrap();
+    successor::INTERRUPT.set("stopping_old");
+    assert!(matches!(
+        f.service.handoff_supervised(f.supervisor(), &turn, &args),
+        Err(MatterError::Rejected("simulated_restart"))
+    ));
+    let lease = run_lease_state(f.home.path(), &f.matter, &f.run, 0);
+    assert!(lease.is_some());
+    f.service
+        .with_doc(&f.scope, &f.matter, |tx, _| {
+            let mut row = tx.run(&f.matter, &f.run, 0)?;
+            row["state"] = json!("unknown");
+            tx.link_run(&f.matter, &f.run, 0, &row)?;
+            Ok(())
+        })
+        .unwrap();
+    let service = MatterService::new(f.home.path());
+    assert!(
+        service
+            .resume_handoffs(f.supervisor(), &f.scope)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(run_lease_state(f.home.path(), &f.matter, &f.run, 0), lease);
+    assert_eq!(f.document()["pendingHandoff"]["phase"], "stopping_old");
+    assert_eq!(f.document()["activeRunId"], f.run);
+    assert_eq!(f.supervisor().list_sessions(&f.scope).len(), 1);
+}
+
+#[test]
+fn upgrade_requires_owner_fresh_diff_and_new_root() {
+    let f = Fixture::new();
+    let root = f.workspace.path();
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let turn = LiveDispatch {
+        scope: &f.scope,
+        workspace: root,
+        conversation_id: &f.parent,
+        anchors: &["owner".to_owned()],
+        holds_lease: true,
+    };
+    let opened=f.service.dispatch_supervised(f.supervisor(),&turn,&json!({"operationId":"research","title":"Inspect","goal":"Read the project","doneMeans":"Report","specBody":"Review the code.","isolation":"read_only"})).unwrap();
+    let old = opened["runId"].as_str().unwrap();
+    let contract = |run: &str| {
+        f.service
+            .store
+            .read(&f.scope, |r| r.unwrap().execution_contract(run))
+            .unwrap()
+            .unwrap()
+    };
+    let original = contract(old);
+    let mut args = json!({"operationId":"authorize-write","matterId":opened["matterId"],"brief":"Apply the approved edit.","upgrade_request":{"executionMode":"write","isolation":"worktree","targetRepo":"."}});
+    assert!(
+        f.service
+            .handoff_supervised(f.supervisor(), &turn, &args)
+            .is_err()
+    );
+    assert!(f.service.upgrade_request(&f.host, &f.scope, &args).is_err());
+    f.host.ensure_lease(&f.scope).unwrap();
+    let preview = f.service.upgrade_request(&f.host, &f.scope, &args).unwrap();
+    assert_eq!(preview["from"]["read_only"], true);
+    assert_eq!(preview["to"]["read_only"], false);
+    args["approvalDigest"] = preview["approvalDigest"].clone();
+    let mut tampered = args.clone();
+    tampered["brief"] = json!("Change a different item.");
+    assert!(
+        f.service
+            .upgrade_request(&f.host, &f.scope, &tampered)
+            .is_err()
+    );
+    assert_ne!(f.plan(old)["status"], "cancelled");
+    let approved = f.service.upgrade_request(&f.host, &f.scope, &args).unwrap();
+    let next = approved["runId"].as_str().unwrap();
+    assert_eq!(contract(old), original);
+    assert_eq!(contract(next), preview["to"]);
+    assert_ne!(contract(next)["grant_origin"], original["grant_origin"]);
+    let meta = f.service.meta(opened["matterId"].as_str().unwrap(), next);
+    assert_eq!(meta["previousRunId"], old);
+    assert!(meta["parentContractDigest"].is_null());
+    assert_eq!(f.plan(next)["delegationOrigin"]["readOnly"], false);
+}
+
+#[test]
+fn ambiguous_upgrade_leaves_old_lease_meta_and_plan_untouched() {
+    let f = Fixture::new();
+    f.host.ensure_lease(&f.scope).unwrap();
+    let turn = LiveDispatch {
+        scope: &f.scope,
+        workspace: f.workspace.path(),
+        conversation_id: &f.parent,
+        anchors: &["research".into()],
+        holds_lease: true,
+    };
+    let opened=f.service.dispatch_supervised(f.supervisor(),&turn,&json!({"operationId":"unbound","title":"Research","goal":"Inspect","doneMeans":"Report","specBody":"Research without modifications.","isolation":"read_only"})).unwrap();
+    let old = opened["runId"].as_str().unwrap();
+    let id = opened["matterId"].as_str().unwrap();
+    f.service
+        .store
+        .acquire_run_lease(&f.scope, id, old, now_ms())
+        .unwrap();
+    let before = (
+        f.plan(old),
+        f.service.meta(id, old),
+        run_lease_state(f.home.path(), id, old, 0),
+    );
+    for repo in ["alpha", "beta"] {
+        let dir = f.workspace.path().join(repo);
+        std::fs::create_dir(&dir).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "base",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+    let args = json!({"operationId":"ambiguous","matterId":id,"brief":"Apply approved edits.","upgrade_request":{"executionMode":"write","isolation":"worktree"}});
+    let Err(MatterError::RuntimeRejected(err)) =
+        f.service.upgrade_request(&f.host, &f.scope, &args)
+    else {
+        panic!("expected ambiguous target")
+    };
+    assert_eq!(err.code, "TARGET_REPO_REQUIRED");
+    let detail: Value = serde_json::from_str(&err.detail).unwrap();
+    assert_eq!(detail["reasonCode"], "needs-target");
+    assert_eq!(detail["candidateRepos"], json!(["alpha", "beta"]));
+    assert_eq!(
+        before,
+        (
+            f.plan(old),
+            f.service.meta(id, old),
+            run_lease_state(f.home.path(), id, old, 0)
+        )
+    );
+}

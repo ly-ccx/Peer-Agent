@@ -701,28 +701,15 @@ pub fn decode_verifier_report(text: &str) -> Option<VerifierReport> {
     if passed && evidence_refs.is_empty() {
         return None;
     }
+    // A missing explanation is a malformed response, never a model rejection.
     let summary = match obj.get("summary") {
-        None | Some(Value::Null) => {
-            if passed {
-                "Verifier passed.".to_owned()
-            } else {
-                "Verifier found issues.".to_owned()
-            }
-        }
-        Some(Value::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                if passed {
-                    "Verifier passed.".to_owned()
-                } else {
-                    "Verifier found issues.".to_owned()
-                }
-            } else {
-                t.to_owned()
-            }
-        }
+        Some(Value::String(value)) if !value.trim().is_empty() => value.trim().to_owned(),
+        None | Some(Value::Null | Value::String(_)) if passed => "Verifier passed.".to_owned(),
         _ => return None,
     };
+    if !passed && failed_criteria.is_empty() && missing_evidence.is_empty() {
+        return None;
+    }
     let recommended_next_action = match obj.get("recommendedNextAction") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
@@ -1358,6 +1345,13 @@ mod tests {
 
     #[test]
     fn decode_verifier_report_handles_fenced_single_and_rejects_ambiguous_or_unbacked() {
+        for malformed in [
+            r#"{bad}"#,
+            r#"{"passed":false,"summary":"Bad"}"#,
+            r#"{"passed":false,"failedCriteria":["missing test"],"summary":" "}"#,
+        ] {
+            assert!(decode_verifier_report(malformed).is_none());
+        }
         // Requires evidenceRefs when passed == true
         assert!(decode_verifier_report(r#"{"passed":true,"evidenceRefs":[]}"#).is_none());
 

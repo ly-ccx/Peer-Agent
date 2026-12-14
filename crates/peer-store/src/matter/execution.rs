@@ -17,6 +17,41 @@ impl MatterRead<'_> {
             }
         }))
     }
+    /// Called only by the local owner adapter. Quarantined bytes are never
+    /// part of a run document, diagnostic, artifact index or export.
+    pub fn isolated_output(
+        &self,
+        matter: &str,
+        run: &str,
+        epoch: u64,
+    ) -> MatterStoreResult<String> {
+        self.run(matter, run, epoch)?;
+        let (body,digest):(String,String)=self.db.query_row(
+            "SELECT body,digest FROM matter_delivery_candidates WHERE scope=? AND run_id=? AND epoch=?
+             AND kind IN ('error_stub_rejected','delivery_error_suspected') ORDER BY token DESC LIMIT 1",
+            params![self.scope,run,epoch],|r|Ok((r.get(0)?,r.get(1)?))
+        ).optional()?.ok_or(MatterStoreError::NotFound)?;
+        if format!("{:x}", Sha256::digest(body.as_bytes())) != digest {
+            return Err(MatterStoreError::Unavailable);
+        }
+        Ok(body)
+    }
+
+    pub fn handoff_lease_fence(
+        &self,
+        matter: &str,
+        run: &str,
+    ) -> MatterStoreResult<Option<(i64, u64)>> {
+        Ok(self.db.query_row("SELECT fencing_token,follow_up_epoch FROM matter_run_leases l
+            WHERE l.matter_id=? AND l.run_id=? AND EXISTS(SELECT 1 FROM matters WHERE scope=? AND matter_id=l.matter_id)",
+            params![matter,run,self.scope],|row|Ok((row.get(0)?,row.get(1)?))).optional()?)
+    }
+
+    pub fn pending_handoffs(&self) -> MatterStoreResult<Vec<Value>> {
+        let mut stmt=self.db.prepare("SELECT json_extract(document,'$.pendingHandoff.request') FROM matters WHERE scope=? AND json_type(document,'$.pendingHandoff')='object'")?;
+        documents(stmt.query_map([self.scope], |row| row.get(0))?)
+    }
+
     pub fn staged_delivery(
         &self,
         run: &str,

@@ -396,20 +396,9 @@ impl WorkerTransport<'_> {
                 };
                 match event {
                     AcpEvent::Completed { reason } => {
-                        let reason = match reason.as_str() {
-                            "end_turn" => "end_turn",
-                            "cancelled" => "cancelled",
-                            "max_tokens" => "max_tokens",
-                            "max_turn_requests" => "max_turn_requests",
-                            "refusal" => "refusal",
-                            _ => "unknown",
-                        };
+                        let (reason, completion) = acp_terminal(&reason);
                         (episode.observe)(WorkerObservation::ProtocolTerminal(reason));
-                        return Ok(match reason {
-                            "end_turn" => WorkerCompletion::Completed,
-                            "cancelled" => WorkerCompletion::Cancelled,
-                            _ => WorkerCompletion::Failed,
-                        });
+                        return Ok(completion);
                     }
                     AcpEvent::Permission(request) => {
                         for event in bridge
@@ -560,4 +549,37 @@ mod resume_tests {
         assert!(caps.iter().any(|cap| cap == "local.shell.exec"));
         assert!(caps.iter().any(|cap| cap == "local.file.edit"));
     }
+}
+
+fn acp_terminal(reason: &str) -> (&'static str, WorkerCompletion) {
+    let failure = match reason {
+        "end_turn" => return ("end_turn", WorkerCompletion::Completed),
+        "cancelled" => return ("cancelled", WorkerCompletion::Cancelled),
+        "max_tokens" => "max_tokens",
+        "max_turn_requests" => "max_turn_requests",
+        "refusal" => "refusal",
+        _ => "unknown",
+    };
+    (failure, WorkerCompletion::Failed)
+}
+#[test]
+fn only_end_turn_can_publish() {
+    for reason in [
+        "max_tokens",
+        "max_turn_requests",
+        "cancelled",
+        "refusal",
+        "unknown",
+        "",
+        "completed",
+    ] {
+        assert!(!matches!(
+            acp_terminal(reason).1,
+            WorkerCompletion::Completed
+        ));
+    }
+    assert!(matches!(
+        acp_terminal("end_turn").1,
+        WorkerCompletion::Completed
+    ));
 }

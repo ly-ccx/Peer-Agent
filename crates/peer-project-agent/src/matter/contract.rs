@@ -127,6 +127,7 @@ pub(super) fn build_contract(
         || !c
             .grant_origin
             .strip_prefix("dispatch:")
+            .or_else(|| c.grant_origin.strip_prefix("upgrade:"))
             .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
         || c.base_ref.as_ref().is_some_and(|s| {
             !matches!(s.len(), 40 | 64) || !s.bytes().all(|b| b.is_ascii_hexdigit())

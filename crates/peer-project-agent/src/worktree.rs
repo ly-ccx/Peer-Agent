@@ -580,7 +580,12 @@ pub(crate) fn candidate_gate_head(binding: &Value) -> Option<String> {
         || tree.canonicalize().ok()?.as_path() != tree
         || binding["executionRoot"] != binding["worktreePath"]
         || binding["repoRoot"] != binding["targetWorkspacePath"]
-        || git_path(root, "--git-common-dir")?.as_path() != common
+        || git2::Repository::open(root)
+            .ok()?
+            .commondir()
+            .canonicalize()
+            .ok()?
+            != common
     {
         return None;
     }
@@ -605,27 +610,17 @@ pub(crate) fn candidate_gate_head(binding: &Value) -> Option<String> {
     {
         return None;
     }
-    run_git(tree, &["merge-base", "--is-ancestor", base, head]).ok()?;
-    let ids = run_git(
-        tree,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--git-common-dir",
-            "--absolute-git-dir",
-            "HEAD",
-            "HEAD^{tree}",
-            &format!("{base}^{{tree}}"),
-        ],
-    )
-    .ok()?;
-    let mut values = ids.lines();
-    if Path::new(values.next()?) != tree
-        || Path::new(values.next()?) != common
-        || Path::new(values.next()?).parent()? != common.join("worktrees")
-        || values.next()? != head
-        || values.next()? == values.next()?
+    // Keep both git subprocesses for filter discovery and porcelain status.
+    // Read the immutable objects in-process, with no checkout or network fetch.
+    let repo = git2::Repository::open(tree).ok()?;
+    let oid = git2::Oid::from_str(head).ok()?;
+    let ancestor = git2::Oid::from_str(base).ok()?;
+    if repo.workdir()?.canonicalize().ok()? != tree
+        || repo.commondir().canonicalize().ok()? != common
+        || repo.path().canonicalize().ok()?.parent()? != common.join("worktrees")
+        || repo.head().ok()?.target()? != oid
+        || !repo.graph_descendant_of(oid, ancestor).ok()?
+        || repo.find_commit(oid).ok()?.tree_id() == repo.find_commit(ancestor).ok()?.tree_id()
     {
         return None;
     }

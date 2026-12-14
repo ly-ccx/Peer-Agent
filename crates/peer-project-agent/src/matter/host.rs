@@ -372,6 +372,11 @@ impl MatterService {
             crate::orchestration::workbench::check_plan(read, id, plan)?;
             let doc = read.get(id)?;
             require_active(&doc)?;
+            if doc["pendingHandoff"]["phase"] == "stopping_old"
+                && doc["pendingHandoff"]["request"]["previous"] == session
+            {
+                return Ok(false);
+            }
             let run = read.run(
                 id,
                 session,
@@ -422,7 +427,8 @@ impl MatterService {
         let at = now_ms.to_string();
         if self
             .read(scope, |read| match read {
-                Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()
+                Some(read) => Ok(!read.pending_handoffs()?.is_empty()
+                    || !read.waiting_for("timer", &at)?.is_empty()
                     || read.has_unclassified_candidate_review()?),
                 None => Ok(false),
             })
@@ -450,7 +456,8 @@ impl MatterService {
         let at = now_ms.to_string();
         if self
             .read(scope, |read| match read {
-                Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()
+                Some(read) => Ok(!read.pending_handoffs()?.is_empty()
+                    || !read.waiting_for("timer", &at)?.is_empty()
                     || read.has_unclassified_candidate_review()?),
                 None => Ok(false),
             })
@@ -561,7 +568,8 @@ impl MatterService {
         scope: &str,
         main: &str,
     ) -> Result<Vec<Value>> {
-        let mut changed = self.reconcile_runs(supervisor, scope)?;
+        let mut changed = self.resume_handoffs(supervisor, scope)?;
+        changed.extend(self.reconcile_runs(supervisor, scope)?);
         let mut runs_changed = self.reclaim_expired_runs(supervisor, scope)? > 0;
         self.reconcile_active_activity(scope)?;
         runs_changed |= self.reconcile_candidate_reviews(supervisor, scope, &mut changed)?;

@@ -832,3 +832,21 @@ impl WorkerProcesses {
         child.stop_with_budget(Duration::from_millis(1000)).await
     }
 }
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn successful_looking_stdout_cannot_override_nonzero_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let launch = super::cli_resolve::fixture_launch(Path::new("/bin/sh"));
+    let r = ManagedCli::collect(
+        &launch,
+        &["-c", "echo completed; exit 7"],
+        dir.path(),
+        Duration::from_secs(3),
+        4096,
+        "invalid_output",
+        CliEnvironment::Native,
+    )
+    .await;
+    assert_eq!(r.unwrap_err(), "runtime_spawn_failed");
+}

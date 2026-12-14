@@ -283,7 +283,8 @@ pub struct SessionStatusFact {
     pub verdict_ref: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct StatusClaim {
     pub session_id: String,
     pub status: String,
@@ -448,58 +449,7 @@ fn claim_diagnostics(input: &ComposeReplyInput) -> Vec<Value> {
     problems
 }
 
-pub(crate) fn compose_with_repair(
-    mut input: ComposeReplyInput,
-    consume: impl FnOnce() -> bool,
-) -> Result<ComposedReply, ProjectError> {
-    let diagnostics = claim_diagnostics(&input);
-    if diagnostics.is_empty() {
-        return compose_reply(input);
-    }
-    // Repair is a pure projection. No tool router, provider, credentials or write
-    // port is available after the durable budget is consumed.
-    let repair = diagnostics.iter().all(|d| d["code"] == "missing_claim") && consume();
-    let mut seen = HashSet::new();
-    input.sources.retain(|id| {
-        seen.insert(id.clone())
-            && input.project_session_ids.contains(id)
-            && input
-                .session_facts
-                .iter()
-                .any(|f| &f.session_id == id && WORK_SESSION_STATUSES.contains(&f.status.as_str()))
-    });
-    input.status_claims = input
-        .sources
-        .iter()
-        .filter_map(|id| {
-            input
-                .session_facts
-                .iter()
-                .find(|f| &f.session_id == id)
-                .map(|f| StatusClaim {
-                    session_id: id.clone(),
-                    status: f.status.clone(),
-                })
-        })
-        .collect();
-    if !repair {
-        input.question = None;
-        // Unreported sources stay unreported. A fallback does not settle them.
-        input.unreported_anchor_sessions.clear();
-        input.text = "回复中的状态引用未能核实，以下为已确认记录".into();
-        if input.status_claims.is_empty() {
-            input.text.push_str("\n暂无可确认结果。")
-        }
-        for c in &input.status_claims {
-            input
-                .text
-                .push_str(&format!("\n{} · {}", c.session_id, c.status))
-        }
-    }
-    let mut reply = compose_reply(input)?;
-    reply.message["fallback"] = json!(!repair);
-    Ok(reply)
-}
+pub(crate) mod repair;
 
 /// Validates and assembles a canonical `agent_reply` message.
 ///
@@ -767,18 +717,13 @@ mod tests {
         let err = compose_reply(input.clone()).unwrap_err();
         assert!(err.detail.contains("fact_mismatch"));
         input.status_claims.clear();
-        let mut calls = 0;
-        let repaired = compose_with_repair(input.clone(), || {
-            calls += 1;
-            true
-        })
-        .unwrap();
-        assert_eq!(calls, 1);
-        assert_eq!(repaired.message["content"], "Done");
+        let mut pending = None;
+        assert!(repair::compose(input.clone(), repair::Pass::Inspect(&mut pending)).is_err());
+        assert!(pending.is_some());
         input.sources.push("secret.invalid".into());
         let error = compose_reply(input.clone()).unwrap_err();
         assert!(!error.detail.contains("secret.invalid"));
-        let summary = compose_with_repair(input, || false).unwrap();
+        let summary = repair::compose(input, repair::Pass::Host).unwrap();
         assert!(
             summary.message["content"]
                 .as_str()

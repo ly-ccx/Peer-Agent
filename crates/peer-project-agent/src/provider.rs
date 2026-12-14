@@ -114,6 +114,7 @@ pub struct ProjectCapabilityProvider {
     supervisor: Arc<SessionSupervisor>,
     coordination: Arc<CoordinationHub>,
     verifier_model: Option<NativeModel>,
+    reply_model: Option<NativeModel>,
     state: Arc<Mutex<TurnExecutionState>>,
     memory_epoch: Option<u64>,
     lease_epoch: Option<String>,
@@ -149,6 +150,7 @@ impl ProjectCapabilityProvider {
             supervisor,
             coordination,
             verifier_model: None,
+            reply_model: None,
             state,
             memory_epoch: None,
             lease_epoch,
@@ -163,6 +165,11 @@ impl ProjectCapabilityProvider {
 
     pub(crate) fn with_memory_epoch(mut self, epoch: u64) -> Self {
         self.memory_epoch = Some(epoch);
+        self
+    }
+
+    pub(crate) fn with_reply_model(mut self, model: NativeModel) -> Self {
+        self.reply_model = Some(model);
         self
     }
 
@@ -1039,6 +1046,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             supervisor: Arc::clone(&self.supervisor),
             coordination: Arc::clone(&self.coordination),
             verifier_model: self.verifier_model.clone(),
+            reply_model: self.reply_model.clone(),
             state: Arc::clone(&self.state),
             memory_epoch: self.memory_epoch,
             lease_epoch: self.lease_epoch.clone(),
@@ -1055,6 +1063,7 @@ struct PreparedProjectEffect {
     supervisor: Arc<SessionSupervisor>,
     coordination: Arc<CoordinationHub>,
     verifier_model: Option<NativeModel>,
+    reply_model: Option<NativeModel>,
     state: Arc<Mutex<TurnExecutionState>>,
     memory_epoch: Option<u64>,
     lease_epoch: Option<String>,
@@ -1244,6 +1253,8 @@ impl PreparedEffect for PreparedProjectEffect {
                     }))
             {
                 self.execute_memory(call.tool_call_id())
+            } else if self.capability == "local.delegation.post_reply" {
+                self.post_checked_reply(call.tool_call_id(), &cancel).await
             } else if self.capability == "local.delegation.verify_session" {
                 self.verify_session(&cancel).await
             } else if matches!(
@@ -1365,6 +1376,68 @@ impl PreparedProjectEffect {
             call_id,
             Some(&admission),
         )
+    }
+
+    async fn post_checked_reply(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Value, CapFailure> {
+        use crate::reply::repair::{Pass, repair_once};
+        let commit = |pass: Pass<'_>| {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?;
+            if !state.holds_lease
+                || state.reply_committed_id.is_some()
+                || self.lease_epoch.as_deref().is_some_and(|epoch| {
+                    !self
+                        .coordination
+                        .holds_generation(&state.workspace_id, epoch)
+                })
+            {
+                return Err(ProjectError::code("LEASE_REQUIRED").into());
+            }
+            commit_reply_pass(
+                &self.args,
+                &self.data_home,
+                &self.supervisor,
+                &mut state,
+                id,
+                ReplyOrigin::Structured,
+                pass,
+            )
+        };
+        let mut pending = None;
+        let initial = commit(Pass::Inspect(&mut pending));
+        let result = if let Some(input) = pending {
+            let scope = self
+                .state
+                .lock()
+                .map_err(|_| ProjectError::code("STATE_LOCK_POISONED"))?
+                .workspace_id
+                .clone();
+            let repaired = repair_once(
+                &self.data_home,
+                &scope,
+                &input,
+                self.reply_model.as_ref(),
+                cancel,
+                std::time::Duration::from_secs(8),
+            )
+            .await;
+            // Rebuild facts and ownership from the host after releasing the lock across HTTP.
+            commit(Pass::Finish(repaired))
+        } else {
+            initial
+        };
+        if result.is_err()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.post_reply_rejected = true;
+        }
+        result
     }
 
     async fn verify_session(&self, cancel: &CancellationToken) -> Result<Value, CapFailure> {
@@ -1593,6 +1666,26 @@ pub(crate) fn commit_composed_reply(
     tool_call_id: &str,
     origin: ReplyOrigin,
 ) -> Result<Value, CapFailure> {
+    commit_reply_pass(
+        args,
+        data_home,
+        supervisor,
+        state,
+        tool_call_id,
+        origin,
+        crate::reply::repair::Pass::Host,
+    )
+}
+
+fn commit_reply_pass(
+    args: &Value,
+    data_home: &Path,
+    supervisor: &SessionSupervisor,
+    state: &mut TurnExecutionState,
+    tool_call_id: &str,
+    origin: ReplyOrigin,
+    pass: crate::reply::repair::Pass<'_>,
+) -> Result<Value, CapFailure> {
     let natural = origin != ReplyOrigin::Structured;
     let fallback = origin == ReplyOrigin::FailureNotice;
     let text = args["text"]
@@ -1763,7 +1856,13 @@ pub(crate) fn commit_composed_reply(
             }
         }
     }
-    let reports: Vec<_> = sources
+    let mut fact_ids = sources.clone();
+    for (anchor, id) in &unreported_anchor_sessions {
+        if reply_to.contains(anchor) && project_session_ids.contains(id) && !fact_ids.contains(id) {
+            fact_ids.push(id.clone())
+        }
+    }
+    let reports: Vec<_> = fact_ids
         .iter()
         .map(|sid| {
             state
@@ -1779,7 +1878,7 @@ pub(crate) fn commit_composed_reply(
                 .or_else(|| supervisor.read_report(&state.workspace_id, sid).ok())
         })
         .collect();
-    let session_facts: Vec<SessionStatusFact> = sources
+    let session_facts: Vec<SessionStatusFact> = fact_ids
         .iter()
         .zip(&reports)
         .filter_map(|(sid, rep)| {
@@ -1798,16 +1897,22 @@ pub(crate) fn commit_composed_reply(
             })
         })
         .collect();
-    if session_facts
-        .iter()
-        .any(|fact| fact.status == "result_ready" && fact.verdict_outcome.is_none())
+    if !matches!(pass, crate::reply::repair::Pass::Finish(_))
+        && session_facts
+            .iter()
+            .any(|fact| fact.status == "result_ready" && fact.verdict_outcome.is_none())
     {
         return Err(ProjectError::code("session_state_changed").into());
     }
     let explicit_claim_ids: HashSet<String> =
         status_claims.iter().map(|c| c.session_id.clone()).collect();
     for fact in &session_facts {
-        if !explicit_claim_ids.contains(&fact.session_id) {
+        if (natural
+            || args.get("statusClaims").is_none()
+            || matches!(pass, crate::reply::repair::Pass::Host))
+            && sources.contains(&fact.session_id)
+            && !explicit_claim_ids.contains(&fact.session_id)
+        {
             status_claims.push(StatusClaim {
                 session_id: fact.session_id.clone(),
                 status: fact.status.clone(),
@@ -1913,7 +2018,7 @@ pub(crate) fn commit_composed_reply(
     ev_refs.truncate(20);
 
     let reply_id = format!("reply-{tool_call_id}");
-    let composed = crate::reply::compose_with_repair(
+    let composed = crate::reply::repair::compose(
         ComposeReplyInput {
             message_id: reply_id.clone(),
             turn_id: Some(state.turn_id.clone()),
@@ -1934,11 +2039,7 @@ pub(crate) fn commit_composed_reply(
             prior_report_fact_keys: state.prior_report_fact_keys.clone(),
             unreported_anchor_sessions,
         },
-        || {
-            peer_store::matter::MatterStore::new(data_home)
-                .write(&state.workspace_id, |tx| tx.consume_repair(&state.turn_id))
-                .unwrap_or(false)
-        },
+        pass,
     )?;
 
     if composed.suppressed_duplicate {
@@ -1964,6 +2065,7 @@ pub(crate) fn commit_composed_reply(
 
     let at = crate::now_iso();
     let mut msg = composed.message;
+    let fallback = fallback || msg["fallback"] == true;
     msg["createdAt"] = json!(at);
     if !fallback && !state.matter_review_wake_ids.is_empty() {
         msg["meta"]["matterWakeEventIds"] = json!(state.matter_review_wake_ids);
@@ -2017,12 +2119,16 @@ pub(crate) fn commit_composed_reply(
         msg["meta"]["fallback"] = json!(true);
     }
     crate::turn_action::stamp_reply(&mut msg, &state.turn_action);
+    if msg["fallback"] == true {
+        crate::reply::repair::append_confirmed_actions(&mut msg);
+    }
 
     if surfacing == Surfacing::Digest {
+        let committed = msg["content"].as_str().unwrap_or_default().to_owned();
         DigestQueue::new(data_home).hold(
             &state.workspace_id,
             Some(&reply_id),
-            text,
+            &committed,
             Some(msg),
             Some(&at),
         )?;

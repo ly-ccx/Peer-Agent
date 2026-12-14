@@ -930,6 +930,9 @@ impl CodexAppServerHarness {
             };
             let method = frame["method"].as_str().ok_or("runtime_invalid_frame")?;
             let p = &frame["params"];
+            if method == "error" || !frame["error"].is_null() {
+                return Err("runtime_invalid_frame");
+            }
             if method == "account/rateLimits/updated" {
                 return Ok(CodexObservation::RateLimits(p["rateLimits"].clone()));
             }
@@ -1000,13 +1003,7 @@ impl CodexAppServerHarness {
                 && p["turn"]["id"].as_str() == self.turn.as_deref()
                 && self.turn.is_some()
             {
-                let status = wire_id(&p["turn"]["status"])?;
-                if status == "completed" && !p["turn"]["error"].is_null() {
-                    return Err("runtime_invalid_frame");
-                }
-                if !matches!(status.as_str(), "completed" | "failed" | "interrupted") {
-                    return Err("runtime_invalid_frame");
-                }
+                let status = terminal_status(p)?;
                 let transcript = self.transcript.as_ref().ok_or("runtime_receipt_required")?;
                 let identity = self.attempt.as_ref().ok_or("runtime_invalid_identity")?;
                 let thread = self.thread.as_deref().ok_or("runtime_invalid_identity")?;
@@ -1283,4 +1280,28 @@ impl CodexAppServerHarness {
         }
         result
     }
+}
+
+fn terminal_status(p: &Value) -> Result<String, &'static str> {
+    let status = wire_id(&p["turn"]["status"])?;
+    if (status == "completed" && (!p["turn"]["error"].is_null() || !p["error"].is_null()))
+        || !matches!(status.as_str(), "completed" | "failed" | "interrupted")
+    {
+        return Err("runtime_invalid_frame");
+    }
+    Ok(status)
+}
+#[test]
+fn conflicting_or_absent_terminal_fails_closed() {
+    for params in [
+        json!({"turn":{"status":"completed","error":{"message":"bad"}}}),
+        json!({"turn":{"status":"completed"},"error":"bad"}),
+        Value::Null,
+    ] {
+        assert!(terminal_status(&params).is_err());
+    }
+    assert_eq!(
+        terminal_status(&json!({"turn":{"status":"completed"}})).unwrap(),
+        "completed"
+    );
 }

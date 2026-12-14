@@ -937,6 +937,9 @@ impl ClaudeStreamJsonDriver {
     }
 
     async fn observe(&mut self, event: &Value) -> Result<(), &'static str> {
+        if event["type"] == "error" || (event["type"] == "assistant" && !event["error"].is_null()) {
+            return Err("runtime_invalid_frame");
+        }
         if event["type"] == "control_request" {
             let id = wire_id(&event["request_id"]).ok_or("runtime_invalid_frame")?;
             tokio::time::timeout(Duration::from_secs(2), self.cli.send(&json!({
@@ -1120,7 +1123,7 @@ impl ClaudeStreamJsonDriver {
             return Err("runtime_attempt_effect_unknown");
         }
         let kind = event["subtype"].as_str().ok_or("runtime_invalid_frame")?;
-        let success = self.initialized && kind == "success" && event["is_error"] == false;
+        let success = self.initialized && clean_result(kind, event);
         let (identity, transcript) = self.attempt.as_ref().ok_or("runtime_attempt_unavailable")?;
         if let Some(usage) = event.get("usage").filter(|value| !value.is_null()) {
             let amounts = claude_usage(usage)?;
@@ -1338,4 +1341,19 @@ fn safe_discovery_pattern(text: &str, is_path_glob: bool) -> bool {
         || lower.contains(".env.example")
         || lower.contains(".env.sample")
         || lower.contains(".env.template")
+}
+
+fn clean_result(kind: &str, event: &Value) -> bool {
+    kind == "success" && event["is_error"] == false && event["error"].is_null()
+}
+#[test]
+fn conflicting_results_fail_closed() {
+    for result in [
+        json!({"is_error":true}),
+        json!({"is_error":false,"error":"late failure"}),
+        Value::Null,
+    ] {
+        assert!(!clean_result("success", &result))
+    }
+    assert!(clean_result("success", &json!({"is_error":false})));
 }

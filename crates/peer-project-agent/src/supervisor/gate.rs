@@ -194,6 +194,25 @@ impl SessionSupervisor {
 
 #[test]
 fn envelopes_and_host_failures() {
+    for code in [
+        "BACKGROUND_HISTORY_LIMIT",
+        "STORE_LOCK_BUSY",
+        "verifier_timeout",
+        "runtime_spawn_failed",
+        "model_unavailable",
+        "invalid_verifier_json",
+        "verifier_report_invalid",
+    ] {
+        let report =
+            json!({"passed":false,"error":code,"failedCriteria":["legacy"],"summary":"failed"});
+        assert!(
+            matches!(verdict(&report),SemanticVerification::InfraUnavailable{error_code,retryable:true,..} if error_code==code)
+        );
+    }
+    assert!(matches!(
+        verdict(&Value::Null),
+        SemanticVerification::InfraUnavailable { .. }
+    ));
     assert!(error_envelope(" ⚠ NOT_FOUND (code 404) "));
     assert!(error_envelope(r#"{"error":"unavailable","code":404}"#));
     assert!(!error_envelope("修复 HTTP 404，回归通过。"));
@@ -248,4 +267,76 @@ fn small_candidate_l1() {
     assert!(sup.current_write_verdict(&plan));
     plan["delegationOrigin"]["followUpEpoch"] = json!(7);
     assert!(!sup.current_write_verdict(&plan));
+}
+
+#[tokio::test]
+async fn blocked_candidates_never_send_verifier_http() {
+    use crate::supervisor::isolation_tests::{Fixture, commit, git, init, tree};
+    use crate::test_model::{mock_model, sse_text, start_mock_server};
+    let f = Fixture::new();
+    init(f.workspace.path());
+    let (_, mut plan) = f.spawn("auto", None, None);
+    let sup = f.host.supervisor();
+    let service = crate::matter::MatterService::new(&sup.data_home);
+    let id = service
+        .create_user(
+            &f.scope,
+            "gate-test",
+            serde_json::from_value(
+                json!({"title":"Gate","goal":"Check files","constraints":[],"doneMeans":"Commit"}),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .receipt["matterId"]
+        .clone();
+    plan["delegationOrigin"]["matterId"] = id;
+    plan["status"] = json!("completed");
+    plan["delegationOrigin"]["phase"] = json!("completed");
+    let path = tree(&plan["deliveryBinding"]).to_owned();
+    let server = start_mock_server(vec![Box::new(|_| sse_text("{}"))]);
+    let model = mock_model(&server.endpoint);
+    for case in ["missing", "stub", "no_commit", "dirty"] {
+        match case {
+            "stub" => crate::matter::record_worker_delivery(
+                &sup.data_home,
+                &mut plan,
+                &format!(
+                    "⚠ NOT_FOUND (code 404){}",
+                    " ".repeat(59 - "⚠ NOT_FOUND (code 404)".len())
+                ),
+            ),
+            "no_commit" => crate::matter::record_worker_delivery(
+                &sup.data_home,
+                &mut plan,
+                "Fixed HTTP 404. Evidence: test passed.",
+            ),
+            "dirty" => {
+                std::fs::write(path.join("change"), "test").unwrap();
+                git(&path, &["add", "."]);
+                commit(&path, "change");
+                std::fs::write(path.join("untracked"), "dirty").unwrap();
+            }
+            _ => {}
+        }
+        let mut copy = plan.clone();
+        assert!(!sup.admit_review(&mut copy), "{case}");
+        let code = if matches!(case, "stub" | "missing") {
+            "invalid_report"
+        } else {
+            "invalid_or_dirty_commit"
+        };
+        assert_eq!(
+            copy["verificationV2"]["deterministic_gate"]["codes"][0], code,
+            "{case}"
+        );
+        sup.save_plan_json(&plan).unwrap();
+        let persisted = sup.read_plan(plan["planId"].as_str().unwrap()).unwrap();
+        let err = sup
+            .reverify_session(persisted, None, &model, &CancellationToken::new(), || true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "candidate_changed", "{case}");
+        assert!(server.requests.lock().unwrap().is_empty());
+    }
 }

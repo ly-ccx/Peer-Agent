@@ -106,6 +106,7 @@ function Fixture(){
   const icons = params.get('view')==='icons';
   const [stopped,setStopped] = useState(false);
   const [verified, setVerified] = useState(false);
+  runs[1].deliveryValidity = 'valid';
   runs[1].hostStatus = verified ? 'result_ready' : 'verification_failed';
   runs[1].verificationV2 = { revision:'candidate', execution_status:'completed', delivery_validity:'valid',
     deterministic_gate:{state:'passed'}, semantic_verification:verified ? {state:'passed'} : {state:'infra_unavailable',retryable:true} };
@@ -210,12 +211,14 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
       });
       const button = el.querySelector('button');
       return { contrast, focus: button.matches(':focus-visible'), outline: style(button).outlineColor,
-        height: button.offsetHeight, border: style(el).borderLeftWidth, motion: style(button).transitionDuration,
+        radius: style(button).borderRadius, padding: style(button).paddingLeft, dot: getComputedStyle(el.querySelector("strong"),"::before").backgroundColor, height: button.offsetHeight, border: style(el).borderLeftWidth, motion: style(button).transitionDuration,
         top: el.getBoundingClientRect().top };
     });
     t.diagnostic(JSON.stringify({ theme, ...native, ...metrics }));
     assert.ok(Math.min(...metrics.contrast) >= 4.5);
     assert.equal(metrics.height,28);
+    assert.equal(metrics.radius,"6px");
+    assert.equal(metrics.padding,"10px");
     assert.equal(metrics.border,'0px');
     assert.ok(parseFloat(metrics.motion) <= .001);
     assert.ok(metrics.focus);
@@ -224,7 +227,8 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
     await status.getByText('核对未执行（系统异常）').waitFor();
     assert.equal(await retry.innerText(), '一键重验');
     await capture('infra-unavailable-' + suffix + '.png');
-    await retry.press('Enter');
+    if (theme === 'light') await retry.click();
+    else await retry.press('Enter');
     await status.getByText('正在重验…').waitFor();
     assert.ok(await retry.isDisabled());
     await capture('reverifying-' + suffix + '.png');
@@ -232,6 +236,14 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
     await status.getByText('核对通过').waitFor();
     assert.ok(await status.evaluate(el => document.activeElement === el));
     assert.ok(Math.abs(await status.evaluate(el => el.getBoundingClientRect().top) - metrics.top) < 2);
+    const passed = await status.evaluate(el => ({
+      row: getComputedStyle(el).outlineWidth, label: getComputedStyle(el.querySelector("strong")).outlineWidth,
+      dot: getComputedStyle(el.querySelector("strong"),"::before").backgroundColor,
+    }));
+    t.diagnostic(JSON.stringify({theme,passed}));
+    assert.equal(passed.row, '0px');
+    assert.equal(passed.label, theme === 'light' ? '0px' : '1px');
+    assert.notEqual(passed.dot, metrics.dot);
     await capture('verified-passed-' + suffix + '.png');
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     const criteria = page.locator('.matter-ledger-criteria');

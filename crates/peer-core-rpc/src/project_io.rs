@@ -306,6 +306,12 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.close_preview" => (Write, |ctx, params| {
             project_matter::handle(ctx, "close_preview", params)
         }),
+        "project.matter.read_isolated_output" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "read_isolated_output", params)
+        }),
+        "project.matter.upgrade_request" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "upgrade_request", params)
+        }),
         "project.matter.handoff_runtime_preview" => (Write, |ctx, params| {
             project_matter::handle(ctx, "handoff_runtime_preview", params)
         }),
