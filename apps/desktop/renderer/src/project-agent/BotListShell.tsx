@@ -1068,7 +1068,8 @@ export function BotListShell({
               ) : (
                 <>
                   <div className="bot-main-identification">
-                    <button ref={attachDrawerIdentity} type="button" className="bot-main-identity" aria-label={i18n.t('projectAgent.list.profile')}
+                    <button ref={attachDrawerIdentity} type="button" className="bot-main-identity"
+                      aria-label={`${opened.profile.displayName} · ${i18n.t('projectAgent.list.profile')}`}
                       title={i18n.t('projectAgent.list.profile')} aria-expanded={settingsOpen && detailsVisible}
                       onClick={(event) => openBotSettingsDrawer('general', event.currentTarget, { toggle: true })}>
                       <BotAvatar {...headerRuntime} avatar={opened.profile.avatar} label={opened.profile.displayName} workspaceId={opened.workspaceId}

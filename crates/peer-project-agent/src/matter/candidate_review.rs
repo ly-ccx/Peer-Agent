@@ -297,14 +297,16 @@ impl MatterService {
         &self,
         supervisor: &SessionSupervisor,
         scope: &str,
-    ) -> Result<Vec<Value>> {
-        let mut changes = Vec::new();
+        changes: &mut Vec<Value>,
+    ) -> Result<bool> {
+        let mut recovered_acceptance = false;
         for plan in supervisor.workspace_matter_plans(scope) {
             let origin = &plan["delegationOrigin"];
             let Some(id) = origin["matterId"].as_str() else {
                 continue;
             };
-            self.recover_candidate_acceptance(supervisor, scope, id, &plan)?;
+            recovered_acceptance |=
+                self.recover_candidate_acceptance(supervisor, scope, id, &plan)?;
             if !matches!(
                 supervisor.summarize(&plan).status.as_str(),
                 "result_ready" | "accepted"
@@ -361,7 +363,7 @@ impl MatterService {
                 changes.push(change);
             }
         }
-        Ok(changes)
+        Ok(recovered_acceptance)
     }
 
     pub(crate) fn unresolved_review_wakes(
@@ -396,9 +398,9 @@ impl MatterService {
         scope: &str,
         id: &str,
         plan: &Value,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if plan["resultAcceptance"]["acceptedAt"].is_string() {
-            return Ok(());
+            return Ok(false);
         }
         let acceptance = self.read(scope, |read| {
             let Some(read) = read else {
@@ -427,7 +429,7 @@ impl MatterService {
                 .apply_matter_acceptance(plan, &acceptance)
                 .map_err(MatterError::RuntimeRejected)?;
         }
-        Ok(())
+        Ok(acceptance.is_object())
     }
 
     pub(super) fn deliver_candidate_review_receipt(
