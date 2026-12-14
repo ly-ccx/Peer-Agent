@@ -1,7 +1,7 @@
+import { appendBotFixture, botHistory } from './bot-logical-history.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
-import { createConversationStore } from '@peer-agent/conversation-store';
 import { openReplyDetails, closeReplyDetails, openBotListSearch, selectBotByName, scrollToBotMessage } from './bot-reply-details-checks.mjs';
 
 /** One canonical reply referencing three tasks must remain one input acknowledgement. */
@@ -42,11 +42,10 @@ export async function checkBotUserReceipt({ page, until, report, captureDirector
   const sessions = titles.map((title, index) => ({ ...initial.sessions[0], sessionId: `receipt-task-${index}`,
     title, status: index === 2 ? 'completed' : 'cancelled', statusLabel: index === 2 ? '已完成' : '已取消',
     report: { summary: `${title}的记录已保留。` } }));
-  const store = createConversationStore({ storeDir: path.join(home, 'conversations') });
   // A visible native reply may precede its durable stop. Each seed write must acquire its own fence.
   const appendWhenIdle = message => until(() => {
     try {
-      store.appendMessage(bot.conversationId, message);
+      appendBotFixture(home, bot.conversationId, message);
       return true;
     } catch (error) {
       if (error.message !== 'conversation_execution_busy') throw error;
@@ -117,7 +116,7 @@ export async function checkBotUserReceipt({ page, until, report, captureDirector
     await closeReplyDetails(page);
     cases.push({ width, appearance, singleReceipt: true, sourcesRetained: true, keyboard: true, fits: true });
   }
-  const savedReply = store.getPersistedConversationHistory(bot.conversationId).messages.find(message => message.id === 'receipt-reply');
+  const savedReply = botHistory(home, bot.conversationId).find(message => message.id === 'receipt-reply');
   assert.deepEqual(savedReply.sources, sessions.map(session => session.sessionId));
   change({ ...initial, seq: initial.seq + 2 });
   await (await openBotListSearch(page)).fill(previousSearch);

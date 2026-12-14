@@ -1,7 +1,8 @@
+import { logicalHistory } from './bot-logical-history.mjs';
 import { electronTestWindowPath } from './electron-test-launch.mjs';
 import { openReplyDetails, closeReplyDetails, hoverBotReply, selectBotByName, wheelBotConversation } from './bot-reply-details-checks.mjs';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { checkBotChoiceMotion } from './bot-choice-motion-checks.mjs';
 import { checkReplyPresence } from './bot-reply-presence-checks.mjs';
@@ -42,7 +43,7 @@ export function withChatDetailClocks(messages) {
 /** Uses the isolated fixture's actual input queue and the production question projection. */
 export async function checkBotChatDetails({ page, app, until, report, captureDirectory, conversationFile, traceOnly = false }) {
   const checks = report.chatDetails = [];
-  const canonical = () => readFileSync(conversationFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const canonical = () => logicalHistory(conversationFile);
   const composer = page.locator('.bot-composer textarea');
   let questionCount = 0;
   const ask = async () => {

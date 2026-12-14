@@ -112,14 +112,11 @@ impl Ordinary {
             }
         }
         assert_eq!(count, tools);
-        assert_eq!(
-            std::fs::read_to_string(self.home().join("usage/requests.jsonl"))
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
-        assert_eq!(self.metadata()["runtimeTurnCount"], 1);
+        let ready = super::pending::pending_rows(&self.home());
+        assert_eq!(ready.lines().count(), 1);
+        let row: Value = serde_json::from_str(&ready).unwrap();
+        assert_eq!(row["conversationId"], id);
+        assert_eq!(row["totalTokens"], reply["usage"]["totalTokens"]);
         assert!(
             !self
                 .home()

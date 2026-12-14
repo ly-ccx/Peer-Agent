@@ -5,10 +5,7 @@ import { createConversationStore } from '@peer-agent/conversation-store';
 import { setFixtureBotAccess } from './bot-access-policy-checks.mjs';
 import { openTaskInspector, taskEntry } from './bot-work-panel-checks.mjs';
 
-export async function checkBotTaskWorkspace({ page, until, report, captureDirectory, home, bot, model, commandFile }) {
-  const initial = JSON.parse(readFileSync(commandFile, 'utf8'));
-  const viewport = page.viewportSize(), theme = await page.evaluate(() => document.documentElement.dataset.theme);
-  const before = await page.evaluate(workspaceId => window.peerAgent.projectAgentReadAccessPolicy({ workspaceId }), bot.workspaceId);
+export function seedTaskWorkspace(home, bot) {
   const store = createConversationStore({ storeDir: path.join(home, 'conversations') });
   const title = '核对桌面端发布清单';
   const worker = store.createConversation({ title, mode: 'chat', workspacePath: bot.path });
@@ -17,6 +14,14 @@ export async function checkBotTaskWorkspace({ page, until, report, captureDirect
   store.appendMessage(worker.id, { id: 'task-workspace-brief', role: 'user', content: brief });
   store.appendMessage(worker.id, { id: 'task-workspace-update', role: 'assistant', content: update });
 
+  return { title, worker, brief, update };
+}
+
+export async function checkBotTaskWorkspace({ page, until, report, captureDirectory, taskFixture, bot, model, commandFile }) {
+  const initial = JSON.parse(readFileSync(commandFile, 'utf8'));
+  const viewport = page.viewportSize(), theme = await page.evaluate(() => document.documentElement.dataset.theme);
+  const before = await page.evaluate(workspaceId => window.peerAgent.projectAgentReadAccessPolicy({ workspaceId }), bot.workspaceId);
+  const { title, worker, brief, update } = taskFixture;
   const sessionId = 'task-workspace-redesign';
   const session = {
     sessionId, title, conversationId: worker.id, status: 'running', cancelable: true,

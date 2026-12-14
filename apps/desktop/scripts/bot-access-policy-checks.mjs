@@ -15,8 +15,18 @@ export async function setFixtureBotAccess(page, workspaceId, accessLevel) {
   return result.policy;
 }
 
+export function seedAccessChild(home, bots) {
+  const conversations = createConversationStore({ storeDir: path.join(home, 'conversations') });
+  const history = conversations.getPersistedConversationHistory(bots[0].conversationId);
+  const anchorMessageId = history.messages.findLast(message => message.role === 'user').id;
+  return conversations.createChildConversation({ title: '继承主 Bot 权限的任务', role: 'work_session',
+    capturedAt: new Date().toISOString(), anchorMessageId, delegation: { sessionId: 'access-policy-fixture', anchorMessageId, inputId: 'access-policy-input' },
+    backgroundMessageIds: [anchorMessageId], runtimeState: { conversationId: bots[0].conversationId, contentRevision: history.contentRevision, status: 'idle' },
+    workspaceId: bots[0].workspaceId, workspacePath: bots[0].path, parentConversationId: bots[0].conversationId });
+}
+
 /** Uses production local IPC/persistence and actual child conversation metadata. No model calls. */
-export async function checkBotAccessPolicy({ page, until, report, captureDirectory, home, bots, commandFile }) {
+export async function checkBotAccessPolicy({ page, until, report, captureDirectory, child, bots, commandFile }) {
   if (await page.locator(BOT_DETAIL_SURFACE).count()) await page.locator(BOT_DETAIL_CLOSE).click();
   const viewport = page.viewportSize(), theme = await page.evaluate(() => document.documentElement.dataset.theme);
   const read = workspaceId => page.evaluate(workspaceId => window.peerAgent.projectAgentReadAccessPolicy({ workspaceId }), workspaceId);
@@ -40,13 +50,6 @@ export async function checkBotAccessPolicy({ page, until, report, captureDirecto
     assert.equal(await page.locator('.bot-composer').evaluate(node => node.scrollWidth <= node.clientWidth), true);
     await page.locator('.bot-composer').screenshot({ path: path.join(captureDirectory, `bot-access-${width}-${appearance}.png`) });
   }
-  const conversations = createConversationStore({ storeDir: path.join(home, 'conversations') });
-  const history = conversations.getPersistedConversationHistory(bots[0].conversationId);
-  const anchorMessageId = history.messages.findLast(message => message.role === 'user').id;
-  const child = conversations.createChildConversation({ title: '继承主 Bot 权限的任务', role: 'work_session',
-    capturedAt: new Date().toISOString(), anchorMessageId, delegation: { sessionId: 'access-policy-fixture', anchorMessageId, inputId: 'access-policy-input' },
-    backgroundMessageIds: [anchorMessageId], runtimeState: { conversationId: bots[0].conversationId, contentRevision: history.contentRevision, status: 'idle' },
-    workspaceId: bots[0].workspaceId, workspacePath: bots[0].path, parentConversationId: bots[0].conversationId });
   const inherited = await page.evaluate(conversationId => window.peerAgent.projectAgentReadAccessPolicy({ conversationId }), child.id);
   assert.equal(inherited.ok, true, JSON.stringify(inherited)); assert.equal(inherited.inherited, true); assert.equal(inherited.policy.accessLevel, 'full_local');
   const initial = JSON.parse(readFileSync(commandFile, 'utf8'));

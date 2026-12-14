@@ -26,7 +26,7 @@ export function seedHistoryFixtures({ home, now = new Date() }) {
   return refreshHistoryFixtureDates({ home, rows, now });
 }
 
-/** Calendar groups are relative to scenario entry, even if the full run crossed midnight. */
+/** Date the offline fixtures before Core snapshots the conversation index. */
 export function refreshHistoryFixtureDates({ home, rows, now = new Date() }) {
   assert.equal(JSON.parse(readFileSync(path.join(home, 'rc-fixture.json'), 'utf8')).fixture, true);
   const dated = rows.map((row, index) => {
@@ -114,7 +114,6 @@ export async function checkBotHistoryMotion({ page, until, report, captureDirect
     await page.locator('.bot-history-sheet .bot-sheet-close').click();
     await page.locator('.bot-history-sheet').waitFor({ state: 'detached' });
   };
-  refreshHistoryFixtureDates({ home, rows: fixtureRows });
   await changeHistory('normal'); await openHistory();
   const sheet = page.locator('.bot-history-sheet'); const search = sheet.getByRole('searchbox');
   await until(() => sheet.locator('.bot-history-row').count(), count => count === 40);

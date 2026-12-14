@@ -607,6 +607,25 @@ impl MatterService {
                     .relative_path
             }
         };
+        // Preserve the admitted root in the reservation so foreground and
+        // restart reconciliation freeze exactly the same successor ceiling.
+        let contract = if request.session_id.is_none() {
+            use super::contract::{ContractRequest, ExecutionContract, build_contract};
+            let mut root = ExecutionContract::root(
+                request.execution_mode != ExecutionMode::Write,
+                request.isolation.as_deref().unwrap_or("auto"),
+                op.id,
+            )?;
+            root.capability_ceiling
+                .extend(request.required_capabilities.iter().cloned());
+            Some(
+                build_contract(None, ContractRequest::Dispatch(root), state.holds_lease)?
+                    .get()
+                    .clone(),
+            )
+        } else {
+            None
+        };
         let mut criteria = Vec::new();
         let mut retry_blocked = false;
         let mut review_repo = None;
@@ -651,6 +670,7 @@ impl MatterService {
             tx.enqueue(id, &activity.activity_id, "dispatch_run", &json!({
                 "briefRevision":doc["briefRevision"], "executionMode":request.execution_mode,
                 "operationId":op.id, "sessionId":request.session_id, "expectedEpoch":request.expected_epoch,
+                "executionContract":contract,
             }))?;
             bump(&mut doc, true);
             tx.replace(id, versions, &doc)?;
@@ -845,6 +865,18 @@ impl MatterService {
                 ));
             }
             let new_run = reservation.payload["sessionId"].as_str() != Some(session);
+            if new_run && !reservation.payload["executionContract"].is_null() {
+                use super::contract::{ExecutionContract, Isolation};
+                let mut frozen: ExecutionContract =
+                    parse(reservation.payload["executionContract"].clone())?;
+                let binding = &plan["deliveryBinding"];
+                frozen.target_repo = binding["repoKey"].as_str().map(str::to_owned);
+                frozen.base_ref = binding["baselineCommit"].as_str().map(str::to_owned);
+                if binding["executionIsolation"] == "worktree" {
+                    frozen.isolation = Isolation::Worktree;
+                }
+                tx.freeze_contract(session, &json!(frozen))?;
+            }
             tx.link_run(id, session, epoch, run)?;
             record_run_blocker(tx, id, run, None)?;
             if !tx.set_intent_state(intent, "dispatched", "settled")?

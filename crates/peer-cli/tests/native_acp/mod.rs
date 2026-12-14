@@ -6,19 +6,27 @@ use std::{
     sync::mpsc,
 };
 
+fn conversation_rows(home: &Path) -> Vec<Value> {
+    peer_store::ConversationStore::new(home)
+        .list_all_metas_with_counts()
+        .unwrap()
+}
+
+fn only_conversation(home: &Path) -> Value {
+    let mut rows = conversation_rows(home);
+    assert_eq!(rows.len(), 1);
+    rows.pop().unwrap()
+}
+
 fn fixture_conversation(home: &Path, workspace: &Path) -> String {
     let workspace = workspace.canonicalize().unwrap();
-    let rows = std::fs::read_to_string(home.join("conversations/index.jsonl")).unwrap();
-    let mut matches = rows
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|row| {
-            row["workspacePath"].as_str().is_some_and(|value| {
-                Path::new(value)
-                    .canonicalize()
-                    .is_ok_and(|value| value == workspace)
-            })
-        });
+    let mut matches = conversation_rows(home).into_iter().filter(|row| {
+        row["workspacePath"].as_str().is_some_and(|value| {
+            Path::new(value)
+                .canonicalize()
+                .is_ok_and(|value| value == workspace)
+        })
+    });
     let id = matches.next().unwrap()["id"].as_str().unwrap().to_owned();
     assert!(matches.next().is_none());
     id
@@ -447,7 +455,7 @@ fn native_acp_eof_after_background_start_reaps_the_published_task_and_keeps_evid
     entered.recv_timeout(Duration::from_secs(6)).unwrap();
     let home = root.path().join("data");
     let store = peer_store::ConversationStore::new(&home);
-    let index = get(home.join("conversations/index.jsonl"));
+    let index = only_conversation(&home);
     let conversation = index["id"].as_str().unwrap();
     let run = store
         .read_conversation_execution(conversation)
@@ -529,7 +537,7 @@ fn native_acp_shell_stop_records_a_same_scope_grant_without_another_prompt() {
     client.finish();
     assert_eq!(approvals, 1);
     let home = root.path().join("data");
-    let row = get(home.join("conversations/index.jsonl"));
+    let row = only_conversation(&home);
     let conversation = row["id"].as_str().unwrap();
     let store = peer_store::ConversationStore::new(&home);
     let snapshot = store
@@ -575,9 +583,7 @@ fn native_acp_eof_at_approval_stops_original_run_without_tool_effect() {
     client.finish();
     assert!(!root.path().join("effect.txt").exists());
     assert_eq!(server.requests.lock().unwrap().len(), 1);
-    let index =
-        std::fs::read_to_string(root.path().join("data/conversations/index.jsonl")).unwrap();
-    let row: Value = serde_json::from_str(index.trim()).unwrap();
+    let row = only_conversation(&root.path().join("data"));
     assert_eq!(row["runtimeExecution"]["phase"], "stopped");
     assert_eq!(row["runtimeExecution"]["usageCommitted"], true);
 }
@@ -635,8 +641,7 @@ fn native_acp_foreground_shell_rechecks_two_grants_and_reaps_one_interpreter() {
         Err(rustix::io::Errno::SRCH)
     );
     let data = root.path().join("data");
-    let index = std::fs::read_to_string(data.join("conversations/index.jsonl")).unwrap();
-    let row: Value = serde_json::from_str(index.trim()).unwrap();
+    let row = only_conversation(&data);
     let conversation = row["id"].as_str().unwrap();
     let store = peer_store::ConversationStore::new(data);
     let run = store
@@ -726,9 +731,7 @@ fn native_acp_foreground_scope_replacement_blocks_previously_prepared_write() {
             .to_string()
             .contains("shell_session_scope_changed")
     );
-    let index =
-        std::fs::read_to_string(root.path().join("data/conversations/index.jsonl")).unwrap();
-    let row: Value = serde_json::from_str(index.trim()).unwrap();
+    let row = only_conversation(&root.path().join("data"));
     let run = peer_protocol::normalize_conversation_execution(&row["runtimeExecution"]).unwrap();
     assert!(run.permits_new_run());
 }
@@ -772,12 +775,7 @@ fn native_acp_disconnect_drains_actual_shell_group_and_keeps_known_usage() {
     assert!(!root.path().join("late.txt").exists());
     assert_eq!(server.requests.lock().unwrap().len(), 1);
     let data = root.path().join("data");
-    let row: Value = serde_json::from_str(
-        std::fs::read_to_string(data.join("conversations/index.jsonl"))
-            .unwrap()
-            .trim(),
-    )
-    .unwrap();
+    let row = only_conversation(&data);
     let run = &row["runtimeExecution"];
     assert_eq!(run["phase"], "recovery_required");
     assert_eq!(run["handles"], json!([]));
@@ -853,11 +851,7 @@ fn native_acp_output_reader_close_drains_other_sessions_with_input_still_open() 
     assert!(!approval_workspace.join("denied.txt").exists());
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 
-    let raw = std::fs::read_to_string(root.path().join("data/conversations/index.jsonl")).unwrap();
-    let records: Vec<_> = raw
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .collect();
+    let records = conversation_rows(&root.path().join("data"));
     let executions: Vec<_> = records.iter().map(|row| &row["runtimeExecution"]).collect();
     assert_eq!(executions.len(), 2);
     for run in &executions {
@@ -1089,13 +1083,7 @@ fn native_acp_model_effort_and_window_are_session_local_in_wire_and_store() {
             assert_eq!(request["reasoning_effort"], expected_effort);
         }
     }
-    let rows_for = || {
-        std::fs::read_to_string(data.join("conversations/index.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|row| serde_json::from_str::<Value>(row).unwrap())
-            .collect::<Vec<_>>()
-    };
+    let rows_for = || conversation_rows(&data);
     let rows = rows_for();
     assert_eq!(rows.len(), 2);
     for (i, (workspace, window)) in workspaces.iter().zip([131072, 32768]).enumerate() {

@@ -137,7 +137,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
 `;
 
 test('Matter dossier dock, governed previews and image gallery in both Electron themes', { timeout: 100_000 }, async t => {
-  const { app, page, open, capture } = await openCraftFixture(t, fixture, installApi, { width: 1200, height: 920, focusable: false });
+  const { app, page, open, capture } = await openCraftFixture(t, fixture, installApi, { width: 1200, height: 920, focusable: false, env: { PEER_ELECTRON_SHOW_WINDOW: '0' } });
   page.on("pageerror", e => t.diagnostic(e.stack));
   const cdp = await page.context().newCDPSession(page);
   const resize = (width, height) => cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: false });

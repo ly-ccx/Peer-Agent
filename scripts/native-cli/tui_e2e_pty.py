@@ -21,6 +21,19 @@ import time
 import unicodedata
 
 
+def assert_no_user_state(home):
+    # Core can initialize the disposable projection even on a read-only visit.
+    allowed = {'.store-index.lease', 'store-index.sqlite', 'store-index.sqlite-wal', 'store-index.sqlite-shm'}
+    for entry in home.iterdir():
+        assert entry.name in allowed and not entry.is_symlink() and entry.is_file(), entry
+    index = home / 'store-index.sqlite'
+    if index.exists():
+        with sqlite3.connect(index.as_uri() + '?mode=ro', uri=True) as db:
+            for table in ('conversations_index', 'goals_index', 'approvals_index', 'input_settlement',
+                          'conversation_usage_totals', 'usage_dedup', 'conversation_segments', 'conversation_tail_index'):
+                assert not db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone(), table
+
+
 def frame(delta, stop=None):
     return {'choices': [{'index': 0, 'delta': delta, 'finish_reason': stop}]}
 
@@ -648,7 +661,7 @@ def run_all(binary: Path, output: Path):
             r3.send(b'\x03')
             code = r3.wait_exit()
             assert code == 0, f'case3 exit={code}'
-            assert not list(c3_home.rglob('*')), 'F2 switch created unexpected persistent files'
+            assert_no_user_state(c3_home)
             results.append({'case': 'f2-bot-picker-and-classic-command-roundtrip', 'passed': True})
         finally:
             r3.close()
@@ -756,7 +769,7 @@ def run_all(binary: Path, output: Path):
             r5a.send(b'\x03')
             code = r5a.wait_exit()
             assert code == 0, f'case5a exit={code}'
-            assert not list(c5a_home.rglob('*')), 'Bind refusal via No wrote unexpected persistent files'
+            assert_no_user_state(c5a_home)
         finally:
             r5a.close()
 
@@ -775,7 +788,7 @@ def run_all(binary: Path, output: Path):
             r5b.send(b'\x03')
             code = r5b.wait_exit()
             assert code == 0, f'case5b exit={code}'
-            assert not list(c5b_home.rglob('*')), 'Bind refusal via Esc wrote unexpected persistent files'
+            assert_no_user_state(c5b_home)
         finally:
             r5b.close()
         results.append({'case': 'bind-refusal-returns-to-roster-without-writing', 'passed': True})

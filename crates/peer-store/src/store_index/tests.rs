@@ -270,6 +270,7 @@ fn append_after_legacy_seal_and_rebuild() {
     );
     for i in 0..2 {
         if i == 1 {
+            pool::evict(home);
             fs::write(home.join(DB), []).unwrap();
             maintain(home).unwrap();
         }

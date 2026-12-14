@@ -80,6 +80,57 @@ pub(crate) fn open(path: &Path, max: u64) -> Result<Option<(File, FileIdentity)>
     Ok(Some((file, before)))
 }
 
+/// FlushFileBuffers needs write access even when sealing unchanged bytes.
+pub(crate) fn sync_regular(path: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    let file = open(path, u64::MAX)?.ok_or(StoreError::ReadFailed)?.0;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (original, before) = open(path, u64::MAX)?.ok_or(StoreError::ReadFailed)?;
+        let identity =
+            same_file::Handle::from_file(original).map_err(|_| StoreError::ReadFailed)?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(crate::platform::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|_| StoreError::ReadFailed)?;
+        let meta = file.metadata().map_err(|_| StoreError::ReadFailed)?;
+        if !meta.is_file()
+            || crate::platform::is_reparse_point(&meta)
+            || from_metadata(&meta) != before
+            || file
+                .try_clone()
+                .and_then(same_file::Handle::from_file)
+                .map_err(|_| StoreError::ReadFailed)?
+                != identity
+            || raw_identity(path)? != Some(before)
+        {
+            return Err(StoreError::VersionChanged);
+        }
+        file
+    };
+    file.sync_all().map_err(|_| StoreError::ReadFailed)
+}
+
+#[test]
+fn sync_regular_preserves_bytes_and_rejects_non_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("segment");
+    assert!(sync_regular(&path).is_err());
+    assert!(sync_regular(dir.path()).is_err());
+    fs::write(&path, b"sealed").unwrap();
+    sync_regular(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"sealed");
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(path, &link).unwrap();
+        assert!(sync_regular(&link).is_err());
+    }
+}
+
 /// Strict bounded read: lstat/open/fstat/read/lstat must describe one file.
 pub(crate) fn read(path: &Path, max: usize) -> Result<Option<Vec<u8>>, StoreError> {
     if crate::store_index::entities::head(path)?.is_some() {
