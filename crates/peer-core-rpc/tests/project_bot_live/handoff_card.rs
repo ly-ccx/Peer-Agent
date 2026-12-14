@@ -791,6 +791,10 @@ fn attach_matter_to_conflict_fixture(
                     "executionMode": "write",
                     "state": "settled",
                     "hostStatus": "accepted",
+                    // Epoch 0 was already accepted. Recovery must not rediscover it
+                    // as a new acceptance and send a foreground Matter wake.
+                    "acceptance": plan["resultAcceptance"],
+                    "resultRevision": plan["resultAcceptance"].get("resultRevision").unwrap_or(&plan["updatedAt"]),
                     "git": { "isolation": "worktree" },
                     "briefRevision": brief_revision,
                 }),
