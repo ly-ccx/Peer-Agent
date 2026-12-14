@@ -48,6 +48,58 @@ fn persisted_acp_failure_without_a_reply_is_replayed_idempotently() {
         attempt_id: turn.clone(),
     };
     let store = host.conversations();
+    let timeout = peer_runtime::harness::AcpTimeout {
+        method: "session/load",
+        phase: "response",
+        budget_ms: 5000,
+        elapsed_ms: 5003,
+    };
+    let mut failed = TurnContent {
+        acp_setup_timing: Some((1_800_000_000_000, 5347)),
+        acp_timeout: Some(timeout),
+        ..Default::default()
+    };
+    runner
+        .settle_external_turn(
+            &opts,
+            &identity,
+            &prepared,
+            "never",
+            &mut failed,
+            Err(crate::ProjectError::code("runtime_protocol_timeout")),
+        )
+        .unwrap();
+    let records = store
+        .read_committed(&conversation, None, 1024 * 1024)
+        .unwrap()
+        .history
+        .messages;
+    let meta = &records
+        .iter()
+        .find(|row| row["kind"] == "agent_turn")
+        .unwrap()["meta"];
+    assert_eq!(
+        meta["diagnosticTiming"],
+        json!({"outcome":"error","startedAt":super::external_model_trace::wall_time_iso(1_800_000_000_000),"finishedAt":super::external_model_trace::wall_time_iso(1_800_000_005_347),"durationMs":5347,"modelSpans":[]})
+    );
+    assert_eq!(meta["diagnostic"]["timeout"], json!(timeout));
+    assert_eq!(
+        records
+            .iter()
+            .find(|row| row["card"] == "agent_unavailable")
+            .unwrap()["content"],
+        "runtime_protocol_timeout"
+    );
+    let prepared = runner
+        .prepare_external_turn_input(&opts, Some("denial"))
+        .unwrap();
+    let turn = &prepared.turn_id;
+    let identity = RuntimeFrozenIdentity {
+        turn_id: turn.clone(),
+        run_id: turn.clone(),
+        attempt_id: turn.clone(),
+        ..identity
+    };
     let at = crate::now_iso();
     store.append_message_idempotent(&conversation, &json!({
         "id": "fixture-terminal-receipt", "kind": "direct_tool_step", "role": "assistant",

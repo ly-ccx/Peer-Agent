@@ -189,3 +189,19 @@ export function agentFailurePresentation(card: BotChatCard): {
       && (failure.kind !== 'budget_exhausted' || card.recoveryAction?.canContinue === true)
       && failure.kind !== 'execution_outcome_unknown' && failure.kind !== 'cancelled' };
 }
+
+export function protocolTimeoutDetail(card: Pick<BotChatCard, 'meta'>, i18n: I18nRuntime): string | undefined {
+  const meta = card.meta;
+  if (meta?.errorCode !== 'runtime_protocol_timeout' && !meta?.restoreTimeout) return;
+  const stages = [meta.restoreTimeout, meta.timeout].flatMap(stage => {
+    if (!stage) return [];
+    const key = stage.phase === 'write' ? 'projectAgent.chat.timeoutWrite'
+      : ['session/load', 'session/resume'].includes(stage.method) ? 'projectAgent.chat.timeoutResume'
+      : stage.method === 'session/new' ? 'projectAgent.chat.timeoutNew' : 'projectAgent.chat.timeoutResponse';
+    return [i18n.t(key, { method: stage.method, elapsed: (stage.elapsed / 1000).toFixed(1), budget: String(stage.budget / 1000) })];
+  });
+  if (meta.restoreTimeout && meta.errorCode !== 'runtime_protocol_timeout') {
+    stages.push(i18n.t(EXTERNAL_FAILURE_MESSAGE_KEYS[meta.errorCode ?? ''] ?? 'projectAgent.chat.unavailable'));
+  }
+  return stages.join('\n') || i18n.t('projectAgent.chat.timeoutUnknown');
+}

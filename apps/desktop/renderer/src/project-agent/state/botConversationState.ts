@@ -74,7 +74,7 @@ export interface BotChatCard {
   readonly recoveryWorkState?: ProjectWorkState;
   readonly failureStatus?: ProjectReplyFailureStatus;
   readonly recoveryAction?: ProjectReplyRecoveryAction;
-  readonly meta?: ProjectAgentFailureFacts;
+  readonly meta?: ProjectAgentFailureFacts & { readonly timeout?: ProtocolTimeout; readonly restoreTimeout?: ProtocolTimeout };
 }
 
 export { agentFailurePresentation } from './recoveryPresentation.ts';
@@ -85,6 +85,7 @@ export interface RuntimeContextUsage {
 }
 
 export interface BotChatMeta {
+  readonly continuityUnavailable?: boolean;
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly runtimeContextUsage?: RuntimeContextUsage;
   readonly workId?: string;
@@ -784,6 +785,7 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   const runtimeContextUsage = readRuntimeContextUsage(record.runtimeContextUsage);
   if (!runtimeIdentity && !runtimeContextUsage && !hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
   return {
+    ...(record.runtimeResumeDiagnostic === 'runtime_acp_continuity_unavailable' ? { continuityUnavailable: true } : {}),
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
     ...(runtimeContextUsage ? { runtimeContextUsage } : {}),
     ...(collapsedDuplicates ? { collapsedDuplicates } : {}),
@@ -918,7 +920,28 @@ function safeFailureParam(value: unknown): string | undefined {
     ? value : undefined;
 }
 
-function readFailureFacts(value: unknown): ProjectAgentFailureFacts | undefined {
+const protocolMethods = ['initialize', 'session/load', 'session/resume', 'session/new', 'session/set_model',
+  'session/set_config_option', 'session/close', 'session/prompt'] as const;
+
+interface ProtocolTimeout {
+  method: typeof protocolMethods[number];
+  phase: 'write' | 'response';
+  elapsed: number;
+  budget: number;
+}
+
+function readProtocolTimeout(value: unknown): ProtocolTimeout | undefined {
+  if (!value || typeof value !== 'object') return;
+  const record = value as Record<string, unknown>;
+  const method = protocolMethods.find(name => name === record.method);
+  const { phase, elapsed_ms: elapsed, budget_ms: budget } = record;
+  if (!method || (phase !== 'write' && phase !== 'response')
+    || typeof elapsed !== 'number' || !Number.isSafeInteger(elapsed) || elapsed < 0
+    || typeof budget !== 'number' || !Number.isSafeInteger(budget) || budget <= 0) return;
+  return { method, phase, elapsed, budget };
+}
+
+function readFailureFacts(value: unknown): BotChatCard['meta'] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   const errorCode = safeFailureToken(record.errorCode);
@@ -928,6 +951,9 @@ function readFailureFacts(value: unknown): ProjectAgentFailureFacts | undefined 
   const httpStatus = typeof record.httpStatus === 'number' && Number.isInteger(record.httpStatus)
     && record.httpStatus >= 100 && record.httpStatus <= 599 ? record.httpStatus : undefined;
   const diagnostic = readAcpDenialDiagnostic(record.diagnostic);
+  const facts = record.diagnostic as Record<string, unknown> | undefined;
+  const timeout = readProtocolTimeout(facts?.timeout);
+  const restoreTimeout = readProtocolTimeout(facts?.restoreTimeout);
   if (!errorCode && !providerCode && !httpDetail && !providerParam && httpStatus === undefined && !diagnostic) return undefined;
   return {
     ...(errorCode ? { errorCode } : {}),
@@ -935,6 +961,8 @@ function readFailureFacts(value: unknown): ProjectAgentFailureFacts | undefined 
     ...(httpDetail ? { httpDetail } : {}),
     ...(providerParam ? { providerParam } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(timeout ? { timeout } : {}),
+    ...(restoreTimeout ? { restoreTimeout } : {}),
     ...(diagnostic ? { diagnostic } : {}),
   };
 }

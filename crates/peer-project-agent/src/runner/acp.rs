@@ -8,6 +8,20 @@ use peer_runtime::harness::{
     RuntimePermissionTranslator, acp_permission_denied_text, acp_tool_error, acp_tool_input,
     acp_tool_name, acp_tool_terminal,
 };
+
+fn check_open_authority(
+    cancel: &CancellationToken,
+    admitted: impl FnOnce() -> bool,
+) -> Result<(), &'static str> {
+    if cancel.is_cancelled() {
+        return Err("CANCELLED");
+    }
+    if !admitted() {
+        return Err("runtime_authority_changed");
+    }
+    Ok(())
+}
+
 impl ProjectAgentRunner {
     pub(super) async fn run_acp_turn(
         &self,
@@ -105,13 +119,15 @@ impl ProjectAgentRunner {
             attempt_id: turn_id.clone(),
         });
         let mut content = TurnContent::default();
+        let started_ms = content.model_trace.now_ms();
+        let started = std::time::Instant::now();
         self.init_activity(ProjectAgentActivity {
             workspace_id: opts.workspace_id.into(),
             conversation_id: opts.conversation_id.into(),
             turn_id: turn_id.clone(),
             work_id: None,
             revision: 1,
-            started_at: now_iso(),
+            started_at: super::external_model_trace::wall_time_iso(started_ms),
             finished_at: None,
             reply_to: prepared_input.reply_to.clone(),
             phase: "thinking".into(),
@@ -152,184 +168,240 @@ impl ProjectAgentRunner {
             }),
         }
         .launch_resources(&selection.instance, &frozen, cancel)
-        .await?;
-        let external_launch::ExternalLaunch {
-            resources: launch,
-            control,
-            context_note,
-        } = launched;
-        let gateway_model = launch.model().map(str::to_owned);
-        let run = launch.run(async {
-            if let Some(previous) = previous.as_ref()
-                && transcript.receipt(previous).map_err(ProjectError::code)?.is_some()
-            {
-                let saved = store.read_committed_message(opts.conversation_id, &reply_id)?;
-                if let Some(text) = saved.history.messages.iter().find_map(|row| row["content"].as_str()) {
-                    content.reply = text.to_owned();
-                    return Ok(());
-                }
-                return Err(ProjectError::code("runtime_attempt_effect_unknown"));
-            }
-            let prepared_attachments = crate::attachments::validate_external_input_attachments(
-                RuntimeKind::Acp,
-                &self.data_home,
-                opts.workspace_id,
-                input.attachments.as_deref(),
-                &input.attachment_refs,
-            )?;
-            if previous.as_ref().is_some_and(|identity| !same_instance(identity)) {
-                return Err(ProjectError::code("frozen_runtime_unavailable"));
-            }
-            let prepared = crate::runtime_binding::prepare_external_direct_turn(
-                &store,
-                &workspace,
-                opts.conversation_id,
-                input,
-                &selection.instance.manifest().id,
-                same_instance,
-                crate::runtime_binding::ExternalResumeMode::DispatchSession,
-            )?;
-            let mut prompt = crate::attachments::append_external_text_attachments(
-                external_launch::with_context_note(context_note.as_deref(), prepared.prompt),
-                &prepared_attachments.text_blocks,
-            );
-            let fallback_prompt = prepared.fallback_bridge_prompt.map(|bridged| {
-                crate::attachments::append_external_text_attachments(
-                    external_launch::with_context_note(context_note.as_deref(), bridged),
-                    &prepared_attachments.text_blocks,
-                )
-            });
-            let resume = prepared.resume_session_id;
-            let mut lease = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
-                result = AcpLease::acquire(&self.data_home, &workspace, &selection.instance, &selection.binding) => result,
-            }.map_err(ProjectError::code)?;
-            let driver = lease.driver();
-            let supports_images = driver.supports_image_prompt();
-            peer_runtime::harness::record_image_input_support(
-                &selection.instance,
-                Some(supports_images),
-            );
-            if !prepared_attachments.images.is_empty() && !supports_images {
-                return Err(ProjectError::code("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED"));
-            }
-            let bridge = AcpApprovalBridge::default();
-            let mut allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
-            let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![bridge.provider()];
-            external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
-            let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
-            let approval_cancel = cancel.child_token();
-            let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
-                .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>, |factory| factory(opts.workspace_id));
-            let mut direct = None;
-            let mut seen = std::collections::HashSet::new();
-            let mut dispatched = false;
-            let turn = async {
-                let opened = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err("CANCELLED"),
-                    opened = driver.open(resume.as_deref(), gateway_model.as_deref().or(frozen.model.as_deref()), frozen.effort.as_deref()) => opened,
-                }?;
-                content.resume_diagnostic = opened.resume_diagnostic;
-                if opened.resume_diagnostic.is_some()
-                    && let Some(bridged) = fallback_prompt
+        .await;
+        let run = async {
+            let external_launch::ExternalLaunch { resources: launch, control, context_note } = launched?;
+            let gateway_model = launch.model().map(str::to_owned);
+            launch.run(async {
+                if let Some(previous) = previous.as_ref()
+                    && transcript.receipt(previous).map_err(ProjectError::code)?.is_some()
                 {
-                    prompt = bridged;
+                    let saved = store.read_committed_message(opts.conversation_id, &reply_id)?;
+                    if let Some(text) = saved.history.messages.iter().find_map(|row| row["content"].as_str()) {
+                        content.reply = text.to_owned();
+                        return Ok(());
+                    }
+                    return Err(ProjectError::code("runtime_attempt_effect_unknown"));
                 }
-                frozen.model = opened.model;
-                if opened.effort.is_some() {
-                    frozen.effort = opened.effort;
+                let prepared_attachments = crate::attachments::validate_external_input_attachments(
+                    RuntimeKind::Acp,
+                    &self.data_home,
+                    opts.workspace_id,
+                    input.attachments.as_deref(),
+                    &input.attachment_refs,
+                )?;
+                if previous.as_ref().is_some_and(|identity| !same_instance(identity)) {
+                    return Err(ProjectError::code("frozen_runtime_unavailable"));
                 }
-                direct_recovery::record_intake(
+                let prepared = crate::runtime_binding::prepare_external_direct_turn(
                     &store,
-                    opts,
-                    &turn_id,
-                    &prepared_input.intake_digest,
-                    None,
-                    &frozen,
-                )
-                .map_err(|error| error.code)?;
-                if !still_admitted() || cancel.is_cancelled() {
-                    return Err("CANCELLED");
-                }
-                let host = direct.insert(runtime.begin_direct_turn_with_providers(
-                    peer_runtime::conversation_host::DirectTurnOptions {
-                        workspace_id: opts.workspace_id, workspace: &workspace, conversation_id: opts.conversation_id,
-                        turn_id: &turn_id, host_epoch: &epoch, holds_lease: &still_admitted, allowlist: &allowlist,
-                    },
-                    port.as_mut(), None, &approval_cancel, providers,
-                ).await.map_err(|error| error.0)?);
-                external_launch::admit_external_direct_turn(host, global_bot, remote_turn);
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-                let revoked = async {
-                    loop {
-                        interval.tick().await;
-                        if !still_admitted() { return; }
+                    &workspace,
+                    opts.conversation_id,
+                    input,
+                    &selection.instance.manifest().id,
+                    same_instance,
+                    crate::runtime_binding::ExternalResumeMode::DispatchSession,
+                )?;
+                let has_initial_context = prepared.prompt != input.text;
+                let mut prompt = crate::attachments::append_external_text_attachments(
+                    external_launch::with_context_note(context_note.as_deref(), prepared.prompt),
+                    &prepared_attachments.text_blocks,
+                );
+                let fallback_prompt = prepared.fallback_bridge_prompt.map(|bridged| {
+                    crate::attachments::append_external_text_attachments(
+                        external_launch::with_context_note(context_note.as_deref(), bridged),
+                        &prepared_attachments.text_blocks,
+                    )
+                });
+                let resume = prepared.resume_session_id;
+                let acquire = async |fresh, timeout: &mut Option<peer_runtime::harness::AcpTimeout>| {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err("CANCELLED"),
+                        result = AcpLease::acquire_observed(&self.data_home, &workspace, &selection.instance, &selection.binding, fresh, timeout) => result,
                     }
                 };
-                tokio::pin!(revoked);
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err("CANCELLED"),
-                    _ = &mut revoked => return Err("runtime_authority_changed"),
-                    dispatch = driver.start(frozen.clone(), transcript, &prompt, &prepared_attachments.images) => dispatch?,
-                }
-                dispatched = true;
-                self.begin_external_trace(opts.workspace_id, &mut content);
-                loop {
-                    let event = tokio::select! {
+                let mut lease = Some(acquire(false, &mut content.acp_timeout).await.map_err(ProjectError::code)?);
+                let validate = |lease: &mut AcpLease| {
+                    check_open_authority(cancel, still_admitted)?;
+                    let supports_images = lease.driver().supports_image_prompt();
+                    peer_runtime::harness::record_image_input_support(&selection.instance, Some(supports_images));
+                    if !prepared_attachments.images.is_empty() && !supports_images {
+                        return Err("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED");
+                    }
+                    Ok(())
+                };
+                let bridge = AcpApprovalBridge::default();
+                let mut allowlist: Vec<String> = AcpApprovalBridge::capabilities().into();
+                let mut providers: Vec<Box<dyn CapabilityProvider>> = vec![bridge.provider()];
+                external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);
+                let runtime = NativeConversationRuntime::new(&self.data_home, access.clone());
+                let approval_cancel = cancel.child_token();
+                let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
+                    .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>, |factory| factory(opts.workspace_id));
+                let mut direct = None;
+                let mut seen = std::collections::HashSet::new();
+                let mut dispatched = false;
+                let turn = async {
+                    let open = async |lease: &mut AcpLease, session: Option<&str>| {
+                        validate(lease)?;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err("CANCELLED"),
+                            opened = lease.driver().open(session, gateway_model.as_deref().or(frozen.model.as_deref()), frozen.effort.as_deref()) => opened,
+                        }
+                    };
+                    let active = lease.as_mut().ok_or("runtime_invalid_transition")?;
+                    let first = open(active, resume.as_deref()).await;
+                    // Only a cold restore before intake is replay-safe. A late reply
+                    // must never share the stream used for the replacement session.
+                    let opened = if matches!(first, Err("runtime_protocol_timeout"))
+                        && existing.history.messages.is_empty()
+                        && resume.is_some()
+                        && let Some(timeout) = active.driver().timeout().filter(|t| t.is_resume_response())
+                    {
+                        content.acp_restore_timeout = Some(timeout);
+                        lease.take().ok_or("runtime_invalid_transition")?.finish(false).await?;
+                        let revalidate = || {
+                            check_open_authority(cancel, still_admitted)?;
+                            if transcript.receipt(&frozen)?.is_some() {
+                                return Err("runtime_attempt_effect_unknown");
+                            }
+                            let current = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
+                                .freeze(Some(&selection.exact_binding()))
+                                .map_err(|_| "frozen_runtime_unavailable")?;
+                            if current.instance.settings != selection.instance.instance.settings
+                                || crate::runtime_binding::instance_account_fingerprint(&current, &workspace) != config_fingerprint
+                            {
+                                return Err("frozen_runtime_unavailable");
+                            }
+                            Ok(())
+                        };
+                        revalidate()?;
+                        let fresh = lease.insert(acquire(true, &mut content.acp_timeout).await?);
+                        revalidate()?;
+                        let mut opened = open(fresh, None).await?;
+                        revalidate()?;
+                        content.acp_restore_timeout = None;
+                        opened.resume_diagnostic = Some(if fallback_prompt.is_some() || has_initial_context {
+                            "runtime_protocol_timeout"
+                        } else {
+                            "runtime_acp_continuity_unavailable"
+                        });
+                        opened
+                    } else { first? };
+                    let driver = lease.as_mut().ok_or("runtime_invalid_transition")?.driver();
+                    check_open_authority(cancel, still_admitted)?;
+                    content.resume_diagnostic = opened.resume_diagnostic;
+                    if opened.resume_diagnostic.is_some()
+                        && let Some(bridged) = fallback_prompt
+                    {
+                        prompt = bridged;
+                    }
+                    frozen.model = opened.model;
+                    if opened.effort.is_some() {
+                        frozen.effort = opened.effort;
+                    }
+                    direct_recovery::record_intake(
+                        &store,
+                        opts,
+                        &turn_id,
+                        &prepared_input.intake_digest,
+                        None,
+                        &frozen,
+                    )
+                    .map_err(|error| error.code)?;
+                    if !still_admitted() || cancel.is_cancelled() {
+                        return Err("CANCELLED");
+                    }
+                    let host = direct.insert(runtime.begin_direct_turn_with_providers(
+                        peer_runtime::conversation_host::DirectTurnOptions {
+                            workspace_id: opts.workspace_id, workspace: &workspace, conversation_id: opts.conversation_id,
+                            turn_id: &turn_id, host_epoch: &epoch, holds_lease: &still_admitted, allowlist: &allowlist,
+                        },
+                        port.as_mut(), None, &approval_cancel, providers,
+                    ).await.map_err(|error| error.0)?);
+                    external_launch::admit_external_direct_turn(host, global_bot, remote_turn);
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+                    let revoked = async {
+                        loop {
+                            interval.tick().await;
+                            if !still_admitted() { return; }
+                        }
+                    };
+                    tokio::pin!(revoked);
+                    tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err("CANCELLED"),
                         _ = &mut revoked => return Err("runtime_authority_changed"),
-                        event = peer_runtime::harness::drive_managed_engine(host, driver.next()) => event?,
-                    };
-                    match event {
-                        AcpEvent::Completed { reason } => return match reason.as_str() {
-                            "end_turn" => Ok(()),
-                            "cancelled" if !content.permission_denied => Err("CANCELLED"),
-                            "max_tokens" | "max_turn_requests" => Err("runtime_acp_turn_limit"),
-                            _ => Err("runtime_acp_turn_failed"),
-                        },
-                        AcpEvent::Permission(request) => {
-                            self.project_external_approval(opts.workspace_id, &mut content, true);
-                            let mut observe = |event| self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
-                            tokio::select! {
-                                biased;
-                                _ = &mut revoked => {
-                                    approval_cancel.cancel();
-                                    return Err("runtime_authority_changed");
+                        dispatch = driver.start(frozen.clone(), transcript, &prompt, &prepared_attachments.images) => dispatch?,
+                    }
+                    dispatched = true;
+                    self.begin_external_trace(opts.workspace_id, &mut content);
+                    loop {
+                        let event = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err("CANCELLED"),
+                            _ = &mut revoked => return Err("runtime_authority_changed"),
+                            event = peer_runtime::harness::drive_managed_engine(host, driver.next()) => event?,
+                        };
+                        match event {
+                            AcpEvent::Completed { reason } => return match reason.as_str() {
+                                "end_turn" => Ok(()),
+                                "cancelled" if !content.permission_denied => Err("CANCELLED"),
+                                "max_tokens" | "max_turn_requests" => Err("runtime_acp_turn_limit"),
+                                _ => Err("runtime_acp_turn_failed"),
+                            },
+                            AcpEvent::Permission(request) => {
+                                self.project_external_approval(opts.workspace_id, &mut content, true);
+                                let mut observe = |event| self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event);
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut revoked => {
+                                        approval_cancel.cancel();
+                                        return Err("runtime_authority_changed");
+                                    }
+                                    review = bridge.review_observed(driver, host, request, permissions, &approval_cancel, &mut observe) => review?,
                                 }
-                                review = bridge.review_observed(driver, host, request, permissions, &approval_cancel, &mut observe) => review?,
+                                self.project_external_approval(opts.workspace_id, &mut content, false);
                             }
-                            self.project_external_approval(opts.workspace_id, &mut content, false);
+                            event => self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event),
                         }
-                        event => self.project_acp_event(opts.workspace_id, &mut content, &mut seen, event),
+                    }
+                }.await;
+                self.freeze_external_trace(opts.workspace_id, &mut content);
+                if let Some(active) = lease.as_mut() {
+                    content.acp_rpc_error_code = active.driver().prompt_rpc_error_code();
+                    content.acp_timeout = active.driver().timeout();
+                }
+                peer_runtime::harness::revoke_managed_launch();
+                let cancelled = cancel.is_cancelled() || matches!(turn, Err("CANCELLED"));
+                let explicitly_stopped = matches!(turn, Err("CANCELLED" | "runtime_authority_changed"));
+                let stopped = if explicitly_stopped || matches!(turn, Err("runtime_approval_cancelled" | "runtime_approval_expired")) {
+                    match lease.as_mut() {
+                        Some(active) => active.driver().cancel().await,
+                        None => Ok(()),
+                    }
+                } else {
+                    Ok(())
+                };
+                let closed = match lease {
+                    Some(active) => active.finish(turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok()).await,
+                    None => Ok(()),
+                };
+                if let Some(host) = direct {
+                    let host_res = host.finish().await;
+                    if !cancelled {
+                        host_res.map_err(|error| ProjectError::code(error.0))?;
                     }
                 }
-            }.await;
-            self.freeze_external_trace(opts.workspace_id, &mut content);
-            content.acp_rpc_error_code = driver.prompt_rpc_error_code();
-            peer_runtime::harness::revoke_managed_launch();
-            let cancelled = cancel.is_cancelled() || matches!(turn, Err("CANCELLED"));
-            let explicitly_stopped = matches!(turn, Err("CANCELLED" | "runtime_authority_changed"));
-            let stopped = if explicitly_stopped || matches!(turn, Err("runtime_approval_cancelled" | "runtime_approval_expired")) {
-                driver.cancel().await
-            } else {
-                Ok(())
-            };
-            let closed = lease.finish(turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok()).await;
-            if let Some(host) = direct {
-                let host_res = host.finish().await;
-                if !cancelled {
-                    host_res.map_err(|error| ProjectError::code(error.0))?;
+                if cancelled {
+                    return Err(ProjectError::code("CANCELLED"));
                 }
-            }
-            if cancelled {
-                return Err(ProjectError::code("CANCELLED"));
-            }
-            stopped.and(closed).and(turn).map_err(ProjectError::code)
-        }).await;
+                stopped.and(closed).and(turn).map_err(ProjectError::code)
+            }).await
+        }.await;
+        content.acp_setup_timing = Some((started_ms, started.elapsed().as_millis() as i64));
 
         let end =
             self.settle_external_turn(opts, &frozen, &prepared_input, &reply_id, &mut content, run);
@@ -633,6 +705,17 @@ fn fold_acp_tool(
 mod tests {
     use super::super::codex::classify_acp_interruption;
     use super::*;
+
+    #[test]
+    fn replacement_authority_denies_revocation_and_cancellation() {
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            check_open_authority(&cancel, || false),
+            Err("runtime_authority_changed")
+        );
+        cancel.cancel();
+        assert_eq!(check_open_authority(&cancel, || true), Err("CANCELLED"));
+    }
 
     fn tool_update(
         id: &str,

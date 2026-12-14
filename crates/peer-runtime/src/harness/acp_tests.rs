@@ -643,7 +643,7 @@ for raw in sys.stdin:
         else:
             sys.stdout.write(json.dumps({
                 "jsonrpc": "2.0", "id": mid,
-                "error": {"code": -32603, "message": "Session expired on backend"}
+                "error": {"code": -32002 if sid == "missing" else -32602, "message": "Session expired on backend"}
             }) + "\n")
     elif method == "session/new":
         sys.stdout.write(json.dumps({
@@ -668,6 +668,20 @@ for raw in sys.stdin:
     assert_eq!(driver.session.as_deref(), Some("fresh-session-1"));
     driver.stop().await.unwrap();
 
+    let mut missing =
+        GenericAcpClientDriver::connect(manifest, &fixture_launch(&script), &[], &root, true)
+            .await
+            .unwrap();
+    assert_eq!(
+        missing
+            .open(Some("missing"), None, None)
+            .await
+            .unwrap()
+            .resume_diagnostic,
+        Some("runtime_acp_session_missing")
+    );
+    missing.stop().await.unwrap();
+
     let mut auth_driver =
         GenericAcpClientDriver::connect(manifest, &fixture_launch(&script), &[], &root, true)
             .await
@@ -678,4 +692,72 @@ for raw in sys.stdin:
         .unwrap_err();
     assert_eq!(err, "runtime_acp_auth_required");
     auth_driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn cold_load_uses_session_budget_and_only_response_timeout_allows_replacement() {
+    assert_eq!(SESSION_BUDGET.as_millis(), 15_000);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("exercise-recovery"), "slow").unwrap();
+    let mut driver = connect(root).await;
+    driver.session_budget = Duration::from_millis(300);
+    driver.open(Some("ses-fixture"), None, None).await.unwrap();
+    driver.stop().await.unwrap();
+    assert!(
+        !fs::read_to_string(root.join("recovery.log"))
+            .unwrap()
+            .contains("session/new")
+    );
+    fs::write(root.join("exercise-recovery"), "double").unwrap();
+    for (session, method) in [(Some("ses-fixture"), "session/load"), (None, "session/new")] {
+        let mut driver = connect(root).await;
+        driver.session_budget = Duration::from_millis(70);
+        assert_eq!(
+            driver.open(session, None, None).await.unwrap_err(),
+            "runtime_protocol_timeout"
+        );
+        let error = driver.timeout().unwrap();
+        assert_eq!(error.method, method);
+        assert_eq!(error.budget_ms, 70);
+        assert!(error.elapsed_ms >= 70);
+        assert_eq!(error.is_resume_response(), session.is_some());
+        for (method, phase) in [
+            ("initialize", "response"),
+            ("session/prompt", "write"),
+            ("session/load", "write"),
+        ] {
+            assert!(
+                !AcpTimeout {
+                    method,
+                    phase,
+                    ..error
+                }
+                .is_resume_response()
+            );
+        }
+        driver.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn opaque_model_ids_are_sent_unchanged_only_on_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("exercise-recovery"), "models").unwrap();
+    let mut driver = connect(root).await;
+    driver.open(None, Some("default[]"), None).await.unwrap();
+    assert!(!root.join("model-wire").exists());
+    let variant = "variant[context=256k,reasoning_effort=high,fast=true]";
+    for model in [variant, "default[]", "default[]"] {
+        driver
+            .open(Some("ses-fixture"), Some(model), None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("model-wire")).unwrap(),
+        format!("{variant}\ndefault[]\n")
+    );
+    driver.stop().await.unwrap();
 }

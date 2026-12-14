@@ -184,7 +184,21 @@ impl RuntimePool {
         ttl: Duration,
         connect: impl AsyncFnOnce() -> Result<Process, E>,
     ) -> Result<Lease, E> {
-        let hit = {
+        self.acquire_with_reuse(key, revision, ttl, true, connect)
+            .await
+    }
+
+    pub(super) async fn acquire_with_reuse<E>(
+        &self,
+        key: LaunchKey,
+        revision: u64,
+        ttl: Duration,
+        reuse: bool,
+        connect: impl AsyncFnOnce() -> Result<Process, E>,
+    ) -> Result<Lease, E> {
+        let hit = if !reuse {
+            None
+        } else {
             let mut state = self.0.state();
             let now = Instant::now();
             let id = state.slots.iter().find_map(|(id, slot)| {
