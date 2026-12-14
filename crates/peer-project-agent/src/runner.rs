@@ -327,6 +327,8 @@ pub struct ProjectAgentRunner {
     activity_listener: Mutex<Option<ActivityListener>>,
     page_changed_listener: Mutex<Option<crate::pages::tools::PageChangedListener>>,
     wake_timeout: Mutex<std::time::Duration>,
+    acp_turn_timeout: Mutex<Option<std::time::Duration>>,
+    acp_idle_timeout: Mutex<Option<std::time::Duration>>,
     routine_hooks: Mutex<crate::routines::RoutineToolHooks>,
     direct_permission_factory: Mutex<Option<DirectPermissionFactory>>,
 }
@@ -378,6 +380,8 @@ impl ProjectAgentRunner {
             page_changed_listener: Mutex::new(None),
             direct_permission_factory: Mutex::new(None),
             wake_timeout: Mutex::new(peer_runtime::background_deadline::UNATTENDED_TIMEOUT),
+            acp_turn_timeout: Mutex::new(None),
+            acp_idle_timeout: Mutex::new(None),
             routine_hooks: Mutex::default(),
         }
     }
@@ -385,6 +389,21 @@ impl ProjectAgentRunner {
     pub fn set_wake_timeout(&self, timeout: std::time::Duration) {
         if let Ok(mut value) = self.wake_timeout.lock() {
             *value = timeout;
+        }
+    }
+
+    /// Override ACP wall-clock turn timeout and idle-without-event timeout
+    /// (primarily for deterministic fast tests).
+    pub fn set_acp_turn_timeouts(
+        &self,
+        turn_timeout: Option<std::time::Duration>,
+        idle_timeout: Option<std::time::Duration>,
+    ) {
+        if let Ok(mut value) = self.acp_turn_timeout.lock() {
+            *value = turn_timeout;
+        }
+        if let Ok(mut value) = self.acp_idle_timeout.lock() {
+            *value = idle_timeout;
         }
     }
 
@@ -473,9 +492,21 @@ impl ProjectAgentRunner {
 
     #[cfg(feature = "test-fixtures")]
     pub fn seed_activity_for_test(&self, activity: ProjectAgentActivity) {
-        self.init_activity(activity);
+        self.init_activity_with_priority(activity, true);
     }
 
+    pub fn activity_for_turn(
+        &self,
+        workspace_id: &str,
+        turn_id: &str,
+    ) -> Option<ProjectAgentActivity> {
+        let activities = self.activities.lock().ok()?;
+        activities
+            .by_conversation
+            .values()
+            .find(|row| row.workspace_id == workspace_id && row.turn_id == turn_id)
+            .cloned()
+    }
     pub fn select_activity(&self, workspace: &str, turn: &str) {
         if let Ok(mut activities) = self.activities.lock()
             && let Some(conversation) = activities
@@ -548,20 +579,37 @@ impl ProjectAgentRunner {
         }
     }
 
+    #[cfg(test)]
     fn init_activity(&self, activity: ProjectAgentActivity) {
+        self.init_activity_with_priority(activity, true);
+    }
+
+    fn init_activity_with_priority(&self, activity: ProjectAgentActivity, prefer_latest: bool) {
         let status = Self::status_for_phase(&activity.phase).to_owned();
         let ws = activity.workspace_id.clone();
+        let mut update_workspace_status = true;
         if let Ok(mut guard) = self.activities.lock() {
             let conversation = activity.conversation_id.clone();
             guard
                 .by_conversation
                 .retain(|(workspace, _), row| workspace != &ws || row.finished_at.is_none());
-            guard.latest.insert(ws.clone(), conversation.clone());
+            let keep_existing_latest = !prefer_latest
+                && guard
+                    .latest
+                    .get(&ws)
+                    .filter(|existing| existing.as_str() != conversation.as_str())
+                    .and_then(|existing| guard.by_conversation.get(&(ws.clone(), existing.clone())))
+                    .is_some_and(|row| row.finished_at.is_none());
+            if keep_existing_latest {
+                update_workspace_status = false;
+            } else {
+                guard.latest.insert(ws.clone(), conversation.clone());
+            }
             guard
                 .by_conversation
                 .insert((ws.clone(), conversation), activity.clone());
         }
-        if let Ok(mut guard) = self.statuses.lock() {
+        if update_workspace_status && let Ok(mut guard) = self.statuses.lock() {
             guard.insert(ws, status.clone());
         }
         let listener = self.activity_listener.lock().ok().and_then(|g| g.clone());
@@ -571,20 +619,33 @@ impl ProjectAgentRunner {
     }
 
     fn update_activity(&self, workspace_id: &str, update: impl FnOnce(&mut ProjectAgentActivity)) {
-        let updated = if let Ok(mut guard) = self.activities.lock()
+        let (updated, primary_status) = if let Ok(mut guard) = self.activities.lock()
             && let Some(key) = guard.key(workspace_id)
             && let Some(act) = guard.by_conversation.get_mut(&key)
         {
             act.revision += 1;
             update(act);
-            Some(act.clone())
+            let act = act.clone();
+            let primary_status = guard
+                .latest
+                .get(workspace_id)
+                .filter(|latest| latest.as_str() != act.conversation_id.as_str())
+                .and_then(|latest| {
+                    guard
+                        .by_conversation
+                        .get(&(workspace_id.to_owned(), latest.clone()))
+                })
+                .filter(|row| row.finished_at.is_none())
+                .map(|row| Self::status_for_phase(&row.phase).to_owned());
+            (Some(act), primary_status)
         } else {
-            None
+            (None, None)
         };
         if let Some(act) = updated {
             let status = Self::status_for_phase(&act.phase).to_owned();
+            let ws_status = primary_status.unwrap_or_else(|| status.clone());
             if let Ok(mut guard) = self.statuses.lock() {
-                guard.insert(workspace_id.to_owned(), status.clone());
+                guard.insert(workspace_id.to_owned(), ws_status);
             }
             let listener = self.activity_listener.lock().ok().and_then(|g| g.clone());
             if let Some(cb) = listener {
@@ -617,27 +678,46 @@ impl ProjectAgentRunner {
     }
 
     fn set_status_only(&self, workspace_id: &str, status: &str) {
+        if status == "idle"
+            && let Ok(activities) = self.activities.lock()
+            && activities
+                .by_conversation
+                .values()
+                .any(|row| row.workspace_id == workspace_id && row.finished_at.is_none())
+        {
+            return;
+        }
         if let Ok(mut guard) = self.statuses.lock() {
             guard.insert(workspace_id.to_owned(), status.to_owned());
         }
     }
 
     fn dispose_activity(&self, workspace_id: &str) {
-        let disposed = if let Ok(mut guard) = self.activities.lock()
-            && let Some(key) = guard.key(workspace_id)
-            && let Some(mut act) = guard.by_conversation.remove(&key)
-        {
-            act.revision += 1;
-            act.phase = "disposed".to_owned();
-            act.reply_text.clear();
-            act.segments.clear();
-            act.model_spans.clear();
-            act.finished_at = Some(now_iso());
-            Some(act)
+        let (disposed, has_other_active) = if let Ok(mut guard) = self.activities.lock() {
+            let disposed = if let Some(key) = guard.key(workspace_id)
+                && let Some(mut act) = guard.by_conversation.remove(&key)
+            {
+                act.revision += 1;
+                act.phase = "disposed".to_owned();
+                act.reply_text.clear();
+                act.segments.clear();
+                act.model_spans.clear();
+                act.finished_at = Some(now_iso());
+                Some(act)
+            } else {
+                None
+            };
+            let has_other_active = guard
+                .by_conversation
+                .values()
+                .any(|row| row.workspace_id == workspace_id && row.finished_at.is_none());
+            (disposed, has_other_active)
         } else {
-            None
+            (None, false)
         };
-        self.set_status_only(workspace_id, "idle");
+        if !has_other_active {
+            self.set_status_only(workspace_id, "idle");
+        }
         if let Some(act) = disposed {
             let listener = self.activity_listener.lock().ok().and_then(|g| g.clone());
             if let Some(cb) = listener {
@@ -2937,21 +3017,28 @@ impl ProjectAgentRunner {
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
         use peer_protocol::runtime_harness::RuntimeKind;
-        match selection.binding.kind {
-            RuntimeKind::Codex => {
-                return self
-                    .run_codex_turn(opts, selection, &admission, cancel)
-                    .await;
-            }
-            RuntimeKind::ClaudeCode => {
-                return self
-                    .run_claude_turn(opts, selection, &admission, cancel)
-                    .await;
-            }
-            RuntimeKind::Acp => {
-                return self.run_acp_turn(opts, selection, &admission, cancel).await;
-            }
-            RuntimeKind::Peer => {}
+        if matches!(
+            selection.binding.kind,
+            RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+        ) {
+            return TURN_CONVERSATION
+                .scope(opts.conversation_id.to_owned(), async {
+                    match selection.binding.kind {
+                        RuntimeKind::Codex => {
+                            self.run_codex_turn(opts, selection, &admission, cancel)
+                                .await
+                        }
+                        RuntimeKind::ClaudeCode => {
+                            self.run_claude_turn(opts, selection, &admission, cancel)
+                                .await
+                        }
+                        RuntimeKind::Acp => {
+                            self.run_acp_turn(opts, selection, &admission, cancel).await
+                        }
+                        RuntimeKind::Peer => unreachable!(),
+                    }
+                })
+                .await;
         }
         let model = model.ok_or_else(|| ProjectError::code("MODEL_UNAVAILABLE"))?;
         self.run_turn_with_verifier(opts, model, verifier, admission, cancel)
@@ -3571,28 +3658,36 @@ impl ProjectAgentRunner {
             Vec::new()
         };
 
-        let visible_activity = opts.kind == "user" || !unanswered_wake_anchors.is_empty();
+        let visible_activity = opts.kind == "user"
+            || !unanswered_wake_anchors.is_empty()
+            || opts
+                .wake_events
+                .iter()
+                .any(crate::matter::is_candidate_review_wake);
         if visible_activity {
             let activity_reply_to = if opts.kind == "user" {
                 current_input_anchors.clone()
             } else {
                 unanswered_wake_anchors.clone()
             };
-            self.init_activity(ProjectAgentActivity {
-                workspace_id: opts.workspace_id.to_owned(),
-                conversation_id: opts.conversation_id.to_owned(),
-                turn_id: turn_id.clone(),
-                work_id: Some(work_id.clone()),
-                revision: 1,
-                started_at: now_str.clone(),
-                prior_work_trace: prior_work_trace.clone(),
-                finished_at: None,
-                reply_to: activity_reply_to,
-                phase: "thinking".into(),
-                reply_text: String::new(),
-                segments: Vec::new(),
-                model_spans: Vec::new(),
-            });
+            self.init_activity_with_priority(
+                ProjectAgentActivity {
+                    workspace_id: opts.workspace_id.to_owned(),
+                    conversation_id: opts.conversation_id.to_owned(),
+                    turn_id: turn_id.clone(),
+                    work_id: Some(work_id.clone()),
+                    revision: 1,
+                    started_at: now_str.clone(),
+                    prior_work_trace: prior_work_trace.clone(),
+                    finished_at: None,
+                    reply_to: activity_reply_to,
+                    phase: "thinking".into(),
+                    reply_text: String::new(),
+                    segments: Vec::new(),
+                    model_spans: Vec::new(),
+                },
+                opts.kind != "wake",
+            );
         } else {
             self.dispose_activity(opts.workspace_id);
             self.set_status_only(opts.workspace_id, "thinking");

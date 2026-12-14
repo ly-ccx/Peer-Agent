@@ -232,12 +232,29 @@ impl ProjectAgentRunner {
                 .filter(|event| event["matterOutboxId"].is_number())
                 .filter_map(|event| event["eventId"].as_str().map(str::to_owned))
                 .collect();
-            let wake_hash = crate::sha256_json(&json!([
-                "wake",
-                opts.conversation_id,
-                &wake_event_ids,
-                retry
-            ]));
+            let matter_retry_attempt = opts
+                .wake_events
+                .iter()
+                .filter(|event| event["matterOutboxId"].is_number())
+                .filter_map(|event| event["payload"]["wakeRetry"]["attempts"].as_u64())
+                .max()
+                .filter(|attempts| *attempts > 0);
+            let wake_hash = if let Some(attempt) = matter_retry_attempt.filter(|_| retry.is_none())
+            {
+                crate::sha256_json(&json!([
+                    "wake",
+                    opts.conversation_id,
+                    &wake_event_ids,
+                    format!("matter-wake-retry-{attempt}")
+                ]))
+            } else {
+                crate::sha256_json(&json!([
+                    "wake",
+                    opts.conversation_id,
+                    &wake_event_ids,
+                    retry
+                ]))
+            };
             let turn_id = format!("turn-{wake_hash}");
             let intake_digest = crate::sha256_json(&json!({
                 "kind": "wake",
@@ -592,21 +609,24 @@ impl ProjectAgentRunner {
         }
         let reply_id = format!("{turn_id}-reply");
         let mut content = TurnContent::default();
-        self.init_activity(ProjectAgentActivity {
-            workspace_id: opts.workspace_id.into(),
-            conversation_id: opts.conversation_id.into(),
-            turn_id: turn_id.clone(),
-            work_id: None,
-            revision: 1,
-            started_at: now_iso(),
-            prior_work_trace: None,
-            finished_at: None,
-            reply_to: prepared_input.reply_to.clone(),
-            phase: "thinking".into(),
-            reply_text: String::new(),
-            segments: Vec::new(),
-            model_spans: Vec::new(),
-        });
+        self.init_activity_with_priority(
+            ProjectAgentActivity {
+                workspace_id: opts.workspace_id.into(),
+                conversation_id: opts.conversation_id.into(),
+                turn_id: turn_id.clone(),
+                work_id: None,
+                revision: 1,
+                started_at: now_iso(),
+                prior_work_trace: None,
+                finished_at: None,
+                reply_to: prepared_input.reply_to.clone(),
+                phase: "thinking".into(),
+                reply_text: String::new(),
+                segments: Vec::new(),
+                model_spans: Vec::new(),
+            },
+            !prepared_input.is_wake,
+        );
         let mut activity_guard = ExternalActivityGuard::new(self, opts.workspace_id, cancel);
 
         // Bind recovery and thread resume to the executable and account
@@ -1196,7 +1216,7 @@ pub(super) fn classify_acp_interruption(
     content: &TurnContent,
     reply_empty: bool,
 ) -> ProjectError {
-    if error.code == "CANCELLED" || acp_engine_down(error.code) {
+    if matches!(error.code, "CANCELLED" | "runtime_turn_timeout") || acp_engine_down(error.code) {
         return error;
     }
     let connected = content.engine_progress || error.code == "empty_model_response";

@@ -445,6 +445,52 @@ impl MatterService {
         })
     }
 
+    pub(crate) fn has_non_candidate_review_work_at(&self, scope: &str, now_ms: i64) -> bool {
+        let at = now_ms.to_string();
+        if self
+            .read(scope, |read| match read {
+                Some(read) => Ok(!read.waiting_for("timer", &at)?.is_empty()
+                    || read.has_unclassified_candidate_review()?),
+                None => Ok(false),
+            })
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.outbox(scope).is_ok_and(|intents| {
+            intents.iter().any(|intent| {
+                if intent.kind == "wake_matter_thread" {
+                    wake_intent_is_due(intent, now_ms) && !intent_is_candidate_review_wake(intent)
+                } else {
+                    intent.state == "pending" && intent.kind != "memory_delivery_candidate"
+                        || intent.kind == "dispatch_run"
+                            && matches!(intent.state.as_str(), "dispatched" | "unknown")
+                            && self
+                                .rejected_initial_dispatch(scope, intent)
+                                .unwrap_or(false)
+                }
+            })
+        })
+    }
+
+    pub(crate) fn due_candidate_review_matter_ids(
+        &self,
+        scope: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>> {
+        let mut seen = HashSet::new();
+        let mut matters = Vec::new();
+        for intent in self.outbox(scope)? {
+            if intent_is_candidate_review_wake(&intent)
+                && wake_intent_is_due(&intent, now_ms)
+                && seen.insert(intent.matter_id.clone())
+            {
+                matters.push(intent.matter_id);
+            }
+        }
+        Ok(matters)
+    }
+
     pub(crate) fn reclaim_expired_runs(
         &self,
         supervisor: &SessionSupervisor,
@@ -1376,7 +1422,13 @@ impl MatterService {
     }
 }
 
-fn is_candidate_review_wake(event: &Value) -> bool {
+fn intent_is_candidate_review_wake(intent: &OutboxIntent) -> bool {
+    intent.kind == "wake_matter_thread"
+        && intent.payload["status"] == "result_ready"
+        && intent.payload["resultRevision"].is_string()
+}
+
+pub(crate) fn is_candidate_review_wake(event: &Value) -> bool {
     event["matterOutboxId"].is_number()
         && event["payload"]["status"] == "result_ready"
         && event["payload"]["resultRevision"].is_string()

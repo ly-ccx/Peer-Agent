@@ -22,6 +22,7 @@ use crate::{
 use peer_project_agent::{
     BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
     NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
+    host::CandidateReviewPermit,
     input_delivery::{InputDeliveryBlocker, InputDeliveryStage, account_admission_code},
     is_valid_workspace_id, needs_recovery_attention, now_iso,
     supervisor::frozen_worker_selection,
@@ -52,7 +53,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 
 const MODEL_PREPARATION_TIMEOUT: Duration = Duration::from_secs(20);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -298,6 +299,81 @@ impl Drop for ActiveTurnGuard<'_> {
     }
 }
 
+struct CandidateReviewGuard {
+    runtime: Arc<ProjectHostRuntime>,
+    workspace_id: String,
+    matter_id: String,
+    permit: Option<CandidateReviewPermit>,
+    was_preempted: bool,
+    was_cancelled: bool,
+    notify: Arc<Notify>,
+    dispatch_next_on_drop: bool,
+}
+
+impl CandidateReviewGuard {
+    fn new(
+        runtime: Arc<ProjectHostRuntime>,
+        workspace_id: String,
+        permit: CandidateReviewPermit,
+        notify: Arc<Notify>,
+    ) -> Self {
+        let matter_id = permit.matter_id().to_owned();
+        Self {
+            runtime,
+            workspace_id,
+            matter_id,
+            permit: Some(permit),
+            was_preempted: false,
+            was_cancelled: false,
+            notify,
+            dispatch_next_on_drop: false,
+        }
+    }
+
+    fn permit(&self) -> &CandidateReviewPermit {
+        self.permit
+            .as_ref()
+            .expect("candidate review permit held while active")
+    }
+
+    fn release_permit(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.was_preempted = permit.was_preempted();
+            self.was_cancelled = permit.cancel_token().is_cancelled();
+            // Drop the permit before notifying waiters or waking the workspace so
+            // active_candidate_reviews no longer blocks the preempting user input.
+            drop(permit);
+        }
+    }
+
+    fn set_dispatch_next(&mut self, dispatch: bool) {
+        self.dispatch_next_on_drop = dispatch;
+    }
+}
+
+impl Drop for CandidateReviewGuard {
+    fn drop(&mut self) {
+        self.release_permit();
+        self.notify.notify_waiters();
+        if self.runtime.is_enabled()
+            && self.runtime.host.holds_lease(&self.workspace_id)
+            && !self.runtime.host.takeover_requested(&self.workspace_id)
+        {
+            let should_wake = self.was_preempted
+                || self
+                    .runtime
+                    .host
+                    .has_pending_input_for_matter(&self.workspace_id, &self.matter_id);
+            if should_wake {
+                self.runtime.wake_workspace(&self.workspace_id);
+            }
+            if self.dispatch_next_on_drop && !self.was_cancelled {
+                self.runtime.dispatch_candidate_reviews(&self.workspace_id);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum OrphanSignal {
     Restore(String),
@@ -322,6 +398,7 @@ pub struct ProjectHostRuntime {
     parked_turns: ParkedTurns,
     active_workers: Mutex<HashMap<String, ActiveWorkerEntry>>,
     active_maintenance: Mutex<HashMap<String, CancellationToken>>,
+    candidate_reviews_changed: Arc<Notify>,
     live_approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
     recovery_status: Mutex<HashMap<String, Value>>,
     input_delivery_blockers: Mutex<HashMap<String, InputDeliveryBlocker>>,
@@ -339,6 +416,8 @@ pub struct ProjectHostRuntime {
     interaction_models: Mutex<Option<peer_store::InteractionModelSubscription>>,
     #[cfg(test)]
     model_publish_notices: AtomicUsize,
+    #[cfg(test)]
+    single_tick_count: AtomicUsize,
 }
 
 impl ProjectHostRuntime {
@@ -407,6 +486,7 @@ impl ProjectHostRuntime {
             parked_turns: ParkedTurns::default(),
             active_workers: Mutex::new(HashMap::new()),
             active_maintenance: Mutex::new(HashMap::new()),
+            candidate_reviews_changed: Arc::new(Notify::new()),
             live_approvals,
             recovery_status: Mutex::new(HashMap::new()),
             input_delivery_blockers: Mutex::new(HashMap::new()),
@@ -425,6 +505,8 @@ impl ProjectHostRuntime {
             interaction_models: Mutex::new(None),
             #[cfg(test)]
             model_publish_notices: AtomicUsize::new(0),
+            #[cfg(test)]
+            single_tick_count: AtomicUsize::new(0),
         })
     }
 
@@ -1015,6 +1097,8 @@ impl ProjectHostRuntime {
                 .unwrap_or_else(|| self.peer.shutdown_child_token());
             if self.ensure_workspace_ready(&ws_id, &cancel).await {
                 changed_ws.push(ws_id.clone());
+                self.host.settle_worker_matter(&ws_id);
+                self.dispatch_candidate_reviews(&ws_id);
                 if self.has_pending_wake(&ws_id) {
                     self.wake_workspace(&ws_id);
                 }
@@ -1125,6 +1209,8 @@ impl ProjectHostRuntime {
                 }
                 match self.host.ensure_lease(&ws_id) {
                     Ok(LeaseStatus::Acquired { .. }) => {
+                        self.host.settle_worker_matter(&ws_id);
+                        self.dispatch_candidate_reviews(&ws_id);
                         if self.has_pending_wake(&ws_id) {
                             self.wake_workspace_from_heartbeat(&ws_id);
                         }
@@ -1140,6 +1226,8 @@ impl ProjectHostRuntime {
                 }
             } else if self.ensure_workspace_ready(&ws_id, &cancel).await {
                 self.emit_changed(vec![ws_id.clone()]);
+                self.host.settle_worker_matter(&ws_id);
+                self.dispatch_candidate_reviews(&ws_id);
                 if self.has_pending_wake(&ws_id) {
                     self.wake_workspace_from_heartbeat(&ws_id);
                 }
@@ -1227,6 +1315,8 @@ impl ProjectHostRuntime {
             return;
         }
         self.host.preempt_active_wake(workspace_id);
+        self.host
+            .preempt_candidate_reviews_for_pending_inputs(workspace_id);
         self.wake_workspace(workspace_id);
     }
 
@@ -1320,6 +1410,8 @@ impl ProjectHostRuntime {
         }
         if self.host.inputs().has_pending(workspace_id) {
             self.host.preempt_active_wake(workspace_id);
+            self.host
+                .preempt_candidate_reviews_for_pending_inputs(workspace_id);
         }
         let Some(wake) = self.claim_wake(workspace_id) else {
             return;
@@ -1373,17 +1465,37 @@ impl ProjectHostRuntime {
         loop_cancel: &CancellationToken,
         wake_generation: Option<u64>,
     ) {
+        #[cfg(test)]
+        self.single_tick_count.fetch_add(1, Ordering::SeqCst);
+        if !loop_cancel.is_cancelled() && self.is_enabled() && self.is_workspace_ready(workspace_id)
+        {
+            self.dispatch_candidate_reviews(workspace_id);
+        }
+        let should_dispatch_reviews = self
+            .run_single_tick_locked(workspace_id, loop_cancel, wake_generation)
+            .await;
+        if should_dispatch_reviews && !loop_cancel.is_cancelled() && self.is_enabled() {
+            self.dispatch_candidate_reviews(workspace_id);
+        }
+    }
+
+    async fn run_single_tick_locked(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        loop_cancel: &CancellationToken,
+        wake_generation: Option<u64>,
+    ) -> bool {
         let Some(profile) = self
             .host
             .profiles()
             .read(workspace_id)
             .filter(BotProfile::is_active)
         else {
-            return;
+            return false;
         };
         let conv_id = profile.agent_conversation_id;
         if loop_cancel.is_cancelled() || !self.is_enabled() {
-            return;
+            return false;
         }
 
         let lock = self.workspace_lock(workspace_id);
@@ -1399,7 +1511,7 @@ impl ProjectHostRuntime {
         ));
 
         if !self.is_enabled() || loop_cancel.is_cancelled() {
-            return;
+            return false;
         }
         // A wake queued while the current turn was running can outlive its failure.
         if self.is_paused_after_failure(workspace_id) {
@@ -1411,16 +1523,18 @@ impl ProjectHostRuntime {
             {
                 self.emit_changed(vec![workspace_id.to_owned()]);
             }
-            return;
+            return false;
         }
         if !self.ensure_workspace_ready(workspace_id, loop_cancel).await {
             self.emit_changed(vec![workspace_id.to_owned()]);
-            return;
+            return false;
         }
         // Reconcile durable Matter receipts before provider admission. A
         // recovered reply can produce its card even with no model available.
+        // Candidate review wakes are dispatched off `workspace_lock` once this
+        // locked foreground tick returns.
         self.host.settle_worker_matter(workspace_id);
-        if !self.host.has_pending_work(workspace_id)
+        if !self.host.has_pending_foreground_work(workspace_id)
             && !self
                 .host
                 .supervisor()
@@ -1428,7 +1542,7 @@ impl ProjectHostRuntime {
                 .iter()
                 .any(|s| s.status == "queued")
         {
-            return;
+            return true;
         }
 
         let mut prepared = match self.host.prepare_input_delivery(workspace_id) {
@@ -1452,7 +1566,7 @@ impl ProjectHostRuntime {
                     _ => InputDeliveryStage::Consume,
                 };
                 self.block_delivery(workspace_id, stage, error.code);
-                return;
+                return true;
             }
         };
 
@@ -1476,7 +1590,7 @@ impl ProjectHostRuntime {
         self.presence.invalidate([workspace_id.to_owned()]);
         let model_result = tokio::select! {
             biased;
-            _ = turn_cancel.cancelled() => return,
+            _ = turn_cancel.cancelled() => return !loop_cancel.is_cancelled(),
             result = tokio::time::timeout(
                 MODEL_PREPARATION_TIMEOUT,
                 self.prepare_direct_model(workspace_id,conv_id.as_deref(),prepared.as_ref(),&turn_cancel),
@@ -1526,14 +1640,14 @@ impl ProjectHostRuntime {
                     }
                     self.emit_changed(vec![workspace_id.to_owned()]);
                 }
-                return;
+                return true;
             }
         };
 
         let (worker_sel, verifier_model) = if let Some(bot_model) = bot_model.as_ref() {
             tokio::select! {
                 biased;
-                _ = turn_cancel.cancelled() => return,
+                _ = turn_cancel.cancelled() => return !loop_cancel.is_cancelled(),
                 result = tokio::time::timeout(MODEL_PREPARATION_TIMEOUT, async {
                     let worker = self.worker_selection_json(workspace_id, &turn_cancel).await;
                     let profile = self.host.profiles().read(workspace_id);
@@ -1549,7 +1663,7 @@ impl ProjectHostRuntime {
                         turn_cancel.cancel();
                         self.block_delivery(workspace_id, InputDeliveryStage::Model, "MODEL_PREPARATION_TIMEOUT");
                         self.pause_after_failure(workspace_id);
-                        return;
+                        return true;
                     }
                 },
             }
@@ -1564,13 +1678,16 @@ impl ProjectHostRuntime {
             let tick_res = FOREGROUND_SLICE
                 .scope(
                     Arc::clone(&slice),
-                    Box::pin(self.host.tick_foreground_after_delivery(
-                        workspace_id,
-                        (bot_model.as_ref(), verifier_model.as_ref()),
-                        worker_sel.clone(),
-                        &turn_cancel,
-                        prepared.take(),
-                    )),
+                    Box::pin(
+                        self.host
+                            .tick_foreground_after_delivery_without_candidate_reviews(
+                                workspace_id,
+                                (bot_model.as_ref(), verifier_model.as_ref()),
+                                worker_sel.clone(),
+                                &turn_cancel,
+                                prepared.take(),
+                            ),
+                    ),
                 )
                 .await;
             let resume = tick_res.as_ref().is_ok_and(|report| {
@@ -1604,6 +1721,7 @@ impl ProjectHostRuntime {
                 break;
             }
         }
+        true
     }
 
     fn pause_after_failure(&self, workspace_id: &str) {
@@ -1763,6 +1881,181 @@ impl ProjectHostRuntime {
         }
     }
 
+    /// Dispatch up to `MAX_CONCURRENT_CANDIDATE_REVIEWS` independent read-only Matter
+    /// candidate review wakes for `workspace_id` off the serialized workspace lock so
+    /// multiple Matters review concurrently without blocking main-chat user inputs.
+    pub fn dispatch_candidate_reviews(self: &Arc<Self>, workspace_id: &str) -> usize {
+        if !self.is_enabled()
+            || !is_valid_workspace_id(workspace_id)
+            || !self.host.holds_lease(workspace_id)
+            || self.host.takeover_requested(workspace_id)
+        {
+            return 0;
+        }
+        let parent_cancel = self
+            .loop_cancel
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| self.peer.shutdown_child_token());
+        let permits = self
+            .host
+            .claim_candidate_review_permits(workspace_id, &parent_cancel);
+        let mut spawned = 0;
+        for permit in permits {
+            let rt = Arc::clone(self);
+            let review_guard = CandidateReviewGuard::new(
+                Arc::clone(self),
+                workspace_id.to_owned(),
+                permit,
+                Arc::clone(&self.candidate_reviews_changed),
+            );
+            // Run on the persistent `peer-core-local-rt` LocalSet (same reactor as direct turns)
+            // so pooled ACP/Codex stdio handles remain bound to a live Tokio I/O driver while
+            // running concurrently off `workspace_lock`.
+            if self
+                .spawner
+                .spawn(move |guard| {
+                    tokio::task::spawn_local(async move {
+                        let _guard = guard;
+                        rt.run_candidate_review_task(review_guard).await;
+                    });
+                })
+                .is_ok()
+            {
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+
+    async fn prepare_candidate_review_model(
+        &self,
+        workspace_id: &str,
+        matter_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<NativeModel>, Option<NativeModel>, Value), RoleLoadFailure> {
+        use peer_protocol::runtime_harness::RuntimeKind;
+        let selected = self
+            .host
+            .resolve_conversation_runtime_selection(workspace_id, matter_id)
+            .map_err(|err| RoleLoadFailure::Model(err.code.to_owned()))?;
+        if matches!(
+            selected.binding.kind,
+            RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
+        ) {
+            return Ok((None, None, Value::Null));
+        }
+        if selected.binding.kind != RuntimeKind::Peer {
+            return Err(RoleLoadFailure::Runtime(
+                peer_runtime::harness::RuntimeDenied {
+                    code: "runtime_execution_driver_pending",
+                    role: peer_runtime::harness::HarnessRole::Direct,
+                    kind: selected.binding.kind,
+                    version: None,
+                    blockers: vec![],
+                },
+            ));
+        }
+        let (bot_model, _) = self
+            .prepare_role_model(
+                workspace_id,
+                "project_agent",
+                Some(&selected.binding),
+                true,
+                cancel,
+            )
+            .await?;
+        let worker_sel = self.worker_selection_json(workspace_id, cancel).await;
+        let profile = self.host.profiles().read(workspace_id);
+        let verifier = if has_role_model_config(
+            &self.data_home,
+            "verifier",
+            profile.as_ref().and_then(|p| p.model_policy.as_ref()),
+        ) {
+            self.load_model_for_role(workspace_id, "verifier", cancel)
+                .await
+                .ok()
+                .map(|(model, _)| model)
+        } else {
+            None
+        };
+        let verifier_model = Some(verifier.unwrap_or_else(|| bot_model.clone()));
+        Ok((Some(bot_model), verifier_model, worker_sel))
+    }
+
+    async fn run_candidate_review_task(self: &Arc<Self>, mut review_guard: CandidateReviewGuard) {
+        let workspace_id = review_guard.workspace_id.clone();
+        let matter_id = review_guard.matter_id.clone();
+        let review_cancel = review_guard.permit().cancel_token().clone();
+        let prepared = tokio::select! {
+            biased;
+            _ = review_cancel.cancelled() => {
+                review_guard.release_permit();
+                self.emit_changed(vec![workspace_id]);
+                return;
+            }
+            result = tokio::time::timeout(
+                MODEL_PREPARATION_TIMEOUT,
+                self.prepare_candidate_review_model(&workspace_id, &matter_id, &review_cancel),
+            ) => result,
+        };
+        let (bot_model, verifier_model, worker_sel) = match prepared {
+            Ok(Ok(models)) => models,
+            result => {
+                if !review_cancel.is_cancelled() {
+                    let code = match result {
+                        Err(_) => "MODEL_PREPARATION_TIMEOUT",
+                        Ok(Err(err)) => err.code(),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                    let _ =
+                        self.host
+                            .record_candidate_review_failure(&workspace_id, &matter_id, code);
+                    stderr_line(format_args!(
+                        "candidate review model prep failed for {workspace_id}/{matter_id}: {code}"
+                    ));
+                    review_guard.set_dispatch_next(true);
+                }
+                review_guard.release_permit();
+                self.emit_changed(vec![workspace_id]);
+                return;
+            }
+        };
+        let res = Box::pin(self.host.run_candidate_review_wake(
+            &workspace_id,
+            review_guard.permit(),
+            (bot_model.as_ref(), verifier_model.as_ref()),
+            worker_sel,
+        ))
+        .await;
+        review_guard.release_permit();
+        review_guard.set_dispatch_next(true);
+        if let Err(err) = &res {
+            stderr_line(format_args!(
+                "candidate review wake failed for {workspace_id}/{matter_id}: {}",
+                err.code
+            ));
+        }
+        if matches!(res, Ok(Some(_))) {
+            let _ = self
+                .orphan_changes
+                .send(OrphanSignal::TurnSettled(workspace_id.clone()));
+        }
+        if self.is_enabled()
+            && !review_cancel.is_cancelled()
+            && self.host.holds_lease(&workspace_id)
+            && let Ok(promoted) = self.host.supervisor().promote_queued(&workspace_id, true)
+        {
+            for sid in promoted.start {
+                self.spawn_worker_session(&workspace_id, &sid);
+            }
+        }
+        self.emit_conversation_changed(&workspace_id, Some(&matter_id));
+        self.emit_conversation_changed(&workspace_id, None);
+        self.emit_changed(vec![workspace_id]);
+    }
+
     pub fn spawn_worker_session(self: &Arc<Self>, workspace_id: &str, session_id: &str) {
         if !self.is_enabled() {
             return;
@@ -1807,6 +2100,7 @@ impl ProjectHostRuntime {
                 .await;
                 if joined.is_ok() && !cancel.is_cancelled() {
                     rt.host.settle_worker_matter(&ws);
+                    rt.dispatch_candidate_reviews(&ws);
                 }
                 if let Err(error) = joined {
                     stderr_line(format_args!("project worker task {sid} exited: {error}"));
@@ -2398,10 +2692,23 @@ impl ProjectHostRuntime {
         if self.parked_turns.cancel_turn(workspace_id, turn_id) {
             return json!({ "ok": true, "turnId": turn_id, "stopping": true });
         }
+        let matched_turn = self.host.runner().activity_for_turn(workspace_id, turn_id);
+        if let Some(active) = matched_turn.as_ref()
+            && active.finished_at.is_none()
+            && self
+                .host
+                .cancel_candidate_review(workspace_id, &active.conversation_id)
+        {
+            return json!({ "ok": true, "turnId": turn_id, "stopping": true });
+        }
         if let Ok(turns) = self.active_turns.lock()
             && let Some(entry) = turns.get(workspace_id)
-            && let Some(active) = self.host.runner().activity_for(workspace_id)
+            && let Some(active) =
+                matched_turn.or_else(|| self.host.runner().activity_for(workspace_id))
             && active.finished_at.is_none()
+            && !self
+                .host
+                .is_candidate_review_active(workspace_id, &active.conversation_id)
             && (active.turn_id == turn_id
                 || entry.yielded_activity.as_ref().is_some_and(|yielded| {
                     yielded.turn_id == turn_id && yielded.work_id == active.work_id
@@ -2465,6 +2772,7 @@ impl ProjectHostRuntime {
 
     pub async fn quiesce_workspace(&self, workspace_id: &str) {
         self.parked_turns.cancel_workspace(Some(workspace_id));
+        self.host.cancel_candidate_reviews(Some(workspace_id));
         if let Ok(turns) = self.active_turns.lock()
             && let Some(entry) = turns.get(workspace_id)
         {
@@ -2505,22 +2813,32 @@ impl ProjectHostRuntime {
     async fn wait_workspace_drained(&self, workspace_id: &str) {
         let lock = self.workspace_lock(workspace_id);
         loop {
+            let review_notified = self.candidate_reviews_changed.notified();
+            tokio::pin!(review_notified);
+            review_notified.as_mut().enable();
             let guard = lock.lock().await;
-            if !self.parked_turns.contains(workspace_id) {
+            let has_parked = self.parked_turns.contains(workspace_id);
+            let has_reviews = self.host.active_candidate_review_count(workspace_id) > 0;
+            if !has_parked && !has_reviews {
                 return;
             }
             drop(guard);
-            self.parked_turns.wait_for_resume(workspace_id).await;
+            if has_parked {
+                self.parked_turns.wait_for_resume(workspace_id).await;
+            } else {
+                review_notified.await;
+            }
         }
     }
 
     async fn disable_and_drain(&self) {
         self.begin_shutdown();
-        let workspaces: Vec<String> = self
+        let mut workspaces: HashSet<String> = self
             .workspace_locks
             .lock()
             .map(|g| g.keys().cloned().collect())
             .unwrap_or_default();
+        workspaces.extend(self.host.active_candidate_review_workspaces());
         for workspace in workspaces {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -2533,6 +2851,7 @@ impl ProjectHostRuntime {
 
     pub fn begin_shutdown(&self) {
         self.parked_turns.cancel_workspace(None);
+        self.host.cancel_candidate_reviews(None);
         {
             let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
             self.enabled.store(false, Ordering::SeqCst);

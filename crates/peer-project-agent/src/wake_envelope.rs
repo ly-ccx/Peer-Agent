@@ -429,6 +429,16 @@ fn build_with_reports(
     }
 }
 
+fn candidate_verification_passed(candidate: &serde_json::Map<String, Value>) -> bool {
+    [
+        "independentVerification",
+        "verification",
+        "independentVerifier",
+    ]
+    .into_iter()
+    .any(|key| candidate.get(key).and_then(Value::as_str) == Some("passed"))
+}
+
 pub(crate) fn candidate_review_guidance<'a>(
     events: impl IntoIterator<Item = &'a Value>,
 ) -> Option<String> {
@@ -440,8 +450,21 @@ pub(crate) fn candidate_review_guidance<'a>(
     if candidates.is_empty() {
         return None;
     }
+    let all_passed = candidates
+        .iter()
+        .all(|candidate| candidate_verification_passed(candidate));
+    let any_passed = candidates
+        .iter()
+        .any(|candidate| candidate_verification_passed(candidate));
+    let verification_guidance = if all_passed {
+        "Host independent verification already passed (`passed`). Focus your review on checking the `report.md` evidence chain, Git diff correctness, and `spec.md` completion criteria; unless you spot a suspicious gap, do not re-run the already-passed full test or check suites from scratch."
+    } else if any_passed {
+        "For candidates whose host independent verification already passed (`passed`), focus on checking the `report.md` evidence chain, Git diff correctness, and `spec.md` completion criteria without re-running already-passed full test suites unless you spot a suspicious gap; for candidates without passed host verification, perform full verification against `spec.md` and the recorded evidence."
+    } else {
+        "Host independent verification has not passed. Perform full verification of `report.md`, the Git diff, candidate evidence, and `spec.md` completion criteria (running checks where evidence is missing or unverified)."
+    };
     Some(format!(
-        "\nHost candidate review facts: {}\nRead the recorded report and candidate evidence. In this wake, record a structured disposition: call matter_resolve(outcome=done) if the criteria are supported and no user decision is required; request a revision with matter_post(kind=revision_request) or matter_handoff_run for missing or failed evidence; call matter_post(kind=needs_you) with a question, options and recommendation if you need a user decision. An ordinary text question alone does not record a decision. Review approval does not authorize merging a branch.\n",
+        "\nHost candidate review facts: {}\n{verification_guidance}\nRead the recorded report and candidate evidence. In this wake, record a structured disposition: call matter_resolve(outcome=done) if the criteria are supported and no user decision is required; request a revision with matter_post(kind=revision_request) or matter_handoff_run for missing or failed evidence; call matter_post(kind=needs_you) with a question, options and recommendation if you need a user decision. An ordinary text question alone does not record a decision. Review approval does not authorize merging a branch.\n",
         json!(candidates),
     ))
 }
@@ -567,5 +590,96 @@ mod tests {
         }
         let message = build_with_reports(&events[..1], |_| Some(report.clone())).message;
         assert!(!message.contains("planProgress:"));
+    }
+
+    #[test]
+    fn candidate_review_guidance_streamlines_when_host_verification_passed() {
+        for field in [
+            "independentVerification",
+            "verification",
+            "independentVerifier",
+        ] {
+            let events = [json!({
+                "eventId": "matter-wake-1",
+                "kind": "session_ended",
+                "payload": {
+                    "status": "result_ready",
+                    "candidateReview": {
+                        "candidate": {"matterId": "m-1", "runId": "r-1"},
+                        field: "passed"
+                    }
+                }
+            })];
+            let guidance = candidate_review_guidance(&events)
+                .expect("candidate review guidance should be emitted");
+            assert!(
+                guidance.contains("Host independent verification already passed (`passed`)"),
+                "field {field}: {guidance}"
+            );
+            assert!(
+                guidance.contains("report.md")
+                    && guidance.contains("Git diff")
+                    && guidance.contains("spec.md")
+                    && guidance.contains("do not re-run the already-passed full test"),
+                "field {field}: {guidance}"
+            );
+            assert!(guidance.contains("matter_resolve(outcome=done)"));
+            assert!(guidance.contains("Review approval does not authorize merging a branch."));
+        }
+    }
+
+    #[test]
+    fn candidate_review_guidance_requires_full_review_when_host_verification_not_passed() {
+        for value in [json!("failed"), json!("not_required"), Value::Null] {
+            let events = [json!({
+                "eventId": "matter-wake-2",
+                "kind": "session_ended",
+                "payload": {
+                    "status": "result_ready",
+                    "candidateReview": {
+                        "candidate": {"matterId": "m-2", "runId": "r-2"},
+                        "independentVerification": value
+                    }
+                }
+            })];
+            let guidance = candidate_review_guidance(&events)
+                .expect("candidate review guidance should be emitted");
+            assert!(
+                guidance.contains("Host independent verification has not passed"),
+                "{guidance}"
+            );
+            assert!(guidance.contains("Perform full verification"), "{guidance}");
+            assert!(
+                !guidance.contains("do not re-run the already-passed full test"),
+                "{guidance}"
+            );
+        }
+
+        // Mixed batch: one passed and one unverified must still require full verification for unverified items.
+        let mixed = [
+            json!({
+                "eventId": "matter-wake-passed",
+                "payload": {
+                    "candidateReview": {
+                        "candidate": {"matterId": "m-a"},
+                        "independentVerification": "passed"
+                    }
+                }
+            }),
+            json!({
+                "eventId": "matter-wake-failed",
+                "payload": {
+                    "candidateReview": {
+                        "candidate": {"matterId": "m-b"},
+                        "independentVerification": "failed"
+                    }
+                }
+            }),
+        ];
+        let mixed_guidance = candidate_review_guidance(&mixed).unwrap();
+        assert!(mixed_guidance.contains("without re-running already-passed full test suites"));
+        assert!(mixed_guidance.contains(
+            "for candidates without passed host verification, perform full verification"
+        ));
     }
 }
