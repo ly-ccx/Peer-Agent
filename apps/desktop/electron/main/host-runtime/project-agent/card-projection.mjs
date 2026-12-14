@@ -246,6 +246,7 @@ function handoffCards(facts) {
         publishedRemote: row.handoff?.publishedRemote, publishedCommit: row.handoff?.publishedCommit,
         publishedBranch: row.handoff?.publishedBranch, compareUrl: row.handoff?.compareUrl,
         landedRef: row.handoff?.landedRef, worktreeCleaned: row.handoff?.worktreeCleaned, title: row.title, matterNumber: row.matterNumber, matterId: row.matterId, targetBranch,
+        taskBranch: row.handoff?.taskBranch ?? binding?.taskBranch ?? binding?.branch,
         targetTip: row.handoff?.targetTip ?? binding?.expectedTargetTip ?? binding?.targetTip, baseRef,
         baseCommit: row.handoff?.baseCommit ?? binding?.baseCommit, repoId: row.handoff?.repoId ?? binding?.repoId ?? binding?.repoKey,
         baseDiverged: Boolean(row.handoff?.baseDiverged || binding?.baseDiverged ||

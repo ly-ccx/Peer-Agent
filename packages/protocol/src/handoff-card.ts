@@ -38,6 +38,7 @@ export interface HandoffSnapshot {
   readonly repoId?: string;
   readonly targetBranch?: string;
   readonly targetTip?: string;
+  readonly taskBranch?: string;
   readonly baseRef?: string;
   readonly baseCommit?: string;
   readonly baseDiverged?: boolean;
@@ -70,26 +71,73 @@ export interface HandoffCardResult extends HandoffSnapshot {
   readonly replayed?: boolean;
 }
 
-export function handoffReason(reason?: string) {
-  switch (reason) {
+export type HandoffReasonCategory =
+  | 'mismatch'
+  | 'occupied'
+  | 'missing'
+  | 'landed'
+  | 'remoteMissing'
+  | 'pushFailed'
+  | 'unsaved'
+  | 'occupiedClean'
+  | 'dirty'
+  | 'conflict'
+  | 'changed'
+  | 'stale'
+  | 'matterClosed'
+  | 'reconciling'
+  | 'running'
+  | 'worktreeMismatch'
+  | 'cleanupFailed'
+  | 'leaseRequired'
+  | 'worktree'
+  | 'evidence'
+  | 'failed'
+  | 'ready'
+  | 'unknown';
+
+export function handoffReason(reason?: string): HandoffReasonCategory {
+  const normalized = typeof reason === 'string' ? reason.trim().toLowerCase() : '';
+  switch (normalized) {
     case 'target_branch_mismatch': return 'mismatch';
     case 'base_branch_checked_out_dirty': return 'occupied';
-    case 'base_branch_missing': return 'missing';
+    case 'base_branch_missing':
+    case 'target_branch_unbound': return 'missing';
     case 'already_landed': return 'landed';
     case 'publish_remote_missing': return 'remoteMissing';
     case 'publish_push_failed': return 'pushFailed';
     case 'worktree_has_uncommitted_changes': return 'unsaved';
-    case 'worktree_resource_busy': return 'occupiedClean';
+    case 'worktree_resource_busy':
+    case 'worktree_resource_lock_unavailable': return 'occupiedClean';
     case 'target_workspace_dirty':
     case 'target_checkout_dirty': return 'dirty';
     case 'merge_conflict': return 'conflict';
+    case 'handoff_target_mismatch':
     case 'target_branch_changed':
     case 'target_tip_changed':
     case 'target_branch_moved': return 'changed';
+    case 'stale_handoff_card':
+    case 'handoff_action_not_allowed':
+    case 'operation_mismatch':
+    case 'worktree_already_cleaned': return 'stale';
+    case 'matter_not_active':
+    case 'run_closed': return 'matterClosed';
+    case 'handoff_reconciliation_required': return 'reconciling';
+    case 'execution_stop_unconfirmed': return 'running';
+    case 'worktree_identity_mismatch':
+    case 'isolation_blocked':
+    case 'unsafe_worktree_path': return 'worktreeMismatch';
+    case 'cleanup_failed':
+    case 'worktree_cleanup_dirty':
+    case 'worktree_cleanup_reconciliation_required':
+    case 'worktree_cleanup_not_admitted':
+    case 'worktree_remove_failed': return 'cleanupFailed';
+    case 'lease_required': return 'leaseRequired';
     case 'worktree_dirty': return 'worktree';
     case 'candidate_evidence_missing':
     case 'handoff_evidence_required': return 'evidence';
-    case 'git_merge_failed': return 'failed';
+    case 'git_merge_failed':
+    case 'merge_rolled_back': return 'failed';
     case 'handoff_confirmation_required':
     case 'acceptance_required': return 'ready';
     default: return 'unknown';
@@ -99,9 +147,9 @@ export function handoffReason(reason?: string) {
 export function handoffActions(status?: string, reason?: string, mismatch = false): readonly HandoffAction[] {
   if (status === 'closed_external') return [];
   if (status === 'already_landed' || status === 'published_branch') return ['mark_already_landed'];
-  if (mismatch && reason !== 'merge_conflict') return ['merge_to_base_branch', 'publish_branch_for_pr', 'recheck_target', 'mark_already_landed', 'defer', 'discard_changes'];
+  const kind = handoffReason(reason);
+  if (mismatch && kind !== 'conflict') return ['merge_to_base_branch', 'publish_branch_for_pr', 'recheck_target', 'mark_already_landed', 'defer', 'discard_changes'];
   if (status === 'stopped') {
-    const kind = handoffReason(reason);
     if (kind === 'conflict') return ['resolve_conflict_in_task', 'handle_manually', 'discard_changes', 'publish_branch_for_pr', 'mark_already_landed'];
     if (kind !== 'ready') return ['recheck_target', 'defer', 'publish_branch_for_pr', 'mark_already_landed'];
   }

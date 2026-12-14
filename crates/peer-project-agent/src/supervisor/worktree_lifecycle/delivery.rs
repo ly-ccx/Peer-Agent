@@ -98,6 +98,8 @@ impl SessionSupervisor {
         receipt["deliveryMode"] = json!("isolated_base_worktree");
         receipt["targetBranch"] = json!(branch);
         receipt["targetTip"] = json!(merge.before);
+        receipt["expectedBaseBranch"] = json!(branch);
+        receipt["baseBranchTip"] = json!(merge.before);
         if let HandoffOutcome::Merged { commit_sha } = outcome {
             receipt["deliveredTargetBranch"] = json!(branch);
             receipt["deliveredCommit"] = json!(commit_sha);
@@ -112,13 +114,27 @@ impl SessionSupervisor {
         publish: bool,
     ) -> Result<Value, ProjectError> {
         let (handle, common, _lock) = self.delivery_guard(plan)?;
-        let base = snapshot["expectedBaseBranch"].as_str();
+        let mut live_snapshot = snapshot.clone();
+        if !publish {
+            // Re-observe under common_lock so an advancing base branch refreshes
+            // cleanly and already-landed commits are detected before creating a merge.
+            worktree::diagnose(&plan["deliveryBinding"], &mut live_snapshot);
+            if live_snapshot["status"] == "already_landed" {
+                live_snapshot["updatedAt"] = json!(now_iso());
+                plan["deliveryHandoff"] = live_snapshot.clone();
+                plan["updatedAt"] = live_snapshot["updatedAt"].clone();
+                return Ok(result(&live_snapshot));
+            }
+        }
+        let base = live_snapshot["expectedBaseBranch"]
+            .as_str()
+            .map(str::to_owned);
         let reference = plan["deliveryBinding"]["baseRef"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        if !publish && snapshot["canMergeToBaseBranch"] != true {
-            let mut receipt = snapshot.clone();
+        if !publish && live_snapshot["canMergeToBaseBranch"] != true {
+            let mut receipt = live_snapshot;
             if base.is_none() {
                 receipt["status"] = json!("stopped");
                 receipt["stoppedReason"] = json!("base_branch_missing");
@@ -141,16 +157,15 @@ impl SessionSupervisor {
             )
             .ok_or_else(|| ProjectError::code("handoff_evidence_required"))?;
         let before = if publish {
-            &handle.baseline_commit
+            handle.baseline_commit.clone()
         } else {
-            snapshot["baseBranchTip"]
-                .as_str()
+            let name = base
+                .as_deref()
+                .ok_or_else(|| ProjectError::code("base_branch_missing"))?;
+            worktree::resolve_base_tip(&handle.repository_root, name, &reference)
                 .ok_or_else(|| ProjectError::code("base_branch_missing"))?
         };
-        let merge = MergeIntent {
-            before: before.into(),
-            incoming,
-        };
+        let merge = MergeIntent { before, incoming };
         let path = handle
             .worktree_path
             .with_file_name(format!("merge-{}", uuid::Uuid::new_v4()));
@@ -161,7 +176,7 @@ impl SessionSupervisor {
         } else {
             WorktreeAction::BaseMerge {
                 merge: merge.clone(),
-                branch: base.unwrap_or_default().into(),
+                branch: base.clone().unwrap_or_default(),
                 path: path.clone(),
             }
         };
@@ -196,7 +211,7 @@ impl SessionSupervisor {
                 &handle,
                 plan["planId"].as_str().unwrap_or_default(),
                 &merge.incoming,
-                base,
+                base.as_deref(),
             ) {
                 Ok(receipt) => with_handoff_binding(receipt, &plan["deliveryBinding"]),
                 Err(err) => {
@@ -211,7 +226,7 @@ impl SessionSupervisor {
             let outcome = self
                 .worktrees
                 .merge_base(&handle, &reference, &merge, &path);
-            Self::base_receipt(plan, base.unwrap_or_default(), &merge, &outcome)
+            Self::base_receipt(plan, base.as_deref().unwrap_or_default(), &merge, &outcome)
         };
         plan["deliveryHandoff"] = receipt.clone();
         if receipt["status"] == "reconciling" {

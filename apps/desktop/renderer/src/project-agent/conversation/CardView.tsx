@@ -3,7 +3,7 @@ import { FrozenExecutorBadge } from '../ExecutorIcon';
 import { ApprovalRuleLink, VaultApproval } from '../workspace/VaultApproval';
 import { approvalCardReceipt, cardDecisionKey } from '../state/cardDecisionReceipt';
 import { inputRecoveryFor } from '../state/useInputRecovery';
-import type { GoalTask } from '@peer-agent/protocol';
+import type { GoalTask, InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { useContext, useRef, useState } from 'react';
 import { clientApi } from '../../clientApi';
@@ -39,6 +39,7 @@ export function CardView({
   i18n,
   workIndex,
   onOpenWork,
+  onCiteToBot,
   previewPlan = false,
   onDone,
 }: {
@@ -50,6 +51,7 @@ export function CardView({
   readonly i18n: I18nRuntime;
   readonly workIndex?: BotWorkIndex;
   readonly onOpenWork?: (sessionId: string) => void;
+  readonly onCiteToBot?: (ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly previewPlan?: boolean;
   readonly onDone?: () => void;
 }) {
@@ -59,7 +61,7 @@ export function CardView({
     <div className="bot-cards">
       {presence.visible.map((card) => (
         <CardItem actionsReady={actionsReady} creating={creating?.has(card.cardId) ?? false} key={card.cardId} workspaceId={workspaceId} workspacePath={workspacePath} card={card} i18n={i18n}
-          workIndex={workIndex} onOpenWork={onOpenWork} previewPlan={previewPlan} onDone={onDone} onClosed={() => presence.close(card.cardId)} />
+          workIndex={workIndex} onOpenWork={onOpenWork} onCiteToBot={onCiteToBot} previewPlan={previewPlan} onDone={onDone} onClosed={() => presence.close(card.cardId)} />
       ))}
     </div>
   );
@@ -85,6 +87,7 @@ function CardItem({
   i18n,
   workIndex,
   onOpenWork,
+  onCiteToBot,
   previewPlan,
   onDone,
   onClosed,
@@ -97,6 +100,7 @@ function CardItem({
   readonly i18n: I18nRuntime;
   readonly workIndex?: BotWorkIndex;
   readonly onOpenWork?: (sessionId: string) => void;
+  readonly onCiteToBot?: (ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly previewPlan: boolean;
   readonly onDone?: () => void;
   readonly onClosed: () => void;
@@ -177,7 +181,10 @@ function CardItem({
           .then(result => ({ ok: result.ok, cards: result.directCards }))
         : await clientApi.projectAgentReadConversation({ workspaceId, view: 'cards' });
       if (!latest.ok || !Array.isArray(latest.cards)) throw new Error('unavailable');
-      const current = readBotCards(latest.cards).find(item => item.cardId === sourceCard.cardId);
+      const current = readBotCards(latest.cards).find(item =>
+        item.cardId === sourceCard.cardId
+        || Boolean(sourceCard.handoff && sourceCard.refs?.sessionId && item.handoff && item.refs?.sessionId === sourceCard.refs.sessionId),
+      );
       if (current) setReceipt({ key, source: sourceCard, card: current });
       else setRetired({ key, source: sourceCard });
       onDone?.();
@@ -193,8 +200,13 @@ function CardItem({
   if (retired?.key === key && retired.source === sourceCard || question && !dismissal.present) return null;
   if (question && (card.handoff || /^card:question:(?!reply:|objective:)[^:]+:handoff/.test(card.cardId))) {
     if (resolved) return null;
+    const handoffSession = sessionId ? workIndex?.byId.get(sessionId) : undefined;
     return <HandoffCardView key={key} workspaceId={workspaceId} card={card} i18n={i18n} disabled={decisionDisabled}
-      onOpenWork={onOpenWork} refresh={refreshFacts} />;
+      onOpenWork={onOpenWork} onCiteToBot={onCiteToBot}
+      taskBranch={handoffSession?.deliveryBinding?.taskBranch}
+      taskStatus={handoffSession?.status}
+      anchorMessageId={handoffSession?.anchorMessageId || undefined}
+      refresh={refreshFacts} />;
   }
   if (!projectCreation && directApproval && sourceCard.allowedDecisions && sourceCard.policyRevision != null) {
     return <VaultApproval key={JSON.stringify([workspaceId,card.cardId,card.policyRevision,card.ruleScope])} card={card} workspaceId={workspaceId} workspacePath={workspacePath} ready={actionsReady} i18n={i18n} />;

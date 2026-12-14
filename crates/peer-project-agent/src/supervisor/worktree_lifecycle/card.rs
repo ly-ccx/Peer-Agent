@@ -115,7 +115,11 @@ impl SessionSupervisor {
         if request.action == HandoffAction::DiscardChanges && !request.confirm_discard {
             return Err(ProjectError::code("DISCARD_CONFIRMATION_REQUIRED"));
         }
+        // MergeToBaseBranch targets the bound base branch in an isolated worktree
+        // and refreshes its live HEAD under common_lock, so main checkout drift
+        // or a preceding parallel merge must not fail with HANDOFF_TARGET_MISMATCH.
         if !recheck
+            && request.action != HandoffAction::MergeToBaseBranch
             && (request
                 .expected_target_branch
                 .as_deref()
@@ -154,7 +158,29 @@ impl SessionSupervisor {
         ) {
             Ok(result) => result,
             Err(err) if err.code == "MATTER_NOT_ACTIVE" => return Err(err),
-            Err(err) => json!({"ok":false,"handled":true,"status":"failed","reason":err.code}),
+            Err(err) => {
+                let mut failed = json!({
+                    "ok": false,
+                    "handled": true,
+                    "status": "failed",
+                    "reason": err.code,
+                });
+                if !err.detail.is_empty() && err.detail != err.code {
+                    failed["detail"] = json!(err.detail);
+                }
+                for key in [
+                    "conflictFiles",
+                    "conflictFilesTotal",
+                    "conflictFilesTruncated",
+                ] {
+                    if let Some(value) = plan["deliveryHandoff"].get(key)
+                        && !value.is_null()
+                    {
+                        failed[key] = value.clone();
+                    }
+                }
+                failed
+            }
         };
         receipt["operationId"] = json!(op);
         if receipt["status"] == "failed" {
@@ -205,7 +231,10 @@ impl SessionSupervisor {
                 let recheck = request.action == RecheckTarget;
                 if snapshot["status"] == "already_landed" || snapshot["branchMismatch"] == true {
                     let mut receipt = snapshot;
-                    if !recheck && receipt["branchMismatch"] == true {
+                    if !recheck
+                        && receipt["branchMismatch"] == true
+                        && !crate::is_handoff_conflict(&receipt)
+                    {
                         receipt["reason"] = json!("target_branch_mismatch");
                         receipt["stoppedReason"] = receipt["reason"].clone();
                     }
@@ -245,6 +274,7 @@ impl SessionSupervisor {
                     if !recheck
                         && handoff["branchMismatch"] == true
                         && handoff["status"] == "stopped"
+                        && !crate::is_handoff_conflict(&handoff)
                     {
                         handoff["reason"] = json!("target_branch_mismatch");
                         handoff["stoppedReason"] = handoff["reason"].clone();

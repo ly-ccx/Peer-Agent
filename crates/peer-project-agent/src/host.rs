@@ -5282,7 +5282,13 @@ impl NativeProjectHost {
             .act_handoff_card(request, || self.holds_lease_generation(ws, &epoch))
         {
             Ok(receipt) => receipt,
-            Err(err) => reject(err.code),
+            Err(err) => {
+                let mut rejected = reject(err.code);
+                if !err.detail.is_empty() && err.detail != err.code {
+                    rejected["detail"] = json!(err.detail);
+                }
+                rejected
+            }
         }
     }
 

@@ -145,6 +145,13 @@ function handoffStoppedReasonLabel(reason: string | undefined, locale: 'zh' | 'e
     case 'occupiedClean': return label('基线分支或工作树正被占用，请稍后重新检查。', 'The branch or worktree is busy. Check again later.');
     case 'dirty': return label('目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并。', 'Local changes or an unfinished Git operation prevented the merge from starting.');
     case 'changed': return label('目标分支或提交已变化。', 'The target branch or commit changed.');
+    case 'stale': return label('任务合回状态已更新，已刷新最新操作。', 'The handoff state changed. Actions refreshed.');
+    case 'matterClosed': return label('该任务书已交付收口，请交由主 Bot 协助解冲突并合回。', 'This Matter is already delivered. Ask the lead bot to resolve conflicts and merge.');
+    case 'reconciling': return label('上一笔合回操作正在核对结果，请稍候重新检查。', 'The previous handoff is still reconciling. Recheck shortly.');
+    case 'running': return label('任务仍在收尾中，请稍候再试。', 'The task is still wrapping up. Try again shortly.');
+    case 'worktreeMismatch': return label('任务工作树或分支状态已变化，请查看任务详情核对。', 'The task worktree or branch identity changed. Check task details.');
+    case 'cleanupFailed': return label('任务工作树清理未完成，文件已保留。', 'Could not clean up the task worktree. Files were preserved.');
+    case 'leaseRequired': return label('当前窗口暂未持有该项目执行权，请刷新或接管后再试。', 'This window does not hold execution control. Refresh or take over and try again.');
     case 'conflict': return label('存在合并冲突。', 'Merge conflicts detected.');
     case 'worktree': return label('任务工作树有未提交改动或未完成的 Git 操作。', 'The task worktree is not clean.');
     case 'evidence': return label('缺少候选提交的核验证据。', 'Candidate review evidence is missing.');

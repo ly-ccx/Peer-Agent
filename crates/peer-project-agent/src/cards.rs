@@ -1384,9 +1384,40 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
                 "目标工作区有未提交改动或未完成的 Git 操作，尚未开始合并",
                 "Target checkout has local changes or an unfinished Git operation. Merge has not started",
             ),
-            "target_branch_changed" | "target_branch_moved" | "target_tip_changed" => {
+            "target_branch_changed"
+            | "target_branch_moved"
+            | "target_tip_changed"
+            | "HANDOFF_TARGET_MISMATCH"
+            | "handoff_target_mismatch" => {
                 ("目标分支或提交已变化", "Target branch or commit changed")
             }
+            "STALE_HANDOFF_CARD"
+            | "stale_handoff_card"
+            | "HANDOFF_ACTION_NOT_ALLOWED"
+            | "handoff_action_not_allowed" => (
+                "任务合回状态已更新，已刷新最新操作",
+                "Handoff state updated. Actions refreshed",
+            ),
+            "MATTER_NOT_ACTIVE" | "matter_not_active" => (
+                "该任务书已交付收口，请交由主 Bot 协助解冲突并合回",
+                "Matter is delivered. Ask the lead bot to resolve conflicts and merge",
+            ),
+            "HANDOFF_RECONCILIATION_REQUIRED" | "handoff_reconciliation_required" => (
+                "上一笔合回操作正在核对结果，请稍候重新检查",
+                "Previous handoff is reconciling. Recheck shortly",
+            ),
+            "execution_stop_unconfirmed" => (
+                "任务仍在收尾中，请稍候再试",
+                "Task is still wrapping up. Try again shortly",
+            ),
+            "worktree_identity_mismatch" => (
+                "任务工作树或分支状态已变化，请查看任务详情核对",
+                "Task worktree or branch identity changed. Check task details",
+            ),
+            "cleanup_failed" => (
+                "任务工作树清理未完成，文件已保留",
+                "Could not clean up the task worktree. Files were preserved",
+            ),
             "worktree_dirty" => (
                 "任务工作树有未提交改动或未完成的 Git 操作",
                 "Task worktree is not clean",
@@ -1440,6 +1471,7 @@ fn build_handoff_cards(language: CardLanguage, handoffs: &[HandoffFact], out: &m
             "repoId",
             "targetBranch",
             "targetTip",
+            "taskBranch",
             "baseRef",
             "baseCommit",
             "baseDiverged",

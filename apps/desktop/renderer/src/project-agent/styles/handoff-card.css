@@ -142,4 +142,5 @@
 .bot-handoff-actions button[data-action="discard_changes"],
 .bot-handoff .pa-overflow-menu > button[role="menuitem"].danger,
 .bot-handoff [role="alert"] { color: var(--handoff-danger); }
+.bot-handoff-notice { color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
 .bot-handoff-actions > button[data-action="confirm"] { background: var(--handoff-danger); color: var(--surface-card); }
