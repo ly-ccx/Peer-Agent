@@ -209,6 +209,7 @@ impl ProjectAgentRunner {
                     .and_then(|ctx| ctx.bus_origin.as_ref().map(|(_, id)| id.clone())),
                 anchors: prepared_input.reply_to.clone(),
                 control: external_control::LeadControl::for_turn(opts, remote_turn),
+                effects: Arc::clone(&content.matter_effects),
             }),
         }
         .launch_resources(&selection.instance, &frozen, cancel)

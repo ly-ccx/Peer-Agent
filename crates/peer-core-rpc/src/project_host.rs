@@ -1777,6 +1777,14 @@ impl ProjectHostRuntime {
             }
             Err(err) => {
                 if self.host.holds_lease(workspace_id) {
+                    if !turn_cancel.is_cancelled()
+                        && let Ok(promoted) =
+                            self.host.supervisor().promote_queued(workspace_id, true)
+                    {
+                        for sid in promoted.start {
+                            self.spawn_worker_session(workspace_id, &sid);
+                        }
+                    }
                     for session in self
                         .host
                         .supervisor()
@@ -3234,6 +3242,90 @@ mod yielded_turn_tests {
                 .find_reply_for_input(ws, "stop-handoff")
                 .unwrap()
                 .is_none()
+        );
+        engine.shutdown_and_drain().await;
+    }
+
+    #[tokio::test]
+    async fn publish_tick_result_error_promotes_queued_matter_handoff_run() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let engine = CoreEngine::new(
+            CoreServerConfig::new("0.1.0-test", home.path().to_owned()),
+            CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        let ctx = engine.context_for_client(1);
+        let runtime = Arc::clone(&ctx.project_host);
+        let (entry, profile) = runtime
+            .host
+            .bind_workspace(workspace.path(), Some("ErrPromote"))
+            .unwrap();
+        let ws = &entry.workspace_id;
+        let conv_id = profile.agent_conversation_id.unwrap();
+        runtime.host.ensure_lease(ws).unwrap();
+
+        let service = peer_project_agent::matter::MatterService::new(home.path());
+        let turn = peer_project_agent::matter::LiveDispatch {
+            scope: ws,
+            workspace: workspace.path(),
+            conversation_id: &conv_id,
+            anchors: &["anchor-1".into()],
+            holds_lease: true,
+        };
+        let opened = service
+            .dispatch_supervised(
+                runtime.host.supervisor(),
+                &turn,
+                &json!({
+                    "operationId": "op-err-dispatch",
+                    "title": "Queued handoff",
+                    "goal": "Promote even if tick returns Err",
+                    "doneMeans": "Promoted",
+                    "specBody": "Spec\n",
+                    "isolation": "none",
+                }),
+            )
+            .unwrap();
+        let handed = service
+            .handoff_supervised(
+                runtime.host.supervisor(),
+                &turn,
+                &json!({
+                    "matterId": opened["matterId"],
+                    "operationId": "op-err-handoff",
+                    "brief": "Replacement run\n",
+                }),
+            )
+            .unwrap();
+        let next_run = handed["runId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            runtime
+                .host
+                .supervisor()
+                .find_plan_by_session(ws, &next_run)
+                .unwrap()["delegationOrigin"]["phase"],
+            "queued"
+        );
+
+        let turn_cancel = CancellationToken::new();
+        runtime.publish_tick_result(
+            ws,
+            Some(&conv_id),
+            (false, 0),
+            &turn_cancel,
+            Err(peer_project_agent::ProjectError::code(
+                "runtime_acp_request_failed",
+            )),
+        );
+        assert_eq!(
+            runtime
+                .host
+                .supervisor()
+                .find_plan_by_session(ws, &next_run)
+                .unwrap()["delegationOrigin"]["phase"],
+            "running"
         );
         engine.shutdown_and_drain().await;
     }

@@ -26,6 +26,7 @@ pub(super) struct TurnContent {
     pub(super) acp_rpc_error_code: Option<i64>,
     pub(super) model_trace: ExternalModelTrace,
     pub(super) tools: HashMap<String, AcpToolRecord>,
+    pub(super) matter_effects: Arc<Mutex<external_control::ExternalMatterEffects>>,
 }
 
 #[derive(Clone, Default)]
@@ -666,6 +667,7 @@ impl ProjectAgentRunner {
                     .and_then(|ctx| ctx.bus_origin.as_ref().map(|(_, id)| id.clone())),
                 anchors: prepared_input.reply_to.clone(),
                 control: external_control::LeadControl::for_turn(opts, remote_turn),
+                effects: Arc::clone(&content.matter_effects),
             }),
         }
         .launch_resources(&selection.instance, &frozen, cancel)
@@ -1156,14 +1158,15 @@ impl ProjectAgentRunner {
         });
         let failure_card_in_thread = matches!(end, TurnEndKind::Failed { .. });
         let halt_foreground = hold.is_some() || matches!(end, TurnEndKind::CircuitOpen);
+        let matter_effects = external_control::ExternalMatterEffects::take(&content.matter_effects);
         Ok(AgentTurnOutcome {
             turn_id: turn.clone(),
             end,
-            spawned_session_ids: vec![],
-            messaged_session_ids: vec![],
+            spawned_session_ids: matter_effects.spawned_session_ids,
+            messaged_session_ids: matter_effects.messaged_session_ids,
             coordination_event_ids: prepared.wake_event_ids.clone(),
             matter_wake_pending: false,
-            matter_changes: vec![],
+            matter_changes: matter_effects.matter_changes,
             tool_calls: content.visible_count,
             evidenced_results: vec![],
             question: None,

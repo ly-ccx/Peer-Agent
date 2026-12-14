@@ -480,3 +480,62 @@ async fn account_config_contention_keeps_one_receipt_and_executes_the_saved_inpu
         "The saved input ran."
     );
 }
+
+#[tokio::test]
+async fn tick_foreground_promotes_queued_matter_run_even_when_user_turn_halts_foreground() {
+    let home = tempdir().unwrap();
+    let ws = tempdir().unwrap();
+    let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("HaltPromote")).unwrap();
+    let ws_id = &entry.workspace_id;
+    let conv_id = profile.agent_conversation_id.unwrap();
+    host.ensure_lease(ws_id).unwrap();
+
+    let service = crate::matter::MatterService::new(home.path());
+    let opened = service
+        .dispatch_supervised(
+            host.supervisor(),
+            &crate::matter::LiveDispatch {
+                scope: ws_id,
+                workspace: ws.path(),
+                conversation_id: &conv_id,
+                anchors: &["in-seed".into()],
+                holds_lease: true,
+            },
+            &json!({
+                "operationId": "op-halt-dispatch",
+                "title": "Background work",
+                "goal": "Ensure promotion survives halted user turn",
+                "doneMeans": "Promoted",
+                "specBody": "Spec\n",
+                "isolation": "none",
+            }),
+        )
+        .unwrap();
+    let run_id = opened["runId"].as_str().unwrap().to_owned();
+
+    // User turn hits 429 usage limit -> halt_foreground = true (stopped = true).
+    host.submit_user_input(ws_id, "in-429", "Status?", None)
+        .unwrap();
+    let limited = start_http_mock_server(vec![Box::new(|_| {
+        (
+            429,
+            "application/json\r\nRetry-After: 5",
+            json!({"error":{"type":"rate_limit","message":"Rate limited"}}).to_string(),
+        )
+    })]);
+    let cancel = CancellationToken::new();
+    let tick = host
+        .tick_foreground(ws_id, &mock_model(&limited.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(tick.bot_turns_run, 1);
+    assert!(tick.last_turn.as_ref().unwrap().halt_foreground);
+    assert_eq!(tick.promoted_session_ids, vec![run_id.clone()]);
+    assert_eq!(
+        host.supervisor()
+            .find_plan_by_session(ws_id, &run_id)
+            .unwrap()["delegationOrigin"]["phase"],
+        "running"
+    );
+}
