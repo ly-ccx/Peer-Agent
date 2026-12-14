@@ -237,6 +237,15 @@ impl BrowserApprovalScan {
         id: &Value,
         cancel: Option<&AtomicBool>,
     ) -> Result<Self, StoreError> {
+        log::check_cancel(cancel)?;
+        if let Some(id) = id.as_str()
+            && let Ok((row, version)) = crate::store_index::approval::read(path, workspace, id)
+        {
+            return Ok(Self {
+                latest: Some(row),
+                version: Some(version),
+            });
+        }
         let mut scan = Self {
             latest: None,
             version: None,
@@ -264,7 +273,8 @@ impl BrowserApprovalScan {
             return Err(StoreError::ApprovalConflict);
         }
         let encoded = log::encode_record(&row)?;
-        log::append_checked(path, &encoded, u64::MAX, self.version, cancel)?;
+        log::append_checked(path, &encoded, u64::MAX, self.version.clone(), cancel)?;
+        let _ = crate::store_index::approval::appended(path, &self.version, &encoded);
         Ok(row)
     }
 }
@@ -433,6 +443,11 @@ impl ApprovalStore {
         workspace: &str,
         id: &str,
     ) -> Result<Option<Value>, StoreError> {
+        if let Ok((row, _)) =
+            crate::store_index::approval::read(&self.path(Some(workspace))?, Some(workspace), id)
+        {
+            return Ok(Some(row));
+        }
         if id.starts_with("approval-browser-v1-") {
             let found = BrowserApprovalScan::read(
                 &self.path(Some(workspace))?,
@@ -623,7 +638,9 @@ impl ApprovalStore {
             for entry in appended {
                 delta.extend(log::encode_record(&entry)?);
             }
-            log::append(&path, &delta, cancel)?;
+            let before = crate::files::identity(&path)?;
+            log::append_checked(&path, &delta, u64::MAX, before.clone(), cancel)?;
+            let _ = crate::store_index::approval::appended(&path, &before, &delta);
         }
         Ok(row)
     }
@@ -947,7 +964,7 @@ fn nonempty(v: &Value, limit: usize) -> bool {
     v.as_str()
         .is_some_and(|s| !javascript_trim(s).is_empty() && s.encode_utf16().count() <= limit)
 }
-fn validate(row: &Value, workspace: Option<&str>) -> Result<(), StoreError> {
+pub(crate) fn validate(row: &Value, workspace: Option<&str>) -> Result<(), StoreError> {
     let bad = StoreError::ApprovalCorrupt;
     if !row.is_object()
         || !nonempty(&row["approvalId"], 200)

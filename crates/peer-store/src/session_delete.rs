@@ -308,7 +308,7 @@ fn check_conversation(stores: &Stores, id: &str, meta: &Value) -> Result<(), Sto
 }
 
 fn check_history_settled(path: &Path) -> Result<(), StoreError> {
-    let Some((file, prior)) = files::open(path, u64::MAX)? else {
+    let Some((file, prior)) = files::open_logical(path, u64::MAX)? else {
         return Ok(());
     };
     let mut reader = BufReader::new(file.take(prior.size));

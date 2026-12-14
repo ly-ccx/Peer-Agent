@@ -61,6 +61,9 @@ pub(crate) fn scan_records(
     cancel: Option<&AtomicBool>,
     visit: impl FnMut(&[u8], Option<Value>) -> Result<(), StoreError>,
 ) -> Result<Option<files::FileIdentity>, StoreError> {
+    if crate::store_index::entities::head(path)?.is_some() {
+        return crate::store_index::entities::scan(path, cancel, visit);
+    }
     scan_records_from(path, 0, cancel, visit)
 }
 
@@ -82,7 +85,7 @@ pub(crate) fn scan_framed_records(
     mut visit: impl FnMut(&[u8], Option<Value>) -> Result<(), StoreError>,
 ) -> Result<Option<files::FileIdentity>, StoreError> {
     check_cancel(cancel)?;
-    let Some((mut file, before)) = files::open(path, u64::MAX)? else {
+    let Some((mut file, before)) = files::open_logical(path, u64::MAX)? else {
         return if offset == 0 {
             Ok(None)
         } else {
@@ -143,7 +146,12 @@ pub(crate) fn scan_framed_records(
         }
         Ok(())
     })();
-    if files::identity(path)?.as_ref() != Some(&before) {
+    let observed = if path.file_name().is_some_and(|name| name == "index.jsonl") {
+        files::raw_identity(path)?
+    } else {
+        files::identity(path)?
+    };
+    if observed.as_ref() != Some(&before) {
         return Err(StoreError::VersionChanged);
     }
     scan?;
@@ -280,6 +288,15 @@ pub(crate) fn publish_replacement(
     cancel: Option<&AtomicBool>,
     mut check_before_publish: impl FnMut() -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
+    if crate::store_index::entities::writable(path)? {
+        return crate::store_index::entities::replace(
+            path,
+            temp.path(),
+            before,
+            cancel,
+            check_before_publish,
+        );
+    }
     temp.as_file()
         .sync_all()
         .map_err(|_| StoreError::ReadFailed)?;
@@ -337,6 +354,25 @@ pub(crate) fn append_checked(
     before: Option<files::FileIdentity>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), StoreError> {
+    append_durable(path, bytes, max_file_bytes, before, cancel, false)
+}
+/// The index writer requests POSIX fsync for the appended record; the directory
+/// needs a separate sync only on creation of the directory entry.
+pub(crate) fn append_fact(
+    path: &Path,
+    bytes: &[u8],
+    before: Option<files::FileIdentity>,
+) -> Result<(), StoreError> {
+    append_durable(path, bytes, u64::MAX, before, None, true)
+}
+fn append_durable(
+    path: &Path,
+    bytes: &[u8],
+    max_file_bytes: u64,
+    before: Option<files::FileIdentity>,
+    cancel: Option<&AtomicBool>,
+    fact: bool,
+) -> Result<(), StoreError> {
     check_cancel(cancel)?;
     if files::identity(path)? != before {
         return Err(StoreError::VersionChanged);
@@ -383,8 +419,20 @@ pub(crate) fn append_checked(
     check_cancel(cancel)?;
     // Once append starts, sync its actual effect even if cancellation arrives.
     file.write_all(bytes)
-        .and_then(|_| file.sync_all())
         .map_err(|_| StoreError::CommitUncertain)?;
+    #[cfg(unix)]
+    if fact {
+        rustix::fs::fsync(&file).map_err(|_| StoreError::CommitUncertain)?;
+        if before.is_none() {
+            let parent = fs::File::open(path.parent().ok_or(StoreError::InvalidInput)?)
+                .map_err(|_| StoreError::CommitUncertain)?;
+            rustix::fs::fsync(parent).map_err(|_| StoreError::CommitUncertain)?;
+        }
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    let _ = fact;
+    file.sync_all().map_err(|_| StoreError::CommitUncertain)?;
     sync_dir(path.parent().ok_or(StoreError::InvalidInput)?)
         .map_err(|_| StoreError::CommitUncertain)
 }

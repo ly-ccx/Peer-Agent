@@ -27,6 +27,15 @@ pub(crate) fn from_metadata(meta: &Metadata) -> FileIdentity {
 }
 
 pub(crate) fn identity(path: &Path) -> Result<Option<FileIdentity>, StoreError> {
+    if let Some(head) = crate::store_index::entities::head(path)? {
+        return Ok(Some(head));
+    }
+    if let Some(layout) = crate::segments::layout(path)? {
+        return Ok(Some(layout.version));
+    }
+    raw_identity(path)
+}
+pub(crate) fn raw_identity(path: &Path) -> Result<Option<FileIdentity>, StoreError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() || meta.is_dir() => Ok(Some(from_metadata(&meta))),
         Ok(_) => Err(StoreError::ReadFailed),
@@ -35,8 +44,29 @@ pub(crate) fn identity(path: &Path) -> Result<Option<FileIdentity>, StoreError> 
     }
 }
 
+pub(crate) fn open_logical(
+    path: &Path,
+    max: u64,
+) -> Result<Option<(crate::segments::Reader, FileIdentity)>, StoreError> {
+    use crate::segments::{Reader, layout};
+    if let Some(layout) = layout(path)? {
+        if layout.version.size > max {
+            return Err(StoreError::HistoryLimit);
+        }
+        let version = layout.version.clone();
+        return Ok(Some((
+            Reader::Segmented {
+                layout,
+                position: 0,
+                current: None,
+            },
+            version,
+        )));
+    }
+    Ok(open(path, max)?.map(|(file, v)| (Reader::Single(file), v)))
+}
 pub(crate) fn open(path: &Path, max: u64) -> Result<Option<(File, FileIdentity)>, StoreError> {
-    let Some(before) = identity(path)? else {
+    let Some(before) = raw_identity(path)? else {
         return Ok(None);
     };
     if before.size > max {
@@ -52,7 +82,18 @@ pub(crate) fn open(path: &Path, max: u64) -> Result<Option<(File, FileIdentity)>
 
 /// Strict bounded read: lstat/open/fstat/read/lstat must describe one file.
 pub(crate) fn read(path: &Path, max: usize) -> Result<Option<Vec<u8>>, StoreError> {
-    let Some((file, before)) = open(path, max as u64)? else {
+    if crate::store_index::entities::head(path)?.is_some() {
+        let mut bytes = Vec::new();
+        crate::durable_jsonl::scan_records(path, None, |line, _| {
+            if bytes.len() + line.len() > max {
+                return Err(StoreError::HistoryLimit);
+            }
+            bytes.extend_from_slice(line);
+            Ok(())
+        })?;
+        return Ok(Some(bytes));
+    }
+    let Some((file, before)) = open_logical(path, max as u64)? else {
         return Ok(None);
     };
     let mut bytes = Vec::new();
@@ -98,6 +139,12 @@ pub struct SourceRevision(Option<(FileIdentity, Option<[u8; 32]>)>);
 
 impl SourceRevision {
     pub fn read(path: &Path) -> Result<Self, StoreError> {
+        if let Some(head) = crate::store_index::entities::head(path)? {
+            return Ok(Self(Some((head, None))));
+        }
+        if let Some(layout) = crate::segments::layout(path)? {
+            return Ok(Self(Some((layout.version, None))));
+        }
         let before = match fs::symlink_metadata(path) {
             Ok(meta) if meta.is_file() => from_metadata(&meta),
             Ok(_) => return Err(StoreError::ReadFailed),

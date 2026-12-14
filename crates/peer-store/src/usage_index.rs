@@ -103,11 +103,15 @@ struct Cursor {
     skipping_non_usage: bool,
     gaps: u64,
 }
-const MATCHED: &str = "WITH ranked AS (
+const MATCHED: &str = "WITH turns AS (
+            SELECT *, row_number() OVER (
+                PARTITION BY CASE WHEN source='peer' THEN event ELSE stream||':'||event END
+                ORDER BY stream) AS turn_rank FROM observations WHERE source=?1),
+            ranked AS (
             SELECT stream,event,fact,row_number() OVER (
               PARTITION BY coalesce(json_extract(fact,'$.upstreamKey'),stream||':'||event)
               ORDER BY fact->>'at' DESC,stream,event) AS ordinal
-            FROM observations observed WHERE source=?1
+            FROM turns observed WHERE turn_rank=1
             AND (source='peer' OR json_extract(fact,'$.upstreamKey') IS NULL OR NOT EXISTS (
               SELECT 1 FROM observations native WHERE native.source='peer' AND
               json_extract(native.fact,'$.upstreamKey')=json_extract(observed.fact,'$.upstreamKey')))),
@@ -244,6 +248,16 @@ fn sample(file: &mut File, end: u64, first: bool) -> Result<String> {
     let mut bytes = [0; 128];
     file.read_exact(&mut bytes[..length as usize])?;
     Ok(format!("{:x}", Sha256::digest(&bytes[..length as usize])))
+}
+/// Keep cross-runtime pricing independent of the ledger transaction. Query
+/// callers also refresh on demand, including first discovery of a new root.
+pub(crate) fn refresh_published(home: &Path) {
+    if UsageIndex::open(home)
+        .and_then(|mut index| index.refresh(home, Source::Peer))
+        .is_err()
+    {
+        eprintln!("usage-index peer refresh pending");
+    }
 }
 impl UsageIndex {
     pub fn open(data_home: &Path) -> Result<Self> {
@@ -941,6 +955,35 @@ mod tests {
     }
 
     #[test]
+    fn monthly_inventory_deduplicates_turns_and_rechecks_rewritten_shards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut index = UsageIndex::open(home).unwrap();
+        let usage = home.join("usage");
+        let row = |id: &str| json!({"id":id,"conversationId":"chat","at":"2026-12-05T02:00:00Z","usageScope":"runtime_turn","providerRequestCount":1,"inputTokens":10,"outputTokens":0});
+        let old = row("one");
+        let next = row("two");
+        fs::write(usage.join("requests.jsonl"), format!("{old}\n")).unwrap();
+        fs::write(usage.join("requests-2026-12.jsonl"), format!("{old}\n")).unwrap();
+        fs::write(
+            usage.join("requests-2026-13.jsonl"),
+            format!("{}\n", row("excluded")),
+        )
+        .unwrap();
+        let shard = usage.join("requests-2027-01.jsonl");
+        fs::write(&shard, format!("{next}\n{{")).unwrap();
+        let mut read = || {
+            index.refresh(home, Source::Peer).unwrap();
+            index.page(Source::Peer, &Filter::default()).unwrap()["rows"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(read(), 2);
+        fs::write(&shard, format!("{old}\n")).unwrap();
+        assert_eq!(read(), 1);
+    }
+    #[test]
     fn activity_keeps_unverified_overlapping_cli_deltas_separate() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -1157,6 +1200,21 @@ mod tests {
         usd["estimatedCostUsd"] = json!(2);
         fs::write(&peer, format!("{usd}\n{}\n", api("api-cny", "11", "CNY"))).unwrap();
 
+        let december = root.join("usage/requests-2026-12.jsonl");
+        let january = root.join("usage/requests-2027-01.jsonl");
+        for (path, id, at) in [
+            (&december, "late", "2026-12-31T23:59:59Z"),
+            (&january, "next", "2027-01-01T00:00:00Z"),
+        ] {
+            let mut turn = api(id, "7", "CNY");
+            turn["at"] = json!(at);
+            fs::write(path, format!("{turn}\n")).unwrap();
+        }
+        let months = Filter {
+            from: Some("2026-12-31T00:00:00Z".into()),
+            until: Some("2027-01-02T00:00:00Z".into()),
+            ..Filter::default()
+        };
         let q = Filter {
             from: Some("2026-12-05T00:00:00Z".into()),
             until: Some("2026-12-06T00:00:00Z".into()),
@@ -1191,7 +1249,12 @@ mod tests {
         assert_eq!(day.costs.api_actual_by_currency["USD"], 2.0);
         assert!(day.costs.subscription_equivalent_by_currency["USD"] > 1.75);
         assert_eq!(day.missing_prices, 0);
-        let original = [&peer, &claude, &codex].map(|path| fs::read(path).unwrap());
+        assert_eq!(
+            index.page(Source::Peer, &months).unwrap()["totals"]["apiActualByCurrency"]["CNY"],
+            14.0
+        );
+        let original =
+            [&peer, &claude, &codex, &december, &january].map(|path| fs::read(path).unwrap());
         index
             .db
             .execute(
@@ -1205,6 +1268,10 @@ mod tests {
         for source in sources {
             rebuilt.refresh(root, source).unwrap();
         }
+        assert_eq!(
+            rebuilt.page(Source::Peer, &months).unwrap()["totals"]["apiActualByCurrency"]["CNY"],
+            14.0
+        );
         let rebuilt_day = rebuilt.daily(&sources, &q, "UTC").unwrap().remove(0);
         assert_eq!(
             day.costs.api_actual_by_currency,
@@ -1216,7 +1283,7 @@ mod tests {
         );
         assert_eq!(
             original,
-            [&peer, &claude, &codex].map(|path| fs::read(path).unwrap())
+            [&peer, &claude, &codex, &december, &january].map(|path| fs::read(path).unwrap())
         );
         rebuilt
             .db

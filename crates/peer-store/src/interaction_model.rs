@@ -690,7 +690,7 @@ impl InteractionReader<'_> {
 
     fn read_public_record(&self, id: &str, position: u64) -> Result<Value, StoreError> {
         let (mut file, file_version) =
-            files::open(&self.records.body, u64::MAX)?.ok_or(StoreError::HistoryMissing)?;
+            files::open_logical(&self.records.body, u64::MAX)?.ok_or(StoreError::HistoryMissing)?;
         if Some(file_version) != self.records.body_version {
             return Err(StoreError::VersionChanged);
         }
@@ -1097,7 +1097,7 @@ impl InteractionReader<'_> {
         if self.records.marker.is_some() {
             return Err(StoreError::ReadModelRebuilding);
         }
-        let Some((mut file, version)) = files::open(&self.records.body, u64::MAX)? else {
+        let Some((mut file, version)) = files::open_logical(&self.records.body, u64::MAX)? else {
             verify_count(&self.records, 0)?;
             return Ok(Tail {
                 complete: true,
@@ -1539,7 +1539,7 @@ fn prefix_state(
     reader: &InteractionReader<'_>,
     old: &Published,
 ) -> Result<Option<Sha256>, StoreError> {
-    let Some((file, before)) = files::open(&reader.records.body, u64::MAX)? else {
+    let Some((file, before)) = files::open_logical(&reader.records.body, u64::MAX)? else {
         return Err(StoreError::VersionChanged);
     };
     let mut hash = Sha256::new();

@@ -347,9 +347,13 @@ impl ConversationStore {
         records.check()?;
         log::replace(&file, &bytes, None)?;
         before_index()?;
-        log::publish_replacement(&records.index, index, &records.row.version, None, || {
-            records.check()
-        })
+        crate::conversation_records::publish_index(
+            &records.index,
+            index,
+            &records.row.version,
+            None,
+            || records.check(),
+        )
         .map_err(|_| StoreError::ContextCommitUncertain)?;
         records
             .published_snapshot(

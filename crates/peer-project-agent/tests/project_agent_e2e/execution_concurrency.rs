@@ -585,14 +585,25 @@ async fn loop_and_cleanup_failures_keep_phase_codes_one_bill_and_current_generat
             .unwrap()
             .metadata
             .unwrap();
-        assert!(row["lifetimeUsage"].is_null());
+        // Facts stay free of accounting writes even when the independent
+        // consumer has already published the per-conversation total.
+        let facts = host.conversations().read_index_snapshot().unwrap();
+        let stored = facts.metadata(cid).unwrap();
+        assert!(stored["lifetimeUsage"].is_null());
+        assert!(stored["runtimeTurnCount"].is_null());
+        if row["runtimeTurnCount"].is_null() {
+            assert!(row["lifetimeUsage"].is_null());
+        } else {
+            assert_eq!(row["runtimeTurnCount"], 1);
+            assert_eq!(row["lifetimeUsage"]["inputTokens"], 15);
+            assert_eq!(row["lifetimeUsage"]["outputTokens"], 4);
+        }
         let ledger: Vec<Value> = pending::pending_rows(home.path())
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(ledger.len(), 1);
         assert_eq!(ledger[0]["totalTokens"], 19);
-        assert!(row["runtimeTurnCount"].is_null());
         assert_eq!(ledger[0]["inputTokens"], 15);
         assert_eq!(ledger[0]["outputTokens"], 4);
         match change {

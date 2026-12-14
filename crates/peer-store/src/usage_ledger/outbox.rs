@@ -1,4 +1,4 @@
-//! Wave 1 ends at durable ready. Only the future totals transaction may issue ack.
+//! The ready record precedes the ledger append. Only committed totals permit ack.
 //! Each immutable terminal source has a single commit boundary. The ready record
 //! itself is its checkpoint, so restart may safely revisit every source.
 use super::*;
@@ -92,9 +92,15 @@ pub(super) fn project_ready(directory: &Path, event: &Value) -> Result<()> {
     let folder = log::directory(&usage.join("outbox"))?;
     let path = folder.join(format!("{hash}.jsonl"));
     let guard = DirectoryLock::acquire_recoverable(&path, Duration::from_millis(100), None)?;
+    let ack = json!({"kind":"ack","key_hash":hash,"sha256":stable_json_digest(&event["ledger_row"]).map_err(|_|invalid())?});
+    let mut acknowledged = false;
     let mut found = false;
     let before = log::scan_records(&path, None, |_, record| {
         let record = record.ok_or_else(invalid)?;
+        if found && !acknowledged && equal(&record, &ack)? {
+            acknowledged = true;
+            return Ok(());
+        }
         if found || !equal(&record, event)? {
             return Err(StoreError::UsageConflict);
         }
@@ -109,6 +115,15 @@ pub(super) fn project_ready(directory: &Path, event: &Value) -> Result<()> {
             .write_all(&log::encode_record(event)?)
             .map_err(|_| StoreError::ReadFailed)?;
         log::publish_replacement(&path, staged, &before, None, || guard.check_owned())?;
+    }
+    let home = directory.parent().ok_or_else(invalid)?;
+    if !acknowledged && files::identity(&home.join(".store-index.lease"))?.is_some() {
+        monthly::settle(home, event)?;
+        guard.check_owned()?;
+        // Atomically publish the extended log so a torn ack cannot hide ready.
+        let mut bytes = log::encode_record(event)?;
+        bytes.extend(log::encode_record(&ack)?);
+        log::replace_checked(&path, &bytes, None, || guard.check_owned())?;
     }
     Ok(())
 }
@@ -130,6 +145,14 @@ impl Job {
         let event = read_source(&folder.join(format!("{}.json", self.hash)))?;
         if key_for(&event)? != self.hash {
             return Err(StoreError::UsageConflict);
+        }
+        if event["kind"] == "gap" {
+            let queue = log::directory(&self.directory.join(".usage-reconciliation"))?;
+            return log::replace(
+                &queue.join(format!("{}.json", self.hash)),
+                &encode(&event, INTENT_BYTES)?,
+                None,
+            );
         }
         project_ready(&self.directory, &event)
     }
@@ -169,7 +192,7 @@ fn attempt(job: Job, retries: &mut HashMap<Job, Retry>) {
                     seconds * 1000 + (uuid::Uuid::new_v4().as_u128() % 500) as u64,
                 );
             warn(&job.hash, "outbox", error, state, count);
-            if state.attempt >= 10
+            if (state.attempt >= 10 || error == StoreError::UsageConflict)
                 && let Ok(queue) = log::directory(&job.directory.join(".usage-reconciliation"))
             {
                 let _ = log::replace(
@@ -195,6 +218,28 @@ fn scan_home(directory: &Path, retries: &mut HashMap<Job, Retry>) {
         },
         retries,
     );
+    if let Some(home) = directory.parent()
+        && home.join(".store-index.lease").is_file()
+        && let Ok(entries) = fs::read_dir(home.join("usage/outbox"))
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x == "jsonl")
+                && let Ok(records) = log::read_records(&path, None)
+                && let [event] = records.as_slice()
+                && let Ok(hash) = key_for(event)
+                && path.file_stem().and_then(|x| x.to_str()) == Some(&hash)
+                && !directory
+                    .join(".usage-ready")
+                    .join(format!("{hash}.json"))
+                    .exists()
+                && let Err(error) = project_ready(directory, event)
+            {
+                let _ = ALERTS.try_send((hash, error));
+                MISSED.store(true, Ordering::Release);
+            }
+        }
+    }
     let folder = directory.join(".usage-ready");
     if !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
         return;
@@ -229,14 +274,27 @@ fn notify(job: Job) {
     }
 }
 
+fn maintain(directory: &Path) {
+    if let Some(home) = directory.parent().filter(|home| home.is_dir())
+        && let Err(e) = crate::store_index::maintain(home)
+    {
+        let _ = ALERTS.try_send(("store-index".into(), e));
+        MISSED.store(true, Ordering::Release);
+    }
+}
 fn consume(rx: mpsc::Receiver<Job>) {
     let mut roots = HashSet::new();
+    let mut published = HashSet::new();
     let mut retries = HashMap::new();
+    let mut wal_check = Instant::now();
+    let mut repair = HashMap::<PathBuf, Instant>::new();
     let mut sweep = Instant::now() + Duration::from_secs(60);
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(job) => {
+                published.insert(job.directory.clone());
                 if roots.insert(job.directory.clone()) {
+                    maintain(&job.directory);
                     scan_home(&job.directory, &mut retries);
                 }
                 if !job.hash.is_empty() {
@@ -254,13 +312,39 @@ fn consume(rx: mpsc::Receiver<Job>) {
             .collect::<Vec<_>>()
         {
             if job.directory.exists() {
+                published.insert(job.directory.clone());
+                if let Some(root) = job.directory.parent()
+                    && !root.join("store-index.sqlite").is_file()
+                    && repair.get(root).is_none_or(|next| now >= *next)
+                {
+                    repair.insert(root.to_owned(), now + Duration::from_secs(2));
+                    maintain(&job.directory);
+                }
                 attempt(job, &mut retries)
             } else {
                 retries.remove(&job);
             }
         }
+        if now >= wal_check {
+            for home in roots.iter().filter_map(|root| root.parent()) {
+                crate::store_index::check_wal(home)
+            }
+            for dir in published.drain() {
+                if let Some(home) = dir.parent()
+                    && home.join("usage/runtime-usage.sqlite").is_file()
+                {
+                    crate::usage_index::refresh_published(home);
+                }
+            }
+            wal_check = now + Duration::from_secs(1);
+        }
         if now >= sweep {
             roots.retain(|root| root.exists());
+            repair.retain(|_, next| *next > now);
+            for root in &roots {
+                published.insert(root.clone());
+                maintain(root);
+            }
             if MISSED.swap(false, Ordering::AcqRel) {
                 for root in &roots {
                     scan_home(root, &mut retries);
@@ -325,6 +409,17 @@ impl ConversationStore {
                         return Err(invalid());
                     }
                     let at = event["ended_at_ms"].as_i64().ok_or_else(invalid)?;
+                    let hash = key_for(&event)?;
+                    let delivery = home.join("usage/outbox").join(format!("{hash}.jsonl"));
+                    if let [ready, ack] = log::read_records(&delivery, None)?.as_slice()
+                        && equal(ready, &event)?
+                        && ack["kind"] == "ack"
+                        && ack["key_hash"] == hash
+                        && ack["sha256"]
+                            == stable_json_digest(&event["ledger_row"]).map_err(|_| invalid())?
+                    {
+                        continue;
+                    }
                     oldest = Some(oldest.map_or(at, |t| t.min(at)));
                     if event["kind"] == "gap" {
                         gaps += 1;
@@ -531,5 +626,132 @@ mod tests {
         fs::write(&file, intent.to_string()).unwrap();
         assert_eq!(recover(&dir), Err(StoreError::UsageConflict));
         assert!(file.exists());
+    }
+}
+
+#[cfg(test)]
+mod monthly_tests {
+    use super::*;
+    fn event(n: usize) -> Value {
+        let usage = RuntimeTurnUsage {
+            provider_request_count: 1,
+            amounts: Default::default(),
+            request_breakdown: Vec::new(),
+        };
+        let at = if n.is_multiple_of(2) {
+            "2026-12-31T23:59:59Z"
+        } else {
+            "2027-01-01T02:00:00+01:00"
+        };
+        ready(row("chat", &usage, &json!({"id":format!("t{n}"),"at":at})).unwrap()).unwrap()
+    }
+    #[test]
+    #[ignore = "isolated ADR 161 release benchmark"]
+    fn release_monthly() {
+        use crate::store_index::{maintain, open, tests::measure};
+        use std::io::BufWriter;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = log::directory(&home.join("usage")).unwrap();
+        for (start, name) in [(0, "requests-2026-12.jsonl"), (1, "requests-2027-01.jsonl")] {
+            let mut f = BufWriter::new(fs::File::create(dir.join(name)).unwrap());
+            for n in (start..50000).step_by(2) {
+                writeln!(f, "{}", event(n)["ledger_row"]).unwrap()
+            }
+        }
+        maintain(home).unwrap();
+        let db = open(home).unwrap();
+        measure("lookup", |n| {
+            let e = event(n as usize % 50000);
+            let row = &e["ledger_row"];
+            assert!(monthly::known(&db.0, row, &stable_json_digest(row).unwrap()).unwrap());
+        });
+        measure("duplicate", |n| {
+            monthly::settle(home, &event(n as usize % 50000)).unwrap()
+        });
+        let mut i = 50000;
+        measure("insert", |n| {
+            i += 2;
+            monthly::settle(home, &event(i + n as usize % 2)).unwrap()
+        });
+    }
+    #[test]
+    fn eight_ready_replay_and_ten_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let dir = log::directory(&home.join("conversations")).unwrap();
+        let usage = log::directory(&home.join("usage")).unwrap();
+        let old = event(0);
+        let baseline = next(&Value::Null, &old["ledger_row"]).unwrap();
+        let mut meta = baseline.clone();
+        meta["id"] = json!("chat");
+        log::replace_records(&dir.join("index.jsonl"), &[meta], None).unwrap();
+        log::replace_records(
+            &usage.join("requests.jsonl"),
+            &[old["ledger_row"].clone()],
+            None,
+        )
+        .unwrap();
+        for i in 1..=8 {
+            let e = event(i);
+            terminal(&dir, &key_for(&e).unwrap(), &e).unwrap();
+            project_ready(&dir, &e).unwrap();
+        }
+        crate::store_index::maintain(home).unwrap();
+        let mut retries = HashMap::new();
+        scan_home(&dir, &mut retries);
+        assert!(retries.is_empty());
+        assert_eq!(
+            ConversationStore::pending_usage_status(home).unwrap()["count"],
+            0
+        );
+        assert_eq!(
+            ConversationStore::new(home)
+                .read_metadata("chat")
+                .unwrap()
+                .metadata
+                .unwrap()["runtimeTurnCount"],
+            9
+        );
+        // A synchronized line without a projection transaction or ack.
+        log::append(
+            &usage.join("requests-2027-01.jsonl"),
+            &log::encode_record(&event(9)["ledger_row"]).unwrap(),
+            None,
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..10 {
+                scope.spawn(move || {
+                    monthly::settle(home, &event(9)).unwrap();
+                    monthly::settle(home, &event(i + 10)).unwrap();
+                });
+            }
+        });
+        let mut conflict = event(9);
+        conflict["ledger_row"]["providerRequestCount"] = json!(2);
+        assert_eq!(
+            monthly::settle(home, &conflict),
+            Err(StoreError::UsageConflict)
+        );
+        for name in ["requests-2026-12.jsonl", "requests-2027-01.jsonl"] {
+            assert_eq!(
+                log::read_records(&usage.join(name), None).unwrap().len(),
+                if name.contains("2026") { 9 } else { 10 }
+            );
+        }
+        for _ in 0..2 {
+            let db = crate::store_index::open(home).unwrap();
+            assert_eq!(
+                db.0.query_row("SELECT count(*) FROM usage_dedup", [], |r| r
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                20
+            );
+            assert_eq!(db.0.query_row("SELECT runtime_turn_count FROM conversation_usage_totals WHERE conversation_id='chat'",[],|r|r.get::<_,usize>(0)).unwrap(),20);
+            drop(db);
+            fs::write(home.join("store-index.sqlite"), b"damage").unwrap();
+            crate::store_index::maintain(home).unwrap();
+        }
     }
 }

@@ -47,7 +47,7 @@ fn prefixes() -> &'static PrefixCache {
 
 fn tail_stamp(path: &Path, appended: &[u8]) -> Option<(files::FileIdentity, [u8; 32])> {
     use sha2::{Digest, Sha256};
-    let (mut file, version) = files::open(path, u64::MAX).ok()??;
+    let (mut file, version) = files::open_logical(path, u64::MAX).ok()??;
     // On coarse/non-Unix clocks an equal-size interior overwrite can be
     // indistinguishable from the old generation. Keep the streaming oracle.
     if !cfg!(unix) || version.ino == 0 || version.changed_ns % 1_000_000_000 == 0 {
@@ -786,6 +786,7 @@ impl ConversationStore {
             serde_json::from_slice::<Value>(&encoded).map_err(|_| StoreError::InvalidInput)?;
         let directory = self.write_directory()?;
         let held = recoverable_locks(&directory, Some(id), cancel)?;
+        crate::segments::recover(&directory.join(format!("{id}.jsonl")))?;
         let records = ConversationRecords::open(&directory, id, cancel)?;
         if classic {
             crate::conversation_crud::check_execution_available(&records.row.metadata, id)?;
@@ -835,6 +836,24 @@ impl ConversationStore {
                     existing.unwrap_or(false),
                     prefix.offsets.len() as u64,
                     Some(prefix.offsets),
+                )
+            } else if records
+                .body_version
+                .as_ref()
+                .is_some_and(|v| v.size >= 8 * 1024 * 1024)
+                && let Ok((count, existing, recent)) =
+                    crate::store_index::tail::append_state(self, id, candidate_id, receipt_rows)
+            {
+                records.check()?;
+                (
+                    recent,
+                    records.row.metadata.get("preview").cloned(),
+                    usize::from(existing.is_some()),
+                    existing
+                        .as_ref()
+                        .is_some_and(|old| same_message(old, &candidate)),
+                    count,
+                    None,
                 )
             } else {
                 let mut offsets = (eligible
@@ -956,11 +975,11 @@ impl ConversationStore {
         let (index, encoded_meta) = records.prepare_index(&metadata, cancel)?;
         records.check()?;
         held.check()?;
-        log::append_checked(
+        crate::segments::append(
             &records.body,
+            count,
+            &records.body_version,
             &encoded,
-            u64::MAX,
-            records.body_version.clone(),
             cancel,
         )?;
         // From this point an error does not imply the body was rolled back.
@@ -968,15 +987,24 @@ impl ConversationStore {
             .as_ref()
             .and_then(|_| files::identity(&records.body).ok().flatten());
         after_body().map_err(|_| StoreError::CommitUncertain)?;
-        log::publish_replacement(&records.index, index, &records.row.version, None, || {
-            held.check()?;
-            if files::identity(&records.stream)? != records.stream_version {
-                return Err(StoreError::VersionChanged);
-            }
-            Ok(())
-        })
+        crate::conversation_records::publish_index(
+            &records.index,
+            index,
+            &records.row.version,
+            None,
+            || {
+                held.check()?;
+                if files::identity(&records.stream)? != records.stream_version {
+                    return Err(StoreError::VersionChanged);
+                }
+                Ok(())
+            },
+        )
         .map_err(|_| StoreError::CommitUncertain)?;
         held.check().map_err(|_| StoreError::CommitUncertain)?;
+        // An unavailable projection cannot undo a durable history commit.
+        let _ =
+            crate::store_index::published(&records, &metadata, &encoded_meta, &candidate, &encoded);
         recent.push(candidate, encoded.len());
         let mut snapshot = records
             .published_snapshot(next, Some(&encoded_meta), None, Vec::new())
@@ -1104,10 +1132,16 @@ fn publish_reconciled_index(
         records.body_version.clone(),
         cancel,
     )?;
-    log::publish_replacement(&records.index, index, &records.row.version, cancel, || {
-        held.check()?;
-        records.check()
-    })?;
+    crate::conversation_records::publish_index(
+        &records.index,
+        index,
+        &records.row.version,
+        cancel,
+        || {
+            held.check()?;
+            records.check()
+        },
+    )?;
     held.check().map_err(|_| StoreError::CommitUncertain)?;
     Ok((metadata, encoded))
 }

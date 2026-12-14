@@ -1,10 +1,12 @@
 //! Single ordinary-run owner in the original Conversation index. The index
 //! records execution facts; permissions and results remain their original Stores.
+#[cfg(test)]
+use crate::durable_jsonl as log;
 use crate::{
     ConversationModelSelection, ConversationStore, HistorySnapshot, StoreError,
     conversation_records::ConversationRecords,
     conversation_write::{locks, timestamp},
-    durable_jsonl as log, files,
+    files,
 };
 use peer_protocol::{
     ConversationDispatchPhase as DispatchPhase, ConversationExecution,
@@ -429,9 +431,13 @@ impl ConversationStore {
         let (index, encoded) = records
             .prepare_index(metadata, cancel)
             .map_err(publish_error)?;
-        log::publish_replacement(&records.index, index, &records.row.version, cancel, || {
-            records.check()
-        })
+        crate::conversation_records::publish_index(
+            &records.index,
+            index,
+            &records.row.version,
+            cancel,
+            || records.check(),
+        )
         .map_err(publish_error)?;
         let finish = (|| {
             #[cfg(feature = "test-fixtures")]

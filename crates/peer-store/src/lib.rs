@@ -114,6 +114,8 @@ mod presentation;
 pub use presentation::{
     DisplayEvent, DisplayReadError, DisplaySnapshot, ResumableSessionRow, SessionMetadata,
 };
+mod segments;
+mod store_index;
 mod usage_ledger;
 pub use conversation_write::{
     ContextBoundaryCommit, ConversationModelSelection, MessageCommit, NewConversation,
