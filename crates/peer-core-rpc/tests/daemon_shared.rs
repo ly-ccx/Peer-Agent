@@ -646,7 +646,7 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
         .map(|line| line.split(' ').next().unwrap())
         .collect();
     assert_eq!(methods, ["thread/start", "thread/resume"]);
-    let ledger = fs::read_to_string(data.path().join("usage/requests.jsonl")).unwrap();
+    let ledger = pending::pending_rows(data.path());
     let rows: Vec<Value> = ledger
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -883,3 +883,6 @@ async fn codex_direct_rpc_stream_resume_approval_stop_and_usage() {
             .success()
     );
 }
+
+#[path = "../../peer-store/tests/support/pending.rs"]
+mod pending;

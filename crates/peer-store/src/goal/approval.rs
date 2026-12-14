@@ -164,7 +164,8 @@ mod tests {
         assert_eq!(rejected["status"], "cancelled");
         assert_eq!(rejected["approval"]["decision"], "reject");
 
-        let index_rows = log::read(&workspace.join("goal-plans/index.jsonl"), None).unwrap();
+        let index_rows =
+            log::read_records(&workspace.join("goal-plans/index.jsonl"), None).unwrap();
         let find_status = |id: &str| {
             index_rows
                 .iter()

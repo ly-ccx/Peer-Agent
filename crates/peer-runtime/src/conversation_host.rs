@@ -512,6 +512,7 @@ fn read_working_plan_prefix(
 
 impl NativeConversationRuntime {
     pub fn new(home: impl AsRef<Path>, access: ConversationAccess) -> Self {
+        peer_store::ConversationStore::new(home.as_ref()).resume_usage_delivery();
         // The Core session host starts before the first Bot turn. A managed open
         // repeats the check if a previous process tree has not finished exiting.
         if !access.follows_bot()
@@ -1277,7 +1278,6 @@ impl NativeConversationRuntime {
             return Err(HostError("CANCELLED"));
         }
         let store = ConversationStore::new(&self.home);
-        store.recover_runtime_usage(None)?;
         let selected = options
             .persist_model_selection
             .then_some(ConversationModelSelection {
@@ -1775,7 +1775,6 @@ impl NativeConversationRuntime {
             return Err(HostError("CANCELLED"));
         }
         let store = ConversationStore::new(&self.home);
-        store.recover_runtime_usage(None)?;
         let conversation = options.conversation_id.to_owned();
         let mut meta = store
             .read_metadata(&conversation)?
@@ -2234,7 +2233,6 @@ impl NativeConversationRuntime {
         }
 
         let store = ConversationStore::new(&self.home);
-        store.recover_runtime_usage(None)?;
         let meta = store
             .read_metadata(&conversation)?
             .metadata
@@ -2950,7 +2948,9 @@ impl Host<'_> {
         // Known charges remain accountable even if a tool/connection stop is unproven.
         let billing = (|| -> Result<Option<Value>, HostError> {
             let receipt = self.store.commit_conversation_usage(&self.run)?;
-            let lifetime = receipt.receipt().map(|r| r["lifetimeUsage"].clone());
+            let lifetime = receipt
+                .receipt()
+                .and_then(|r| r.get("lifetimeUsage").cloned());
             self.store
                 .acknowledge_conversation_usage(&mut self.run, receipt, &now())?;
             Ok(lifetime)

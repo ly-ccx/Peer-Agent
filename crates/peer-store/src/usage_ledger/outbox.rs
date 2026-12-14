@@ -1,0 +1,535 @@
+//! Wave 1 ends at durable ready. Only the future totals transaction may issue ack.
+//! Each immutable terminal source has a single commit boundary. The ready record
+//! itself is its checkpoint, so restart may safely revisit every source.
+use super::*;
+use std::sync::atomic::Ordering;
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write,
+    sync::{
+        LazyLock,
+        mpsc::{self, SyncSender},
+    },
+    time::Instant,
+};
+
+fn key(conversation: &str, turn: &str) -> Result<String> {
+    let mut hash = Sha256::new();
+    for part in [conversation, turn] {
+        if part.trim().is_empty() {
+            return Err(invalid());
+        }
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn key_for(event: &Value) -> Result<String> {
+    key(
+        event["conversation_id"].as_str().ok_or_else(invalid)?,
+        event["turn_id"].as_str().ok_or_else(invalid)?,
+    )
+}
+
+#[derive(serde::Serialize)]
+struct UsageReady<'a> {
+    kind: &'static str,
+    conversation_id: &'a str,
+    turn_id: &'a str,
+    ended_at_ms: i64,
+    ledger_row: &'a Value,
+}
+pub(super) fn ready(row: Value) -> Result<Value> {
+    validate_row(&row)?;
+    let at = time::OffsetDateTime::parse(
+        row["at"].as_str().ok_or_else(invalid)?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| invalid())?;
+    serde_json::to_value(UsageReady {
+        kind: "ready",
+        conversation_id: row["conversationId"].as_str().ok_or_else(invalid)?,
+        turn_id: row["id"].as_str().ok_or_else(invalid)?,
+        ended_at_ms: at.unix_timestamp_nanos().div_euclid(1_000_000) as i64,
+        ledger_row: &row,
+    })
+    .map_err(|_| invalid())
+}
+
+fn read_source(path: &Path) -> Result<Value> {
+    let bytes = files::read(path, INTENT_BYTES)?.ok_or_else(invalid)?;
+    decode(&bytes, INTENT_BYTES)
+}
+
+fn terminal(directory: &Path, hash: &str, event: &Value) -> Result<Value> {
+    let root = log::directory(directory)?;
+    let folder = log::directory(&root.join(".usage-ready"))?;
+    let path = folder.join(format!("{hash}.json"));
+    if files::identity(&path)?.is_none() {
+        let mut file = log::replacement(&path)?;
+        file.write_all(&encode(event, INTENT_BYTES)?)
+            .map_err(|_| StoreError::ReadFailed)?;
+        match log::publish_replacement(&path, file, &None, None, || Ok(())) {
+            Ok(()) => return Ok(event.clone()),
+            Err(StoreError::VersionChanged) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    let original = read_source(&path)?;
+    if !equal(&original, event)? {
+        return Err(StoreError::UsageConflict);
+    }
+    Ok(original)
+}
+
+pub(super) fn project_ready(directory: &Path, event: &Value) -> Result<()> {
+    let hash = key_for(event)?;
+    if !equal(&ready(event["ledger_row"].clone())?, event)? {
+        return Err(StoreError::UsageConflict);
+    }
+    let usage = log::directory(&directory.parent().ok_or_else(invalid)?.join("usage"))?;
+    let folder = log::directory(&usage.join("outbox"))?;
+    let path = folder.join(format!("{hash}.jsonl"));
+    let guard = DirectoryLock::acquire_recoverable(&path, Duration::from_millis(100), None)?;
+    let mut found = false;
+    let before = log::scan_records(&path, None, |_, record| {
+        let record = record.ok_or_else(invalid)?;
+        if found || !equal(&record, event)? {
+            return Err(StoreError::UsageConflict);
+        }
+        found = true;
+        Ok(())
+    })?;
+    if !found {
+        // Publish the initial LF-terminated record atomically. A process exit or
+        // short write cannot leave a partial line that blocks every later retry.
+        let mut staged = log::replacement(&path)?;
+        staged
+            .write_all(&log::encode_record(event)?)
+            .map_err(|_| StoreError::ReadFailed)?;
+        log::publish_replacement(&path, staged, &before, None, || guard.check_owned())?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct Job {
+    directory: PathBuf,
+    hash: String,
+}
+impl Job {
+    fn deliver(&self) -> Result<()> {
+        if self.hash == "legacy" {
+            return recover(&self.directory);
+        }
+        let folder = self.directory.join(".usage-ready");
+        if !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+            return Err(StoreError::ReadFailed);
+        }
+        let event = read_source(&folder.join(format!("{}.json", self.hash)))?;
+        if key_for(&event)? != self.hash {
+            return Err(StoreError::UsageConflict);
+        }
+        project_ready(&self.directory, &event)
+    }
+}
+
+struct Retry {
+    attempt: u32,
+    started: Instant,
+    next: Instant,
+}
+fn warn(hash: &str, stage: &str, error: StoreError, retry: &Retry, backlog: usize) {
+    let diagnostic = json!({"key_hash":hash,"stage":stage,"code":error.code(),"attempt":retry.attempt,
+        "next_retry_ms":retry.next.saturating_duration_since(Instant::now()).as_millis() as u64,
+        "oldest_pending_ms":retry.started.elapsed().as_millis() as u64,"backlog":backlog,"manual":retry.attempt>=10});
+    let _ = writeln!(std::io::stderr(), "{diagnostic}");
+}
+fn attempt(job: Job, retries: &mut HashMap<Job, Retry>) {
+    let now = Instant::now();
+    if retries.get(&job).is_some_and(|r| r.next > now) {
+        return;
+    }
+    match job.deliver() {
+        Ok(()) => {
+            retries.remove(&job);
+        }
+        Err(error) => {
+            let count = retries.len() + usize::from(!retries.contains_key(&job));
+            let state = retries.entry(job.clone()).or_insert(Retry {
+                attempt: 0,
+                started: now,
+                next: now,
+            });
+            state.attempt = state.attempt.saturating_add(1);
+            let seconds = (1u64 << (state.attempt - 1).min(9)).min(300);
+            state.next = now
+                + Duration::from_millis(
+                    seconds * 1000 + (uuid::Uuid::new_v4().as_u128() % 500) as u64,
+                );
+            warn(&job.hash, "outbox", error, state, count);
+            if state.attempt >= 10
+                && let Ok(queue) = log::directory(&job.directory.join(".usage-reconciliation"))
+            {
+                let _ = log::replace(
+                    &queue.join(format!("{}.json", job.hash)),
+                    json!({"key_hash":job.hash,"code":error.code(),"attempt":state.attempt})
+                        .to_string()
+                        .as_bytes(),
+                    None,
+                );
+            }
+        }
+    }
+}
+
+fn scan_home(directory: &Path, retries: &mut HashMap<Job, Retry>) {
+    if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    attempt(
+        Job {
+            directory: directory.into(),
+            hash: "legacy".into(),
+        },
+        retries,
+    );
+    let folder = directory.join(".usage-ready");
+    if !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            if let Some(hash) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_suffix(".json"))
+                && hash.len() == 64
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                attempt(
+                    Job {
+                        directory: directory.into(),
+                        hash: hash.into(),
+                    },
+                    retries,
+                );
+            }
+        }
+    }
+}
+
+// Lost wakeups trigger a source scan, never inline settlement. Existing delivery
+// files are checked only on first admission, retry, or a missed notification.
+static MISSED: AtomicBool = AtomicBool::new(false);
+fn notify(job: Job) {
+    if CHANNEL.try_send(job).is_err() {
+        MISSED.store(true, Ordering::Release);
+    }
+}
+
+fn consume(rx: mpsc::Receiver<Job>) {
+    let mut roots = HashSet::new();
+    let mut retries = HashMap::new();
+    let mut sweep = Instant::now() + Duration::from_secs(60);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(job) => {
+                if roots.insert(job.directory.clone()) {
+                    scan_home(&job.directory, &mut retries);
+                }
+                if !job.hash.is_empty() {
+                    attempt(job, &mut retries);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        for job in retries
+            .iter()
+            .filter(|(_, r)| r.next <= now)
+            .map(|(j, _)| j.clone())
+            .collect::<Vec<_>>()
+        {
+            if job.directory.exists() {
+                attempt(job, &mut retries)
+            } else {
+                retries.remove(&job);
+            }
+        }
+        if now >= sweep {
+            roots.retain(|root| root.exists());
+            if MISSED.swap(false, Ordering::AcqRel) {
+                for root in &roots {
+                    scan_home(root, &mut retries);
+                }
+            }
+            sweep = now + Duration::from_secs(60);
+        }
+    }
+}
+
+// Stderr can itself block. Keep terminal diagnostics off the execution thread
+// and independent of a stalled outbox writer.
+static ALERTS: LazyLock<SyncSender<(String, StoreError)>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::sync_channel::<(String, StoreError)>(256);
+    let _ = std::thread::Builder::new()
+        .name("usage-alerts".into())
+        .spawn(move || {
+            for (hash, error) in rx {
+                let now = Instant::now();
+                warn(
+                    &hash,
+                    "terminal",
+                    error,
+                    &Retry {
+                        attempt: 1,
+                        started: now,
+                        next: now,
+                    },
+                    1,
+                );
+            }
+        });
+    tx
+});
+
+static CHANNEL: LazyLock<SyncSender<Job>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::sync_channel(256);
+    let _ = std::thread::Builder::new()
+        .name("usage-outbox".into())
+        .spawn(move || consume(rx));
+    tx
+});
+impl ConversationStore {
+    /// Independent of the frozen ledger totals. Report an unavailable watermark
+    /// when the source cannot be inspected instead of claiming an empty queue.
+    pub fn pending_usage_status(home: &Path) -> Result<Value> {
+        let mut count = 0u64;
+        let mut oldest = None::<i64>;
+        let mut gaps = 0u64;
+        let path = home.join("conversations/.usage-ready");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                for file in fs::read_dir(path).map_err(|_| StoreError::ReadFailed)? {
+                    let file = file.map_err(|_| StoreError::ReadFailed)?;
+                    let path = file.path();
+                    if !path.extension().is_some_and(|ext| ext == "json") {
+                        continue;
+                    }
+                    let event = read_source(&path)?;
+                    if path.file_stem().and_then(|x| x.to_str()) != Some(key_for(&event)?.as_str())
+                    {
+                        return Err(invalid());
+                    }
+                    let at = event["ended_at_ms"].as_i64().ok_or_else(invalid)?;
+                    oldest = Some(oldest.map_or(at, |t| t.min(at)));
+                    if event["kind"] == "gap" {
+                        gaps += 1;
+                    } else {
+                        count += 1;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(StoreError::ReadFailed),
+        }
+        Ok(
+            json!({"status":"pending_projection","count":count,"coverageGaps":gaps,"oldestEndedAtMs":oldest}),
+        )
+    }
+
+    /// Writable hosts register for restart catch-up. Read-only store construction stays inert.
+    pub fn resume_usage_delivery(&self) {
+        notify(Job {
+            directory: self.directory.clone(),
+            hash: String::new(),
+        });
+    }
+
+    /// Freeze only allowlisted attribution and metering fields. No ledger, index,
+    /// outbox, or settlement lock is opened by the execution owner.
+    pub fn finish_runtime_usage(
+        &self,
+        id: &str,
+        usage: &RuntimeTurnUsage,
+        attribution: &Value,
+    ) -> Result<Value> {
+        if !valid_id(id, false) {
+            return Err(StoreError::InvalidInput);
+        }
+        let turn = attribution["id"]
+            .as_str()
+            .map(javascript_trim)
+            .ok_or_else(invalid)?;
+        let hash = key(id, turn)?;
+        let result = (|| {
+            let mut attrs = attribution.clone();
+            if text(&attrs["at"]).is_null() {
+                let existing = self
+                    .directory
+                    .join(".usage-ready")
+                    .join(format!("{hash}.json"));
+                if let Ok(original) = read_source(&existing) {
+                    attrs["at"] = original["ledger_row"]["at"].clone();
+                }
+            }
+            let event = match row(id, usage, &attrs).and_then(ready).and_then(|event| {
+                encode(&event, INTENT_BYTES)?;
+                Ok(event)
+            }) {
+                Ok(event) => event,
+                Err(error) => {
+                    terminal(
+                        &self.directory,
+                        &hash,
+                        &json!({"kind":"gap","conversation_id":id,"turn_id":turn,
+                        "ended_at_ms":time::OffsetDateTime::now_utc().unix_timestamp()*1000,"code":error.code()}),
+                    )?;
+                    return Err(error);
+                }
+            };
+            let saved = terminal(&self.directory, &hash, &event)?;
+            Ok(json!({"ledgerRow":saved["ledger_row"],"pending":true,"keyHash":hash}))
+        })();
+        if let Err(error) = &result {
+            let _ = ALERTS.try_send((hash.clone(), *error));
+        }
+        notify(Job {
+            directory: self.directory.clone(),
+            hash,
+        });
+        result
+    }
+
+    /// Compatibility entry for explicit import callers. A receipt means pending.
+    pub fn record_runtime_turn_usage(
+        &self,
+        id: &str,
+        usage: &RuntimeTurnUsage,
+        attribution: &Value,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Value>> {
+        log::check_cancel(cancel)?;
+        self.finish_runtime_usage(id, usage, attribution).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> Value {
+        let usage = RuntimeTurnUsage {
+            provider_request_count: 1,
+            amounts: Default::default(),
+            request_breakdown: Vec::new(),
+        };
+        ready(
+            row(
+                "chat",
+                &usage,
+                &json!({"id":"turn","at":"2026-12-14T00:00:00Z","body":"secret"}),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+    #[test]
+    fn restart_after_source_commit_or_outbox_failure_replays_exactly_once() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = log::directory(&home.path().join("conversations")).unwrap();
+        let usage = log::directory(&home.path().join("usage")).unwrap();
+        let event = fixture();
+        assert!(!event.to_string().contains("secret"));
+        let hash = key_for(&event).unwrap();
+        assert_ne!(key("a", "bc").unwrap(), key("ab", "c").unwrap());
+        terminal(&dir, &hash, &event).unwrap();
+        let blocked = usage.join("outbox");
+        fs::write(&blocked, "blocked").unwrap();
+        let mut queue = HashMap::new();
+        scan_home(&dir, &mut queue);
+        assert_eq!(queue.len(), 1);
+        let job = queue.keys().next().unwrap().clone();
+        assert_eq!(queue[&job].attempt, 1);
+        attempt(job.clone(), &mut queue);
+        assert_eq!(queue[&job].attempt, 1);
+        queue.get_mut(&job).unwrap().attempt = 9;
+        queue.get_mut(&job).unwrap().next = Instant::now();
+        attempt(job, &mut queue);
+        assert!(
+            dir.join(".usage-reconciliation")
+                .join(format!("{hash}.json"))
+                .exists()
+        );
+        fs::remove_file(&blocked).unwrap();
+        let mut restarted = HashMap::new();
+        scan_home(&dir, &mut restarted);
+        scan_home(&dir, &mut restarted);
+        assert!(restarted.is_empty());
+        let path = blocked.join(format!("{hash}.jsonl"));
+        let mut conflicting = event.clone();
+        conflicting["ledger_row"]["providerRequestCount"] = json!(2);
+        assert_eq!(
+            project_ready(&dir, &conflicting),
+            Err(StoreError::UsageConflict)
+        );
+        assert_eq!(log::read_records(&path, None).unwrap(), vec![event]);
+        assert!(!usage.join("requests.jsonl").exists());
+    }
+    #[test]
+    fn crash_after_terminal_publication_recovers_without_a_wakeup() {
+        const CHILD: &str = "PEER_TEST_USAGE_CRASH_CHILD";
+        if let Some(home) = std::env::var_os(CHILD) {
+            let dir = log::directory(&PathBuf::from(home).join("conversations")).unwrap();
+            let event = fixture();
+            terminal(&dir, &key_for(&event).unwrap(), &event).unwrap();
+            std::process::exit(77);
+        }
+        let root = tempfile::tempdir().unwrap();
+        let crash=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","usage_ledger::outbox::tests::crash_after_terminal_publication_recovers_without_a_wakeup"])
+            .env(CHILD,root.path()).status().unwrap();
+        assert_eq!(crash.code(), Some(77));
+        let dir = root.path().join("conversations");
+        let event = fixture();
+        let path = root
+            .path()
+            .join("usage/outbox")
+            .join(format!("{}.jsonl", key_for(&event).unwrap()));
+        assert!(!path.exists());
+        let mut retries = HashMap::new();
+        scan_home(&dir, &mut retries);
+        assert!(retries.is_empty());
+        assert_eq!(log::read_records(&path, None).unwrap(), vec![event]);
+        assert_eq!(
+            ConversationStore::pending_usage_status(root.path()).unwrap()["count"],
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_intent_is_read_only_and_validated_before_delivery() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = log::directory(&home.path().join("conversations")).unwrap();
+        let index = dir.join("index.jsonl");
+        let meta = json!({"id":"chat"});
+        log::replace_records(&index, std::slice::from_ref(&meta), None).unwrap();
+        let original = fs::read(&index).unwrap();
+        let event = fixture();
+        let row = &event["ledger_row"];
+        let mut intent = json!({"schemaVersion":1,"ledgerRelative":LEDGER_RELATIVE,"conversationId":"chat","before":counters(&meta),"after":next(&meta,row).unwrap(),"ledgerRow":row,"ledgerLine":format!("{row}\n"),"prefixBytes":0,"prefixSha256":format!("{:x}",Sha256::digest([]))});
+        let file = dir.join(INTENT_FILE);
+        fs::write(&file, intent.to_string()).unwrap();
+        recover(&dir).unwrap();
+        recover(&dir).unwrap();
+        assert_eq!(fs::read(&index).unwrap(), original);
+        assert_eq!(fs::read_to_string(&file).unwrap(), intent.to_string());
+        assert!(!home.path().join("usage/requests.jsonl").exists());
+        intent["prefixSha256"] = json!("0".repeat(64));
+        fs::write(&file, intent.to_string()).unwrap();
+        assert_eq!(recover(&dir), Err(StoreError::UsageConflict));
+        assert!(file.exists());
+    }
+}

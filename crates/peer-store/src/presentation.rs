@@ -101,17 +101,18 @@ impl ConversationStore {
     ) -> Result<Vec<SessionMetadata>, StoreError> {
         let path = self.directory.join("index.jsonl");
         let before = files::identity(&path)?;
-        let rows = durable_jsonl::read(&path, cancel)?;
+
         let mut ids = HashSet::new();
         let mut result = Vec::new();
-        for row in rows {
-            durable_jsonl::check_cancel(cancel)?;
+        durable_jsonl::scan_records(&path, cancel, |_, row| {
+            let Some(row) = row else { return Ok(()) };
             let meta = SessionMetadata::parse(&row)?;
             if !ids.insert(meta.id.clone()) {
                 return Err(StoreError::HistoryCorrupt);
             }
             result.push(meta);
-        }
+            Ok(())
+        })?;
         // Stable ordering keeps the source order for equal normal ISO timestamps.
         result.sort_by(|a, b| b.sort_key().cmp(a.sort_key()));
         if files::identity(&path)? != before {
@@ -130,11 +131,11 @@ impl ConversationStore {
         if before.is_none() {
             return Ok(Vec::new());
         }
-        let rows = durable_jsonl::read(&path, cancel)?;
+
         let mut ids = HashSet::new();
         let mut result = Vec::new();
-        for row in rows {
-            durable_jsonl::check_cancel(cancel)?;
+        durable_jsonl::scan_records(&path, cancel, |_, row| {
+            let Some(row) = row else { return Ok(()) };
             let id = row["id"].as_str().unwrap_or("");
             if !valid_id(id, false) || !ids.insert(id.to_owned()) {
                 return Err(StoreError::HistoryCorrupt);
@@ -142,7 +143,8 @@ impl ConversationStore {
             if let Some(entry) = ResumableSessionRow::parse(&row)? {
                 result.push(entry);
             }
-        }
+            Ok(())
+        })?;
         result.sort_by(|a, b| b.sort_key().cmp(a.sort_key()));
         if files::identity(&path)? != before {
             return Err(StoreError::VersionChanged);

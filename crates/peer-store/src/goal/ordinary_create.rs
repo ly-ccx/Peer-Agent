@@ -349,7 +349,20 @@ impl GoalStore {
         let index_path = directory.join("index.jsonl");
         let lock = DirectoryLock::acquire(&index_path, Duration::from_millis(100), cancel)?;
         let index_before = files::identity(&index_path)?;
-        let mut index = log::read(&index_path, cancel)?;
+        let mut index = super::conversation_rows(&index_path, cancel, request.conversation, None)?;
+        let mut collision = false;
+        log::scan_records(&index_path, cancel, |_, row| {
+            if let Some(row) = row
+                && row["planId"] == request.plan_id
+                && row["conversationId"] != request.conversation
+            {
+                collision = true;
+            }
+            Ok(())
+        })?;
+        if collision {
+            return Err(GoalError::Changed);
+        }
         let mut ids = HashSet::new();
         let mut revisions = Vec::new();
         let mut active = None;
@@ -482,7 +495,7 @@ impl GoalStore {
             }
             row["percent"] = json!(0);
 
-            let index_bytes = log::encode(&index)?;
+            let index_bytes = super::stage_plan(&index_path, cancel, row)?;
             let bytes = serde_json::to_vec(&promoted).map_err(|_| GoalError::Invalid)?;
             notification_exists(&changes, None, cancel)?;
             let fingerprint = format!(
@@ -495,7 +508,7 @@ impl GoalStore {
             } else {
                 "goal-accepted"
             };
-            let event = log::encode(&[json!({
+            let event = log::encode_record(&json!({
                 "reason": "persist",
                 "planId": target_plan_id,
                 "conversationId": request.conversation,
@@ -503,7 +516,7 @@ impl GoalStore {
                 "writerPid": std::process::id(),
                 "changedAt": request.at,
                 "changeKind": change_kind,
-            })])?;
+            }))?;
 
             if files::identity(&index_path)? != index_before
                 || files::identity(&target_plan_path)? != target_before
@@ -519,7 +532,7 @@ impl GoalStore {
             log::check_cancel(cancel)?;
             lock.check_owned()?;
             log::replace(&target_plan_path, &bytes, cancel)?;
-            log::replace(&index_path, &index_bytes, None).map_err(uncertain)?;
+            index_bytes.publish(None).map_err(uncertain)?;
             log::append_to_limit(&changes, &event, u64::MAX, None).map_err(uncertain)?;
             let value = self
                 .read_tool_view(request.conversation, Some(&target_plan_id), projector, None)
@@ -543,6 +556,7 @@ impl GoalStore {
             expected
         };
         let own_index = ids.contains(request.plan_id);
+        let mut index_bytes = log::stage_edit(&index_path, cancel, |_| Ok(true))?;
         if !own_index {
             let mut row = serde_json::Map::new();
             for key in [
@@ -560,9 +574,9 @@ impl GoalStore {
                 row.insert(key.into(), raw[key].clone());
             }
             row.insert("percent".into(), json!(0));
-            index.push(Value::Object(row));
+            index_bytes.push(&Value::Object(row))?;
         }
-        let index_bytes = log::encode(&index)?;
+
         let bytes = serde_json::to_vec(&raw).map_err(|_| GoalError::Invalid)?;
         let repeated = active.as_deref().filter(|id| *id != request.plan_id);
         let already_notified = repeated.is_none()
@@ -578,10 +592,10 @@ impl GoalStore {
             at.unix_timestamp_nanos() / 1_000_000,
             request.plan_id
         );
-        let event = log::encode(&[json!({"reason":"persist","planId":request.plan_id,
+        let event = log::encode_record(&json!({"reason":"persist","planId":request.plan_id,
             "conversationId":request.conversation,"revision":fingerprint,"writerPid":std::process::id(),
             "changedAt":request.at,"changeKind":if matches!(request.kind, OrdinaryGoalKind::SelfDriven) {"goal-accepted"} else {"persist"}
-        })])?;
+        }))?;
         if files::identity(&index_path)? != index_before
             || files::identity(&plan_path)? != body_before
         {
@@ -612,7 +626,7 @@ impl GoalStore {
         }
         // Once the body may exist, complete and report the actual publication.
         if !own_index {
-            log::replace(&index_path, &index_bytes, None).map_err(uncertain)?;
+            index_bytes.publish(None).map_err(uncertain)?;
         }
         if !already_notified {
             log::append_to_limit(&changes, &event, u64::MAX, None).map_err(uncertain)?;
@@ -639,6 +653,32 @@ mod tests {
             facts["active"] = json!(true);
             Ok(facts)
         }
+    }
+
+    #[test]
+    fn unrelated_history_has_no_cumulative_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = GoalStore::new(root.path());
+        let dir = log::directory(&root.path().join("goal-plans")).unwrap();
+        let mut rows = String::new();
+        for i in 0..4097 {
+            rows.push_str(&json!({"planId":format!("goal-{i}"),"conversationId":"other","padding":vec![0;18]}).to_string());
+            rows.push('\n');
+        }
+        let path = dir.join("index.jsonl");
+        std::fs::write(&path, &rows).unwrap();
+        assert!(
+            store
+                .list_by_conversation("mine", &ScopedPlanFacts, None)
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(&path, format!("{rows}{{")).unwrap();
+        assert!(
+            store
+                .list_by_conversation("mine", &ScopedPlanFacts, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -703,7 +743,7 @@ mod tests {
             .unwrap();
         assert_eq!(result["status"], "awaiting_approval");
         assert_eq!(std::fs::read(&body).unwrap(), original);
-        assert_eq!(log::read(&index, None).unwrap().len(), 1);
+        assert_eq!(log::read_records(&index, None).unwrap().len(), 1);
         let events = std::fs::read_to_string(&changes).unwrap();
         assert!(events.starts_with(&previous_events));
         assert_eq!(events.lines().count(), 4098);
@@ -807,6 +847,11 @@ mod tests {
         assert_eq!(saved["runner"]["status"], "idle");
         assert!(saved["runner"].get("interruption").is_none());
         assert!(!dir.join("new-tool-call-plan-id.json").exists());
-        assert_eq!(log::read(&dir.join("index.jsonl"), None).unwrap().len(), 1);
+        assert_eq!(
+            log::read_records(&dir.join("index.jsonl"), None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

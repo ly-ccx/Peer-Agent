@@ -31,6 +31,63 @@ async fn wait_for_worker_review(home: &Path, scope: &str, matter: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn external_matter_workers_reuse_the_supervisor_verifier_and_ledger() {
+    exercise_matter_workers(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wave_one_580_rows_four_http_receipts_during_accounting_failure() {
+    exercise_matter_workers(true).await;
+}
+
+#[cfg(unix)]
+fn seed_accounting_failure(home: &Path) -> peer_store::DirectoryLock {
+    // Item 475 distribution, counted using the same decoder as production.
+    let mut index = String::new();
+    let mut nodes = 0;
+    for i in 0usize..580 {
+        let size = match i {
+            0..560 => 116 + usize::from(i < 411),
+            560 => 187,
+            _ => 58 + usize::from(i < 569),
+        };
+        let line = json!({"id":format!("history-{i}"),"padding":vec![0;size-3]}).to_string();
+        nodes += peer_protocol::decode_json_bounded(
+            line.as_bytes(),
+            peer_protocol::JsonLimits {
+                bytes: 8388608,
+                depth: 64,
+                nodes: 65536,
+                string_bytes: 8388608,
+            },
+        )
+        .unwrap()
+        .nodes;
+        if i == 559 {
+            assert_eq!(nodes, 65371)
+        }
+        if i == 560 {
+            assert_eq!(nodes, 65558)
+        }
+        index.push_str(&line);
+        index.push('\n');
+    }
+    assert_eq!(nodes, 66668);
+    fs::create_dir_all(home.join("conversations")).unwrap();
+    fs::write(home.join("conversations/index.jsonl"), index).unwrap();
+    let usage = home.join("usage");
+    fs::create_dir_all(&usage).unwrap();
+    fs::write(usage.join("outbox"), "unwritable directory fixture").unwrap();
+    peer_store::DirectoryLock::acquire(
+        &usage.join("requests.jsonl"),
+        Duration::from_millis(100),
+        None,
+    )
+    .unwrap()
+}
+
+#[cfg(unix)]
+async fn exercise_matter_workers(large_index: bool) {
     use std::os::unix::fs::PermissionsExt;
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
@@ -72,6 +129,8 @@ async fn external_matter_workers_reuse_the_supervisor_verifier_and_ledger() {
             "authMethod":"api_key","apiKeyConfigured":true,"enabled":true}],
         "models":[{"id":"fixture-native","groupId":"openai","model":"mock-gpt","isDefault":true,"enabled":true}],
     }).to_string()).unwrap();
+    let usage = home.path().join("usage");
+    let _blocked = large_index.then(|| seed_accounting_failure(home.path()));
     let workers = [
         ("peer", "peer-builtin", &[][..]),
         (
@@ -91,6 +150,7 @@ async fn external_matter_workers_reuse_the_supervisor_verifier_and_ledger() {
         ),
     ];
     let (endpoint, observed, stop) = dossier_model(|body| {
+        if body["model"]=="external-fixture"{return sse_text_response("External worker received the model response.");}
         if let Some(matter) = live_matter_context(body) {
             let task = matter["brief"]["goal"].as_str().or(matter["goal"].as_str()).unwrap_or_default();
             let dispatched = tool_output(body, "dispatch-run-matter");
@@ -125,7 +185,7 @@ async fn external_matter_workers_reuse_the_supervisor_verifier_and_ledger() {
         sse_text_response(r#"{"passed":false,"summary":"The independent verifier observed no artifact proving this read-only candidate.","failedCriteria":[],"missingEvidence":[],"risks":[],"evidenceRefs":[]}"#)
     }).await;
     let (mut client, handle) =
-        spawn_live_server(home.path(), Some(make_test_loader(endpoint))).await;
+        spawn_live_server(home.path(), Some(make_test_loader(endpoint.clone()))).await;
     for (manifest, instance, script) in workers {
         if script.is_empty() {
             continue;
@@ -145,7 +205,16 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             )
             .unwrap();
         } else {
-            fs::write(&binary, script).unwrap();
+            if manifest == "codex" {
+                let script=std::str::from_utf8(script).unwrap().replace("        prompt = user_prompt(params", &format!(r#"        from urllib.request import Request, urlopen
+        model_request = dict(model="external-fixture", messages=[dict(role="user",content="Review the isolated baseline.")])
+        with urlopen(Request("{endpoint}", json.dumps(model_request).encode()), timeout=5) as response:
+            assert b"External worker received" in response.read()
+        prompt = user_prompt(params"#));
+                fs::write(&binary, script).unwrap();
+            } else {
+                fs::write(&binary, script).unwrap();
+            }
         }
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
         let mut settings = json!({
@@ -248,7 +317,10 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             })).await;
             assert_eq!(approved["ok"], true, "{approved}");
         }
-        let detail = wait_for_matter(&mut client, scope, id, |detail| {
+        // Debug builds repeatedly decode the full historical index during this
+        // scenario. Keep the ordinary fixture's deadline unchanged.
+        let limit = if large_index { 90 } else { 18 };
+        let detail = wait_for_matter_with_limit(&mut client, scope, id, limit, |detail| {
             detail["runs"][0]["state"] == "settled"
         })
         .await;
@@ -326,8 +398,7 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             plan["delegationOrigin"]["workerTurnLimit"].is_null(),
             "{plan}"
         );
-        let rows: Vec<Value> = fs::read_to_string(home.path().join("usage/requests.jsonl"))
-            .unwrap()
+        let rows: Vec<Value> = pending::pending_rows(home.path())
             .lines()
             .map(|row| serde_json::from_str(row).unwrap())
             .collect();
@@ -346,7 +417,41 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
         wait_for_worker_review(home.path(), scope, id).await;
         if instance == "fixture-codex" {
             codex_source = Some((id.to_owned(), run["attemptId"].clone()));
+            if large_index {
+                break;
+            }
         }
+    }
+    {
+        let receipts = observed.lock().await;
+        assert!(
+            receipts
+                .iter()
+                .any(|body| live_matter_context(body).is_some())
+        );
+        assert!(receipts.iter().any(|body| {
+            body["messages"]
+                .to_string()
+                .contains("Delegated Task: Review with peer-builtin")
+        }));
+        assert!(
+            receipts
+                .iter()
+                .any(|body| body["model"] == "external-fixture")
+        );
+        assert!(receipts.iter().any(|body| {
+            live_matter_context(body).is_none()
+                && body["model"] != "external-fixture"
+                && !body["messages"]
+                    .to_string()
+                    .contains("Delegated Task: Review with peer-builtin")
+        }));
+        assert!(!usage.join("requests.jsonl").exists());
+    }
+    if large_index {
+        client.shutdown(handle).await;
+        stop.cancel();
+        return;
     }
     let (matter, old_attempt) = codex_source.unwrap();
     let preview = client
@@ -805,7 +910,16 @@ async fn wait_for_matter(
     id: &str,
     predicate: impl Fn(&Value) -> bool,
 ) -> Value {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    wait_for_matter_with_limit(client, scope, id, 18, predicate).await
+}
+async fn wait_for_matter_with_limit(
+    client: &mut LiveTestClient,
+    scope: &str,
+    id: &str,
+    seconds: u64,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
     loop {
         let result = client
             .call(
@@ -2626,3 +2740,6 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
 #[cfg(unix)]
 #[path = "delivered_cleanup.rs"]
 mod delivered_cleanup;
+
+#[path = "../../../peer-store/tests/support/pending.rs"]
+mod pending;

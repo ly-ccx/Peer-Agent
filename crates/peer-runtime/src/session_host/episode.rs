@@ -57,7 +57,7 @@ impl NativeSessionHost {
         if max_turns.is_some_and(|limit| limit == 0 || limit > 1000) {
             return Err(HostError("invalid_max_turns"));
         }
-        self.prepare_episode_usage(cancel).await?;
+
         let current = self.current(plan_id, &now())?;
         let facts = &current.goal.facts;
         let origin = &facts["delegationOrigin"];
@@ -367,26 +367,24 @@ impl NativeSessionHost {
         .await;
         #[cfg(feature = "test-fixtures")]
         self.billing_crash_fixture("before_ledger");
-        let recorded = self
-            .persist_turn_usage(
+        if usage_accounting.has_known_usage()
+            && let Some(receipt) = self.persist_turn_usage(
                 &conversation,
-                usage_accounting.snapshot().turn_total,
-                usage_attribution,
-                &cancellation,
-                cancel,
+                &usage_accounting.snapshot().turn_total,
+                &usage_attribution,
             )
-            .await;
-        let acknowledged = match &recorded {
-            Ok(Some(receipt)) => self.acknowledge_current_usage(&budget, receipt),
-            _ => Ok(()),
-        };
+        {
+            // The independent source survives removal of this journal reference.
+            let _ = self.acknowledge_current_usage(&budget, &receipt);
+        }
         let stop = stopped?;
         // Neither a budget-write error nor a billing-write error may skip stop.
         finished?;
         background?;
-        latest_usage?;
-        acknowledged?;
-        let lifetime_usage = recorded?.map(|receipt| receipt["lifetimeUsage"].clone());
+        let lifetime_usage = metadata
+            .get("lifetimeUsage")
+            .filter(|value| value.is_object())
+            .cloned();
         if cancel.is_cancelled() {
             return Err(HostError("CANCELLED"));
         }

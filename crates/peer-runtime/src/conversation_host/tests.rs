@@ -606,7 +606,7 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
     assert_eq!(outcome.content, "Native complete.");
     assert_eq!(outcome.turns, 2);
     assert_eq!(outcome.usage.turn_total.amounts.total_tokens, 46);
-    assert_eq!(outcome.lifetime_usage.unwrap()["totalTokens"], 46);
+    assert!(outcome.lifetime_usage.is_none());
     let store = ConversationStore::new(root.path());
     let run = store
         .read_conversation_execution(&outcome.session_id)
@@ -656,7 +656,7 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
         .unwrap();
     assert_eq!(second.error, None);
     assert_eq!(second.turns, 1);
-    assert_eq!(second.lifetime_usage.unwrap()["totalTokens"], 69);
+    assert!(second.lifetime_usage.is_none());
     let requests = served.join().unwrap();
     assert_eq!(requests.len(), 3);
     let system = requests[0]["messages"][0]["content"].as_str().unwrap();
@@ -671,12 +671,18 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
             .any(|m| m["role"] == "tool"
                 && m["content"].to_string().contains("real ordinary source"))
     );
-    let ledger = std::fs::read_to_string(root.path().join("usage/requests.jsonl")).unwrap();
+    let ledger = pending::pending_rows(root.path());
     let rows: Vec<Value> = ledger
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["totalTokens"].as_u64().unwrap())
+            .sum::<u64>(),
+        69
+    );
     for row in rows {
         assert_eq!(row["groupId"], "fixture");
         assert_eq!(row["pricingSource"], "manual");
@@ -1971,3 +1977,5 @@ async fn check_managed_read(absolute: bool) {
 }
 
 mod property_session_grant;
+
+use crate::pending;

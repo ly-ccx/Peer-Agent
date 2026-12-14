@@ -64,6 +64,7 @@ impl NativeSessionHost {
     ) -> Result<Self, HostError> {
         journal.read(&NativeCoordinationReducer, None)?;
         let home = data_home.as_ref().to_owned();
+        peer_store::ConversationStore::new(&home).resume_usage_delivery();
         Ok(Self {
             goals: GoalStore::new(&home),
             resources: ExecutionResourceStore::open_existing_writable(&home)?,

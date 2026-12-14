@@ -809,10 +809,10 @@ async fn gateway_and_driver_observations_settle_one_real_ledger_row_in_either_or
                 .record_runtime_turn_usage("chat", &usage, &data, None)
                 .unwrap()
                 .unwrap();
-            assert_eq!(result["lifetimeUsage"]["totalTokens"], 10);
-            assert_eq!(result["lifetimeUsage"]["runtimeTurnCount"], 1);
+            assert_eq!(result["ledgerRow"]["totalTokens"], 10);
+            assert_eq!(result["pending"], true);
         }
-        let rows = std::fs::read_to_string(storage.path().join("usage/requests.jsonl")).unwrap();
+        let rows = pending::pending_rows(storage.path());
         assert_eq!(rows.lines().count(), 1);
         let row: Value = serde_json::from_str(&rows).unwrap();
         assert_eq!(row["providerRequestCount"], 1);
@@ -1511,3 +1511,6 @@ async fn mcp_stdio_uses_same_scope_and_disallows_ineligible_mounts() {
     write.shutdown().await.unwrap();
     serving.await.unwrap().unwrap();
 }
+
+#[path = "../../peer-store/tests/support/pending.rs"]
+mod pending;

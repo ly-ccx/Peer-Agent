@@ -567,6 +567,7 @@ impl NativeProjectHost {
             std::process::id(),
             app_version,
         )?;
+        peer_store::ConversationStore::new(&home).resume_usage_delivery();
         reap_stale_resource_claims(&home, host_identity.host_id())?;
         let coordination = Arc::new(CoordinationHub::new());
         let supervisor = Arc::new(

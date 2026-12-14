@@ -148,6 +148,7 @@ async fn spawned_codex_gets_only_one_attempts_loopback_credentials_and_stop_rele
         model: "gpt-5".into(),
         state: Mutex::new(ObservationState {
             usage: UsageObservations::new(identity.clone()),
+            breakdown: Vec::new(),
             error: None,
         }),
     });
@@ -271,7 +272,7 @@ while IFS= read -r message; do :; done
         observer.state.lock().unwrap().error.is_none(),
         "gateway failed durable settlement"
     );
-    let rows = std::fs::read_to_string(root.join("usage/requests.jsonl")).unwrap();
+    let rows = pending::pending_rows(&root);
     assert_eq!(rows.lines().count(), 1);
     assert!(!rows.contains(CANARY));
     let row: Value = serde_json::from_str(rows.trim()).unwrap();
@@ -415,3 +416,5 @@ async fn claude_control_hook_allowlist_follows_mounted_tools_and_keeps_opencode_
         })
         .await;
 }
+
+use crate::pending;

@@ -41,6 +41,18 @@ function relative(filePath) {
   return path.relative(repoRoot, filePath);
 }
 
+// ADR 161 D2.1. A cumulative budget on a JSONL table blocks unrelated sessions.
+for (const file of collectFiles('crates', ['.rs'])) {
+  const source = readFileSync(file, 'utf8').replace(/\/\/[^\n]*/g, '');
+  const names = new Set(['durable_jsonl']);
+  for (const [, name] of source.matchAll(/\bdurable_jsonl\s+as\s+(\w+)/g)) names.add(name);
+  const module = '(?:' + [...names].join('|') + ')';
+  const obsolete = new RegExp(String.raw`\b${module}\s*::\s*(?:\{[^}]*?\b)?(?:read|encode)\b`);
+  if (obsolete.test(source) || (path.basename(file) === 'durable_jsonl.rs' && /\bfn\s+(?:read|encode)\b/.test(source))) {
+    fail(`${relative(file)}: ADR 161 requires per-record JSONL validation`);
+  }
+}
+
 function assertAgentRules() {
   const agentPath = 'AGENTS.md';
   if (!existsSync(path.join(repoRoot, agentPath))) {
@@ -554,7 +566,7 @@ function assertContextAccountingPolicyIsCentralized() {
   }
   if (
     !conversationStore.includes('recordRuntimeTurnUsage')
-    || !readText('crates/peer-store/src/conversation_execution.rs').includes('self.record_runtime_turn_usage(')
+    || !readText('crates/peer-store/src/conversation_execution.rs').includes('.finish_runtime_usage(')
   ) {
     fail('Desktop/TUI must share the scoped runtime-turn persistence seam.');
   }
