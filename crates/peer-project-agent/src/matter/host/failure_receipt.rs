@@ -1,3 +1,4 @@
+use super::delivery_reply::{is_committed_reply_id, read_committed_message, visible_reply_content};
 use super::*;
 use peer_protocol::project_matter::{
     MatterFailureTransition, MatterRunFailure, MatterRunFailureReceipt,
@@ -35,15 +36,10 @@ impl MatterService {
         reply_id: &str,
     ) -> Result<()> {
         let store = ConversationStore::new(&self.home);
-        if events.is_empty() || !reply_id.starts_with("reply-") {
+        if events.is_empty() || !is_committed_reply_id(reply_id) {
             return Ok(());
         }
-        let read = |id: &str, msg: &str| {
-            store
-                .read_committed_message(id, msg)
-                .map(|s| s.history.messages.into_iter().next())
-                .map_err(|_| MatterStoreError::Unavailable)
-        };
+        let read = |id: &str, msg: &str| read_committed_message(&store, id, msg);
         for event in events {
             let payload = &event["payload"];
             if event["kind"] != "session_ended"
@@ -72,18 +68,21 @@ impl MatterService {
         let Some(at) = reply["createdAt"].as_str() else {
             return Ok(());
         };
-        if reply["role"] != "assistant"
-            || reply["kind"] != "agent_reply"
-            || !reply["content"].is_string()
-        {
+        if reply["role"] != "assistant" || reply["kind"] != "agent_reply" {
             return Ok(());
         }
+        let Some(raw_content) = reply["content"].as_str() else {
+            return Ok(());
+        };
+        let Some(visible) = visible_reply_content(raw_content) else {
+            return Ok(());
+        };
         let id = crate::sha256_json(&json!([thread, reply_id]));
         let message = json!({
             "id": format!("matter-failure-reply-{id}"),
             "role": "assistant",
             "kind": "agent_reply",
-            "content": reply["content"],
+            "content": visible,
             "createdAt": at,
         });
         store

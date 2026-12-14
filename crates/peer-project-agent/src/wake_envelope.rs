@@ -464,7 +464,7 @@ pub(crate) fn candidate_review_guidance<'a>(
         "Host independent verification has not passed. Perform full verification of `report.md`, the Git diff, candidate evidence, and `spec.md` completion criteria (running checks where evidence is missing or unverified)."
     };
     Some(format!(
-        "\nHost candidate review facts: {}\n{verification_guidance}\nRead the recorded report and candidate evidence. In this wake, record a structured disposition: call matter_resolve(outcome=done) if the criteria are supported and no user decision is required; request a revision with matter_post(kind=revision_request) or matter_handoff_run for missing or failed evidence; call matter_post(kind=needs_you) with a question, options and recommendation if you need a user decision. An ordinary text question alone does not record a decision. Review approval does not authorize merging a branch.\n",
+        "\nHost candidate review facts: {}\n{verification_guidance}\nRead the recorded report and candidate evidence. In this wake, record a structured disposition: call matter_resolve(outcome=done) if the criteria are supported and no user decision is required; request a revision with matter_post(kind=revision_request) or matter_handoff_run for missing or failed evidence; call matter_post(kind=needs_you) with a question, options and recommendation if you need a user decision. An ordinary text question alone does not record a decision. Review approval does not authorize merging a branch.\nWhen calling matter_resolve(outcome=done), put a concise, objective delivery summary in `summary` for the delivery card. Your final natural-language reply in this review turn will be bridged directly into the main chat right after the delivery card for the user: use a brief, natural conversational tone to share key outcomes, remaining risks or unverified items, and recommended next steps (do not repeat the card summary verbatim). If the delivery card is already clear enough and nothing extra needs to be said, output exactly NO_REPLY to stay silent.\n",
         json!(candidates),
     ))
 }
@@ -681,5 +681,37 @@ mod tests {
         assert!(mixed_guidance.contains(
             "for candidates without passed host verification, perform full verification"
         ));
+    }
+
+    #[test]
+    fn candidate_review_guidance_specifies_delivery_summary_vs_main_chat_reply_and_no_reply() {
+        let events = [json!({
+            "eventId": "matter-wake-delivery-division",
+            "kind": "session_ended",
+            "payload": {
+                "status": "result_ready",
+                "candidateReview": {
+                    "candidate": {"matterId": "m-3", "runId": "r-3"},
+                    "independentVerification": "passed"
+                }
+            }
+        })];
+        let guidance = candidate_review_guidance(&events)
+            .expect("candidate review guidance should be emitted");
+        assert!(
+            guidance.contains("matter_resolve(outcome=done)")
+                && guidance.contains("`summary`")
+                && guidance.contains("delivery card"),
+            "guidance must assign concise objective summary to delivery card: {guidance}"
+        );
+        assert!(
+            guidance.contains("bridged directly into the main chat right after the delivery card")
+                && guidance.contains("do not repeat the card summary verbatim"),
+            "guidance must explain final reply bridges into main chat after delivery card: {guidance}"
+        );
+        assert!(
+            guidance.contains("output exactly NO_REPLY"),
+            "guidance must offer NO_REPLY when no extra message is needed: {guidance}"
+        );
     }
 }

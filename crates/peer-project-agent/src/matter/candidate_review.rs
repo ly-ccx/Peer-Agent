@@ -1519,4 +1519,301 @@ mod tests {
             row["kind"] == "agent_reply" && row["content"] == "Handled after unwind."
         }));
     }
+
+    #[tokio::test]
+    async fn candidate_review_wake_bridges_delivery_reply_after_card_and_updates_directory_preview()
+    {
+        use crate::{
+            TurnEndKind,
+            test_model::{mock_model, sse_text, sse_tool_call, start_mock_server},
+        };
+        use peer_runtime::{
+            CancellationToken,
+            session_host::{LocalPermissionDecision, PermissionInput},
+        };
+        use std::{future::Future, pin::Pin};
+
+        struct AllowAll;
+        impl PermissionInput for AllowAll {
+            fn decide<'a>(
+                &'a mut self,
+                _request: Value,
+                _cancel: &'a CancellationToken,
+            ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+                Box::pin(async { LocalPermissionDecision::Approve })
+            }
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("README.md"), "# Peer Agent\n").unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("E2E Delivery Reply"))
+            .unwrap();
+        let scope = entry.workspace_id;
+        let main = profile.agent_conversation_id.unwrap();
+        peer_store::PolicyStore::new(home.path())
+            .initialize(
+                peer_protocol::LocalAccessLevel::AskBeforeLocal,
+                &now(),
+                None,
+            )
+            .unwrap();
+        host.ensure_lease(&scope).unwrap();
+
+        let service = MatterService::new(home.path());
+        let cancel = CancellationToken::new();
+
+        // Dispatch a read-only Matter, run its Worker to `result_ready`, and settle its wake.
+        let dispatched = service
+            .dispatch_supervised(
+                host.supervisor(),
+                &crate::matter::LiveDispatch {
+                    scope: &scope,
+                    workspace: workspace.path(),
+                    conversation_id: &main,
+                    anchors: &[],
+                    holds_lease: true,
+                },
+                &json!({
+                    "operationId": "op-e2e-dispatch-1",
+                    "title": "Audit README",
+                    "goal": "Read README.md and verify its heading",
+                    "doneMeans": ["README.md heading verified"],
+                    "specBody": "Read README.md and report the heading.",
+                    "workspaceMode": "worktree",
+                    "isolation": "none",
+                }),
+            )
+            .unwrap();
+        let matter_id = dispatched["matterId"].as_str().unwrap().to_owned();
+        let session_id = dispatched["runId"].as_str().unwrap().to_owned();
+
+        host.supervisor().promote_queued(&scope, true).unwrap();
+        let worker_server = start_mock_server(vec![
+            Box::new(|_| sse_tool_call("call-read-1", "read_file", &json!({"path": "README.md"}))),
+            Box::new(|_| sse_text("Verified README.md contains `# Peer Agent`.")),
+        ]);
+        host.run_promoted_session(
+            &scope,
+            &session_id,
+            &mock_model(&worker_server.endpoint),
+            None,
+            &mut AllowAll,
+            8,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        host.settle_worker_matter(&scope);
+
+        let rev = service
+            .get(&scope, &matter_id, &DetailPage::default())
+            .unwrap()["matter"]["revision"]
+            .as_u64()
+            .unwrap();
+        let permits = host.claim_candidate_review_permits(&scope, &cancel);
+        assert_eq!(permits.len(), 1);
+        assert_eq!(permits[0].matter_id(), matter_id);
+
+        let final_reply = "已验收交付，README 标题核对一致，可以继续后续步骤。";
+        let resolve_matter = matter_id.clone();
+        let review_server = start_mock_server(vec![
+            Box::new(move |_| {
+                sse_tool_call(
+                    "call-resolve-1",
+                    "matter_resolve",
+                    &json!({
+                        "matterId": resolve_matter,
+                        "operationId": "op-e2e-resolve-1",
+                        "expectedRevision": rev,
+                        "outcome": "done",
+                        "summary": "README.md heading verified against spec.",
+                    }),
+                )
+            }),
+            Box::new(move |_| sse_text(final_reply)),
+        ]);
+        let outcome = host
+            .run_candidate_review_wake(
+                &scope,
+                &permits[0],
+                (Some(&mock_model(&review_server.endpoint)), None),
+                Value::Null,
+            )
+            .await
+            .unwrap()
+            .expect("candidate review wake should complete");
+        assert!(matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }));
+        assert_eq!(
+            service
+                .get(&scope, &matter_id, &DetailPage::default())
+                .unwrap()["matter"]["status"],
+            "delivered"
+        );
+        drop(permits);
+
+        // Verify main chat ordering: `matter_delivery` card first, bridged `agent_reply` immediately after.
+        let main_msgs = host
+            .conversations()
+            .read_execution_history(&main)
+            .unwrap()
+            .history
+            .messages;
+        let card_idx = main_msgs
+            .iter()
+            .position(|m| m["card"] == "matter_delivery" && m["matterId"] == matter_id)
+            .expect("main chat must contain matter_delivery card");
+        let reply_idx = main_msgs
+            .iter()
+            .position(|m| {
+                m["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("matter-delivery-reply-"))
+                    && m["kind"] == "agent_reply"
+                    && m["role"] == "assistant"
+            })
+            .expect("main chat must contain bridged delivery agent_reply");
+        assert_eq!(
+            reply_idx,
+            card_idx + 1,
+            "bridged reply must immediately follow the matter_delivery card"
+        );
+        assert_eq!(main_msgs[reply_idx]["content"], final_reply);
+        let card_ms = crate::parse_iso_ms(main_msgs[card_idx]["createdAt"].as_str().unwrap())
+            .expect("card createdAt must be valid ISO");
+        let reply_ms = crate::parse_iso_ms(main_msgs[reply_idx]["createdAt"].as_str().unwrap())
+            .expect("reply createdAt must be valid ISO");
+        assert!(
+            reply_ms >= card_ms,
+            "bridged reply createdAt must not precede delivery card"
+        );
+
+        // Verify sidebar directory summary updates to the bridged natural reply.
+        let detail = host.directory().get_bot(&scope, &HashMap::new()).unwrap();
+        assert_eq!(detail.item.preview, final_reply);
+        assert_eq!(detail.item.last_preview_card, None);
+        let listed = host
+            .directory()
+            .list(&HashMap::new())
+            .into_iter()
+            .find(|item| item.workspace_id == scope)
+            .expect("workspace must appear in directory list");
+        assert_eq!(listed.preview, final_reply);
+        assert_eq!(listed.last_preview_card, None);
+
+        // Second Matter: when the main Bot resolves done and outputs NO_REPLY, keep only the delivery card.
+        let dispatched_quiet = service
+            .dispatch_supervised(
+                host.supervisor(),
+                &crate::matter::LiveDispatch {
+                    scope: &scope,
+                    workspace: workspace.path(),
+                    conversation_id: &main,
+                    anchors: &[],
+                    holds_lease: true,
+                },
+                &json!({
+                    "operationId": "op-e2e-dispatch-2",
+                    "title": "Silent README check",
+                    "goal": "Read README.md and stay quiet on delivery",
+                    "doneMeans": ["README.md checked"],
+                    "specBody": "Read README.md.",
+                    "workspaceMode": "worktree",
+                    "isolation": "none",
+                }),
+            )
+            .unwrap();
+        let quiet_matter = dispatched_quiet["matterId"].as_str().unwrap().to_owned();
+        let quiet_session = dispatched_quiet["runId"].as_str().unwrap().to_owned();
+        host.supervisor().promote_queued(&scope, true).unwrap();
+        let worker_quiet = start_mock_server(vec![
+            Box::new(|_| sse_tool_call("call-read-2", "read_file", &json!({"path": "README.md"}))),
+            Box::new(|_| sse_text("README.md checked cleanly.")),
+        ]);
+        host.run_promoted_session(
+            &scope,
+            &quiet_session,
+            &mock_model(&worker_quiet.endpoint),
+            None,
+            &mut AllowAll,
+            8,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        host.settle_worker_matter(&scope);
+        let quiet_rev = service
+            .get(&scope, &quiet_matter, &DetailPage::default())
+            .unwrap()["matter"]["revision"]
+            .as_u64()
+            .unwrap();
+        let quiet_permits = host.claim_candidate_review_permits(&scope, &cancel);
+        assert_eq!(quiet_permits.len(), 1);
+        assert_eq!(quiet_permits[0].matter_id(), quiet_matter);
+        let quiet_resolve_id = quiet_matter.clone();
+        let review_quiet = start_mock_server(vec![
+            Box::new(move |_| {
+                sse_tool_call(
+                    "call-resolve-2",
+                    "matter_resolve",
+                    &json!({
+                        "matterId": quiet_resolve_id,
+                        "operationId": "op-e2e-resolve-2",
+                        "expectedRevision": quiet_rev,
+                        "outcome": "done",
+                        "summary": "README.md checked cleanly.",
+                    }),
+                )
+            }),
+            Box::new(|_| sse_text("NO_REPLY")),
+        ]);
+        let quiet_outcome = host
+            .run_candidate_review_wake(
+                &scope,
+                &quiet_permits[0],
+                (Some(&mock_model(&review_quiet.endpoint)), None),
+                Value::Null,
+            )
+            .await
+            .unwrap()
+            .expect("quiet candidate review wake should complete");
+        assert!(matches!(
+            quiet_outcome.end,
+            TurnEndKind::QuietSettled { .. }
+        ));
+        drop(quiet_permits);
+
+        let msgs_after_quiet = host
+            .conversations()
+            .read_execution_history(&main)
+            .unwrap()
+            .history
+            .messages;
+        assert!(
+            msgs_after_quiet
+                .iter()
+                .any(|m| m["card"] == "matter_delivery" && m["matterId"] == quiet_matter),
+            "quiet delivery must still emit matter_delivery card"
+        );
+        assert_eq!(
+            msgs_after_quiet
+                .iter()
+                .filter(|m| {
+                    m["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("matter-delivery-reply-"))
+                })
+                .count(),
+            1,
+            "NO_REPLY delivery must not add a second bridged reply"
+        );
+        let quiet_detail = host.directory().get_bot(&scope, &HashMap::new()).unwrap();
+        assert_eq!(quiet_detail.item.preview, "Matter delivered");
+        assert_eq!(
+            quiet_detail.item.last_preview_card,
+            Some(crate::directory::BotPreviewCard::MatterDelivery)
+        );
+    }
 }
