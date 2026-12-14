@@ -1,4 +1,6 @@
 import type { ChatTurn } from './chatTurns';
+import { areTranscriptContextsEqual } from './subtaskMessageIdentity.ts';
+import type { ChatTranscriptContext } from './types';
 
 /** ChatTurn memo 边界真正关心的渲染输入；回调与运行时对象只比较引用。 */
 export interface ChatTurnRenderIdentity {
@@ -16,6 +18,7 @@ export interface ChatTurnRenderIdentity {
   readonly onMeasure?: unknown;
   readonly readOnly?: boolean;
   readonly highlightedMessageId?: string | null;
+  readonly transcriptContext?: ChatTranscriptContext;
 }
 
 /**
@@ -42,6 +45,7 @@ export function areChatTurnRenderPropsEqual(
     || previous.onMeasure !== next.onMeasure
     || previous.readOnly !== next.readOnly
     || previous.highlightedMessageId !== next.highlightedMessageId
+    || !areTranscriptContextsEqual(previous.transcriptContext, next.transcriptContext)
   ) {
     return false;
   }

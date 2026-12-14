@@ -1133,6 +1133,16 @@ export type TranslationKey =
   | 'projectAgent.drawer.frozenModel'
   | 'projectAgent.task.frozenModel'
   | 'projectAgent.task.frozenModelWithEffort'
+  | 'projectAgent.task.roleDispatchedTask'
+  | 'projectAgent.task.roleGuidance'
+  | 'projectAgent.task.roleUser'
+  | 'projectAgent.task.subagent'
+  | 'projectAgent.task.subagentWithModel'
+  | 'projectAgent.task.briefMatterSummary'
+  | 'projectAgent.task.briefSuccessCriteria'
+  | 'projectAgent.task.briefTurnBudget'
+  | 'projectAgent.task.briefExpand'
+  | 'projectAgent.task.briefCollapse'
   | 'projectAgent.drawer.conclusion'
   | 'projectAgent.drawer.evidence'
   | 'projectAgent.drawer.progress'
@@ -3557,6 +3567,16 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.frozenModel': '执行模型',
     'projectAgent.task.frozenModel': '这项子任务已固定使用 {name}',
     'projectAgent.task.frozenModelWithEffort': '这项子任务已固定使用 {name}（思考强度：{effort}）',
+    'projectAgent.task.roleDispatchedTask': '{name} · 派发任务',
+    'projectAgent.task.roleGuidance': '{name} · 补充指引',
+    'projectAgent.task.roleUser': '你',
+    'projectAgent.task.subagent': '子 Agent',
+    'projectAgent.task.subagentWithModel': '子 Agent · {model}',
+    'projectAgent.task.briefMatterSummary': '按当前事项规格执行并交付结果',
+    'projectAgent.task.briefSuccessCriteria': '验收标准',
+    'projectAgent.task.briefTurnBudget': '轮次预算：{count} 轮',
+    'projectAgent.task.briefExpand': '展开完整指令',
+    'projectAgent.task.briefCollapse': '收起',
     'projectAgent.drawer.conclusion': '结论',
     'projectAgent.drawer.evidence': '证据',
     'projectAgent.drawer.progress': '最近进展',
@@ -5692,6 +5712,16 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.drawer.frozenModel': 'Execution model',
     'projectAgent.task.frozenModel': 'Frozen execution model for this task: {name}',
     'projectAgent.task.frozenModelWithEffort': 'Frozen execution model for this task: {name} (Thinking effort: {effort})',
+    'projectAgent.task.roleDispatchedTask': '{name} · Dispatched task',
+    'projectAgent.task.roleGuidance': '{name} · Guidance',
+    'projectAgent.task.roleUser': 'You',
+    'projectAgent.task.subagent': 'Sub-agent',
+    'projectAgent.task.subagentWithModel': 'Sub-agent · {model}',
+    'projectAgent.task.briefMatterSummary': 'Execute against the current Matter specification',
+    'projectAgent.task.briefSuccessCriteria': 'Success criteria',
+    'projectAgent.task.briefTurnBudget': 'Turn budget: {count} turns',
+    'projectAgent.task.briefExpand': 'Show full instructions',
+    'projectAgent.task.briefCollapse': 'Collapse',
     'projectAgent.drawer.conclusion': 'Conclusion',
     'projectAgent.drawer.evidence': 'Evidence',
     'projectAgent.drawer.progress': 'Latest progress',

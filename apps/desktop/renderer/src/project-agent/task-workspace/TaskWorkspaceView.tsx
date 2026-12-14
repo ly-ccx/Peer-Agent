@@ -4,6 +4,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotProfile, InputDraftTaskRef, MatterRun, ModelRoutingMenuOption } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
+import type { ChatTranscriptContext } from '../../chat/state/types';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { BotAccessControl } from '../BotAccessControl';
 import { readDrawerSession, formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
@@ -378,6 +379,22 @@ function TaskWorkspace({
     () => (session?.planId ? { sessionId: session.sessionId, planId: session.planId } : undefined),
     [session?.sessionId, session?.planId],
   );
+  const model = useMemo(
+    () => (session ? frozenTaskModel(session, models, i18n) : null),
+    [session, models, i18n],
+  );
+  const workerModelLabel = model?.name
+    || (matterRun?.model && matterRun.model.trim().toLowerCase() !== 'default'
+      ? matterRun.model.trim()
+      : undefined);
+  const transcriptContext = useMemo<ChatTranscriptContext>(() => ({
+    kind: 'subtask',
+    leadBotName: profile.displayName,
+    workerLabel: workerModelLabel
+      ? i18n.t('projectAgent.task.subagentWithModel', { model: workerModelLabel })
+      : i18n.t('projectAgent.task.subagent'),
+    taskTitle: title,
+  }), [profile.displayName, workerModelLabel, i18n, title]);
   const handleBackFromScene = useCallback(
     () => onBackToBot(originMessageId),
     [onBackToBot, originMessageId],
@@ -447,7 +464,6 @@ function TaskWorkspace({
     const finishFocus = taskCancellationFocus(event.currentTarget);
     void cancellation.cancel({ ...session, title }, i18n).then(finishFocus, () => finishFocus(false));
   } : undefined;
-  const model = frozenTaskModel(session, models, i18n);
   // Work opened from the task list has the bot breadcrumb but no matter route.
   // The jump only locates the originating message, on the lineage row.
   const originJump = !matterId && originMessageId ? (
@@ -568,6 +584,7 @@ function TaskWorkspace({
               conversationRevision={`${session.status}:${session.sourceRevision ?? ''}:${session.observationRevision ?? ''}:${liveTick}`}
               isLive={isLiveSession}
               title={title}
+              transcriptContext={transcriptContext}
               i18n={i18n}
               isZh={isZh}
               onClose={handleBackFromScene}

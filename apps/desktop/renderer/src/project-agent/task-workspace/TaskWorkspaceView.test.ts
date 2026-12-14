@@ -43,6 +43,7 @@ const { TaskWorkingPlanStrip } = loadComponent('./TaskWorkingPlanStrip.tsx', {
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-working-plan-strip.css': {},
   '../../app/hooks/useMotionAllowed': { useMotionAllowed: () => true },
 });
+const capturedSceneCalls: Record<string, unknown>[] = [];
 const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   './taskFollowUpDraft': await import('./taskFollowUpDraft.ts'),
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon,
@@ -54,7 +55,12 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   '../state/taskCancellationFocus': {},
   '../state/botWorkState': await import('../state/botWorkState.ts'),
   '../conversation/ComposerTouchBar': { ComposerTouchBar: () => createElement('div', { className: 'bot-touchbar-strip' }) },
-  '../drawer/ConversationScene': { ConversationSceneDrawer: nothing },
+  '../drawer/ConversationScene': {
+    ConversationSceneDrawer: (props: Record<string, unknown>) => {
+      capturedSceneCalls.push(props);
+      return null;
+    },
+  },
   './TaskEvidenceInspector': { TaskEvidenceInspector },
   '../coordination/CoordinationDecision': { CoordinationDecision: ({ card }: { card?: { question?: string } }) => card ? createElement('div', { className: 'bot-coordination-decision' }, card.question) : null },
   '../matter/matterState': { createMatterOperationIds: () => ({}) },
@@ -395,4 +401,44 @@ test('matterRun renders a compact single-line Git lineage bar with short repo na
   });
   assert.doesNotMatch(sameRoot, /class="task-branch-lineage-repo"/);
   assert.match(sameRoot, /title="\/Users\/dev\/work\/Peer-Agent · PeerAgent\/dev\/0\.1\.0@13de9e28 → PeerAgent\/task\/Git-e373e8dd · worktree"/);
+});
+
+test('TaskWorkspaceView passes subtask transcriptContext with leadBotName and localized workerLabel', () => {
+  const latestContext = () => JSON.parse(JSON.stringify(capturedSceneCalls.at(-1)?.transcriptContext));
+
+  capturedSceneCalls.length = 0;
+  render(1, { modelId: 'opus-4-6', modelProviderId: 'worker-option' }, 'zh-CN');
+  assert.deepEqual(latestContext(), {
+    kind: 'subtask',
+    leadBotName: 'Bot',
+    workerLabel: '子 Agent · Claude Opus 4.6',
+    taskTitle: 'Release task',
+  });
+
+  capturedSceneCalls.length = 0;
+  render(1, { modelId: 'opus-4-6', modelProviderId: 'worker-option' }, 'en-US');
+  assert.deepEqual(latestContext(), {
+    kind: 'subtask',
+    leadBotName: 'Bot',
+    workerLabel: 'Sub-agent · Claude Opus 4.6',
+    taskTitle: 'Release task',
+  });
+
+  capturedSceneCalls.length = 0;
+  render(1, undefined, 'zh-CN');
+  assert.deepEqual(latestContext(), {
+    kind: 'subtask',
+    leadBotName: 'Bot',
+    workerLabel: '子 Agent',
+    taskTitle: 'Release task',
+  });
+
+  capturedSceneCalls.length = 0;
+  render(1, undefined, 'en-US');
+  assert.deepEqual(latestContext(), {
+    kind: 'subtask',
+    leadBotName: 'Bot',
+    workerLabel: 'Sub-agent',
+    taskTitle: 'Release task',
+  });
 });

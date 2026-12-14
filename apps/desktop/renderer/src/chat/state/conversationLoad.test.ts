@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { readMessageSenderMeta } from './subtaskMessageIdentity.ts';
 import {
   foldCliToolMessagesForDesktop,
   normalizeToolCallResultForDesktop,
@@ -133,5 +137,72 @@ describe('foldCliToolMessagesForDesktop', () => {
       normalizeToolCallResultForDesktop({ output: { kind: 'text', preview: 'hello preview' } }),
       'hello preview',
     );
+  });
+
+  it('passes through senderRole and senderKind while leaving legacy messages undefined', async () => {
+    assert.deepEqual(
+      readMessageSenderMeta({ senderRole: 'parent_bot', senderKind: 'task_brief' }),
+      { senderRole: 'parent_bot', senderKind: 'task_brief' },
+    );
+    assert.deepEqual(
+      readMessageSenderMeta({ senderRole: 'parent_bot', senderKind: 'parent_steer' }),
+      { senderRole: 'parent_bot', senderKind: 'parent_steer' },
+    );
+    assert.deepEqual(
+      readMessageSenderMeta({ senderRole: 'user', senderKind: 'user_followup' }),
+      { senderRole: 'user', senderKind: 'user_followup' },
+    );
+    assert.deepEqual(readMessageSenderMeta({ id: 'brief-legacy', role: 'user' }), {});
+    assert.deepEqual(readMessageSenderMeta({ senderRole: 'unknown', senderKind: 'invalid' }), {});
+
+    // Exercise actual loadConversationMessages with mocked clientApi.conversationsGet.
+    const source = readFileSync(new URL('./conversationLoad.ts', import.meta.url), 'utf8');
+    const exports: Record<string, unknown> = {};
+    const imports: Record<string, unknown> = {
+      '../../clientApi': {
+        clientApi: {
+          conversationsGet: async () => ({
+            meta: { mode: 'chat' },
+            window: [
+              { id: 'brief-1', role: 'user', senderRole: 'parent_bot', senderKind: 'task_brief', content: 'Task brief' },
+              { id: 'worker-input-1', role: 'user', senderRole: 'parent_bot', senderKind: 'parent_steer', content: 'Guidance' },
+              { id: 'worker-followup-1', role: 'user', senderRole: 'user', senderKind: 'user_followup', content: 'My question' },
+              { id: 'legacy-1', role: 'user', content: 'Legacy message' },
+            ],
+            cursor: null,
+            hasMore: false,
+          }),
+        },
+      },
+      './preferences': await import('./preferences.ts'),
+      './streamSegments': await import('./streamSegments.ts'),
+      './subtaskMessageIdentity': await import('./subtaskMessageIdentity.ts'),
+      './yieldToMain': await import('./yieldToMain.ts'),
+    };
+    runInNewContext(
+      ts.transpileModule(source, {
+        compilerOptions: { module: ts.ModuleKind.CommonJS },
+      }).outputText,
+      {
+        exports,
+        require(id: string) {
+          assert.ok(Object.hasOwn(imports, id), id);
+          return imports[id];
+        },
+      },
+    );
+    const loadConversationMessages = exports.loadConversationMessages as (
+      id: string,
+    ) => Promise<{ messages: Array<Record<string, unknown>> }>;
+    const loaded = await loadConversationMessages('conv-subtask');
+    assert.equal(loaded.messages.length, 4);
+    assert.equal(loaded.messages[0]?.senderRole, 'parent_bot');
+    assert.equal(loaded.messages[0]?.senderKind, 'task_brief');
+    assert.equal(loaded.messages[1]?.senderRole, 'parent_bot');
+    assert.equal(loaded.messages[1]?.senderKind, 'parent_steer');
+    assert.equal(loaded.messages[2]?.senderRole, 'user');
+    assert.equal(loaded.messages[2]?.senderKind, 'user_followup');
+    assert.equal(loaded.messages[3]?.senderRole, undefined);
+    assert.equal(loaded.messages[3]?.senderKind, undefined);
   });
 });

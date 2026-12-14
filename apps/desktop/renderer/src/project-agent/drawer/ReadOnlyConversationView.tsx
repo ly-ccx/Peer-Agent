@@ -23,7 +23,7 @@ import {
 import { shouldShowConversationLoadingPlaceholder } from '../../chat/state/conversationEmptyStatePolicy';
 import { loadConversationMessages } from '../../chat/state/conversationLoad';
 import { conversationStore } from '../../chat/state/conversationStore';
-import type { ChatAttachment } from '../../chat/state/types';
+import type { ChatAttachment, ChatTranscriptContext } from '../../chat/state/types';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
 import { projectStoredMatterUserMessage } from './storedMatterAssignment';
@@ -38,6 +38,7 @@ export interface ReadOnlyConversationViewProps {
   readonly conversationRevision?: string | null;
   readonly workspacePath?: string | null;
   readonly title: string;
+  readonly transcriptContext?: ChatTranscriptContext;
   readonly showHeader: boolean;
   readonly externalStreaming?: boolean;
   readonly isActive?: boolean;
@@ -55,6 +56,7 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
   conversationRevision,
   workspacePath,
   title,
+  transcriptContext,
   showHeader,
   externalStreaming = false,
   isActive = true,
@@ -345,6 +347,7 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
                     i18n={i18n}
                     enabled={virtualizeTurns}
                     readOnly
+                    transcriptContext={transcriptContext}
                     scrollRef={threadRef}
                     onMessageAction={handleMessageAction}
                     onBeginEdit={noopEdit}

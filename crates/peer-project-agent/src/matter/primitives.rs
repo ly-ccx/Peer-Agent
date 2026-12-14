@@ -2143,6 +2143,8 @@ impl MatterService {
             "{text}\n\nAuthoritative specification: spec.md\nUse the mounted Matter reader for spec.md and report.md if applicable."
         );
         let anchors = vec![matter_id.to_owned()];
+        let sender =
+            crate::supervisor::SessionMessageSender::from_matter_author_role(&event.author_role);
         let outcome = supervisor
             .message_matter_session(
                 crate::MessageSessionRequest {
@@ -2157,6 +2159,7 @@ impl MatterService {
                 },
                 binding,
                 None,
+                sender,
             )
             .map_err(MatterError::RuntimeRejected)?;
         let summary = &outcome.summary;

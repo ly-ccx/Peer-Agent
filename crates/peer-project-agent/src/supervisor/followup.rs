@@ -1,5 +1,34 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionMessageSender {
+    ParentBot,
+    User,
+}
+
+impl SessionMessageSender {
+    pub(crate) fn from_matter_author_role(author_role: &str) -> Self {
+        match author_role {
+            "parent_bot" | "host" => Self::ParentBot,
+            _ => Self::User,
+        }
+    }
+
+    pub(crate) fn role_str(self) -> &'static str {
+        match self {
+            Self::ParentBot => "parent_bot",
+            Self::User => "user",
+        }
+    }
+
+    pub(crate) fn kind_str(self) -> &'static str {
+        match self {
+            Self::ParentBot => "parent_steer",
+            Self::User => "user_followup",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MessageSessionRequest<'a> {
     pub workspace_id: &'a str,
@@ -92,6 +121,13 @@ impl SessionSupervisor {
         let rows = crate::read_full_conversation_messages(&self.conversations, conversation)?;
         if let Some(existing) = rows.iter().find(|row| row["id"] == message["id"]) {
             message["createdAt"] = existing["createdAt"].clone();
+            if existing.get("senderRole").is_none()
+                && existing.get("senderKind").is_none()
+                && let Some(fields) = message.as_object_mut()
+            {
+                fields.remove("senderRole");
+                fields.remove("senderKind");
+            }
             if *existing != message {
                 return Err(ProjectError::code("session_input_conflict"));
             }
@@ -123,6 +159,35 @@ impl SessionSupervisor {
         .map(|sent| sent.summary)
     }
 
+    pub(crate) fn message_session_as_parent(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        text: &str,
+        intent: &str,
+        holds_lease: bool,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        self.deliver_session_message_inner(
+            MessageSessionRequest {
+                workspace_id,
+                session_id,
+                text,
+                intent,
+                expected_epoch: None,
+                anchor_message_ids: Vec::new(),
+                worker_model_selection: None,
+                holds_lease,
+            },
+            None,
+            &[],
+            &Default::default(),
+            None,
+            None,
+            SessionMessageSender::ParentBot,
+        )
+        .map(|sent| sent.summary)
+    }
+
     pub fn message_session_full(
         &self,
         req: MessageSessionRequest<'_>,
@@ -138,7 +203,12 @@ impl SessionSupervisor {
         answer: &super::parent_coordination::AnswerIdentity<'_>,
         handoff: Option<DelegationHandoff>,
     ) -> Result<MessageSessionOutcome, ProjectError> {
-        self.deliver_session_message_inner(req, parent, attachments, answer, None, handoff)
+        let sender = if parent.is_some() {
+            SessionMessageSender::ParentBot
+        } else {
+            SessionMessageSender::User
+        };
+        self.deliver_session_message_inner(req, parent, attachments, answer, None, handoff, sender)
     }
 
     pub(crate) fn message_matter_session(
@@ -146,6 +216,7 @@ impl SessionSupervisor {
         req: MessageSessionRequest<'_>,
         matter: crate::matter::RunBinding,
         handoff: Option<DelegationHandoff>,
+        sender: SessionMessageSender,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         self.deliver_session_message_inner(
             req,
@@ -154,9 +225,11 @@ impl SessionSupervisor {
             &Default::default(),
             Some(matter),
             handoff,
+            sender,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn deliver_session_message_inner(
         &self,
         req: MessageSessionRequest<'_>,
@@ -165,6 +238,7 @@ impl SessionSupervisor {
         answer: &super::parent_coordination::AnswerIdentity<'_>,
         matter: Option<crate::matter::RunBinding>,
         handoff: Option<DelegationHandoff>,
+        sender: SessionMessageSender,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         if !req.holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
@@ -288,6 +362,7 @@ impl SessionSupervisor {
                 attachments,
                 matter,
                 handoff,
+                sender,
             );
         }
         let is_waiting = matches!(status.as_str(), "waiting_user" | "waiting_agent");
@@ -296,7 +371,7 @@ impl SessionSupervisor {
         }
         if status == "waiting_agent" && req.intent == "answer" {
             self.check_recovery_gates(&plan)?;
-            let summary = self.answer_worker_locked(&mut plan, text, attachments)?;
+            let summary = self.answer_worker_locked(&mut plan, text, attachments, sender)?;
             return Ok(outcome(summary, "answered", None));
         }
         if autonomous && !wake_amend {
@@ -347,6 +422,8 @@ impl SessionSupervisor {
         let mut message = json!({
             "id": message_id, "role": "user",
             "kind": if answered { "user_input" } else { "user_correction" },
+            "senderRole": sender.role_str(),
+            "senderKind": sender.kind_str(),
             "content": text, "followUpEpoch": epoch, "steerSeq": seq,
             "attachments": attachments, "createdAt": at,
         });
@@ -388,6 +465,7 @@ impl SessionSupervisor {
         attachments: &[Value],
         mut matter: Option<crate::matter::RunBinding>,
         handoff: Option<DelegationHandoff>,
+        sender: SessionMessageSender,
     ) -> Result<MessageSessionOutcome, ProjectError> {
         let at = now_iso();
         let text = req.text.trim();
@@ -427,6 +505,8 @@ impl SessionSupervisor {
                 conv_id,
                 json!({
                     "id": id, "role": "user", "kind": "user_followup",
+                    "senderRole": sender.role_str(),
+                    "senderKind": sender.kind_str(),
                     "content": text, "followUpEpoch": next_epoch, "attachments": attachments,
                     "createdAt": at,
                 }),

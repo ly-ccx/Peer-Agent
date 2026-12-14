@@ -311,6 +311,7 @@ impl SessionSupervisor {
         plan: &mut Value,
         text: &str,
         attachments: &[Value],
+        sender: super::SessionMessageSender,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if !waiting_parent(plan) || plan["runner"]["interruption"].is_object() {
             return Err(ProjectError::code("current_user_required"));
@@ -350,6 +351,8 @@ impl SessionSupervisor {
                 &conv_id,
                 &json!({
                     "id": answer_id, "role": "user", "kind": "agent_answer", "replyTo": [wait_id],
+                    "senderRole": sender.role_str(),
+                    "senderKind": sender.kind_str(),
                     "content": text, "attachments": attachments, "createdAt": at,
                 }),
                 &at,

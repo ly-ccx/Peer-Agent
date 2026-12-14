@@ -3001,6 +3001,8 @@ fn execute_send_agent_message(
                 "id": msg_id,
                 "role": "user",
                 "kind": "agent_message",
+                "senderRole": "parent_bot",
+                "senderKind": "parent_steer",
                 "content": text,
                 "agentMessage": msg,
                 "createdAt": at,
@@ -3022,7 +3024,7 @@ fn execute_send_agent_message(
             "accepted" | "cancelled" | "failed" | "superseded"
         )
     {
-        let _ = supervisor.message_session(
+        let _ = supervisor.message_session_as_parent(
             &state.workspace_id,
             sid,
             text,
@@ -3189,8 +3191,13 @@ fn execute_coordinate_work(
             } else {
                 "amend"
             };
-            let updated =
-                supervisor.message_session(&state.workspace_id, sid, text, intent, true)?;
+            let updated = supervisor.message_session_as_parent(
+                &state.workspace_id,
+                sid,
+                text,
+                intent,
+                true,
+            )?;
             extra_session = json!(updated);
         }
         "handoff" => {

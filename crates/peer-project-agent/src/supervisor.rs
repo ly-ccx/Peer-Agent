@@ -62,6 +62,7 @@ mod coordination_erasure;
 mod followup;
 mod isolation;
 pub(crate) mod parent_coordination;
+pub(crate) use followup::SessionMessageSender;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
 mod external_verifier;
 mod external_worker;
@@ -2888,6 +2889,8 @@ impl SessionSupervisor {
             &json!({
                 "id": format!("brief-{session_id}"),
                 "role": "user",
+                "senderRole": "parent_bot",
+                "senderKind": "task_brief",
                 "content": brief,
                 "attachments": fresh_followup_attachments.unwrap_or_default(),
                 "createdAt": at,

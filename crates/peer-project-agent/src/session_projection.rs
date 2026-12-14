@@ -3408,6 +3408,8 @@ mod tests {
                 &json!({
                     "id": format!("brief-{stub_id}"),
                     "role": "user",
+                    "senderRole": "parent_bot",
+                    "senderKind": "task_brief",
                     "content": "Brief only",
                     "createdAt": "2026-11-25T02:01:00.000Z",
                 }),

@@ -922,6 +922,7 @@ impl SessionSupervisor {
                         .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
                     self.conversations.append_message_idempotent(mailbox,&json!({
                         "id":answer["id"],"role":"user","kind":"agent_answer","replyTo":[id],"content":content,
+                        "senderRole":"parent_bot","senderKind":"parent_steer",
                         "attachments":answer["attachments"],"createdAt":answer["createdAt"],
                         "followUpEpoch":bound.follow_up_epoch,"steerSeq":seq,"receiptId":row["userDecisionReceipt"]["receiptId"],
                     }),&at,None)?;
@@ -940,6 +941,7 @@ impl SessionSupervisor {
                     }
                     self.conversations.append_message_idempotent(&bound.worker_conversation_id,&json!({
                         "id":answer["id"],"role":"user","kind":"agent_answer","replyTo":[id],"content":content,
+                        "senderRole":"parent_bot","senderKind":"parent_steer",
                         "attachments":answer["attachments"],"createdAt":answer["createdAt"],
                         "receiptId":row["userDecisionReceipt"]["receiptId"],
                     }),&at,None)?;

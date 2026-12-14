@@ -87,4 +87,34 @@ describe('chat turn render equality', () => {
       false,
     );
   });
+
+  it('rerenders when transcriptContext changes and stays stable when structurally equal', () => {
+    const [turn] = groupMessagesIntoTurns([message('user', 'user')]);
+    assert.ok(turn);
+    const base = identity(turn);
+    const subtask = {
+      ...base,
+      transcriptContext: {
+        kind: 'subtask' as const,
+        leadBotName: 'Bot',
+        workerLabel: 'Sub-agent · opus',
+      },
+    };
+
+    assert.equal(areChatTurnRenderPropsEqual(base, subtask), false);
+    assert.equal(
+      areChatTurnRenderPropsEqual(subtask, {
+        ...subtask,
+        transcriptContext: { ...subtask.transcriptContext },
+      }),
+      true,
+    );
+    assert.equal(
+      areChatTurnRenderPropsEqual(subtask, {
+        ...subtask,
+        transcriptContext: { ...subtask.transcriptContext, workerLabel: 'Sub-agent' },
+      }),
+      false,
+    );
+  });
 });
