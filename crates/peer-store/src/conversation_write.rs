@@ -1085,6 +1085,23 @@ impl ConversationStore {
             publish_reconciled_index(&held, &records, count, next, at, latest_preview, cancel)?;
         records.published_snapshot(next, Some(&encoded), None, recent.into_rows())
     }
+    /// Inject a competing metadata publication through the active fact source.
+    #[cfg(feature = "test-fixtures")]
+    pub fn fixture_edit_metadata(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut Value),
+    ) -> Result<(), StoreError> {
+        let directory = self.write_directory()?;
+        let held = recoverable_locks(&directory, None, None)?;
+        let file = directory.join("index.jsonl");
+        let version = files::identity(&file)?;
+        let mut rows = log::read_records(&file, None)?;
+        let pos = position(&rows, id)?;
+        edit(&mut rows[pos]);
+        held.publish_index(&file, &rows, &version, None)
+    }
+
     #[cfg(feature = "test-fixtures")]
     pub fn commit_message_fixture(
         &self,

@@ -545,3 +545,48 @@ fn prepared_approval_is_invisible_until_publish_and_never_waits_for_sqlite() {
         vec![challenge]
     );
 }
+
+#[test]
+fn legacy_publication_during_import_keeps_first_event_at_revision_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    fixture(home, 1, 0, 0);
+    let directory = home.join("conversations");
+    let records =
+        crate::conversation_records::ConversationRecords::open(&directory, "c0", None).unwrap();
+    // A snapshot writer selected the legacy path before the maintenance lease
+    // was released. The projection becomes available only after publication.
+    maintain(home).unwrap();
+    let mut meta = records.row.metadata.clone();
+    meta["messageCount"] = json!(1);
+    meta["contentRevision"] = json!(1);
+    let encoded = log::encode_record(&meta).unwrap();
+    let message = json!({"id":"m1","role":"user","content":"hello"});
+    let line = log::encode_record(&message).unwrap();
+    fs::write(&records.body, &line).unwrap();
+    fs::write(&records.index, &encoded).unwrap();
+    published(&records, &meta, &encoded, &message, &line).unwrap();
+    let store = ConversationStore::new(home);
+    store
+        .update_title("c0", "after import", None)
+        .unwrap()
+        .unwrap();
+    let rows = log::read_records(&records.index, None).unwrap();
+    assert_eq!(rows[0]["title"], "after import");
+    assert_eq!(rows[0]["messageCount"], 1);
+    pool::evict(home);
+    fs::write(home.join(DB), []).unwrap();
+    maintain(home).unwrap();
+    assert_eq!(
+        open(home)
+            .unwrap()
+            .0
+            .query_row(
+                "SELECT revision FROM conversations_index WHERE conversation_id='c0'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}

@@ -6272,21 +6272,14 @@ async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input
     host.submit_user_input(&ws_id, input_id, "Reply cleanly", None)
         .unwrap();
 
-    let index_path = home.path().join("conversations/index.jsonl");
+    let store = peer_store::ConversationStore::new(home.path());
     let conv_id_clone = conv_id.clone();
     let server = start_mock_server(vec![Box::new(move |_req| {
         // Sabotage the index after consumption so the missing canonical rows
         // block fallback publication and leave the pending input unsettled.
-        let mut rows: Vec<Value> = fs::read_to_string(&index_path)
-            .unwrap()
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        let row = rows.iter_mut().find(|r| r["id"] == conv_id_clone).unwrap();
-        row["messageCount"] = json!(999);
-        let edited: String = rows.iter().map(|r| format!("{r}\n")).collect();
-        fs::write(&index_path, edited).unwrap();
+        store
+            .fixture_edit_metadata(&conv_id_clone, |row| row["messageCount"] = json!(999))
+            .unwrap();
         sse_text("Fallback reply that cannot be persisted")
     })]);
 

@@ -82,38 +82,24 @@ async fn sixth_read(phase: &'static str, mutation: &'static str) {
                     .unwrap();
             } else if matches!(mutation, "binding" | "old_owner" | "unknown") {
                 // Publish a different execution scope between validation and Grant CAS.
-                let index = path.join("conversations/index.jsonl");
-                let mut rows: Vec<Value> = fs::read_to_string(&index)
-                    .unwrap()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-                let row = rows.iter_mut().find(|r| r["id"] == id).unwrap();
-                match mutation {
-                    "binding" => row["workspacePath"] = json!("foreign-scope"),
-                    "old_owner" => {
-                        row["runtimeExecution"]["owner"]["hostId"] = json!("replacement-owner")
-                    }
-                    "unknown" => {
-                        let pending = row["runtimeExecution"]["pendingTools"]
-                            .as_array_mut()
-                            .unwrap()
-                            .iter_mut()
-                            .find(|p| p["toolCallId"] == call)
-                            .unwrap();
-                        pending["phase"] = json!("outcome_unknown");
-                    }
-                    _ => unreachable!(),
-                }
-                let replacement = index.with_extension("fixture");
-                fs::write(
-                    &replacement,
-                    rows.iter()
-                        .map(|row| format!("{row}\n"))
-                        .collect::<String>(),
-                )
-                .unwrap();
-                fs::rename(replacement, index).unwrap();
+                ConversationStore::new(&path)
+                    .fixture_edit_metadata(id, |row| match mutation {
+                        "binding" => row["workspacePath"] = json!("foreign-scope"),
+                        "old_owner" => {
+                            row["runtimeExecution"]["owner"]["hostId"] = json!("replacement-owner")
+                        }
+                        "unknown" => {
+                            let pending = row["runtimeExecution"]["pendingTools"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|p| p["toolCallId"] == call)
+                                .unwrap();
+                            pending["phase"] = json!("outcome_unknown");
+                        }
+                        _ => unreachable!(),
+                    })
+                    .unwrap();
             } else {
                 let store = ConversationStore::new(&path);
                 store

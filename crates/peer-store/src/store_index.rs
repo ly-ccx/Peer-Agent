@@ -340,7 +340,10 @@ pub(crate) fn published(
     {
         let payload =
             std::str::from_utf8(encoded.strip_suffix(b"\n").unwrap_or(encoded)).map_err(|_| BAD)?;
-        if tx.execute("UPDATE conversations_index SET revision=revision+1,payload=?,updated_at=?,active=? WHERE conversation_id=?",params![payload,import::timestamp(meta),meta["status"]=="active",id]).map_err(sql)?==1{
+        // The legacy snapshot is revision zero even if maintenance finished
+        // between selecting the snapshot writer and projecting its result.
+        // Only a durable entity commit can advance the replay sequence.
+        if tx.execute("UPDATE conversations_index SET payload=?,updated_at=?,active=? WHERE conversation_id=? AND revision=0",params![payload,import::timestamp(meta),meta["status"]=="active",id]).map_err(sql)?==1{
             advance(&tx,"conversations/index.jsonl",files::identity(&records.index)?,1,encoded)?;
         }
     }

@@ -316,6 +316,8 @@ impl<'a> ConversationRecords<'a> {
     pub fn open_for_read(directory: &Path, id: &'a str) -> Result<Self, StoreError> {
         let index = directory.join("index.jsonl");
         if let Some(row) = indexed(&index, id) {
+            #[cfg(feature = "test-fixtures")]
+            sample_hook(id, "index_scan");
             return Self::from_index_row(directory, id, index, row);
         }
         let snapshot = read_cached_index(&index, Some(id))?;
