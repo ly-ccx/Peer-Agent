@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
  *                        darwin常态   darwin全屏   非darwin常态   非darwin全屏
  *  折叠 .chat-header 左缘 78px         78px          无             无
  *  Bot 工具条（距窗口左缘）84px         10px          12px           12px
+ *  全屏资源顶栏（距窗口左缘）84px       10px/8px      8px            8px
  *
  * 依据：main 以 titleBarStyle 'hiddenInset' 建窗且未设 titleBarOverlay，
  * 非 darwin 平台窗口没有任何系统窗口控件，交通灯预留只产生死空白。
@@ -143,4 +144,86 @@ test('collapsed chat-header left reservation is darwin-only, windowed and fullsc
     /:root\[data-sidebar-collapsed='true'\][^{]*\{[^}]*padding-left:\s*78px/,
   );
   assert.equal(ungated, null, '78px left reservation must be gated by data-os=darwin');
+});
+
+test('full-screen resource navigation bar matches 38px collapsed chrome rail and ghost back button', () => {
+  const bar = ruleBody(resourceCss, '.resource-navigation-bar');
+  assert.match(bar, /display:\s*flex;/);
+  assert.match(bar, /flex:\s*0 0 auto;/);
+  assert.match(bar, /height:\s*38px;/);
+  assert.match(bar, /min-height:\s*38px;/);
+  assert.match(bar, /box-sizing:\s*border-box;/);
+  assert.match(bar, /align-items:\s*center;/);
+  assert.match(bar, /padding:\s*0 var\(--bot-float-gap, var\(--space-2, 8px\)\);/);
+  assert.match(bar, /-webkit-app-region:\s*drag;/);
+  assert.doesNotMatch(bar, /min-height:\s*44px;/);
+
+  const darwinBar = ruleBody(resourceCss, ":root[data-os='darwin'] .resource-navigation-bar");
+  assert.match(darwinBar, /padding-block-start:\s*8px;/);
+  assert.match(darwinBar, /align-items:\s*flex-start;/);
+  assert.doesNotMatch(darwinBar, /padding-inline-start:|padding-left:/);
+
+  const darwinWindowedBar = ruleBody(
+    resourceCss,
+    ":root[data-os='darwin'] .app-shell:not(.is-fullscreen) .resource-navigation-bar",
+  );
+  assert.match(darwinWindowedBar, /padding-inline-start:\s*84px;/);
+
+  const leftOverrides = [...resourceCss.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selector, body]) => /\.resource-navigation-bar\s*$/.test(selector)
+      && /(?:padding-inline-start|padding-left):/.test(body));
+  assert.deepEqual(
+    leftOverrides.map(([, selector]) => selector.replace(/\/\*[\s\S]*?\*\//g, '').trim()),
+    [":root[data-os='darwin'] .app-shell:not(.is-fullscreen) .resource-navigation-bar"],
+  );
+
+  const fullPane = ruleBody(
+    resourceCss,
+    "html[data-vibrancy='true'] .bot-resource-layout[data-resource-full='true'] > .bot-resource-pane",
+  );
+  assert.match(fullPane, /padding-block-start:\s*0;/);
+  assert.match(fullPane, /padding-inline-start:\s*var\(--bot-float-gap\);/);
+
+  const exitFullPane = ruleBody(
+    resourceCss,
+    "html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resource-exit-full='true']",
+  );
+  assert.match(exitFullPane, /padding-block-start:\s*0;/);
+  assert.match(exitFullPane, /padding-inline:\s*var\(--bot-float-gap\);/);
+
+  const switcher = ruleBody(resourceCss, '.resource-navigation-bar .resource-switcher');
+  assert.match(switcher, /display:\s*inline-flex;/);
+  assert.match(switcher, /align-items:\s*center;/);
+  assert.match(switcher, /gap:\s*4px;/);
+  assert.match(switcher, /height:\s*28px;/);
+  assert.match(switcher, /min-height:\s*28px;/);
+  assert.match(switcher, /min-inline-size:\s*0;/);
+  assert.match(switcher, /padding:\s*0 10px 0 6px;/);
+  assert.match(switcher, /border:\s*0;/);
+  assert.match(switcher, /border-radius:\s*var\(--ui-radius-control-compact\);/);
+  assert.match(switcher, /background:\s*transparent;/);
+  assert.match(switcher, /box-shadow:\s*none;/);
+  assert.match(switcher, /color:\s*var\(--graphite-soft\);/);
+  assert.match(switcher, /font-size:\s*var\(--ui-font-control\);/);
+  assert.match(switcher, /font-weight:\s*500;/);
+  assert.match(switcher, /line-height:\s*1;/);
+  assert.match(switcher, /-webkit-app-region:\s*no-drag;/);
+
+  const switcherHover = ruleBody(resourceCss, '.resource-navigation-bar .resource-switcher:hover:not(:disabled)');
+  assert.match(switcherHover, /background:\s*var\(--chrome-glass-hover\);/);
+  assert.match(switcherHover, /color:\s*var\(--graphite-base\);/);
+
+  const switcherActive = ruleBody(resourceCss, '.resource-navigation-bar .resource-switcher:active:not(:disabled)');
+  assert.match(switcherActive, /background:\s*var\(--chrome-active\);/);
+  assert.match(switcherActive, /color:\s*var\(--graphite-base\);/);
+
+  const switcherFocus = ruleBody(resourceCss, '.resource-navigation-bar .resource-switcher:focus-visible');
+  assert.match(switcherFocus, /outline:\s*var\(--ui-focus-width\) solid var\(--ui-focus-color\);/);
+  assert.match(switcherFocus, /outline-offset:\s*calc\(-1 \* var\(--ui-focus-width\)\);/);
+
+  const layout = readFileSync(join(stylesDir, '../workbench/ResourceWorkspaceContext.tsx'), 'utf8');
+  assert.match(
+    layout,
+    /className="resource-switcher ui-button"[\s\S]*?<PeerIcon name="chevronLeft" size=\{14\} \/>\s*<span>\{compact && focusArea === 'primary' \? \(isZh \? '返回资源' : 'Return to resource'\) : \(isZh \? '返回对话' : 'Return to conversation'\)\}<\/span>/,
+  );
 });
