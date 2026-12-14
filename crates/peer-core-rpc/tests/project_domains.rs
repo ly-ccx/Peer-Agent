@@ -2706,12 +2706,21 @@ async fn global_bot_rpc_bootstrap_prefs_and_lifecycle() {
     assert_eq!(rebind["result"]["code"], "BUILTIN_GLOBAL_BOT_PROTECTED");
     assert!(home.path().join("global-workspace").is_dir());
     let managed_root = home.path().join("managed");
-    for name in ["Reports", "Reports-2"] {
-        let created = client.call("project.bot.create", json!({
-            "kind":"managed","managedRoot":managed_root,"name":"Reports","startFamiliarize":false
-        })).await;
+    let canonical_managed_root = home.path().canonicalize().unwrap().join("managed");
+    let mut report_ids = Vec::new();
+    let mut report_paths = Vec::new();
+    for _ in 0..2 {
+        let created = client
+            .call(
+                "project.bot.create",
+                json!({
+                    "kind":"managed","managedRoot":managed_root,"name":"Reports","startFamiliarize":false
+                }),
+            )
+            .await;
+        assert_eq!(created["result"]["ok"], true, "{created}");
         assert_eq!(
-            created["result"]["profile"]["displayName"], name,
+            created["result"]["profile"]["displayName"], "Reports",
             "{created}"
         );
         assert!(
@@ -2720,8 +2729,60 @@ async fn global_bot_rpc_bootstrap_prefs_and_lifecycle() {
                 .unwrap()
                 .contains_key("kind")
         );
-        assert!(managed_root.join(name).is_dir());
+        let ws_id = created["result"]["workspaceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(peer_project_agent::is_uuid_v4(&ws_id), "{ws_id}");
+        let expected_dir = canonical_managed_root.join(format!("bot-{}", &ws_id[..8]));
+        assert_eq!(
+            created["result"]["path"].as_str().unwrap(),
+            expected_dir.to_string_lossy().as_ref()
+        );
+        assert!(expected_dir.is_dir());
+        report_ids.push(ws_id);
+        report_paths.push(expected_dir);
     }
+    assert_ne!(report_ids[0], report_ids[1]);
+    assert_ne!(report_paths[0], report_paths[1]);
+
+    for special_name in ["UI/UX: 客服? <v2>*", "CON", ".."] {
+        let created = client
+            .call(
+                "project.bot.create",
+                json!({
+                    "kind":"managed","managedRoot":managed_root,"name":special_name,"startFamiliarize":false
+                }),
+            )
+            .await;
+        assert_eq!(created["result"]["ok"], true, "{special_name}: {created}");
+        assert_eq!(created["result"]["profile"]["displayName"], special_name);
+        let ws_id = created["result"]["workspaceId"].as_str().unwrap();
+        let expected_dir = canonical_managed_root.join(format!("bot-{}", &ws_id[..8]));
+        assert_eq!(
+            created["result"]["path"].as_str().unwrap(),
+            expected_dir.to_string_lossy().as_ref()
+        );
+        assert!(expected_dir.is_dir());
+    }
+
+    let renamed = client
+        .call(
+            "project.profile.update",
+            json!({"workspaceId": report_ids[0], "displayName": "UI/UX / Rev."}),
+        )
+        .await;
+    assert_eq!(renamed["result"]["ok"], true, "{renamed}");
+    assert_eq!(renamed["result"]["profile"]["displayName"], "UI/UX / Rev.");
+    assert_eq!(
+        ProjectRegistry::new(home.path())
+            .get(&report_ids[0])
+            .unwrap()
+            .unwrap()
+            .path,
+        report_paths[0].to_string_lossy()
+    );
+    assert!(report_paths[0].is_dir());
     drop(client);
     server.await.unwrap().unwrap();
 }

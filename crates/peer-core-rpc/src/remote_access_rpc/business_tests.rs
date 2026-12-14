@@ -405,7 +405,7 @@ async fn direct_noise_dispatch_changes_host_state_and_reconnect_cannot_revive_re
         let instance = RuntimeInstanceStore::new(home.path())
             .freeze(Some(&binding))
             .unwrap();
-        let cwd = home.path().join("bots/D3 Fixture");
+        let cwd = std::path::PathBuf::from(bot["path"].as_str().unwrap());
         let lease = CodexLease::acquire(
             home.path(),
             &cwd,

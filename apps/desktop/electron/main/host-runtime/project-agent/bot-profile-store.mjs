@@ -45,14 +45,11 @@ export function isBotWorkspaceId(value) {
   return typeof value === 'string' && WORKSPACE_DIR.test(value);
 }
 
-/** 去掉控制字符和路径分隔符，最多 40 个字。空结果返回空串。 */
+/** 去掉控制字符与零宽/双向控制字符，修剪首尾空白，最多 40 个 Unicode 标量。空结果返回空串。 */
 export function cleanDisplayName(value) {
   const stripped = String(value ?? '')
     .replace(/[\u0000-\u001f\u007f]/g, '')
-    .replace(/[\\/]/g, '')
     .replace(/[\u200b-\u200f\u202a-\u202e]/g, '')
-    .trim()
-    .replace(/[. ]+$/g, '')
     .trim();
   return Array.from(stripped).slice(0, NAME_MAX).join('');
 }

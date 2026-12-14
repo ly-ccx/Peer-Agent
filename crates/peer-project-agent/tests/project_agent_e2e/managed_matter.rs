@@ -10,9 +10,19 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
     let bot = host.create_managed_bot(Some(&managed), "技术调研").unwrap();
     let sibling = host.create_managed_bot(Some(&managed), "other").unwrap();
     assert_eq!(bot["profile"]["managed"], true, "{bot}");
+    assert_eq!(bot["profile"]["displayName"], "技术调研", "{bot}");
     let scope = bot["workspaceId"].as_str().unwrap();
     let workspace = Path::new(bot["path"].as_str().unwrap());
-    let other = Path::new(sibling["path"].as_str().unwrap()).join("secret.txt");
+    assert_eq!(
+        workspace.file_name().and_then(|n| n.to_str()),
+        Some(format!("bot-{}", &scope[..8]).as_str())
+    );
+    let sibling_workspace = Path::new(sibling["path"].as_str().unwrap());
+    let sibling_folder = sibling_workspace
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap();
+    let other = sibling_workspace.join("secret.txt");
     fs::write(&other, "private").unwrap();
     host.ensure_lease(scope).unwrap();
     let service = MatterService::new(&home);
@@ -123,7 +133,7 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
         home.join("credentials.vault.json"),
         home.join("project-runtime/matters.sqlite"),
         home.join("project-runtime/matters/other/spec.md"),
-        "../other/secret.txt".into(),
+        format!("../{sibling_folder}/secret.txt").into(),
         ".env".into(),
     ] {
         let result = registry.prepare(
