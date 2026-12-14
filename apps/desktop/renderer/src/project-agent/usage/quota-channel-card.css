@@ -1,6 +1,6 @@
-.quota-channel-grid {
+.usage-quota-grid.quota-channel-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, max(260px, 50% - 5px)), 1fr));
   gap: 10px;
   align-content: start;
 }
@@ -9,10 +9,6 @@
   outline: var(--ui-focus-width) solid oklch(from var(--ui-focus-color) l 0 h);
   outline-offset: -2px;
   box-shadow: none;
-}
-
-@media (max-width: 430px) {
-  .quota-channel-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 .quota-channel-grid[data-single='true'] {
@@ -160,8 +156,8 @@
 }
 
 .quota-channel-subs {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: fit-content(88px) minmax(0, 1fr) auto auto;
   gap: 6px;
 }
 
@@ -171,9 +167,9 @@
 
 .quota-channel-sub {
   display: grid;
-  grid-template-columns: minmax(0, 88px) minmax(0, 1fr) auto auto;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: center;
-  gap: 8px;
   min-width: 0;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -219,6 +215,7 @@
 }
 
 .quota-channel-more {
+  grid-column: 1 / -1;
   color: var(--graphite-soft);
   font-size: 11px;
 }
