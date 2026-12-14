@@ -473,9 +473,7 @@
 }
 
 .bot-user-text,
-.bot-user-quote,
-.bot-card p,
-.bot-quote-chip {
+.bot-card p {
   margin: 0;
   color: var(--graphite-base);
   font-size: var(--ui-font-body);
@@ -487,11 +485,6 @@
   font-size: var(--bot-font-body);
   font-weight: 500;
   line-height: var(--bot-line-body);
-}
-
-.bot-user-quote {
-  color: var(--graphite-soft);
-  overflow-wrap: anywhere;
 }
 
 .bot-card p {
@@ -522,20 +515,27 @@
 }
 
 .bot-reply-bar {
-  display: flex;
+  box-sizing: border-box;
+  display: inline-flex;
   align-items: center;
   align-self: flex-start;
+  gap: 6px;
   width: fit-content;
-  max-width: min(360px, 100%);
+  max-width: 100%;
   min-width: 0;
-  min-height: 44px;
-  padding: 8px 10px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 9px;
   border: 0;
   border-radius: var(--ui-radius-control-compact);
   background: color-mix(in srgb, var(--graphite-base) 6%, transparent);
   color: var(--graphite-soft);
   font: inherit;
+  font-size: var(--ui-font-meta);
+  font-weight: 400;
+  line-height: 1.35;
   text-align: left;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     color var(--za-motion-fast) var(--za-ease-standard),
@@ -546,47 +546,53 @@
   background: color-mix(in srgb, var(--graphite-base) 10%, transparent);
 }
 
-.bot-reply-bar:is(:hover, :focus-visible) .bot-reply-bar-excerpt {
+.bot-reply-bar:is(:hover, :focus-visible) .bot-reply-bar-excerpt,
+.bot-reply-bar:is(:hover, :focus-visible) .bot-reply-bar-arrow {
   color: var(--graphite-base);
 }
 
-.bot-reply-bar-copy {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  min-width: 0;
+.bot-reply-bar-icon {
+  flex: none;
+  color: var(--graphite-soft);
 }
 
 .bot-reply-bar-label {
-  flex-shrink: 0;
-  max-width: 100%;
+  flex: none;
+  max-width: 140px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--graphite-base);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.4;
+  font-size: inherit;
+  font-weight: 560;
+  line-height: inherit;
 }
 
 .bot-reply-bar-excerpt {
-  display: -webkit-box;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   color: var(--graphite-soft);
-  font-size: 12px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
+  font-size: inherit;
+  font-weight: 400;
+  line-height: inherit;
   transition: color var(--za-motion-fast) var(--za-ease-standard);
 }
 
-/* Source metadata and one exact excerpt; the whole preview locates its original. */
+.bot-reply-bar-arrow {
+  flex: none;
+  color: var(--graphite-fade);
+  transition: color var(--za-motion-fast) var(--za-ease-standard);
+}
+
+/* Single-line source pill; the whole preview locates its original. */
 .bot-reply-anchors {
-  display: grid;
-  gap: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
   min-width: 0;
   max-width: 100%;
 }
@@ -692,76 +698,8 @@
   .bot-inline-worker-row:hover .bot-inline-worker-arrow { transform: none; }
 }
 
-.bot-reply-source {
-  box-sizing: border-box;
-  width: 100%;
-  max-width: 100%;
-  padding: var(--space-3);
-}
-
-.bot-reply-source .bot-reply-bar-copy {
-  gap: var(--space-2);
-  width: 100%;
-}
-
-.bot-reply-bar-header {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-3);
-  width: 100%;
-  min-width: 0;
-  color: var(--graphite-soft);
-  font-size: var(--ui-font-meta);
-  font-weight: 400;
-  line-height: var(--ui-line-control);
-}
-
-.bot-reply-bar-source {
-  display: flex;
-  flex: 1;
-  align-items: baseline;
-  gap: var(--space-1);
-  min-width: 0;
-}
-
-.bot-reply-source .bot-reply-bar-label {
-  flex-shrink: 1;
-  color: var(--graphite-soft);
-  font-size: inherit;
-  font-weight: 400;
-  line-height: inherit;
-}
-
-.bot-reply-bar-source time {
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.bot-reply-bar-action {
-  display: inline-flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: var(--space-1);
-  margin-inline-start: auto;
-  white-space: nowrap;
-}
-
-.bot-reply-source .bot-reply-bar-excerpt {
-  display: block;
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  color: var(--graphite-base);
-  font-size: var(--ui-font-control);
-  font-weight: 400;
-  line-height: var(--ui-line-body);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 .bot-reply-body > .bot-reply-anchors {
-  margin-bottom: var(--space-4);
+  margin-bottom: var(--space-2);
 }
 
 .bot-reply-marks {
@@ -1173,30 +1111,59 @@
 }
 
 .bot-quote-chip {
+  box-sizing: border-box;
   display: flex;
-  gap: 10px;
   align-items: center;
+  gap: 6px;
   min-width: 0;
-  padding: 8px 10px;
+  height: 34px;
+  min-height: 34px;
+  margin: 0;
+  padding: 0 5px 0 11px;
   border: 0;
   border-radius: var(--ui-radius-inset);
-  background: color-mix(in srgb, var(--graphite-base) 6%, transparent);
+  background: color-mix(in srgb, var(--graphite-base) 5.5%, transparent);
   color: var(--graphite-soft);
-  font-size: 12px;
+  font-size: var(--ui-font-meta);
+  font-weight: 400;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.bot-quote-chip-icon {
+  flex: none;
+  color: var(--graphite-soft);
+}
+
+.bot-quote-chip-prefix {
+  flex: none;
+  color: var(--graphite-soft);
+  white-space: nowrap;
+}
+
+.bot-quote-chip-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
 }
 
 .bot-quote-chip button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 28px;
-  width: 28px;
-  height: 28px;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: 0;
-  border-radius: var(--ui-radius-inset);
+  border-radius: calc(var(--ui-radius-control-compact) - 2px);
   background: transparent;
   color: var(--graphite-soft);
   cursor: pointer;
+  transition:
+    background var(--za-motion-fast) var(--za-ease-standard),
+    color var(--za-motion-fast) var(--za-ease-standard);
 }
 
 .bot-quote-chip button:hover {
@@ -1521,8 +1488,8 @@
    cap the preview at the same column fraction as the bubble, then ellipsize. */
 .bot-user-quote.bot-reply-bar {
   box-sizing: border-box;
-  width: auto;
-  max-width: min(100%, calc(var(--bot-column-width) * 0.8));
+  width: fit-content;
+  max-width: min(100%, calc(var(--bot-column-width) * 0.8 - 32px));
   min-width: 0;
   margin: 0;
   overflow: hidden;
@@ -1532,7 +1499,7 @@
 .bot-reply-delivery { font-size: .6875rem; }
 @media (max-width: 1100px) {
   .bot-user { max-width: 88%; }
-  .bot-user-quote.bot-reply-bar { max-width: min(100%, calc(var(--bot-column-width) * 0.88)); }
+  .bot-user-quote.bot-reply-bar { max-width: min(100%, calc(var(--bot-column-width) * 0.88 - 32px)); }
 }
 
 @supports (corner-shape: superellipse(1.4)) {

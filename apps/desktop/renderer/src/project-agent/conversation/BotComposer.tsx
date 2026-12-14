@@ -179,9 +179,15 @@ export function BotComposer({
         </div>
       ) : null}
       {quote ? (
-        <QuoteChip text={quote} source={quoteSource || i18n.t('projectAgent.chat.quote')}
-          removeLabel={i18n.t('projectAgent.chat.quoteRemove')} onRemove={() => { onQuoteRemove(); textareaRef.current?.focus({ preventScroll: true }); }}
-          locateLabel={i18n.t('resources.quoteSource')} onLocate={onQuoteLocate} />
+        <QuoteChip
+          text={quote}
+          prefixLabel={i18n.t('projectAgent.chat.replyingTo')}
+          source={quoteSource ?? ''}
+          removeLabel={i18n.t('projectAgent.chat.quoteRemove')}
+          onRemove={() => { onQuoteRemove(); textareaRef.current?.focus({ preventScroll: true }); }}
+          locateLabel={i18n.t('resources.quoteSource')}
+          onLocate={onQuoteLocate}
+        />
       ) : null}
       <input ref={fileInput} type="file" multiple hidden onChange={event => {
         uploads.add(Array.from(event.target.files ?? []));
