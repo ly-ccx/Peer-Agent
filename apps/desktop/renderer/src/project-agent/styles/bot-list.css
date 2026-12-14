@@ -1053,7 +1053,6 @@
 }
 
 @container task-header (max-width: 475px) {
-  .bot-inspector-toggle > span,
   .bot-task-verdict > span { display: none; }
 }
 
@@ -1062,8 +1061,6 @@
   .bot-main-crumbs { gap: var(--space-1); }
   .bot-crumb-parent { padding: var(--space-1); }
   .bot-crumb-parent > span:not(.bot-avatar) { display: none; }
-  .bot-inspector-toggle,
-  .bot-main-head .bot-cap-trigger.is-inherited { padding-inline: var(--space-2); }
 }
 
 .bot-main-empty h1 {

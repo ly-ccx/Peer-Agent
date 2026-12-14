@@ -52,6 +52,43 @@ test('主聊天顶栏依次渲染能力、工作现场、工作区与机器人�
   assert.match(shell, /case 'toggleDrawer':[\s\S]*querySelector<HTMLButtonElement>\('\.bot-work-panel-toggle'\)[\s\S]*toggle.click\(\)/);
   assert.match(shell, /focusDecision: target\.focusDecision/);
   assert.equal(header.match(/ref=\{setWorkPanelTarget\}/g)?.length, 1, 'task and main headers retain the same portal slot');
+  assert.equal(header.match(/<BotResourceButton\b/g)?.length, 1, 'task and main headers share one workspace toggle slot');
+});
+
+test('子任务顶栏 4 槽严格同构对齐主聊天且任务详情使用静默 32×32 info 图标', () => {
+  const shell = readFileSync(shellUrl, 'utf8');
+  const botListCss = readFileSync(new URL('../styles/bot-list.css', import.meta.url), 'utf8');
+  const headerStart = shell.indexOf('<header className={`bot-main-head');
+  const header = shell.slice(headerStart, shell.indexOf('</header>', headerStart));
+
+  // Subtask view keeps HostLeasePill to the right of breadcrumbs and before the 4 right-side icon slots.
+  assert.match(
+    header,
+    /activeTaskSessionId\s*\?[\s\S]*?<\/nav>\s*<HostLeasePill[\s\S]*?<BotCapabilitiesButton\s+mode="inherited"/,
+  );
+  // 4-slot order mirrors main chat: capabilities -> work panel slot -> workspace -> task details (info 16px, is-icon).
+  assert.match(
+    header,
+    /<BotCapabilitiesButton\s+mode="inherited"[\s\S]*?ref=\{setWorkPanelTarget\}[\s\S]*?<BotResourceButton[\s\S]*?className=\{`bot-profile is-icon bot-inspector-toggle\$\{inspectorOpen \? ' is-active' : ''\}`\}[\s\S]*?aria-expanded=\{inspectorOpen\}[\s\S]*?aria-controls=\{inspectorOpen \? taskInspectorId : undefined\}[\s\S]*?aria-label=\{isZh \? '任务详情' : 'Task details'\}[\s\S]*?title=\{isZh \? '任务详情' : 'Task details'\}[\s\S]*?onClick=\{toggleInspector\}[\s\S]*?<PeerIcon name="info" size=\{16\} \/>/,
+  );
+
+  // Task details button no longer renders an inline text span or the colliding panelRight icon.
+  const inspectorIdx = header.indexOf('bot-inspector-toggle');
+  assert.ok(inspectorIdx > 0, 'bot-inspector-toggle button must exist in header');
+  const inspectorStart = header.lastIndexOf('<button', inspectorIdx);
+  const inspectorEnd = header.indexOf('</button>', inspectorIdx) + '</button>'.length;
+  const inspectorButton = header.slice(inspectorStart, inspectorEnd);
+  assert.doesNotMatch(inspectorButton, /<span>/);
+  assert.doesNotMatch(inspectorButton, /name="panelRight"/);
+
+  // Narrow-width container rules drop obsolete text-button overrides while retaining verdict and parent crumb collapse.
+  const narrowStart = botListCss.indexOf('@container task-header (max-width: 475px)');
+  assert.ok(narrowStart > 0, 'task-header narrow container rules must exist');
+  const narrowCss = botListCss.slice(narrowStart, botListCss.indexOf('.bot-main-empty h1', narrowStart));
+  assert.doesNotMatch(narrowCss, /\.bot-inspector-toggle\b/);
+  assert.doesNotMatch(narrowCss, /\.bot-cap-trigger\.is-inherited\b/);
+  assert.match(narrowCss, /\.bot-task-verdict > span \{ display: none; \}/);
+  assert.match(narrowCss, /\.bot-crumb-parent > span:not\(\.bot-avatar\) \{ display: none; \}/);
 });
 
 test('机器人设置入口统一通过 openBotSettingsDrawer 清理 split 并显性化顶栏交互态', () => {
