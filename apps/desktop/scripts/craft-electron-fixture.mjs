@@ -28,7 +28,7 @@ async function buildFixture(output, fixture, installFixtureApi) {
     <body><div id="root"></div><script>(${installFixtureApi.toString()})();</script><script type="module" src="./fixture.js"></script></body></html>`);
 }
 
-export async function openCraftFixture(t, fixture, installFixtureApi, { width = 1100, height = 760, focusable = true, useContentSize = false } = {}) {
+export async function openCraftFixture(t, fixture, installFixtureApi, { width = 1100, height = 760, focusable = true, env = {}, useContentSize = false } = {}) {
   const shots = process.env.PEER_CRAFT_SCREENSHOTS;
   const output = await mkdtemp(path.join(tmpdir(), 'peer-craft-'));
   let app;
@@ -48,7 +48,7 @@ export async function openCraftFixture(t, fixture, installFixtureApi, { width = 
     app.setPath('userData',${JSON.stringify(path.join(output, 'profile'))});
     app.whenReady().then(() => createWindow({ width: ${width}, height: ${height}, focusable: ${focusable}, useContentSize: ${useContentSize}, webPreferences: { sandbox: true, contextIsolation: true } })
       .loadFile(${JSON.stringify(path.join(output, 'index.html'))}));`);
-  app = await launchElectronTest({ args: [launcher], executablePath: require('electron') });
+  app = await launchElectronTest({ args: [launcher], env: { ...process.env, ...env }, executablePath: require('electron') });
   const page = await app.firstWindow();
   page.setDefaultTimeout(8_000);
   async function open(view, theme = 'light', lang = 'zh-CN') {

@@ -3999,8 +3999,11 @@ async fn delegated_verifier_unprojected_tool_name_still_ends_the_run() {
         .supervisor()
         .read_verification_detail(&entry.workspace_id, &spawned.session_id)
         .unwrap();
-    assert_eq!(detail["verdict"]["independentVerifier"], "failed");
-    assert_eq!(detail["verificationReport"]["passed"], false);
+    assert_eq!(
+        detail["verdict"]["independentVerifier"],
+        "infra_unavailable"
+    );
+    assert!(detail["verificationReport"].get("passed").is_none());
     assert_eq!(detail["verificationReport"]["error"], "tool_not_projected");
     host.close();
 }
@@ -8031,8 +8034,8 @@ async fn independent_verifier_handles_missing_parent_read_and_repairs_unindexed_
             let report = json!({
                 "passed": true,
                 "failedCriteria": [],
-                "missingEvidence": ["minor caveat emitted as string"],
-                "risks": [],
+                "missingEvidence": [],
+                "risks": ["minor caveat emitted as string"],
                 "evidenceRefs": [known[0], "/raw/workspace/readme.md"],
                 "summary": "Verified readme.md cleanly."
             });
@@ -8069,8 +8072,8 @@ async fn independent_verifier_handles_missing_parent_read_and_repairs_unindexed_
             let repaired = json!({
                 "passed": true,
                 "failedCriteria": [],
-                "missingEvidence": ["minor caveat emitted as string"],
-                "risks": [],
+                "missingEvidence": [],
+                "risks": ["minor caveat emitted as string"],
                 "evidenceRefs": [valid[0]],
                 "summary": "Verified readme.md cleanly after removing raw path ref."
             });
@@ -8126,7 +8129,7 @@ async fn independent_verifier_handles_missing_parent_read_and_repairs_unindexed_
     assert_eq!(plan["delegationOrigin"]["independentVerifier"], "passed");
     assert_eq!(plan["verificationReport"]["passed"], true);
     assert_eq!(
-        plan["verificationReport"]["missingEvidence"][0]["reason"],
+        plan["verificationReport"]["risks"][0],
         "minor caveat emitted as string"
     );
     assert!(
@@ -8271,7 +8274,10 @@ async fn independent_verifier_rejects_fabricated_refs_after_repair_and_records_c
         .supervisor()
         .find_plan_by_session(&entry.workspace_id, &spawned.session_id)
         .expect("plan");
-    assert_eq!(plan["delegationOrigin"]["independentVerifier"], "failed");
+    assert_eq!(
+        plan["delegationOrigin"]["independentVerifier"],
+        "infra_unavailable"
+    );
     assert_eq!(
         plan["verificationReport"]["error"],
         "verifier_report_invalid"
@@ -9989,7 +9995,7 @@ async fn autonomy_wake_reverification_runs_readonly_role_and_auto_accepts_after_
     ]);
     let failed = start_mock_server(vec![Box::new(|_| {
         sse_text(
-            r#"{"passed":false,"failedCriteria":[],"missingEvidence":[],"risks":[],"evidenceRefs":[],"summary":"Temporary verifier failure"}"#,
+            r#"{"passed":false,"failedCriteria":["Readme proof still missing"],"missingEvidence":[],"risks":[],"evidenceRefs":[],"summary":"Readme needs verification"}"#,
         )
     })]);
     let cancel = CancellationToken::new();

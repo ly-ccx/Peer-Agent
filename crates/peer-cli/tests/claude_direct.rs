@@ -483,11 +483,26 @@ exec "${0%/*}/fixture-python3" -I -S "${0%/*}/offline-claude.py" "$@"
         assert_cleanup(&trace(&workspace, id));
     }
 
-    let ledger = fs::read_to_string(data.join("usage/requests.jsonl")).unwrap();
-    let rows: Vec<Value> = ledger
-        .lines()
-        .map(|row| serde_json::from_str(row).unwrap())
-        .collect();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending = match peer_store::ConversationStore::pending_usage_status(&data) {
+                Err(peer_store::StoreError::VersionChanged) => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                result => result.unwrap(),
+            };
+            assert_eq!(pending["coverageGaps"], 0);
+            if pending["count"] == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("usage outbox did not drain");
+    // Production reader scans both legacy and monthly shards by billing identity.
+    let rows = peer_store::usage_queries::read_usage_request_tail(&data, 100);
     assert_eq!(rows.len(), 9);
     assert_eq!(
         rows.iter()

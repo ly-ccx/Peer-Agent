@@ -25,16 +25,36 @@ fn main() {
             lock.release()?;
             return Ok(Value::Null);
         }
+        let store = ConversationStore::new(&root);
+        let id = v["id"].as_str().unwrap();
+        if v["op"] == "recover" {
+            store.fixture_recover_legacy_usage()?;
+            return Ok(store.read_metadata(id)?.metadata.unwrap());
+        }
+        if v["op"] == "drain" {
+            store.resume_usage_delivery();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let pending = match ConversationStore::pending_usage_status(&root) {
+                    Err(StoreError::VersionChanged) if std::time::Instant::now() < deadline => {
+                        // The background worker appended an acknowledgement during the read.
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    result => result?,
+                };
+                if pending["count"] == 0 {
+                    return Ok(
+                        json!({"pending":pending,"metadata":store.read_metadata(id)?.metadata}),
+                    );
+                }
+                assert!(std::time::Instant::now() < deadline, "{pending}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         let usage: RuntimeTurnUsage = serde_json::from_value(v["input"]["usage"].clone())
             .map_err(|_| StoreError::UsageInvalid)?;
-        Ok(ConversationStore::new(root)
-            .record_runtime_turn_usage(
-                v["id"].as_str().unwrap(),
-                &usage,
-                &v["input"]["attribution"],
-                None,
-            )?
-            .unwrap_or(Value::Null))
+        store.finish_runtime_usage(id, &usage, &v["input"]["attribution"])
     })();
     println!(
         "{}",

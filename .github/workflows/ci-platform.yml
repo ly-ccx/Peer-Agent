@@ -79,7 +79,7 @@ jobs:
       - name: Archive the workspace build and native binaries
         run: |
           tar -cf "$RUNNER_TEMP/ts-build.tar" apps/desktop/dist packages/*/dist
-          tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper,examples/terminal-lifecycle} target/debug/examples/vault-fixture
+          tar -cf "$RUNNER_TEMP/desktop-binaries.tar" target/release/{peer-native,peer-credential-helper,examples/terminal-lifecycle,examples/bot-history-fixture} target/debug/examples/vault-fixture
       - uses: actions/upload-artifact@v7
         with:
           name: ci-ts-build-${{ inputs.os }}

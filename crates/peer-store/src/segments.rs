@@ -270,11 +270,7 @@ pub(crate) fn append(
         alias: layout.is_none(),
         legacy_id: legacy_id(&files::raw_identity(path)?.ok_or(BAD)?),
     };
-    files::open(&source, u64::MAX)?
-        .ok_or(BAD)?
-        .0
-        .sync_all()
-        .map_err(err)?;
+    files::sync_regular(&source)?;
     log::replace(
         &dir.join(INTENT),
         &serde_json::to_vec(&seal).map_err(|_| BAD)?,

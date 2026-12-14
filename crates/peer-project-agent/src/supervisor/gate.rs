@@ -110,7 +110,9 @@ impl SessionSupervisor {
         let snapshot = if validity != DeliveryValidity::Valid {
             codes.push("invalid_report".into());
             None
-        } else if o["readOnly"] == true {
+        } else if o["readOnly"] == true
+            || (binding["worktreePath"].is_null() && binding["effectiveIsolation"] == "none")
+        {
             None
         } else {
             let snapshot = crate::worktree::candidate_gate_head(binding);
@@ -242,6 +244,25 @@ fn small_candidate_l1() {
     for i in 0..10 {
         std::fs::write(path.join(format!("file-{i}")), "test").unwrap()
     }
+    assert!(sup.admit_review(&mut plan));
+    let before = plan["verificationV2"]["revision"].clone();
+    std::fs::write(path.join("file-0"), "edit").unwrap();
+    assert!(sup.admit_review(&mut plan));
+    assert_ne!(plan["verificationV2"]["revision"], before);
+    #[cfg(unix)]
+    {
+        let link = path.join("alias");
+        std::os::unix::fs::symlink("file-0", &link).unwrap();
+        assert!(!sup.admit_review(&mut plan));
+        std::fs::remove_file(link).unwrap();
+    }
+    let marker = git2::Repository::open(&path)
+        .unwrap()
+        .path()
+        .join("MERGE_HEAD");
+    std::fs::write(&marker, "unfinished").unwrap();
+    assert!(!sup.admit_review(&mut plan));
+    std::fs::remove_file(marker).unwrap();
     git(&path, &["add", "."]);
     commit(&path, "ten files");
     std::fs::write(path.join("untracked"), "dirty").unwrap();

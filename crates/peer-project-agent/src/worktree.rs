@@ -568,6 +568,56 @@ fn verify_worktree(
         && run_git(&canonical, &["merge-base", "--is-ancestor", base, "HEAD"]).is_ok()
 }
 
+/// Porcelain v2 includes the staged blob ids and modes. Bind the bytes
+/// missing from those records without invoking a subprocess for every file.
+fn checkout_fingerprint<'a>(
+    tree: &Path,
+    status: &str,
+    records: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let mut digest = Sha256::new();
+    digest.update(Sha256::digest(status.as_bytes()));
+    let mut changed = false;
+    for record in records {
+        if record.starts_with("# ") {
+            continue;
+        }
+        let relative = if let Some(name) = record.strip_prefix("? ") {
+            name
+        } else {
+            // 1 XY sub mH mI mW hH hI path. Reject unmerged entries,
+            // symlinks and gitlinks, including staged type changes.
+            let fields: Vec<_> = record.splitn(9, ' ').collect();
+            if fields.len() != 9
+                || fields[0] != "1"
+                || fields[3..6]
+                    .iter()
+                    .any(|mode| !matches!(*mode, "000000" | "100644" | "100755"))
+            {
+                return None;
+            }
+            if fields[5] == "000000" {
+                changed |= fields[3] != "000000";
+                continue;
+            }
+            fields[8]
+        };
+        let path = tree.join(relative);
+        if !path.starts_with(tree)
+            || path.canonicalize().ok()? != path
+            || !fs::symlink_metadata(&path).ok()?.is_file()
+        {
+            return None;
+        }
+        let mut file = fs::File::open(&path).ok()?;
+        let mut content = Sha256::new();
+        io::copy(&mut file, &mut content).ok()?;
+        digest.update(content.finalize());
+        changed = true;
+    }
+    changed.then(|| format!("{:x}", digest.finalize()))
+}
+
 /// Capture L1 identity without rendering the binary patch. The independent
 /// review and merge paths still require the full registered checkout snapshot.
 pub(crate) fn candidate_gate_head(binding: &Value) -> Option<String> {
@@ -576,6 +626,7 @@ pub(crate) fn candidate_gate_head(binding: &Value) -> Option<String> {
     let common = Path::new(binding["repoCommonDir"].as_str()?);
     let base = binding["baselineCommit"].as_str()?;
     if !valid_oid(base)
+        || root.canonicalize().ok()?.as_path() != root
         || tree == root
         || tree.canonicalize().ok()?.as_path() != tree
         || binding["executionRoot"] != binding["worktreePath"]
@@ -589,24 +640,25 @@ pub(crate) fn candidate_gate_head(binding: &Value) -> Option<String> {
     {
         return None;
     }
-    let clean = local_checkout_git(
+    let status = local_checkout_git(
         tree,
         &[
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
+            "-z",
+            "--no-renames",
             "--branch",
             "--untracked-files=all",
             "--ignore-submodules=none",
         ],
     )
     .ok()?;
-    let mut lines = clean.lines();
+    let mut lines = status.split_terminator('\0');
     let head = lines.next()?.strip_prefix("# branch.oid ")?;
     if !valid_oid(head)
-        || head == base
         || lines.next()?.strip_prefix("# branch.head ")? != binding["branch"].as_str()?
-        || lines.any(|line| !line.starts_with("# "))
+        || lines.clone().any(|line| line.starts_with("u "))
     {
         return None;
     }
@@ -619,6 +671,45 @@ pub(crate) fn candidate_gate_head(binding: &Value) -> Option<String> {
         || repo.commondir().canonicalize().ok()? != common
         || repo.path().canonicalize().ok()?.parent()? != common.join("worktrees")
         || repo.head().ok()?.target()? != oid
+        || repo.head_detached().ok()?
+        || repo.state() != git2::RepositoryState::Clean
+        || [
+            "MERGE_HEAD",
+            "REBASE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ]
+        .iter()
+        .any(|name| repo.path().join(name).try_exists().unwrap_or(true))
+    {
+        return None;
+    }
+    let dirty = lines.clone().any(|line| !line.starts_with("# "));
+    if oid == ancestor {
+        // A staged change can be undone in the checkout, leaving only an
+        // index delta. Require a real change relative to HEAD in that case.
+        if !dirty
+            || (!lines.clone().any(|line| line.starts_with("? "))
+                && local_checkout_git(
+                    tree,
+                    &[
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--name-only",
+                        "-z",
+                        "HEAD",
+                        "--",
+                    ],
+                )
+                .ok()?
+                .is_empty())
+        {
+            return None;
+        }
+        return checkout_fingerprint(tree, &status, lines);
+    }
+    if dirty
         || !repo.graph_descendant_of(oid, ancestor).ok()?
         || repo.find_commit(oid).ok()?.tree_id() == repo.find_commit(ancestor).ok()?.tree_id()
     {

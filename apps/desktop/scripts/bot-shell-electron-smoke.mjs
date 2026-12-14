@@ -5,7 +5,7 @@ import { checkBotWindowMaterial } from './bot-window-material-checks.mjs';
 import { checkBotVerification } from './bot-verification-checks.mjs';
 import {checkBotProgressiveLoading} from './bot-progressive-loading-checks.mjs';
 import { checkBotLifecycleGates } from './bot-lifecycle-gate-checks.mjs';
-import { checkBotAccessPolicy } from './bot-access-policy-checks.mjs';
+import { checkBotAccessPolicy, seedAccessChild } from './bot-access-policy-checks.mjs';
 import { checkBotUserReceipt } from './bot-user-receipt-checks.mjs';
 import { checkBotAttention } from './bot-attention-checks.mjs';
 import { checkBotShellAccessibility, checkQuickChatShortcutSettingsAbsent } from './bot-shell-accessibility-checks.mjs';
@@ -25,7 +25,7 @@ import { checkBotChatDetails } from './bot-shell-chat-detail-checks.mjs';
 import { checkModelSwitchOnly } from './bot-model-switch-checks.mjs';
 import { checkSurfaceMotion } from './bot-surface-motion-checks.mjs';
 import { checkBotCoordination } from './bot-coordination-checks.mjs';
-import { checkBotTaskWorkspace } from './bot-task-workspace-checks.mjs';
+import { checkBotTaskWorkspace, seedTaskWorkspace } from './bot-task-workspace-checks.mjs';
 import { checkBotTaskDetails } from './bot-task-detail-checks.mjs';
 import { checkBotAgentActivity } from './bot-agent-activity-checks.mjs';
 import { openBotListSearch, scrollToBotMessage, selectBotByName, wheelBotConversation } from './bot-reply-details-checks.mjs';
@@ -580,6 +580,11 @@ app.whenReady().then(()=>{
   return import(${JSON.stringify(pathToFileURL(main).href)});
 }).catch(error=>{console.error(error);app.exit(1)});
 `);
+// Seed static conversations before the native host snapshots the index.
+const taskSurfaces = l2Shard ? mode.suites.includes('task-surfaces') : workSurfaces;
+const taskFixture = taskSurfaces && seedTaskWorkspace(home, fixture.bots[0]);
+const accessChild = taskSurfaces && seedAccessChild(home, fixture.bots);
+
 const env = { ...process.env, PEER_AGENT_HOME: home, PEER_AGENT_DATA_DIR: home, PEER_AGENT_DISABLE_LEGACY_MIGRATION: '1',
   PEER_CORE_ENGINE: 'rust', PEER_CORE_CLASSIC: '1', PEER_CORE_DAEMON: '0',
   PEER_CORE_BINARY_PATH: nativeCore,
@@ -849,7 +854,10 @@ const fullSuites = [
       await composer.press('Enter');
       const sample = await page.evaluate(() => globalThis.rcReceiptMeasurement);
       report.receiptSamples.push(sample.elapsed);
-      await page.locator('.bot-thread').getByText('RC scripted reply: ' + text, { exact: true }).waitFor();
+      // The 200-Bot host may still be starting its work queue. This wait
+      // follows the independently timed, five-second-bounded receipt above.
+      await page.locator('.bot-thread').getByText('RC scripted reply: ' + text, { exact: true })
+        .waitFor(fixture.scale.bots === 200 ? { timeout: 120000 } : {});
     }
     const visibleReceived = metric('received', report.receiptSamples);
     (report.metrics ??= {}).visibleReceived = visibleReceived;
@@ -928,7 +936,7 @@ const fullSuites = [
     if (l2Shard) await selectBotByName(page, 'project-000');
     await checkBotWindowMaterial({ page, until, report, captureDirectory: root });
     await checkBotTaskCancellation({ page, until, report, captureDirectory: root, commandFile: workCommand });
-    await checkBotTaskWorkspace({ page, until, report, captureDirectory: root, home,
+    await checkBotTaskWorkspace({ page, until, report, captureDirectory: root, taskFixture,
       bot: fixture.bots[0], model: botModelFixtures[0], commandFile: workCommand });
     await checkBotTaskDetails({ page, until, report, captureDirectory: root, commandFile: workCommand, readTurns: () => readObserved('turns').length });
     await checkBotLifecycleGates({page,until,report,captureDirectory:root,commandFile:workCommand});
@@ -938,7 +946,7 @@ const fullSuites = [
     await selectBotByName(page, 'project-001');
     await checkBotComposerLayout({ page, until, report, captureDirectory: root });
     await selectBotByName(page, 'project-000');
-    await checkBotAccessPolicy({ page, until, report, captureDirectory: root, home, bots: fixture.bots, commandFile: workCommand });
+    await checkBotAccessPolicy({ page, until, report, captureDirectory: root, child: accessChild, bots: fixture.bots, commandFile: workCommand });
     await checkBotCompletionReview({ page, until, report, captureDirectory: root, commandFile: workCommand });
     await checkTypography();
   }},
@@ -1232,7 +1240,7 @@ try {
     await checkTypography();
   } else if (args.includes('--access-policy-only')) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();
-    await checkBotAccessPolicy({ page, until, report, captureDirectory: root, home, bots: fixture.bots, commandFile: workCommand });
+    await checkBotAccessPolicy({ page, until, report, captureDirectory: root, child: accessChild, bots: fixture.bots, commandFile: workCommand });
   } else if (args.includes('--image-permission-only')) {
     throw Error('The retained Bot image permission checks require the A-level native view_image migration. Use --native-classic-image-only for the current Classic authorization path.');
   } else if (diagnosticsOnly) {
@@ -1251,7 +1259,7 @@ try {
     await checkSharedUiConventions({ page, app, report, captureDirectory: root, uiFixture });
   } else if (focusedTaskWorkspace) {
     await selectBotByName(page, 'project-000');
-    await checkBotTaskWorkspace({ page, until, report, captureDirectory: artifactDirectory ?? root, home,
+    await checkBotTaskWorkspace({ page, until, report, captureDirectory: artifactDirectory ?? root, taskFixture,
       bot: fixture.bots[0], model: botModelFixtures[0], commandFile: workCommand });
   } else if (args.includes('--task-detail-only')) {
     await page.locator('.bot-row').filter({ has: page.locator('.bot-row-name', { hasText: 'project-000' }) }).click();

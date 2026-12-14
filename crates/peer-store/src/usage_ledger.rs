@@ -366,6 +366,14 @@ fn scan(
 }
 pub(crate) mod monthly;
 mod outbox;
+#[cfg(feature = "test-fixtures")]
+impl ConversationStore {
+    pub fn fixture_recover_legacy_usage(&self) -> Result<()> {
+        crate::store_index::maintain(self.directory.parent().ok_or_else(invalid)?)?;
+        recover(&self.directory)
+    }
+}
+
 fn recover(directory: &Path) -> Result<()> {
     if let Some((intent, false)) = legacy_intent(directory)? {
         outbox::project_ready(directory, &outbox::ready(intent["ledgerRow"].clone())?)?;

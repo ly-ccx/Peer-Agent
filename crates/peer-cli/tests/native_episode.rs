@@ -414,28 +414,54 @@ impl Fixture {
             self.root.path().join(format!("goal-plans/{plan}.json")),
             &raw,
         );
-        let append = |path: &str, v: Value| {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(self.root.path().join(path))
+        let home = self.root.path();
+        let index = home.join("goal-plans/index.jsonl");
+        let guard =
+            peer_store::DirectoryLock::acquire(&index, std::time::Duration::from_secs(5), None)
                 .unwrap();
-            writeln!(f, "{v}").unwrap()
-        };
-        append(
-            "goal-plans/index.jsonl",
-            json!({"planId":plan,"title":"Native task","conversationId":conversation,"status":"executing","version":1,"createdAt":AT,"updatedAt":AT}),
-        );
-        if !self
-            .root
-            .path()
+        peer_store::GoalStore::new(home).publish_index_entry(
+            &json!({"planId":plan,"title":"Native task","conversationId":conversation,"status":"executing","version":1,"createdAt":AT,"updatedAt":AT}), &guard
+        ).unwrap();
+        guard.release().unwrap();
+        if !home
             .join(format!("conversations/{conversation}.jsonl"))
             .exists()
         {
-            append(
-                "conversations/index.jsonl",
-                json!({"id":conversation,"role":"work_session","workspaceId":"w","parentConversationId":"bot","title":"Native task","contentRevision":1,"messageCount":1,"createdAt":AT,"updatedAt":AT}),
-            );
-            std::fs::write(self.root.path().join(format!("conversations/{conversation}.jsonl")),format!("{}\n",json!({"id":format!("input-{conversation}"),"role":"user","content":"Carry out this assigned task through tools.","createdAt":AT}))).unwrap();
+            let input = json!({"id":format!("input-{conversation}"),"role":"user","content":"Carry out this assigned task through tools.","createdAt":AT});
+            if plan == "p" {
+                // Keep the initial offline legacy snapshot for migration tests.
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(home.join("conversations/index.jsonl"))
+                    .unwrap();
+                writeln!(f, "{}", json!({"id":conversation,"role":"work_session","workspaceId":"w","parentConversationId":"bot","title":"Native task","contentRevision":1,"messageCount":1,"createdAt":AT,"updatedAt":AT})).unwrap();
+                std::fs::write(
+                    home.join(format!("conversations/{conversation}.jsonl")),
+                    format!("{input}\n"),
+                )
+                .unwrap();
+            } else {
+                let store = peer_store::ConversationStore::new(home);
+                store
+                    .create_project_conversation(
+                        &peer_store::NewProjectConversation {
+                            id: Some(conversation),
+                            title: "Native task",
+                            workspace_id: "w",
+                            workspace_path: None,
+                            role: "work_session",
+                            parent_conversation_id: Some("bot"),
+                            mode: "chat",
+                            created_at: AT,
+                        },
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                store
+                    .append_message_idempotent(conversation, &input, AT, None)
+                    .unwrap();
+            }
         }
         let identity = HostIdentity::new(
             "fixture-seed",
@@ -1226,11 +1252,8 @@ fn real_tool_loop_reports_turn_totals_separately_and_later_tasks_start_fresh() {
         64
     );
     assert_eq!(receipt["goalAcceptance"], "pending");
-    assert_eq!(
-        receipt["lifetimeUsage"]["usageScope"],
-        "conversation_lifetime"
-    );
-    assert_eq!(receipt["lifetimeUsage"]["totalTokens"], 144);
+    assert!(receipt["lifetimeUsage"].is_null());
+    assert_usage_total(&f, 1, 144);
     assert_eq!(receipt["contextAccounting"]["authoritativeInputTokens"], 55);
     assert_eq!(
         receipt["contextAccounting"]["pressureSource"],
@@ -1294,12 +1317,8 @@ fn max_turns_retains_observed_usage_and_a_paired_actual_tool_result() {
     );
     assert_eq!(receipt["lastRequestUsage"]["requestIndex"], 1);
     assert_eq!(receipt["toolCalls"], 1);
-    assert_eq!(
-        receipt["lifetimeUsage"]["usageScope"],
-        "conversation_lifetime"
-    );
-    assert_eq!(receipt["lifetimeUsage"]["runtimeTurnCount"], 1);
-    assert_eq!(receipt["lifetimeUsage"]["totalTokens"], 16);
+    assert!(receipt["lifetimeUsage"].is_null());
+    assert_usage_total(&f, 1, 16);
     assert_eq!(
         f.history()
             .iter()
@@ -1309,12 +1328,26 @@ fn max_turns_retains_observed_usage_and_a_paired_actual_tool_result() {
     );
 }
 
+// Short-lived CLI hosts can exit before the independent monthly projector.
+#[path = "../../peer-store/tests/support/pending.rs"]
+mod pending;
 fn ledger_rows(f: &Fixture) -> Vec<Value> {
-    std::fs::read_to_string(f.root.path().join("usage/requests.jsonl"))
-        .unwrap()
+    pending::pending_rows(f.root.path())
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn assert_usage_total(f: &Fixture, turns: usize, tokens: u64) {
+    let rows = ledger_rows(f);
+    assert_eq!(rows.len(), turns);
+    assert!(rows.iter().all(|r| r["conversationId"] == "c"));
+    assert_eq!(
+        rows.iter()
+            .map(|r| r["totalTokens"].as_u64().unwrap())
+            .sum::<u64>(),
+        tokens
+    );
 }
 
 fn overflow_reply() -> String {
@@ -1608,7 +1641,7 @@ fn native_durable_compaction_rebuilds_and_recounts_exact_frozen_request() {
         let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(receipt["usage"]["providerRequestCount"], 3);
         assert_eq!(receipt["usage"]["totalTokens"], 69);
-        assert_eq!(receipt["lifetimeUsage"]["totalTokens"], 69);
+        assert_usage_total(&f, 1, 69);
         assert_eq!(receipt["contextAccounting"]["compactionEpoch"], 1);
         assert_eq!(receipt["contextAccounting"]["authoritativeInputTokens"], 20);
         assert_eq!(receipt["lastRequestUsage"]["requestPurpose"], "agent");
@@ -1842,7 +1875,7 @@ fn compaction_after_hard_exit(earlier: Option<Vec<Value>>) {
     let result: Value = serde_json::from_slice(&resumed.stdout).unwrap();
     assert_eq!(result["contextAccounting"]["compactionEpoch"], 1);
     assert_eq!(result["usage"]["totalTokens"], 16);
-    assert_eq!(result["lifetimeUsage"]["totalTokens"], 48);
+    assert_usage_total(&f, 2, 48);
     assert_eq!(
         f.history()
             .iter()
@@ -1913,18 +1946,17 @@ fn native_host_counts_frozen_requests_and_keeps_capacity_separate_from_billing()
             }
             assert_eq!(result["usage"]["providerRequestCount"], 2);
             assert_eq!(result["usage"]["totalTokens"], 46);
-            assert_eq!(result["lifetimeUsage"]["totalTokens"], 46);
+            assert_usage_total(&f, 1, 46);
             assert_eq!(
                 server.count_requests.lock().unwrap().len(),
                 1,
                 "degraded counter must not be retried on the second request"
             );
             assert_eq!(server.requests.lock().unwrap().len(), 2);
-            let meta = std::fs::read_to_string(f.root.path().join("conversations/index.jsonl"))
+            let meta = peer_store::ConversationStore::new(f.root.path())
+                .read_metadata("c")
                 .unwrap()
-                .lines()
-                .map(|s| serde_json::from_str::<Value>(s).unwrap())
-                .find(|v| v["id"] == "c")
+                .metadata
                 .unwrap();
             assert_eq!(capacity["contentRevision"], meta["contentRevision"]);
             assert_eq!(capacity["modelKey"], "provider::model");
@@ -2026,31 +2058,27 @@ fn every_native_wire_bills_known_usage_on_an_empty_response_without_tool_executi
     }
 }
 #[test]
-fn ledger_append_failure_still_stops_then_native_recover_settles_without_model_replay() {
+fn blocked_outbox_still_stops_then_native_recover_preserves_usage_without_model_replay() {
     use std::os::unix::fs::PermissionsExt;
     let server = Server::new(vec![
         reply_text("Observed before billing failure."),
         reply_text("Later task."),
     ]);
     let f = Fixture::new(&server);
-    let ledger = f.root.path().join("usage/requests.jsonl");
-    std::fs::create_dir(ledger.parent().unwrap()).unwrap();
-    std::fs::write(&ledger, "").unwrap();
-    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let outbox = f.root.path().join("usage/outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::set_permissions(&outbox, std::fs::Permissions::from_mode(0o500)).unwrap();
     let output = f.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("USAGE_LEDGER_COMMIT_UNCERTAIN"));
+    assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         get(f.root.path().join("goal-plans/p.json"))["status"],
         "paused"
     );
-    assert!(
-        f.root
-            .path()
-            .join("conversations/.usage-ledger-transaction")
-            .is_file()
+    assert_eq!(
+        peer_store::ConversationStore::pending_usage_status(f.root.path()).unwrap()["count"],
+        1
     );
-    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&outbox, std::fs::Permissions::from_mode(0o700)).unwrap();
     let recovered = f.command("recover", "p").output().unwrap();
     assert_eq!(
         recovered.status.code(),
@@ -2079,36 +2107,18 @@ fn ledger_append_failure_still_stops_then_native_recover_settles_without_model_r
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 #[test]
-fn malformed_ledger_blocks_before_dispatch_and_corrected_fixture_admits_the_same_task() {
-    let server = Server::new(vec![reply_text("Same task after ledger correction.")]);
+fn malformed_legacy_ledger_is_preserved_without_blocking_dispatch() {
+    let server = Server::new(vec![reply_text("Observed despite ledger damage.")]);
     let f = Fixture::new(&server);
     let ledger = f.root.path().join("usage/requests.jsonl");
     std::fs::create_dir(ledger.parent().unwrap()).unwrap();
     let bad = b"unrecognized incomplete billing bytes";
     std::fs::write(&ledger, bad).unwrap();
     let output = f.run();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("USAGE_LEDGER_INVALID"));
-    assert_eq!(server.requests.lock().unwrap().len(), 0);
+    assert_eq!(output.status.code(), Some(0));
     assert_eq!(std::fs::read(&ledger).unwrap(), bad);
-    assert_eq!(f.history().len(), 1);
-    // Restore only this fixture's known-empty original, preserving its injected
-    // unknown bytes as a diagnostic. Production recovery never erases a tail.
-    std::fs::rename(
-        &ledger,
-        f.root.path().join("injected-invalid-ledger.diagnostic"),
-    )
-    .unwrap();
-    std::fs::write(&ledger, "").unwrap();
-    let output = f.run();
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert_eq!(server.requests.lock().unwrap().len(), 1);
-    assert_eq!(ledger_rows(&f).len(), 1);
+    assert_usage_total(&f, 1, 16);
 }
 #[cfg(feature = "test-fixtures")]
 #[test]
@@ -2120,17 +2130,14 @@ fn billing_worker_keeps_lease_heartbeat_and_signal_cannot_discard_observed_usage
     let f = Fixture::new(&server);
     let mut child = OwnedChild(Some(
         f.command("exec", "p")
-            .env("PEER_NATIVE_USAGE_FAULT", "hold:after_intent")
+            .env("PEER_NATIVE_USAGE_FAULT", "hold:after_ready")
             .spawn()
             .unwrap(),
     ));
-    let intent = f
-        .root
-        .path()
-        .join("conversations/.usage-ledger-transaction");
+    let ready = f.root.path().join("conversations/.usage-ready");
     let lease = f.root.path().join("project-runtime/w/host.lease");
     let deadline = Instant::now() + Duration::from_secs(8);
-    while !intent.exists() {
+    while !ready.is_dir() || pending::pending_rows(f.root.path()).is_empty() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
@@ -2148,7 +2155,7 @@ fn billing_worker_keeps_lease_heartbeat_and_signal_cannot_discard_observed_usage
         );
         thread::sleep(Duration::from_millis(10));
     }
-    eprintln!("Billing intent -> heartbeat: {:?}", intent_at.elapsed());
+    eprintln!("Billing ready -> heartbeat: {:?}", intent_at.elapsed());
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(child.child().id() as i32).unwrap(),
         rustix::process::Signal::TERM,
@@ -2158,7 +2165,7 @@ fn billing_worker_keeps_lease_heartbeat_and_signal_cannot_discard_observed_usage
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
-    eprintln!("Billing intent -> process exit: {:?}", intent_at.elapsed());
+    eprintln!("Billing ready -> process exit: {:?}", intent_at.elapsed());
     let result = child.output();
     assert_eq!(
         result.status.code(),
@@ -3671,8 +3678,11 @@ fn hard_exit_between_loop_finish_stop_and_billing_recovers_known_usage_once() {
 }
 
 #[test]
-fn future_usage_snapshot_blocks_billing_after_real_stop_and_preserves_raw_facts() {
-    let server = Server::new(vec![reply_text("Known observation.")]);
+fn future_usage_snapshot_preserves_raw_facts_without_blocking_real_stop_or_next_task() {
+    let server = Server::new(vec![
+        reply_text("Known observation."),
+        reply_text("Second observation."),
+    ]);
     let f = Fixture::new(&server);
     let output = f
         .command("exec", "p")
@@ -3693,8 +3703,7 @@ fn future_usage_snapshot_blocks_billing_after_real_stop_and_preserves_raw_facts(
     });
     let original = budget["nativeUsagePending"].clone();
     let output = f.command("recover", "p").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("native_usage_snapshot_invalid"));
+    assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         get(f.root.path().join("goal-plans/p.json"))["status"],
         "paused"
@@ -3702,13 +3711,12 @@ fn future_usage_snapshot_blocks_billing_after_real_stop_and_preserves_raw_facts(
     let budget = f.budget(|_| {});
     assert_eq!(budget["attempts"], json!({}));
     assert_eq!(budget["nativeUsagePending"], original);
-    assert!(!f.root.path().join("usage/requests.jsonl").exists());
+    assert!(!f.root.path().join("conversations/.usage-ready").exists());
     assert_eq!(server.requests.lock().unwrap().len(), 1);
     f.seed("p2", "c2", "s2", "work2", "epoch2");
     let output = f.command("exec", "p2").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("native_usage_snapshot_invalid"));
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
     assert_eq!(f.budget(|_| {})["nativeUsagePending"], original);
 }
 

@@ -1,5 +1,62 @@
 use super::*;
 
+// Billing is independent of command output. Accept only a structured
+// background retry for this fixture and require it to settle on restart.
+fn assert_no_command_error(fixture: &Ordinary, output: &Output) {
+    if output.stderr.is_empty() {
+        return;
+    }
+    let home = fixture.home();
+    for line in std::str::from_utf8(&output.stderr).unwrap().lines() {
+        let event: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event.as_object().unwrap().len(), 8);
+        let hash = event["key_hash"].as_str().unwrap();
+        match event["stage"].as_str() {
+            Some("terminal") => {
+                assert_eq!(hash, "store-index");
+                assert_eq!(event["next_retry_ms"], 0);
+            }
+            Some("outbox") => {
+                assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+                assert!(
+                    home.join("conversations/.usage-ready")
+                        .join(format!("{hash}.json"))
+                        .is_file()
+                );
+                assert!(event["next_retry_ms"].as_u64().unwrap() > 0);
+            }
+            _ => panic!("unexpected stderr: {event}"),
+        }
+        assert!(matches!(
+            event["code"].as_str(),
+            Some("BACKGROUND_VERSION_CHANGED" | "BACKGROUND_READ_FAILED")
+        ));
+        assert_eq!(event["manual"], false);
+        assert_eq!(event["backlog"], 1);
+        assert!(event["oldest_pending_ms"].is_u64());
+        assert!((1..10).contains(&event["attempt"].as_u64().unwrap()));
+    }
+    let store = ConversationStore::new(&home);
+    store.resume_usage_delivery();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match ConversationStore::pending_usage_status(&home) {
+            Ok(status) if status["count"] == 0 => {
+                assert_eq!(status["coverageGaps"], 0);
+                break;
+            }
+            Ok(_) | Err(peer_store::StoreError::VersionChanged) => (),
+            Err(error) => panic!("{error:?}"),
+        }
+        assert!(Instant::now() < deadline, "billing did not recover");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        peer_store::usage_queries::read_usage_request_tail(&home, 2).len(),
+        1
+    );
+}
+
 #[test]
 fn public_exec_distinguishes_unavailable_model_configuration_from_bad_selection() {
     let fixture = Ordinary::new();
@@ -87,7 +144,7 @@ fn public_exec_distinguishes_model_access_rejection_from_other_http_errors() {
         assert_eq!(result["usage"]["totalTokens"], 16);
         assert_eq!(result["usage"]["providerRequestCount"], 2);
         assert_eq!(fixture.metadata()["runtimeExecution"]["unknownUsage"], true);
-        assert!(output.stderr.is_empty());
+        assert_no_command_error(&fixture, &output);
         assert_eq!(server.requests.lock().unwrap().len(), 2);
         assert_eq!(
             std::fs::read_to_string(fixture.workspace().join("effect.txt")).unwrap(),
@@ -166,7 +223,7 @@ fn closed_stdout_preserves_the_settled_exit_and_does_not_retry_an_effect() {
         drop(child.stdout.take().unwrap());
         let output = wait(child);
         assert_eq!(output.status.code(), Some(exit), "{output:?}");
-        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_no_command_error(&fixture, &output);
         assert_eq!(model.requests.lock().unwrap().len(), 2);
         assert_eq!(
             std::fs::read_to_string(fixture.workspace().join("effect.txt")).unwrap(),

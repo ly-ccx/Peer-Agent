@@ -374,6 +374,18 @@ impl NativeSessionHost {
                 &usage_attribution,
             )
         {
+            #[cfg(feature = "test-fixtures")]
+            if std::env::var("PEER_NATIVE_USAGE_FAULT").as_deref() == Ok("hold:after_ready")
+                && self.home.join(".native-cli-fixture").is_file()
+            {
+                let _ = self
+                    .wait_owned(
+                        tokio::time::timeout(Duration::from_secs(10), cancel.cancelled()),
+                        &cancellation,
+                        cancel,
+                    )
+                    .await?;
+            }
             // The independent source survives removal of this journal reference.
             let _ = self.acknowledge_current_usage(&budget, &receipt);
         }

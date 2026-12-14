@@ -1,6 +1,6 @@
+import { appendBotFixture, botHistory } from './bot-logical-history.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { createConversationStore } from '@peer-agent/conversation-store';
 import { openBotListSearch } from './bot-reply-details-checks.mjs';
 import { closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 
@@ -8,11 +8,10 @@ import { closeCompactWorkPanel } from './bot-work-panel-checks.mjs';
 export async function checkBotAttention({ page, attentionNative, until, report, captureDirectory, home, bots }) {
   await closeCompactWorkPanel(page);
   await (await openBotListSearch(page)).fill('');
-  const store = createConversationStore({ storeDir: path.join(home, 'conversations') });
   const first = bots[0], other = bots[1];
-  const largeHistoryMessages = store.getPersistedConversationHistory(first.conversationId).messages.length;
+  const largeHistoryMessages = botHistory(home, first.conversationId).length;
   const signal = () => attentionNative('signal', [first.workspaceId, other.workspaceId]);
-  const appendQuestion = (bot, id, content) => store.appendMessage(bot.conversationId, {
+  const appendQuestion = (bot, id, content) => appendBotFixture(home, bot.conversationId, {
     id, kind: 'agent_reply', role: 'assistant', content,
     question: { options: ['保留当前方案', '调整后继续'] },
   });
@@ -22,7 +21,7 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   async function waitForCommittedAnswer(bot, questionId) {
     const answerTo = `card:question:reply:${questionId}`;
     const answers = await until(
-      () => store.getPersistedConversationHistory(bot.conversationId).messages
+      () => botHistory(home, bot.conversationId)
         .filter(message => message.kind === 'user_input' && message.answerTo === answerTo),
       messages => messages.length > 0,
     );
@@ -119,13 +118,13 @@ export async function checkBotAttention({ page, attentionNative, until, report, 
   await panel.getByText('暂时没有需要你处理的事项', { exact: true }).waitFor();
   await page.screenshot({ path: path.join(captureDirectory, 'attention-empty-light.png'), animations: 'disabled' });
   const { id: answeredId } = await waitForCommittedAnswer(other, 'attention-newer');
-  await until(() => store.getPersistedConversationHistory(other.conversationId).messages.some(m => m.kind === 'agent_reply'
+  await until(() => botHistory(home, other.conversationId).some(m => m.kind === 'agent_reply'
     && (m.replyTo || m.meta?.replyTo || []).includes(answeredId)), Boolean);
   // The reply may be visible before the native turn commits its stop. The
   // isolated writer must respect that fence and start the expiry after it clears.
   await until(() => {
     try {
-      store.appendMessage(other.conversationId, { id: 'attention-deadline', kind: 'agent_reply', role: 'assistant',
+      appendBotFixture(home, other.conversationId, { id: 'attention-deadline', kind: 'agent_reply', role: 'assistant',
         content: '这项限时决定即将失效；过期后不能再提交旧选项。', question: { options: ['限时选择'], expiresAt: new Date(Date.now() + 1800).toISOString() } });
       return true;
     } catch (error) {

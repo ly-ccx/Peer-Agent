@@ -1,3 +1,4 @@
+import { logicalHistory } from './bot-logical-history.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -20,7 +21,7 @@ async function submit(page, text) {
 }
 
 function history(home, bot) {
-  return jsonLines(path.join(home, 'conversations', bot.conversationId + '.jsonl'));
+  return logicalHistory(path.join(home, 'conversations', bot.conversationId + '.jsonl'));
 }
 
 function jsonLines(file) {
@@ -325,7 +326,7 @@ export async function checkNativeBotWork({ page, model, until, report, bot, home
   const matterId = child.matterId;
   assert.ok(matterId);
   const dossierFile = path.join(home, 'conversations', matterId + '.jsonl');
-  const dossier = await until(() => existsSync(dossierFile) ? jsonLines(dossierFile) : [],
+  const dossier = await until(() => existsSync(dossierFile) ? logicalHistory(dossierFile) : [],
     rows => rows.some(row => row.kind === 'agent_reply' && row.content === completion));
   await checkMatterDelivery(page, matterId, completion);
   const terminalEvents = jsonLines(path.join(home, 'project-runtime', bot.workspaceId, 'inbox.jsonl'))

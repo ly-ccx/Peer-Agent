@@ -182,7 +182,7 @@ async fn exercise_matter_workers(large_index: bool) {
         if body["messages"].to_string().contains("Delegated Task: Review with peer-builtin") {
             return sse_text_response("I inspected the native Worker fixture.");
         }
-        sse_text_response(r#"{"passed":false,"summary":"The independent verifier observed no artifact proving this read-only candidate.","failedCriteria":[],"missingEvidence":[],"risks":[],"evidenceRefs":[]}"#)
+        sse_text_response(r#"{"passed":false,"summary":"The independent verifier observed no artifact proving this read-only candidate.","failedCriteria":["Missing artifact proof"],"missingEvidence":[],"risks":[],"evidenceRefs":[]}"#)
     }).await;
     let (mut client, handle) =
         spawn_live_server(home.path(), Some(make_test_loader(endpoint.clone()))).await;
@@ -390,6 +390,10 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
             assert!(!workspace.path().join("fixture-effect.txt").exists());
         }
         assert_eq!(plan["verificationReport"]["passed"], false, "{plan}");
+        assert_eq!(
+            plan["verificationV2"]["semantic_verification"]["state"], "rejected",
+            "{plan}"
+        );
         assert!(
             plan["delegationOrigin"]["verifierConversationId"].is_string(),
             "{plan}"
