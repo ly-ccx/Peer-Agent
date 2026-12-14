@@ -48,6 +48,9 @@ test('主聊天顶栏依次渲染能力、工作现场、工作区与机器人�
     header,
     /<BotCapabilitiesButton\s+mode="bot"[\s\S]*ref=\{setWorkPanelTarget\}[\s\S]*<BotResourceButton[\s\S]*bot-drawer-settings-toggle[\s\S]*<PeerIcon name="settings" size=\{16\} \/>/,
   );
+  const settingsLabel = "aria-label={i18n.t('projectAgent.list.profile')}";
+  assert.equal(header.split(settingsLabel).length - 1, 1, '仅齿轮使用独立的机器人设置名称');
+  assert.ok(header.includes("aria-label={`${opened.profile.displayName} · ${i18n.t('projectAgent.list.profile')}`}"));
   assert.doesNotMatch(header, /data-profile-drawer|toggleTaskDrawer/);
   assert.match(shell, /case 'toggleDrawer':[\s\S]*querySelector<HTMLButtonElement>\('\.bot-work-panel-toggle'\)[\s\S]*toggle.click\(\)/);
   assert.match(shell, /focusDecision: target\.focusDecision/);
