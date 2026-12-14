@@ -2,7 +2,7 @@ import { readMatterRunFailureReceipt } from './matterFailurePresentation.ts';
 import { readRuntimeIdentity } from './frozenRuntime.ts';
 import { isMemoryRevision, isMemoryScopeKey, type MemoryRef } from '@peer-agent/protocol';
 import { readTraceModelSpans, readTraceSummary, readTraceTool, readWorkReplyTrace, traceNumber } from './replyTraceFacts.ts';
-import { BOT_CONTEXT_BOUNDARY_KIND, readAcpDenialDiagnostic } from '@peer-agent/protocol';
+import { BOT_CONTEXT_BOUNDARY_KIND, BOT_TIMEOUT_METHODS, type BotProtocolTimeout, readAcpDenialDiagnostic } from '@peer-agent/protocol';
 import { readDirectSteps } from './botDirectSteps.ts';
 /**
  * 机器人对话的纯投影。分页、乐观发送和时间分隔都不碰 IPC。
@@ -74,7 +74,7 @@ export interface BotChatCard {
   readonly recoveryWorkState?: ProjectWorkState;
   readonly failureStatus?: ProjectReplyFailureStatus;
   readonly recoveryAction?: ProjectReplyRecoveryAction;
-  readonly meta?: ProjectAgentFailureFacts;
+  readonly meta?: ProjectAgentFailureFacts & { readonly timeout?: BotProtocolTimeout; readonly restoreTimeout?: BotProtocolTimeout };
 }
 
 export { agentFailurePresentation } from './recoveryPresentation.ts';
@@ -85,6 +85,7 @@ export interface RuntimeContextUsage {
 }
 
 export interface BotChatMeta {
+  readonly continuityUnavailable?: boolean;
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly runtimeContextUsage?: RuntimeContextUsage;
   readonly workId?: string;
@@ -784,6 +785,7 @@ function readMeta(raw: Readonly<Record<string, unknown>>): BotChatMeta {
   const runtimeContextUsage = readRuntimeContextUsage(record.runtimeContextUsage);
   if (!runtimeIdentity && !runtimeContextUsage && !hasMeta && durationMs === undefined && !modelLabel && !modelId) return {};
   return {
+    ...(record.runtimeResumeDiagnostic === 'runtime_acp_continuity_unavailable' ? { continuityUnavailable: true } : {}),
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
     ...(runtimeContextUsage ? { runtimeContextUsage } : {}),
     ...(collapsedDuplicates ? { collapsedDuplicates } : {}),
@@ -918,7 +920,18 @@ function safeFailureParam(value: unknown): string | undefined {
     ? value : undefined;
 }
 
-function readFailureFacts(value: unknown): ProjectAgentFailureFacts | undefined {
+function readProtocolTimeout(value: unknown): BotProtocolTimeout | undefined {
+  if (!value || typeof value !== 'object') return;
+  const record = value as Record<string, unknown>;
+  const method = BOT_TIMEOUT_METHODS.find(name => name === record.method);
+  const { phase, elapsed_ms: elapsed, budget_ms: budget } = record;
+  if (!method || (phase !== 'write' && phase !== 'response')
+    || typeof elapsed !== 'number' || !Number.isSafeInteger(elapsed) || elapsed < 0
+    || typeof budget !== 'number' || !Number.isSafeInteger(budget) || budget <= 0) return;
+  return { method, phase, elapsedMs: elapsed, budgetMs: budget };
+}
+
+function readFailureFacts(value: unknown): BotChatCard['meta'] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   const errorCode = safeFailureToken(record.errorCode);
@@ -928,13 +941,19 @@ function readFailureFacts(value: unknown): ProjectAgentFailureFacts | undefined 
   const httpStatus = typeof record.httpStatus === 'number' && Number.isInteger(record.httpStatus)
     && record.httpStatus >= 100 && record.httpStatus <= 599 ? record.httpStatus : undefined;
   const diagnostic = readAcpDenialDiagnostic(record.diagnostic);
-  if (!errorCode && !providerCode && !httpDetail && !providerParam && httpStatus === undefined && !diagnostic) return undefined;
+  const facts = record.diagnostic as Record<string, unknown> | undefined;
+  const timeout = readProtocolTimeout(facts?.timeout);
+  const restoreTimeout = readProtocolTimeout(facts?.restoreTimeout);
+  if (!errorCode && !providerCode && !httpDetail && !providerParam && httpStatus === undefined
+    && !diagnostic && !timeout && !restoreTimeout) return undefined;
   return {
     ...(errorCode ? { errorCode } : {}),
     ...(providerCode ? { providerCode } : {}),
     ...(httpDetail ? { httpDetail } : {}),
     ...(providerParam ? { providerParam } : {}),
     ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(timeout ? { timeout } : {}),
+    ...(restoreTimeout ? { restoreTimeout } : {}),
     ...(diagnostic ? { diagnostic } : {}),
   };
 }

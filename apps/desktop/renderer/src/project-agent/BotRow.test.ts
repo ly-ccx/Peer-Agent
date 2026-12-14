@@ -9,8 +9,7 @@ import { createI18n } from '@peer-agent/i18n';
 import { generateAvatar, isGlobalBotProfile, type BotListItem } from '@peer-agent/protocol';
 import ts from 'typescript';
 import { botAvatarMood } from './state/botAvatarState.ts';
-import { matterFailureCopy } from './state/matterFailurePresentation.ts';
-import { stripPreviewMarkdown } from './workspace/rosterPreviewFormat.ts';
+import { botPreview } from './state/botPreview.ts';
 
 const { BotRow } = (() => {
   const exports = {} as typeof import('./BotRow');
@@ -24,8 +23,7 @@ const { BotRow } = (() => {
     '../ui/icons': { PeerIcon: () => null },
     './SidebarSubtaskDisclosure': { SidebarSubtaskDisclosure: () => null },
     './state/botAvatarState': { botAvatarMood },
-    './state/matterFailurePresentation': { matterFailureCopy },
-    './workspace/rosterPreviewFormat': { stripPreviewMarkdown },
+    './state/botPreview': { botPreview },
   };
   const source = readFileSync(new URL('./BotRow.tsx', import.meta.url), 'utf8');
   const compiled = ts.transpileModule(source, {
@@ -60,5 +58,33 @@ test('running work takes priority over a localized Matter failure preview', () =
     };
     assert.equal(row(1), working);
     assert.equal(row(0), `${failed} · #10 ${title}`);
+  }
+});
+
+test('sidebar and home previews localize unavailable cards without echoing raw or bilingual text', () => {
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const i18n = createI18n(locale);
+    const preview = (lastPreviewCard: BotListItem['lastPreviewCard']) => {
+      const text = botPreview({ lastPreviewCard, preview: 'ACP 暂时不可用。 / ACP is unavailable runtime_protocol_timeout' }, i18n);
+      assert.doesNotMatch(text, /runtime_| \/ /);
+      return text;
+    };
+    const timeout = { method: 'session/load', phase: 'response', elapsedMs: 15002, budgetMs: 15000 } as const;
+    const card = { kind: 'agent_unavailable', errorCode: 'runtime_protocol_timeout' } as const;
+    assert.equal(preview({ ...card, timeout }), locale === 'zh-CN'
+      ? '外部执行引擎恢复会话超时（session/load，等待 15.0 秒，限时 15 秒）'
+      : 'External engine timed out while resuming session (session/load, waited 15.0s, limit 15s)');
+    assert.equal(preview({ ...card, restoreTimeout: timeout }), preview({ ...card, timeout }));
+    for (const [errorCode, key] of [
+      ['runtime_protocol_timeout', 'projectAgent.chat.timeoutUnknown'],
+      ['runtime_acp_auth_required', 'projectAgent.chat.runtimeAuthRequired'],
+      ['runtime_model_unavailable', 'projectAgent.chat.runtimeModelUnavailable'],
+      ['runtime_transport_unavailable', 'projectAgent.chat.runtimeTransportUnavailable'],
+      ['runtime_acp_transport_unavailable', 'projectAgent.chat.runtimeTransportUnavailable'],
+      ['constructor', 'projectAgent.chat.unavailable'],
+      ['runtime_unknown', 'projectAgent.chat.unavailable'],
+    ] as const) {
+      assert.equal(preview({ ...card, errorCode }), i18n.t(key));
+    }
   }
 });

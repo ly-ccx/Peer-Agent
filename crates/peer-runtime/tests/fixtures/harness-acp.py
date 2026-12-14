@@ -190,6 +190,34 @@ for line in sys.stdin:
     method = frame.get("method")
     rpc_id = frame.get("id")
     params = frame.get("params", {})
+    recovery = pathlib.Path("exercise-recovery")
+    if recovery.exists():
+        with open("recovery.log", "a") as log:
+            print(os.getpid(), method, params.get("sessionId", "-"), file=log)
+        if method == "session/load" and (params["sessionId"] == "ses-fixture" or recovery.read_text() == "double"):
+            if recovery.read_text() == "slow":
+                import time
+                time.sleep(0.119)
+            else:
+                continue
+        if method == "session/new" and recovery.read_text() == "models":
+            reply(rpc_id, sessionId=session, models={"currentModelId": "default[]", "availableModels": [
+                {"modelId": "default[]", "name": "Auto"},
+                {"modelId": "variant[context=256k,reasoning_effort=high,fast=true]", "name": "Variant"}]})
+            continue
+        if method == "session/set_model":
+            with open("model-wire", "a") as wire:
+                print(params["modelId"], file=wire)
+            reply(rpc_id)
+            continue
+        if method == "session/new":
+            if recovery.read_text() == "double":
+                continue
+            session = "replacement"
+        if method == "session/load" and params["sessionId"] == "replacement":
+            session = "replacement"
+        if method == "session/prompt":
+            pathlib.Path("recovery-prompt").write_text(params["prompt"][0]["text"])
     if method == "initialize":
         assert params["protocolVersion"] == 2
         if v2:

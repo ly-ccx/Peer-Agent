@@ -7,6 +7,7 @@ import * as react from 'react';
 import * as jsxRuntime from 'react/jsx-runtime';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
+import { runtimeLabel } from './unifiedRuntimeCapsuleModel.ts';
 import type { RuntimeCapabilities, RuntimeInstanceProbeResult } from '@peer-agent/protocol';
 import { loadManifestCatalog } from '../../../../../../packages/runtime-manifest/src/index.ts';
 import { acpCatalogNotice, acpCatalogNoticeCopy, engineState } from '../../settings/runtimeCatalog.ts';
@@ -157,6 +158,7 @@ test('UnifiedRuntimeModelCapsule renders without lock/handoff chrome and switche
       }
       if (id.includes('unifiedRuntimeCapsuleModel')) {
         return {
+          runtimeLabel,
           filterDirectory: (engines: unknown[]) => ({ recent: [], rest: engines }),
           readRecentEngines: () => [],
           rememberEngine: (r: string[], id: string) => [id, ...r],
@@ -285,7 +287,7 @@ test('ComposerRuntimeCapsule rolls back draft override and returns human-readabl
       if (id.includes('botModelState')) return { botModelPolicyKey: () => '' };
       if (id.includes('ExecutorIcon')) return { executorKindFromRuntime: () => 'codex' };
       if (id.includes('globalPeerEngines')) return { capsuleEngineListed: () => true, engineMcpHint: () => '' };
-      if (id.includes('unifiedRuntimeCapsuleModel')) return { externalEffortLevels: () => [] };
+      if (id.includes('unifiedRuntimeCapsuleModel')) return { runtimeLabel, externalEffortLevels: () => [] };
       return new Proxy({}, { get: () => () => null });
     },
   });

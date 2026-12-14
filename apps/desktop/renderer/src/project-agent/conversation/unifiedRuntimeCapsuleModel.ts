@@ -6,6 +6,15 @@ export function externalEffortLevels(efforts: readonly string[] | undefined): re
   return declared.length ? ['default', ...declared] : [];
 }
 
+/** Display only. ACP option IDs are opaque, including bracket order. */
+export function runtimeLabel(id: string, directory: readonly { id: string; label?: string; name?: string }[] = []) {
+  const entry = directory.find(item => item.id === id);
+  const label = entry?.label || entry?.name || id;
+  const suffix = id.match(/\[([^\[\]]+=.*)\]$/)?.[0];
+  if (suffix && !label.endsWith(suffix)) return `${label} ${suffix}`;
+  return label.replace(/\[\]$/, '') || id;
+}
+
 /** One model row inside an engine, or inside a Peer Core provider group. */
 export interface CapsuleModelChoice {
   readonly id: string;

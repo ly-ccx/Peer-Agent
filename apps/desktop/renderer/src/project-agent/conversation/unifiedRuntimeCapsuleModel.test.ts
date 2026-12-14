@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  externalEffortLevels, filterDirectory, rememberEngine, resolveEnginePick, searchEngines, segmentThumbStyle, triggerLabel, triggerTitle,
+  runtimeLabel, externalEffortLevels, filterDirectory, rememberEngine, resolveEnginePick, searchEngines, segmentThumbStyle, triggerLabel, triggerTitle,
   type CapsuleEngineChoice,
 } from './unifiedRuntimeCapsuleModel.ts';
 
@@ -132,4 +132,19 @@ test('the capsule keeps a pinned search head, scrollable model list, and borderl
   assert.match(css, /\.unified-runtime-scroll\s*\{[^}]*overflow-y:\s*auto/);
   assert.match(css, /\.unified-runtime-models\s*\{[^}]*max-height:\s*224px/);
   assert.match(capsule, /unified-runtime-scroll unified-runtime-models/);
+});
+
+test('dynamic ACP labels preserve opaque selection IDs, including variants and late catalogs', () => {
+  const id = 'default[]';
+  assert.equal(runtimeLabel(id), 'default');
+  assert.equal(runtimeLabel('foo[]'), 'foo');
+  assert.equal(runtimeLabel('unknown'), 'unknown');
+  const catalog = [{ id, label: 'Auto' }, { id: 'grok-4.7[context=256k,reasoning_effort=high,fast=true]', label: 'Grok' },
+    { id: 'grok-4.7[context=256k,reasoning_effort=low,fast=true]', label: 'Grok' }];
+  const menu = catalog.map(({ id }) => ({ id, label: runtimeLabel(id, catalog) }));
+  assert.deepEqual(menu[0], { id, label: 'Auto' });
+  assert.equal(triggerLabel('Cursor', menu[0].label, false), 'Auto');
+  assert.equal(triggerTitle('Cursor', menu[0].label), 'Cursor · Auto');
+  assert.notEqual(menu[1].label, menu[2].label);
+  assert.deepEqual(menu.map(m => m.id), catalog.map(m => m.id));
 });

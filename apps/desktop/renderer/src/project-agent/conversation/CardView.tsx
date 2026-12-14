@@ -11,7 +11,7 @@ import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage'
 import { PeerIcon } from '../../ui/icons';
 import type { BotChatCard, BotChatCardAction } from '../state/botConversationState';
 import { readBotCards } from '../state/botConversationState';
-import { acpDenialCardDetail, agentFailureDetail, agentFailurePresentation, stoppedReplyMessage } from '../state/recoveryPresentation';
+import { acpDenialCardDetail, protocolTimeoutDetail, agentFailureDetail, agentFailurePresentation, stoppedReplyMessage } from '../state/recoveryPresentation';
 import { budgetFailureDetail } from '../state/replyRecoveryState';
 import { cardActionErrorKey } from '../state/cardActionError';
 import { CompletionReview } from './CompletionReview';
@@ -73,7 +73,7 @@ export function CardDiagnostics({ cards, i18n }: { readonly cards: readonly BotC
     && card.meta?.errorCode !== 'acp_permission_interrupted').map(card => (
     <section className="bot-trace-card bot-context-error" key={card.cardId}>
       <h3>{i18n.t('projectAgent.chat.context.error')}</h3>
-      <pre>{card.content}</pre>
+      <pre>{protocolTimeoutDetail(card, i18n) ?? card.content}</pre>
     </section>
   ))}</>;
 }
@@ -124,9 +124,11 @@ function CardItem({
   const submitInput = useContext(BotInputContext);
   const resolved = card.resolvedState === 'resolved' && card.handoff?.status !== 'published_branch';
   const failure = card.kind === 'agent_unavailable' ? agentFailurePresentation(card) : undefined;
-  const failureTitle = failure ? i18n.t(failure.messageKey) : '';
+  const timeout = failure && !failure.recovering && card.resolvedState !== 'resolved'
+    && (!card.failureStatus || card.failureStatus.phase === 'current') ? protocolTimeoutDetail(card, i18n) : undefined;
+  const failureTitle = failure ? timeout ?? i18n.t(failure.messageKey) : '';
   const acpDiagnostic = card.meta?.errorCode === 'acp_permission_interrupted' ? card.meta.diagnostic : undefined;
-  const failureDetail = failure?.detailKey
+  const failureDetail = timeout ? null : failure?.detailKey
     ? acpDiagnostic ? acpDenialCardDetail(acpDiagnostic, i18n) : i18n.t(failure.detailKey)
     : failure && !failure.recovering ? agentFailureDetail(card, failureTitle) : null;
   const budgetDetail = failure && !failure.recovering ? budgetFailureDetail(card.recoveryAction) : null;

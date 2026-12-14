@@ -1170,6 +1170,41 @@ fn seed_awaiting_review_matter(
 }
 
 #[tokio::test]
+async fn renewing_lease_does_not_schedule_foreground_ticks_for_a_review_only_wake() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let engine = start_engine(home.path(), None);
+    let runtime = &engine.project_host;
+    let (entry, _) = runtime.host.bind_workspace(project.path(), None).unwrap();
+    let ws = &entry.workspace_id;
+    runtime.host.ensure_lease(ws).unwrap();
+    runtime.set_recovery_ready(ws);
+    let matter = seed_awaiting_review_matter(
+        home.path(),
+        ws,
+        "review-only",
+        "Review only",
+        "review-session",
+        "review-activity",
+    );
+    let cancel = CancellationToken::new();
+    let permits = runtime.host.claim_candidate_review_permits(ws, &cancel);
+    assert_eq!(permits.len(), 1);
+    assert_eq!(permits[0].matter_id(), matter);
+    assert!(runtime.host.has_pending_work(ws));
+
+    // A claimed review stays pending until the turn commits its receipt.
+    // Repeated lease renewals must leave the serialized pump idle throughout.
+    for _ in 0..3 {
+        runtime.heartbeat_and_check_takeovers().await;
+        assert_eq!(runtime.wakes.lock().unwrap().generation, 0);
+        assert!(runtime.host.is_candidate_review_active(ws, &matter));
+    }
+    submit(runtime, ws, "foreground");
+    assert!(runtime.has_pending_wake(ws));
+}
+
+#[tokio::test]
 async fn concurrent_candidate_reviews_respect_cap_dedupe_and_never_block_main_chat() {
     use crate::ResolvedTurnModel;
     use peer_project_agent::{

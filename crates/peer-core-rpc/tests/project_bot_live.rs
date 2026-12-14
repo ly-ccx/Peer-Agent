@@ -5458,6 +5458,136 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
     })
     .await
     .expect("next prompt must cold-start and load the persisted external session");
+    for (before, input) in [
+        ("cold", "recover-once"),
+        ("recover-once", "next-turn"),
+        ("next-turn", ""),
+    ] {
+        tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                let page = client
+                    .call("project.bot.readConversation", json!({"workspaceId":ws}))
+                    .await;
+                if page["messages"].as_array().unwrap().iter().any(|m| {
+                    m["replyTo"] == json!([format!("input-{before}")]) && m["kind"] == "agent_reply"
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if input.is_empty() {
+            break;
+        }
+        client
+            .call("runtime.pool.release", json!({"instanceId":"acp-test"}))
+            .await;
+        if input == "recover-once" {
+            fs::write(workspace.join("exercise-recovery"), "hang").unwrap();
+        } else {
+            let prompt = fs::read_to_string(workspace.join("recovery-prompt")).unwrap();
+            assert!(
+                prompt.contains("[Previous conversation context"),
+                "{prompt}"
+            );
+            assert_eq!(prompt.matches("recover-once").count(), 1);
+        }
+        let result = client
+            .call(
+                "project.bot.submitInput",
+                json!({"workspaceId":ws,"inputId":input,"surface":"desktop","text":input}),
+            )
+            .await;
+        assert_eq!(result["ok"], true, "{result}");
+    }
+    let log = fs::read_to_string(workspace.join("recovery.log")).unwrap();
+    let calls: Vec<_> = log
+        .lines()
+        .filter(|line| !line.contains("session/close"))
+        .map(|line| line.split_once(' ').unwrap())
+        .collect();
+    assert_eq!(
+        calls.iter().map(|c| c.1).collect::<Vec<_>>(),
+        [
+            "initialize -",
+            "session/load ses-fixture",
+            "initialize -",
+            "session/new -",
+            "session/prompt replacement",
+            "initialize -",
+            "session/load replacement",
+            "session/prompt replacement"
+        ]
+    );
+    assert_ne!(calls[1].0, calls[3].0);
+    assert!(
+        !Command::new("/bin/ps")
+            .args(["-p", calls[1].0])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let store = peer_store::ConversationStore::new(&home);
+    let history = || {
+        store
+            .read_committed(conversation, None, 1024 * 1024)
+            .unwrap()
+            .history
+            .messages
+    };
+    let rows = history();
+    let recovered = rows
+        .iter()
+        .find(|m| m["kind"] == "agent_turn" && m["replyTo"] == json!(["input-recover-once"]))
+        .unwrap();
+    assert_eq!(
+        recovered["meta"]["runtimeResumeDiagnostic"],
+        "runtime_protocol_timeout"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|m| m["turnId"] == recovered["turnId"]
+                && m["runtimeProtocol"]["phase"] == "dispatch"
+                && m["runtimeProtocol"]["sessionId"] == "replacement")
+            .count(),
+        1
+    );
+    client
+        .call("runtime.pool.release", json!({"instanceId":"acp-test"}))
+        .await;
+    fs::write(workspace.join("exercise-recovery"), "double").unwrap();
+    client
+        .call(
+            "project.bot.submitInput",
+            json!({"workspaceId":ws,"inputId":"double","surface":"desktop","text":"double"}),
+        )
+        .await;
+    let failed = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if let Some(row) = history()
+                .into_iter()
+                .find(|m| m["kind"] == "agent_turn" && m["replyTo"] == json!(["input-double"]))
+            {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let facts = &failed["meta"]["diagnostic"];
+    assert_eq!(
+        facts["restoreTimeout"]["method"], "session/load",
+        "{failed}"
+    );
+    assert_eq!(facts["timeout"]["method"], "session/new");
+    assert_eq!(facts["timeout"]["budget_ms"], 15000);
+    let log = fs::read_to_string(workspace.join("recovery.log")).unwrap();
+    assert_eq!(log.matches("session/new").count(), 2);
+    assert_eq!(log.matches("session/prompt").count(), 2);
     client.shutdown(handle).await;
 }
 

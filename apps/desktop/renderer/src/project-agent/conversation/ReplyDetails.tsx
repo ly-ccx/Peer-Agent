@@ -30,6 +30,7 @@ export function ReplyDetails({ row, segments, earlier = false, onLoadEarlier, lo
         <h3>{i18n.t('projectAgent.chat.work.heading')}</h3>
         <DelegatedWork rows={work} botName={botName} i18n={i18n} onOpen={onOpenWork} disclosure={disclosure} />
       </section> : null}
+      {message?.meta.continuityUnavailable ? <p className="bot-reply-details-note">{i18n.t('projectAgent.chat.continuityUnavailable')}</p> : null}
       {diagnosticCards.length ? <CardDiagnostics cards={diagnosticCards} i18n={i18n} /> : null}
     </ReplyDetailsContext>
   </div>;

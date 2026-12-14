@@ -689,7 +689,9 @@ fn antigravity_bucket(bucket: &Value) -> Option<Value> {
     } else {
         fraction
     };
-    let reset = bucket.get("reset").and_then(reset_value);
+    let reset = ["reset_time", "resetTime", "resets_at", "resetsAt", "reset"]
+        .into_iter()
+        .find_map(|key| bucket.get(key).and_then(reset_value));
     Some(crate::quota_projection::window_value(
         crate::quota_projection::WindowDraft {
             id: id.to_owned(),
@@ -878,6 +880,47 @@ mod tests {
         assert_eq!(windows[2]["kind"], "monthly");
         assert_eq!(windows[2]["resetsAt"], "2026-12-30T00:00:00Z");
         assert_ne!(windows[0]["usedPercent"], 100.0);
+    }
+
+    #[test]
+    fn antigravity_usage_only_projects_reported_reset_times() {
+        let windows = antigravity_windows(&json!({
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.2428, "reset_time": "2026-12-17T01:18:58Z"},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.7294, "reset_time": "2026-12-14T06:48:56Z"}
+                ]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 1}
+                ]}
+            ]}}
+        }));
+        assert_eq!(windows.len(), 4);
+        assert_eq!(windows[0]["resetsAt"], "2026-12-17T01:18:58Z");
+        assert_eq!(windows[1]["resetsAt"], "2026-12-14T06:48:56Z");
+        for window in &windows[2..] {
+            assert_eq!(window["remainingPercent"], 100.0);
+            assert!(window.get("resetsAt").is_none());
+        }
+    }
+
+    #[test]
+    fn antigravity_uses_first_valid_reset_alias() {
+        let mut bucket = json!({"id": "gemini-5h", "remaining_fraction": 0.5});
+        for (index, key) in ["reset", "resetsAt", "resets_at", "resetTime", "reset_time"]
+            .into_iter()
+            .enumerate()
+        {
+            let time = format!("2026-12-14T06:48:0{index}Z");
+            bucket[key] = json!(time);
+            assert_eq!(antigravity_bucket(&bucket).unwrap()["resetsAt"], time);
+        }
+        bucket["reset_time"] = json!("invalid");
+        assert_eq!(
+            antigravity_bucket(&bucket).unwrap()["resetsAt"],
+            bucket["resetTime"]
+        );
     }
 
     #[test]

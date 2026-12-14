@@ -598,6 +598,12 @@ export type TranslationKey =
   | 'projectAgent.chat.runtimeAuthRequired'
   | 'projectAgent.chat.runtimeUsageLimit'
   | 'projectAgent.chat.runtimeRateLimited'
+  | 'projectAgent.chat.continuityUnavailable'
+  | 'projectAgent.chat.timeoutResume'
+  | 'projectAgent.chat.timeoutNew'
+  | 'projectAgent.chat.timeoutWrite'
+  | 'projectAgent.chat.timeoutResponse'
+  | 'projectAgent.chat.timeoutUnknown'
   | 'projectAgent.chat.runtimeTurnTimeout'
   | 'projectAgent.chat.runtimeTransportUnavailable'
   | 'projectAgent.chat.runtimeModelUnavailable'
@@ -3046,6 +3052,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.runtimeAuthRequired': '外部引擎尚未完成登录或凭据已失效，请重新登录并检查引擎凭据后再试。',
     'projectAgent.chat.runtimeUsageLimit': '当前引擎的订阅额度或配额已用尽，请检查账户额度或切换引擎后继续。',
     'projectAgent.chat.runtimeRateLimited': '当前引擎触发了频率限制，已有进展已保留，请稍后继续尝试。',
+    'projectAgent.chat.continuityUnavailable': '引擎已新建会话，未能带入上一段对话的上下文。',
+    'projectAgent.chat.timeoutResume': '外部执行引擎恢复会话超时（{method}，等待 {elapsed} 秒，限时 {budget} 秒）',
+    'projectAgent.chat.timeoutNew': '外部执行引擎创建会话超时（{method}，等待 {elapsed} 秒，限时 {budget} 秒）',
+    'projectAgent.chat.timeoutWrite': '外部执行引擎写入请求超时（{method}，等待 {elapsed} 秒，限时 {budget} 秒）',
+    'projectAgent.chat.timeoutResponse': '外部执行引擎响应超时（{method}，等待 {elapsed} 秒，限时 {budget} 秒）',
+    'projectAgent.chat.timeoutUnknown': '外部执行引擎响应超时（阶段未知）',
     'projectAgent.chat.runtimeTurnTimeout': '外部引擎执行超时，已有进展已保留，你可以继续尝试。',
     'projectAgent.chat.runtimeTransportUnavailable': '与本机引擎的连接已中断，已有进展已保留，请检查引擎状态后重试。',
     'projectAgent.chat.runtimeModelUnavailable': '所选引擎或模型当前不可用，你可以在下方切换引擎或模型后继续。',
@@ -5204,6 +5216,12 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.runtimeAuthRequired': 'The external engine is not signed in or its credentials expired. Sign in again and retry.',
     'projectAgent.chat.runtimeUsageLimit': 'This engine\'s subscription quota or usage limit has been reached. Check your quota or switch engines to continue.',
     'projectAgent.chat.runtimeRateLimited': 'This engine is temporarily rate-limited. Existing progress was kept; try again shortly.',
+    'projectAgent.chat.continuityUnavailable': 'The engine started a new session without the previous conversation context.',
+    'projectAgent.chat.timeoutResume': 'External engine timed out while resuming session ({method}, waited {elapsed}s, limit {budget}s)',
+    'projectAgent.chat.timeoutNew': 'External engine timed out while creating session ({method}, waited {elapsed}s, limit {budget}s)',
+    'projectAgent.chat.timeoutWrite': 'External engine timed out while writing request ({method}, waited {elapsed}s, limit {budget}s)',
+    'projectAgent.chat.timeoutResponse': 'External engine timed out waiting for response ({method}, waited {elapsed}s, limit {budget}s)',
+    'projectAgent.chat.timeoutUnknown': 'External engine timed out (stage unavailable)',
     'projectAgent.chat.runtimeTurnTimeout': 'The external engine timed out before finishing. Existing progress was kept; you can try again.',
     'projectAgent.chat.runtimeTransportUnavailable': 'Connection to the local engine was interrupted. Existing progress was kept; check the engine and retry.',
     'projectAgent.chat.runtimeModelUnavailable': 'The selected engine or model is currently unavailable. Switch engines or models below to continue.',

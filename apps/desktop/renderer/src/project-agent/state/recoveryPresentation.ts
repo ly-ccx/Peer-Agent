@@ -32,6 +32,7 @@ const EXTERNAL_FAILURE_MESSAGE_KEYS: Readonly<Record<string, TranslationKey>> = 
   claude_rate_limit: 'projectAgent.chat.runtimeRateLimited',
   runtime_turn_timeout: 'projectAgent.chat.runtimeTurnTimeout',
   runtime_protocol_timeout: 'projectAgent.chat.runtimeTurnTimeout',
+  runtime_transport_unavailable: 'projectAgent.chat.runtimeTransportUnavailable',
   runtime_acp_transport_unavailable: 'projectAgent.chat.runtimeTransportUnavailable',
   runtime_disconnected: 'projectAgent.chat.runtimeTransportUnavailable',
   runtime_model_unavailable: 'projectAgent.chat.runtimeModelUnavailable',
@@ -44,6 +45,10 @@ const EXTERNAL_FAILURE_MESSAGE_KEYS: Readonly<Record<string, TranslationKey>> = 
   runtime_acp_session_missing: 'projectAgent.chat.runtimeSessionMissing',
   runtime_authority_changed: 'projectAgent.chat.runtimeAuthorityChanged',
 };
+
+function externalFailureKey(code?: string): TranslationKey | undefined {
+  return code && Object.hasOwn(EXTERNAL_FAILURE_MESSAGE_KEYS, code) ? EXTERNAL_FAILURE_MESSAGE_KEYS[code] : undefined;
+}
 
 const RAW_DIAGNOSTIC_PREFIX = /^(?:代理暂时不可用：|Assistant temporarily unavailable:)\s*/;
 const GENERIC_FALLBACK_COPY = new Set([
@@ -147,7 +152,7 @@ export function agentFailurePresentation(card: BotChatCard): {
   }
   if (failure.kind === 'fatal' && /\bcontinuity_model_changed\b/.test(card.content)) return { messageKey: 'projectAgent.chat.recoveryModelChanged', recovering: false, retryAllowed: false };
   const errorCode = card.meta?.errorCode ?? card.refs?.errorCode;
-  const externalKey = errorCode ? EXTERNAL_FAILURE_MESSAGE_KEYS[errorCode] : undefined;
+  const externalKey = externalFailureKey(errorCode);
   if (externalKey) {
     const denial = errorCode === 'acp_permission_interrupted' ? card.meta?.diagnostic?.denialReasonCode : undefined;
     const managedWorktree = denial === 'managed_worktree_write_denied';
@@ -188,4 +193,25 @@ export function agentFailurePresentation(card: BotChatCard): {
     recovering: false, retryAllowed: card.recoveryAction?.canContinue !== false
       && (failure.kind !== 'budget_exhausted' || card.recoveryAction?.canContinue === true)
       && failure.kind !== 'execution_outcome_unknown' && failure.kind !== 'cancelled' };
+}
+
+export function unavailablePreview(meta: NonNullable<BotChatCard['meta']>, i18n: I18nRuntime): string {
+  return protocolTimeoutDetail({ meta }, i18n)
+    ?? i18n.t(externalFailureKey(meta.errorCode) ?? 'projectAgent.chat.unavailable');
+}
+
+export function protocolTimeoutDetail(card: Pick<BotChatCard, 'meta'>, i18n: I18nRuntime): string | undefined {
+  const meta = card.meta;
+  if (meta?.errorCode !== 'runtime_protocol_timeout' && !meta?.restoreTimeout) return;
+  const stages = [meta.restoreTimeout, meta.timeout].flatMap(stage => {
+    if (!stage) return [];
+    const key = stage.phase === 'write' ? 'projectAgent.chat.timeoutWrite'
+      : ['session/load', 'session/resume'].includes(stage.method) ? 'projectAgent.chat.timeoutResume'
+      : stage.method === 'session/new' ? 'projectAgent.chat.timeoutNew' : 'projectAgent.chat.timeoutResponse';
+    return [i18n.t(key, { method: stage.method, elapsed: (stage.elapsedMs / 1000).toFixed(1), budget: String(stage.budgetMs / 1000) })];
+  });
+  if (meta.restoreTimeout && meta.errorCode !== 'runtime_protocol_timeout') {
+    stages.push(i18n.t(externalFailureKey(meta.errorCode) ?? 'projectAgent.chat.unavailable'));
+  }
+  return stages.join('\n') || i18n.t('projectAgent.chat.timeoutUnknown');
 }

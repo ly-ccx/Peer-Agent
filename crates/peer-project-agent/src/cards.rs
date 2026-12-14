@@ -2478,10 +2478,14 @@ fn build_unavailable_cards(
         out.push(DraftCard {
             card_id,
             kind: "agent_unavailable",
-            content: format!(
-                "{}{reason}",
-                language.text("代理暂时不可用：", "Assistant temporarily unavailable: ")
-            ),
+            content: if msg["meta"]["errorCode"] == "runtime_protocol_timeout" {
+                "runtime_protocol_timeout".to_owned()
+            } else {
+                format!(
+                    "{}{reason}",
+                    language.text("代理暂时不可用：", "Assistant temporarily unavailable: ")
+                )
+            },
             fact_resolved: superseded,
             fact_state: if superseded {
                 phase.to_owned()

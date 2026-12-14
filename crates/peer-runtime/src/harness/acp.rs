@@ -34,7 +34,25 @@ const CANCEL_BUDGET: Duration = Duration::from_millis(1500);
 /// Best-effort `session/close` after a catalog read. A silent agent must not add the setup budget.
 const CLOSE_BUDGET: Duration = Duration::from_millis(500);
 
+const SESSION_BUDGET: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct AcpTimeout {
+    pub method: &'static str,
+    pub phase: &'static str,
+    pub budget_ms: u64,
+    pub elapsed_ms: u64,
+}
+
+impl AcpTimeout {
+    pub fn is_resume_response(&self) -> bool {
+        matches!(self.method, "session/load" | "session/resume") && self.phase == "response"
+    }
+}
+
 pub struct GenericAcpClientDriver {
+    session_budget: Duration,
+    timeout: Option<AcpTimeout>,
     cli: ManagedCli,
     cwd: PathBuf,
     wire_version: u64,
@@ -43,7 +61,7 @@ pub struct GenericAcpClientDriver {
     session: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    /// Latest `configOptions` object from session open or `session/set_config_option`.
+    /// Latest config options or legacy model catalog from the current session.
     /// A reused hot session does not send those options again.
     config_options: Option<Value>,
     turn: Option<Turn>,
@@ -410,6 +428,37 @@ impl GenericAcpClientDriver {
         cwd: &Path,
         probe: bool,
     ) -> Result<Self, &'static str> {
+        Self::connect_observed(manifest, launch, args, cwd, probe, &mut None).await
+    }
+
+    pub fn timeout(&self) -> Option<AcpTimeout> {
+        self.timeout
+    }
+
+    fn timed_out(
+        &mut self,
+        method: &'static str,
+        phase: &'static str,
+        budget: Duration,
+        start: tokio::time::Instant,
+    ) -> &'static str {
+        self.timeout = Some(AcpTimeout {
+            method,
+            phase,
+            budget_ms: budget.as_millis() as u64,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        });
+        "runtime_protocol_timeout"
+    }
+
+    async fn connect_observed(
+        manifest: &RuntimeManifest,
+        launch: &ResolvedLaunch,
+        args: &[&str],
+        cwd: &Path,
+        probe: bool,
+        timeout: &mut Option<AcpTimeout>,
+    ) -> Result<Self, &'static str> {
         if manifest.transport != RuntimeTransport::AcpStdio {
             return Err("runtime_acp_transport_unavailable");
         }
@@ -417,6 +466,8 @@ impl GenericAcpClientDriver {
             .await
             .map_err(|_| "runtime_spawn_failed")?;
         let mut client = Self {
+            session_budget: SESSION_BUDGET,
+            timeout: None,
             cli,
             cwd: cwd.into(),
             wire_version: 0,
@@ -450,6 +501,7 @@ impl GenericAcpClientDriver {
                 Ok(())
             });
         if let Err(error) = result {
+            *timeout = client.timeout;
             client.stop().await?;
             return Err(error);
         }
@@ -652,6 +704,7 @@ impl GenericAcpClientDriver {
 
     pub(super) async fn stop(&mut self) -> Result<(), &'static str> {
         if self.turn.is_none()
+            && self.timeout.is_none()
             && self.can_close()
             && let Some(session) = self.session.take()
         {
@@ -689,30 +742,43 @@ impl GenericAcpClientDriver {
         Ok(frame)
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Result<u64, &'static str> {
+    async fn call(&mut self, method: &'static str, params: Value) -> Result<u64, &'static str> {
         self.sequence = self
             .sequence
             .checked_add(1)
             .ok_or("runtime_message_limit")?;
         let id = self.sequence;
+        let start = tokio::time::Instant::now();
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .await?;
+            .await
+            .map_err(|e| {
+                if e == "runtime_protocol_timeout" {
+                    self.timed_out(method, "write", WRITE_BUDGET, start)
+                } else {
+                    e
+                }
+            })?;
         Ok(id)
     }
 
-    async fn call_multimodal(&mut self, method: &str, params: Value) -> Result<u64, &'static str> {
+    async fn call_multimodal(
+        &mut self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<u64, &'static str> {
         self.sequence = self
             .sequence
             .checked_add(1)
             .ok_or("runtime_message_limit")?;
         let id = self.sequence;
+        let start = tokio::time::Instant::now();
         let payload = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         self.cli
             .send_with_limit(&payload, MULTIMODAL_FRAME_LIMIT, MULTIMODAL_WRITE_TIMEOUT)
             .await
             .map_err(|err| {
                 if err.kind() == std::io::ErrorKind::TimedOut {
-                    "runtime_protocol_timeout"
+                    self.timed_out(method, "write", MULTIMODAL_WRITE_TIMEOUT, start)
                 } else if err.to_string().contains("oversize") {
                     "CONVERSATION_ATTACHMENT_TOO_LARGE"
                 } else {
@@ -722,18 +788,34 @@ impl GenericAcpClientDriver {
         Ok(id)
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, &'static str> {
-        self.request_within(SETUP_BUDGET, method, params).await
+    async fn request(
+        &mut self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, &'static str> {
+        let budget = match method {
+            "session/load" | "session/resume" | "session/new" => self.session_budget,
+            _ => SETUP_BUDGET,
+        };
+        self.request_within(budget, method, params).await
     }
 
     async fn request_within(
         &mut self,
         budget: Duration,
-        method: &str,
+        method: &'static str,
         params: Value,
     ) -> Result<Value, &'static str> {
-        tokio::time::timeout(budget, async {
-            let id = self.call(method, params).await?;
+        self.timeout = None;
+        let request_start = tokio::time::Instant::now();
+        let id = self.call(method, params).await?;
+        // Only session opens have a dedicated response window. Preserve the
+        // end-to-end deadline for initialize, configuration and close.
+        let start = match method {
+            "session/load" | "session/resume" | "session/new" => tokio::time::Instant::now(),
+            _ => request_start,
+        };
+        tokio::time::timeout_at(start + budget, async {
             loop {
                 let frame = self.frame().await?;
                 if frame["method"].is_string() {
@@ -746,7 +828,7 @@ impl GenericAcpClientDriver {
             }
         })
         .await
-        .map_err(|_| "runtime_protocol_timeout")?
+        .map_err(|_| self.timed_out(method, "response", budget, start))?
     }
 
     async fn reject_out_of_turn(&mut self, frame: &Value) -> Result<(), &'static str> {
@@ -882,7 +964,9 @@ impl GenericAcpClientDriver {
             self.config_options = Some(options.clone());
             self.effort = current_effort(options);
         } else {
-            self.config_options = None;
+            self.config_options = options["models"]["availableModels"]
+                .is_array()
+                .then(|| json!({"models": options["models"]}));
             self.effort = None;
         }
     }
@@ -1448,6 +1532,17 @@ impl AcpLease {
         instance: &FrozenRuntimeInstance,
         binding: &peer_protocol::runtime_harness::RuntimeBinding,
     ) -> Result<Self, &'static str> {
+        Self::acquire_observed(home, cwd, instance, binding, false, &mut None).await
+    }
+
+    pub async fn acquire_observed(
+        home: &Path,
+        cwd: &Path,
+        instance: &FrozenRuntimeInstance,
+        binding: &peer_protocol::runtime_harness::RuntimeBinding,
+        fresh: bool,
+        timeout: &mut Option<AcpTimeout>,
+    ) -> Result<Self, &'static str> {
         let cwd = cwd.canonicalize().map_err(|_| "runtime_scope_mismatch")?;
         binding.validate()?;
         if binding.kind != instance.kind()
@@ -1475,7 +1570,7 @@ impl AcpLease {
         let ttl = Duration::from_secs(u64::from(settings.idle_release_minutes) * 60);
         let args = super::instance::acp_args(instance, &launch);
         let lease = RuntimePool::global()
-            .acquire(key, instance.revision, ttl, async move || {
+            .acquire_with_reuse(key, instance.revision, ttl, !fresh, async move || {
                 let dir = tempfile::tempdir().map_err(|_| "runtime_probe_directory")?;
                 let probe = super::instance::resolve_instance(instance).await?;
                 let probed =
@@ -1492,8 +1587,10 @@ impl AcpLease {
                 let executable = probe.script.as_ref().unwrap_or(&probe.program);
                 #[cfg(unix)]
                 let executable = probe.program.as_path();
-                let mut driver =
-                    GenericAcpClientDriver::connect(manifest, &launch, &args, &cwd, false).await?;
+                let mut driver = GenericAcpClientDriver::connect_observed(
+                    manifest, &launch, &args, &cwd, false, timeout,
+                )
+                .await?;
                 let version = super::instance::acp_release_after_probe(
                     manifest,
                     probed,

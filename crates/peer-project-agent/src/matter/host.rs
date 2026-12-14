@@ -562,18 +562,20 @@ impl MatterService {
         main: &str,
     ) -> Result<Vec<Value>> {
         let mut changed = self.reconcile_runs(supervisor, scope)?;
-        let _ = self.reclaim_expired_runs(supervisor, scope)?;
+        let mut runs_changed = self.reclaim_expired_runs(supervisor, scope)? > 0;
         self.reconcile_active_activity(scope)?;
-        changed.extend(self.reconcile_candidate_reviews(supervisor, scope)?);
+        runs_changed |= self.reconcile_candidate_reviews(supervisor, scope, &mut changed)?;
         let intents = self.outbox(scope)?;
         for intent in &intents {
             match intent.kind.as_str() {
                 "dispatch_run" => {
+                    runs_changed = true;
                     if let Some(receipt) = self.reconcile_dispatch(supervisor, scope, intent)? {
                         changed.push(receipt);
                     }
                 }
                 "stop_run" => {
+                    runs_changed = true;
                     self.stop_runs(supervisor, scope, intent)?;
                 }
                 "emit_decision_gate" if intent.state == "pending" => {
@@ -641,7 +643,11 @@ impl MatterService {
                 _ => {}
             }
         }
-        changed.extend(self.reconcile_runs(supervisor, scope)?);
+        // A second full pass verifies every worktree under the supervisor
+        // transition lock. Only repeat it for effects that can change a Run.
+        if runs_changed {
+            changed.extend(self.reconcile_runs(supervisor, scope)?);
+        }
         self.reconcile_active_activity(scope)?;
         changed.extend(self.reconcile_coordination(supervisor, scope)?);
         self.reconcile_active_activity(scope)?;

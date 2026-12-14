@@ -23,6 +23,9 @@ pub(super) struct TurnContent {
     pub(super) engine_progress: bool,
     pub(super) permission_denied: bool,
     pub(super) acp_denial: Option<peer_runtime::harness::AcpPermissionDenial>,
+    pub(super) acp_setup_timing: Option<(i64, i64)>,
+    pub(super) acp_timeout: Option<peer_runtime::harness::AcpTimeout>,
+    pub(super) acp_restore_timeout: Option<peer_runtime::harness::AcpTimeout>,
     pub(super) acp_rpc_error_code: Option<i64>,
     pub(super) model_trace: ExternalModelTrace,
     pub(super) tools: HashMap<String, AcpToolRecord>,
@@ -1052,6 +1055,12 @@ impl ProjectAgentRunner {
                     .acp_denial
                     .as_ref()
                     .map_or_else(|| json!({}), |denial| json!(denial));
+                if let Some(timeout) = content.acp_timeout {
+                    facts["timeout"] = json!(timeout);
+                }
+                if let Some(timeout) = content.acp_restore_timeout {
+                    facts["restoreTimeout"] = json!(timeout);
+                }
                 if let Some(code) = content.acp_rpc_error_code {
                     facts["upstreamRpcCode"] = json!(code);
                 }
@@ -1111,16 +1120,19 @@ impl ProjectAgentRunner {
                         },
                     )
                 };
-                let message = if stopped {
-                    format!("已停止 {engine} 回合。 / {engine} turn stopped.")
-                } else if error.detail == error.code {
-                    format!(
-                        "{engine} 暂时不可用。 / {engine} is unavailable ({})",
-                        error.code
-                    )
-                } else {
-                    error.detail.clone()
-                };
+                let message =
+                    if frozen.run_runtime_kind == RuntimeKind::Acp && error.detail == error.code {
+                        error.code.to_string()
+                    } else if stopped {
+                        format!("已停止 {engine} 回合。 / {engine} turn stopped.")
+                    } else if error.detail == error.code {
+                        format!(
+                            "{engine} 暂时不可用。 / {engine} is unavailable ({})",
+                            error.code
+                        )
+                    } else {
+                        error.detail.clone()
+                    };
                 let mut meta = json!({"errorCode":error.code,"runtimeIdentity":frozen});
                 let hold = external_failure_hold(error.code, &message);
                 if hold.is_some() {
@@ -1139,6 +1151,7 @@ impl ProjectAgentRunner {
                 (phase, end, hold)
             }
         };
+        let mut activity_end = at.clone();
         let mut diagnostic_timing = json!({"outcome":phase});
         if let Some((started_ms, ended_ms)) = content.model_trace.bounds() {
             diagnostic_timing["startedAt"] = json!(wall_time_iso(started_ms));
@@ -1148,6 +1161,11 @@ impl ProjectAgentRunner {
             if !spans.is_empty() {
                 diagnostic_timing["modelSpans"] = json!(spans);
             }
+        } else if phase != "done"
+            && let Some((start, duration)) = content.acp_setup_timing
+        {
+            activity_end = wall_time_iso(start.saturating_add(duration));
+            diagnostic_timing = json!({"outcome":phase,"startedAt":wall_time_iso(start),"finishedAt":activity_end,"durationMs":duration,"modelSpans":[]});
         }
         let mut turn_meta = json!({
             "diagnosticTiming": diagnostic_timing,
@@ -1173,7 +1191,7 @@ impl ProjectAgentRunner {
         self.update_activity(opts.workspace_id, |activity| {
             activity.phase = phase.into();
             activity.reply_text = clip_utf8_bytes(reply, MAX_STREAM_TEXT_BYTES).into();
-            activity.finished_at.get_or_insert(at);
+            activity.finished_at.get_or_insert(activity_end);
             activity.model_spans = content.model_trace.settled_spans().to_vec();
         });
         let failure_card_in_thread = matches!(end, TurnEndKind::Failed { .. });

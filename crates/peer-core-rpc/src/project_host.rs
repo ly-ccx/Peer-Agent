@@ -1209,7 +1209,11 @@ impl ProjectHostRuntime {
                 }
                 match self.host.ensure_lease(&ws_id) {
                     Ok(LeaseStatus::Acquired { .. }) => {
-                        self.host.settle_worker_matter(&ws_id);
+                        // Renewal shares the local reactor with review turns. A full
+                        // Matter pump synchronously verifies every Git worktree and
+                        // can outlast the heartbeat itself. Worker completion, lease
+                        // recovery, foreground ticks and maintenance already pump.
+                        // Only admit due work from the durable queue here.
                         self.dispatch_candidate_reviews(&ws_id);
                         if self.has_pending_wake(&ws_id) {
                             self.wake_workspace_from_heartbeat(&ws_id);
@@ -1373,7 +1377,7 @@ impl ProjectHostRuntime {
         {
             return true;
         }
-        self.host.has_pending_work(workspace_id)
+        self.host.has_pending_foreground_work(workspace_id)
     }
 
     pub fn resume_workspace(self: &Arc<Self>, workspace_id: &str) {

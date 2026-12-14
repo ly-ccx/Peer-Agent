@@ -320,3 +320,42 @@ test('traceFilterState hides the filter bar without sub-filters and falls back s
     effectiveFilter: 'command',
   });
 });
+
+test('pre-prompt failure reload shows elapsed time without model attribution or guessed history', async () => {
+  const { protocolTimeoutDetail } = await import('./recoveryPresentation.ts');
+  const zh = createI18n('zh-CN');
+  const en = createI18n('en-US');
+  for (const known of [true, false]) {
+    const timeout = known ? { method: 'session/load', phase: 'response', elapsed_ms: 5004, budget_ms: 5000, stderr: 'secret' } : undefined;
+    const history = [
+      { id: 'err', kind: 'system_card', role: 'assistant', turnId: 'turn', card: 'agent_unavailable',
+        meta: { errorCode: 'runtime_protocol_timeout', diagnostic: { timeout } },
+        cards: [{ kind: 'agent_unavailable', cardId: 'err', content: '暂时不可用 / unavailable' }] },
+      { id: 'turn', kind: 'agent_turn', turnId: 'turn', rounds: [{ toolCalls: [] }],
+        meta: { diagnosticTiming: { outcome: 'error', ...(known && { startedAt: new Date(start).toISOString(), durationMs: 5347, modelSpans: [] }) } } },
+    ];
+    const row = replyDetailsFromPage('err', { ok: true, messages: history });
+    if (!row || row.type !== 'message') throw new Error('no card');
+    const trace = replyTrace(row, start + 8000);
+    assert.equal(trace.total, known ? 5347 : undefined);
+    assert.deepEqual(trace.steps, []);
+    if (trace.total) assert.deepEqual([0, trace.total / 2, trace.total].map(n => traceDuration(n)), ['0s', '2s', '5s']);
+    const card = row.message.cards[0];
+    assert.equal(protocolTimeoutDetail(card, zh), known ? '外部执行引擎恢复会话超时（session/load，等待 5.0 秒，限时 5 秒）' : '外部执行引擎响应超时（阶段未知）');
+    assert.equal(protocolTimeoutDetail(card, en), known ? 'External engine timed out while resuming session (session/load, waited 5.0s, limit 5s)' : 'External engine timed out (stage unavailable)');
+  }
+});
+
+test('two ACP timeout stages stay ordered and untrusted methods are never displayed', async () => {
+  const { protocolTimeoutDetail } = await import('./recoveryPresentation.ts');
+  const stage = { phase: 'response', budget_ms: 15000, elapsed_ms: 15005 };
+  const read = (method: string) => normalizeBotMessage({
+    id: 'err', kind: 'system_card', cards: [{ cardId: 'err', kind: 'agent_unavailable', content: 'runtime_protocol_timeout' }],
+    meta: { errorCode: 'runtime_protocol_timeout', diagnostic: {
+      restoreTimeout: { ...stage, method: 'session/resume' }, timeout: { ...stage, method },
+    } },
+  })!.cards[0];
+  const en = createI18n('en-US');
+  assert.match(protocolTimeoutDetail(read('session/new'), en)!, /session\/resume.*limit 15s\)\n.*session\/new/);
+  assert.doesNotMatch(protocolTimeoutDetail(read('external stderr'), en)!, /stderr/);
+});

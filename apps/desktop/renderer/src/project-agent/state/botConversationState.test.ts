@@ -568,3 +568,16 @@ test('ACP card diagnostics admit safe optional fields and discard sensitive tool
     });
   }
 });
+
+test('a timeout or restore timeout alone survives failure fact normalization', () => {
+  for (const field of ['timeout', 'restoreTimeout']) {
+    const stage = { method: 'session/load', phase: 'response', elapsed_ms: 15002, budget_ms: 15000, stderr: 'secret' };
+    const message = normalizeBotMessage({
+      id: 'error', kind: 'system_card', cards: [{ cardId: 'error', kind: 'agent_unavailable' }],
+      meta: { diagnostic: { [field]: stage } },
+    })!;
+    assert.deepEqual(message.cards[0].meta, {
+      [field]: { method: 'session/load', phase: 'response', elapsedMs: 15002, budgetMs: 15000 },
+    });
+  }
+});

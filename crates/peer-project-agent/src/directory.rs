@@ -78,6 +78,13 @@ pub struct BotListSession {
     rename_all_fields = "camelCase"
 )]
 pub enum BotPreviewCard {
+    AgentUnavailable {
+        error_code: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout: Option<PreviewTimeout>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        restore_timeout: Option<PreviewTimeout>,
+    },
     MatterRunFailure {
         number: u64,
         title: String,
@@ -320,9 +327,76 @@ pub fn is_visible_bot_message(message: &Value) -> bool {
     kind.is_empty() && matches!(message["role"].as_str(), Some("user" | "assistant"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewTimeout {
+    method: String,
+    phase: String,
+    budget_ms: u64,
+    elapsed_ms: u64,
+}
+
+fn preview_timeout(value: &Value) -> Option<PreviewTimeout> {
+    let method = value["method"].as_str()?;
+    let phase = value["phase"].as_str()?;
+    let budget_ms = value["budget_ms"].as_u64()?;
+    let elapsed_ms = value["elapsed_ms"].as_u64()?;
+    const MAX_SAFE: u64 = 9_007_199_254_740_991;
+    if !matches!(
+        method,
+        "initialize"
+            | "session/load"
+            | "session/resume"
+            | "session/new"
+            | "session/set_model"
+            | "session/set_config_option"
+            | "session/close"
+            | "session/prompt"
+    ) || !matches!(phase, "write" | "response")
+        || !(1..=MAX_SAFE).contains(&budget_ms)
+        || elapsed_ms > MAX_SAFE
+    {
+        return None;
+    }
+    Some(PreviewTimeout {
+        method: method.to_owned(),
+        phase: phase.to_owned(),
+        budget_ms,
+        elapsed_ms,
+    })
+}
+
 fn preview_card(message: &Value) -> Option<BotPreviewCard> {
     if message_kind(message) != "system_card" {
         return None;
+    }
+    let unavailable = message["cards"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|card| card["kind"] == "agent_unavailable");
+    if message["card"] == "agent_unavailable" || unavailable.is_some() {
+        let meta = message
+            .get("meta")
+            .or_else(|| unavailable?.get("meta"))
+            .unwrap_or(&Value::Null);
+        let error_code = meta["errorCode"]
+            .as_str()
+            .filter(|code| {
+                (1..=64).contains(&code.len())
+                    && code
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+            })
+            .unwrap_or("agent_unavailable");
+        let diagnostic = &meta["diagnostic"];
+        return Some(BotPreviewCard::AgentUnavailable {
+            error_code: error_code.to_owned(),
+            timeout: (error_code == "runtime_protocol_timeout")
+                .then(|| preview_timeout(&diagnostic["timeout"]))
+                .flatten(),
+            restore_timeout: preview_timeout(&diagnostic["restoreTimeout"]),
+        });
     }
     for card in message["cards"].as_array().into_iter().flatten() {
         match card["kind"].as_str() {
@@ -394,13 +468,12 @@ pub fn project_bot_list_message(message: &Value) -> BotListMessage {
             None
         };
     let mut text = clip(&message_text(message), PREVIEW_MAX);
-    let preview_card = if text.is_empty() {
-        preview_card(message)
-    } else {
-        None
-    };
+    // Unavailable cards may contain legacy bilingual copy or raw runtime codes.
+    let preview_card = preview_card(message)
+        .filter(|card| text.is_empty() || matches!(card, BotPreviewCard::AgentUnavailable { .. }));
     if let Some(card) = &preview_card {
         text = match card {
+            BotPreviewCard::AgentUnavailable { .. } => "Agent unavailable".to_owned(),
             BotPreviewCard::MatterRunFailure {
                 number,
                 title,
@@ -2899,6 +2972,43 @@ mod tests {
     use peer_store::NewProjectConversation;
     use std::io::Write;
     use tempfile::tempdir;
+
+    #[test]
+    fn unavailable_preview_replaces_raw_and_legacy_text_with_bounded_facts() {
+        use serde_json::json;
+        let mut msg = json!({"kind":"system_card","card":"agent_unavailable","content":"runtime_protocol_timeout",
+        "meta":{"errorCode":"runtime_protocol_timeout","diagnostic":{
+            "timeout":{"method":"session/load","phase":"response","budget_ms":15000,"elapsed_ms":15002,"stderr":"secret"},
+            "restoreTimeout":{"method":"stderr secret","phase":"write","budget_ms":1,"elapsed_ms":1}
+        }}});
+        let row = project_bot_list_message(&msg);
+        assert_eq!(row.text, "Agent unavailable");
+        assert_eq!(
+            json!(row.preview_card),
+            json!({"kind":"agent_unavailable","errorCode":"runtime_protocol_timeout",
+            "timeout":{"method":"session/load","phase":"response","budgetMs":15000,"elapsedMs":15002}})
+        );
+        msg["meta"]["diagnostic"]["restoreTimeout"]["method"] = json!("session/resume");
+        assert_eq!(
+            json!(project_bot_list_message(&msg).preview_card)["restoreTimeout"],
+            json!({"method":"session/resume","phase":"write","budgetMs":1,"elapsedMs":1})
+        );
+        msg["card"] = Value::Null;
+        msg["cards"] = json!([{"kind":"agent_unavailable"}]);
+        msg["content"] = json!("ACP 暂时不可用。 / ACP is unavailable");
+        msg["meta"]["diagnostic"] = Value::Null;
+        let old = project_bot_list_message(&msg);
+        assert_eq!(old.text, row.text);
+        assert_eq!(
+            json!(old.preview_card),
+            json!({"kind":"agent_unavailable","errorCode":"runtime_protocol_timeout"})
+        );
+        msg["meta"]["errorCode"] = json!("stderr secret");
+        assert_eq!(
+            json!(project_bot_list_message(&msg).preview_card),
+            json!({"kind":"agent_unavailable","errorCode":"agent_unavailable"})
+        );
+    }
 
     #[test]
     fn structured_preview_and_empty_card_fallback_match_list_and_get() {
