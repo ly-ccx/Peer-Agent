@@ -295,10 +295,18 @@ function questionsOnReplies(replies) {
   return questions;
 }
 
+function isMatterOwnedFact(item) {
+  return Boolean(
+    boundedId(item?.matterId, ID_MAX)
+    || boundedId(item?.delegationOrigin?.matterId, ID_MAX)
+    || boundedId(item?.origin?.matterId, ID_MAX),
+  );
+}
+
 function confirmCards(facts) {
   const cards = [];
   for (const confirmation of asList(facts.confirmations)) {
-    if (confirmation?.needsConfirm === false) continue;
+    if (confirmation?.needsConfirm === false || isMatterOwnedFact(confirmation)) continue;
     const sessionId = boundedId(confirmation?.sessionId, ID_MAX);
     if (!sessionId) continue;
     const cardId = cardIdOf('confirm_result', sessionId);
@@ -317,14 +325,16 @@ function confirmCards(facts) {
 }
 
 function completionReviewCards(facts) {
-  return asList(facts.completionReviews).filter(review => review?.reviewToken && review.report && review.criteria?.length).map(review => draft({
-    cardId: cardIdOf('completion_review', `${review.sessionId}:${review.reviewToken}`),
-    kind: 'completion_review', content: clip(review.title, '核对报告'), completionReview: review,
-    factResolved: false, factState: '', refs: refs({ sessionId: review.sessionId }),
-    actions: [ipcAction(review.confirmed ? 'retry_completion' : 'confirm_completion', 'project-agent:confirm-result', {
-      sessionId: review.sessionId, stage: 'manual_completion', reviewToken: review.reviewToken,
-    })],
-  }));
+  return asList(facts.completionReviews)
+    .filter(review => !isMatterOwnedFact(review) && review?.reviewToken && review.report && review.criteria?.length)
+    .map(review => draft({
+      cardId: cardIdOf('completion_review', `${review.sessionId}:${review.reviewToken}`),
+      kind: 'completion_review', content: clip(review.title, '核对报告'), completionReview: review,
+      factResolved: false, factState: '', refs: refs({ sessionId: review.sessionId }),
+      actions: [ipcAction(review.confirmed ? 'retry_completion' : 'confirm_completion', 'project-agent:confirm-result', {
+        sessionId: review.sessionId, stage: 'manual_completion', reviewToken: review.reviewToken,
+      })],
+    }));
 }
 
 function readmeCards(workspaceId, facts) {

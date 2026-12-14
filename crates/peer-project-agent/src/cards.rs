@@ -1078,49 +1078,53 @@ pub fn project_workspace_cards(
         }
 
         if let Some(p) = plan {
-            let can_accept = p["status"].as_str() == Some("completed")
-                && (p["runner"]["enabled"].as_bool() != Some(true)
-                    || p["runner"]["status"].as_str() == Some("completed"));
-            let needs_confirm_card = (status == "result_ready"
-                && row["resultConfirmationRequired"].as_bool() == Some(true))
-                || status == "accepted";
-            if can_accept && needs_confirm_card && !sid.is_empty() {
-                confirmations.push(ConfirmCardInput {
-                    session_id: sid.to_owned(),
-                    summary: title.to_owned(),
-                    accepted: status == "accepted",
-                    needs_confirm: None,
-                });
-            }
+            if !crate::matter::is_matter_owned_plan(p) {
+                let can_accept = p["status"].as_str() == Some("completed")
+                    && (p["runner"]["enabled"].as_bool() != Some(true)
+                        || p["runner"]["status"].as_str() == Some("completed"));
+                let needs_confirm_card = (status == "result_ready"
+                    && row["resultConfirmationRequired"].as_bool() == Some(true))
+                    || status == "accepted";
+                if can_accept && needs_confirm_card && !sid.is_empty() {
+                    confirmations.push(ConfirmCardInput {
+                        session_id: sid.to_owned(),
+                        summary: title.to_owned(),
+                        accepted: status == "accepted",
+                        needs_confirm: None,
+                    });
+                }
 
-            if p["delegationOrigin"].is_object()
-                && !matches!(
-                    p["delegationOrigin"]["phase"].as_str(),
-                    Some("paused" | "superseded" | "queued" | "awaiting_approval")
-                )
-                && !matches!(p["status"].as_str(), Some("failed" | "cancelled"))
-                && p["runner"]["status"].as_str() == Some("blocked")
-                && p["runner"]["blockedReason"].as_str() == Some("manual_dod_confirmation_required")
-            {
-                let empty_msgs = Vec::new();
-                let child_msgs = if let Some(cid) = p["delegationOrigin"]["workerConversationId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| p["conversationId"].as_str().filter(|s| !s.is_empty()))
+                if p["delegationOrigin"].is_object()
+                    && !matches!(
+                        p["delegationOrigin"]["phase"].as_str(),
+                        Some("paused" | "superseded" | "queued" | "awaiting_approval")
+                    )
+                    && !matches!(p["status"].as_str(), Some("failed" | "cancelled"))
+                    && p["runner"]["status"].as_str() == Some("blocked")
+                    && p["runner"]["blockedReason"].as_str()
+                        == Some("manual_dod_confirmation_required")
                 {
-                    child_msgs_cache
-                        .entry(cid.to_owned())
-                        .or_insert_with(|| supervisor.child_conversation_messages(cid))
-                        .as_slice()
-                } else {
-                    empty_msgs.as_slice()
-                };
-                let report = build_session_report(p, sid, status, child_msgs);
-                if let Some(mut review) = project_completion_review_for_plan(p, &report) {
-                    if let Some(obj) = review.as_object_mut() {
-                        obj.insert("title".into(), json!(title));
+                    let empty_msgs = Vec::new();
+                    let child_msgs = if let Some(cid) =
+                        p["delegationOrigin"]["workerConversationId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| p["conversationId"].as_str().filter(|s| !s.is_empty()))
+                    {
+                        child_msgs_cache
+                            .entry(cid.to_owned())
+                            .or_insert_with(|| supervisor.child_conversation_messages(cid))
+                            .as_slice()
+                    } else {
+                        empty_msgs.as_slice()
+                    };
+                    let report = build_session_report(p, sid, status, child_msgs);
+                    if let Some(mut review) = project_completion_review_for_plan(p, &report) {
+                        if let Some(obj) = review.as_object_mut() {
+                            obj.insert("title".into(), json!(title));
+                        }
+                        completion_reviews.push(review);
                     }
-                    completion_reviews.push(review);
                 }
             }
 
@@ -3386,5 +3390,182 @@ mod tests {
         assert_eq!(resolved_task_cards.len(), 1);
         assert_eq!(resolved_task_cards[0]["resolvedState"], "resolved");
         assert_eq!(resolved_task_cards[0]["actions"], json!([]));
+    }
+
+    #[test]
+    fn project_workspace_cards_skips_legacy_confirm_and_completion_review_for_matter_runs() {
+        let dir = tempdir().unwrap();
+        let data_home = dir.path();
+        let ws = "ws-matter-no-legacy-confirm";
+        setup_coordination_sqlite(data_home, ws, &[]);
+
+        let profiles = BotProfileStore::new(data_home);
+        let (mut profile, _) = profiles
+            .create(&crate::CreateBotProfile {
+                workspace_id: ws,
+                display_name: "MatterBot",
+                managed: false,
+                agent_conversation_id: "p-conv",
+                avatar_salt: "",
+            })
+            .unwrap();
+        profile.acceptance_policy = Some("confirm".into());
+        profiles.save(profile).unwrap();
+
+        let convs = ConversationStore::new(data_home);
+        let make_child = |title: &str, body: &str| {
+            let meta = convs
+                .create_classic_conversation(&json!({
+                    "title": title,
+                    "workspaceId": ws,
+                }))
+                .unwrap();
+            let cid = meta["id"].as_str().unwrap().to_owned();
+            convs
+                .append_classic_message(
+                    &cid,
+                    &json!({
+                        "id": format!("msg-{cid}"),
+                        "role": "assistant",
+                        "kind": "agent_reply",
+                        "content": body,
+                        "createdAt": "2026-12-14T00:00:10Z",
+                    }),
+                )
+                .unwrap();
+            cid
+        };
+        let matter_dod_conv = make_child("Matter DoD Child", "Matter manual check ready");
+        let plain_dod_conv = make_child("Plain DoD Child", "Standalone manual check ready");
+
+        let plan_dir = data_home.join("goal-plans");
+        fs::create_dir_all(&plan_dir).unwrap();
+        let plans = vec![
+            json!({
+                "planId": "plan-matter-ready",
+                "title": "Matter Result Ready",
+                "status": "completed",
+                "updatedAt": "2026-12-14T00:01:00Z",
+                "delegationOrigin": {
+                    "workspaceId": ws,
+                    "sessionId": "sess-matter-ready",
+                    "parentConversationId": "p-conv",
+                    "phase": "completed",
+                    "matterId": "matter-1",
+                    "matterBriefRevision": 1,
+                },
+                "runner": { "enabled": true, "status": "completed" },
+                "tasks": [],
+            }),
+            json!({
+                "planId": "plan-matter-accepted",
+                "title": "Matter Accepted",
+                "status": "completed",
+                "updatedAt": "2026-12-14T00:01:30Z",
+                "delegationOrigin": {
+                    "workspaceId": ws,
+                    "sessionId": "sess-matter-accepted",
+                    "parentConversationId": "p-conv",
+                    "phase": "accepted",
+                    "matterId": "matter-1",
+                    "matterBriefRevision": 1,
+                },
+                "runner": { "enabled": true, "status": "completed" },
+                "resultAcceptance": { "acceptedAt": "2026-12-14T00:01:30Z", "acceptedBy": "user" },
+                "tasks": [],
+            }),
+            json!({
+                "planId": "plan-matter-dod",
+                "title": "Matter Manual DoD",
+                "status": "executing",
+                "updatedAt": "2026-12-14T00:02:00Z",
+                "conversationId": matter_dod_conv,
+                "delegationOrigin": {
+                    "workspaceId": ws,
+                    "sessionId": "sess-matter-dod",
+                    "parentConversationId": "p-conv",
+                    "phase": "running",
+                    "matterId": "matter-2",
+                    "matterBriefRevision": 1,
+                },
+                "runner": {
+                    "enabled": true,
+                    "status": "blocked",
+                    "blockedReason": "manual_dod_confirmation_required",
+                },
+                "successCriteria": [
+                    { "id": "m-dod-1", "kind": "manual", "description": "Check deliverable" }
+                ],
+                "tasks": [],
+            }),
+            json!({
+                "planId": "plan-plain-ready",
+                "title": "Standalone Result Ready",
+                "status": "completed",
+                "updatedAt": "2026-12-14T00:03:00Z",
+                "delegationOrigin": {
+                    "workspaceId": ws,
+                    "sessionId": "sess-plain-ready",
+                    "parentConversationId": "p-conv",
+                    "phase": "completed",
+                },
+                "runner": { "enabled": true, "status": "completed" },
+                "tasks": [],
+            }),
+            json!({
+                "planId": "plan-plain-dod",
+                "title": "Standalone Manual DoD",
+                "status": "executing",
+                "updatedAt": "2026-12-14T00:04:00Z",
+                "conversationId": plain_dod_conv,
+                "delegationOrigin": {
+                    "workspaceId": ws,
+                    "sessionId": "sess-plain-dod",
+                    "parentConversationId": "p-conv",
+                    "phase": "running",
+                },
+                "runner": {
+                    "enabled": true,
+                    "status": "blocked",
+                    "blockedReason": "manual_dod_confirmation_required",
+                },
+                "successCriteria": [
+                    { "id": "p-dod-1", "kind": "manual", "description": "Sign off report" }
+                ],
+                "tasks": [],
+            }),
+        ];
+
+        let mut index = String::new();
+        for plan in &plans {
+            let pid = plan["planId"].as_str().unwrap();
+            let line = serde_json::to_string(plan).unwrap();
+            fs::write(plan_dir.join(format!("{pid}.json")), &line).unwrap();
+            index.push_str(&line);
+            index.push('\n');
+        }
+        fs::write(plan_dir.join("index.jsonl"), index).unwrap();
+
+        let cards = project_workspace_cards(data_home, ws, &[], "2026-12-14T00:05:00Z").unwrap();
+        let confirm_sessions: Vec<&str> = cards
+            .iter()
+            .filter(|c| c["kind"] == "confirm_result")
+            .filter_map(|c| c["refs"]["sessionId"].as_str())
+            .collect();
+        let review_sessions: Vec<&str> = cards
+            .iter()
+            .filter(|c| c["kind"] == "completion_review")
+            .filter_map(|c| c["refs"]["sessionId"].as_str())
+            .collect();
+
+        assert_eq!(confirm_sessions, vec!["sess-plain-ready"]);
+        assert_eq!(review_sessions, vec!["sess-plain-dod"]);
+
+        let plain_confirm = cards
+            .iter()
+            .find(|c| c["cardId"] == "card:confirm_result:sess-plain-ready")
+            .expect("standalone confirm_result card");
+        assert_eq!(plain_confirm["resolvedState"], "open");
+        assert_eq!(plain_confirm["actions"][0]["id"], "confirm");
     }
 }

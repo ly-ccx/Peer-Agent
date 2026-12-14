@@ -686,7 +686,7 @@ pub(crate) fn project_bot_attention_with_cards_and_queued(
 
     let mut pending_confirmations: Vec<cards::ConfirmCardInput> = Vec::new();
     for session in sessions {
-        if pending_sessions.contains(&session.session_id) {
+        if session.matter_owner.is_some() || pending_sessions.contains(&session.session_id) {
             continue;
         }
         let needs_confirm = session.status == "result_ready"
@@ -815,7 +815,10 @@ pub(crate) fn project_bot_attention_with_cards_and_queued(
     }
 
     for session in sessions {
-        if session.completion_review_required && !pending_sessions.contains(&session.session_id) {
+        if session.matter_owner.is_none()
+            && session.completion_review_required
+            && !pending_sessions.contains(&session.session_id)
+        {
             items.push(AttentionItem {
                 id: format!("completion:{}", session.session_id),
                 workspace_id: profile.workspace_id.clone(),
@@ -4823,6 +4826,90 @@ mod tests {
             states_superseded["reply-q2"].state,
             QuestionState::Superseded
         );
+    }
+
+    #[test]
+    fn project_bot_attention_excludes_matter_owned_confirmations_and_completion_reviews() {
+        let dir = tempdir().unwrap();
+        let profiles = BotProfileStore::new(dir.path());
+        let (mut profile, _) = profiles
+            .create(&crate::CreateBotProfile {
+                workspace_id: "ws-matter-attn",
+                display_name: "MatterAttnBot",
+                managed: false,
+                agent_conversation_id: "p-conv",
+                avatar_salt: "",
+            })
+            .unwrap();
+        profile.acceptance_policy = Some("confirm".into());
+        let profile = profiles.save(profile).unwrap();
+
+        let owner = |id: &str| {
+            Some(peer_protocol::project_matter::MatterOwner {
+                matter_id: id.into(),
+                matter_number: Some(31),
+                follow_up_epoch: 0,
+                run_available: true,
+            })
+        };
+        let make_session =
+            |sid: &str,
+             status: &str,
+             matter_owner: Option<peer_protocol::project_matter::MatterOwner>,
+             result_confirmation_required: Option<bool>,
+             completion_review_required: bool| BotListSession {
+                session_id: sid.into(),
+                matter_owner,
+                title: sid.into(),
+                status: status.into(),
+                updated_at: Some("2026-12-14T00:01:00.000Z".into()),
+                started_at: None,
+                ended_at: None,
+                result_confirmation_required,
+                completion_review_required,
+                conversation_id: None,
+                queue_reason: None,
+                follow_up: None,
+                phase_label: None,
+                anchor_message_id: None,
+                plan_id: None,
+            };
+
+        let sessions = vec![
+            make_session(
+                "sess-m-ready-none",
+                "result_ready",
+                owner("m-1"),
+                None,
+                false,
+            ),
+            make_session(
+                "sess-m-ready-true",
+                "result_ready",
+                owner("m-2"),
+                Some(true),
+                false,
+            ),
+            make_session("sess-m-dod", "waiting_user", owner("m-3"), None, true),
+            make_session("sess-p-ready", "result_ready", None, Some(true), false),
+            make_session("sess-p-dod", "waiting_user", None, None, true),
+        ];
+
+        let now_ms = parse_iso_ms("2026-12-14T00:05:00.000Z").unwrap();
+        let attention = project_bot_attention(&profile, &[], &sessions, &[], now_ms);
+        let ids: Vec<&str> = attention.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["card:confirm_result:sess-p-ready", "completion:sess-p-dod"]
+        );
+        assert!(
+            attention
+                .iter()
+                .all(|item| item.kind == AttentionKind::Confirmation)
+        );
+
+        let item = project_bot_list_item(profile, None, &sessions, &attention, None);
+        assert_eq!(item.state.needs_you, 2);
     }
 }
 

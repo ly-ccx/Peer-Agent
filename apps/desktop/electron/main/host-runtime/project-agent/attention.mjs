@@ -1,6 +1,14 @@
 import { projectReplyQuestions } from './question-lifecycle.mjs';
 import { projectCards } from './card-projection.mjs';
 
+function isMatterOwned(item) {
+  return Boolean(
+    (typeof item?.matterId === 'string' && item.matterId.trim())
+    || (typeof item?.delegationOrigin?.matterId === 'string' && item.delegationOrigin.matterId.trim())
+    || (typeof item?.origin?.matterId === 'string' && item.origin.matterId.trim()),
+  );
+}
+
 /** Count and detail share these identities. No task execution, authorization, or history writes. */
 export function projectBotAttention({ profile, messages = [], sessions = [], approvals = [], confirmations = [], cards: projectedCards = [], now = Date.now() }) {
   const workspaceId = profile.workspaceId;
@@ -11,8 +19,9 @@ export function projectBotAttention({ profile, messages = [], sessions = [], app
     && a.kind !== 'image_read_grant' && !['accepted', 'cancelled', 'failed', 'superseded'].includes(currentSessions.get(a.sessionId)?.status) && (!a.deadlineAt || !(Date.parse(a.deadlineAt) <= now)));
   const pendingSessions = new Set(pendingApprovals.map(a => a.sessionId).filter(Boolean));
   const pendingConfirmations = confirmations.filter(c => c.accepted !== true && c.needsConfirm !== false
+    && !isMatterOwned(c) && !isMatterOwned(currentSessions.get(c.sessionId))
     && !pendingSessions.has(c.sessionId) && !['accepted', 'cancelled', 'failed', 'superseded'].includes(currentSessions.get(c.sessionId)?.status));
-  for (const session of sessions) if (session.status === 'result_ready' && (session.resultConfirmationRequired ?? profile.acceptancePolicy === 'confirm')
+  for (const session of sessions) if (!isMatterOwned(session) && session.status === 'result_ready' && (session.resultConfirmationRequired ?? profile.acceptancePolicy === 'confirm')
     && !pendingSessions.has(session.sessionId) && !pendingConfirmations.some(c => c.sessionId === session.sessionId)) {
     pendingConfirmations.push({ sessionId: session.sessionId, summary: session.title });
   }
@@ -30,7 +39,7 @@ export function projectBotAttention({ profile, messages = [], sessions = [], app
       ...(message ? { messageId: message.id } : {}),
       ...(card.refs?.sessionId ? { sessionId: card.refs.sessionId } : {}), card };
   });
-  for (const session of sessions) if (session.completionReviewRequired && !pendingSessions.has(session.sessionId)) {
+  for (const session of sessions) if (!isMatterOwned(session) && session.completionReviewRequired && !pendingSessions.has(session.sessionId)) {
     items.push({ id: `completion:${session.sessionId}`, workspaceId, botName: profile.displayName,
       kind: 'confirmation', title: session.title, sessionId: session.sessionId });
   }

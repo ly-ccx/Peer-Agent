@@ -1045,6 +1045,9 @@ pub fn session_observation_revision(plan: &Value, source_revision: &str) -> Stri
 
 /// Mirror `packages/runtime-node/src/project-agent/session-completion.mjs#projectCompletionReview`.
 pub fn project_completion_review_for_plan(plan: &Value, report: &Value) -> Option<Value> {
+    if crate::matter::is_matter_owned_plan(plan) {
+        return None;
+    }
     let phase = opt_str(&plan["delegationOrigin"]["phase"]);
     let plan_status = opt_str(&plan["status"]).unwrap_or("");
     if !plan["delegationOrigin"].is_object()
@@ -2029,10 +2032,12 @@ fn project_session_value(
     let origin = &plan["delegationOrigin"];
     let session_id = summary.session_id.as_str();
     let workspace_id = summary.workspace_id.as_str();
+    let matter_owner = supervisor.project_matter_owner(summary, Some(plan));
+    let matter_owned = crate::matter::is_matter_owned_plan(plan) || matter_owner.is_some();
     let verification_active = opt_str(&origin["phase"]) == Some("verifying")
         && !matches!(opt_str(&plan["status"]), Some("failed" | "cancelled"))
         && opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_none();
-    let human_gate = if verification_active {
+    let human_gate = if verification_active || matter_owned {
         false
     } else {
         supervisor.compute_human_gate_with_cache(plan, summary, parent_anchors)
@@ -2064,7 +2069,7 @@ fn project_session_value(
         .unwrap_or("");
 
     let mut session = Map::new();
-    if let Some(owner) = supervisor.project_matter_owner(summary, Some(plan))
+    if let Some(owner) = matter_owner
         && let Value::Object(owner) = json!(owner)
     {
         session.extend(owner);
@@ -2192,13 +2197,17 @@ fn project_session_value(
     if let Some(vp) = verification_progress_from_plan(plan) {
         session.insert("verificationProgress".into(), vp);
     }
-    if let Some(review) = project_completion_review_for_plan(plan, &report)
+    if !matter_owned
+        && let Some(review) = project_completion_review_for_plan(plan, &report)
         && review["confirmed"].as_bool() != Some(true)
     {
         session.insert("completionReviewRequired".into(), json!(true));
     }
     if lc.status == "result_ready" {
-        session.insert("resultConfirmationRequired".into(), json!(human_gate));
+        session.insert(
+            "resultConfirmationRequired".into(),
+            json!(!matter_owned && human_gate),
+        );
     }
     session.insert("sourceRevision".into(), json!(source_rev));
     session.insert("observationRevision".into(), json!(obs_rev));
@@ -2266,12 +2275,14 @@ pub(crate) fn compute_bot_list_session_lifecycle(
     let plan = projected.as_ref();
     let origin = &plan["delegationOrigin"];
     let session_id = summary.session_id.as_str();
+    let matter_owned = crate::matter::is_matter_owned_plan(plan);
     let verification_active = opt_str(&origin["phase"]) == Some("verifying")
         && !matches!(opt_str(&plan["status"]), Some("failed" | "cancelled"))
         && opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_none();
     let accepted = opt_str(&plan["resultAcceptance"]["acceptedAt"]).is_some();
     let human_gate = !verification_active
         && !accepted
+        && !matter_owned
         && supervisor.compute_human_gate_with_cache(plan, summary, parent_anchors);
     let coord_facts = buckets.and_then(|b| coordination_facts_for_session(b, session_id));
     let coord_phase = coord_facts.as_ref().and_then(|cf| opt_str(&cf["phase"]));
@@ -2341,6 +2352,7 @@ pub(crate) fn project_card_sessions(
         .iter()
         .take(50)
         .map(|(summary, plan, _)| {
+            let matter_owned = crate::matter::is_matter_owned_plan(plan);
             let (lifecycle, gate) = compute_bot_list_session_lifecycle(
                 supervisor,
                 plan,
@@ -2354,7 +2366,7 @@ pub(crate) fn project_card_sessions(
             json!({
                 "sessionId": summary.session_id, "title": summary.title,
                 "status": lifecycle.status, "conversationId": summary.conversation_id,
-                "resultConfirmationRequired": lifecycle.status == "result_ready" && gate,
+                "resultConfirmationRequired": !matter_owned && lifecycle.status == "result_ready" && gate,
                 "queueReason": queue,
             })
         })
@@ -3730,5 +3742,256 @@ mod tests {
         assert_eq!(decision.action_right, "paused");
         assert_eq!(decision.next_action, "resume");
         assert!(decision.cancelable);
+    }
+
+    #[test]
+    fn matter_owned_plans_suppress_legacy_confirm_and_completion_review_flags() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let ws = "ws-matter-proj";
+
+        let profiles = crate::BotProfileStore::new(home);
+        let (mut profile, _) = profiles
+            .create(&crate::CreateBotProfile {
+                workspace_id: ws,
+                display_name: "MatterProjBot",
+                managed: false,
+                agent_conversation_id: "p-conv",
+                avatar_salt: "",
+            })
+            .unwrap();
+        profile.acceptance_policy = Some("confirm".into());
+        profiles.save(profile).unwrap();
+
+        let service = crate::matter::MatterService::new(home);
+        let opened = service
+            .create_user(
+                ws,
+                "open-matter-proj",
+                serde_json::from_value(json!({
+                    "title": "Matter Confirm Test",
+                    "goal": "Ensure no legacy confirm flags leak",
+                    "constraints": [],
+                    "doneMeans": "Clean projection"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+
+        let convs = peer_store::ConversationStore::new(home);
+        let make_child = |title: &str, body: &str| {
+            let meta = convs
+                .create_classic_conversation(&json!({ "title": title, "workspaceId": ws }))
+                .unwrap();
+            let cid = meta["id"].as_str().unwrap().to_owned();
+            convs
+                .append_classic_message(
+                    &cid,
+                    &json!({
+                        "id": format!("msg-{cid}"),
+                        "role": "assistant",
+                        "content": body,
+                        "createdAt": "2026-12-14T00:00:10Z",
+                    }),
+                )
+                .unwrap();
+            cid
+        };
+        let matter_dod_conv = make_child("Matter DoD", "Matter manual check ready");
+        let plain_dod_conv = make_child("Plain DoD", "Plain manual check ready");
+
+        let plan_dir = home.join("goal-plans");
+        fs::create_dir_all(&plan_dir).unwrap();
+        let matter_ready_plan = json!({
+            "planId": "plan-m-ready",
+            "title": "Matter Ready Run",
+            "status": "completed",
+            "updatedAt": "2026-12-14T00:01:00Z",
+            "delegationOrigin": {
+                "workspaceId": ws,
+                "sessionId": "sess-m-ready",
+                "parentConversationId": "p-conv",
+                "phase": "completed",
+                "matterId": matter_id,
+                "matterBriefRevision": 1,
+                "followUpEpoch": 0,
+            },
+            "runner": { "enabled": true, "status": "completed" },
+            "tasks": [],
+        });
+        let matter_dod_plan = json!({
+            "planId": "plan-m-dod",
+            "title": "Matter Manual DoD Run",
+            "status": "executing",
+            "updatedAt": "2026-12-14T00:02:00Z",
+            "conversationId": matter_dod_conv,
+            "delegationOrigin": {
+                "workspaceId": ws,
+                "sessionId": "sess-m-dod",
+                "parentConversationId": "p-conv",
+                "phase": "running",
+                "matterId": matter_id,
+                "matterBriefRevision": 1,
+                "followUpEpoch": 0,
+            },
+            "runner": {
+                "enabled": true,
+                "status": "blocked",
+                "blockedReason": "manual_dod_confirmation_required",
+            },
+            "successCriteria": [
+                { "id": "m-c1", "kind": "manual", "description": "Manual review" }
+            ],
+            "tasks": [],
+        });
+        let plain_ready_plan = json!({
+            "planId": "plan-p-ready",
+            "title": "Plain Ready Session",
+            "status": "completed",
+            "updatedAt": "2026-12-14T00:03:00Z",
+            "delegationOrigin": {
+                "workspaceId": ws,
+                "sessionId": "sess-p-ready",
+                "parentConversationId": "p-conv",
+                "phase": "completed",
+            },
+            "runner": { "enabled": true, "status": "completed" },
+            "tasks": [],
+        });
+        let plain_dod_plan = json!({
+            "planId": "plan-p-dod",
+            "title": "Plain Manual DoD Session",
+            "status": "executing",
+            "updatedAt": "2026-12-14T00:04:00Z",
+            "conversationId": plain_dod_conv,
+            "delegationOrigin": {
+                "workspaceId": ws,
+                "sessionId": "sess-p-dod",
+                "parentConversationId": "p-conv",
+                "phase": "running",
+            },
+            "runner": {
+                "enabled": true,
+                "status": "blocked",
+                "blockedReason": "manual_dod_confirmation_required",
+            },
+            "successCriteria": [
+                { "id": "p-c1", "kind": "manual", "description": "Manual review" }
+            ],
+            "tasks": [],
+        });
+
+        let mut index = String::new();
+        for plan in [
+            &matter_ready_plan,
+            &matter_dod_plan,
+            &plain_ready_plan,
+            &plain_dod_plan,
+        ] {
+            let pid = plan["planId"].as_str().unwrap();
+            let line = serde_json::to_string(plan).unwrap();
+            fs::write(plan_dir.join(format!("{pid}.json")), &line).unwrap();
+            index.push_str(&line);
+            index.push('\n');
+        }
+        fs::write(plan_dir.join("index.jsonl"), index).unwrap();
+
+        peer_store::matter::MatterStore::new(home)
+            .write(
+                ws,
+                |tx| -> Result<(), peer_store::matter::MatterStoreError> {
+                    for sid in ["sess-m-ready", "sess-m-dod"] {
+                        tx.link_run(
+                            &matter_id,
+                            sid,
+                            0,
+                            &json!({
+                                "sessionId": sid,
+                                "followUpEpoch": 0,
+                                "role": "worker",
+                                "state": "result_ready",
+                                "executionMode": "write",
+                                "briefRevision": 1,
+                            }),
+                        )?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        // 1. project_card_sessions
+        let sup = SessionSupervisor::new(home, None);
+        let all = sup.projected_delegated_summaries();
+        let plans = sup.list_delegated_plans(&all, Some(ws));
+        let card_sessions = project_card_sessions(&sup, &all, &plans, None);
+        let card_by_id: HashMap<&str, &Value> = card_sessions
+            .iter()
+            .filter_map(|s| Some((s["sessionId"].as_str()?, s)))
+            .collect();
+        assert_eq!(card_by_id["sess-m-ready"]["status"], "result_ready");
+        assert_eq!(
+            card_by_id["sess-m-ready"]["resultConfirmationRequired"],
+            false
+        );
+        assert_eq!(
+            card_by_id["sess-m-dod"]["resultConfirmationRequired"],
+            false
+        );
+        assert_eq!(card_by_id["sess-p-ready"]["status"], "result_ready");
+        assert_eq!(
+            card_by_id["sess-p-ready"]["resultConfirmationRequired"],
+            true
+        );
+
+        // 2. list_sessions_projected
+        let listed = list_sessions_projected(home, Some(ws), None, None, None, Some(20));
+        let list_by_id: HashMap<&str, &Value> = listed
+            .iter()
+            .filter_map(|s| Some((s["sessionId"].as_str()?, s)))
+            .collect();
+        assert_eq!(list_by_id["sess-m-ready"]["status"], "result_ready");
+        assert_eq!(
+            list_by_id["sess-m-ready"]["resultConfirmationRequired"],
+            false
+        );
+        assert!(
+            list_by_id["sess-m-ready"]
+                .get("completionReviewRequired")
+                .is_none()
+        );
+        assert_eq!(list_by_id["sess-m-ready"]["followUp"]["owner"], "bot");
+        assert!(
+            list_by_id["sess-m-dod"]
+                .get("completionReviewRequired")
+                .is_none()
+        );
+        assert_ne!(list_by_id["sess-m-dod"]["resultConfirmationRequired"], true);
+
+        assert_eq!(list_by_id["sess-p-ready"]["status"], "result_ready");
+        assert_eq!(
+            list_by_id["sess-p-ready"]["resultConfirmationRequired"],
+            true
+        );
+        assert_eq!(list_by_id["sess-p-ready"]["followUp"]["owner"], "user");
+        assert_eq!(list_by_id["sess-p-dod"]["completionReviewRequired"], true);
+
+        // 3. get_session_projected & project_completion_review_for_plan
+        let m_ready_detail = get_session_projected(home, "sess-m-ready", None).unwrap();
+        assert_eq!(m_ready_detail["resultConfirmationRequired"], false);
+        let m_dod_detail = get_session_projected(home, "sess-m-dod", Some("report")).unwrap();
+        assert!(m_dod_detail.get("completionReviewRequired").is_none());
+        assert!(
+            project_completion_review_for_plan(&matter_dod_plan, &m_dod_detail["report"]).is_none()
+        );
+
+        let p_ready_detail = get_session_projected(home, "sess-p-ready", None).unwrap();
+        assert_eq!(p_ready_detail["resultConfirmationRequired"], true);
+        let p_dod_detail = get_session_projected(home, "sess-p-dod", Some("report")).unwrap();
+        assert_eq!(p_dod_detail["completionReviewRequired"], true);
+        assert!(
+            project_completion_review_for_plan(&plain_dod_plan, &p_dod_detail["report"]).is_some()
+        );
     }
 }

@@ -576,6 +576,15 @@ pub(crate) fn bound_matter_ref(plan: &Value) -> Option<(&str, u64)> {
     Some((matter_id, brief_revision))
 }
 
+/// Returns true when a plan belongs to a Matter-managed Run (either bound via
+/// `bound_matter_ref` or carrying a non-empty `delegationOrigin.matterId`).
+pub(crate) fn is_matter_owned_plan(plan: &Value) -> bool {
+    bound_matter_ref(plan).is_some()
+        || plan["delegationOrigin"]["matterId"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+}
+
 fn unresolved_decision(doc: &Value) -> bool {
     let decision = &doc["needsYouDecision"];
     decision["requestId"].is_string() && decision["settledAt"].is_null()
