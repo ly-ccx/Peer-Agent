@@ -222,22 +222,79 @@ pub(crate) fn check_wal(root: &Path) {
         let _ = checkpoint(&index.0);
     }
 }
+
+const MIN_REBUILD_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
+const REBUILD_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
+const CRITICAL_FREE_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskSpace {
+    available_bytes: u64,
+    total_bytes: u64,
+}
+
+impl DiskSpace {
+    fn probe(root: &Path) -> Result<Self> {
+        Ok(Self {
+            total_bytes: fs2::total_space(root).map_err(io)?,
+            available_bytes: fs2::available_space(root).map_err(io)?,
+        })
+    }
+
+    fn free_ratio(&self) -> f64 {
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            self.available_bytes as f64 / self.total_bytes as f64
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebuildReason {
+    Missing,
+    Corrupt,
+    SchemaUnready,
+    StaleSource,
+    NonEssential,
+}
+
+fn can_rebuild(space: DiskSpace, db_bytes: u64, reason: RebuildReason) -> bool {
+    let required_headroom = db_bytes
+        .saturating_mul(2)
+        .saturating_add(REBUILD_OVERHEAD_BYTES)
+        .max(MIN_REBUILD_HEADROOM_BYTES);
+    if space.available_bytes < required_headroom {
+        return false;
+    }
+    match reason {
+        RebuildReason::Missing | RebuildReason::Corrupt => true,
+        RebuildReason::SchemaUnready | RebuildReason::StaleSource => {
+            space.free_ratio() >= 0.05 || space.available_bytes >= CRITICAL_FREE_BYTES
+        }
+        RebuildReason::NonEssential => space.free_ratio() >= 0.15,
+    }
+}
+
 pub(crate) fn maintain(root: &Path) -> Result<()> {
+    maintain_with_space(root, DiskSpace::probe, false)
+}
+
+fn maintain_with_space(
+    root: &Path,
+    probe: impl FnOnce(&Path) -> Result<DiskSpace>,
+    force_non_essential: bool,
+) -> Result<()> {
     pool::evict(root);
     let _guard = lease(root, true)?;
     crate::segments::recover_home(root)?;
+    let space = probe(root)?;
     let path = root.join(DB);
     let stamp = chrono::Utc::now().timestamp_millis();
-    let total = fs2::total_space(root).map_err(io)?;
-    let space = if total == 0 {
-        0.0
-    } else {
-        fs2::available_space(root).map_err(io)? as f64 / total as f64
-    };
-    if space < 0.15 {
+    if space.free_ratio() < 0.15 {
         crate::stderr_diagnostic(format_args!(
             "store-index low disk free={:.1}%",
-            space * 100.0
+            space.free_ratio() * 100.0
         ))
     }
     if let Some(bytes) = files::read(&root.join(".store-index.quarantine"), 32)? {
@@ -249,50 +306,52 @@ pub(crate) fn maintain(root: &Path) -> Result<()> {
                 .map_err(|_| BAD)?,
         )?;
     }
-    if let Some(version) = files::identity(&path)? {
-        if version.size == 0 {
-            quarantine(root, stamp)?;
-        } else {
+    use RebuildReason::*;
+    let (reason, db_bytes, existing) = match files::identity(&path)? {
+        None => (Missing, 0, None),
+        Some(version) if version.size == 0 => (Corrupt, 0, None),
+        Some(version) => {
             let status = wal::verify(root)
                 .and_then(|_| connect(&path, false))
                 .and_then(|db| {
-                    if space < 0.05 {
+                    if space.free_ratio() < 0.05 {
                         db.execute_batch("PRAGMA cache_size=-256;PRAGMA shrink_memory;")
                             .map_err(sql)?;
                     }
                     check(&db)?;
-                    ready(&db)
+                    Ok((ready(&db)?, db))
                 });
             match status {
-                Ok(true) => {
-                    let mut db = connect(&path, false)?;
-                    if import::refresh(root, &mut db)? {
+                Ok((true, mut db)) => {
+                    let reason = if !import::refresh(root, &mut db)? {
+                        StaleSource
+                    } else if force_non_essential {
+                        NonEssential
+                    } else {
                         return Ok(());
-                    }
-                    if space < 0.15 {
-                        return Err(StoreError::ReadFailed);
-                    }
-                    db.set_db_config(
-                        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-                        false,
-                    )
-                    .map_err(sql)?;
-                    db.close().map_err(|(_, e)| sql(e))?;
+                    };
+                    (reason, version.size, Some(db))
                 }
-                Ok(false) if space < 0.15 => return Err(StoreError::ReadFailed),
-                Ok(false) => {
-                    let db = connect(&path, false)?;
-                    db.set_db_config(
-                        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-                        false,
-                    )
-                    .map_err(sql)?;
-                    db.close().map_err(|(_, e)| sql(e))?;
-                }
-                Err(BAD) => quarantine(root, stamp)?,
+                Ok((false, db)) => (SchemaUnready, version.size, Some(db)),
+                Err(BAD) => (Corrupt, version.size, None),
                 Err(e) => return Err(e),
             }
         }
+    };
+    // Keep the corrupt file's size available for the next attempt if admission fails.
+    if !can_rebuild(space, db_bytes, reason) {
+        return Err(StoreError::ReadFailed);
+    }
+    if reason == Corrupt {
+        quarantine(root, stamp)?;
+    }
+    if let Some(db) = existing {
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            false,
+        )
+        .map_err(sql)?;
+        db.close().map_err(|(_, e)| sql(e))?;
     }
     let temp = tempfile::Builder::new()
         .prefix(".store-index-")
