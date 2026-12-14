@@ -575,6 +575,11 @@ export function useBotConversation(
     const ticket = generationRef.current;
     return received(await recovery.session.send({ text, answerTo, useDraft: false }), ticket);
   }, [recovery.session, received]);
+  const sendQuotedReply = useCallback(async (text: string, quoteRefs: readonly string[]) => {
+    const ticket = generationRef.current;
+    const answerTo = questionForInput(applyOptimistic(decorated, pending), quoteRefs);
+    return received(await recovery.session.send({ text, quoteRefs, answerTo, useDraft: false }), ticket);
+  }, [recovery.session, decorated, pending, received]);
   const retry = useCallback(async (inputId: string) => {
     const ticket = generationRef.current;
     return received(await recovery.session.retry(inputId), ticket);
@@ -651,6 +656,7 @@ export function useBotConversation(
     locateMessage,
     send,
     answer,
+    sendQuotedReply,
     retry,
     discardPending,
     restorePendingToDraft,

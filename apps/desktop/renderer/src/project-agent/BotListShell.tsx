@@ -211,6 +211,8 @@ export function BotListShell({
     drawerSettingsRef.current = button;
   }, []);
   const [replyDetailsTarget, setReplyDetailsTarget] = useState<HTMLDivElement | null>(null);
+  const [replyThreadTarget, setReplyThreadTarget] = useState<HTMLDivElement | null>(null);
+  const [replyThreadCount, setReplyThreadCount] = useState<number | undefined>(undefined);
   const [newConversationTarget, setNewConversationTarget] = useState<HTMLSpanElement | null>(null);
   const directory = useWorkspaceDirectory();
   const [utility, setUtility] = useState<{ view: WorkDirectory; workspaceId: string; automationId?: string; pageId?: string } | null>(null);
@@ -351,9 +353,12 @@ export function BotListShell({
     setDrawerMemory((current) => openDrawer(current, tab));
   }
   const closeInspect = () => {
-    if (!inspect?.evidence || !inspect.replyId) revealPrimary?.();
+    if (!inspect?.evidence || (!inspect.replyId && !inspect.replyThreadId)) revealPrimary?.();
     setInspect(current => current?.evidence && current.replyId
-      ? { replyId: current.replyId, evidence: null, rounds: null } : null);
+      ? { replyId: current.replyId, evidence: null, rounds: null }
+      : current?.evidence && current.replyThreadId
+        ? { replyThreadId: current.replyThreadId, evidence: null, rounds: null }
+        : null);
   };
   const inspectRef = useRef(inspect);
   const closeInspectRef = useRef(closeInspect);
@@ -362,6 +367,13 @@ export function BotListShell({
   const onCloseReplyDetails = useCallback(() => {
     if (resourceOpenRef.current && !inspectRef.current?.evidence) actions?.close();
     else closeInspectRef.current();
+  }, [actions]);
+  const onCloseReplyThread = useCallback(() => {
+    if (resourceOpenRef.current && !inspectRef.current?.evidence) actions?.close();
+    else {
+      setInspect(null);
+      setDrawerMemory(closeDrawer);
+    }
   }, [actions]);
 
   const activeNavView = currentNavigationView(nav);
@@ -545,6 +557,7 @@ export function BotListShell({
 
   useEffect(() => {
     setInspect(null);
+    setReplyThreadCount(undefined);
     setTaskContext(null);
     setTaskRequest(null);
     setReplyFlash(null);
@@ -1217,6 +1230,11 @@ export function BotListShell({
                   replyDetailsTarget={replyDetailsTarget}
                   expandedReplyId={detailsVisible && !inspect?.evidence ? inspect?.replyId : null}
                   onCloseReplyDetails={onCloseReplyDetails}
+                  replyThreadId={inspect?.replyThreadId ?? null}
+                  replyThreadTarget={replyThreadTarget}
+                  expandedReplyThreadId={detailsVisible && !inspect?.evidence ? inspect?.replyThreadId : null}
+                  onCloseReplyThread={onCloseReplyThread}
+                  onReplyThreadCount={setReplyThreadCount}
                   onInspect={(next) => {
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement && !trigger.closest('.bot-drawer-body')) drawerTriggerRef.current = trigger;
@@ -1413,8 +1431,10 @@ export function BotListShell({
           capabilities={capabilities}
           memory={currentDrawerMemory}
           inspect={inspect}
+          replyThreadCount={replyThreadCount}
           onRestoreInspect={setInspect}
           onReplyDetailsTarget={setReplyDetailsTarget}
+          onReplyThreadTarget={setReplyThreadTarget}
           onOpenTask={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
           onCloseInspect={closeInspect}
           triggerRef={drawerTriggerRef}

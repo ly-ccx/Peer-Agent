@@ -14,9 +14,14 @@ test('detail identity is scoped by Bot and domain ID, independently of labels an
     { workspaceId: 'A', kind: 'evidence', evidenceRef: 'e', replyId: 'two' }), false);
 });
 
-test('the existing domain state selects Bot information, reply, evidence and process without executing anything', () => {
+test('the existing domain state selects Bot information, reply, reply thread, evidence and process without executing anything', () => {
   assert.equal(botDetailReference('A', null).kind, 'bot');
   assert.equal(botDetailReference('A', { replyId: 'reply', evidence: null, rounds: null }).kind, 'reply');
+  const thread = botDetailReference('A', { replyThreadId: 'bot-1', evidence: null, rounds: null });
+  assert.deepEqual(thread, { workspaceId: 'A', kind: 'reply_thread', replyThreadId: 'bot-1' });
+  assert.notEqual(resourceDetailKey(thread), resourceDetailKey({ workspaceId: 'A', kind: 'reply', replyId: 'bot-1' }));
+  assert.equal(resourceDetailReturnLabel(thread, true), '返回回复列表');
+  assert.equal(resourceDetailReturnLabel(thread, false), 'Return to reply thread');
   assert.equal(botDetailReference('A', { evidence: null, rounds: [] }).kind, 'process');
   const evidence: any = { evidenceRef: 'record-1', ok: true };
   assert.deepEqual(botDetailReference('A', { replyId: 'reply', evidence, rounds: null }),

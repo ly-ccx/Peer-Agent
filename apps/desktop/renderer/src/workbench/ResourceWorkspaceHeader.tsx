@@ -55,6 +55,7 @@ export function ResourceWorkspaceHeader({ isZh, presentation, idPrefix }: {
       {parent ? <button className="ui-button" type="button" onClick={workspace.back}
         aria-label={backLabel} title={backLabel}><PeerIcon name="arrowLeft" size={16} /></button> : null}
       <span tabIndex={-1}>{workspace.detail.title}</span>
+      {workspace.detail.badge ? <span className="resource-detail-badge">{workspace.detail.badge}</span> : null}
     </div> : isSingleLauncher ? <div className="resource-header-title" id={resourceTabIds(idPrefix, LAUNCHER_TAB).tab}>
       <PeerIcon name="blocks" size={14} />
       <span>{isZh ? '资源工作台' : 'Resources'}</span>

@@ -34,6 +34,7 @@ import { ReplyAnchors } from './ReplyAnchors';
 import { PeerIcon } from '../../ui/icons';
 import type { ProjectAgentActivity } from '@peer-agent/protocol';
 import { replyAnchorsForMessages, replyReferencesForRows, type ReplyAnchor } from '../state/replyReferenceState';
+import { indexBotReplyThreads, replyThreadForRow, type BotReplyThreadIndex } from '../state/replyThreadState';
 import { useMessageHighlight } from './useMessageHighlight';
 import { BotNarration } from './BotNarration';
 import type { BotNarrationSegment } from '../state/botNarrationState';
@@ -84,8 +85,11 @@ export function BotMessageList({
   onOpenMatter,
   onOpenMatterEvidence,
   onOpenDetails,
+  onOpenReplyThread,
   onOpenPage,
   expandedReplyId,
+  replyThreads,
+  expandedReplyThreadId,
   followRequestId = 0,
   onReload = () => {},
   focusTaskRequest = null,
@@ -129,8 +133,11 @@ export function BotMessageList({
   readonly onOpenMatter?: (matter: MatterTarget) => void;
   readonly onOpenMatterEvidence?: (reference: string) => void;
   readonly onOpenDetails?: (replyId: string) => void;
+  readonly onOpenReplyThread?: (messageId: string) => void;
   readonly onOpenPage?: (pageId: string) => void;
   readonly expandedReplyId?: string | null;
+  readonly replyThreads?: BotReplyThreadIndex;
+  readonly expandedReplyThreadId?: string | null;
   readonly focusTaskRequest?: TaskConversationRequest | null;
   /** Sits with the latest line. Kept inside the thread so the unused scroll area cannot open a gap above it. */
   readonly emptyContent?: ReactNode;
@@ -149,7 +156,7 @@ export function BotMessageList({
   const previousRows = useRef({ keys: rowKeys, followRequestId });
   const followingNewInput = previousRows.current.followRequestId !== followRequestId;
   useLayoutEffect(() => { previousRows.current = { keys: rowKeys, followRequestId }; }, [rowKeys, followRequestId]);
-  const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest, onLoadNewer, preserveMessageId: expandedReplyId });
+  const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest, onLoadNewer, preserveMessageId: expandedReplyId ?? expandedReplyThreadId });
   const focusedRequest = useRef<{ key: string; epoch: number; done: boolean } | null>(null);
   const focusKey = focusTaskRequest?.messageId ? `${workspaceId}:${focusTaskRequest.id}:${focusTaskRequest.messageId}:${focusTaskRequest.cardId}` : null;
   if (focusKey && focusedRequest.current?.key !== focusKey) focusedRequest.current = { key: focusKey, epoch: scroll.navigationEpoch, done: false };
@@ -172,6 +179,10 @@ export function BotMessageList({
   const messages = useMemo(() => rows.flatMap(
     row => row.type === 'reply' ? [...row.messages] : row.type === 'message' ? [row.message] : [],
   ), [rows]);
+  const resolvedReplyThreads = useMemo(
+    () => replyThreads ?? indexBotReplyThreads(messages, rows),
+    [replyThreads, messages, rows],
+  );
   const userLabel = i18n.t('projectAgent.chat.you');
   const anchors = useMemo(
     () => replyAnchorsForMessages(messages, { user: userLabel, bot: label }),
@@ -257,10 +268,18 @@ export function BotMessageList({
           <div className="bot-message-author"><BotAvatar {...messageAvatarRuntime(row, { executorKind, runtimeManifestId })} avatar={avatar} label={label} workspaceId={workspaceId}
             animate={row.type === 'reply' && replyRowRunning(row)} mood={row.type === 'reply' ? replyRowMood(row, { showToolMood }) : 'idle'} /><span>{label}</span></div>
         ) : null}
-        {row.type === 'reply' ? <ContinuousReply beforeProcessToggle={scroll.holdPosition} actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
-          i18n={i18n} anchors={anchors} highlighted={replyRowContains(row, highlighted)} onJump={onJump} onQuote={onQuote}
-          latest={row === latestReply} detailsExpanded={replyRowContains(row, expandedReplyId)}
-          onReload={onReload} onOpenDetails={onOpenDetails} onOpenPage={onOpenPage} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} /> : row.type === 'separator' ? (
+        {row.type === 'reply' ? (() => {
+          const replyThread = replyThreadForRow(resolvedReplyThreads, row);
+          const replyThreadExpanded = Boolean(
+            expandedReplyThreadId
+            && (replyRowContains(row, expandedReplyThreadId) || replyThread?.targetMessageId === expandedReplyThreadId),
+          );
+          return <ContinuousReply beforeProcessToggle={scroll.holdPosition} actionsReady={actionsReady} workspaceId={workspaceId} reply={row} referenceIds={references.get(row) ?? []}
+            i18n={i18n} anchors={anchors} highlighted={replyRowContains(row, highlighted)} onJump={onJump} onQuote={onQuote}
+            latest={row === latestReply} detailsExpanded={replyRowContains(row, expandedReplyId)}
+            replyThread={replyThread} replyThreadExpanded={replyThreadExpanded} onOpenReplyThread={onOpenReplyThread}
+            onReload={onReload} onOpenDetails={onOpenDetails} onOpenPage={onOpenPage} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} />;
+        })() : row.type === 'separator' ? (
           <p key={row.id} className="bot-separator">{separatorText(row, i18n)}</p>
         ) : row.message.kind === BOT_CONTEXT_BOUNDARY_KIND ? (
           <div id={`bot-msg-${row.message.id}`} className="bot-context-boundary" role="separator"
@@ -327,27 +346,37 @@ export function BotMessageList({
             i18n={i18n}
           />
         ) : (
-          <ReplyBubble
-            beforeProcessToggle={scroll.holdPosition}
-            actionsReady={actionsReady}
-            key={row.message.id}
-            workspaceId={workspaceId}
-            message={row.message}
-            anchors={anchors}
-            narration={row.narration}
-            highlighted={highlighted === row.message.id}
-            referenceIds={references.get(row) ?? []}
-            i18n={i18n}
-            onJump={onJump}
-            onQuote={onQuote ? (excerpt) => onQuote(row.message.id, excerpt) : undefined}
-            latest={row === latestReply}
-            detailsExpanded={replyRowContains(row, expandedReplyId)}
-            onOpenDetails={onOpenDetails ? () => onOpenDetails(row.message.id) : undefined}
-            onOpenPage={onOpenPage}
-            workIndex={workIndex}
-            taskRows={taskReferences.get(row) ?? []}
-            onOpenWork={onLocateSession}
-          />
+          (() => {
+            const replyThread = replyThreadForRow(resolvedReplyThreads, row);
+            const replyThreadExpanded = Boolean(
+              expandedReplyThreadId
+              && (row.message.id === expandedReplyThreadId || replyThread?.targetMessageId === expandedReplyThreadId),
+            );
+            return <ReplyBubble
+              beforeProcessToggle={scroll.holdPosition}
+              actionsReady={actionsReady}
+              key={row.message.id}
+              workspaceId={workspaceId}
+              message={row.message}
+              anchors={anchors}
+              narration={row.narration}
+              highlighted={highlighted === row.message.id}
+              referenceIds={references.get(row) ?? []}
+              i18n={i18n}
+              onJump={onJump}
+              onQuote={onQuote ? (excerpt) => onQuote(row.message.id, excerpt) : undefined}
+              latest={row === latestReply}
+              detailsExpanded={replyRowContains(row, expandedReplyId)}
+              onOpenDetails={onOpenDetails ? () => onOpenDetails(row.message.id) : undefined}
+              replyThread={replyThread}
+              replyThreadExpanded={replyThreadExpanded}
+              onOpenReplyThread={onOpenReplyThread ? () => onOpenReplyThread(replyThread?.targetMessageId ?? row.message.id) : undefined}
+              onOpenPage={onOpenPage}
+              workIndex={workIndex}
+              taskRows={taskReferences.get(row) ?? []}
+              onOpenWork={onLocateSession}
+            />;
+          })()
         )}
         </ConversationRowView>
       ))}

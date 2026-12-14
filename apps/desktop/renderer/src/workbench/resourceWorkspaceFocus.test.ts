@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { restoreResourceWorkspaceFocus } from './resourceWorkspaceFocus.ts';
 
-function fixture({ threadAvailable = true, composerAvailable = true, replacementReplyId = '' } = {}) {
+function fixture({ threadAvailable = true, composerAvailable = true, replacementReplyId = '', replacementSelector = '' } = {}) {
   const document = {
     activeElement: null as Element | null,
     getElementById(_id: string): Element | null { return null; },
@@ -49,7 +49,7 @@ function fixture({ threadAvailable = true, composerAvailable = true, replacement
     fileLink,
   ]);
   const replacement = replacementReplyId
-    ? new Element('.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button')
+    ? new Element(replacementSelector || '.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button')
     : null;
   if (replacement && replacementReplyId) {
     const host = new Element(`#bot-msg-${replacementReplyId}`, [replacement]);
@@ -130,4 +130,17 @@ test('resource close keeps an explicit task destination and restores a mounted f
   returnFocus(fileLink);
   assert.equal(document.activeElement, fileLink);
   assert.deepEqual(fileLink.focusCalls, [{ preventScroll: true }]);
+});
+
+test('resource close focuses the rebuilt reply thread bar when closing a reply thread drawer', () => {
+  const { document, opener, thread, primary, replacement, unmountOpener } = fixture({
+    replacementReplyId: 'bot-1',
+    replacementSelector: '.bot-reply-thread-bar',
+  });
+  unmountOpener();
+  document.activeElement = new (opener.constructor as new (selector: string) => typeof opener)('button');
+  restoreResourceWorkspaceFocus(primary as unknown as HTMLElement, opener as unknown as HTMLElement, 'bot-1', true);
+  assert.equal(document.activeElement, replacement);
+  assert.deepEqual(replacement?.focusCalls, [{ preventScroll: true }]);
+  assert.deepEqual(thread.focusCalls, []);
 });

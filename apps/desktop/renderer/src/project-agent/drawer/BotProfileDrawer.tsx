@@ -42,6 +42,7 @@ import { ObjectivesTab } from './ObjectivesTab';
 import { BotPolicyFields } from './BotPolicyFields';
 import { BotModelFeedback } from '../BotModelFeedback';
 import { BotAccessControl } from '../BotAccessControl';
+import { formatReplyThreadCount } from '../conversation/ReplyThreadBar';
 import '../styles/bot-drawer.css';
 import '../styles/bot-settings.css';
 
@@ -56,8 +57,10 @@ export function BotProfileDrawer({
   capabilities,
   memory,
   inspect = null,
+  replyThreadCount,
   onRestoreInspect,
   onReplyDetailsTarget,
+  onReplyThreadTarget,
   onCloseInspect,
   triggerRef,
   i18n,
@@ -83,8 +86,10 @@ export function BotProfileDrawer({
   readonly sidebarWidth: number;
   readonly memory: DrawerMemory;
   readonly inspect?: BotInspect | null;
+  readonly replyThreadCount?: number;
   readonly onRestoreInspect: (inspect: BotInspect) => void;
   readonly onReplyDetailsTarget?: (node: HTMLDivElement | null) => void;
+  readonly onReplyThreadTarget?: (node: HTMLDivElement | null) => void;
   readonly onCloseInspect: () => void;
   readonly triggerRef: RefObject<HTMLElement | null>;
   readonly i18n: I18nRuntime;
@@ -102,8 +107,21 @@ export function BotProfileDrawer({
   readonly botBusReveal?: number;
   readonly onBotBusRevealed?: () => void;
 }) {
-  const detailTitle = inspect ? i18n.t(inspect.evidence ? 'projectAgent.evidence.title' : inspect.replyId ? 'projectAgent.chat.context.title' : 'projectAgent.chat.openProcess') : profile.displayName;
-  const workspace = useBotDetailWorkspace(workspaceId, memory, inspect, detailTitle, onRestoreInspect);
+  const detailTitle = inspect
+    ? i18n.t(
+      inspect.evidence
+        ? 'projectAgent.evidence.title'
+        : inspect.replyThreadId
+          ? 'projectAgent.chat.replyThread.drawerTitle'
+          : inspect.replyId
+            ? 'projectAgent.chat.context.title'
+            : 'projectAgent.chat.openProcess',
+    )
+    : profile.displayName;
+  const detailBadge = inspect?.replyThreadId && !inspect.evidence && replyThreadCount !== undefined
+    ? formatReplyThreadCount(replyThreadCount, i18n)
+    : undefined;
+  const workspace = useBotDetailWorkspace(workspaceId, memory, inspect, detailTitle, onRestoreInspect, detailBadge);
   // Subscribe only to stable actions so opening/closing the right resource pane never re-renders the drawer.
   const resources = useResourceWorkspaceActions();
   const independent = !!resources && !inspect;
@@ -159,6 +177,7 @@ export function BotProfileDrawer({
   }, [inspect, visible]);
   const close = () => {
     const replyId = inspect?.replyId ?? null;
+    const replyThreadId = inspect?.replyThreadId ?? null;
     const opener = triggerRef.current;
     const focusInDrawer = bodyRef.current?.contains(document.activeElement) || document.activeElement === document.body;
     onMemory({ ...memory, open: false });
@@ -167,10 +186,14 @@ export function BotProfileDrawer({
     // inert in the same commit, and the browser may still report it on the next
     // frame. Look up the reply's current details control after that commit.
     const restore = () => {
-      if (replyId) {
-        const root = document.getElementById(`bot-msg-${replyId}`)?.closest<HTMLElement>('.bot-reply, .bot-system');
+      if (replyId || replyThreadId) {
+        const messageId = replyThreadId ?? replyId!;
+        const root = document.getElementById(`bot-msg-${messageId}`)?.closest<HTMLElement>('.bot-reply, .bot-system');
         // A finished reply replaces the streaming footer with the action bar.
-        const footer = root?.querySelector<HTMLElement>('.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button') ?? null;
+        const selector = replyThreadId
+          ? '.bot-reply-thread-bar'
+          : '.bot-message-action-details, .bot-trace-inline, .bot-reply-context > button, .bot-recovery-history-body > button';
+        const footer = root?.querySelector<HTMLElement>(selector) ?? null;
         let target: HTMLElement | null = footer?.isConnected ? footer : null;
         if (!target) {
           target = document.querySelector<HTMLElement>('.bot-thread');
@@ -321,9 +344,12 @@ export function BotProfileDrawer({
   };
   const body = (requestClose = close) => (
     <div className={resourceCover ? 'bot-drawer-body bot-drawer-panel' : 'bot-drawer-body'} ref={bodyRef}>
-      <div className={`bot-drawer-chrome${!inspect ? ' bot-drawer-chrome--bar' : ''}`} hidden={embedded && !!inspect?.replyId && !inspect.evidence}>
+      <div className={`bot-drawer-chrome${!inspect ? ' bot-drawer-chrome--bar' : ''}`} hidden={embedded && Boolean(inspect?.replyId || inspect?.replyThreadId) && !inspect?.evidence}>
         {!embedded && inspect ? <header className="bot-drawer-head">
-          <p>{i18n.t(inspect.evidence ? 'projectAgent.evidence.title' : inspect.replyId ? 'projectAgent.chat.context.title' : 'projectAgent.chat.openProcess')}</p>
+          <div className="bot-drawer-head-group">
+            <p>{detailTitle}</p>
+            {detailBadge ? <span className="bot-reply-thread-drawer-badge">{detailBadge}</span> : null}
+          </div>
           <button
             type="button"
             className="ui-button bot-drawer-close"
@@ -356,7 +382,7 @@ export function BotProfileDrawer({
         ) : null}
       </div>
       <div className="bot-detail-content">
-      {inspect && (inspect.evidence || !inspect.replyId) && !workspace?.detailParent ? (
+      {inspect && (inspect.evidence || (!inspect.replyId && !inspect.replyThreadId)) && !workspace?.detailParent ? (
         <button className="bot-inspect-back" type="button" onClick={onCloseInspect}>
           {i18n.t(inspect.replyId ? 'projectAgent.chat.context.back' : 'projectAgent.drawer.inspectBack')}
         </button>
@@ -364,6 +390,7 @@ export function BotProfileDrawer({
       {inspect?.evidence ? <EvidenceView evidence={inspect.evidence} i18n={i18n} workspaceId={workspaceId} fromDetail={workspace?.detail?.target} /> : null}
       {inspect?.rounds ? <AgentProcessView rounds={inspect.rounds} i18n={i18n} /> : null}
       {inspect?.replyId ? <div className="bot-reply-details-slot" hidden={Boolean(inspect.evidence)} ref={onReplyDetailsTarget} /> : null}
+      {inspect?.replyThreadId ? <div className="bot-reply-thread-slot" hidden={Boolean(inspect.evidence)} ref={onReplyThreadTarget} /> : null}
       {!inspect ? <div ref={paneRef} key={memory.tab} id={`bot-pane-${workspaceId}`} role={settingsTab ? 'tabpanel' : undefined} aria-labelledby={settingsTab ? `bot-tab-${workspaceId}-${settingsTab}` : undefined} tabIndex={0} className={`bot-drawer-pane${paneSettled ? '' : ' motion-enter-fade'}`}>
       {visible && botBusNames && memory.tab === 'timeline' && (
         <InterBotTimeline i18n={i18n} names={botBusNames} reveal={botBusReveal} visible onRevealed={onBotBusRevealed} />

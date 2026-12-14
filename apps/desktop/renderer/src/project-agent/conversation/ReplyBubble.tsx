@@ -7,6 +7,8 @@ import { stripHistoricalLocalRecordForDisplay } from '../../chat/state/historica
 import { BotSelectionQuote } from './BotSelectionQuote';
 import type { BotChatMessage } from '../state/botConversationState';
 import { MessageActionBar, replyDetailsSummary } from './MessageActionBar';
+import { ReplyThreadBar } from './ReplyThreadBar';
+import type { BotReplyThreadSummary } from '../state/replyThreadState';
 import { CardView } from './CardView';
 import { ReplyAnchors } from './ReplyAnchors';
 import type { ReplyAnchor } from '../state/replyReferenceState';
@@ -31,6 +33,9 @@ export const ReplyBubble = memo(function ReplyBubble({
   onOpenDetails,
   onOpenPage,
   detailsExpanded = false,
+  replyThread,
+  replyThreadExpanded = false,
+  onOpenReplyThread,
   latest = false,
   workIndex,
   taskRows,
@@ -51,6 +56,9 @@ export const ReplyBubble = memo(function ReplyBubble({
   readonly onOpenDetails?: () => void;
   readonly onOpenPage?: (pageId: string) => void;
   readonly detailsExpanded?: boolean;
+  readonly replyThread?: BotReplyThreadSummary;
+  readonly replyThreadExpanded?: boolean;
+  readonly onOpenReplyThread?: () => void;
   readonly latest?: boolean;
   readonly workIndex: BotWorkIndex;
   readonly taskRows: readonly BotWorkRow[];
@@ -97,6 +105,14 @@ export const ReplyBubble = memo(function ReplyBubble({
           expanded: detailsExpanded,
           onToggle: onOpenDetails,
         } : undefined} />
+      {replyThread && onOpenReplyThread ? (
+        <ReplyThreadBar
+          summary={replyThread}
+          expanded={replyThreadExpanded}
+          i18n={i18n}
+          onOpen={onOpenReplyThread}
+        />
+      ) : null}
     </article>
   );
 });

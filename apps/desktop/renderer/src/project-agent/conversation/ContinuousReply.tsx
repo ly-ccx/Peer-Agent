@@ -16,7 +16,9 @@ import type { ReplyAnchor } from '../state/replyReferenceState';
 import { LearnedMemoryChip } from './ReplyContext';
 import { ReplyPresence } from './ReplyPresence';
 import { MessageActionBar, replyDetailsSummary } from './MessageActionBar';
+import { ReplyThreadBar } from './ReplyThreadBar';
 import { ReplyTaskReferences } from './ReplyTaskReferences';
+import type { BotReplyThreadSummary } from '../state/replyThreadState';
 import { traceFooter, traceDuration } from '../state/replyTraceState';
 import { PeerIcon } from '../../ui/icons';
 import { InlineInteractiveReplies } from './InlineInteractiveReplies';
@@ -44,10 +46,13 @@ function actionDetails(
 }
 
 /** One DOM carrier from receipt to delivery, including yields, recovery and terminal cards. */
-export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, onOpenPage, detailsExpanded = false, latest = false, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
+export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, onOpenPage, detailsExpanded = false, replyThread, replyThreadExpanded = false, onOpenReplyThread, latest = false, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
   readonly actionsReady?: boolean;
   readonly latest?: boolean;
   readonly detailsExpanded?: boolean;
+  readonly replyThread?: BotReplyThreadSummary;
+  readonly replyThreadExpanded?: boolean;
+  readonly onOpenReplyThread?: (messageId: string) => void;
   readonly beforeProcessToggle?: () => void;
   readonly workspaceId: string; readonly reply: BotReplyRow; readonly referenceIds: readonly string[];
   readonly anchors: ReadonlyMap<string, ReplyAnchor>; readonly highlighted: boolean; readonly i18n: I18nRuntime;
@@ -126,5 +131,13 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
         {i18n.t('projectAgent.trace.issuesCount', { count: trace.failures })}</span> : null}
       <span className="bot-trace-inline-link">{i18n.t('projectAgent.trace.open')}<PeerIcon name="chevronRight" size={12} /></span>
     </button> : null}
+    {!running && isAgentReply && replyThread && onOpenReplyThread ? (
+      <ReplyThreadBar
+        summary={replyThread}
+        expanded={replyThreadExpanded}
+        i18n={i18n}
+        onOpen={() => onOpenReplyThread(replyThread.targetMessageId)}
+      />
+    ) : null}
   </article>;
 }

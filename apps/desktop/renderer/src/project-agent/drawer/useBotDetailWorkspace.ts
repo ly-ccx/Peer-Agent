@@ -9,6 +9,7 @@ import type { BotInspect } from './agentProcess';
 export function useBotDetailWorkspace(
   workspaceId: string, memory: DrawerMemory, inspect: BotInspect | null, title: string,
   restoreInspect: (inspect: BotInspect) => void,
+  badge?: string,
 ) {
   const workspace = useResourceWorkspace();
   const show = workspace?.showDetails, clear = workspace?.clearDetail, updateTitle = workspace?.updateDetailTitle;
@@ -25,12 +26,12 @@ export function useBotDetailWorkspace(
     }
     // A fresh chat entry establishes a root even if the pane already shows the same reply.
     show?.({
-      target: reference, title,
+      target: reference, title, ...(badge !== undefined ? { badge } : {}),
       restore: () => { restored.current = inspect; restoreInspect(inspect); },
     }, inspect.fromReplyId ? { workspaceId, kind: 'reply', replyId: inspect.fromReplyId } : undefined);
   }, [ready, show, memory.open, key, inspect, restoreInspect]);
   useEffect(() => {
-    if (ready && inspect) updateTitle?.(reference, title);
-  }, [ready, updateTitle, key, title, !!inspect]);
+    if (ready && inspect) updateTitle?.(reference, title, badge);
+  }, [ready, updateTitle, key, title, badge, !!inspect]);
   return inspect ? workspace : null;
 }

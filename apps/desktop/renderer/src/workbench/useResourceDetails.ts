@@ -97,11 +97,14 @@ export function useResourceDetails(ports: {
     }));
     if (!visible || activeTab !== 'details') { setTab('details'); reveal(); }
   }, []);
-  const updateDetailTitle = useCallback((target: ResourceDetailRef, title: string) => {
+  const updateDetailTitle = useCallback((target: ResourceDetailRef, title: string, badge?: string) => {
     setNavigation(previous => {
       const entry = previous.trail.at(-1);
-      if (!entry || entry.title === title || !sameResourceDetail(entry.target, target)) return previous;
-      return { ...previous, trail: [...previous.trail.slice(0, -1), { ...entry, title }] };
+      if (!entry || (entry.title === title && entry.badge === badge) || !sameResourceDetail(entry.target, target)) return previous;
+      const next: ResourceDetailDescriptor = badge === undefined
+        ? { target: entry.target, title, ...(entry.restore ? { restore: entry.restore } : {}) }
+        : { ...entry, title, badge };
+      return { ...previous, trail: [...previous.trail.slice(0, -1), next] };
     });
   }, []);
   const clearDetail = useCallback(() => {
