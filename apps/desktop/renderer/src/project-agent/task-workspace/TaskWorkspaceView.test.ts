@@ -57,7 +57,6 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   '../drawer/ConversationScene': { ConversationSceneDrawer: nothing },
   './TaskEvidenceInspector': { TaskEvidenceInspector },
   '../coordination/CoordinationDecision': { CoordinationDecision: ({ card }: { card?: { question?: string } }) => card ? createElement('div', { className: 'bot-coordination-decision' }, card.question) : null },
-  '../matter/MatterPrimitives': { MatterLineage: nothing },
   '../matter/matterState': { createMatterOperationIds: () => ({}) },
   './TaskBranchLineage': lineage,
   './TaskWorkingPlanStrip': { TaskWorkingPlanStrip },
@@ -83,6 +82,9 @@ function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', de
     taskBrief?: string;
     coordinationDecision?: object;
     context?: { question: { content: string; cardId: string } | null; messageId?: string; content?: string } | null;
+    matterRun?: Record<string, unknown>;
+    matterId?: string;
+    workspacePath?: string;
   }) {
   const session = readDrawerSession({
     sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch,
@@ -92,7 +94,9 @@ function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', de
     origin: { modelSelection: { worker } }, report: { taskBrief: extra?.taskBrief ?? 'Verify the release', failure },
   });
   return renderToStaticMarkup(createElement(TaskWorkspaceView, {
-    workspaceId: 'project', workspacePath: '/workspace', sessionId: 'task', session, title: 'Release task', titleId: 'task-title',
+    workspaceId: 'project', workspacePath: extra?.workspacePath ?? '/workspace', sessionId: 'task', session, title: 'Release task', titleId: 'task-title',
+    ...(extra?.matterRun ? { matterRun: extra.matterRun } : {}),
+    ...(extra?.matterId ? { matterId: extra.matterId } : {}),
     taskReport: { detail: session, state: 'ready' }, profile: { displayName: 'Bot' }, models,
     context: extra?.context ?? null,
     inspectorId: 'inspector', inspectorTab: extra?.tab ?? (failure ? 'brief' : 'coordination'), i18n: createI18n(locale), isZh: locale === 'zh-CN',
@@ -140,8 +144,10 @@ test('artifact_invalid explains the missing delivery report', () => {
     });
     assert.match(markup, new RegExp(`class="bot-task-notice-text">[^<]*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^<]*</span>`));
     assert.ok(markup.includes('host detail'));
-    const notice = markup.match(/class="bot-task-notice-text">([^<]*)<\/span>/)?.[1];
-    assert.equal(notice?.match(/artifact_invalid/g)?.length, 1);
+    const noticeText = markup.match(/class="bot-task-notice-text">([^<]*)<\/span>/)?.[1];
+    assert.equal(noticeText?.includes('artifact_invalid'), false);
+    const noticeCode = markup.match(/class="bot-task-notice-code">([^<]*)<\/code>/)?.[1];
+    assert.equal(noticeCode, 'artifact_invalid');
   }
 });
 
@@ -309,8 +315,9 @@ test('the same structured startup failure is shown in the banner and inspector',
     code:'runtime_checkout_unverified', failureStage:'preflight', failureReasonCode:'lease_changed',
     failureSummary:'The host execution lease expired or changed.',
   });
-  const fact = '执行启动失败 · 宿主执行租约已过期或发生变化。（runtime_checkout_unverified）';
+  const fact = '执行启动失败 · 宿主执行租约已过期或发生变化。';
   assert.ok(markup.includes(`class="bot-task-notice-text">${fact}</span>`));
+  assert.ok(markup.includes('class="bot-task-notice-code">runtime_checkout_unverified</code>'));
   assert.match(markup, /<h3>执行启动失败<\/h3><p class="bot-inspector-brief-text">宿主执行租约已过期或发生变化。/);
   assert.doesNotMatch(markup, /子任务在完成确认前中断/);
 });
@@ -344,4 +351,48 @@ test('TaskWorkspaceView omits coordination chrome without a pending decision and
     },
   });
   assert.match(withDecision, /class="bot-task-coordination-facts".*class="bot-coordination-decision">继续修改现有分支吗？/);
+});
+
+test('matterRun renders a compact single-line Git lineage bar with short repo name and embedded failure diagnostic card', () => {
+  const matterRun = {
+    sessionId: 'task',
+    followUpEpoch: 1,
+    role: 'worker',
+    state: 'failed',
+    hostStatus: 'failed',
+    engine: 'antigravity_acp',
+    failureStage: 'preflight',
+    failureCode: 'runtime_capability_mismatch',
+    git: {
+      repo: '/Users/dev/work/Peer-Agent',
+      baseBranch: 'PeerAgent/dev/0.1.0',
+      baseSha: '13de9e28e898b40e0d2cbcfed732306426c8abe6',
+      taskBranch: 'PeerAgent/task/Git-e373e8dd',
+      isolation: 'worktree',
+    },
+  };
+  const zh = render(1, undefined, 'zh-CN', undefined, undefined, {
+    status: 'failed',
+    tab: 'coordination',
+    workspacePath: '/Users/dev/work',
+    matterId: 'm-36',
+    matterRun,
+  });
+  assert.doesNotMatch(zh, /class="matter-lineage"|Git 分支来源/);
+  assert.match(zh, /class="task-branch-lineage-trigger"[^>]*title="\/Users\/dev\/work\/Peer-Agent · PeerAgent\/dev\/0\.1\.0@13de9e28 → PeerAgent\/task\/Git-e373e8dd · worktree"/);
+  assert.match(zh, /class="task-branch-lineage-repo">Peer-Agent<\/bdi>/);
+  assert.match(zh, /class="task-branch-lineage-ref">PeerAgent\/dev\/0\.1\.0@13de9e28<\/bdi>.*class="task-branch-lineage-ref">PeerAgent\/task\/Git-e373e8dd<\/bdi>.*class="task-branch-lineage-isolation"[^>]*>worktree<\/span>/);
+  assert.match(zh, /<dt>目标仓库<\/dt><dd><code title="\/Users\/dev\/work\/Peer-Agent">\/Users\/dev\/work\/Peer-Agent<\/code><\/dd>/);
+  assert.match(zh, /class="bot-task-notice" data-tone="danger"[^>]*>.*class="bot-task-notice-text">执行启动失败 · 宿主未通过启动校验，请查看执行记录。<\/span><code class="bot-task-notice-code">runtime_capability_mismatch<\/code>.*class="bot-task-notice-action"[^>]*>详情<\/button>/);
+  assert.doesNotMatch(zh, /请查看执行记录。[\s（(]+runtime_capability_mismatch/);
+
+  // Same repo as workspacePath omits the redundant repo prefix while preserving the full path in title
+  const sameRoot = render(1, undefined, 'zh-CN', undefined, undefined, {
+    status: 'failed',
+    workspacePath: '/Users/dev/work/Peer-Agent/',
+    matterId: 'm-36',
+    matterRun,
+  });
+  assert.doesNotMatch(sameRoot, /class="task-branch-lineage-repo"/);
+  assert.match(sameRoot, /title="\/Users\/dev\/work\/Peer-Agent · PeerAgent\/dev\/0\.1\.0@13de9e28 → PeerAgent\/task\/Git-e373e8dd · worktree"/);
 });

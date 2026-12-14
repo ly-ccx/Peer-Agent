@@ -64,7 +64,7 @@ export function matterFailureCopy(
   fact?: MatterRunFailure & { hostStatus?: string; state?: string },
   status?: string,
   surface: 'detail' | 'receipt' = 'detail',
-): { title: string; reason: string } {
+): { title: string; reason: string; plainReason: string; displayedCode?: string } {
   const signal = fact?.hostStatus ?? status;
   const stage = fact?.failureStage;
   const code = safeCode(fact?.failureCode);
@@ -97,6 +97,8 @@ export function matterFailureCopy(
   return {
     title: i18n.t(title),
     reason: surface === 'detail' && displayedCode ? i18n.t('projectAgent.matterFailure.withCode', { reason, code: displayedCode }) : reason,
+    plainReason: reason,
+    ...(displayedCode ? { displayedCode } : {}),
   };
 }
 

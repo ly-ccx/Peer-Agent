@@ -19,10 +19,17 @@ export function taskFailure(i18n: I18nRuntime, session: DrawerSession, run?: Mat
     workerDenial: matchingRun?.workerDenial ?? failure?.workerDenial,
   }, session.status);
   const diagnostic = (matchingRun?.failureSummary ?? failure?.failureSummary ?? failure?.message)?.trim();
+  const displayCode = copy.displayedCode ?? (typeof code === 'string' && code.trim() ? code.trim() : undefined);
+  const plainText = i18n.t('projectAgent.matterFailure.titleAndReason', {
+    title: copy.title,
+    reason: copy.plainReason,
+  });
   return {
     ...copy,
     text: i18n.t('projectAgent.matterFailure.titleAndReason', copy),
+    plainText,
+    displayCode,
     code,
-    diagnostic: diagnostic && diagnostic !== code && diagnostic !== copy.reason ? diagnostic : undefined,
+    diagnostic: diagnostic && diagnostic !== code && diagnostic !== copy.reason && diagnostic !== copy.plainReason ? diagnostic : undefined,
   };
 }

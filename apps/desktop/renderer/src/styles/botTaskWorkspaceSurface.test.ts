@@ -79,3 +79,20 @@ test('TaskWorkspaceView and ReadOnlyConversationView preserve an unbroken flex h
   assert.match(ruleBody(workspaceCss, '.bot-task-workspace .bot-inline-scene--seamless .chat-thread'), /padding-bottom:\s*var\(--space-5\);/);
   assert.match(ruleBody(chatCss, '.chat-surface--readonly .chat-scroll-bottom-btn'), /bottom:\s*var\(--space-4\);/);
 });
+
+test('task failure notices render as inset Frost diagnostic cards with muted mono code pills', () => {
+  const notice = ruleBody(workspaceCss, '.bot-task-notice');
+  assert.match(notice, /margin:\s*var\(--space-2\)\s+var\(--space-4\)\s+var\(--space-1\);/);
+  assert.match(notice, /padding:\s*10px\s+14px;/);
+  assert.match(notice, /border:\s*1px solid var\(--chrome-hairline\);/);
+  assert.match(notice, /border-radius:\s*var\(--ui-radius-(?:panel|control)\);/);
+
+  const danger = ruleBody(workspaceCss, '.bot-task-notice[data-tone="danger"]');
+  assert.match(danger, /background:\s*color-mix\(in srgb,\s*var\(--state-danger\)\s+5%,\s*var\(--paper-raised\)\);/);
+  assert.match(danger, /border-color:\s*color-mix\(in srgb,\s*var\(--state-danger\)\s+22%,\s*var\(--chrome-hairline\)\);/);
+
+  const code = ruleBody(workspaceCss, '.bot-task-notice-code');
+  assert.match(code, /font-family:\s*var\(--font-mono\);/);
+  assert.match(code, /font-size:\s*11px;/);
+  assert.match(code, /color:\s*var\(--graphite-soft\);/);
+});

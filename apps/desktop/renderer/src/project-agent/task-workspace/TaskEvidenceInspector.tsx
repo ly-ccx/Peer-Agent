@@ -217,7 +217,7 @@ export const TaskEvidenceInspector = memo(function TaskEvidenceInspector({
               onSelect={onSelectSession}
             />
             <dl className="bot-inspector-meta">
-              <TaskBranchLineageDetails binding={session.deliveryBinding} i18n={i18n} />
+              <TaskBranchLineageDetails binding={session.deliveryBinding ?? matterRun?.deliveryBinding} matterGit={matterRun?.git} i18n={i18n} />
               <div>
                 <dt>{i18n.t('projectAgent.drawer.task.id')}</dt>
                 <dd><code>{session.sessionId}</code></dd>
