@@ -1785,6 +1785,26 @@ impl SessionSupervisor {
             .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         let index_path = self.index_file();
         let _lock = DirectoryLock::acquire(&index_path, LOCK_TIMEOUT, None)?;
+        // Preserve the plan publisher's I/O error contract and avoid changing
+        // the plan body when the index cannot be published at this location.
+        match fs::symlink_metadata(&index_path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(ProjectError::new(
+                    "IO_ERROR",
+                    format!(
+                        "cannot rename to {}: expected a regular file",
+                        index_path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(ProjectError::new(
+                    "IO_ERROR",
+                    format!("inspect {}: {error}", index_path.display()),
+                ));
+            }
+            _ => {}
+        }
         let mut timed_plan;
         let plan = if plan["delegationOrigin"].is_object() {
             let previous = self.read_plan(plan_id).unwrap_or(Value::Null);
