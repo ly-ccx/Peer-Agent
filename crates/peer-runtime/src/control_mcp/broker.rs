@@ -98,6 +98,8 @@ pub(crate) fn control_model_call(
             spec_body,
             constraints,
             instruction,
+            parallel_split,
+            subgoal_id,
             workspace_mode,
             isolation,
             target_repo,
@@ -117,6 +119,12 @@ pub(crate) fn control_model_call(
             }
             if let Some(instruction) = instruction {
                 arguments["instruction"] = json!(instruction);
+            }
+            if let Some(split) = parallel_split {
+                arguments["parallel_split"] = json!(split);
+            }
+            if let Some(subgoal) = subgoal_id {
+                arguments["subgoalId"] = json!(subgoal);
             }
             if let Some(workspace_mode) = workspace_mode {
                 arguments["workspaceMode"] = json!(workspace_mode);

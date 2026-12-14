@@ -599,6 +599,7 @@ impl SessionSupervisor {
             if !authority() || latest["delegationOrigin"]["phase"] != "running" {
                 return Err(ProjectError::code("runtime_authority_changed"));
             }
+            latest["deliveryToolCount"] = json!(result.tool_calls);
             let submission = crate::matter::auto_submit_external_bound(
                 &self.data_home,
                 &latest,
@@ -646,11 +647,18 @@ impl SessionSupervisor {
                         "matter_delivery_report_rejected"
                     })
                 }
+                Ok(crate::matter::ExternalDelivery::Missing) => Some("missing_delivery"),
                 Ok(_) => None,
                 Err(crate::matter::MatterError::Rejected(code)) => Some(code),
                 Err(_) => Some("matter_delivery_write_failed"),
             };
             if let Some(reason) = reason {
+                if matches!(reason, "error_stub_rejected" | "delivery_error_suspected") {
+                    latest["deliveryValidity"] = json!(reason);
+                    latest.as_object_mut().unwrap().remove("deliveryToolCount");
+                    self.write_plan(&latest)?;
+                    result.content.clear();
+                }
                 result.status = "failed";
                 result.stop["status"] = json!("failed");
                 result.stop["error"] = json!("matter_delivery_persist_failed");

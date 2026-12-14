@@ -69,7 +69,7 @@ export function MatterLineage({ git, isZh }: { git?: MatterGit | null; isZh: boo
 const runLabels: Record<string, readonly [string, string]> = {
   queued: ['排队中', 'Queued'], running: ['运行中', 'Running'], settled: ['已结束', 'Finished'], succeeded: ['已完成', 'Completed'], completed: ['已完成', 'Completed'],
   waiting: ['等待中', 'Waiting'], unknown: ['结果待核对', 'Outcome unconfirmed'],
-  verification_failed: ['核对未通过', 'Verification failed'],
+  verification_failed: ['核对待确认', 'Verification pending'],
 };
 export function matterRunStatusLabel(status: string, i18n: I18nRuntime) {
   const known = WORK_SESSION_STATUSES.find(value => value === status);

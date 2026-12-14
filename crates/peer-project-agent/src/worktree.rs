@@ -401,7 +401,7 @@ pub(crate) fn safe_base_ref(reference: &str) -> bool {
         && crate::memory_secret_reason(reference).is_none()
 }
 
-fn baseline(root: &Path, input: Option<&str>) -> Result<String, &'static str> {
+pub(crate) fn baseline(root: &Path, input: Option<&str>) -> Result<String, &'static str> {
     // Accept HEAD and named refs. Resolve exact, unambiguous names locally.
     let Some(reference) = input.filter(|reference| *reference != "HEAD") else {
         return resolve_commit(root, "HEAD").ok_or("head_unresolved");
@@ -566,6 +566,70 @@ fn verify_worktree(
         && registered_worktree(target, &canonical, branch)
         && valid_oid(base)
         && run_git(&canonical, &["merge-base", "--is-ancestor", base, "HEAD"]).is_ok()
+}
+
+/// Capture L1 identity without rendering the binary patch. The independent
+/// review and merge paths still require the full registered checkout snapshot.
+pub(crate) fn candidate_gate_head(binding: &Value) -> Option<String> {
+    let tree = Path::new(binding["worktreePath"].as_str()?);
+    let root = Path::new(binding["targetWorkspacePath"].as_str()?);
+    let common = Path::new(binding["repoCommonDir"].as_str()?);
+    let base = binding["baselineCommit"].as_str()?;
+    if !valid_oid(base)
+        || tree == root
+        || tree.canonicalize().ok()?.as_path() != tree
+        || binding["executionRoot"] != binding["worktreePath"]
+        || binding["repoRoot"] != binding["targetWorkspacePath"]
+        || git_path(root, "--git-common-dir")?.as_path() != common
+    {
+        return None;
+    }
+    let clean = local_checkout_git(
+        tree,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )
+    .ok()?;
+    let mut lines = clean.lines();
+    let head = lines.next()?.strip_prefix("# branch.oid ")?;
+    if !valid_oid(head)
+        || head == base
+        || lines.next()?.strip_prefix("# branch.head ")? != binding["branch"].as_str()?
+        || lines.any(|line| !line.starts_with("# "))
+    {
+        return None;
+    }
+    run_git(tree, &["merge-base", "--is-ancestor", base, head]).ok()?;
+    let ids = run_git(
+        tree,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--absolute-git-dir",
+            "HEAD",
+            "HEAD^{tree}",
+            &format!("{base}^{{tree}}"),
+        ],
+    )
+    .ok()?;
+    let mut values = ids.lines();
+    if Path::new(values.next()?) != tree
+        || Path::new(values.next()?) != common
+        || Path::new(values.next()?).parent()? != common.join("worktrees")
+        || values.next()? != head
+        || values.next()? == values.next()?
+    {
+        return None;
+    }
+    Some(head.into())
 }
 
 pub(crate) fn verify_binding(binding: &Value) -> bool {

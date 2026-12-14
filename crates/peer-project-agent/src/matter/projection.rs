@@ -113,13 +113,32 @@ fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
                 .unwrap_or(execution::UNKNOWN_BLOCK_REASON)
         );
     }
-    if run["hostStatus"].as_str() != Some("result_ready") {
-        return;
+    if matches!(
+        run["deliveryReasonCode"].as_str(),
+        Some("delivery_error_suspected" | "error_stub_rejected")
+    ) {
+        run["deliveryValidity"] = run["deliveryReasonCode"].clone();
     }
-    if let Some(plan) = run_plan_snapshot(home, scope, run)
-        && execution::plan_verification_failed(&plan)
+    if matches!(
+        run["hostStatus"].as_str(),
+        Some("result_ready" | "verification_failed")
+    ) && let Some(plan) = run_plan_snapshot(home, scope, run)
+        && plan["delegationOrigin"]["followUpEpoch"]
+            .as_u64()
+            .unwrap_or_default()
+            == run["followUpEpoch"].as_u64().unwrap_or_default()
     {
-        run["hostStatus"] = json!("verification_failed");
+        if execution::plan_verification_failed(&plan) {
+            run["hostStatus"] = json!("verification_failed");
+        }
+        if run["verificationV2"].is_null()
+            && plan["verificationV2"].is_null()
+            && plan["verificationReport"].is_object()
+        {
+            run["legacyVerification"] = json!(crate::supervisor::gate::verdict(
+                &plan["verificationReport"]
+            ));
+        }
     }
 }
 

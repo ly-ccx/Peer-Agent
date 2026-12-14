@@ -791,7 +791,7 @@ impl ControlEffect {
                     holds_lease: host.holds_lease,
                 };
                 let receipt = MatterService::new(&self.home)
-                    .dispatch_supervised(&host.supervisor, &turn, &self.args)
+                    .dispatch_in_turn(&host.supervisor, &turn, &self.args, &self.host.run_id)
                     .map_err(|error| match error {
                         crate::matter::MatterError::RuntimeRejected(error) => error,
                         _ => ProjectError::code(error_code(&error)),
@@ -836,13 +836,9 @@ impl ControlEffect {
                 self.bound()?;
                 let service = MatterService::new(&self.home);
                 match self.host.delivery_authority {
-                    Some((epoch, token)) => service.submit_worker_delivery(
-                        workspace,
-                        &self.args,
-                        epoch,
-                        Some(token),
-                        false,
-                    ),
+                    Some((epoch, token)) => {
+                        service.stage_worker_delivery(workspace, &self.args, epoch, token)
+                    }
                     None => service.matter_submit(workspace, &self.args, false),
                 }
                 .map_err(|error| ProjectError::code(error_code(&error)))
@@ -3634,7 +3630,7 @@ mod tests {
                     json!({
                         "name": "matter_dispatch",
                         "arguments": {
-                            "operation_id": "op-mcp-dispatch-direct-cancel",
+                            "operation_id": "op-mcp-dispatch-direct-cancel", "subgoal_id":"direct-cancel",
                             "title": "Direct full cancel test",
                             "goal": "Verify scope=matter cancel clears activeRunId and retries idempotently.",
                             "done_means": ["Cancelled cleanly."],

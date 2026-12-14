@@ -541,6 +541,9 @@ impl SessionSupervisor {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(now_iso);
+        if !self.current_write_verdict(&plan) {
+            return Err(ProjectError::code("verification_required"));
+        }
         let reviewed = self
             .reviewed_commit(&plan, accepted_at, &approved_at)
             .unwrap_or_default();

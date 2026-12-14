@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn adr160_gate_upgrade_v0_to_v7() -> MatterStoreResult<()> {
-        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
         for version in 0..8 {
             let home = tempfile::tempdir().unwrap();
             let store = MatterStore::new(home.path());
@@ -343,7 +343,7 @@ mod tests {
                     scope.spawn(|| {
                         store
                             .write("ws", |tx| {
-                                assert_eq!(tx.version, 8);
+                                assert_eq!(tx.version, SCHEMA_VERSION);
                                 if version > 0 {
                                     assert_eq!(tx.get("m")?["title"], "preserved");
                                 }

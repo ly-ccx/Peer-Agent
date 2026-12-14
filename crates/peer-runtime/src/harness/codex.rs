@@ -1001,6 +1001,9 @@ impl CodexAppServerHarness {
                 && self.turn.is_some()
             {
                 let status = wire_id(&p["turn"]["status"])?;
+                if status == "completed" && !p["turn"]["error"].is_null() {
+                    return Err("runtime_invalid_frame");
+                }
                 if !matches!(status.as_str(), "completed" | "failed" | "interrupted") {
                     return Err("runtime_invalid_frame");
                 }

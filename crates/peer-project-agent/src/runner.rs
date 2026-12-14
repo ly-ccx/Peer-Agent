@@ -2181,7 +2181,12 @@ fn commit_natural_reply(
         if delivery["suppressed"] == true || delivery["queuedForDigest"] == true {
             NaturalReplyOutcome::NoReply
         } else {
-            NaturalReplyOutcome::Committed(text)
+            NaturalReplyOutcome::Committed(
+                delivery["committedContent"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or(text),
+            )
         },
     )
 }

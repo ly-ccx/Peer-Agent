@@ -481,7 +481,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
               <div className="matter-card-fold-body">
                 <MatterLedgerControls key={matterId} workspaceId={workspaceId} matter={matter} runs={detail.runs}
                   zh={isZh} onRefresh={() => void read.reload()} />
-                <MatterObjects activityRefs={detail.activities.flatMap(references)} workspaceId={workspaceId} matter={matter} runs={detail.runs} workIndex={workIndex}
+                <MatterObjects reload={read.reload} activityRefs={detail.activities.flatMap(references)} workspaceId={workspaceId} matter={matter} runs={detail.runs} workIndex={workIndex}
                   onRun={run => {
                     focusRestore.current = { run: matterRunKey(run), top: scroll.current?.scrollTop ?? 0 };
                     onRun(run);

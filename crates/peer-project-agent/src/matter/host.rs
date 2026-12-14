@@ -1158,10 +1158,11 @@ impl MatterService {
             };
             let current = run["hostStatus"].as_str();
             if !matches!(current, Some("result_ready" | "verification_failed"))
-                || current == Some(target)
+                || (current == Some(target) && run["verificationV2"] == plan["verificationV2"])
             {
                 return Ok(false);
             }
+            run["verificationV2"] = plan["verificationV2"].clone();
             run["hostStatus"] = json!(target);
             tx.link_run(matter_id, session_id, epoch, &run)?;
             Ok(true)

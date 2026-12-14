@@ -66,6 +66,11 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
     let fixture = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"), "/../peer-runtime/tests/fixtures/harness-acp.py"
     ))
+    .replace(r#"pathlib.Path("fixture-effect.txt").write_text("applied")"#,r#"pathlib.Path("fixture-effect.txt").write_text("applied")
+            import subprocess
+            subprocess.run(["git","add","fixture-effect.txt","worker-prompt-observed"],check=True)
+            subprocess.run(["git","-c","user.name=Test","-c","user.email=fixture@example.com","commit","-qm","fixture delivery"],check=True)"#)
+    .replace("Fixture reply","Implemented fixture-effect.txt. Evidence: edit-1 completed and committed.")
     .replace("fixture v2.4.5", "antigravity 1.5.2")
     .replace("pathlib.Path(params[\"cwd\"]) == pathlib.Path.cwd()", "pathlib.Path(params[\"cwd\"]).resolve() == pathlib.Path.cwd().resolve()")
     .replace("import sys", "import sys\nimport traceback\ndef log_exception(kind, value, trace):\n    pathlib.Path(__file__).with_suffix(\".errors\").write_text(\"\".join(traceback.format_exception(kind, value, trace)))\nsys.excepthook = log_exception")
@@ -192,7 +197,7 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
                     "instruction":"write the fixture", "doneMeans":["Fixture file exists"],
                     "specBody":"Offline worktree test", "workspaceMode":"worktree",
                     "isolation":"worktree", "baseRef":"refs/heads/main",
-                    "operationId":operation, "runtimeSpec":{"instanceId":select_from(operation)},
+                    "subgoalId":operation,"operationId":operation, "runtimeSpec":{"instanceId":select_from(operation)},
                 }),
             )
             .unwrap_or_else(|error| {

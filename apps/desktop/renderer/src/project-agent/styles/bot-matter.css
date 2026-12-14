@@ -1265,3 +1265,32 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 }
 .matter-candidate-receipt-hint { margin-top: 8px; }
 .matter-criteria-verification-hint { margin: 2px 14px 6px; }
+
+.matter-verification {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-top: 1px solid var(--graphite-hairline);
+  color: var(--graphite-base);
+  font-size: 13px;
+}
+.matter-verification span { flex: 1; overflow-wrap: anywhere; }
+.matter-verification strong::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: var(--ui-radius-circle);
+  background: currentColor;
+}
+.matter-verification small { display: block; min-height: 18px; margin-left: 16px; font-size: 12px; }
+.matter-verification .matter-text-button { height: 28px; color: var(--graphite-base); white-space: nowrap; }
+.matter-verification:focus-visible, .matter-verification .matter-text-button:focus-visible {
+  outline: var(--ui-focus-width) solid var(--graphite-base);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .matter-verification .matter-text-button { transition: none; }
+}

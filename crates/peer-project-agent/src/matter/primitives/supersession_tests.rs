@@ -1010,3 +1010,33 @@ fn deliver_run_message_without_wait_event_settles_prior_epoch_and_admits_promoti
         );
     }
 }
+
+#[test]
+fn same_anchor_replays_and_research_handoff_keeps_read_only() {
+    let f = Fixture::new();
+    let turn = LiveDispatch {
+        scope: &f.scope,
+        workspace: f.workspace.path(),
+        conversation_id: &f.parent,
+        anchors: &["input".into()],
+        holds_lease: true,
+    };
+    let request = |op: &str, mode: &str| json!({"operationId":op,"title":"Review","goal":"Inspect the task","doneMeans":"Review complete","specBody":"Inspect the task.","isolation":mode});
+    let dispatch = |op: &str, mode: &str| {
+        f.service
+            .dispatch_supervised(f.supervisor(), &turn, &request(op, mode))
+            .unwrap()
+    };
+    let duplicate = dispatch("54", "none");
+    assert_eq!(duplicate["runId"], f.run);
+    assert_eq!(duplicate["deduped"], true);
+    let research = dispatch("51", "read_only");
+    assert_eq!(dispatch("52", "read_only")["runId"], research["runId"]);
+    let next=f.service.handoff_supervised(f.supervisor(),&turn,&json!({"matterId":research["matterId"],"operationId":"55","brief":"Continue the read only investigation."})).unwrap();
+    let run = next["runId"].as_str().unwrap();
+    assert_eq!(f.plan(run)["delegationOrigin"]["readOnly"], true);
+    assert_eq!(
+        f.service.meta(research["matterId"].as_str().unwrap(), run)["executionMode"],
+        "read_only_research"
+    );
+}

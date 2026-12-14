@@ -406,6 +406,101 @@ fn validate_question(raw: &Value) -> Result<Value, ProjectError> {
     Ok(Value::Object(out))
 }
 
+fn claim_diagnostics(input: &ComposeReplyInput) -> Vec<Value> {
+    let mut problems = vec![];
+    for (index, (anchor, id)) in input.unreported_anchor_sessions.iter().enumerate() {
+        if input.reply_to.contains(anchor) && !input.sources.contains(id) {
+            problems.push(json!({"code":"missing_source","field":format!("sources[{index}]"),"revision":0,"retryable":true}));
+        }
+    }
+    let mut seen = HashSet::new();
+    for (index, id) in input.sources.iter().enumerate() {
+        if !input.project_session_ids.contains(id) {
+            problems.push(json!({"code":"forged_source","field":format!("sources[{index}]"),"revision":0,"retryable":false}));
+            continue;
+        }
+        let fact = input.session_facts.iter().find(|f| &f.session_id == id);
+        let claim = input.status_claims.iter().find(|c| &c.session_id == id);
+        let expected = fact.map(|f| &f.status);
+        let actual = claim
+            .map(|c| &c.status)
+            .filter(|v| WORK_SESSION_STATUSES.contains(&v.as_str()));
+        let code = if !seen.insert(id) || fact.is_none() {
+            "missing_source"
+        } else if claim.is_none() {
+            "missing_claim"
+        } else if actual.is_none() {
+            "invalid_state"
+        } else if expected != actual {
+            "fact_mismatch"
+        } else {
+            continue;
+        };
+        problems.push(json!({"code":code,"field":"statusClaims","source_id":id,"expected_state":expected,"actual_state":actual,"revision":fact.and_then(|f|f.source_revision.as_ref()),"retryable":true}));
+    }
+    let mut ids = HashSet::new();
+    for (i, c) in input.status_claims.iter().enumerate() {
+        if !seen.contains(&c.session_id) || !ids.insert(&c.session_id) {
+            let safe = input.project_session_ids.contains(&c.session_id);
+            problems.push(json!({"code":if safe{"missing_source"}else{"forged_source"},"field":format!("statusClaims[{i}]"),"revision":0,"retryable":safe}));
+        }
+    }
+    problems
+}
+
+pub(crate) fn compose_with_repair(
+    mut input: ComposeReplyInput,
+    consume: impl FnOnce() -> bool,
+) -> Result<ComposedReply, ProjectError> {
+    let diagnostics = claim_diagnostics(&input);
+    if diagnostics.is_empty() {
+        return compose_reply(input);
+    }
+    // Repair is a pure projection. No tool router, provider, credentials or write
+    // port is available after the durable budget is consumed.
+    let repair = diagnostics.iter().all(|d| d["code"] == "missing_claim") && consume();
+    let mut seen = HashSet::new();
+    input.sources.retain(|id| {
+        seen.insert(id.clone())
+            && input.project_session_ids.contains(id)
+            && input
+                .session_facts
+                .iter()
+                .any(|f| &f.session_id == id && WORK_SESSION_STATUSES.contains(&f.status.as_str()))
+    });
+    input.status_claims = input
+        .sources
+        .iter()
+        .filter_map(|id| {
+            input
+                .session_facts
+                .iter()
+                .find(|f| &f.session_id == id)
+                .map(|f| StatusClaim {
+                    session_id: id.clone(),
+                    status: f.status.clone(),
+                })
+        })
+        .collect();
+    if !repair {
+        input.question = None;
+        // Unreported sources stay unreported. A fallback does not settle them.
+        input.unreported_anchor_sessions.clear();
+        input.text = "回复中的状态引用未能核实，以下为已确认记录".into();
+        if input.status_claims.is_empty() {
+            input.text.push_str("\n暂无可确认结果。")
+        }
+        for c in &input.status_claims {
+            input
+                .text
+                .push_str(&format!("\n{} · {}", c.session_id, c.status))
+        }
+    }
+    let mut reply = compose_reply(input)?;
+    reply.message["fallback"] = json!(!repair);
+    Ok(reply)
+}
+
 /// Validates and assembles a canonical `agent_reply` message.
 ///
 /// Rejects forged source IDs, missing/mismatched `statusClaims`, unverified `result_ready`
@@ -444,75 +539,24 @@ pub fn compose_reply(input: ComposeReplyInput) -> Result<ComposedReply, ProjectE
         if input.reply_to.contains(anchor) && !input.sources.contains(sid) {
             return Err(ProjectError::new(
                 "result_source_required",
-                format!(
-                    "Cite unreported session {sid} for anchor {anchor} before reporting results."
-                ),
+                json!(claim_diagnostics(&input)).to_string(),
             ));
         }
     }
-    for source in &input.sources {
-        if !input.project_session_ids.contains(source) {
-            return Err(ProjectError::new(
-                "forged_sources",
-                format!(
-                    "sources must contain only raw delegated sessionIds belonging to this project (not file paths or prefixed refs); invalid entry: {source}"
-                ),
-            ));
-        }
-    }
-
     let facts_by_id: HashMap<&str, &SessionStatusFact> = input
         .session_facts
         .iter()
         .map(|f| (f.session_id.as_str(), f))
         .collect();
-
-    if !input.sources.is_empty() || !input.status_claims.is_empty() {
-        if input.status_claims.len() != input.sources.len() {
-            return Err(ProjectError::new(
-                "status_claim_required",
-                format!(
-                    "sources ({}) and statusClaims ({}) must match 1:1; cite every claimed sessionId in sources and include one statusClaim per source",
-                    input.sources.len(),
-                    input.status_claims.len()
-                ),
-            ));
-        }
-        let mut seen = HashSet::new();
-        for claim in &input.status_claims {
-            if !seen.insert(claim.session_id.as_str())
-                || !input.sources.contains(&claim.session_id)
-                || !WORK_SESSION_STATUSES.contains(&claim.status.as_str())
-            {
-                return Err(ProjectError::new(
-                    "status_claim_required",
-                    format!(
-                        "invalid statusClaim for sessionId={} status={}; every claim must appear in sources and use an exact host session status",
-                        claim.session_id, claim.status
-                    ),
-                ));
-            }
-            let Some(actual) = facts_by_id.get(claim.session_id.as_str()) else {
-                return Err(ProjectError::new(
-                    "status_claim_required",
-                    format!(
-                        "missing host session status fact for sessionId={}",
-                        claim.session_id
-                    ),
-                ));
-            };
-            if actual.status != claim.status {
-                return Err(ProjectError::new(
-                    "status_claim_mismatch",
-                    format!(
-                        "session {} is {}, not {}",
-                        claim.session_id, actual.status, claim.status
-                    ),
-                ));
-            }
-        }
+    let diagnostics = claim_diagnostics(&input);
+    if !diagnostics.is_empty() {
+        let code = if diagnostics[0]["code"] == "fact_mismatch" {
+            "status_claim_mismatch"
+        } else {
+            "invalid_status_reference"
+        };
+        return Err(ProjectError::new(code, json!(diagnostics).to_string()));
     }
-
     for source in &input.sources {
         if let Some(fact) = facts_by_id.get(source.as_str())
             && fact.status == "result_ready"
@@ -689,7 +733,7 @@ mod tests {
         );
         assert_eq!(dec.decision, Surfacing::Silent);
 
-        let err = compose_reply(ComposeReplyInput {
+        let mut input = ComposeReplyInput {
             message_id: "r1".into(),
             turn_id: Some("t1".into()),
             kind: "user".into(),
@@ -719,8 +763,28 @@ mod tests {
             surfacing: Surfacing::Message,
             prior_report_fact_keys: HashSet::new(),
             unreported_anchor_sessions: vec![],
+        };
+        let err = compose_reply(input.clone()).unwrap_err();
+        assert!(err.detail.contains("fact_mismatch"));
+        input.status_claims.clear();
+        let mut calls = 0;
+        let repaired = compose_with_repair(input.clone(), || {
+            calls += 1;
+            true
         })
-        .unwrap_err();
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(repaired.message["content"], "Done");
+        input.sources.push("secret.invalid".into());
+        let error = compose_reply(input.clone()).unwrap_err();
+        assert!(!error.detail.contains("secret.invalid"));
+        let summary = compose_with_repair(input, || false).unwrap();
+        assert!(
+            summary.message["content"]
+                .as_str()
+                .unwrap()
+                .contains("以下为已确认记录")
+        );
         assert_eq!(err.code, "status_claim_mismatch");
     }
 

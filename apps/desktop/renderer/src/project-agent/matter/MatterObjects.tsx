@@ -17,8 +17,8 @@ import type { BotWorkIndex } from '../state/botWorkState';
 function stringValue(value: unknown) { return typeof value === 'string' ? value : ''; }
 function evidenceRef(item: MatterDeliverable) { return stringValue(item.sourceRef.evidenceRef); }
 
-export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onEvidence, activityRefs, loadMore, i18n }: {
-  activityRefs: readonly string[]; matter: Matter; workspaceId: string; runs: readonly MatterRun[]; workIndex: BotWorkIndex;
+export function MatterObjects({ matter, workspaceId, reload, runs, workIndex, onRun, onEvidence, activityRefs, loadMore, i18n }: {
+  reload: () => void; activityRefs: readonly string[]; matter: Matter; workspaceId: string; runs: readonly MatterRun[]; workIndex: BotWorkIndex;
   onRun: (run: MatterRun) => void; onEvidence: OpenMatterEvidence; loadMore?: () => void; i18n: I18nRuntime;
 }) {
   const zh = i18n.locale.startsWith('zh');
@@ -74,7 +74,7 @@ export function MatterObjects({ matter, workspaceId, runs, workIndex, onRun, onE
       stringValue(source.observedState), stringValue(source.commit).slice(0, 8), (run && runSession(run, workIndex)?.title) || matter.title].filter(Boolean).join(' · ');
   }
   return <>
-    <MatterRunDock runs={runs} workIndex={workIndex} onRun={onRun} loadMore={loadMore} i18n={i18n} />
+    <MatterRunDock workspaceId={workspaceId} reload={reload} runs={runs} workIndex={workIndex} onRun={onRun} loadMore={loadMore} i18n={i18n} />
     {count > 0 && <section className="matter-object-section">
       <div className="matter-object-grid">
         {listed.map(item => <MatterObjectCard iconSize={18} key={item.deliverableId} kind={resolveCraftedObjectKind(item.label, item.kind)}

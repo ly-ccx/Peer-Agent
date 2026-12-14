@@ -16,7 +16,7 @@ use crate::{
     quote_scope::{QuoteScope, diagnostic_id, visible_session},
     reply::{
         ComposeReplyInput, SessionStatusFact, StatusClaim, Surfacing, SurfacingEvent,
-        compose_reply, decide_surfacing, normalize_proactivity, resolve_user_anchors,
+        decide_surfacing, normalize_proactivity, resolve_user_anchors,
     },
     skill_packs::{
         ACTIVATE_SKILL_PACK_CAPABILITY, ACTIVATE_SKILL_PACK_TOOL, all_skill_pack_ids,
@@ -1913,26 +1913,33 @@ pub(crate) fn commit_composed_reply(
     ev_refs.truncate(20);
 
     let reply_id = format!("reply-{tool_call_id}");
-    let composed = compose_reply(ComposeReplyInput {
-        message_id: reply_id.clone(),
-        turn_id: Some(state.turn_id.clone()),
-        kind: state.kind.clone(),
-        text: text.to_owned(),
-        reply_to,
-        sources: sources.clone(),
-        status_claims,
-        proactive,
-        question,
-        valid_user_message_ids: state.valid_user_message_ids.clone(),
-        project_session_ids,
-        session_facts,
-        memory_used: state.memory_used.clone(),
-        memory_learned: state.memory_learned.clone(),
-        evidence_refs: ev_refs,
-        surfacing,
-        prior_report_fact_keys: state.prior_report_fact_keys.clone(),
-        unreported_anchor_sessions,
-    })?;
+    let composed = crate::reply::compose_with_repair(
+        ComposeReplyInput {
+            message_id: reply_id.clone(),
+            turn_id: Some(state.turn_id.clone()),
+            kind: state.kind.clone(),
+            text: text.to_owned(),
+            reply_to,
+            sources: sources.clone(),
+            status_claims,
+            proactive,
+            question,
+            valid_user_message_ids: state.valid_user_message_ids.clone(),
+            project_session_ids,
+            session_facts,
+            memory_used: state.memory_used.clone(),
+            memory_learned: state.memory_learned.clone(),
+            evidence_refs: ev_refs,
+            surfacing,
+            prior_report_fact_keys: state.prior_report_fact_keys.clone(),
+            unreported_anchor_sessions,
+        },
+        || {
+            peer_store::matter::MatterStore::new(data_home)
+                .write(&state.workspace_id, |tx| tx.consume_repair(&state.turn_id))
+                .unwrap_or(false)
+        },
+    )?;
 
     if composed.suppressed_duplicate {
         state.reply_committed_id = Some("suppressed".into());
@@ -2038,7 +2045,7 @@ pub(crate) fn commit_composed_reply(
         .map_err(ProjectError::from)?;
 
     // Policy auto-acceptance for any cited `result_ready` sessions after reply is durably posted.
-    for (sid, revision) in &ready_sessions {
+    for (sid, revision) in ready_sessions.iter().filter(|_| msg["fallback"] != true) {
         // The durable reply is also the recovery receipt if settlement fails.
         if let Err(error) = supervisor.settle_reported_revision(
             &state.workspace_id,
@@ -2060,6 +2067,7 @@ pub(crate) fn commit_composed_reply(
     Ok(json!({
         "ok": true,
         "messageId": reply_id,
+        "committedContent": if natural {msg["content"].clone()}else{Value::Null},
         "surfacing": surfacing.as_str(),
         "control": { "terminal": true, "reason": "project_agent_reply" }
     }))

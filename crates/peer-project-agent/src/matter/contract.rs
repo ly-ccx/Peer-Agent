@@ -1,0 +1,151 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ExecutionMode {
+    ReadOnlyResearch,
+    Write,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Isolation {
+    None,
+    Auto,
+    Worktree,
+}
+impl Isolation {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Auto => "auto",
+            Self::Worktree => "worktree",
+        }
+    }
+}
+fn unique<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeSet<String>, D::Error> {
+    let values = Vec::<String>::deserialize(d)?;
+    let n = values.len();
+    let set: BTreeSet<_> = values.into_iter().collect();
+    if set.len() != n {
+        return Err(serde::de::Error::custom("duplicate capability"));
+    }
+    Ok(set)
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExecutionContract {
+    pub execution_mode: ExecutionMode,
+    pub read_only: bool,
+    pub kind: String,
+    pub isolation: Isolation,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    pub target_repo: Option<String>,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    pub base_ref: Option<String>,
+    #[serde(deserialize_with = "unique")]
+    pub capability_ceiling: BTreeSet<String>,
+    pub grant_origin: String,
+}
+impl ExecutionContract {
+    pub fn mode(&self) -> &'static str {
+        if self.read_only {
+            "read_only_research"
+        } else {
+            "write"
+        }
+    }
+    pub fn root(read_only: bool, isolation: &str, operation: &str) -> Result<Self> {
+        Ok(Self {
+            execution_mode: if read_only {
+                ExecutionMode::ReadOnlyResearch
+            } else {
+                ExecutionMode::Write
+            },
+            read_only,
+            kind: if read_only { "research" } else { "code" }.into(),
+            isolation: serde_json::from_value(json!(isolation))
+                .map_err(|_| MatterError::Rejected("invalid_isolation"))?,
+            target_repo: None,
+            base_ref: None,
+            capability_ceiling: BTreeSet::new(),
+            grant_origin: format!("dispatch:{}", crate::sha256_json(&json!(operation))),
+        })
+    }
+}
+pub(super) struct ValidatedContract(ExecutionContract);
+impl ValidatedContract {
+    pub fn get(&self) -> &ExecutionContract {
+        &self.0
+    }
+}
+pub(super) enum ContractRequest {
+    Dispatch(ExecutionContract),
+    Inherit,
+    Narrow {
+        drop_capabilities: Vec<String>,
+        force_read_only: bool,
+    },
+}
+pub(super) fn build_contract(
+    parent: Option<&ExecutionContract>,
+    request: ContractRequest,
+    holds_lease: bool,
+) -> Result<ValidatedContract> {
+    let invalid = || MatterError::Rejected("invalid_execution_contract");
+    let mut c = match (parent, request) {
+        (None, ContractRequest::Dispatch(c)) => c,
+        (Some(c), ContractRequest::Inherit) => c.clone(),
+        (
+            Some(c),
+            ContractRequest::Narrow {
+                drop_capabilities,
+                force_read_only,
+            },
+        ) => {
+            let mut next = c.clone();
+            for id in drop_capabilities {
+                if !next.capability_ceiling.remove(&id) {
+                    return Err(invalid());
+                }
+            }
+            if force_read_only {
+                next.read_only = true;
+                next.execution_mode = ExecutionMode::ReadOnlyResearch;
+                next.kind = "research".into()
+            }
+            next
+        }
+        _ => return Err(invalid()),
+    };
+    if !holds_lease
+        || c.read_only != (c.execution_mode == ExecutionMode::ReadOnlyResearch)
+        || !matches!(c.kind.as_str(), "research" | "code")
+        || !c
+            .grant_origin
+            .strip_prefix("dispatch:")
+            .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        || c.base_ref.as_ref().is_some_and(|s| {
+            !matches!(s.len(), 40 | 64) || !s.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    {
+        return Err(invalid());
+    }
+    if c.read_only {
+        c.capability_ceiling.clear()
+    }
+    Ok(ValidatedContract(c))
+}
+#[test]
+fn readonly_inheritance() {
+    let c = ExecutionContract::root(true, "none", "dispatch").unwrap();
+    let next = build_contract(Some(&c), ContractRequest::Inherit, true).unwrap();
+    assert!(next.get().read_only);
+    assert!(build_contract(Some(&c), ContractRequest::Dispatch(c.clone()), true).is_err());
+    let mut wire = json!(c);
+    wire["capability_ceiling"] = json!(["write", "write"]);
+    assert!(serde_json::from_value::<ExecutionContract>(wire).is_err());
+}

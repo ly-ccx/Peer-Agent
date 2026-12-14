@@ -485,6 +485,8 @@ impl ControlTool {
                     "spec_body":{"type":"string","maxLength":32768},
                     "constraints":{"type":"array","items":{"type":"string","maxLength":500},"maxItems":16},
                     "instruction":{"type":"string","maxLength":8192},
+                    "parallel_split":{"type":"boolean"},
+                    "subgoal_id":{"type":"string","maxLength":160},
                     "workspace_mode":{"type":"string","enum":["worktree","read_only"]},
                     "isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."},
                     "target_repo":{"type":"string","maxLength":512,"description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},
@@ -672,6 +674,8 @@ pub enum ControlCall {
         spec_body: String,
         constraints: Vec<String>,
         instruction: Option<String>,
+        parallel_split: Option<bool>,
+        subgoal_id: Option<String>,
         workspace_mode: Option<String>,
         isolation: Option<String>,
         target_repo: Option<String>,
@@ -1325,6 +1329,8 @@ pub(super) fn call(
                     "spec_body",
                     "constraints",
                     "instruction",
+                    "parallel_split",
+                    "subgoal_id",
                     "workspace_mode",
                     "isolation",
                     "target_repo",
@@ -1381,6 +1387,11 @@ pub(super) fn call(
                 spec_body,
                 constraints,
                 instruction,
+                parallel_split: input
+                    .get("parallel_split")
+                    .map(|v| v.as_bool().ok_or(ControlError::InvalidArguments))
+                    .transpose()?,
+                subgoal_id: optional_text(&input, "subgoal_id", 160)?,
                 workspace_mode,
                 isolation,
                 target_repo,
