@@ -156,7 +156,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_dispatch",
             "Open one Matter, publish spec.md, and start one Run. Same operationId and same request replay the original matterId and runId. Read spec.md by path; do not paste it back.",
-            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":{"type":"string","description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."}}),
+            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"parallel_split":{"type":"boolean"},"subgoalId":text,"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":{"type":"string","description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."}}),
             &["operationId", "title", "goal", "doneMeans", "specBody"],
         ),
         (
@@ -192,7 +192,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_handoff_run",
             "After the previous process tree has stopped, start the next Run and publish a pointer pack for spec.md, report.md, diff.json and run-brief.md.",
-            json!({"matterId":text,"operationId":text,"brief":text,"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
+            json!({"matterId":text,"operationId":text,"brief":text,"narrow":{"type":"object","additionalProperties":false,"properties":{"force_read_only":{"type":"boolean"},"drop_capabilities":{"type":"array","items":text}},"required":["force_read_only","drop_capabilities"]},"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
             &["matterId", "operationId", "brief"],
         ),
         (
@@ -416,7 +416,9 @@ impl MatterService {
             holds_lease: state.holds_lease,
         };
         let value = match capability {
-            "local.matter.matter_dispatch" => self.dispatch_supervised(supervisor, &turn, args)?,
+            "local.matter.matter_dispatch" => {
+                self.dispatch_in_turn(supervisor, &turn, args, &state.turn_id)?
+            }
             "local.matter.handoff_run" => self.handoff_supervised(supervisor, &turn, args)?,
             "local.matter.matter_post" => {
                 let value = self.matter_post(&state.workspace_id, args, "parent_bot")?;

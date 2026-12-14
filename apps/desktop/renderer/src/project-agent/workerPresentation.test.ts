@@ -503,7 +503,7 @@ test('task list, task detail, approvals and Matter history keep their frozen eng
   const { MatterRunDock } = loadComponent<typeof import('./matter/MatterRunDock')>('./matter/MatterRunDock.tsx', {
     '../ExecutorIcon': executors, '../../ui/icons': icons, '../state/TaskCancellation': {},
     './MatterPrimitives': { runSession: () => null, matterRunRole: () => 'worker', matterRunStatusLabel: () => 'completed' },
-    './matterState': { matterRunKey: () => 'run' }, '../state/taskExecutionDuration': {},
+    './MatterVerification': {}, './matterState': { matterRunKey: () => 'run' }, '../state/taskExecutionDuration': {},
   });
   for (const external of [true, false]) {
     const runtimeIdentity = external ? { runRuntimeKind: 'codex' as const } : undefined;

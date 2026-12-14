@@ -1081,7 +1081,10 @@ pub(super) fn plan_verification_failed(plan: &Value) -> bool {
     let verifying = origin["phase"].as_str() == Some("verifying");
     !accepted
         && !verifying
-        && (origin["independentVerifier"].as_str() == Some("failed")
+        && (matches!(
+            origin["independentVerifier"].as_str(),
+            Some("failed" | "infra_unavailable" | "blocked")
+        ) || plan["verificationReport"]["error"].is_string()
             || plan["verificationReport"]["passed"].as_bool() == Some(false))
 }
 
@@ -1178,6 +1181,14 @@ pub(super) fn run_fact(
         "supersedesSessionId":plan["delegationOrigin"]["supersedes"],
         "git":git_lineage(plan), "briefRevision":brief_revision,
     });
+    run["deliveryValidity"] = plan["deliveryValidity"].clone();
+    if plan["verificationV2"].is_object() {
+        run["verificationV2"] = plan["verificationV2"].clone();
+    } else if plan["verificationReport"].is_object() {
+        run["legacyVerification"] = json!(crate::supervisor::gate::verdict(
+            &plan["verificationReport"]
+        ));
+    }
     if state == "unknown" {
         run["failureStage"] = json!("outcome_unknown");
     } else if host_status == "verification_failed" {

@@ -165,7 +165,7 @@ impl SessionSupervisor {
                 "legacy": true,
             }));
         }
-        runs.push(json!({"verifierRunId": id, "status": "running", "startedAt": now_iso()}));
+        runs.push(json!({"verifierRunId": id, "revision":plan["verificationV2"]["revision"],"status": "running", "startedAt": now_iso()}));
         if !plan["runner"].is_object() {
             plan["runner"] = json!({});
         }
@@ -203,16 +203,8 @@ impl SessionSupervisor {
             }
             Self::finish_verifier_run(updated, "interrupted", Some(err.code));
             updated["delegationOrigin"]["independentVerifier"] = json!("failed");
-            updated["verificationReport"] = if err.code == "verifier_timeout" {
-                json!({
-                    "passed": false,
-                    "error": "verifier_timeout",
-                    "summary": "Independent verification timed out before returning a verdict.",
-                    "recommendedNextAction": "reverify_or_confirm_manually",
-                })
-            } else {
-                json!({"passed": false, "error": err.code})
-            };
+            updated["verificationReport"] = json!({"error":err.code});
+            Self::project_verdict(updated);
             return;
         }
 
@@ -336,7 +328,7 @@ impl SessionSupervisor {
             }
             Ok(VerifierOutcome::InvalidReport {
                 error,
-                summary,
+                summary: _,
                 verifier_conversation_id,
             }) => {
                 if !verifier_conversation_id.is_empty() {
@@ -344,22 +336,24 @@ impl SessionSupervisor {
                         json!(verifier_conversation_id);
                 }
                 updated["delegationOrigin"]["independentVerifier"] = json!("failed");
-                updated["verificationReport"] = json!({
-                    "passed": false,
-                    "error": error,
-                    "summary": summary,
-                });
+                updated["verificationReport"] = json!({"error":error});
             }
             Err(err) => {
-                updated["delegationOrigin"]["independentVerifier"] = json!("failed");
-                updated["verificationReport"] = json!({
-                    "passed": false,
-                    "error": err.code,
-                    "summary": err.detail,
-                });
+                updated["verificationReport"] = json!({"error":err.code});
             }
         }
-        let status = if updated["verificationReport"]["passed"] == true {
+        Self::project_verdict(updated);
+        if updated["verificationV2"].is_object()
+            && self
+                .inspect_candidate(updated)
+                .is_none_or(|g| updated["verificationV2"]["revision"] != g.revision)
+        {
+            updated["verificationReport"] = json!({"error":"candidate_changed"});
+            Self::project_verdict(updated);
+        }
+        let status = if updated["delegationOrigin"]["independentVerifier"] == "infra_unavailable" {
+            "infra_unavailable"
+        } else if updated["verificationReport"]["passed"] == true {
             "passed"
         } else {
             "failed"
@@ -367,6 +361,19 @@ impl SessionSupervisor {
         Self::finish_verifier_run(updated, status, None);
     }
 
+    fn project_verdict(p: &mut Value) {
+        let v = gate::verdict(&p["verificationReport"]);
+        if matches!(
+            v,
+            peer_protocol::verification::SemanticVerification::InfraUnavailable { .. }
+        ) {
+            p["delegationOrigin"]["independentVerifier"] = json!("infra_unavailable");
+            p["verificationReport"] = json!({"error":json!(v)["error_code"]});
+        }
+        if p["verificationV2"].is_object() {
+            p["verificationV2"]["semantic_verification"] = json!(v);
+        }
+    }
     pub(super) fn configured_verifier_route(
         &self,
         plan: &Value,
@@ -565,7 +572,7 @@ impl SessionSupervisor {
             }
             let mut current = self.read_plan(plan_id)?;
             if current["delegationOrigin"]["phase"] == "verifying" {
-                return Err(ProjectError::code("verifier_in_progress"));
+                return Ok(json!({"sessionId":session_id,"inProgress":true}));
             }
             if current != plan {
                 return Err(ProjectError::code("session_state_changed"));
@@ -586,6 +593,15 @@ impl SessionSupervisor {
             }
             if cancel.is_cancelled() {
                 return Err(ProjectError::code("CANCELLED"));
+            }
+            let previous = current["verificationV2"]["revision"].clone();
+            if current["delegationOrigin"]["matterId"].is_string() {
+                self.evaluate_deterministic_criteria(&mut current);
+            }
+            if !self.admit_review(&mut current)
+                || (previous.is_string() && previous != current["verificationV2"]["revision"])
+            {
+                return Err(ProjectError::code("candidate_changed"));
             }
             let run_id = Self::record_verifier_run(&mut current);
             guard = self.register_verification(
@@ -713,7 +729,7 @@ impl SessionSupervisor {
             "planId": plan_id,
             "decision": decision,
             "reverified": true,
-            "verificationReport": updated["verificationReport"],
+            "verificationReport": updated["verificationReport"],"verificationV2":updated["verificationV2"],
             "verifierRunCount": updated["runner"]["verifierRuns"].as_array().map(Vec::len),
         }))
     }
@@ -759,8 +775,8 @@ impl SessionSupervisor {
             let refs = self.indexed_evidence_refs_for_plan(plan);
             Self::complete_worker_plan(plan, refs);
             plan["delegationOrigin"]["independentVerifier"] = json!("failed");
-            plan["verificationReport"] =
-                json!({"passed": false, "error": "verifier_host_interrupted"});
+            plan["verificationReport"] = json!({"error": "verifier_host_interrupted"});
+            Self::project_verdict(plan);
         }
         plan["delegationOrigin"]["phase"] = json!("completed");
         if initial {
@@ -881,8 +897,8 @@ mod tests {
             let duplicate = sup
                 .reverify_session(active, None, &model, &cancel, || true)
                 .await
-                .unwrap_err();
-            assert_eq!(duplicate.code, "verifier_in_progress");
+                .unwrap();
+            assert_eq!(duplicate["inProgress"], true);
             let active = sup.read_plan("plan-reverify-fence").unwrap();
             let refs = sup.indexed_evidence_refs_for_plan(&active);
             assert!(!refs.is_empty());
@@ -939,8 +955,11 @@ mod tests {
         );
         let mut active = sup.read_plan("plan-reverify-fence").unwrap();
         if expected_error == "verifier_timeout" {
-            assert_eq!(active["delegationOrigin"]["independentVerifier"], "failed");
-            assert_eq!(active["verificationReport"]["passed"], false);
+            assert_eq!(
+                active["delegationOrigin"]["independentVerifier"],
+                "infra_unavailable"
+            );
+            assert_eq!(active["verificationReport"]["passed"], Value::Null);
             assert_eq!(active["verificationReport"]["error"], "verifier_timeout");
         } else {
             assert_eq!(active["verificationReport"], plan["verificationReport"]);
@@ -960,7 +979,7 @@ mod tests {
         }
         assert_eq!(active["runner"]["verifierRuns"][1]["status"], "interrupted");
         if expected_error == "verifier_timeout" {
-            assert_eq!(active["verificationReport"]["passed"], false);
+            assert_eq!(active["verificationReport"]["passed"], Value::Null);
             assert_eq!(active["verificationReport"]["error"], "verifier_timeout");
         } else {
             assert_eq!(active["verificationReport"], plan["verificationReport"]);
@@ -1279,6 +1298,12 @@ mod tests {
             "successCriteria": [{"id": "file", "kind": "file-exists", "path": "README.md"}],
             "verificationReport": {"passed": true}
         });
+        let mut plan = plan;
+        crate::matter::record_worker_delivery(
+            home.path(),
+            &mut plan,
+            "README.md verified on disk.",
+        );
         sup.save_plan_json(&plan).unwrap();
 
         let initial_run = json!({
@@ -1353,8 +1378,11 @@ mod tests {
         assert_eq!(result.unwrap_err().code, "verifier_timeout");
         let saved = sup.read_plan(plan_id).unwrap();
         assert_eq!(saved["delegationOrigin"]["phase"], "completed");
-        assert_eq!(saved["delegationOrigin"]["independentVerifier"], "failed");
-        assert_eq!(saved["verificationReport"]["passed"], false);
+        assert_eq!(
+            saved["delegationOrigin"]["independentVerifier"],
+            "infra_unavailable"
+        );
+        assert_eq!(saved["verificationReport"]["passed"], Value::Null);
         assert_eq!(saved["verificationReport"]["error"], "verifier_timeout");
         assert_ne!(saved["updatedAt"], initial_updated);
 

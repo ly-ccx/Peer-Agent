@@ -1265,3 +1265,44 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 }
 .matter-candidate-receipt-hint { margin-top: 8px; }
 .matter-criteria-verification-hint { margin: 2px 14px 6px; }
+
+.matter-verification {
+  border-radius: var(--ui-radius-sm);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-top: 1px solid var(--graphite-hairline);
+  color: var(--graphite-base);
+  font-size: 13px;
+}
+.matter-verification span { flex: 1; overflow-wrap: anywhere; }
+.matter-verification strong::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  border-radius: var(--ui-radius-circle);
+  background: currentColor;
+}
+.matter-verification small { display: block; min-height: 18px; margin-left: 16px; font-size: 12px; }
+.matter-verification[data-state="passed"] strong::before { background: var(--state-success); }
+.matter-verification[data-state="rejected"] strong::before { background: var(--state-danger); }
+.matter-verification[data-state="infra_unavailable"] strong::before,
+.matter-verification[data-state="blocked"] strong::before { background: var(--state-warning); }
+.matter-verification[data-state="skipped"] strong::before { background: var(--graphite-muted); }
+.matter-verification .matter-text-button { border-radius: var(--ui-radius-sm); padding: 0 10px; height: 28px; color: var(--graphite-base); white-space: nowrap; }
+.matter-verification:focus { outline: none; }
+.matter-verification[data-keyboard="true"]:focus-visible strong {
+  border-radius: var(--ui-radius-sm);
+  outline: 1px solid var(--graphite-base);
+  outline-offset: 3px;
+}
+.matter-verification .matter-text-button:focus-visible {
+  outline: var(--ui-focus-width) solid var(--graphite-base);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .matter-verification .matter-text-button { transition: none; }
+}

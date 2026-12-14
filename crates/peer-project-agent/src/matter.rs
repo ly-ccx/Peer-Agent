@@ -43,6 +43,7 @@ pub(crate) use projection::matter_run_engine;
 mod pull_requests;
 mod review;
 pub(crate) use review::result_evidence;
+mod contract;
 mod primitives;
 mod thread;
 pub use primitives::LiveDispatch;

@@ -8,7 +8,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const requireDesktop = createRequire(new URL('../apps/desktop/package.json', import.meta.url));
 // Use the same CSS parser as the renderer's Vite build.
 const { parse, list } = createRequire(requireDesktop.resolve('vite/package.json'))('postcss');
-const radiusName = /^--ui-radius-(detail|chip|control(?:-compact)?|row|sheet|panel|modal|inset|message|composer|pill|circle|avatar)$/;
+const radiusName = /^--ui-radius-(sm|detail|chip|control(?:-compact)?|row|sheet|panel|modal|inset|message|composer|pill|circle|avatar)$/;
 const iconGlyph = /^[\s→←↑↓↗↘↙↖▶▼►▾▸◀▲✕×✓✔✖⚠⚙☰★☆◆◇●○+−\-\p{Extended_Pictographic}\p{Emoji_Modifier}\uFE0F\u200D]+$/u;
 const privateGlyph = /[\uE000-\uF8FF]/u;
 

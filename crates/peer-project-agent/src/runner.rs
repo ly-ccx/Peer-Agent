@@ -2180,7 +2180,12 @@ fn commit_natural_reply(
         if delivery["suppressed"] == true || delivery["queuedForDigest"] == true {
             NaturalReplyOutcome::NoReply
         } else {
-            NaturalReplyOutcome::Committed(text)
+            NaturalReplyOutcome::Committed(
+                delivery["committedContent"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or(text),
+            )
         },
     )
 }
@@ -4386,6 +4391,7 @@ impl ProjectAgentRunner {
                 Arc::clone(&self.coordination),
                 Arc::clone(&turn_state),
             )
+            .with_reply_model(model.clone())
             .with_verifier_model(verifier_model.unwrap_or(model).clone())
             .with_memory_epoch(memory_epoch)
             .with_routine_hooks(

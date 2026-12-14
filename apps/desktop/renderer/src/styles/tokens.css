@@ -453,6 +453,7 @@
    *   16 悬浮纸面与分组卡（10 + 6），18 弹层/菜单/输入底座（10 + 8），
    *   20 大型模态框（12 + 8）。胶囊与正圆按几何保留；曲线统一走 superellipse(1.4)。 */
   --ui-radius-detail: 4px;
+  --ui-radius-sm: 6px;
   --ui-radius-chip: 8px;
   --ui-radius-control-compact: 8px;
   --ui-radius-control: 10px;

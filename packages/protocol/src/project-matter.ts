@@ -274,7 +274,23 @@ export type MatterRunFailureReceipt = MatterRunFailure & {
   readonly transition: 'failed' | 'blocked' | 'outcome_unknown';
 };
 
+export type SemanticVerification =
+  | { state: 'passed' }
+  | { state: 'rejected'; failed_criteria: string[]; missing_evidence: string[]; summary: string; risks: string[] }
+  | { state: 'infra_unavailable'; stage: string; error_code: string; retryable: boolean; sanitized_detail: string }
+  | { state: 'skipped'; reason: string };
+export type VerificationV2 = {
+  revision: string;
+  execution_status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
+  delivery_validity: 'valid' | 'incomplete' | 'error_stub_rejected' | 'missing';
+  deterministic_gate: { state: 'passed' | 'pending' } | { state: 'blocked'; codes: string[] };
+  semantic_verification: SemanticVerification | null;
+};
+
 export type MatterRun = MatterRunFailure & {
+  verificationV2?: VerificationV2;
+  deliveryValidity?: string;
+  legacyVerification?: SemanticVerification;
   readonly engine?: string;
   readonly model?: string;
   readonly effort?: string;

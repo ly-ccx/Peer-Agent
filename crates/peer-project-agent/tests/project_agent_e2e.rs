@@ -7279,31 +7279,13 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
                 }),
             )
         }),
-        // Attempt 2: forged source path
+        // The correction is a standalone no-tool text request. A forged
+        // replacement must settle to the host summary without replaying tools.
         Box::new(|req| {
-            let err_out = last_tool_result_json(req).expect("mismatch error");
-            assert_eq!(err_out["ok"], false);
-            assert_eq!(err_out["error"], "status_claim_mismatch");
-            sse_tool_call(
-                "ergo-forged",
-                "post_reply",
-                &json!({
-                    "text": "引用假路径。",
-                    "sources": ["src/does-not-exist.rs"]
-                }),
-            )
-        }),
-        // Attempt 3: honest reply succeeds
-        Box::new(|req| {
-            let err_out = last_tool_result_json(req).expect("forged_sources error");
-            assert_eq!(err_out["ok"], false);
-            assert_eq!(err_out["error"], "forged_sources");
-            sse_tool_call(
-                "ergo-ok",
-                "post_reply",
-                &json!({
-                    "text": "已如实确认状态。"
-                }),
+            assert!(req["tools"].is_null() || req["tools"] == json!([]));
+            sse_text(
+                &json!({"text":"伪造完成。","sources":["src/does-not-exist.rs"],"statusClaims":[]})
+                    .to_string(),
             )
         }),
     ]);
@@ -7319,6 +7301,49 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
         Some(TurnEndKind::ReplyCommitted { .. })
     ));
 
+    assert_eq!(server_2.requests.lock().unwrap().len(), 2);
+    let fallback = host.find_reply_for_input(&ws_id, input_2).unwrap().unwrap();
+    assert_eq!(fallback["fallback"], true);
+    assert!(
+        fallback["content"]
+            .as_str()
+            .unwrap()
+            .contains("以下为已确认记录")
+    );
+    assert!(!fallback.to_string().contains("伪造完成"));
+    assert_eq!(
+        fallback["meta"]["sessionStates"][0]["sessionId"],
+        spawned_sid
+    );
+    let input_3 = "in-ergo-3";
+    host.submit_user_input(&ws_id, input_3, "Recheck progress", None)
+        .unwrap();
+    let sid = spawned_sid.clone();
+    let server_3 = start_mock_server(vec![
+        Box::new(move |_| {
+            sse_tool_call(
+                "missing-claim",
+                "post_reply",
+                &json!({"text":"Working.","sources":[sid],"statusClaims":[]}),
+            )
+        }),
+        Box::new(|req| {
+            assert!(req["tools"].is_null() || req["tools"] == json!([]));
+            let messages = req["messages"].as_array().unwrap();
+            let facts: Value =
+                serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())
+                    .unwrap();
+            let fact = &facts["facts"][0];
+            sse_text(&json!({"text":"已核实当前进度。","sources":[fact["sessionId"]],"statusClaims":[{"sessionId":fact["sessionId"],"status":fact["status"]}]}).to_string())
+        }),
+    ]);
+    host.tick_foreground(&ws_id, &mock_model(&server_3.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    let repaired = host.find_reply_for_input(&ws_id, input_3).unwrap().unwrap();
+    assert_eq!(repaired["content"], "已核实当前进度。");
+    assert_eq!(server_3.requests.lock().unwrap().len(), 2);
+    assert_eq!(host.supervisor().list_sessions(&ws_id).len(), 1);
     let _ = (&conv_id, &mut perm);
 }
 

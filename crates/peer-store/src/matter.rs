@@ -16,6 +16,7 @@ use std::{
 mod artifact;
 mod collaboration;
 mod erasure;
+mod execution;
 pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifact};
 pub use collaboration::{
     MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease, RunLeaseExpiry,
@@ -29,11 +30,12 @@ pub mod event_waits;
 pub mod worktree_fences;
 
 type Migration = Option<(u32, &'static str)>;
-const MIGRATIONS: [Migration; 4] = [
+const MIGRATIONS: [Migration; 5] = [
     Some((5, include_str!("matter/control_ops.sql"))),
     event_waits::MIGRATION,
     worktree_fences::MIGRATION,
     decision_gates::MIGRATION,
+    Some((9, include_str!("matter/execution.sql"))),
 ];
 const fn last_version(slots: &[Migration]) -> i64 {
     let mut i = 0;
@@ -1411,7 +1413,7 @@ mod tests {
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            8
+            SCHEMA_VERSION
         );
         assert_eq!(
             db.pragma_query_value(None, "quick_check", |r| r.get::<_, String>(0))
@@ -1746,6 +1748,58 @@ mod tests {
         .unwrap();
         drop(old);
         (home, store)
+    }
+
+    #[test]
+    fn v8_upgrade_and_single_winner_reservations() {
+        let (_home, store) = seed_legacy(4);
+        let old = Connection::open(&store.path).unwrap();
+        for &(version, sql) in MIGRATIONS
+            .iter()
+            .flatten()
+            .filter(|(version, _)| *version <= 8)
+        {
+            old.execute_batch(sql).unwrap();
+            old.pragma_update(None, "user_version", version).unwrap();
+        }
+        drop(old);
+        store
+            .write("scope", |tx| {
+                assert_eq!(tx.version, 9);
+                assert_eq!(tx.get("kept")?["claim"]["executionEpoch"], 73);
+                assert!(tx.consume_repair("turn")?);
+                assert!(tx.advance_successor("run", "handoff", "prepared", None)?);
+                assert!(!tx.advance_successor("run", "other", "prepared", None)?);
+                Ok::<_, MatterStoreError>(())
+            })
+            .unwrap();
+        store
+            .write("scope", |tx| {
+                assert!(!tx.consume_repair("turn")?);
+                assert!(tx.advance_successor("run", "handoff", "stopping_old", None)?);
+                assert!(tx.advance_successor("run", "handoff", "activated", Some("next"))?);
+                assert!(!tx.advance_successor("run", "handoff", "activated", Some("other"))?);
+                Ok::<_, MatterStoreError>(())
+            })
+            .unwrap();
+        std::thread::scope(|threads| {
+            let attempts = ["53", "54"].map(|op| {
+                threads.spawn({
+                    let db = &store;
+                    move || {
+                        db.write("scope", |tx| tx.reserve_dispatch("anchor", op, "same"))
+                            .unwrap()
+                    }
+                })
+            });
+            assert_eq!(
+                attempts
+                    .into_iter()
+                    .filter_map(|t| t.join().unwrap())
+                    .count(),
+                1
+            );
+        });
     }
 
     #[test]

@@ -66,6 +66,7 @@ pub(crate) use followup::SessionMessageSender;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
 mod external_verifier;
 mod external_worker;
+pub(crate) mod gate;
 mod runtime_identity;
 mod verification;
 mod worker_fence;
@@ -4687,7 +4688,9 @@ impl SessionSupervisor {
                 // verifier; these sessions are delivered on the gate (ADR 137 D1).
                 let verifier_not_required =
                     crate::acceptance::independent_verifier_not_required(&updated);
-                if !verifier_not_required
+                let gate_passed = self.admit_review(&mut updated);
+                if gate_passed
+                    && !verifier_not_required
                     && (verifier_model.is_some()
                         || peer_runtime::model_catalog::has_role_model_config(
                             &self.data_home,
@@ -4735,12 +4738,24 @@ impl SessionSupervisor {
                     if self.read_plan(&plan_id)? != started {
                         return Err(ProjectError::code("session_state_changed"));
                     }
-                } else if verifier_not_required
+                } else if gate_passed
+                    && verifier_not_required
                     && updated["delegationOrigin"]["independentVerifier"] != "failed"
                 {
                     // A failed mechanical check keeps its repair path; nothing else
                     // claims an independent verdict that was never requested.
                     updated["delegationOrigin"]["independentVerifier"] = json!("not_required");
+                    if updated["verificationV2"].is_object()
+                        && updated["delegationOrigin"]["readOnly"] == true
+                    {
+                        updated["verificationV2"]["semantic_verification"] =
+                            json!({"state":"skipped","reason":"read_only_web_evidence"});
+                    }
+                } else if gate_passed && updated["verificationV2"].is_object() {
+                    updated["verificationReport"] = json!({"error":"MODEL_UNAVAILABLE"});
+                    updated["delegationOrigin"]["independentVerifier"] = json!("infra_unavailable");
+                    updated["verificationV2"]["semantic_verification"] =
+                        json!(gate::verdict(&updated["verificationReport"]));
                 }
                 if let Some(evidence) = self.finish_delivery_review(&mut updated, review, &ev_refs)
                 {

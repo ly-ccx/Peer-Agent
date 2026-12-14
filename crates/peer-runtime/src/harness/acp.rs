@@ -1102,6 +1102,9 @@ impl GenericAcpClientDriver {
             }
             self.prompt_rpc_error_code = frame["error"]["code"].as_i64();
             let reply = result(frame)?;
+            if !reply["error"].is_null() {
+                return Err("runtime_invalid_frame");
+            }
             if self.wire_version == 1 {
                 if let Some(usage) = reported_usage(&reply["_meta"]["usage"]) {
                     turn.transcript
@@ -1156,6 +1159,9 @@ impl GenericAcpClientDriver {
                 match update["state"].as_str() {
                     Some("running" | "requires_action") => turn.running = true,
                     Some("idle") if turn.running => {
+                        if turn.terminal.is_some() || !update["error"].is_null() {
+                            return Err("runtime_invalid_frame");
+                        }
                         turn.terminal = Some(
                             update["stopReason"]
                                 .as_str()
