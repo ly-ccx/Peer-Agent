@@ -116,6 +116,8 @@ pub use presentation::{
 };
 mod segments;
 mod store_index;
+#[cfg(feature = "test-fixtures")]
+pub use store_index::reset_for_test as reset_store_index_for_test;
 mod usage_ledger;
 pub use conversation_write::{
     ContextBoundaryCommit, ConversationModelSelection, MessageCommit, NewConversation,
