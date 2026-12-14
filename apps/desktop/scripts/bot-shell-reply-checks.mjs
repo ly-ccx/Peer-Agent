@@ -58,22 +58,23 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
   assert.equal(await quote.evaluate(node => Boolean(node.closest('.bot-reply-body'))), true,
     'reply reference must belong to the reply bubble, rather than a detached short-text card');
   assert.ok((await quote.textContent()).includes('请帮我梳理项目现状'));
-  assert.equal(await quote.locator('svg').count(), 1);
-  assert.equal(await quote.locator('.bot-reply-bar-action svg').count(), 1);
-  assert.equal((await quote.locator('.bot-reply-bar-action').textContent()).trim(), '查看原文');
-  assert.ok(Number.isFinite(Date.parse(await quote.locator('.bot-reply-bar-source time').getAttribute('datetime'))));
+  assert.equal(await quote.locator('svg').count(), 2);
+  assert.equal(await quote.locator('.bot-reply-bar-icon').count(), 1);
+  assert.equal(await quote.locator('.bot-reply-bar-arrow').count(), 1);
   assert.equal(await quote.locator('.bot-reply-bar-label').textContent(), '你');
   await assertQuoteInsideColumn(quote);
-  assert.ok((await quote.getAttribute('aria-label')).startsWith('查看原消息: 你'));
+  const accessible = await quote.getAttribute('aria-label');
+  assert.ok(accessible.startsWith('查看原消息: 你'));
+  assert.match(accessible, /\d{1,2}:\d{2}/);
   assert.ok((await quote.getAttribute('title')).endsWith('原文结束标记'));
   assert.equal(await reply.getByRole('button', { name: /通知方式/ }).count(), 0);
   assert.equal(await reply.locator('.bot-reply-delivery').count(), 0);
   await openReplyDetails(page, reply);
   assert.equal(await page.locator('.bot-reply-details .bot-reply-delivery').textContent(), '通知方式：即时提醒');
   await closeReplyDetails(page);
-  checks.push('loaded quote names its actual author and source time, preserves full text in its accessible name and tooltip, and exposes one SVG locate-original action; delivery stays readonly');
+  checks.push('loaded quote renders a 30px single-line pill naming its author, preserves source time and full text in its accessible name and tooltip, and exposes reply + arrowUpRight SVG cues; delivery stays readonly');
 
-  // Source metadata sits above one excerpt line inside the bubble; the new body remains separate.
+  // Single-line compact quote pill sits above the body inside the bubble; the new body remains separate.
   // Secondary actions stay quiet; restore theme and disclosure after samples.
   const originalTheme = await page.evaluate(() => ({ theme: document.documentElement.dataset.theme, palette: document.documentElement.dataset.palette }));
   const context = reply.locator('.bot-message-actions');
@@ -96,20 +97,21 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
     assert.notEqual(sample.quote.background, 'rgba(0, 0, 0, 0)');
     assert.equal(sample.quote.edge, '0px');
     assert.equal(sample.quote.shadow, 'none');
-    assert.ok(sample.quote.height >= 44 && sample.quote.height <= 76, String(sample.quote.height));
+    assert.ok(sample.quote.height >= 28 && sample.quote.height <= 34, String(sample.quote.height));
     const geometry = await quote.evaluate(node => {
       const quote = node.getBoundingClientRect(), bubble = node.closest('.bot-reply-body').getBoundingClientRect();
       const source = node.querySelector('.bot-reply-bar-label').getBoundingClientRect();
-      const action = node.querySelector('.bot-reply-bar-action').getBoundingClientRect();
       const excerpt = node.querySelector('.bot-reply-bar-excerpt').getBoundingClientRect();
+      const arrow = node.querySelector('.bot-reply-bar-arrow').getBoundingClientRect();
       const text = node.closest('.bot-reply-body').querySelector('.bot-reply-text').getBoundingClientRect();
+      const mid = box => box.top + box.height / 2;
       return { inside: quote.left >= bubble.left && quote.right <= bubble.right && quote.top >= bubble.top,
-        header: action.left > source.right && Math.abs(source.top + source.height / 2 - action.top - action.height / 2) < 2,
-        stacked: excerpt.top >= source.bottom && Math.abs(excerpt.left - source.left) < 1,
+        inline: excerpt.left > source.right && arrow.left > excerpt.right
+          && Math.abs(mid(source) - mid(excerpt)) < 2 && Math.abs(mid(excerpt) - mid(arrow)) < 2,
         aboveBody: quote.bottom < text.top, aligned: Math.abs(quote.left - text.left) < 1 };
     });
     assert.ok(Object.values(geometry).every(Boolean), JSON.stringify(geometry));
-    assert.equal(sample.source.font, '12px'); assert.equal(sample.excerpt.font, '13px');
+    assert.equal(sample.source.font, '12px'); assert.equal(sample.excerpt.font, '12px');
     assert.equal(sample.excerpt.whiteSpace, 'nowrap'); assert.equal(sample.excerpt.textOverflow, 'ellipsis');
     assert.equal(sample.action.background, 'rgba(0, 0, 0, 0)');
     assert.equal(sample.action.shadow, 'none');
@@ -123,7 +125,7 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
     for (const key of ['theme', 'palette']) if (original[key] === undefined) delete document.documentElement.dataset[key]; else document.documentElement.dataset[key] = original[key];
   }, originalTheme);
   assert.notEqual(report.replyStyles[0].excerpt.color, report.replyStyles[1].excerpt.color);
-  checks.push('dark/light references stack source metadata and locate action above one ellipsized excerpt inside the reply bubble, aligned with its text, with no border, shadow or leading vertical edge');
+  checks.push('dark/light references render one inline 30px source pill with ellipsized excerpt inside the reply bubble, aligned with its text, with no border, shadow or leading vertical edge');
 
   await closeReplyDetails(page);
   await checkShortReplyQuote({ page, report, captureDirectory });
@@ -225,7 +227,7 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
   await scrollToBotMessage(page, reply);
   assert.equal(await page.locator('.bot-convo').evaluate(node => node.scrollWidth <= node.clientWidth), true);
   const quoteLayout = await composerQuote.evaluate(node => ({ width: node.clientWidth, overflow: node.scrollWidth, height: node.getBoundingClientRect().height }));
-  assert.ok(quoteLayout.overflow <= quoteLayout.width); assert.ok(quoteLayout.height <= 74);
+  assert.ok(quoteLayout.overflow <= quoteLayout.width); assert.ok(quoteLayout.height >= 32 && quoteLayout.height <= 38, String(quoteLayout.height));
   if (captureDirectory) await page.screenshot({ animations: 'disabled', path: path.join(captureDirectory, 'reply-narrow-quote.png') });
   const cancel = composerQuote.getByRole('button', { name: '取消引用', exact: true });
   await cancel.focus(); await page.keyboard.press('Tab'); await page.keyboard.press('Shift+Tab');
@@ -291,9 +293,10 @@ async function checkShortReplyQuote({ page, report, captureDirectory }) {
       const row = node.getBoundingClientRect(), body = node.closest('.bot-reply-body')?.getBoundingClientRect();
       const source = node.querySelector('.bot-reply-bar-label').getBoundingClientRect();
       const excerpt = node.querySelector('.bot-reply-bar-excerpt').getBoundingClientRect();
+      const mid = box => box.top + box.height / 2;
       return { inside: Boolean(body && row.left >= body.left && row.right <= body.right && row.top >= body.top),
-        stacked: excerpt.top >= source.bottom && Math.abs(excerpt.left - source.left) < 1,
-        compact: row.height <= 76, fits: node.scrollWidth <= node.clientWidth };
+        inline: excerpt.left > source.right && Math.abs(mid(source) - mid(excerpt)) < 2,
+        compact: row.height >= 28 && row.height <= 34, fits: node.scrollWidth <= node.clientWidth };
     });
     assert.ok(Object.values(shape).every(Boolean), JSON.stringify(shape));
     if (captureDirectory) await page.screenshot({ path: path.join(captureDirectory, `quote-reply-${width}-${appearance}.png`), animations: 'disabled' });

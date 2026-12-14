@@ -227,3 +227,13 @@ test('chat header icons share a 16px control and an 18-unit optical box', () => 
   assert.doesNotMatch(toggle[0], /size=\{14\}|[\u2500-\u2BFF\u{1F300}-\u{1FAFF}]/u);
   assert.deepEqual([...workPanel.matchAll(/<PeerIcon name="listPanel" size=\{(\d+)\} \/>/g)].map(match => Number(match[1])), [16, 15]);
 });
+
+test('reply icon is registered with Lucide license metadata and corner-up-left paths', () => {
+  const here = fileURLToPath(new URL('.', import.meta.url));
+  const icons = readFileSync(join(here, 'PeerIcon.tsx'), 'utf8');
+  assert.match(icons, /\|\s*'reply'/);
+  assert.match(
+    icons,
+    /reply:\s*<g data-license=\{lucideLicense\}><path d="M9 14 4 9l5-5" \/><path d="M20 20v-7a4 4 0 0 0-4-4H4" \/><\/g>,/,
+  );
+});

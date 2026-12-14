@@ -626,6 +626,7 @@ export type TranslationKey =
   | 'projectAgent.chat.disposition.queued'
   | 'projectAgent.chat.disposition.outOfScope'
   | 'projectAgent.chat.quote'
+  | 'projectAgent.chat.replyingTo'
   | 'projectAgent.chat.copyContent'
   | 'projectAgent.chat.copied'
   | 'projectAgent.chat.copyFailed'
@@ -3060,6 +3061,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.disposition.queued': '已排队',
     'projectAgent.chat.disposition.outOfScope': '这句话针对的是『{title}』，没有影响其他任务',
     'projectAgent.chat.quote': '引用',
+    'projectAgent.chat.replyingTo': '正在回复',
     'projectAgent.chat.copyContent': '复制内容',
     'projectAgent.chat.copied': '已复制',
     'projectAgent.chat.copyFailed': '复制失败',
@@ -5205,6 +5207,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.disposition.queued': 'Queued',
     'projectAgent.chat.disposition.outOfScope': 'This message was about “{title}” and did not affect the others',
     'projectAgent.chat.quote': 'Quote',
+    'projectAgent.chat.replyingTo': 'Replying to',
     'projectAgent.chat.copyContent': 'Copy',
     'projectAgent.chat.copied': 'Copied',
     'projectAgent.chat.copyFailed': 'Copy failed',
