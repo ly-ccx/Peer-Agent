@@ -12,7 +12,7 @@ import * as links from './inlineMarkdownLinks.ts';
 import * as stabilizer from '../../state/streamingTailStabilizer.ts';
 import * as richMediaPolicy from './richMediaPolicy.ts';
 
-function load(overrides: Record<string, unknown> = {}) {
+function loadModule(overrides: Record<string, unknown> = {}, globals: Record<string, unknown> = {}) {
   const modules: Record<string, unknown> = {
     react: React, 'react/jsx-runtime': jsx,
     '../../../clientApi': { clientApi: {} },
@@ -31,8 +31,18 @@ function load(overrides: Record<string, unknown> = {}) {
   const exports: Record<string, any> = {};
   const source = readFileSync(new URL('./InlineMarkdown.tsx', import.meta.url), 'utf8');
   runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText,
-    { exports, require(id: string) { if (id in modules) return modules[id]; throw Error(id); } });
-  return exports.renderInlineLines as (text: string, key: string) => React.ReactNode[];
+    { exports, ...globals, require(id: string) { if (id in modules) return modules[id]; throw Error(id); } });
+  return {
+    renderInlineLines: exports.renderInlineLines as (text: string, key: string) => React.ReactNode[],
+    parseFilePathToken: exports.parseFilePathToken as (
+      raw: string,
+      options?: { readonly allowSpaces?: boolean },
+    ) => { path: string; line?: number; isAbsolute: boolean } | null,
+  };
+}
+
+function load(overrides: Record<string, unknown> = {}, globals: Record<string, unknown> = {}) {
+  return loadModule(overrides, globals).renderInlineLines;
 }
 
 test('static document preview renders an explicit remote-image action without an eager image request', () => {
@@ -72,7 +82,223 @@ test('local document rendering never probes local paths or loads local thumbnail
     '../../state/localImagePreview': { isLocalImagePath: () => true, loadLocalImageDataUrl() { reads++; return Promise.resolve('data:image/png;base64,AA=='); } },
   });
   const html = renderToStaticMarkup(React.createElement(LocalDocumentRenderingContext.Provider, { value: true },
-    inline('![local](/repo/secret.png) `/repo/private.md`', 'local-path')));
+    inline('![local](/repo/secret.png) `/repo/private.md` [secret](file:///repo/private.md) <file:///repo/private.md>', 'local-path')));
   for (const effect of effects) effect();
   assert.ok(effects.length > 0); assert.equal(reads, 0); assert.doesNotMatch(html, /<img/);
+});
+
+test('local file:// Markdown and angle links decode safely and open via DocumentPreviewContext', () => {
+  const resolved: string[] = [];
+  const opened: string[] = [];
+  const clicks: Array<() => void> = [];
+  const wrapJsx = <T extends (...args: any[]) => any>(fn: T) => ((type: any, props: any, key: any) => {
+    if (type === 'code' && props?.className === 'markdown-file-path' && typeof props.onClick === 'function') {
+      clicks.push(() => props.onClick({ currentTarget: {} }));
+    }
+    return fn(type, props, key);
+  }) as T;
+
+  const inline = load({
+    'react/jsx-runtime': { ...jsx, jsx: wrapJsx(jsx.jsx), jsxs: wrapJsx(jsx.jsxs) },
+  }, {
+    window: { getSelection: () => ({ type: 'Caret' }) },
+  });
+  const source = [
+    '[demo.html](file:///Users/dev/demo.html)',
+    '[a](file:///Users/dev/a%20b.md#L10-L20)',
+    '[win](file:///C:/repo/a.ts#L5)',
+    '[lh](file://localhost/Users/dev/local.md#L7)',
+    '<file:///Users/dev/angle.html>',
+  ].join(' ');
+
+  const html = renderToStaticMarkup(React.createElement(DocumentPreviewContext.Provider, {
+    value: {
+      label: 'Open',
+      resolve: (path: string) => {
+        resolved.push(path);
+        return path;
+      },
+      open: (target: string) => {
+        opened.push(target);
+      },
+    },
+  }, inline(source, 'file-links')));
+
+  assert.deepEqual(resolved, [
+    '/Users/dev/demo.html',
+    '/Users/dev/a b.md',
+    'C:/repo/a.ts',
+    '/Users/dev/local.md',
+    '/Users/dev/angle.html',
+  ]);
+  assert.match(html, /role="link"[^>]*title="Open: \/Users\/dev\/demo\.html"[^>]*>demo\.html<\/code>/);
+  assert.match(html, /role="link"[^>]*title="Open: \/Users\/dev\/a b\.md#L10"[^>]*>a<\/code>/);
+  assert.match(html, /role="link"[^>]*title="Open: C:\/repo\/a\.ts#L5"[^>]*>win<\/code>/);
+  assert.match(html, /role="link"[^>]*title="Open: \/Users\/dev\/local\.md#L7"[^>]*>lh<\/code>/);
+  assert.match(html, /role="link"[^>]*title="Open: \/Users\/dev\/angle\.html"[^>]*>file:\/\/\/Users\/dev\/angle\.html<\/code>/);
+
+  for (const click of clicks) click();
+  assert.deepEqual(opened, [
+    '/Users/dev/demo.html',
+    '/Users/dev/a b.md#L10',
+    'C:/repo/a.ts#L5',
+    '/Users/dev/local.md#L7',
+    '/Users/dev/angle.html',
+  ]);
+});
+
+test('local file:// links probe decoded paths via FilePathCode in chat without DocumentPreviewContext', () => {
+  const probed: string[] = [];
+  const effects: Array<() => unknown> = [];
+  const { renderInlineLines, parseFilePathToken } = loadModule({
+    react: {
+      ...React,
+      useState: (initial: unknown) => [initial === null ? true : initial, () => {}],
+      useEffect: (effect: () => unknown) => effects.push(effect),
+    },
+    '../../../clientApi': {
+      clientApi: {
+        fileExists(absPath: string) {
+          probed.push(absPath);
+          return Promise.resolve({ exists: true, isDir: false });
+        },
+      },
+    },
+  });
+
+  assert.deepEqual({ ...parseFilePathToken('/Users/dev/a b.md#L10-L20') }, {
+    path: '/Users/dev/a b.md',
+    line: 10,
+    isAbsolute: true,
+  });
+  assert.deepEqual({ ...parseFilePathToken('C:/repo/a.ts#L5') }, {
+    path: 'C:/repo/a.ts',
+    line: 5,
+    isAbsolute: true,
+  });
+  assert.equal(parseFilePathToken('file:///Users/dev/demo.html'), null);
+  assert.equal(parseFilePathToken('a / b'), null);
+  assert.equal(parseFilePathToken('javascript:alert(1)'), null);
+
+  const html = renderToStaticMarkup(React.createElement(
+    React.Fragment,
+    null,
+    renderInlineLines(
+      '[a](file:///Users/dev/a%20b.md#L10-L20) [win](file:///C:/repo/a.ts#L5) <file://localhost/Users/dev/demo.html>',
+      'chat-file-links',
+    ),
+  ));
+  for (const effect of effects) effect();
+
+  assert.deepEqual(probed, ['/Users/dev/a b.md', 'C:/repo/a.ts', '/Users/dev/demo.html']);
+  assert.match(html, /class="markdown-file-path"[^>]*title="在 Diff 中打开：\/Users\/dev\/a b\.md"[^>]*>a<\/code>/);
+  assert.match(html, /class="markdown-file-path"[^>]*title="在 Diff 中打开：C:\/repo\/a\.ts"[^>]*>win<\/code>/);
+  assert.match(html, /class="markdown-file-path"[^>]*title="在 Diff 中打开：\/Users\/dev\/demo\.html"[^>]*>file:\/\/localhost\/Users\/dev\/demo\.html<\/code>/);
+});
+
+test('unsafe file:// hosts, malformed percent encoding, and dangerous schemes stay inert', () => {
+  let probes = 0;
+  let resolves = 0;
+  const effects: Array<() => unknown> = [];
+  const inline = load({
+    react: { ...React, useState: (initial: unknown) => [initial, () => {}], useEffect: (effect: () => unknown) => effects.push(effect) },
+    '../../../clientApi': { clientApi: { fileExists() { probes += 1; return Promise.resolve({ exists: true }); } } },
+  });
+
+  const payload = [
+    '[remote](file://evil.example/share/a.txt)',
+    '<file://evil.example/share/a.txt>',
+    '[bad](file:///bad%ZZ)',
+    '<file:///bad%ZZ>',
+    '[xss](javascript:alert(1))',
+    '<javascript:alert(1)>',
+    'vbscript:msgbox(1)',
+    'data:text/html,<script>alert(1)</script>',
+  ].join(' ');
+
+  const chatHtml = renderToStaticMarkup(React.createElement(React.Fragment, null, inline(payload, 'unsafe-chat')));
+  const previewHtml = renderToStaticMarkup(React.createElement(DocumentPreviewContext.Provider, {
+    value: {
+      label: 'Open',
+      resolve: (path: string) => {
+        resolves += 1;
+        return path;
+      },
+      open() {},
+      openUrl() {},
+    },
+  }, inline(payload, 'unsafe-preview')));
+  for (const effect of effects) effect();
+
+  assert.equal(probes, 0);
+  assert.equal(resolves, 0);
+  for (const html of [chatHtml, previewHtml]) {
+    assert.doesNotMatch(html, /<a\b|role="link"|markdown-file-path|href="javascript:|href="file:/);
+  }
+});
+
+test('GFM external autolinks render via MarkdownExternalLink while preserving explicit syntax precedence', () => {
+  const openedUrls: string[] = [];
+  const linkClicks: Array<() => void> = [];
+  const wrapJsx = <T extends (...args: any[]) => any>(fn: T) => ((type: any, props: any, key: any) => {
+    if (type === 'a' && typeof props?.onClick === 'function') {
+      linkClicks.push(() => props.onClick({
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        preventDefault() {},
+      }));
+    }
+    return fn(type, props, key);
+  }) as T;
+
+  const inline = load({
+    'react/jsx-runtime': { ...jsx, jsx: wrapJsx(jsx.jsx), jsxs: wrapJsx(jsx.jsxs) },
+  });
+
+  const source = [
+    '本地预览：http://127.0.0.1:18472/subtask-header-redesign-demo.html。',
+    '括号内（http://127.0.0.1:18472/demo.html）与',
+    '维基 https://en.wikipedia.org/wiki/Foo_(bar)',
+    '和 (https://example.com)',
+    '尖括号 <https://example.com/angle>',
+    '邮箱 <mailto:peer@example.com>',
+    '行内代码 `http://127.0.0.1:18472/a.html`',
+    '显式链接 [预览](http://127.0.0.1:18472/explicit.html)',
+    '同类显式 [https://example.com/self](https://example.com/self)',
+  ].join(' ');
+
+  const html = renderToStaticMarkup(React.createElement(DocumentPreviewContext.Provider, {
+    value: {
+      label: 'Open',
+      open() {},
+      openUrl: (url: string) => {
+        openedUrls.push(url);
+      },
+    },
+  }, inline(source, 'autolinks')));
+
+  assert.match(html, /本地预览：<a href="http:\/\/127\.0\.0\.1:18472\/subtask-header-redesign-demo\.html" target="_blank" rel="noreferrer noopener">http:\/\/127\.0\.0\.1:18472\/subtask-header-redesign-demo\.html<\/a>。/);
+  assert.match(html, /括号内（<a href="http:\/\/127\.0\.0\.1:18472\/demo\.html" target="_blank" rel="noreferrer noopener">http:\/\/127\.0\.0\.1:18472\/demo\.html<\/a>）与/);
+  assert.match(html, /<a href="https:\/\/en\.wikipedia\.org\/wiki\/Foo_\(bar\)" target="_blank" rel="noreferrer noopener">https:\/\/en\.wikipedia\.org\/wiki\/Foo_\(bar\)<\/a>/);
+  assert.match(html, /\(<a href="https:\/\/example\.com" target="_blank" rel="noreferrer noopener">https:\/\/example\.com<\/a>\)/);
+  assert.match(html, /尖括号 <a href="https:\/\/example\.com\/angle" target="_blank" rel="noreferrer noopener">https:\/\/example\.com\/angle<\/a>/);
+  assert.match(html, /邮箱 <a href="mailto:peer@example\.com" target="_blank" rel="noreferrer noopener">mailto:peer@example\.com<\/a>/);
+  assert.match(html, /行内代码 <code>http:\/\/127\.0\.0\.1:18472\/a\.html<\/code>/);
+  assert.match(html, /显式链接 <a href="http:\/\/127\.0\.0\.1:18472\/explicit\.html" target="_blank" rel="noreferrer noopener">预览<\/a>/);
+  assert.match(html, /同类显式 <a href="https:\/\/example\.com\/self" target="_blank" rel="noreferrer noopener">https:\/\/example\.com\/self<\/a>/);
+  assert.doesNotMatch(html, /<a\b[^>]*><a\b/);
+
+  for (const click of linkClicks) click();
+  assert.deepEqual(openedUrls, [
+    'http://127.0.0.1:18472/subtask-header-redesign-demo.html',
+    'http://127.0.0.1:18472/demo.html',
+    'https://en.wikipedia.org/wiki/Foo_(bar)',
+    'https://example.com',
+    'https://example.com/angle',
+    'http://127.0.0.1:18472/explicit.html',
+    'https://example.com/self',
+  ]);
 });

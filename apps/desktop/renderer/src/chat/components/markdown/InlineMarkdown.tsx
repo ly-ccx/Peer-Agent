@@ -6,7 +6,13 @@ import {
   isLocalImagePath,
   loadLocalImageDataUrl,
 } from '../../state/localImagePreview';
-import { findMarkdownImage, findMarkdownLink, safeExternalHref } from './inlineMarkdownLinks';
+import {
+  findMarkdownAutolink,
+  findMarkdownImage,
+  findMarkdownLink,
+  parseLocalFileHref,
+  safeExternalHref,
+} from './inlineMarkdownLinks';
 import { STREAMING_LINK_PREFIX } from '../../state/streamingTailStabilizer.ts';
 import { DocumentPreviewContext, LocalDocumentRenderingContext } from './DocumentPreviewContext';
 import { documentReferenceLocation, documentReferencePath, documentReferencesInText, isGitReferenceContext } from './documentReference';
@@ -49,21 +55,25 @@ function findFontToken(text: string, start: number) {
 }
 
 /**
- * 解析 inline code 文本是否像一个文件路径（含可选 :行号 / :行:列 后缀）。
+ * 解析 inline code 或显式本地链接文本是否像一个文件路径（含可选 :行号 / :行:列 / #L行号 后缀）。
  * 仅在确有路径特征时返回，普通 inline code（如 useState、--flag）返回 null。
  */
 export function parseFilePathToken(
   raw: string,
+  options?: { readonly allowSpaces?: boolean },
 ): { path: string; line?: number; isAbsolute: boolean } | null {
   const text = raw.trim();
-  if (!text || /\s/.test(text)) return null;
-  // 排除 URL（http://、file://、scheme://）
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return null;
+  if (!text || text.startsWith('-') || /[\u0000-\u001f\u007f<>|;&`$]/.test(text)) return null;
+  // 排除 URL / 非盘符协议（http://、file://、javascript:、mailto: 等）
+  if (/^[a-z][a-z0-9+.-]*:/i.test(text) && !/^[A-Za-z]:[\\/]/.test(text)) return null;
+  if (/^(?:git|pnpm|npm|yarn|bun|node|python\d*|cd|cat|rg|ls|bash|sh|zsh|curl)\s/i.test(text)) return null;
 
-  // 剥离尾部 :行号 或 :行:列
-  const lineMatch = text.match(/^(.+?):(\d+)(?::\d+)?$/);
-  const pathPart = lineMatch ? lineMatch[1] : text;
-  const line = lineMatch ? Number(lineMatch[2]) : undefined;
+  // 剥离尾部 #L行号(-L行号) 或 :行号 / :行:列
+  const hashLineMatch = text.match(/^(.+?)#L(\d+)(?:-L\d+)?$/);
+  const lineMatch = hashLineMatch ?? text.match(/^(.+?):(\d+)(?::\d+)?$/);
+  const pathPart = lineMatch ? lineMatch[1]! : text;
+  const parsedLine = lineMatch ? Number(lineMatch[2]) : undefined;
+  const line = parsedLine && Number.isSafeInteger(parsedLine) && parsedLine <= 1_000_000 ? parsedLine : undefined;
 
   const isWindowsAbs = /^[A-Za-z]:[\\/]/.test(pathPart);
   const isPosixAbs = pathPart.startsWith('/');
@@ -79,9 +89,17 @@ export function parseFilePathToken(
     !isAbsolute && (hasExplicitRelPrefix || looksLikeBareRelPath);
 
   if (!isAbsolute && !isRelative) return null;
+  if (pathPart === '/' || /^[A-Za-z]:[\\/]?$/.test(pathPart)) return null;
 
-  // 允许的路径字符集（不含空格），避免把任意带斜杠文本当路径
-  if (!/^[A-Za-z0-9._~@%+\-/\\:]+$/.test(pathPart)) return null;
+  // 空白字符仅允许普通空格，且默认仅在绝对路径、显式 ./ ../ 路径或显式链接目标中放行，
+  // 避免把普通带斜杠的 inline code（如 `a / b`）当成文件路径去探盘。
+  if (/[\t\r\n]/.test(pathPart)) return null;
+  if (pathPart.includes(' ')) {
+    if (!options?.allowSpaces && !isAbsolute && !hasExplicitRelPrefix) return null;
+    if (!options?.allowSpaces && /\s\/\s/.test(pathPart)) return null;
+  }
+  if (!options?.allowSpaces && /["'*?]/.test(pathPart)) return null;
+
   // 至少要有一个路径分隔符
   if (!pathPart.includes('/') && !pathPart.includes('\\')) return null;
 
@@ -106,14 +124,14 @@ function resolveAbsolutePath(
   return `${root}/${rel}`;
 }
 
-function FilePathCode({ raw, alt, children }: { raw: string; alt?: string; children?: ReactNode }) {
+function FilePathCode({ raw, alt, allowSpaces, children }: { raw: string; alt?: string; allowSpaces?: boolean; children?: ReactNode }) {
   const preview = useContext(DocumentPreviewContext);
   const localDocument = useContext(LocalDocumentRenderingContext);
   const candidate = preview ? documentReferencePath(raw) : null;
   const reference = candidate && preview?.resolve ? preview.resolve(candidate) : candidate;
   const workspacePath = useContext(WorkspacePathContext);
   const files = useWorkbenchFileActions();
-  const parsed = parseFilePathToken(raw);
+  const parsed = parseFilePathToken(raw, allowSpaces ? { allowSpaces: true } : undefined);
   const absPath = parsed ? resolveAbsolutePath(parsed, workspacePath) : null;
   // 透传原始相对路径：当 absPath 在当前 workspace 解析不到时，
   // 主进程可用它跨已知 workspace 回退查找（跨仓库引用场景）。
@@ -279,8 +297,14 @@ function MarkdownExternalLink({ href, children }: { readonly href: string; reado
 
 function MarkdownFileLink({ destination, children }: { readonly destination: string; readonly children: ReactNode }) {
   const preview = useContext(DocumentPreviewContext);
-  return (preview ? documentReferencePath(destination) : parseFilePathToken(destination))
-    ? <FilePathCode raw={destination}>{children}</FilePathCode> : <span>{children}</span>;
+  const localFileTarget = parseLocalFileHref(destination);
+  const target = localFileTarget ?? destination;
+  const valid = preview
+    ? Boolean(documentReferencePath(target))
+    : Boolean(parseFilePathToken(target, { allowSpaces: true }));
+  return valid
+    ? <FilePathCode raw={target} allowSpaces>{children}</FilePathCode>
+    : <span>{children}</span>;
 }
 
 function DocumentReferenceText({ text }: { readonly text: string }) {
@@ -350,6 +374,7 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
     const imageToken = findMarkdownImage(text, cursor);
     const linkToken = findMarkdownLink(text, cursor);
     const mathToken = findInlineMath(text, cursor);
+    const autolinkToken = autoDocuments ? findMarkdownAutolink(text, cursor) : null;
     const candidates = [
       ...(imageToken ? [{ type: 'image' as const, ...imageToken }] : []),
       ...(linkToken ? [{ type: 'link' as const, ...linkToken }] : []),
@@ -358,6 +383,7 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
       { type: 'strong' as const, start: text.indexOf('**', cursor), marker: '**' },
       { type: 'em' as const, start: findSingleStar(text, cursor), marker: '*' },
       ...(fontToken ? [{ type: 'font' as const, ...fontToken }] : []),
+      ...(autolinkToken ? [{ type: 'autolink' as const, ...autolinkToken }] : []),
     ].filter((candidate) => candidate.start >= 0);
     candidates.sort((a, b) => a.start - b.start);
     const next = candidates[0];
@@ -379,18 +405,39 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
       const key = `${keyPrefix}-inline-${tokenIndex}`;
       const alt = next.alt.trim() || next.destination;
       const externalHref = safeExternalHref(next.destination);
+      const localFileTarget = externalHref ? null : parseLocalFileHref(next.destination);
+      const localDestination = localFileTarget ?? next.destination;
       if (externalHref) {
         nodes.push(
           <RemoteMarkdownImage key={key} url={externalHref} alt={alt} />,
         );
-      } else if (parseFilePathToken(next.destination) || isLocalImagePath(next.destination)) {
+      } else if (localFileTarget || parseFilePathToken(localDestination) || isLocalImagePath(localDestination)) {
         nodes.push(
-          <FilePathCode key={key} raw={next.destination} alt={alt}>
+          <FilePathCode key={key} raw={localDestination} alt={alt} allowSpaces={Boolean(localFileTarget)}>
             {alt}
           </FilePathCode>,
         );
       } else {
         nodes.push(<span key={key}>{alt}</span>);
+      }
+      tokenIndex += 1;
+      cursor = next.end;
+      continue;
+    }
+    if (next.type === 'autolink') {
+      const key = `${keyPrefix}-inline-${tokenIndex}`;
+      if (next.kind === 'external') {
+        nodes.push(
+          <MarkdownExternalLink key={key} href={next.href}>
+            {next.text}
+          </MarkdownExternalLink>,
+        );
+      } else {
+        nodes.push(
+          <MarkdownFileLink key={key} destination={next.destination}>
+            {next.text}
+          </MarkdownFileLink>,
+        );
       }
       tokenIndex += 1;
       cursor = next.end;

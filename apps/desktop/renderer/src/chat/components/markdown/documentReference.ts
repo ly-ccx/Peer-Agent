@@ -1,4 +1,5 @@
 import { detectFileKind } from '../../../workbench/file-preview/fileTypes.ts';
+import { findMarkdownAutolink } from './inlineMarkdownLinks.ts';
 
 const FILE_NAME = /^(?:readme|licen[cs]e|copying|notice|changelog|dockerfile|containerfile|makefile|gnumakefile|justfile|procfile|gemfile|rakefile|\.gitignore|\.gitattributes|\.gitmodules|\.editorconfig|\.npmrc|\.nvmrc|\.prettierrc|\.eslintrc|\.env(?:\.[\w-]+)*)$/i;
 
@@ -35,16 +36,29 @@ export function isGitReferenceContext(prefix: string): boolean {
 /** Keep literal text and selection offsets intact while recognizing unformatted paths. */
 export function documentReferencesInText(text: string): readonly { readonly text: string; readonly path?: string }[] {
   const parts: { text: string; path?: string }[] = [];
+  const autolinkRanges: Array<{ start: number; end: number }> = [];
+  let scan = 0;
+  while (scan < text.length) {
+    const link = findMarkdownAutolink(text, scan);
+    if (!link) break;
+    autolinkRanges.push({ start: link.start, end: link.end });
+    scan = link.end;
+  }
+  const overlapsAutolink = (start: number, end: number) =>
+    autolinkRanges.some((range) => start < range.end && end > range.start);
+
   const tokens = /(?:^|[\s（(：])([^\s<>()[\]{}，。！？；："'`]+)/gu;
   let cursor = 0;
   for (const match of text.matchAll(tokens)) {
     const token = match[1]!.replace(/[.,;!?]+$/, '');
-    const candidate = documentReferencePath(token);
     const start = match.index! + match[0].length - match[1]!.length;
+    const end = start + token.length;
+    if (overlapsAutolink(start, end)) continue;
+    const candidate = documentReferencePath(token);
     if (!candidate || isGitReferenceContext(text.slice(0, start))) continue;
     if (start > cursor) parts.push({ text: text.slice(cursor, start) });
     parts.push({ text: token, path: candidate });
-    cursor = start + token.length;
+    cursor = end;
   }
   if (cursor < text.length) parts.push({ text: text.slice(cursor) });
   return parts.length ? parts : [{ text }];

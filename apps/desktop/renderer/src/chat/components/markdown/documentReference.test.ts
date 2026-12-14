@@ -53,3 +53,12 @@ test('bare paths preserve original text without turning URLs, versions and code 
   assert.equal(parts.map(part => part.text).join(''), text);
   assert.deepEqual(parts.flatMap(part => part.path ? [part.path] : []), ['Peer-Knowledge/knowledge/ADR.md', 'README.md']);
 });
+
+test('bare path scanner skips bare http(s):// URLs with parens and angle-bracket file links without conflict', () => {
+  const text = '见 http://127.0.0.1:18472/subtask-header-redesign-demo.html 与 https://en.wikipedia.org/wiki/Foo_(bar.html) 及 <file:///Users/dev/demo.html>，另见 docs/guide.md';
+  const parts = documentReferencesInText(text);
+  assert.equal(parts.map(part => part.text).join(''), text);
+  assert.deepEqual(parts.flatMap(part => part.path ? [part.path] : []), ['docs/guide.md']);
+  assert.deepEqual(documentReferenceLocation('/Users/dev/a b.md#L10-L20'), { path: '/Users/dev/a b.md', line: 10 });
+  assert.deepEqual(documentReferenceLocation('C:/repo/a.ts#L5'), { path: 'C:/repo/a.ts', line: 5 });
+});
