@@ -265,7 +265,9 @@
   text-align: start;
 }
 .bot-work-panel-row, .bot-work-panel-link { cursor: pointer; transition: background-color var(--za-motion-fast) ease; }
-.bot-work-panel-row-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-work-panel-row-title { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; }
+.bot-work-panel-row-title > .runtime-brand-icon, .bot-work-panel-row-title > svg { flex: none; }
+.bot-work-panel-row-title-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bot-work-panel-section[data-group="closed"] .bot-work-panel-row-title { color: var(--graphite-soft); }
 .bot-work-panel-row > svg, .bot-work-panel-link > svg { flex: none; color: var(--graphite-soft); }
 .bot-work-panel-row[data-status="delivered"] > svg { color: var(--state-success); }

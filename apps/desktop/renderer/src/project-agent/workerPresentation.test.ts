@@ -285,7 +285,7 @@ test('compact work rows use status icons while agent activity retains the Peer e
   }));
   assert.match(taskMarkup, /data-status="running"/);
   assert.match(taskMarkup, /viewBox="0 0 16 16"/);
-  assert.match(taskMarkup, /class="bot-work-panel-row-title">调研主流 Agent 的 ACP 支持<\/span>/);
+  assert.match(taskMarkup, /class="bot-work-panel-row-title"><span class="bot-work-panel-row-title-text">调研主流 Agent 的 ACP 支持<\/span><\/span>/);
   assert.match(taskMarkup, /<time dateTime="2026-11-26T01:00:00Z" title="[^"]+">5m<\/time>/);
   assert.doesNotMatch(taskMarkup, /data-executor-kind/);
 

@@ -14,6 +14,7 @@ import { canQuickCancelMatter } from '../matter/collaboration.ts';
 import * as botWorkPanelState from '../state/botWorkPanelState.ts';
 import * as drawerState from '../state/drawerState.ts';
 import * as matterDisplayState from '../state/matterDisplayState.ts';
+import * as runtimeBrandCatalog from '../runtimeBrandCatalog.ts';
 import type { WorkPanelRow } from '../state/botWorkPanelState';
 
 const requireDesktop = createRequire(new URL('../../../../package.json', import.meta.url));
@@ -42,6 +43,29 @@ const icons = {
 const compiledRow = ts.transpileModule(readFileSync(new URL('./BotWorkSessionRow.tsx', import.meta.url), 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
+
+const compiledExecutorIcon = ts.transpileModule(readFileSync(new URL('../ExecutorIcon.tsx', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+}).outputText;
+
+const executorIcon = (() => {
+  let idSeq = 0;
+  const exports = {} as typeof import('../ExecutorIcon');
+  const modules: Record<string, unknown> = {
+    react: { useId: () => `test-exec-${++idSeq}` },
+    'react/jsx-runtime': jsxRuntime,
+    './runtimeBrandCatalog': runtimeBrandCatalog,
+    './styles/runtime-brand-icon.css': {},
+  };
+  runInNewContext(compiledExecutorIcon, {
+    exports,
+    require(id: string) {
+      assert.ok(Object.hasOwn(modules, id), `Unexpected import ${id}`);
+      return modules[id];
+    },
+  });
+  return exports;
+})();
 
 function collectElements(node: ReactNode): ElementNode[] {
   if (Array.isArray(node)) return node.flatMap(collectElements);
@@ -79,7 +103,7 @@ function mountRow(props: {
       },
     },
     'react/jsx-runtime': jsxRuntime,
-    '../ExecutorIcon': { FrozenExecutorBadge: () => null },
+    '../ExecutorIcon': executorIcon,
     '../../ui/icons': icons,
     '../state/drawerState': drawerState,
     '../state/matterDisplayState': matterDisplayState,
@@ -469,4 +493,178 @@ test('bot-work-panel.css defines Frost active dot pulse/ripple, review_failed da
     && rule.decls.get('background') === 'ButtonText',
   );
   assert.ok(forcedDot, 'Expected forced-colors styling for .bot-work-status-dot');
+});
+
+function makeSessionRow(options: {
+  sessionId: string;
+  title: string;
+  lane: 'needsYou' | 'doing' | 'closed';
+  status: 'attention' | 'running' | 'delivered';
+  runtimeIdentity?: { runRuntimeKind: string; manifestId?: string };
+}): WorkPanelRow {
+  const session = drawerState.readDrawerSession({
+    sessionId: options.sessionId,
+    title: options.title,
+    status: options.status === 'attention' ? 'waiting_user' : options.status === 'running' ? 'running' : 'accepted',
+    runtimeIdentity: options.runtimeIdentity,
+    followUp: options.lane === 'needsYou'
+      ? { owner: 'user', inCurrentList: true, reason: 'awaiting_human_gate' }
+      : options.lane === 'doing'
+        ? { owner: 'bot', inCurrentList: true, reason: 'live_execution' }
+        : { owner: 'none', inCurrentList: false, reason: 'settled' },
+  })!;
+  return {
+    id: `task:${session.sessionId}`,
+    sessionId: session.sessionId,
+    lane: options.lane,
+    status: options.status,
+    title: options.title,
+    timestamp: '2026-12-12T00:31:00.000Z',
+    target: { kind: 'task', id: session.sessionId },
+    session,
+  };
+}
+
+function extractTitleInnerHtml(html: string): string {
+  const match = html.match(/<span class="bot-work-panel-row-title">([\s\S]*?)<\/span>(?=<span class="(?:bot-work-matter-status|bot-work-panel-pending|bot-work-panel-row-dot)"|<time\b|<\/button>)/);
+  assert.ok(match, `Missing .bot-work-panel-row-title in markup: ${html}`);
+  return match[1]!;
+}
+
+test('bot-work-panel.css aligns row title engine icon and truncated title text on a single horizontal flex line', () => {
+  const rules = readCssRules();
+
+  const rowTitle = findRule(rules, '.bot-work-panel-row-title');
+  assert.equal(rowTitle.decls.get('display'), 'flex');
+  assert.equal(rowTitle.decls.get('align-items'), 'center');
+  assert.equal(rowTitle.decls.get('gap'), '5px');
+  assert.equal(rowTitle.decls.get('flex'), '1');
+  assert.equal(rowTitle.decls.get('min-width'), '0');
+  assert.equal(rowTitle.decls.get('flex-direction'), undefined, '.bot-work-panel-row-title must stay a horizontal flex row');
+  assert.equal(rowTitle.decls.get('overflow'), undefined, 'overflow must live on .bot-work-panel-row-title-text');
+  assert.equal(rowTitle.decls.get('text-overflow'), undefined, 'text-overflow must live on .bot-work-panel-row-title-text');
+  assert.equal(rowTitle.decls.get('white-space'), undefined, 'white-space must live on .bot-work-panel-row-title-text');
+
+  // Both official brand icons (.runtime-brand-icon) and unregistered ACP cube icons (> svg) keep flex: none.
+  const iconRule = findRule(rules, '.bot-work-panel-row-title > .runtime-brand-icon, .bot-work-panel-row-title > svg');
+  assert.equal(iconRule.decls.get('flex'), 'none');
+
+  // Dedicated child span owns single-line ellipsis truncation so display: block on svg.runtime-brand-icon never wraps title text.
+  const titleText = findRule(rules, '.bot-work-panel-row-title-text');
+  assert.equal(titleText.decls.get('flex'), '1');
+  assert.equal(titleText.decls.get('min-width'), '0');
+  assert.equal(titleText.decls.get('overflow'), 'hidden');
+  assert.equal(titleText.decls.get('text-overflow'), 'ellipsis');
+  assert.equal(titleText.decls.get('white-space'), 'nowrap');
+});
+
+test('BotWorkSessionRow renders engine badge and title-text as direct flex siblings across external ACP, official CLI, cube, and peer rows', () => {
+  const cases = [
+    {
+      label: 'antigravity-acp needsYou row',
+      row: makeSessionRow({
+        sessionId: 'ag-needs-you',
+        title: 'Antigravity 待你确认的长标题任务验证单行省略',
+        lane: 'needsYou',
+        status: 'attention',
+        runtimeIdentity: { runRuntimeKind: 'acp', manifestId: 'antigravity-acp' },
+      }),
+      expectedKind: 'antigravity-acp',
+      expectedBrand: 'antigravity-acp',
+      officialBrandIcon: true,
+    },
+    {
+      label: 'codex needsYou row',
+      row: makeSessionRow({
+        sessionId: 'codex-needs-you',
+        title: 'Codex 待处理变更确认',
+        lane: 'needsYou',
+        status: 'attention',
+        runtimeIdentity: { runRuntimeKind: 'codex' },
+      }),
+      expectedKind: 'codex',
+      expectedBrand: 'codex-acp',
+      officialBrandIcon: true,
+    },
+    {
+      label: 'claude_code doing row',
+      row: makeSessionRow({
+        sessionId: 'claude-doing',
+        title: 'Claude Code 正在执行回归测试',
+        lane: 'doing',
+        status: 'running',
+        runtimeIdentity: { runRuntimeKind: 'claude_code' },
+      }),
+      expectedKind: 'claude-code',
+      expectedBrand: 'claude-acp',
+      officialBrandIcon: true,
+    },
+    {
+      label: 'custom ACP cube closed row',
+      row: makeSessionRow({
+        sessionId: 'custom-acp-closed',
+        title: '自定义 ACP 引擎历史任务',
+        lane: 'closed',
+        status: 'delivered',
+        runtimeIdentity: { runRuntimeKind: 'acp', manifestId: 'custom-acp' },
+      }),
+      expectedKind: 'acp',
+      expectedBrand: 'cube',
+      officialBrandIcon: false,
+    },
+    {
+      label: 'peer native needsYou row',
+      row: makeSessionRow({
+        sessionId: 'peer-native',
+        title: 'Peer 原生任务待确认',
+        lane: 'needsYou',
+        status: 'attention',
+        runtimeIdentity: { runRuntimeKind: 'peer' },
+      }),
+      expectedKind: null,
+      expectedBrand: null,
+      officialBrandIcon: false,
+    },
+    {
+      label: 'peer omitted runtimeIdentity doing row',
+      row: makeSessionRow({
+        sessionId: 'peer-omitted',
+        title: 'Peer 未指定 runtimeIdentity 运行中',
+        lane: 'doing',
+        status: 'running',
+      }),
+      expectedKind: null,
+      expectedBrand: null,
+      officialBrandIcon: false,
+    },
+  ] as const;
+
+  for (const item of cases) {
+    const html = renderToStaticMarkup(mountRow({ row: item.row }).render().tree);
+    const titleInner = extractTitleInnerHtml(html);
+
+    if (item.expectedBrand) {
+      const iconPattern = item.officialBrandIcon
+        ? new RegExp(
+            `^<svg\\b[^>]*class="runtime-brand-icon"[^>]*data-executor-kind="${item.expectedKind}"[^>]*data-runtime-brand="${item.expectedBrand}"[^>]*>[\\s\\S]*</svg><span class="bot-work-panel-row-title-text">${item.row.title}</span>$`,
+          )
+        : new RegExp(
+            `^<svg\\b[^>]*data-executor-kind="${item.expectedKind}"[^>]*data-runtime-brand="${item.expectedBrand}"[^>]*>[\\s\\S]*</svg><span class="bot-work-panel-row-title-text">${item.row.title}</span>$`,
+          );
+      assert.match(titleInner, iconPattern, `${item.label} should place badge svg and .bot-work-panel-row-title-text as direct siblings`);
+      if (!item.officialBrandIcon) {
+        assert.doesNotMatch(titleInner, /runtime-brand-icon/, `${item.label} cube svg must not carry official .runtime-brand-icon class`);
+      }
+    } else {
+      assert.equal(
+        titleInner,
+        `<span class="bot-work-panel-row-title-text">${item.row.title}</span>`,
+        `${item.label} should render only .bot-work-panel-row-title-text with no engine badge`,
+      );
+    }
+
+    if (item.row.status === 'attention') {
+      assert.match(html, /class="bot-work-panel-pending"/, `${item.label} should retain attention status pill`);
+    }
+  }
 });
