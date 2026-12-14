@@ -18,7 +18,7 @@ import { botModelPolicyKey } from '../state/botModelState';
 import type { BotModelsControlState } from '../state/useBotModels';
 import { UnifiedRuntimeModelCapsule } from './UnifiedRuntimeModelCapsule';
 import { capsuleEngineListed, engineMcpHint } from './globalPeerEngines';
-import { externalEffortLevels, type CapsuleCommit, type CapsuleEngineChoice, type CapsuleModelChoice, type CapsuleModelGroup } from './unifiedRuntimeCapsuleModel';
+import { externalEffortLevels, runtimeLabel, type CapsuleCommit, type CapsuleEngineChoice, type CapsuleModelChoice, type CapsuleModelGroup } from './unifiedRuntimeCapsuleModel';
 
 const ROLE = 'project_agent';
 
@@ -29,10 +29,9 @@ function runtimeModelEfforts(entry: RuntimeDirectoryEntry | undefined, modelId: 
 }
 
 function runtimeModels(entry: RuntimeDirectoryEntry | undefined, zh: boolean): CapsuleModelChoice[] {
-  const labels = new Map((entry?.probe?.routingModels ?? []).map(model => [model.id, model.label]));
   return [
     { id: ':runtime-default', label: zh ? '引擎默认模型' : 'Engine default model', defaultModel: true },
-    ...(entry?.probe?.capabilities?.models ?? []).map(model => ({ id: model, label: labels.get(model) || model })),
+    ...(entry?.probe?.capabilities?.models ?? []).map(model => ({ id: model, label: runtimeLabel(model, entry?.probe?.routingModels) })),
   ];
 }
 
@@ -214,7 +213,7 @@ export function ComposerRuntimeCapsule({
     currentEngineId={currentId}
     modelGroups={modelGroups}
     selectedModelId={isPeer ? selectedPeerId : binding?.model ?? ':runtime-default'}
-    modelLabel={isPeer ? peerLabel : binding?.model ?? (zh ? '引擎默认模型' : 'Engine default model')}
+    modelLabel={isPeer ? peerLabel : binding?.model ? runtimeLabel(binding.model, row?.probe?.routingModels) : (zh ? '引擎默认模型' : 'Engine default model')}
     externalDefault={externalDefault}
     engineName={engineName}
     kind={current?.kind ?? executorKindFromRuntime(binding?.kind, binding?.acpProductId)}

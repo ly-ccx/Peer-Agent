@@ -1014,6 +1014,11 @@ pub(crate) fn build_silent_bridge_prompt(
     peer_runtime::context_handoff::build_context_handoff(draft_pack)
         .ok()
         .map(|pack| {
+            #[cfg(test)]
+            assert!(
+                serde_json::to_vec(&pack).unwrap().len()
+                    <= peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES
+            );
             let mut bridge = format_silent_context_bridge(&pack);
             if !user_text.is_empty() {
                 bridge.push_str("\n\n");
@@ -1164,7 +1169,19 @@ mod tests {
             .expect("fallback silent context bridge should be built when resuming");
         assert!(fallback.contains("[Previous conversation context"));
         assert!(fallback.contains("[/Previous conversation context]"));
-        assert!(fallback.contains(&input.text));
+        assert_eq!(fallback.matches(&input.text).count(), 1);
+        assert!(fallback.len() - input.text.len() <= 8192);
+        let other = prepare_external_direct_turn(
+            &store,
+            ws.path(),
+            conv,
+            &input,
+            "claude_code",
+            |_| false,
+            ExternalResumeMode::DispatchSession,
+        )
+        .unwrap();
+        assert!(other.resume_session_id.is_none());
         assert!(
             !fallback.contains("sk-proj-secret1234567890abcdef1234567890"),
             "fallback bridge must not leak API secrets: {fallback}"

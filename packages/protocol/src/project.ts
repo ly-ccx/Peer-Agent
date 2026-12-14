@@ -404,7 +404,18 @@ export interface BotRowState {
   readonly agentStatus?: 'idle' | 'thinking' | 'waiting_provider' | 'error';
 }
 
+export const BOT_TIMEOUT_METHODS = ['initialize', 'session/load', 'session/resume', 'session/new', 'session/set_model',
+  'session/set_config_option', 'session/close', 'session/prompt'] as const;
+
+export interface BotProtocolTimeout {
+  readonly method: typeof BOT_TIMEOUT_METHODS[number];
+  readonly phase: 'write' | 'response';
+  readonly elapsedMs: number;
+  readonly budgetMs: number;
+}
+
 export type BotPreviewCard =
+  | { readonly kind: 'agent_unavailable'; readonly errorCode: string; readonly timeout?: BotProtocolTimeout; readonly restoreTimeout?: BotProtocolTimeout }
   | ({ readonly kind: 'matter_run_failure' } & Pick<MatterRunFailureReceipt, 'number' | 'title' | 'transition'> & Pick<MatterRunFailure, 'failureStage'>)
   | { readonly kind: 'matter_delivery' };
 
