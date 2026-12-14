@@ -330,7 +330,6 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
             isZh={isZh}
             i18n={i18n}
             onOrigin={onOrigin}
-            onEvidence={onEvidence}
             criteriaDefaultOpen
             action={botReview ? <span className="matter-ledger-review-actions">
               {awaitingConfirmation ? <button type="button" className="matter-ledger-cancel" disabled={busy}
@@ -532,11 +531,10 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   </main>;
 }
 
-function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, createdAt, action, criteriaDefaultOpen, notice, afterCriteria }: {
+function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, action, criteriaDefaultOpen, notice, afterCriteria }: {
   matter: Matter; runs: readonly MatterRun[]; botName: string; isZh: boolean; i18n: I18nRuntime; createdAt?: string; action: React.ReactNode;
   criteriaDefaultOpen: boolean; notice?: ReactNode; afterCriteria?: ReactNode;
   onOrigin?: (message: string, groupId?: string) => void;
-  onEvidence: OpenMatterEvidence;
 }) {
   const [criteriaExpanded, setCriteriaExpanded] = useState(criteriaDefaultOpen);
   useEffect(() => { setCriteriaExpanded(criteriaDefaultOpen); }, [matter.matterId, criteriaDefaultOpen]);
@@ -549,11 +547,6 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, 
     : !source ? matter.originMessageId : undefined;
   const groupId = source?.validity === 'available' && source.originKind === 'group_chat' ? source.originGroupChatId : undefined;
   const criteria = typeof matter.doneMeans === 'string' ? [{ id: 'done', text: matter.doneMeans, status: 'open' }] : matter.doneMeans;
-  const review = matter.delivery?.review ?? (matter.review?.briefRevision === matter.briefRevision ? matter.review : undefined);
-  const reviewed = new Map(review?.criteria.map(criterion => [criterion.criterionId, criterion]));
-  const candidate = review?.candidate;
-  const proofTask = candidate && 'sessionId' in candidate ? matterEvidenceTask(runs.find(run =>
-    run.sessionId === candidate.sessionId && run.followUpEpoch === candidate.followUpEpoch)) : undefined;
   const met = criteria.filter(item => item.status === 'met').length;
   return <>
     <header className="matter-ledger-cover">
@@ -592,16 +585,11 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, onEvidence, 
         {met < criteria.length && matter.candidateReview?.verification === 'passed'
           ? <p className="matter-callout-desc matter-criteria-verification-hint">{i18n.t('projectAgent.matterReview.verificationHint')}</p> : null}
         <ul className="matter-ledger-criteria">{criteria.map(item => {
-          const verification = reviewed.get(item.id);
-          const refs = verification?.status === item.status ? verification?.evidenceRefs ?? [] : [];
           const criterionStatus = item.status || 'open';
           return <li key={item.id}>
             <span className="matter-criterion-mark" data-status={criterionStatus}><PeerIcon name={criterionStatus === 'met' ? 'check' : criterionStatus === 'waived' ? 'minus' : 'circle'} size={14} /></span>
             <span>{item.text}</span>
             <small data-status={criterionStatus}>{criterionStatus === 'met' ? (isZh ? '已验' : 'Verified') : criterionStatus === 'waived' ? (isZh ? '已豁免' : 'Waived') : (isZh ? '待验' : 'Pending')}</small>
-            {refs.map(ref => <button key={ref} className="matter-text-button" type="button" onClick={() => onEvidence(ref, undefined, proofTask)}>
-              {isZh ? '证据' : 'Evidence'}<PeerIcon name="arrowUpRight" size={11} />
-            </button>)}
           </li>;
         })}</ul>
       </details>
