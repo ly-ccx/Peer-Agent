@@ -61,11 +61,31 @@ pub(crate) fn read(
     }
     Ok((row, v))
 }
-pub(crate) fn appended(
-    path: &Path,
-    before: &Option<files::FileIdentity>,
-    bytes: &[u8],
-) -> Result<()> {
+/// Projection is disposable. Queue only after the fact lock has been released.
+/// A missed or reordered notification leaves a mismatched watermark, so reads
+/// use the authoritative log instead of accepting stale permission state.
+pub(crate) fn appended(path: &Path, before: Option<files::FileIdentity>, bytes: Vec<u8>) {
+    use std::{
+        path::PathBuf,
+        sync::{OnceLock, mpsc},
+    };
+    type Change = (PathBuf, Option<files::FileIdentity>, Vec<u8>);
+    static QUEUE: OnceLock<mpsc::SyncSender<Change>> = OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Change>(4);
+        let _ = std::thread::Builder::new()
+            .name("approval-projection".into())
+            .spawn(move || {
+                for (path, before, bytes) in rx {
+                    let _ = project_append(&path, &before, &bytes);
+                }
+            });
+        tx
+    });
+    let _ = queue.try_send((path.to_owned(), before, bytes));
+}
+
+fn project_append(path: &Path, before: &Option<files::FileIdentity>, bytes: &[u8]) -> Result<()> {
     let root = path.ancestors().nth(3).ok_or(BAD)?;
     let ws = path
         .parent()
@@ -74,7 +94,9 @@ pub(crate) fn appended(
         .ok_or(BAD)?;
     let rel = format!("project-runtime/{ws}/approvals.jsonl");
     let mut db = open(root)?;
-    let tx = db.0.transaction().map_err(sql)?;
+    let tx =
+        db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql)?;
     let mut offset = before.as_ref().map_or(0, |v| v.size);
     if offset != 0 && !matches(&tx, &rel, before)? {
         return Err(StoreError::VersionChanged);

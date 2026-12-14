@@ -398,3 +398,150 @@ fn full_database_is_preserved_and_damaged_btree_is_replayed() {
         "m199"
     );
 }
+
+#[test]
+fn goals_by_id_covers_point_lookup_revision_and_delete() {
+    let tmp = tempfile::tempdir().unwrap();
+    maintain(tmp.path()).unwrap();
+    let db = open(tmp.path()).unwrap();
+    assert_eq!(
+        db.0.query_row("PRAGMA trusted_schema", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    for query in [
+        "SELECT payload FROM goals_index WHERE goal_id=? AND status<>'__deleted__' LIMIT 1",
+        "SELECT revision FROM goals_index WHERE goal_id=?",
+        "DELETE FROM goals_index WHERE goal_id=?",
+    ] {
+        let mut stmt =
+            db.0.prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                .unwrap();
+        let details = stmt
+            .query_map(["plan"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        // SQLite can satisfy the DELETE key search from the secondary
+        // index alone; SELECT payload and revision require the table too.
+        eprintln!("{query}: {details:?}");
+        assert!(
+            details.iter().any(|detail| matches!(
+                detail.as_str(),
+                "SEARCH goals_index USING INDEX goals_by_id (goal_id=?)"
+                    | "SEARCH goals_index USING COVERING INDEX goals_by_id (goal_id=?)"
+            )),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().all(|detail| !detail.contains("SCAN")),
+            "{details:?}"
+        );
+    }
+    db.0.execute_batch("DROP INDEX goals_by_id").unwrap();
+    drop(db);
+    maintain(tmp.path()).unwrap();
+    assert!(open(tmp.path()).is_ok());
+}
+
+#[test]
+fn unreferenced_partial_entity_survives_scan_rebuild_and_next_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    fixture(home, 1, 0, 0);
+    maintain(home).unwrap();
+    let store = ConversationStore::new(home);
+    store.update_title("c0", "committed", None).unwrap();
+    let index = home.join("conversations/index.jsonl");
+    let event = home
+        .join("store-events/conversation")
+        .join(format!("{:x}.jsonl", Sha256::digest(b"c0")));
+    let mut file = File::options().append(true).open(&event).unwrap();
+    file.write_all(br#"{"broken":"#).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let damaged = fs::read(&event).unwrap();
+    for title in ["committed", "continued"] {
+        let mut rows = Vec::new();
+        entities::scan(&index, None, |_, row| {
+            rows.push(row.unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], title);
+        pool::evict(home);
+        fs::write(home.join(DB), []).unwrap();
+        maintain(home).unwrap();
+        let db = open(home).unwrap();
+        assert!(ready(&db.0).unwrap());
+        assert_eq!(db.0.query_row("SELECT json_extract(payload,'$.title') FROM conversations_index WHERE conversation_id='c0'",[], |r|r.get::<_,String>(0)).unwrap(),title);
+        drop(db);
+        if title == "committed" {
+            store.update_title("c0", "continued", None).unwrap();
+        }
+    }
+    assert!(fs::read(event).unwrap().starts_with(&damaged));
+    // The commit stream itself must never admit a torn publication.
+    let commits = home.join("store-events/conversation/commits.jsonl");
+    File::options()
+        .append(true)
+        .open(commits)
+        .unwrap()
+        .write_all(b"{")
+        .unwrap();
+    pool::evict(home);
+    fs::write(home.join(DB), []).unwrap();
+    assert!(maintain(home).is_err());
+    assert!(open(home).is_err());
+}
+
+#[test]
+fn prepared_approval_is_invisible_until_publish_and_never_waits_for_sqlite() {
+    use crate::{ApprovalStore, HostApproval, WorkerApproval};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    maintain(home).unwrap();
+    let db = open(home).unwrap();
+    db.0.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let store = ApprovalStore::new(home);
+    let prepared = store
+        .prepare_worker_mirror(
+            &HostApproval {
+                approval_id: "challenge",
+                workspace_id: Some("workspace"),
+                conversation_id: "conversation",
+                stream_id: "stream",
+                plan_id: Some("plan"),
+                session_id: Some("session"),
+                capability_id: "local.shell.exec",
+                args_digest: &"a".repeat(64),
+                policy_revision: "3",
+                created_at: "2026-12-14T12:00:00Z",
+                deadline_at: Some("2026-12-14T12:02:00Z"),
+            },
+            WorkerApproval {
+                tool_call_id: "call",
+                review: Some("inspect"),
+                risk_level: None,
+                allowed_decisions: &json!(["allow_once", "deny"]),
+                task_name: None,
+                matter_id: None,
+                matter_dispatch_operation: None,
+            },
+        )
+        .unwrap();
+    let challenge = prepared.challenge().clone();
+    assert!(store.list(Some("workspace"), None).unwrap().is_empty());
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || tx.send(prepared.publish()).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        db.0.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(result.unwrap().unwrap(), challenge);
+    });
+    assert_eq!(
+        store.list(Some("workspace"), None).unwrap(),
+        vec![challenge]
+    );
+}

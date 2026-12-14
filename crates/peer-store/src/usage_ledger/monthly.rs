@@ -92,20 +92,21 @@ fn save(db: &Connection, id: &str, meta: &Value, at: i64) -> Result<()> {
 }
 // Legacy snapshots already include detailed turns. Admit only a compatible,
 // dominating opening balance, before processing any monthly increment.
-pub(crate) fn baseline(db: &Connection, meta: &Value, root: &Path) -> Result<()> {
+pub(crate) fn baseline(db: &Connection, meta: &Value, root: &Path) -> Result<u64> {
     let id = meta["id"].as_str().ok_or_else(invalid)?;
     if meta["lifetimeUsage"].is_null() && meta["runtimeTurnCount"].is_null() {
-        return Ok(());
+        return Ok(0);
     }
     let Some(current) = totals(db, id)? else {
         if integer(&meta["runtimeTurnCount"])? > 0 || meta["lifetimeUsage"].is_object() {
             freeze(root, id, meta, &Value::Null)?;
         }
-        return save(db, id, meta, 0);
+        save(db, id, meta, 0)?;
+        return integer(&meta["runtimeTurnCount"]);
     };
     let mut opening = counters(meta);
     if integer(&opening["runtimeTurnCount"])? <= integer(&current["runtimeTurnCount"])? {
-        return Ok(());
+        return Ok(0);
     }
     let old = &current["lifetimeUsage"];
     for (model, entry) in old["byModel"].as_object().ok_or_else(invalid)? {
@@ -124,7 +125,8 @@ pub(crate) fn baseline(db: &Connection, meta: &Value, root: &Path) -> Result<()>
         opening["lifetimeUsage"]["costByBasis"] = old["costByBasis"].clone()
     }
     freeze(root, id, &opening, &current)?;
-    save(db, id, &opening, 0)
+    save(db, id, &opening, 0)?;
+    Ok(integer(&opening["runtimeTurnCount"])? - integer(&current["runtimeTurnCount"])?)
 }
 pub(super) fn known(db: &Connection, row: &Value, digest: &str) -> Result<bool> {
     let stored = db

@@ -73,6 +73,8 @@ fn connect(path: &Path, new: bool) -> Result<Connection> {
         F::SQLITE_OPEN_READ_WRITE | F::SQLITE_OPEN_NO_MUTEX | F::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(sql)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")
+        .map_err(sql)?;
     if !new {
         db.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -102,6 +104,7 @@ fn connect(path: &Path, new: bool) -> Result<Connection> {
     }
     db.execute_batch("PRAGMA busy_timeout=5000;PRAGMA journal_mode=WAL;PRAGMA synchronous=NORMAL;PRAGMA foreign_keys=ON;PRAGMA wal_autocheckpoint=0;").map_err(sql)?;
     for (key, expected) in [
+        ("trusted_schema", "0"),
         ("busy_timeout", "5000"),
         ("journal_mode", "wal"),
         ("synchronous", "1"),
@@ -125,7 +128,7 @@ fn connect(path: &Path, new: bool) -> Result<Connection> {
 }
 pub(crate) struct Index(pub pool::Checkout);
 fn ready(db: &Connection) -> Result<bool> {
-    db.query_row("SELECT version=1 AND state='ready' AND EXISTS(SELECT 1 FROM migration_markers WHERE source_kind='conversation' AND relative_path='conversations/index.jsonl' AND generation=s.generation AND complete=1) FROM schema_meta s WHERE id=1",[],|r|r.get(0)).map_err(sql)
+    db.query_row("SELECT version=1 AND state='ready' AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='goals_by_id' AND tbl_name='goals_index') AND EXISTS(SELECT 1 FROM migration_markers WHERE source_kind='conversation' AND relative_path='conversations/index.jsonl' AND generation=s.generation AND complete=1) FROM schema_meta s WHERE id=1",[],|r|r.get(0)).map_err(sql)
 }
 pub(crate) fn open(root: &Path) -> Result<Index> {
     pool::checkout(root).map(Index)
@@ -169,6 +172,10 @@ fn check(db: &Connection) -> Result<()> {
     }
     checkpoint(db)
 }
+pub(crate) fn needs_refresh(root: &Path) -> bool {
+    open(root).and_then(|index| import::current(root, &index.0)) != Ok(true)
+}
+
 pub(crate) fn check_wal(root: &Path) {
     pool::expire();
     if files::raw_identity(&root.join("store-index.sqlite-wal"))
@@ -186,8 +193,12 @@ pub(crate) fn maintain(root: &Path) -> Result<()> {
     crate::segments::recover_home(root)?;
     let path = root.join(DB);
     let stamp = chrono::Utc::now().timestamp_millis();
-    let space =
-        fs2::available_space(root).map_err(io)? as f64 / fs2::total_space(root).map_err(io)? as f64;
+    let total = fs2::total_space(root).map_err(io)?;
+    let space = if total == 0 {
+        0.0
+    } else {
+        fs2::available_space(root).map_err(io)? as f64 / total as f64
+    };
     if space < 0.15 {
         eprintln!("store-index low disk free={:.1}%", space * 100.0)
     }

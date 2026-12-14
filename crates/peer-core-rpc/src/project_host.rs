@@ -3149,7 +3149,7 @@ impl PermissionInput for BotApprovalPermissionInput {
                 return Cancel;
             }
             let store = ApprovalStore::new(&self.data_home);
-            let Ok(row) = store.open_worker_mirror(
+            let Ok(prepared) = store.prepare_worker_mirror(
                 &HostApproval {
                     approval_id: id,
                     workspace_id: Some(&self.workspace_id),
@@ -3175,13 +3175,8 @@ impl PermissionInput for BotApprovalPermissionInput {
             ) else {
                 return Unavailable;
             };
-            let mut mirror = WorkerApprovalMirror {
-                store,
-                row: Some(row),
-                data_home: &self.data_home,
-                workspace_id: &self.workspace_id,
-            };
-
+            // A reader can act on the first durable LF immediately. Register
+            // the exact challenge first so even that decision reaches rx.
             let (tx, rx) = oneshot::channel();
             {
                 let Ok(mut approvals) = self.live_approvals.lock() else {
@@ -3195,7 +3190,7 @@ impl PermissionInput for BotApprovalPermissionInput {
                     LiveApprovalWaiter {
                         workspace_id: self.workspace_id.clone(),
                         mirrored_in_workspace: true,
-                        mirrored_challenge: mirror.row.clone(),
+                        mirrored_challenge: Some(prepared.challenge().clone()),
                         tx,
                     },
                 );
@@ -3204,6 +3199,16 @@ impl PermissionInput for BotApprovalPermissionInput {
                 approvals: &self.live_approvals,
                 id,
             };
+            let Ok(row) = prepared.publish() else {
+                return Unavailable;
+            };
+            let mut mirror = WorkerApprovalMirror {
+                store,
+                row: Some(row),
+                data_home: &self.data_home,
+                workspace_id: &self.workspace_id,
+            };
+
             let _ = self
                 .peer
                 .notify(

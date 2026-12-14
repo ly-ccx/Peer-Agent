@@ -58,8 +58,6 @@ fn inventory(root: &Path) -> Result<Vec<(&'static str, String)>> {
     for (dir, kind, ext) in [
         ("conversations/.usage-ready", "terminal", ".json"),
         ("usage/outbox", "outbox", ".jsonl"),
-        ("store-events/conversation", "conversation_event", ".jsonl"),
-        ("store-events/goal", "goal_event", ".jsonl"),
     ] {
         if files::identity(&root.join(dir.split('/').next().unwrap()))?.is_none() {
             continue;
@@ -68,6 +66,20 @@ fn inventory(root: &Path) -> Result<Vec<(&'static str, String)>> {
             if name.ends_with(ext) {
                 sources.push((kind, format!("{dir}/{name}")))
             }
+        }
+    }
+    // Entity files are byte ranges, not independently committed streams.
+    // fold() validates the digest of every range referenced by commits.jsonl.
+    for (kind, dir) in [
+        ("conversation_event", "conversation"),
+        ("goal_event", "goal"),
+    ] {
+        let prefix = format!("store-events/{dir}");
+        if files::identity(&root.join("store-events"))?.is_some()
+            && files::identity(&root.join(&prefix))?.is_some()
+        {
+            sources.push((kind, format!("{prefix}/commits.jsonl")));
+            sources.push(("entity_base", format!("{prefix}/base")));
         }
     }
     Ok(sources)
@@ -149,6 +161,7 @@ pub(super) fn build(root: &Path, db: &mut Connection, generation: i64) -> Result
     let sources = inventory(root)?;
     let intent = crate::usage_ledger::legacy_intent(&root.join("conversations"))?;
     let mut witnesses = Vec::new();
+    let mut expected = Counts::default();
     for (kind, rel) in sources {
         let path = root.join(&rel);
         let before = files::identity(&path)?;
@@ -158,11 +171,18 @@ pub(super) fn build(root: &Path, db: &mut Connection, generation: i64) -> Result
         let mut hash = Sha256::new();
         let mut n = 0u64;
         let mut offset = 0u64;
-        let tx = db.transaction().map_err(sql)?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql)?;
         if matches!(kind, "legacy" | "monthly") {
             monthly::catch_up(&tx, &path, rel.rsplit('/').next().ok_or(BAD)?)?;
         }
-        if matches!(kind, "terminal" | "intent") {
+        if kind == "entity_base" {
+            let bytes = files::read(&path, 64)?.ok_or(BAD)?;
+            offset = bytes.len() as u64;
+            hash.update(bytes);
+            n = 1;
+        } else if matches!(kind, "terminal" | "intent") {
             let bytes = files::read(&path, log::MAX_BYTES)?.ok_or(BAD)?;
             peer_protocol::decode_json_bounded(&bytes, log::RECORD_LIMITS).map_err(|_| BAD)?;
             offset = bytes.len() as u64;
@@ -209,6 +229,28 @@ pub(super) fn build(root: &Path, db: &mut Connection, generation: i64) -> Result
                             tail::insert(&tx, id, n, segment as u64, offset - base, line, &row)?;
                         } else {
                             project(&tx, kind, &rel, &row, line)?;
+                            match kind {
+                                "goal" => expected.goals += tx.changes() as i64,
+                                "conversation" => expected.conversations += 1,
+                                "legacy" | "monthly" if row["usageScope"] == "runtime_turn" => {
+                                    // A duplicate key can occur in several shards. Count only
+                                    // its canonical physical position and require every key.
+                                    let mut stmt = tx.prepare_cached("SELECT shard=? AND byte_offset=? FROM usage_dedup WHERE conversation_id=? AND turn_id=?").map_err(sql)?;
+                                    let canonical: bool = stmt
+                                        .query_row(
+                                            params![
+                                                rel.rsplit('/').next(),
+                                                offset,
+                                                row["conversationId"].as_str(),
+                                                row["id"].as_str()
+                                            ],
+                                            |r| r.get(0),
+                                        )
+                                        .map_err(sql)?;
+                                    expected.usage += u64::from(canonical);
+                                }
+                                _ => {}
+                            }
                             if kind == "approval" {
                                 approval::remember(
                                     &tx,
@@ -225,9 +267,9 @@ pub(super) fn build(root: &Path, db: &mut Connection, generation: i64) -> Result
                                     let mut corrected =
                                         intent[if *present { "after" } else { "before" }].clone();
                                     corrected["id"] = row["id"].clone();
-                                    monthly::baseline(&tx, &corrected, root)?;
+                                    expected.opening += monthly::baseline(&tx, &corrected, root)?;
                                 } else {
-                                    monthly::baseline(&tx, &row, root)?;
+                                    expected.opening += monthly::baseline(&tx, &row, root)?;
                                 }
                             }
                         }
@@ -240,8 +282,10 @@ pub(super) fn build(root: &Path, db: &mut Connection, generation: i64) -> Result
                 tx.execute("UPDATE conversation_segments SET committed_bytes=?,message_count=? WHERE conversation_id=? AND sealed=0",params![offset-base,n-prior_count,id]).map_err(sql)?;
             }
         }
-        if matches!(kind, "conversation" | "goal") {
-            entities::replay(&tx, &path)?
+        match kind {
+            "conversation" => expected.conversations += entities::replay(&tx, &path)?,
+            "goal" => expected.goals += entities::replay(&tx, &path)?,
+            _ => {}
         }
         if kind == "body" {
             physical(&tx, &rel, before.as_ref().ok_or(BAD)?)?
@@ -268,33 +312,61 @@ pub(super) fn build(root: &Path, db: &mut Connection, generation: i64) -> Result
             return Err(StoreError::VersionChanged);
         }
     }
-    if db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM goals_index GROUP BY goal_id HAVING count(*)>1)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(sql)?
-    {
-        return Err(BAD);
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql)?;
+    expected.verify(&tx, generation)?;
+    tx.execute_batch(
+        "UPDATE migration_markers SET complete=1;UPDATE schema_meta SET state='ready';",
+    )
+    .map_err(sql)?;
+    tx.commit().map_err(sql)
+}
+
+#[derive(Default)]
+struct Counts {
+    conversations: i64,
+    goals: i64,
+    usage: u64,
+    opening: u64,
+}
+
+impl Counts {
+    fn verify(&self, db: &Connection, generation: i64) -> Result<()> {
+        let valid = db
+            .query_row(
+                "SELECT
+              (SELECT count(*) FROM conversations_index WHERE deleted=0)=?1
+              AND (SELECT count(*) FROM goals_index WHERE status<>'__deleted__')=?2
+              AND (SELECT count(*) FROM usage_dedup)=?3
+              AND (SELECT coalesce(sum(runtime_turn_count),0) FROM conversation_usage_totals)=?4
+              AND NOT EXISTS(SELECT 1 FROM migration_markers WHERE generation<>?5)
+              AND NOT EXISTS(
+                SELECT 1 FROM conversation_segments s LEFT JOIN
+                  (SELECT conversation_id,segment,count(*) AS n FROM conversation_tail_index
+                   GROUP BY conversation_id,segment) t USING(conversation_id,segment)
+                WHERE s.message_count<>coalesce(t.n,0))
+              AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+                params![
+                    self.conversations,
+                    self.goals,
+                    self.usage,
+                    self.usage.checked_add(self.opening).ok_or(BAD)?,
+                    generation
+                ],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(sql)?;
+        valid.then_some(()).ok_or(BAD)
     }
-    if db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(sql)?
-    {
-        return Err(BAD);
-    }
-    db.execute_batch("BEGIN IMMEDIATE;UPDATE migration_markers SET complete=1;UPDATE schema_meta SET state='ready';COMMIT;").map_err(sql)
 }
 
 /// Called by the maintenance owner. Replacement or shrinkage invalidates the
 /// projection; never replay a shortened shard onto its previous contributions.
 pub(super) fn refresh(root: &Path, db: &mut Connection) -> Result<bool> {
-    let tx = db.transaction().map_err(sql)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(sql)?;
     if tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM migration_markers WHERE complete=0)",
@@ -305,11 +377,8 @@ pub(super) fn refresh(root: &Path, db: &mut Connection) -> Result<bool> {
     {
         return Ok(false);
     }
-    for rel in ["conversations/index.jsonl", "goal-plans/index.jsonl"] {
-        let version = files::identity(&root.join(rel))?;
-        if version.is_some() && !matches(&tx, rel, &version)? {
-            return Ok(false);
-        }
+    if !current(root, &tx)? {
+        return Ok(false);
     }
     let usage = root.join("usage");
     let names = names(&usage)?;
@@ -331,4 +400,38 @@ pub(super) fn refresh(root: &Path, db: &mut Connection) -> Result<bool> {
     }
     tx.commit().map_err(sql)?;
     Ok(true)
+}
+
+pub(super) fn current(root: &Path, db: &Connection) -> Result<bool> {
+    for rel in ["conversations/index.jsonl", "goal-plans/index.jsonl"] {
+        let version = files::identity(&root.join(rel))?;
+        if version.is_some() && !matches(db, rel, &version)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn readiness_rejects_inconsistent_counts_and_watermarks() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    let expected = Counts::default();
+    expected.verify(&db, 1).unwrap();
+    for statement in [
+        "INSERT INTO conversations_index VALUES ('c','w',0,0,0,0,'{}')",
+        "INSERT INTO goals_index VALUES('w','g',1,'open',0,'{}')",
+        "INSERT INTO usage_dedup VALUES('c','t','shard',0,printf('%064d',0))",
+        "INSERT INTO conversation_usage_totals VALUES('c',1,'{}',0)",
+        "INSERT INTO migration_markers VALUES('s','path','file',2,0,0,printf('%064d',0),0)",
+        "INSERT INTO conversations_index VALUES ('c','w',0,0,0,1,'{}');
+         INSERT INTO conversation_segments VALUES('c',0,'body',0,1,1,1)",
+    ] {
+        db.execute_batch("SAVEPOINT damage").unwrap();
+        db.execute_batch(statement).unwrap();
+        assert_eq!(expected.verify(&db, 1), Err(BAD), "{statement}");
+        db.execute_batch("ROLLBACK TO damage; RELEASE damage")
+            .unwrap();
+    }
 }

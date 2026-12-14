@@ -23,7 +23,7 @@ mod model_config;
 mod platform;
 pub use approvals::{
     APPROVAL_REVIEW_MAX_BYTES, ApprovalDecision, ApprovalState, ApprovalStore, HostApproval,
-    ProjectTurnApproval, WorkerApproval,
+    PreparedWorkerMirror, ProjectTurnApproval, WorkerApproval,
 };
 pub use evidence::HostToolEvidence;
 #[cfg(feature = "test-fixtures")]

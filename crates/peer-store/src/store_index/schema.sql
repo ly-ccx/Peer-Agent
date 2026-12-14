@@ -21,6 +21,7 @@ CREATE TABLE goals_index(
  workspace TEXT NOT NULL, goal_id TEXT NOT NULL, revision INTEGER NOT NULL,
  status TEXT NOT NULL, updated_at INTEGER NOT NULL, payload TEXT NOT NULL CHECK(json_valid(payload)),
  PRIMARY KEY(workspace,goal_id)) WITHOUT ROWID;
+CREATE UNIQUE INDEX goals_by_id ON goals_index(goal_id);
 CREATE INDEX goals_recent ON goals_index(workspace,status,updated_at DESC,goal_id);
 CREATE TABLE approvals_index(
  workspace TEXT NOT NULL, approval_id TEXT NOT NULL, revision INTEGER NOT NULL,

@@ -273,7 +273,9 @@ impl Source<'_> {
         // A projection failure after the visibility boundary cannot roll back facts.
         if let Some(db) = &mut db {
             let mut project = || -> Result<()> {
-                let tx = db.0.transaction().map_err(sql)?;
+                let tx =
+                    db.0.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(sql)?;
                 for event in &events {
                     self.project(&tx, event)?
                 }
@@ -391,11 +393,24 @@ pub(crate) fn scan(
     }
     Ok(version)
 }
-pub(super) fn replay(db: &Connection, path: &Path) -> Result<()> {
+/// Track the change in live identities independently of the SQL mutations.
+/// A replacement leaves the expected count unchanged; a tombstone removes one.
+pub(super) fn replay(db: &Connection, path: &Path) -> Result<i64> {
+    let mut delta = 0;
     if let Some(source) = source(path)
         && source.head()?.is_some()
     {
-        source.fold(None, |event| source.project(db, &event))?;
+        let query = if source.goal {
+            "SELECT EXISTS(SELECT 1 FROM goals_index WHERE goal_id=? AND status<>'__deleted__')"
+        } else {
+            "SELECT EXISTS(SELECT 1 FROM conversations_index WHERE conversation_id=? AND deleted=0)"
+        };
+        let mut exists = db.prepare(query).map_err(sql)?;
+        source.fold(None, |event| {
+            let live: bool = exists.query_row([&event.id], |r| r.get(0)).map_err(sql)?;
+            delta += i64::from(event.op == "upsert") - i64::from(live);
+            source.project(db, &event)
+        })?;
     }
-    Ok(())
+    Ok(delta)
 }

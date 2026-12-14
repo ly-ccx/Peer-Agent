@@ -282,6 +282,21 @@ fn maintain(directory: &Path) {
         MISSED.store(true, Ordering::Release);
     }
 }
+// A ready database can predate the first snapshot, or miss a projection
+// after a successful fact append. Probe both source stamps without scanning.
+fn repair_if_stale(directory: &Path, repair: &mut HashMap<PathBuf, Instant>, now: Instant) {
+    let Some(root) = directory.parent() else {
+        return;
+    };
+    if !root.is_dir() || repair.get(root).is_some_and(|next| now < *next) {
+        return;
+    }
+    repair.insert(root.to_owned(), now + Duration::from_secs(2));
+    if crate::store_index::needs_refresh(root) {
+        maintain(directory);
+    }
+}
+
 fn consume(rx: mpsc::Receiver<Job>) {
     let mut roots = HashSet::new();
     let mut published = HashSet::new();
@@ -296,6 +311,8 @@ fn consume(rx: mpsc::Receiver<Job>) {
                 if roots.insert(job.directory.clone()) {
                     maintain(&job.directory);
                     scan_home(&job.directory, &mut retries);
+                } else {
+                    repair_if_stale(&job.directory, &mut repair, Instant::now());
                 }
                 if !job.hash.is_empty() {
                     attempt(job, &mut retries);
@@ -313,21 +330,18 @@ fn consume(rx: mpsc::Receiver<Job>) {
         {
             if job.directory.exists() {
                 published.insert(job.directory.clone());
-                if let Some(root) = job.directory.parent()
-                    && !root.join("store-index.sqlite").is_file()
-                    && repair.get(root).is_none_or(|next| now >= *next)
-                {
-                    repair.insert(root.to_owned(), now + Duration::from_secs(2));
-                    maintain(&job.directory);
-                }
+                repair_if_stale(&job.directory, &mut repair, now);
                 attempt(job, &mut retries)
             } else {
                 retries.remove(&job);
             }
         }
         if now >= wal_check {
-            for home in roots.iter().filter_map(|root| root.parent()) {
-                crate::store_index::check_wal(home)
+            for dir in &roots {
+                repair_if_stale(dir, &mut repair, now);
+                if let Some(home) = dir.parent() {
+                    crate::store_index::check_wal(home)
+                }
             }
             for dir in published.drain() {
                 if let Some(home) = dir.parent()
@@ -754,4 +768,48 @@ mod monthly_tests {
             crate::store_index::maintain(home).unwrap();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn empty_home_first_snapshot_and_missed_publication_repair_before_sweep() {
+    use crate::store_index::{maintain as build, metadata, needs_refresh};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let dir = home.join("conversations");
+    let file = dir.join("index.jsonl");
+    build(home).unwrap();
+    assert!(!needs_refresh(home));
+    let store = ConversationStore::new(home);
+    let row = store
+        .create(
+            &crate::NewConversation {
+                title: "first",
+                workspace_path: None,
+                mode: "chat",
+                created_at: "2026-12-14T12:00:00Z",
+            },
+            None,
+        )
+        .unwrap();
+    let id = row["id"].as_str().unwrap();
+    assert!(needs_refresh(home));
+    let now = Instant::now();
+    let mut cooldown = HashMap::new();
+    repair_if_stale(&dir, &mut cooldown, now);
+    assert!(metadata(&file, id).is_some());
+    assert!(!needs_refresh(home));
+    // Simulate a committed snapshot whose projection was interrupted.
+    let mut updated = row;
+    updated["title"] = json!("recovered");
+    fs::write(&file, format!("{updated}\n")).unwrap();
+    repair_if_stale(&dir, &mut cooldown, now + Duration::from_secs(1));
+    assert!(needs_refresh(home));
+    repair_if_stale(&dir, &mut cooldown, now + Duration::from_secs(2));
+    assert!(!needs_refresh(home));
+    let (raw, _) = metadata(&file, updated["id"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap()["title"],
+        "recovered"
+    );
 }
