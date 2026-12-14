@@ -22,7 +22,7 @@ pub(super) fn sql(error: rusqlite::Error) -> StoreError {
     match error.sqlite_error_code() {
         Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => BAD,
         Some(rusqlite::ErrorCode::DiskFull) => {
-            eprintln!("store-index disk full");
+            crate::stderr_diagnostic(format_args!("store-index disk full"));
             StoreError::ReadFailed
         }
         _ => StoreError::ReadFailed,
@@ -175,7 +175,7 @@ fn checkpoint(db: &Connection) -> Result<()> {
         })
         .map_err(sql)?;
     if done < n {
-        eprintln!("store-index checkpoint lag={}", n - done);
+        crate::stderr_diagnostic(format_args!("store-index checkpoint lag={}", n - done));
         return Err(StoreError::VersionChanged);
     }
     Ok(())
@@ -235,7 +235,10 @@ pub(crate) fn maintain(root: &Path) -> Result<()> {
         fs2::available_space(root).map_err(io)? as f64 / total as f64
     };
     if space < 0.15 {
-        eprintln!("store-index low disk free={:.1}%", space * 100.0)
+        crate::stderr_diagnostic(format_args!(
+            "store-index low disk free={:.1}%",
+            space * 100.0
+        ))
     }
     if let Some(bytes) = files::read(&root.join(".store-index.quarantine"), 32)? {
         quarantine(

@@ -289,7 +289,10 @@ impl Source<'_> {
                 tx.commit().map_err(sql)
             };
             if let Err(e) = project() {
-                eprintln!("store-index entity projection pending {}", e.code())
+                crate::stderr_diagnostic(format_args!(
+                    "store-index entity projection pending {}",
+                    e.code()
+                ))
             }
         }
         Ok(())

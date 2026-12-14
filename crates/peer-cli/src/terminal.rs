@@ -70,6 +70,11 @@ fn apply_color_preference(frame: &mut ratatui::Frame<'_>) {
     }
 }
 
+fn suppress_diagnostics(suppressed: bool) {
+    peer_store::set_stderr_diagnostics_suppressed(suppressed);
+    peer_runtime::diagnostics::set_stderr_suppressed(suppressed);
+}
+
 fn restore() {
     if OSC8_ACTIVE.swap(false, Ordering::SeqCst) {
         let mut stdout = io::stdout();
@@ -90,6 +95,7 @@ fn restore() {
             LeaveAlternateScreen
         );
     }
+    suppress_diagnostics(false);
 }
 
 fn check_size() -> io::Result<()> {
@@ -108,8 +114,10 @@ impl TerminalGuard {
         TERMINAL_ACTIVE
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map_err(|_| io::Error::other("terminal already has an owner"))?;
+        suppress_diagnostics(true);
         if let Err(error) = terminal::enable_raw_mode() {
             TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
+            suppress_diagnostics(false);
             return Err(error);
         }
         PANIC_HOOK.call_once(|| {

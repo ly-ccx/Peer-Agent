@@ -161,6 +161,43 @@ pub use lock::DirectoryLock;
 pub use policy::vault_rules;
 pub use policy::{PolicyInitialization, PolicyStore, PolicyUpdateError};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static STDERR_DIAGNOSTICS_SUPPRESSED: AtomicBool = AtomicBool::new(false);
+
+/// Suppress background diagnostics while a full-screen terminal owns the PTY.
+pub fn set_stderr_diagnostics_suppressed(suppressed: bool) {
+    STDERR_DIAGNOSTICS_SUPPRESSED.store(suppressed, Ordering::SeqCst);
+}
+
+/// A diagnostic must never become a runtime failure when its reader goes away.
+pub(crate) fn stderr_diagnostic(message: fmt::Arguments<'_>) {
+    if !STDERR_DIAGNOSTICS_SUPPRESSED.load(Ordering::SeqCst) {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+}
+
+#[test]
+fn store_stderr_lifecycle() {
+    // Isolate the process-wide flag and capture actual stderr without racing other tests.
+    const CHILD: &str = "PEER_STORE_STDERR_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        stderr_diagnostic(format_args!("before"));
+        set_stderr_diagnostics_suppressed(true);
+        stderr_diagnostic(format_args!("hidden"));
+        set_stderr_diagnostics_suppressed(false);
+        stderr_diagnostic(format_args!("after"));
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "store_stderr_lifecycle", "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"before\nafter\n");
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
@@ -214,7 +251,7 @@ impl StoreError {
         if matches!(self, Self::VersionChanged | Self::ReadFailed) {
             // The host transport preserves the stable code. Keep the local
             // diagnostic free of paths, identifiers, and record contents.
-            eprintln!("{} store={store} phase={phase}", self.code());
+            crate::stderr_diagnostic(format_args!("{} store={store} phase={phase}", self.code()));
         }
         self
     }

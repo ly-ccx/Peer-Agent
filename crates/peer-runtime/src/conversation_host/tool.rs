@@ -92,11 +92,11 @@ impl Host<'_> {
         }
         .inspect_err(|error| {
             let digest = Sha256::digest(call.as_bytes());
-            eprintln!(
+            crate::diagnostics::stderr_line(format_args!(
                 "{} host=conversation phase={phase} call_hash={:x}",
                 error.code(),
                 u64::from_be_bytes(digest[..8].try_into().unwrap())
-            );
+            ));
         })?;
         Ok(commit.snapshot)
     }
