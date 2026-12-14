@@ -79,6 +79,7 @@ const matter = { matterId:'release', number:172, title:'全产品界面质感审
   review:{ briefRevision:1, candidate:{ sessionId:'run-1', followUpEpoch:0, resultRevision:'frozen-review' },
     criteria:[{ criterionId:'0', status:'met', evidenceRefs:['proof-review'], summary:'核对原执行记录' }] },
   deliverables:[
+    deliver('review','evidence','验收记录.md',{evidenceRef:'proof-review'},1),
     deliver('report','file','静默启动回归报告.md',{bytes:14541,evidenceRef:'proof-report'},1),
     deliver('patch','diff','craft-wave2-workbench.diff',{bytes:58240},1),
     deliver('log','file','desktop-full-verify.log',{bytes:8964},0),
@@ -172,10 +173,13 @@ test('Matter dossier dock, governed previews and image gallery in both Electron 
     assert.equal(await gallery.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), 4);
     await page.waitForFunction(() => [...document.querySelectorAll('.matter-gallery img')].every(img => img.complete && img.naturalWidth));
     assert.equal(await page.locator('.matter-ledger-run [data-matter-run]').count(), 6);
-    assert.equal(await page.locator('.matter-object-section .matter-object-grid .matter-evidence').count(), 4);
+    assert.equal(await page.locator('.matter-object-section .matter-object-grid .matter-evidence').count(), 5);
     if (theme === 'light') await capture('matter25-real-light.png');
     if (theme === 'dark') await capture('matter25-real-expanded-dark.png');
-    await page.locator('.matter-ledger-criteria').getByRole('button', { name: '证据', exact: true }).click();
+    const criteria = page.locator('.matter-ledger-criteria');
+    assert.equal(await criteria.locator('li').count(), 4);
+    assert.equal(await criteria.getByRole('button', { name: '证据', exact: true, includeHidden: true }).count(), 0);
+    await page.locator('.matter-object-section .matter-evidence').filter({ hasText: '验收记录.md' }).click();
     assert.deepEqual(await page.evaluate(() => window.calls.at(-1)),
       { openEvidence: 'proof-review', task: { sessionId: 'run-1', planId: 'plan-1', followUpEpoch: 0 } });
     await page.locator('.matter-ledger-run [data-matter-run]').last().click();

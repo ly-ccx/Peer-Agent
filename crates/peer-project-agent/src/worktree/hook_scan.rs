@@ -775,7 +775,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         init_repo(repo.path());
-        let file = repo.path().join("nested").join("star*file.txt");
+        #[cfg(unix)]
+        let relative_path = "nested/star*file.txt";
+        #[cfg(not(unix))]
+        let relative_path = "nested/bracket[1]file.txt";
+        let file = repo.path().join(relative_path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         let legacy = format!("historical={}\n", synthetic_key("overlay0123456789ab"));
         fs::write(&file, &legacy).unwrap();
@@ -809,13 +813,7 @@ mod tests {
 
         // Clean edit staged only in private object overlay passes PreCommit.
         fs::write(&file, format!("{legacy}clean overlay addition\n")).unwrap();
-        private_git(&[
-            "--literal-pathspecs",
-            "add",
-            "--all",
-            "--",
-            "nested/star*file.txt",
-        ]);
+        private_git(&["--literal-pathspecs", "add", "--all", "--", relative_path]);
         let clean_tree = private_git(&["write-tree"]);
         assert_eq!(
             check_precommit(home.path(), repo.path(), &base_tree, &clean_tree, env),
@@ -828,13 +826,7 @@ mod tests {
             format!("{legacy}leaked={}\n", synthetic_key("overlayleak01234567")),
         )
         .unwrap();
-        private_git(&[
-            "--literal-pathspecs",
-            "add",
-            "--all",
-            "--",
-            "nested/star*file.txt",
-        ]);
+        private_git(&["--literal-pathspecs", "add", "--all", "--", relative_path]);
         let secret_tree = private_git(&["write-tree"]);
         assert_eq!(
             check_precommit(home.path(), repo.path(), &base_tree, &secret_tree, env),

@@ -217,7 +217,9 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
   await page.locator('.bot-selection-quote').click();
   const composerQuote = page.locator('.bot-quote-chip');
   assert.equal(selected.includes('原文结束标记'), false, 'selecting the new reply must not capture its quoted source');
-  assert.equal(await composerQuote.locator('.bot-reply-bar-excerpt').textContent(), selected);
+  const selectedPreview = selected.replace(/\s+/g, ' ').trim();
+  assert.equal(await composerQuote.locator('.bot-reply-bar-excerpt').textContent(), selectedPreview);
+  assert.ok((await composerQuote.getAttribute('title')).endsWith(selected));
   assert.equal(await composerQuote.locator('.bot-reply-bar-label').textContent(), 'project-000');
   assert.equal(await composerQuote.evaluate(node => getComputedStyle(node).borderInlineStartWidth), '0px');
   const composer = page.locator('.bot-composer textarea');
@@ -245,7 +247,8 @@ export async function checkBotShellReply({ app, page, until, report, captureDire
   const explicitQuote = explicit.locator('.bot-user-quote');
   await explicitQuote.waitFor();
   assert.equal(await explicitQuote.locator('.bot-reply-bar-label').textContent(), 'project-000');
-  assert.equal(await explicitQuote.locator('.bot-reply-bar-excerpt').textContent(), selected);
+  assert.equal(await explicitQuote.locator('.bot-reply-bar-excerpt').textContent(), selectedPreview);
+  assert.ok((await explicitQuote.getAttribute('title')).endsWith(selected));
   assert.notEqual(await explicitQuote.evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(0, 0, 0, 0)');
   assert.equal(await explicitQuote.evaluate(node => getComputedStyle(node).borderInlineStartWidth), '0px');
   assert.equal(await page.locator('.bot-convo').evaluate(node => node.scrollWidth <= node.clientWidth), true);
