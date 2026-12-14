@@ -19,6 +19,10 @@ fn allowed(name: &str, source: Source, depth: usize, directory: bool) -> bool {
         (Source::Claude, 1, false) => name
             .strip_suffix(".jsonl")
             .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()),
+        (Source::Antigravity, 0, true) => uuid::Uuid::parse_str(name).is_ok(),
+        (Source::Antigravity, 1, true) => name == ".system_generated",
+        (Source::Antigravity, 2, true) => name == "logs",
+        (Source::Antigravity, 3, false) => name == "transcript.jsonl",
         _ => false,
     }
 }

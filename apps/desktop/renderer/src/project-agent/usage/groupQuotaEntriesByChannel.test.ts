@@ -250,9 +250,16 @@ test('Cursor, Antigravity, and OpenCode Go keep every pool on the overview card'
     })),
   })]).cards[0]!;
   const antiView = presentQuotaChannel(anti, zh, 'zh-CN', now);
+  assert.equal(anti.runtime, 'antigravity');
+  assert.equal(anti.activitySource, 'antigravity');
   assert.equal(antiView.hiddenCount, 0);
   assert.equal(antiView.rows.length, 4);
   assert.deepEqual(antiView.rows.map(row => row.label), ['Gemini 周', 'Gemini 5h', 'Claude/GPT 周', 'Claude/GPT 5h']);
+  const antiAcp = groupQuotaEntriesByChannel([quotaCard('anti-acp', 'Antigravity', {
+    channelId: 'antigravity-acp', sourceKind: 'runtime', freshness: 'unavailable', refreshFailure: 'network_error', windows: [],
+  })]).cards[0]!;
+  assert.equal(antiAcp.runtime, 'antigravity');
+  assert.equal(antiAcp.activitySource, 'antigravity');
   const open = presentQuotaChannel(groupQuotaEntriesByChannel([quotaCard('go', 'OpenCode Go', {
     channelId: 'opencode-go', sourceKind: 'provider', freshness: 'fresh',
     windows: [

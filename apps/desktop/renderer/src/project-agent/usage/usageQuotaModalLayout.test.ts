@@ -123,7 +123,12 @@ test('offline quota panel, offline rows, and empty channel ledger follow Frost v
   assert.match(modalTsx, /<QuotaOfflinePanel/);
   assert.match(modalTsx, /className="usage-quota-ledger-empty"/);
   assert.match(modalTsx, /projectAgent\.usageQuota\.noChannelLedgerHint/);
+  assert.match(modalTsx, /~\/\.gemini\/antigravity-cli\/brain/);
+  assert.match(modalTsx, /antigravity:\s*'usageAntigravity'/);
   assert.doesNotMatch(modalTsx, /重新检测|Check again/);
+
+  const antigravitySeries = ruleText(modalCss, '.usage-quota-modal [data-series="antigravity"]');
+  assert.match(antigravitySeries, /--usage-series:\s*var\(--/);
 
   const settingsTsx = readFileSync(new URL('../../settings/UsageStatsPanel.tsx', usageDir), 'utf8');
   assert.match(settingsTsx, /<QuotaOfflinePanel/);

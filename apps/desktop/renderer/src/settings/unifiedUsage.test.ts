@@ -95,3 +95,13 @@ test('polling stops at the safety cap and then clears loading', async () => {
   assert.equal(reads, 3);
   assert.deepEqual(settled, [false, false, false, true]);
 });
+
+test('local usage log registry includes antigravity alongside codex and claude_code', async () => {
+  const { readFileSync } = await import('node:fs');
+  const unified = readFileSync(new URL('./unifiedUsage.ts', import.meta.url), 'utf8');
+  assert.match(unified, /LOCAL_USAGE_LOGS\s*=\s*\['codex',\s*'claude_code',\s*'antigravity'\]/);
+  const panel = readFileSync(new URL('./UsageStatsPanel.tsx', import.meta.url), 'utf8');
+  assert.match(panel, /antigravity:\s*'Antigravity'/);
+  const attribution = readFileSync(new URL('./UsageAttribution.tsx', import.meta.url), 'utf8');
+  assert.match(attribution, /usageEngines\s*=\s*\['peer',\s*'codex',\s*'claude_code',\s*'antigravity',\s*'acp'\]/);
+});
