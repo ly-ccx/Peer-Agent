@@ -187,6 +187,7 @@ fn fresh_dispatch_clears_the_failed_run_question() {
         memory_refs: &[],
     };
     let mut turn = crate::provider::TurnExecutionState {
+        holds_lease: true,
         workspace_id: fixture.scope.clone(),
         workspace_path: fixture.workspace.path().to_owned(),
         conversation_id: fixture.parent.clone(),

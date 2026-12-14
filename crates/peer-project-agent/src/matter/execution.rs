@@ -1569,22 +1569,25 @@ mod tests {
             runtime_spec: None,
             handoff: None,
         };
-        let reject = || {
-            service.dispatch_run(
-                host.supervisor(),
-                &mut crate::provider::TurnExecutionState {
-                    current_input_anchors: vec!["input".into()],
-                    workspace_path: workspace.path().to_owned(),
-                    ..Default::default()
-                },
-                &op,
-                id,
-                original,
-                request(),
-            )
+        let dispatch = |state: &mut crate::provider::TurnExecutionState| {
+            service.dispatch_run(host.supervisor(), state, &op, id, original, request())
+        };
+        let mut state = crate::provider::TurnExecutionState {
+            holds_lease: false,
+            current_input_anchors: vec!["input".into()],
+            workspace_path: workspace.path().to_owned(),
+            ..Default::default()
         };
         assert!(matches!(
-            reject(),
+            dispatch(&mut state),
+            Err(MatterError::Rejected("invalid_execution_contract"))
+        ));
+        let mut leased = crate::provider::TurnExecutionState {
+            holds_lease: true,
+            ..state
+        };
+        assert!(matches!(
+            dispatch(&mut leased),
             Err(MatterError::Rejected("EXECUTION_CRITERIA_LIMIT"))
         ));
         assert!(service.outbox(scope).unwrap().is_empty());
@@ -1622,7 +1625,7 @@ mod tests {
                 .is_empty()
         );
         assert!(matches!(
-            reject(),
+            dispatch(&mut leased),
             Err(MatterError::Rejected("EXECUTION_CRITERIA_LIMIT"))
         ));
         let cancelled = service
@@ -1700,6 +1703,7 @@ mod tests {
                 .unwrap()
         };
         let mut state = crate::provider::TurnExecutionState {
+            holds_lease: true,
             current_input_anchors: vec!["input".into()],
             workspace_path: workspace.path().to_owned(),
             conversation_id: profile.agent_conversation_id.clone().unwrap(),
