@@ -111,3 +111,36 @@ test('external closure retains only the recorded audit fields in task details', 
   assert.deepEqual(binding?.deliveryHandoff, receipt);
   assert.match(details(binding), new RegExp(`已另行合入并结清.*origin/train.*${sha}.*补丁等价.*工作树已保留.*2026-12-13`));
 });
+
+test('compact matterGit lineage shortens repo paths, omits matching workspacePath, and preserves full path in tooltip and details', () => {
+  const matterGit = {
+    repo: '/Users/dev/peer/Peer-Agent',
+    baseBranch: 'PeerAgent/dev/0.1.0',
+    baseSha: sha,
+    taskBranch: 'PeerAgent/task/compact-lineage',
+    isolation: 'worktree',
+  };
+  const row = renderToStaticMarkup(TaskBranchLineage({ matterGit, workspacePath: '/Users/dev/peer', i18n, onOpen() {} }));
+  assert.match(row, /class="task-branch-lineage-repo">Peer-Agent<\/bdi>/);
+  assert.match(row, /class="task-branch-lineage-sep"[^>]*>·<\/span>/);
+  assert.match(row, /PeerAgent\/dev\/0\.1\.0@15f4a144.*data-icon="arrowRight".*PeerAgent\/task\/compact-lineage/);
+  assert.match(row, /class="task-branch-lineage-isolation" data-separated="true">worktree<\/span>/);
+  assert.match(row, /title="\/Users\/dev\/peer\/Peer-Agent · PeerAgent\/dev\/0\.1\.0@15f4a144 → PeerAgent\/task\/compact-lineage · worktree"/);
+
+  const sameWorkspace = renderToStaticMarkup(TaskBranchLineage({ matterGit, workspacePath: '/Users/dev/peer/Peer-Agent', i18n, onOpen() {} }));
+  assert.doesNotMatch(sameWorkspace, /task-branch-lineage-repo/);
+  assert.match(sameWorkspace, /title="\/Users\/dev\/peer\/Peer-Agent · /);
+
+  const shared = renderToStaticMarkup(TaskBranchLineage({
+    matterGit: { ...matterGit, isolation: 'main_workspace' },
+    workspacePath: '/Users/dev/peer',
+    i18n,
+    onOpen() {},
+  }));
+  assert.match(shared, />主工作区<\/span>/);
+
+  const scope = renderToStaticMarkup(TaskBranchLineageDetails({ matterGit, i18n }));
+  assert.match(scope, /目标仓库.*\/Users\/dev\/peer\/Peer-Agent/);
+  assert.match(scope, new RegExp(`title="${sha}"`));
+  assert.match(scope, /开发分支.*PeerAgent\/task\/compact-lineage/);
+});

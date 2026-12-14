@@ -15,7 +15,6 @@ import type { TaskConversationContext, TaskConversationRequest } from '../state/
 import { ComposerTouchBar } from '../conversation/ComposerTouchBar';
 import { ConversationSceneDrawer } from '../drawer/ConversationScene';
 import { CoordinationDecision } from '../coordination/CoordinationDecision';
-import { MatterLineage } from '../matter/MatterPrimitives';
 import { createMatterOperationIds } from '../matter/matterState';
 import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
@@ -461,9 +460,14 @@ function TaskWorkspace({
   return (
     <div className="bot-task-workspace" role="region" aria-labelledby={titleId} ref={rootRef} data-status={session.status}>
       <div className="bot-task-stage">
-        {matterRun ? <div className="task-branch-lineage"><MatterLineage git={matterRun.git} isZh={isZh} />{originJump}</div>
-          : <TaskBranchLineage binding={session.deliveryBinding} workspacePath={workspacePath}
-            i18n={i18n} onOpen={() => onOpenInspectorTab('coordination')} accessory={originJump} />}
+        <TaskBranchLineage
+          binding={session.deliveryBinding ?? matterRun?.deliveryBinding}
+          matterGit={matterRun?.git}
+          workspacePath={workspacePath}
+          i18n={i18n}
+          onOpen={() => onOpenInspectorTab('coordination')}
+          accessory={originJump}
+        />
 
         {(pendingApproval || approvalUnreadable) && <section className="bot-task-decision">
           <strong><PeerIcon name="info" size={16} />{isZh ? '待你决定' : 'Your decision'}</strong>
@@ -478,8 +482,10 @@ function TaskWorkspace({
             </>}
           </div>
         </section>}
-        {verifyUnknown && <div className="bot-task-notice" role="alert">{isZh ? '核验状态待确认' : 'Verification status unconfirmed'}
-          <button type="button" className="ui-button" onClick={async () => {
+        {verifyUnknown && <div className="bot-task-notice" data-tone="warn" role="alert">
+          <span className="bot-task-notice-icon" aria-hidden="true"><PeerIcon name="warning" size={15} /></span>
+          <span className="bot-task-notice-text">{isZh ? '核验状态待确认' : 'Verification status unconfirmed'}</span>
+          <button type="button" className="bot-task-notice-action" onClick={async () => {
             try {
               const result = await clientApi.projectAgentGetSession({ sessionId, detail: 'report' });
               if (result?.ok && readDrawerSession(result.session)?.sessionId === sessionId) {
@@ -498,7 +504,7 @@ function TaskWorkspace({
 
         {context?.question && !session.coordinationDecision ? (
           <div className="bot-task-notice" data-tone="warn" role="status">
-            <PeerIcon name="info" size={14} />
+            <span className="bot-task-notice-icon" aria-hidden="true"><PeerIcon name="info" size={15} /></span>
             <span className="bot-task-notice-text">
               {isZh ? `${profile.displayName} 正在等你答复：${context.question.content}` : `${profile.displayName} is asking: ${context.question.content}`}
             </span>
@@ -507,17 +513,26 @@ function TaskWorkspace({
 
         {failure ? (
           <div className="bot-task-notice" data-tone="danger" role="status">
-            <PeerIcon name="warning" size={14} />
-            <span className="bot-task-notice-text">
-              {failure.text}
+            <span className="bot-task-notice-icon" aria-hidden="true">
+              <PeerIcon name="warning" size={15} />
             </span>
+            <div className="bot-task-notice-body">
+              <span className="bot-task-notice-text">
+                {failure.plainText}
+              </span>
+              {failure.displayCode ? (
+                <code className="bot-task-notice-code">{failure.displayCode}</code>
+              ) : null}
+            </div>
             <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('brief')}>
               {i18n.t('projectAgent.matterFailure.details')}
             </button>
           </div>
         ) : verificationNotice ? (
           <div className="bot-task-notice" data-tone="danger" role="status">
-            <PeerIcon name="warning" size={14} />
+            <span className="bot-task-notice-icon" aria-hidden="true">
+              <PeerIcon name="warning" size={15} />
+            </span>
             <span className="bot-task-notice-text">{verificationNotice}</span>
             <button type="button" className="bot-task-notice-action" onClick={() => onOpenInspectorTab('verdict')}>
               {isZh ? '查看核验' : 'View verdict'}
@@ -532,6 +547,9 @@ function TaskWorkspace({
         ) : null}
         {cancelState?.failed ? (
           <div className="bot-task-notice" data-tone="danger" role="alert">
+            <span className="bot-task-notice-icon" aria-hidden="true">
+              <PeerIcon name="warning" size={15} />
+            </span>
             <span className="bot-task-notice-text">{i18n.t(isAwaitingBotReport(session)
               ? 'projectAgent.task.withdrawFailed' : 'projectAgent.task.cancelFailed')}</span>
           </div>
