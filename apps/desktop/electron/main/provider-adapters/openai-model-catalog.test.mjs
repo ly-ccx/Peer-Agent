@@ -658,3 +658,236 @@ test('listOpenAICompatibleModels enriches from registryCachePath without re-fetc
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('listOpenAICompatibleModels triggers miss refresh inside 24h cache, throttles private misses for 10 minutes, and refreshes again after cooldown', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const {
+    DEFAULT_CACHE_TTL_MS,
+    DEFAULT_MISS_REFRESH_COOLDOWN_MS,
+    fetchModelsDevRegistry,
+    resetModelsDevRegistryCacheForTests,
+  } = await import('./models-dev-registry.mjs');
+
+  const dir = mkdtempSync(join(tmpdir(), 'peer-catalog-miss-refresh-'));
+  const registryCachePath = join(dir, 'cache', 'models-dev-registry.json');
+  let currentTime = 1_700_000_000_000;
+  const now = () => currentTime;
+  let registryCalls = 0;
+
+  try {
+    resetModelsDevRegistryCacheForTests();
+    // Pre-warm 24h disk cache with only gpt-7.2-base, then clear memory cache (simulated restart).
+    await fetchModelsDevRegistry({
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          openai: {
+            models: {
+              'gpt-7.2-base': {
+                id: 'gpt-7.2-base',
+                name: 'GPT-7.2 Base',
+                reasoning: true,
+                modalities: { input: ['text', 'image'] },
+                limit: { context: 512_000, output: 64_000 },
+                cost: { input: 4, output: 20 },
+              },
+            },
+          },
+        }),
+      }),
+      cachePath: registryCachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    resetModelsDevRegistryCacheForTests();
+
+    const remotePayloads = [
+      {
+        openai: {
+          models: {
+            'gpt-7.2-base': {
+              id: 'gpt-7.2-base',
+              name: 'GPT-7.2 Base',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 512_000, output: 64_000 },
+              cost: { input: 4, output: 20 },
+            },
+            'gpt-7.3-fresh-catalog': {
+              id: 'gpt-7.3-fresh-catalog',
+              name: 'GPT-7.3 Fresh Catalog',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 1_050_000, output: 128_000 },
+              reasoning_options: [{ type: 'effort', values: ['low', 'medium', 'high', 'max'] }],
+              cost: { input: 6, output: 30 },
+            },
+          },
+        },
+      },
+      {
+        openai: {
+          models: {
+            'gpt-7.2-base': {
+              id: 'gpt-7.2-base',
+              name: 'GPT-7.2 Base',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 512_000, output: 64_000 },
+              cost: { input: 4, output: 20 },
+            },
+            'gpt-7.4-after-cooldown': {
+              id: 'gpt-7.4-after-cooldown',
+              name: 'GPT-7.4 After Cooldown',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 2_000_000, output: 256_000 },
+              cost: { input: 8, output: 40 },
+            },
+          },
+        },
+      },
+    ];
+    const registryFetchImpl = async () => {
+      const payload = remotePayloads[Math.min(registryCalls, remotePayloads.length - 1)];
+      registryCalls += 1;
+      return { ok: true, json: async () => payload };
+    };
+
+    // 1. Inside 24h TTL, encountering an unmatched model triggers 1 remote sync and matches it.
+    currentTime += 60_000;
+    const first = await listOpenAICompatibleModels({
+      baseUrl: 'https://api.openai.com/v1',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({ data: [{ id: 'gpt-7.2-base' }, { id: 'gpt-7.3-fresh-catalog' }] }),
+      }),
+      registryFetchImpl,
+      registryCachePath,
+      registryCacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      registryNow: now,
+    });
+    assert.equal(registryCalls, 1);
+    const fresh = first.models.find((model) => model.id === 'gpt-7.3-fresh-catalog');
+    assert.equal(fresh?.supportsVision, true);
+    assert.equal(fresh?.contextWindow, 1_050_000);
+    assert.deepEqual(fresh?.reasoningEffortValues, ['low', 'medium', 'high', 'max']);
+    assert.equal(fresh?.inputPrice, 6);
+
+    // 2. Inside 10-minute cooldown, encountering a private unmatched model does NOT re-fetch.
+    currentTime += 4 * 60 * 1000;
+    const second = await listOpenAICompatibleModels({
+      baseUrl: 'https://api.openai.com/v1',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({ data: [{ id: 'gpt-7.2-base' }, { id: 'corp-private-llm-v1' }] }),
+      }),
+      registryFetchImpl,
+      registryCachePath,
+      registryCacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      registryNow: now,
+    });
+    assert.equal(registryCalls, 1);
+    assert.equal(second.models.find((model) => model.id === 'gpt-7.2-base')?.contextWindow, 512_000);
+    assert.equal(second.models.find((model) => model.id === 'corp-private-llm-v1')?.inputPrice, undefined);
+
+    // 3. After 10-minute cooldown expires (still inside 24h TTL), another miss triggers 1 remote sync.
+    currentTime += DEFAULT_MISS_REFRESH_COOLDOWN_MS;
+    const third = await listOpenAICompatibleModels({
+      baseUrl: 'https://api.openai.com/v1',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({ data: [{ id: 'gpt-7.2-base' }, { id: 'gpt-7.4-after-cooldown' }] }),
+      }),
+      registryFetchImpl,
+      registryCachePath,
+      registryCacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      registryNow: now,
+    });
+    assert.equal(registryCalls, 2);
+    const postCooldown = third.models.find((model) => model.id === 'gpt-7.4-after-cooldown');
+    assert.equal(postCooldown?.contextWindow, 2_000_000);
+    assert.equal(postCooldown?.inputPrice, 8);
+  } finally {
+    resetModelsDevRegistryCacheForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('listOpenAICompatibleModels degrades gracefully when miss-refresh fails and preserves existing cache and snapshot', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const {
+    DEFAULT_CACHE_TTL_MS,
+    DEFAULT_MISS_REFRESH_COOLDOWN_MS,
+    fetchModelsDevRegistry,
+    resetModelsDevRegistryCacheForTests,
+  } = await import('./models-dev-registry.mjs');
+
+  const dir = mkdtempSync(join(tmpdir(), 'peer-catalog-miss-fail-'));
+  const registryCachePath = join(dir, 'cache', 'models-dev-registry.json');
+  let currentTime = 1_700_000_000_000;
+  const now = () => currentTime;
+  let registryCalls = 0;
+
+  try {
+    resetModelsDevRegistryCacheForTests();
+    await fetchModelsDevRegistry({
+      fetchImpl: async () => {
+        registryCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            openai: {
+              models: {
+                'gpt-7.2-cached-ok': {
+                  id: 'gpt-7.2-cached-ok',
+                  name: 'GPT-7.2 Cached OK',
+                  limit: { context: 512_000, output: 64_000 },
+                  cost: { input: 4, output: 20 },
+                },
+              },
+            },
+          }),
+        };
+      },
+      cachePath: registryCachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(registryCalls, 1);
+
+    currentTime += DEFAULT_MISS_REFRESH_COOLDOWN_MS;
+    const res = await listOpenAICompatibleModels({
+      baseUrl: 'https://api.openai.com/v1',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          data: [
+            { id: 'gpt-7.2-cached-ok' },
+            { id: 'gpt-6.3-astra' },
+            { id: 'corp-private-unmatched' },
+          ],
+        }),
+      }),
+      registryFetchImpl: async () => {
+        registryCalls += 1;
+        throw new Error('models.dev offline');
+      },
+      registryCachePath,
+      registryCacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      registryNow: now,
+    });
+    assert.equal(registryCalls, 2);
+    assert.equal(res.source, 'remote');
+    assert.equal(res.models.find((model) => model.id === 'gpt-7.2-cached-ok')?.contextWindow, 512_000);
+    assert.equal(res.models.find((model) => model.id === 'gpt-6.3-astra')?.supportsVision, true);
+    assert.equal(res.models.find((model) => model.id === 'corp-private-unmatched')?.inputPrice, undefined);
+  } finally {
+    resetModelsDevRegistryCacheForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

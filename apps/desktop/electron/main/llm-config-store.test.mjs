@@ -15,6 +15,12 @@ import {
   modelOauthCredentialKey,
 } from '@peer-agent/credential-helper';
 import { createLlmConfigStore as createLlmConfigStoreImpl } from './llm-config-store.mjs';
+import {
+  DEFAULT_CACHE_TTL_MS,
+  DEFAULT_MISS_REFRESH_COOLDOWN_MS,
+  fetchModelsDevRegistry,
+  resetModelsDevRegistryCacheForTests,
+} from './provider-adapters/models-dev-registry.mjs';
 import { createProviderAccessIpcRegistrations } from './ipc/register-provider-access-ipc.mjs';
 import { createProviderAccessApplicationService } from './provider-access-application-service.mjs';
 import { registerDesktopProjectAgent } from './project-agent/project-agent-host.mjs';
@@ -1894,6 +1900,237 @@ test('backfillMissingPricingFromModelsDev backfills gpt-6.3-astra vision, window
   const second = await store.backfillMissingPricingFromModelsDev({ cachePath });
   assert.equal(second.updated, 0);
   assert.equal(second.examined, 2);
+}));
+
+test('backfillMissingPricingFromModelsDev refreshes on cache miss within 24h TTL, enforces 10-minute cooldown, and retries after cooldown', async () => withStore(async ({ dir, configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const cachePath = path.join(dir, 'cache', 'models-dev-registry.json');
+  let currentTime = 1_700_000_000_000;
+  const now = () => currentTime;
+  let remoteCalls = 0;
+
+  try {
+    resetModelsDevRegistryCacheForTests();
+    // Seed a warm 24h disk cache containing only gpt-7.5-cached, then clear in-memory state.
+    await fetchModelsDevRegistry({
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          openai: {
+            models: {
+              'gpt-7.5-cached': {
+                id: 'gpt-7.5-cached',
+                name: 'GPT-7.5 Cached',
+                reasoning: true,
+                modalities: { input: ['text', 'image'] },
+                limit: { context: 512_000, output: 64_000 },
+                cost: { input: 4, output: 20 },
+              },
+            },
+          },
+        }),
+      }),
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    resetModelsDevRegistryCacheForTests();
+
+    const base = store.addProvider({
+      name: 'OpenAI API',
+      channelId: 'openai',
+      provider: 'openai',
+      authMethod: 'api_key',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-7.5-cached',
+      apiKey: 'sk-test',
+    });
+    const newlyPublished = store.addModel(base.groupId, {
+      model: 'gpt-7.6-new-online',
+    });
+
+    const payloads = [
+      {
+        openai: {
+          models: {
+            'gpt-7.5-cached': {
+              id: 'gpt-7.5-cached',
+              name: 'GPT-7.5 Cached',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 512_000, output: 64_000 },
+              cost: { input: 4, output: 20 },
+            },
+            'gpt-7.6-new-online': {
+              id: 'gpt-7.6-new-online',
+              name: 'GPT-7.6 New Online',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 1_050_000, output: 128_000 },
+              reasoning_options: [{ type: 'effort', values: ['low', 'high', 'max'] }],
+              cost: { input: 6, output: 30, cache_read: 0.6 },
+            },
+          },
+        },
+      },
+      {
+        openai: {
+          models: {
+            'gpt-7.5-cached': {
+              id: 'gpt-7.5-cached',
+              name: 'GPT-7.5 Cached',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 512_000, output: 64_000 },
+              cost: { input: 4, output: 20 },
+            },
+            'gpt-7.7-post-cooldown': {
+              id: 'gpt-7.7-post-cooldown',
+              name: 'GPT-7.7 Post Cooldown',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 2_000_000, output: 256_000 },
+              cost: { input: 9, output: 45 },
+            },
+          },
+        },
+      },
+    ];
+    const fetchImpl = async () => {
+      const payload = payloads[Math.min(remoteCalls, payloads.length - 1)];
+      remoteCalls += 1;
+      return { ok: true, json: async () => payload };
+    };
+
+    // 1. Inside 24h TTL, missing saved model triggers 1 remote sync and backfills metadata.
+    currentTime += 60_000;
+    const first = await store.backfillMissingPricingFromModelsDev({
+      fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(remoteCalls, 1);
+    assert.equal(first.updated, 2);
+    const reloadedNew = store.listProviders().find((item) => item.id === newlyPublished.id);
+    assert.equal(reloadedNew.supportsVision, true);
+    assert.equal(reloadedNew.contextWindow, 1_050_000);
+    assert.equal(reloadedNew.maxOutputTokens, 128_000);
+    assert.deepEqual(reloadedNew.reasoningEffortValues, ['low', 'high', 'max']);
+    assert.equal(reloadedNew.inputPrice, 6);
+    assert.equal(reloadedNew.outputPrice, 30);
+
+    // 2. Inside 10-minute cooldown, adding a private model must NOT re-trigger remote fetch.
+    store.addModel(base.groupId, { model: 'corp-private-saved-model' });
+    currentTime += 4 * 60 * 1000;
+    const second = await store.backfillMissingPricingFromModelsDev({
+      registryFetchImpl: fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(remoteCalls, 1);
+    assert.equal(second.updated, 0);
+
+    // 3. Once 10-minute cooldown passes (still within 24h TTL), another miss triggers 1 remote sync.
+    const postCooldownModel = store.addModel(base.groupId, { model: 'gpt-7.7-post-cooldown' });
+    currentTime += DEFAULT_MISS_REFRESH_COOLDOWN_MS;
+    const third = await store.backfillMissingPricingFromModelsDev({
+      fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(remoteCalls, 2);
+    assert.equal(third.updated, 1);
+    const reloadedPost = store.listProviders().find((item) => item.id === postCooldownModel.id);
+    assert.equal(reloadedPost.contextWindow, 2_000_000);
+    assert.equal(reloadedPost.inputPrice, 9);
+  } finally {
+    resetModelsDevRegistryCacheForTests();
+  }
+}));
+
+test('backfillMissingPricingFromModelsDev degrades gracefully on miss-refresh failure and keeps offline path intact', async () => withStore(async ({ dir, configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const cachePath = path.join(dir, 'cache', 'models-dev-registry.json');
+  let currentTime = 1_700_000_000_000;
+  const now = () => currentTime;
+  let remoteCalls = 0;
+
+  try {
+    resetModelsDevRegistryCacheForTests();
+    await fetchModelsDevRegistry({
+      fetchImpl: async () => {
+        remoteCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            openai: {
+              models: {
+                'gpt-7.5-preserved': {
+                  id: 'gpt-7.5-preserved',
+                  name: 'GPT-7.5 Preserved',
+                  reasoning: true,
+                  modalities: { input: ['text', 'image'] },
+                  limit: { context: 512_000, output: 64_000 },
+                  cost: { input: 4, output: 20 },
+                },
+              },
+            },
+          }),
+        };
+      },
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(remoteCalls, 1);
+
+    const cachedModel = store.addProvider({
+      name: 'OpenAI API',
+      channelId: 'openai',
+      provider: 'openai',
+      authMethod: 'api_key',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-7.5-preserved',
+      apiKey: 'sk-test',
+    });
+    const bundledModel = store.addModel(cachedModel.groupId, { model: 'gpt-6.3-astra' });
+    const privateModel = store.addModel(cachedModel.groupId, { model: 'corp-private-offline' });
+
+    // Advance past cooldown (inside 24h TTL) and fail the remote miss-refresh.
+    currentTime += DEFAULT_MISS_REFRESH_COOLDOWN_MS;
+    const result = await store.backfillMissingPricingFromModelsDev({
+      fetchImpl: async () => {
+        remoteCalls += 1;
+        throw new Error('models.dev unreachable');
+      },
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(remoteCalls, 2);
+    assert.equal(result.updated, 2);
+    assert.equal(result.examined, 3);
+    const rows = store.listProviders();
+    assert.equal(rows.find((item) => item.id === cachedModel.id)?.contextWindow, 512_000);
+    assert.equal(rows.find((item) => item.id === bundledModel.id)?.supportsVision, true);
+    assert.equal(rows.find((item) => item.id === privateModel.id)?.inputPrice, undefined);
+
+    // Offline / no-fetchImpl call path stays intact and performs no network I/O.
+    currentTime += DEFAULT_MISS_REFRESH_COOLDOWN_MS;
+    const offline = await store.backfillMissingPricingFromModelsDev({
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(remoteCalls, 2);
+    assert.equal(offline.updated, 0);
+    assert.equal(offline.examined, 3);
+  } finally {
+    resetModelsDevRegistryCacheForTests();
+  }
 }));
 
 

@@ -5,6 +5,7 @@ import { bundledModelPricingCatalog } from '@peer-agent/protocol';
 
 const MODELS_DEV_URL = 'https://models.dev/api.json';
 const DEFAULT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MISS_REFRESH_COOLDOWN_MS = 10 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 5000;
 const DISK_CACHE_SCHEMA_VERSION = 1;
 
@@ -24,10 +25,25 @@ const CAPABILITY_FIELDS = [
 
 const SCOPED_DOMESTIC_REGISTRY = Symbol('scopedDomesticRegistry');
 
-let cachedRegistry = null;
-let cachedAt = 0;
-let cachedKey = null;
+const cachedRegistries = new Map();
+const lastRemoteFetchAtByKey = new Map();
 const pendingRegistries = new Map();
+
+function normalizeCachePath(cachePath) {
+  return typeof cachePath === 'string' && cachePath.trim()
+    ? cachePath.trim()
+    : null;
+}
+
+function normalizeRegistryUrl(url) {
+  return typeof url === 'string' && url.trim()
+    ? url.trim()
+    : MODELS_DEV_URL;
+}
+
+function makeCacheKey(normalizedCachePath, normalizedUrl) {
+  return `${normalizedCachePath ?? ''}\0${normalizedUrl}`;
+}
 
 function resolveModelsDevCachePath(dataHome) {
   if (typeof dataHome !== 'string' || !dataHome.trim()) return undefined;
@@ -387,6 +403,13 @@ function isFresh(fetchedAt, timestamp, cacheTtlMs) {
     && timestamp - fetchedAt < cacheTtlMs;
 }
 
+function isWithinMissRefreshCooldown(lastFetchAt, timestamp, cooldownMs) {
+  if (!Number.isFinite(lastFetchAt)) return false;
+  if (!Number.isFinite(cooldownMs) || cooldownMs <= 0) return false;
+  const elapsed = timestamp - lastFetchAt;
+  return elapsed >= 0 && elapsed < cooldownMs;
+}
+
 async function readDiskCache(cachePath) {
   if (!cachePath) return null;
   try {
@@ -453,50 +476,107 @@ function lookupModelsDevMetadata(registry, modelId, baseUrl) {
   return undefined;
 }
 
-async function fetchModelsDevRegistry({
+async function resolveFallbackRegistry(cacheKey, normalizedCachePath, diskCache, fallbackRegistry) {
+  const cached = cachedRegistries.get(cacheKey);
+  if (cached?.registry && (!diskCache || cached.fetchedAt >= diskCache.fetchedAt)) {
+    return cached.registry;
+  }
+  if (diskCache) return mergeOnlineDataWithOffline(diskCache.data);
+  if (normalizedCachePath) {
+    const lateDiskCache = await readDiskCache(normalizedCachePath);
+    if (lateDiskCache) return mergeOnlineDataWithOffline(lateDiskCache.data);
+  }
+  if (fallbackRegistry) return fallbackRegistry;
+  return offlineRegistry();
+}
+
+async function executeModelsDevFetch({
   fetchImpl,
   cachePath,
+  url = MODELS_DEV_URL,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+  forceRefresh = false,
+  missRefreshCooldownMs,
   now = Date.now,
+  fallbackRegistry,
 } = {}) {
-  const normalizedCachePath = typeof cachePath === 'string' && cachePath.trim()
-    ? cachePath.trim()
-    : null;
+  const normalizedCachePath = normalizeCachePath(cachePath);
+  const normalizedUrl = normalizeRegistryUrl(url);
   const hasFetch = typeof fetchImpl === 'function';
 
   // Unit-test isolation: when neither fetchImpl nor a cachePath is provided,
   // return the bundled offline catalog without performing network I/O.
-  if (!hasFetch && !normalizedCachePath) return offlineRegistry();
-
-  const cacheKey = normalizedCachePath ?? '';
-  const timestamp = now();
-  if (cachedRegistry && cachedKey === cacheKey && isFresh(cachedAt, timestamp, cacheTtlMs)) {
-    return cachedRegistry;
+  if (!hasFetch && !normalizedCachePath) {
+    return { registry: fallbackRegistry ?? offlineRegistry(), refreshed: false };
   }
-  const existingPending = pendingRegistries.get(cacheKey);
-  if (existingPending) return existingPending;
+
+  const cacheKey = makeCacheKey(normalizedCachePath, normalizedUrl);
+
+  if (!forceRefresh) {
+    const cached = cachedRegistries.get(cacheKey);
+    if (cached && isFresh(cached.fetchedAt, now(), cacheTtlMs)) {
+      return { registry: cached.registry, refreshed: false };
+    }
+    const existingPending = pendingRegistries.get(cacheKey);
+    if (existingPending) return existingPending.promise;
+  } else {
+    if (!hasFetch) {
+      const registry = await resolveFallbackRegistry(cacheKey, normalizedCachePath, null, fallbackRegistry);
+      return { registry, refreshed: false };
+    }
+    const existingPending = pendingRegistries.get(cacheKey);
+    if (existingPending) {
+      if (existingPending.forceRefresh) return existingPending.promise;
+      const settled = await existingPending.promise;
+      const activeForcePending = pendingRegistries.get(cacheKey);
+      if (activeForcePending?.forceRefresh) return activeForcePending.promise;
+      if (
+        missRefreshCooldownMs !== undefined
+        && isWithinMissRefreshCooldown(lastRemoteFetchAtByKey.get(cacheKey), now(), missRefreshCooldownMs)
+      ) {
+        return { registry: settled.registry, refreshed: settled.refreshed };
+      }
+    }
+    if (
+      missRefreshCooldownMs !== undefined
+      && isWithinMissRefreshCooldown(lastRemoteFetchAtByKey.get(cacheKey), now(), missRefreshCooldownMs)
+    ) {
+      const cached = cachedRegistries.get(cacheKey);
+      const registry = cached?.registry
+        ?? fallbackRegistry
+        ?? await resolveFallbackRegistry(cacheKey, normalizedCachePath, null, fallbackRegistry);
+      return { registry, refreshed: false };
+    }
+  }
 
   const task = (async () => {
+    let diskCache = null;
     try {
-      const diskCache = normalizedCachePath ? await readDiskCache(normalizedCachePath) : null;
-      if (diskCache && isFresh(diskCache.fetchedAt, now(), cacheTtlMs)) {
-        const merged = mergeOnlineDataWithOffline(diskCache.data);
-        cachedRegistry = merged;
-        cachedAt = diskCache.fetchedAt;
-        cachedKey = cacheKey;
-        return merged;
+      if (!forceRefresh) {
+        diskCache = normalizedCachePath ? await readDiskCache(normalizedCachePath) : null;
+        if (diskCache && isFresh(diskCache.fetchedAt, now(), cacheTtlMs)) {
+          const merged = mergeOnlineDataWithOffline(diskCache.data);
+          cachedRegistries.set(cacheKey, { registry: merged, fetchedAt: diskCache.fetchedAt });
+          return { registry: merged, refreshed: false };
+        }
+
+        if (!hasFetch) {
+          return {
+            registry: diskCache ? mergeOnlineDataWithOffline(diskCache.data) : offlineRegistry(),
+            refreshed: false,
+          };
+        }
       }
 
-      if (!hasFetch) {
-        return diskCache ? mergeOnlineDataWithOffline(diskCache.data) : offlineRegistry();
-      }
+      const attemptAt = now();
+      lastRemoteFetchAtByKey.set(cacheKey, attemptAt);
 
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
       timeout.unref?.();
       try {
-        const response = await fetchImpl(MODELS_DEV_URL, {
+        const response = await fetchImpl(normalizedUrl, {
           headers: { accept: 'application/json' },
           signal: controller.signal,
         });
@@ -509,27 +589,82 @@ async function fetchModelsDevRegistry({
         if (normalizedCachePath) {
           await writeDiskCache(normalizedCachePath, fetchedAt, compacted);
         }
-        cachedRegistry = merged;
-        cachedAt = fetchedAt;
-        cachedKey = cacheKey;
-        return merged;
+        cachedRegistries.set(cacheKey, { registry: merged, fetchedAt });
+        lastRemoteFetchAtByKey.set(cacheKey, fetchedAt);
+        return { registry: merged, refreshed: true };
       } catch {
-        // Keep the stale disk cache merged over bundled catalog available on failure.
-        if (diskCache) return mergeOnlineDataWithOffline(diskCache.data);
-        if (cachedRegistry && cachedKey === cacheKey) return cachedRegistry;
-        return offlineRegistry();
+        // Keep existing memory/disk cache merged over bundled catalog available on failure.
+        const registry = await resolveFallbackRegistry(
+          cacheKey,
+          normalizedCachePath,
+          diskCache,
+          fallbackRegistry,
+        );
+        return { registry, refreshed: false };
       } finally {
         clearTimeout(timeout);
       }
     } finally {
-      if (pendingRegistries.get(cacheKey) === task) {
+      if (pendingRegistries.get(cacheKey)?.promise === task) {
         pendingRegistries.delete(cacheKey);
       }
     }
   })();
 
-  pendingRegistries.set(cacheKey, task);
+  pendingRegistries.set(cacheKey, { promise: task, forceRefresh });
   return task;
+}
+
+async function fetchModelsDevRegistry({
+  fetchImpl,
+  cachePath,
+  url = MODELS_DEV_URL,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+  forceRefresh = false,
+  missRefreshCooldownMs,
+  now = Date.now,
+} = {}) {
+  const { registry } = await executeModelsDevFetch({
+    fetchImpl,
+    cachePath,
+    url,
+    timeoutMs,
+    cacheTtlMs,
+    forceRefresh,
+    missRefreshCooldownMs,
+    now,
+  });
+  return registry;
+}
+
+/**
+ * Trigger a cooldown-gated remote models.dev refresh on cache miss while inside the 24h TTL.
+ * Bypasses the 24h TTL when no remote request has been made for this cacheKey yet or when
+ * at least `missRefreshCooldownMs` has elapsed since the last remote request attempt.
+ * Returns `{ registry, refreshed }`.
+ */
+async function refreshModelsDevRegistryOnMiss({
+  fetchImpl,
+  cachePath,
+  url = MODELS_DEV_URL,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+  missRefreshCooldownMs = DEFAULT_MISS_REFRESH_COOLDOWN_MS,
+  now = Date.now,
+  fallbackRegistry,
+} = {}) {
+  return executeModelsDevFetch({
+    fetchImpl,
+    cachePath,
+    url,
+    timeoutMs,
+    cacheTtlMs,
+    forceRefresh: true,
+    missRefreshCooldownMs,
+    now,
+    fallbackRegistry,
+  });
 }
 
 function mergeDefinedFallback(primary, fallback) {
@@ -580,6 +715,38 @@ function enrichModelsWithRegistry(models, registry, baseUrl) {
   });
 }
 
+function resolveBackfillPolicy(item) {
+  const skipPricing = ['manual', 'provider', 'gemini-official-reference'].includes(item.pricingSource);
+  const skipCapabilities = item.authMethod === 'oauth_chatgpt'
+    || ['manual', 'provider'].includes(item.metadataSource)
+    || item.pricingSource === 'provider';
+
+  // Some provider adapters explicitly own cache semantics and remove unsupported
+  // cache prices while normalizing their catalog records. Do not reintroduce those
+  // fields from the reference registry or read -> backfill will never be idempotent.
+  const skipCacheWrite = item.authMethod === 'oauth_chatgpt';
+  return { skipPricing, skipCapabilities, skipCacheWrite };
+}
+
+function canBackfillFromRegistry(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (!normalizeModelId(item.model ?? item.id)) return false;
+  const { skipPricing, skipCapabilities, skipCacheWrite } = resolveBackfillPolicy(item);
+  if (skipPricing && skipCapabilities) return false;
+  if (!skipPricing) {
+    const hasMissingPrice = PRICING_FIELDS.some(
+      (field) => !(skipCacheWrite && field === 'cacheWritePrice') && item[field] === undefined,
+    );
+    if (hasMissingPrice) return true;
+  }
+  if (!skipCapabilities) {
+    const hasMissingCapability = CAPABILITY_FIELDS.some((field) => item[field] === undefined)
+      || item.reasoningEffortValues === undefined;
+    if (hasMissingCapability) return true;
+  }
+  return false;
+}
+
 /**
  * Fill missing price and capability/window fields on a saved provider/model record from models.dev.
  * Never overwrites existing finite prices, booleans, window limits, or explicit declarations.
@@ -592,15 +759,7 @@ function fillMissingPricingFromRegistry(item, registry) {
   const metadata = lookupModelsDevMetadata(registry, modelId, item.baseUrl);
   if (!metadata) return { item, changed: false };
 
-  const skipPricing = ['manual', 'provider', 'gemini-official-reference'].includes(item.pricingSource);
-  const skipCapabilities = item.authMethod === 'oauth_chatgpt'
-    || ['manual', 'provider'].includes(item.metadataSource)
-    || item.pricingSource === 'provider';
-
-  // Some provider adapters explicitly own cache semantics and remove unsupported
-  // cache prices while normalizing their catalog records. Do not reintroduce those
-  // fields from the reference registry or read -> backfill will never be idempotent.
-  const skipCacheWrite = item.authMethod === 'oauth_chatgpt';
+  const { skipPricing, skipCapabilities, skipCacheWrite } = resolveBackfillPolicy(item);
 
   let pricingChanged = false;
   let capabilityChanged = false;
@@ -655,18 +814,19 @@ function fillMissingPricingFromRegistry(item, registry) {
 }
 
 function resetModelsDevRegistryCacheForTests() {
-  cachedRegistry = null;
-  cachedAt = 0;
-  cachedKey = null;
+  cachedRegistries.clear();
+  lastRemoteFetchAtByKey.clear();
   pendingRegistries.clear();
 }
 
 export {
   MODELS_DEV_URL,
   DEFAULT_CACHE_TTL_MS,
+  DEFAULT_MISS_REFRESH_COOLDOWN_MS,
   PRICING_FIELDS,
   CAPABILITY_FIELDS,
   buildModelsDevIndex,
+  canBackfillFromRegistry,
   canonicalizeModelId,
   enrichModelsWithRegistry,
   fetchModelsDevRegistry,
@@ -674,6 +834,7 @@ export {
   lookupModelsDevMetadata,
   normalizeModelsDevEntry,
   reasoningEffortValuesFromOptions,
+  refreshModelsDevRegistryOnMiss,
   resetModelsDevRegistryCacheForTests,
   resolveModelsDevCachePath,
 };

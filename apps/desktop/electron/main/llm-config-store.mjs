@@ -42,8 +42,11 @@ import {
   usesMaxCompletionTokens,
 } from './provider-encoders/openai-completion-tokens.mjs';
 import {
+  canBackfillFromRegistry,
   fetchModelsDevRegistry,
   fillMissingPricingFromRegistry,
+  lookupModelsDevMetadata,
+  refreshModelsDevRegistryOnMiss,
 } from './provider-adapters/models-dev-registry.mjs';
 import { fetchWithConnectionRecovery } from './provider-transports/recovering-fetch.mjs';
 
@@ -1740,13 +1743,44 @@ export function createLlmConfigStore({
    */
   async function backfillMissingPricingFromModelsDev({
     fetchImpl,
+    registryFetchImpl,
     cachePath,
     timeoutMs,
     cacheTtlMs,
+    missRefreshCooldownMs,
+    now,
   } = {}) {
-    const registry = await fetchModelsDevRegistry({ fetchImpl, cachePath, timeoutMs, cacheTtlMs });
+    const effectiveFetchImpl = typeof fetchImpl === 'function'
+      ? fetchImpl
+      : (typeof registryFetchImpl === 'function' ? registryFetchImpl : undefined);
+    const registryOptions = {
+      fetchImpl: effectiveFetchImpl,
+      cachePath,
+      timeoutMs,
+      cacheTtlMs,
+      now,
+    };
+    let registry = await fetchModelsDevRegistry(registryOptions);
     if (!registry || registry.size === 0) {
       return { updated: 0, examined: 0, skipped: true };
+    }
+
+    if (effectiveFetchImpl) {
+      const snapshotItems = readAll();
+      const hasMiss = snapshotItems.some((item) => (
+        canBackfillFromRegistry(item)
+        && lookupModelsDevMetadata(registry, item.model ?? item.id, item.baseUrl) === undefined
+      ));
+      if (hasMiss) {
+        const { registry: refreshedRegistry } = await refreshModelsDevRegistryOnMiss({
+          ...registryOptions,
+          ...(missRefreshCooldownMs !== undefined ? { missRefreshCooldownMs } : {}),
+          fallbackRegistry: registry,
+        });
+        if (refreshedRegistry && refreshedRegistry.size > 0) {
+          registry = refreshedRegistry;
+        }
+      }
     }
 
     return withModelConfigLock(configFile, () => {

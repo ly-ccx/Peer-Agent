@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  DEFAULT_CACHE_TTL_MS,
+  DEFAULT_MISS_REFRESH_COOLDOWN_MS,
   MODELS_DEV_URL,
   buildModelsDevIndex,
   canonicalizeModelId,
@@ -11,6 +13,7 @@ import {
   fetchModelsDevRegistry,
   fillMissingPricingFromRegistry,
   lookupModelsDevMetadata,
+  refreshModelsDevRegistryOnMiss,
   resetModelsDevRegistryCacheForTests,
   resolveModelsDevCachePath,
 } from './models-dev-registry.mjs';
@@ -531,4 +534,349 @@ test('fillMissingPricingFromRegistry backfills missing capabilities/windows with
   assert.equal(providerOwned.item.supportsVision, undefined);
   assert.equal(providerOwned.item.contextWindow, undefined);
   assert.equal(providerOwned.item.inputPrice, undefined);
+});
+
+test('miss refresh bypasses fresh 24h cache after 10-minute cooldown, throttles repeats inside cooldown, and allows refresh again once cooldown expires', async () => {
+  assert.equal(DEFAULT_MISS_REFRESH_COOLDOWN_MS, 10 * 60 * 1000);
+  const dir = mkdtempSync(path.join(tmpdir(), 'peer-models-dev-miss-cooldown-'));
+  try {
+    const cachePath = resolveModelsDevCachePath(dir);
+    let currentTime = 1_700_000_000_000;
+    const now = () => currentTime;
+    let fetchCalls = 0;
+
+    const payloads = [
+      {
+        openai: {
+          models: {
+            'gpt-7.1-base': {
+              id: 'gpt-7.1-base',
+              name: 'GPT-7.1 Base',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 512_000, output: 64_000 },
+              cost: { input: 4, output: 20 },
+            },
+          },
+        },
+      },
+      {
+        openai: {
+          models: {
+            'gpt-7.1-base': {
+              id: 'gpt-7.1-base',
+              name: 'GPT-7.1 Base',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 512_000, output: 64_000 },
+              cost: { input: 4, output: 20 },
+            },
+            'gpt-7.2-fresh': {
+              id: 'gpt-7.2-fresh',
+              name: 'GPT-7.2 Fresh',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 1_050_000, output: 128_000 },
+              reasoning_options: [{ type: 'effort', values: ['low', 'high', 'max'] }],
+              cost: { input: 6, output: 30 },
+            },
+          },
+        },
+      },
+      {
+        openai: {
+          models: {
+            'gpt-7.1-base': {
+              id: 'gpt-7.1-base',
+              name: 'GPT-7.1 Base',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 512_000, output: 64_000 },
+              cost: { input: 4, output: 20 },
+            },
+            'gpt-7.3-post-cooldown': {
+              id: 'gpt-7.3-post-cooldown',
+              name: 'GPT-7.3 Post Cooldown',
+              reasoning: true,
+              modalities: { input: ['text', 'image'] },
+              limit: { context: 2_000_000, output: 256_000 },
+              cost: { input: 7, output: 35 },
+            },
+          },
+        },
+      },
+    ];
+
+    const fetchImpl = async () => {
+      const payload = payloads[Math.min(fetchCalls, payloads.length - 1)];
+      fetchCalls += 1;
+      return { ok: true, json: async () => payload };
+    };
+
+    resetModelsDevRegistryCacheForTests();
+    // 1. Initial cold fetch at t=0 caches gpt-7.1-base for 24h and sets lastRemoteFetchAt=t0.
+    const initial = await fetchModelsDevRegistry({
+      fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(lookupModelsDevMetadata(initial, 'gpt-7.1-base')?.contextWindow, 512_000);
+    assert.equal(lookupModelsDevMetadata(initial, 'gpt-7.2-fresh'), undefined);
+
+    // 2. Within 10-minute cooldown (t=+5m), miss refresh is skipped.
+    currentTime += 5 * 60 * 1000;
+    const throttled = await refreshModelsDevRegistryOnMiss({
+      fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+      fallbackRegistry: initial,
+    });
+    assert.equal(fetchCalls, 1);
+    assert.equal(throttled.refreshed, false);
+    assert.equal(lookupModelsDevMetadata(throttled.registry, 'gpt-7.2-fresh'), undefined);
+
+    // 3. At exact 10-minute cooldown boundary (t=+10m, still inside 24h TTL), miss refresh runs
+    //    and atomically updates both memory and disk cache.
+    currentTime += 5 * 60 * 1000;
+    const refreshed = await refreshModelsDevRegistryOnMiss({
+      fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+      fallbackRegistry: initial,
+    });
+    assert.equal(fetchCalls, 2);
+    assert.equal(refreshed.refreshed, true);
+    const freshMeta = lookupModelsDevMetadata(refreshed.registry, 'gpt-7.2-fresh');
+    assert.equal(freshMeta?.contextWindow, 1_050_000);
+    assert.deepEqual(freshMeta?.reasoningEffortValues, ['low', 'high', 'max']);
+    assert.deepEqual(readdirSync(path.dirname(cachePath)), ['models-dev-registry.json']);
+    const persisted = JSON.parse(readFileSync(cachePath, 'utf8'));
+    assert.equal(persisted.fetchedAt, currentTime);
+    assert.equal(persisted.data.openai.models['gpt-7.2-fresh'].limit.context, 1_050_000);
+
+    // 4. Inside 10-minute cooldown after refresh (t=+15m), another private-model miss is skipped.
+    currentTime += 5 * 60 * 1000;
+    const throttledAgain = await refreshModelsDevRegistryOnMiss({
+      fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+      fallbackRegistry: refreshed.registry,
+    });
+    assert.equal(fetchCalls, 2);
+    assert.equal(throttledAgain.refreshed, false);
+
+    // 5. Once cooldown expires again (t=+20m, still inside 24h TTL), remote refresh is allowed again.
+    currentTime += 5 * 60 * 1000;
+    const afterCooldown = await fetchModelsDevRegistry({
+      fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      forceRefresh: true,
+      missRefreshCooldownMs: DEFAULT_MISS_REFRESH_COOLDOWN_MS,
+      now,
+    });
+    assert.equal(fetchCalls, 3);
+    assert.equal(lookupModelsDevMetadata(afterCooldown, 'gpt-7.3-post-cooldown')?.contextWindow, 2_000_000);
+  } finally {
+    resetModelsDevRegistryCacheForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('warm 24h disk cache with no in-process remote fetch allows one immediate miss refresh and deduplicates concurrent refreshes', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'peer-models-dev-warm-disk-miss-'));
+  try {
+    const cachePath = resolveModelsDevCachePath(dir);
+    let currentTime = 1_700_000_000_000;
+    const now = () => currentTime;
+    let seedCalls = 0;
+
+    resetModelsDevRegistryCacheForTests();
+    await fetchModelsDevRegistry({
+      fetchImpl: async () => {
+        seedCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            openai: {
+              models: {
+                'gpt-7.1-warm': {
+                  id: 'gpt-7.1-warm',
+                  name: 'GPT-7.1 Warm',
+                  cost: { input: 3, output: 15 },
+                },
+              },
+            },
+          }),
+        };
+      },
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(seedCalls, 1);
+
+    // Simulate restart: in-memory cache and lastRemoteFetchAt cleared while 24h disk cache stays fresh.
+    resetModelsDevRegistryCacheForTests();
+    currentTime += 60_000;
+    let remoteCalls = 0;
+    const fetchImpl = async () => {
+      remoteCalls += 1;
+      await Promise.resolve();
+      return {
+        ok: true,
+        json: async () => ({
+          openai: {
+            models: {
+              'gpt-7.1-warm': {
+                id: 'gpt-7.1-warm',
+                name: 'GPT-7.1 Warm',
+                cost: { input: 3, output: 15 },
+              },
+              'gpt-7.2-newly-published': {
+                id: 'gpt-7.2-newly-published',
+                name: 'GPT-7.2 Newly Published',
+                reasoning: true,
+                modalities: { input: ['text', 'image'] },
+                limit: { context: 1_000_000, output: 128_000 },
+                cost: { input: 5, output: 25 },
+              },
+            },
+          },
+        }),
+      };
+    };
+
+    const warm = await fetchModelsDevRegistry({
+      fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(remoteCalls, 0);
+    assert.equal(lookupModelsDevMetadata(warm, 'gpt-7.1-warm')?.inputPrice, 3);
+    assert.equal(lookupModelsDevMetadata(warm, 'gpt-7.2-newly-published'), undefined);
+
+    // Two concurrent miss refreshes coalesce into a single remote request.
+    const [firstMiss, secondMiss] = await Promise.all([
+      refreshModelsDevRegistryOnMiss({
+        fetchImpl,
+        cachePath,
+        cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+        now,
+        fallbackRegistry: warm,
+      }),
+      refreshModelsDevRegistryOnMiss({
+        fetchImpl,
+        cachePath,
+        cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+        now,
+        fallbackRegistry: warm,
+      }),
+    ]);
+    assert.equal(remoteCalls, 1);
+    assert.equal(firstMiss.refreshed, true);
+    assert.equal(secondMiss.refreshed, true);
+    assert.equal(lookupModelsDevMetadata(firstMiss.registry, 'gpt-7.2-newly-published')?.contextWindow, 1_000_000);
+
+    // Subsequent miss within cooldown skips network.
+    currentTime += 60_000;
+    const skipped = await refreshModelsDevRegistryOnMiss({
+      fetchImpl,
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+      fallbackRegistry: firstMiss.registry,
+    });
+    assert.equal(remoteCalls, 1);
+    assert.equal(skipped.refreshed, false);
+  } finally {
+    resetModelsDevRegistryCacheForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('miss refresh failure degrades gracefully, preserves warm cache and bundled snapshot, and still enters cooldown', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'peer-models-dev-miss-fail-'));
+  try {
+    const cachePath = resolveModelsDevCachePath(dir);
+    let currentTime = 1_700_000_000_000;
+    const now = () => currentTime;
+    let fetchCalls = 0;
+
+    resetModelsDevRegistryCacheForTests();
+    const initial = await fetchModelsDevRegistry({
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            openai: {
+              models: {
+                'gpt-7.1-preserved': {
+                  id: 'gpt-7.1-preserved',
+                  name: 'GPT-7.1 Preserved',
+                  limit: { context: 512_000, output: 64_000 },
+                  cost: { input: 4, output: 20 },
+                },
+              },
+            },
+          }),
+        };
+      },
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+    });
+    assert.equal(fetchCalls, 1);
+    const initialFetchedAt = currentTime;
+
+    // Advance past 10-minute cooldown (still within 24h TTL) and fail the remote miss refresh.
+    currentTime += DEFAULT_MISS_REFRESH_COOLDOWN_MS;
+    const failed = await refreshModelsDevRegistryOnMiss({
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        throw new Error('models.dev unreachable');
+      },
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+      fallbackRegistry: initial,
+    });
+    assert.equal(fetchCalls, 2);
+    assert.equal(failed.refreshed, false);
+    // Warm cache, bundled snapshot, and domestic CNY pricing all stay intact.
+    assert.equal(lookupModelsDevMetadata(failed.registry, 'gpt-7.1-preserved')?.contextWindow, 512_000);
+    assert.equal(lookupModelsDevMetadata(failed.registry, 'gpt-5.3-codex')?.inputPrice, 1.75);
+    const [domestic] = enrichModelsWithRegistry([{ id: 'kimi-k3' }], failed.registry, 'https://api.moonshot.cn/v1');
+    assert.equal(domestic.currency, 'CNY');
+    assert.equal(domestic.inputPrice, 20);
+    // Disk cache remains untouched.
+    const persisted = JSON.parse(readFileSync(cachePath, 'utf8'));
+    assert.equal(persisted.fetchedAt, initialFetchedAt);
+    assert.equal(persisted.data.openai.models['gpt-7.1-preserved'].limit.context, 512_000);
+
+    // Another miss 1 minute later does not hammer the failing endpoint during cooldown.
+    currentTime += 60_000;
+    const throttledAfterFailure = await refreshModelsDevRegistryOnMiss({
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        throw new Error('should not retry within cooldown');
+      },
+      cachePath,
+      cacheTtlMs: DEFAULT_CACHE_TTL_MS,
+      now,
+      fallbackRegistry: failed.registry,
+    });
+    assert.equal(fetchCalls, 2);
+    assert.equal(throttledAfterFailure.refreshed, false);
+  } finally {
+    resetModelsDevRegistryCacheForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

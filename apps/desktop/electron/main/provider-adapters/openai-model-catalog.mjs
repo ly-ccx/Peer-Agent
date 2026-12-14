@@ -2,7 +2,9 @@ import { geminiReferencePrice } from "./gemini-model-catalog.mjs";
 import {
   enrichModelsWithRegistry,
   fetchModelsDevRegistry,
+  lookupModelsDevMetadata,
   reasoningEffortValuesFromOptions,
+  refreshModelsDevRegistryOnMiss,
 } from './models-dev-registry.mjs';
 import { fetchWithConnectionRecovery } from '../provider-transports/recovering-fetch.mjs';
 import {
@@ -413,6 +415,14 @@ function normalizeApiModelList(data, wire) {
     .filter((m) => m.id);
 }
 
+function hasUnmatchedCatalogModels(models, registry, baseUrl) {
+  return models.some((model) => {
+    const modelId = model?.id ?? model?.model;
+    if (typeof modelId !== 'string' || !modelId.trim()) return false;
+    return lookupModelsDevMetadata(registry, modelId, baseUrl) === undefined;
+  });
+}
+
 /**
  * 从自带 API key 的 provider 远程拉取可用模型(OpenAI /models 及兼容端点)。
  *
@@ -426,6 +436,10 @@ function normalizeApiModelList(data, wire) {
  *
  * @param {{ baseUrl?: string, headers?: Record<string,string>, wire?: string,
  *           apiKey?: string, timeoutMs?: number, fetchImpl?: typeof fetch,
+ *           registryFetchImpl?: typeof fetch, registryCachePath?: string,
+ *           registryCacheTtlMs?: number, registryMissRefreshCooldownMs?: number,
+ *           registryNow?: () => number, missRefreshCooldownMs?: number,
+ *           now?: () => number,
  *           modelCatalog?: { wire?: string, baseUrl?: string,
  *                            headers?: Record<string,string>, fallbackCatalog?: Array<{id:string,label:string}> } }} params
  * @returns {Promise<{ models: Array<{id:string,label:string}>, source: 'remote' }>}
@@ -439,6 +453,11 @@ export async function listOpenAICompatibleModels({
   fetchImpl,
   registryFetchImpl,
   registryCachePath,
+  registryCacheTtlMs,
+  registryMissRefreshCooldownMs,
+  registryNow,
+  missRefreshCooldownMs,
+  now,
   modelCatalog,
 } = {}) {
   if (modelCatalog) {
@@ -450,6 +469,11 @@ export async function listOpenAICompatibleModels({
       fetchImpl,
       registryFetchImpl,
       registryCachePath,
+      registryCacheTtlMs,
+      registryMissRefreshCooldownMs,
+      registryNow,
+      missRefreshCooldownMs,
+      now,
       modelCatalog,
     });
   }
@@ -501,12 +525,35 @@ export async function listOpenAICompatibleModels({
   // A provider fetch mock should not accidentally become the registry transport too.
   // Production enrichment passes registryFetchImpl + registryCachePath (online refresh
   // with local disk cache merged over the bundled offline pricing catalog).
-  const registry = fetchImpl && !registryFetchImpl && !registryCachePath
+  const skipRegistry = Boolean(fetchImpl && !registryFetchImpl && !registryCachePath);
+  const effectiveMissRefreshCooldownMs = registryMissRefreshCooldownMs ?? missRefreshCooldownMs;
+  const effectiveNow = registryNow ?? now;
+  const registryOptions = {
+    fetchImpl: registryFetchImpl,
+    cachePath: registryCachePath,
+    ...(registryCacheTtlMs !== undefined ? { cacheTtlMs: registryCacheTtlMs } : {}),
+    ...(effectiveNow !== undefined ? { now: effectiveNow } : {}),
+  };
+  let registry = skipRegistry
     ? new Map()
-    : await fetchModelsDevRegistry({ fetchImpl: registryFetchImpl, cachePath: registryCachePath });
+    : await fetchModelsDevRegistry(registryOptions);
   const referenceModels = catalogWire === 'gemini' && new URL(root).origin === 'https://generativelanguage.googleapis.com'
     ? providerModels.map(model => ({ ...model, ...geminiReferencePrice(model.id) }))
     : providerModels;
+  if (
+    !skipRegistry
+    && typeof registryFetchImpl === 'function'
+    && hasUnmatchedCatalogModels(referenceModels, registry, root)
+  ) {
+    const { registry: refreshedRegistry } = await refreshModelsDevRegistryOnMiss({
+      ...registryOptions,
+      ...(effectiveMissRefreshCooldownMs !== undefined
+        ? { missRefreshCooldownMs: effectiveMissRefreshCooldownMs }
+        : {}),
+      fallbackRegistry: registry,
+    });
+    if (refreshedRegistry) registry = refreshedRegistry;
+  }
   const models = enrichModelsWithRegistry(referenceModels, registry, root);
   return { models, source: 'remote' };
 }
