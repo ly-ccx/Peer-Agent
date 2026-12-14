@@ -1,14 +1,65 @@
 use super::*;
 
-// Billing is independent of command output. Accept only a structured
-// background retry for this fixture and require it to settle on restart.
+// ADR 161 D2.5 maintenance diagnostics can interleave with JSON billing events.
+fn billing_event(line: &str) -> Option<Value> {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    let maintenance = if let Some(percent) = line.strip_prefix("store-index low disk free=") {
+        percent
+            .strip_suffix('%')
+            .and_then(|s| s.split_once('.'))
+            .is_some_and(|(whole, tenth)| digits(whole) && tenth.len() == 1 && digits(tenth))
+    } else if let Some(lag) = line.strip_prefix("store-index checkpoint lag=") {
+        digits(lag)
+    } else if let Some(code) = line.strip_prefix("store-index entity projection pending ") {
+        code.split('_')
+            .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_uppercase()))
+    } else {
+        false
+    };
+    (!maintenance).then(|| serde_json::from_str::<Value>(line).unwrap())
+}
+
+#[test]
+fn only_store_maintenance_can_bypass_json_parsing() {
+    for line in [
+        "store-index low disk free=12.0%",
+        "store-index checkpoint lag=42",
+        "store-index entity projection pending BACKGROUND_READ_FAILED",
+    ] {
+        assert_eq!(billing_event(line), None);
+    }
+    assert_eq!(billing_event("{}"), Some(serde_json::json!({})));
+    for line in [
+        "error: something",
+        "model_auth_rejected",
+        "store-index low disk free=.0%",
+        "store-index low disk free=12.00%",
+        "store-index low disk free=12.0% error",
+        "store-index checkpoint lag=",
+        "store-index checkpoint lag=-1",
+        "store-index entity projection pending model_auth_rejected",
+        "store-index entity projection pending CODE error",
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| billing_event(line)).is_err(),
+            "{line}"
+        );
+    }
+}
+
+// Billing is independent of command output. Require retries to settle on restart.
 fn assert_no_command_error(fixture: &Ordinary, output: &Output) {
     if output.stderr.is_empty() {
         return;
     }
     let home = fixture.home();
     for line in std::str::from_utf8(&output.stderr).unwrap().lines() {
-        let event: Value = serde_json::from_str(line).unwrap();
+        let Some(event) = billing_event(line) else {
+            continue;
+        };
         assert_eq!(event.as_object().unwrap().len(), 8);
         let hash = event["key_hash"].as_str().unwrap();
         match event["stage"].as_str() {
