@@ -561,9 +561,56 @@ html[data-vibrancy='true'] .bot-resource-layout {
 .resource-untracked { display: grid; gap: var(--space-2, 8px); }
 .resource-untracked .ui-button { justify-content: flex-start; overflow-wrap: anywhere; }
 .bot-resource-layout[data-resource-full='true'] { flex-direction: column; }
-.resource-navigation-bar { display: flex; flex: 0 0 auto; align-items: center; min-height: 44px; padding: var(--space-1, 4px) var(--space-2, 8px); -webkit-app-region: drag; }
-.resource-navigation-bar .resource-switcher { -webkit-app-region: no-drag; }
-:root[data-os='darwin'] .resource-navigation-bar { padding-inline-start: 100px; }
+.resource-navigation-bar {
+  display: flex;
+  flex: 0 0 auto;
+  height: 38px;
+  min-height: 38px;
+  box-sizing: border-box;
+  align-items: center;
+  padding: 0 var(--bot-float-gap, var(--space-2, 8px));
+  -webkit-app-region: drag;
+}
+/* 38px rail, border-box: 8px top + 28px button + 2px bottom so button center aligns with traffic lights at y = 22. */
+:root[data-os='darwin'] .resource-navigation-bar {
+  padding-block-start: 8px;
+  align-items: flex-start;
+}
+:root[data-os='darwin'] .app-shell:not(.is-fullscreen) .resource-navigation-bar {
+  padding-inline-start: 84px;
+}
+.resource-navigation-bar .resource-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  min-height: 28px;
+  min-block-size: 28px;
+  min-inline-size: 0;
+  padding: 0 10px 0 6px;
+  border: 0;
+  border-radius: var(--ui-radius-control-compact);
+  background: transparent;
+  box-shadow: none;
+  color: var(--graphite-soft);
+  font-size: var(--ui-font-control);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+.resource-navigation-bar .resource-switcher:hover:not(:disabled) {
+  background: var(--chrome-glass-hover);
+  color: var(--graphite-base);
+}
+.resource-navigation-bar .resource-switcher:active:not(:disabled) {
+  background: var(--chrome-active);
+  color: var(--graphite-base);
+}
+.resource-navigation-bar .resource-switcher:focus-visible {
+  outline: var(--ui-focus-width) solid var(--ui-focus-color);
+  outline-offset: calc(-1 * var(--ui-focus-width));
+}
 .bot-resource-layout[data-resource-compact='true'][data-resource-open='true'] > .bot-resource-pane { flex: 1; max-width: 100%; width: 100%; }
 .bot-resource-layout[data-resource-compact='true'][data-resource-open='true'] .resource-workspace { width: 100% !important; flex: 1; }
 .bot-resource-layout[data-resource-compact='true'][data-resource-open='true'][data-resource-focus='primary'] > .bot-resource-pane,
@@ -579,9 +626,9 @@ html[data-vibrancy='true'] .bot-resource-layout[data-resource-open='true'] > .bo
   padding-block: 38px 8px;
   padding-inline: 0 8px;
 }
-html[data-vibrancy='true'] .bot-resource-layout[data-resource-full='true'] > .bot-resource-pane { padding-inline-start: var(--bot-float-gap); }
+html[data-vibrancy='true'] .bot-resource-layout[data-resource-full='true'] > .bot-resource-pane { padding-block-start: 0; padding-inline-start: var(--bot-float-gap); }
 html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resource-exiting='true'] { padding-block: var(--bot-float-gap); }
-html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resource-exit-full='true'] { padding-inline: var(--bot-float-gap); }
+html[data-vibrancy='true'] .bot-resource-layout > .bot-resource-pane[data-resource-exit-full='true'] { padding-block-start: 0; padding-inline: var(--bot-float-gap); }
 
 .browser-recovery-notice {
   flex: 0 0 auto;

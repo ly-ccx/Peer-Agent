@@ -483,7 +483,10 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
           focusAfterIntent.current = true; setFocusRequest(value => value + 1);
           if (!compact) { workbench.setMaximized(false); setFocusArea('primary'); }
           else setFocusArea(current => current === 'primary' ? 'resource' : 'primary');
-        }}>{compact && focusArea === 'primary' ? (isZh ? '返回资源' : 'Return to resource') : (isZh ? '返回对话' : 'Return to conversation')}</button>
+        }}>
+          <PeerIcon name="chevronLeft" size={14} />
+          <span>{compact && focusArea === 'primary' ? (isZh ? '返回资源' : 'Return to resource') : (isZh ? '返回对话' : 'Return to conversation')}</span>
+        </button>
       </div> : null}
       <div className="bot-resource-primary">{children}</div>
       <div ref={pane} className={`bot-resource-pane${closing ? ' resource-pane-exit' : ''}`}
