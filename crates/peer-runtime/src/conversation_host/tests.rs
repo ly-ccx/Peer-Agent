@@ -656,7 +656,21 @@ async fn actual_ordinary_model_file_grant_evidence_usage_stop_and_subsequent_run
         .unwrap();
     assert_eq!(second.error, None);
     assert_eq!(second.turns, 1);
-    assert!(second.lifetime_usage.is_none());
+    // The asynchronous projector may have caught up with the first
+    // receipt. Only its 46 tokens can be visible before the second publish.
+    if let Some(prior) = &second.lifetime_usage {
+        assert_eq!(prior["usageScope"], "conversation_lifetime");
+        assert_eq!(prior["runtimeTurnCount"], 1);
+        let tokens: u64 = prior["byModel"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|model| model["totalTokens"].as_u64().unwrap())
+            .sum();
+        assert_eq!(tokens, 46);
+    }
+    let facts = store.read_index_snapshot().unwrap();
+    assert!(facts.metadata(&outcome.session_id).unwrap()["lifetimeUsage"].is_null());
     let requests = served.join().unwrap();
     assert_eq!(requests.len(), 3);
     let system = requests[0]["messages"][0]["content"].as_str().unwrap();

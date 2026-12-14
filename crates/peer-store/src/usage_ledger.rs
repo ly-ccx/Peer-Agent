@@ -364,11 +364,18 @@ fn scan(
     s.prefix_sha256 = format!("{:x}", prefix.finalize());
     Ok(s)
 }
+pub(crate) mod monthly;
 mod outbox;
 fn recover(directory: &Path) -> Result<()> {
+    if let Some((intent, false)) = legacy_intent(directory)? {
+        outbox::project_ready(directory, &outbox::ready(intent["ledgerRow"].clone())?)?;
+    }
+    Ok(())
+}
+pub(crate) fn legacy_intent(directory: &Path) -> Result<Option<(Value, bool)>> {
     let transaction = directory.join(INTENT_FILE);
     let Some(bytes) = files::read(&transaction, INTENT_BYTES)? else {
-        return Ok(());
+        return Ok(None);
     };
     let intent = decode(&bytes, INTENT_BYTES)?;
     let ledger = directory
@@ -454,11 +461,8 @@ fn recover(directory: &Path) -> Result<()> {
     {
         return Err(StoreError::UsageConflict);
     }
-    // Never finish a legacy two-file write. Preserve the originals for reconciliation.
-    if s.found.is_none() {
-        outbox::project_ready(directory, &outbox::ready(intent["ledgerRow"].clone())?)?;
-    }
-    Ok(())
+    // The legacy snapshot may already be ahead of the read-only ledger.
+    Ok(Some((intent, s.found.is_some())))
 }
 
 #[cfg(test)]

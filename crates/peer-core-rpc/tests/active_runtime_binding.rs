@@ -71,18 +71,10 @@ async fn spawn(data_home: &Path) -> (Client, tokio::task::JoinHandle<std::io::Re
     (client, handle)
 }
 
-fn patch(home: &Path, id: &str, mut edit: impl FnMut(&mut Value)) {
-    let path = home.join("conversations/index.jsonl");
-    let raw = fs::read_to_string(&path).unwrap();
-    let mut lines = Vec::new();
-    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
-        let mut value: Value = serde_json::from_str(line).unwrap();
-        if value["id"] == id {
-            edit(&mut value);
-        }
-        lines.push(value.to_string());
-    }
-    fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+fn patch(home: &Path, id: &str, edit: impl FnOnce(&mut Value)) {
+    ConversationStore::new(home)
+        .fixture_edit_metadata(id, edit)
+        .unwrap();
 }
 
 #[tokio::test]

@@ -262,7 +262,7 @@ impl ConversationStore {
                 check_marker,
             )?;
             after("body")?;
-            log::publish_replacement(
+            crate::conversation_records::publish_index(
                 &records.index,
                 index,
                 &records.row.version,

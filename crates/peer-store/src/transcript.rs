@@ -7,7 +7,6 @@ use peer_protocol::{
 };
 use std::{
     fmt,
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -95,7 +94,7 @@ impl TranscriptReader {
         }
         check_cancel(cancelled)?;
         let path = self.directory.join(format!("{conversation_id}.jsonl"));
-        let Some((mut file, identity)) = files::open(&path, 9_007_199_254_740_991)? else {
+        let Some((mut file, identity)) = files::open_logical(&path, 9_007_199_254_740_991)? else {
             return Err(StoreError::NotFound.into());
         };
         let revision = files::fingerprint(&[Some(identity.clone())]);
@@ -175,7 +174,11 @@ fn check_cancel(cancelled: Option<&AtomicBool>) -> Result<(), StoreError> {
         Ok(())
     }
 }
-fn read_at(file: &mut File, start: u64, output: &mut [u8]) -> Result<(), StoreError> {
+fn read_at(
+    file: &mut crate::segments::Reader,
+    start: u64,
+    output: &mut [u8],
+) -> Result<(), StoreError> {
     file.seek(SeekFrom::Start(start))
         .and_then(|_| file.read_exact(output))
         .map_err(|_| StoreError::ReadFailed)
@@ -228,7 +231,7 @@ impl PageBuilder {
 }
 
 fn scan(
-    file: &mut File,
+    file: &mut crate::segments::Reader,
     end: u64,
     limits: TranscriptLimits,
     cancelled: Option<&AtomicBool>,

@@ -230,6 +230,22 @@ fn materialize(raw: &[u8], row: Option<Value>) -> Result<Value, StoreError> {
     }
 }
 
+/// Only rows constructed and validated by the store can be published.
+pub struct PreparedWorkerMirror<'a> {
+    store: &'a ApprovalStore,
+    row: Value,
+}
+
+impl PreparedWorkerMirror<'_> {
+    pub fn challenge(&self) -> &Value {
+        &self.row
+    }
+
+    pub fn publish(self) -> Result<Value, StoreError> {
+        self.store.mutate(self.row, None, None)
+    }
+}
+
 impl BrowserApprovalScan {
     fn read(
         path: &Path,
@@ -237,6 +253,15 @@ impl BrowserApprovalScan {
         id: &Value,
         cancel: Option<&AtomicBool>,
     ) -> Result<Self, StoreError> {
+        log::check_cancel(cancel)?;
+        if let Some(id) = id.as_str()
+            && let Ok((row, version)) = crate::store_index::approval::read(path, workspace, id)
+        {
+            return Ok(Self {
+                latest: Some(row),
+                version: Some(version),
+            });
+        }
         let mut scan = Self {
             latest: None,
             version: None,
@@ -252,6 +277,7 @@ impl BrowserApprovalScan {
 
     fn append(
         self,
+        lock: DirectoryLock,
         path: &Path,
         row: Value,
         expected: Option<&Value>,
@@ -264,7 +290,9 @@ impl BrowserApprovalScan {
             return Err(StoreError::ApprovalConflict);
         }
         let encoded = log::encode_record(&row)?;
-        log::append_checked(path, &encoded, u64::MAX, self.version, cancel)?;
+        log::append_checked(path, &encoded, u64::MAX, self.version.clone(), cancel)?;
+        drop(lock);
+        crate::store_index::approval::appended(path, self.version, encoded);
         Ok(row)
     }
 }
@@ -433,6 +461,11 @@ impl ApprovalStore {
         workspace: &str,
         id: &str,
     ) -> Result<Option<Value>, StoreError> {
+        if let Ok((row, _)) =
+            crate::store_index::approval::read(&self.path(Some(workspace))?, Some(workspace), id)
+        {
+            return Ok(Some(row));
+        }
         if id.starts_with("approval-browser-v1-") {
             let found = BrowserApprovalScan::read(
                 &self.path(Some(workspace))?,
@@ -482,7 +515,16 @@ impl ApprovalStore {
         request: &HostApproval<'_>,
         worker: WorkerApproval<'_>,
     ) -> Result<Value, StoreError> {
-        self.open_bound(request, None, Some(worker), None)
+        self.prepare_worker_mirror(request, worker)?.publish()
+    }
+
+    pub fn prepare_worker_mirror(
+        &self,
+        request: &HostApproval<'_>,
+        worker: WorkerApproval<'_>,
+    ) -> Result<PreparedWorkerMirror<'_>, StoreError> {
+        let row = Self::prepare_bound(request, None, Some(worker))?;
+        Ok(PreparedWorkerMirror { store: self, row })
     }
 
     pub fn worker_review_required(row: &Value) -> bool {
@@ -511,6 +553,15 @@ impl ApprovalStore {
         project_tool: Option<ProjectTurnApproval<'_>>,
         worker: Option<WorkerApproval<'_>>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<Value, StoreError> {
+        let row = Self::prepare_bound(request, project_tool, worker)?;
+        self.mutate(row, None, cancel)
+    }
+
+    fn prepare_bound(
+        request: &HostApproval<'_>,
+        project_tool: Option<ProjectTurnApproval<'_>>,
+        worker: Option<WorkerApproval<'_>>,
     ) -> Result<Value, StoreError> {
         let mut row = json!({"approvalId":request.approval_id,"workspaceId":request.workspace_id,"conversationId":request.conversation_id,"streamId":request.stream_id,"planId":request.plan_id,"capabilityId":request.capability_id,"summary":request.capability_id,"riskLevel":null,"argsDigest":request.args_digest,"createdAt":request.created_at,"state":"open","policyRevision":request.policy_revision});
         if let Some(v) = request.session_id {
@@ -565,7 +616,7 @@ impl ApprovalStore {
             }
         }
         validate(&row, request.workspace_id)?;
-        self.mutate(row, None, cancel)
+        Ok(row)
     }
     fn mutate(
         &self,
@@ -588,7 +639,7 @@ impl ApprovalStore {
         let path = self.path(workspace)?;
         let parent = log::directory(path.parent().unwrap())?;
         let path = parent.join("approvals.jsonl");
-        let _lock = DirectoryLock::acquire(&path, Duration::from_millis(100), cancel)?;
+        let lock = DirectoryLock::acquire(&path, Duration::from_millis(100), cancel)?;
         if grant_row.is_none()
             && Self::is_project_turn(&row)
             && row["capabilityId"]
@@ -597,7 +648,7 @@ impl ApprovalStore {
                 .is_some()
         {
             return BrowserApprovalScan::read(&path, workspace, &row["approvalId"], cancel)?
-                .append(&path, row, expected, cancel);
+                .append(lock, &path, row, expected, cancel);
         }
         let rows = self.list(workspace, cancel)?;
         let current = rows.iter().find(|r| r["approvalId"] == row["approvalId"]);
@@ -623,7 +674,10 @@ impl ApprovalStore {
             for entry in appended {
                 delta.extend(log::encode_record(&entry)?);
             }
-            log::append(&path, &delta, cancel)?;
+            let before = crate::files::identity(&path)?;
+            log::append_checked(&path, &delta, u64::MAX, before.clone(), cancel)?;
+            drop(lock);
+            crate::store_index::approval::appended(&path, before, delta);
         }
         Ok(row)
     }
@@ -947,7 +1001,7 @@ fn nonempty(v: &Value, limit: usize) -> bool {
     v.as_str()
         .is_some_and(|s| !javascript_trim(s).is_empty() && s.encode_utf16().count() <= limit)
 }
-fn validate(row: &Value, workspace: Option<&str>) -> Result<(), StoreError> {
+pub(crate) fn validate(row: &Value, workspace: Option<&str>) -> Result<(), StoreError> {
     let bad = StoreError::ApprovalCorrupt;
     if !row.is_object()
         || !nonempty(&row["approvalId"], 200)

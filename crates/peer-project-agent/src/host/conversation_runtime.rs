@@ -1969,17 +1969,9 @@ mod tests {
     }
 
     fn link_handoff(home: &std::path::Path, from: &str, to: &str) {
-        let path = home.join("conversations/index.jsonl");
-        let raw = fs::read_to_string(&path).unwrap();
-        let mut lines = Vec::new();
-        for line in raw.lines().filter(|line| !line.trim().is_empty()) {
-            let mut value: Value = serde_json::from_str(line).unwrap();
-            if value["id"] == from {
-                value["handoffDestinationId"] = json!(to);
-            }
-            lines.push(value.to_string());
-        }
-        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        peer_store::ConversationStore::new(home)
+            .fixture_edit_metadata(from, |row| row["handoffDestinationId"] = json!(to))
+            .unwrap();
     }
 
     #[cfg(unix)]

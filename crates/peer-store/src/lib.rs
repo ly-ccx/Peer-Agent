@@ -23,7 +23,7 @@ mod model_config;
 mod platform;
 pub use approvals::{
     APPROVAL_REVIEW_MAX_BYTES, ApprovalDecision, ApprovalState, ApprovalStore, HostApproval,
-    ProjectTurnApproval, WorkerApproval,
+    PreparedWorkerMirror, ProjectTurnApproval, WorkerApproval,
 };
 pub use evidence::HostToolEvidence;
 #[cfg(feature = "test-fixtures")]
@@ -114,6 +114,8 @@ mod presentation;
 pub use presentation::{
     DisplayEvent, DisplayReadError, DisplaySnapshot, ResumableSessionRow, SessionMetadata,
 };
+mod segments;
+mod store_index;
 mod usage_ledger;
 pub use conversation_write::{
     ContextBoundaryCommit, ConversationModelSelection, MessageCommit, NewConversation,

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs,
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufReader, Read},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,14 +25,15 @@ use std::{
 type PlanRows = Vec<(String, Value)>;
 
 fn goal_plan_index(directory: &Path) -> io::Result<PlanRows> {
-    let reader = BufReader::new(fs::File::open(directory.join("index.jsonl"))?);
+    let home = directory
+        .parent()
+        .ok_or_else(|| io::Error::other("missing data home"))?;
+    let entries = peer_store::GoalStore::new(home)
+        .index_entries()
+        .map_err(io::Error::other)?;
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
-    for line in reader.lines() {
-        let line = line?;
-        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
+    for row in entries {
         let Some(id) = row["planId"].as_str().filter(|id| valid_plan_id(id)) else {
             continue;
         };

@@ -3171,7 +3171,115 @@ fn opt_into_independent_verifier(supervisor: &SessionSupervisor, plan_id: &str) 
 #[tokio::test]
 async fn work_session_profile_enforces_read_only_ceiling_and_independent_verifier_evaluates_model_review()
  {
+    run_read_only_worker_and_verifier(tempdir().unwrap()).await;
+}
+
+#[tokio::test]
+async fn adr161_legacy_inventory_reaches_worker_and_verifier_endpoints() {
+    use std::io::{BufWriter, Write};
     let home = tempdir().unwrap();
+    let dir = home.path().join("conversations");
+    fs::create_dir_all(&dir).unwrap();
+    let mut index = BufWriter::new(fs::File::create(dir.join("index.jsonl")).unwrap());
+    let mut total = 0;
+    for i in 0..580 {
+        let nodes = match i {
+            0..=560 => 117,
+            561..=578 => 54,
+            _ => 59,
+        };
+        let n = if i == 0 { 12740 } else { 0 };
+        let row = json!({"id":format!("legacy-{i}"),"messageCount":n,"contentRevision":n,"status":"active","nodes":vec![0;nodes-6]});
+        total += nodes;
+        if i == 559 {
+            assert!(total <= 65536)
+        }
+        if i == 560 {
+            assert!(total > 65536)
+        }
+        writeln!(index, "{row}").unwrap();
+    }
+    assert_eq!(total, 66668);
+    index.flush().unwrap();
+    let mut body = BufWriter::new(fs::File::create(dir.join("legacy-0.jsonl")).unwrap());
+    for i in 0..12740 {
+        writeln!(
+            body,
+            "{}",
+            json!({"id":format!("old-{i}"),"role":"user","content":"history"})
+        )
+        .unwrap();
+    }
+    body.flush().unwrap();
+    // Freeze real Wave 1 receipts away from the home being upgraded. Only the
+    // eight unacknowledged terminal facts and one legacy ledger row cross over.
+    let staging = tempdir().unwrap();
+    let writer = peer_store::ConversationStore::new(staging.path());
+    let usage = peer_protocol::RuntimeTurnUsage {
+        provider_request_count: 1,
+        amounts: Default::default(),
+        request_breakdown: vec![],
+    };
+    let ready = dir.join(".usage-ready");
+    let ledger = home.path().join("usage");
+    fs::create_dir_all(&ready).unwrap();
+    fs::create_dir_all(&ledger).unwrap();
+    for i in 0..=8 {
+        let saved = writer
+            .finish_runtime_usage(
+                "legacy-0",
+                &usage,
+                &json!({"id":format!("turn-{i}"),"at":"2026-12-31T23:59:59Z"}),
+            )
+            .unwrap();
+        if i == 0 {
+            fs::write(
+                ledger.join("requests.jsonl"),
+                format!("{}\n", saved["ledgerRow"]),
+            )
+            .unwrap();
+        } else {
+            let file = format!("{}.json", saved["keyHash"].as_str().unwrap());
+            fs::copy(
+                staging
+                    .path()
+                    .join("conversations/.usage-ready")
+                    .join(&file),
+                ready.join(file),
+            )
+            .unwrap();
+        }
+    }
+    let store = peer_store::ConversationStore::new(home.path());
+    store.resume_usage_delivery();
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        while peer_store::ConversationStore::pending_usage_status(home.path()).unwrap()["count"]
+            != 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("legacy outbox was not drained");
+    assert_eq!(
+        fs::read_to_string(ledger.join("requests-2026-12.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        8
+    );
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join("store-index.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let result = db.query_row("SELECT state,(SELECT count(*) FROM migration_markers WHERE complete=0),(SELECT count(*) FROM usage_dedup),(SELECT runtime_turn_count FROM conversation_usage_totals WHERE conversation_id='legacy-0'),(SELECT count(*) FROM conversation_tail_index WHERE conversation_id='legacy-0') FROM schema_meta",[], |row|Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?))).unwrap();
+    assert_eq!(result, ("ready".to_string(), 0, 9, 9, 12740));
+    drop(db);
+    run_read_only_worker_and_verifier(home).await;
+}
+
+async fn run_read_only_worker_and_verifier(home: tempfile::TempDir) {
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "peer phase 3\n").unwrap();
 
@@ -6164,21 +6272,14 @@ async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input
     host.submit_user_input(&ws_id, input_id, "Reply cleanly", None)
         .unwrap();
 
-    let index_path = home.path().join("conversations/index.jsonl");
+    let store = peer_store::ConversationStore::new(home.path());
     let conv_id_clone = conv_id.clone();
     let server = start_mock_server(vec![Box::new(move |_req| {
         // Sabotage the index after consumption so the missing canonical rows
         // block fallback publication and leave the pending input unsettled.
-        let mut rows: Vec<Value> = fs::read_to_string(&index_path)
-            .unwrap()
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        let row = rows.iter_mut().find(|r| r["id"] == conv_id_clone).unwrap();
-        row["messageCount"] = json!(999);
-        let edited: String = rows.iter().map(|r| format!("{r}\n")).collect();
-        fs::write(&index_path, edited).unwrap();
+        store
+            .fixture_edit_metadata(&conv_id_clone, |row| row["messageCount"] = json!(999))
+            .unwrap();
         sse_text("Fallback reply that cannot be persisted")
     })]);
 

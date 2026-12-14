@@ -193,7 +193,7 @@ struct MaintenancePlanProjection {
 
 #[derive(Debug, Default)]
 struct PlanIndexCache {
-    index_stamp: Option<FileStamp>,
+    index_stamp: Option<peer_store::SourceRevision>,
     index_rows: Vec<PlanIndexMetaRow>,
     /// Maps `plan_id -> (stamp, Some(summary) | None for non-delegated plans)`.
     entries: HashMap<String, (FileStamp, Option<WorkSessionSummary>)>,
@@ -1786,6 +1786,26 @@ impl SessionSupervisor {
             .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         let index_path = self.index_file();
         let _lock = DirectoryLock::acquire(&index_path, LOCK_TIMEOUT, None)?;
+        // Preserve the plan publisher's I/O error contract and avoid changing
+        // the plan body when the index cannot be published at this location.
+        match fs::symlink_metadata(&index_path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(ProjectError::new(
+                    "IO_ERROR",
+                    format!(
+                        "cannot rename to {}: expected a regular file",
+                        index_path.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(ProjectError::new(
+                    "IO_ERROR",
+                    format!("inspect {}: {error}", index_path.display()),
+                ));
+            }
+            _ => {}
+        }
         let mut timed_plan;
         let plan = if plan["delegationOrigin"].is_object() {
             let previous = self.read_plan(plan_id).unwrap_or(Value::Null);
@@ -1818,15 +1838,6 @@ impl SessionSupervisor {
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         atomic_write(&self.plan_file(plan_id), format!("{body}\n").as_bytes())?;
 
-        let mut rows: Vec<Value> = fs::read_to_string(&index_path)
-            .ok()
-            .map(|raw| {
-                raw.lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
         let index_row = json!({
             "planId": plan_id,
             "conversationId": plan["conversationId"],
@@ -1835,19 +1846,7 @@ impl SessionSupervisor {
             "createdAt": plan["createdAt"],
             "updatedAt": plan["updatedAt"],
         });
-        if let Some(slot) = rows.iter_mut().find(|r| r["planId"] == plan_id) {
-            *slot = index_row;
-        } else {
-            rows.push(index_row);
-        }
-        let mut encoded = String::new();
-        for row in rows {
-            if let Ok(line) = serde_json::to_string(&row) {
-                encoded.push_str(&line);
-                encoded.push('\n');
-            }
-        }
-        atomic_write(&index_path, encoded.as_bytes())?;
+        peer_store::GoalStore::new(&self.data_home).publish_index_entry(&index_row, &_lock)?;
         if let Ok(mut cache) = self.plan_cache.lock() {
             cache.index_stamp = None;
             cache.entries.remove(plan_id);
@@ -1856,7 +1855,10 @@ impl SessionSupervisor {
     }
 
     pub(crate) fn all_delegated_summaries(&self) -> Vec<WorkSessionSummary> {
-        let Some(cur_index_stamp) = file_stamp(&self.index_file()) else {
+        let Some(cur_index_stamp) = peer_store::SourceRevision::read(&self.index_file())
+            .ok()
+            .filter(|s| !s.is_missing())
+        else {
             if let Ok(mut cache) = self.plan_cache.lock() {
                 cache.index_stamp = None;
                 cache.index_rows.clear();
@@ -1870,18 +1872,15 @@ impl SessionSupervisor {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        let index_changed = cache.index_stamp != Some(cur_index_stamp);
+        let index_changed = cache.index_stamp.as_ref() != Some(&cur_index_stamp);
         if index_changed {
-            let Ok(raw_index) = fs::read_to_string(self.index_file()) else {
+            let Ok(raw_index) = peer_store::GoalStore::new(&self.data_home).index_entries() else {
                 return Vec::new();
             };
             let mut seen = HashSet::new();
             let mut next_rows = Vec::new();
-            for line in raw_index.lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(row) = serde_json::from_str::<PlanIndexMetaRow>(line)
+            for value in raw_index {
+                if let Ok(row) = serde_json::from_value::<PlanIndexMetaRow>(value)
                     && let Some(pid) = row.plan_id.clone().filter(|s| !s.is_empty())
                     && seen.insert(pid)
                 {
@@ -2010,7 +2009,10 @@ impl SessionSupervisor {
             Some(format!(
                 "{}:{}",
                 peer_store::file_stat_token(&directory),
-                peer_store::file_stat_token(&index)
+                format_args!(
+                    "{:?}",
+                    peer_store::SourceRevision::read(&self.index_file()).ok()?
+                )
             ))
         };
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());

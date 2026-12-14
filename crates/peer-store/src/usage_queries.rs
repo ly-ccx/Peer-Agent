@@ -1,5 +1,5 @@
 //! Desktop-compatible usage statistics, daily heatmap, day drilldown, and cache-hit-rate queries.
-//! Pure read-only aggregation over `<data_home>/usage/requests.jsonl`, `conversations/index.jsonl`,
+//! Read-only aggregation over legacy and monthly request shards, `conversations/index.jsonl`,
 //! and `llm-providers.json` (pricing / labels only, never reading secrets).
 
 use crate::{ConversationStore, conversation_crud::ConversationListQuery, files};
@@ -112,8 +112,59 @@ pub(crate) fn read_usage_request_coverage(data_home: &Path) -> UsageRequestCover
 }
 
 fn read_request_tail(data_home: &Path, max_rows: usize) -> UsageRequestCoverage {
-    let file_path = data_home.join("usage").join("requests.jsonl");
-    let (mut file, ident) = match files::open(&file_path, u64::MAX) {
+    let dir = data_home.join("usage");
+    let mut result = UsageRequestCoverage::default();
+    let mut names = Vec::new();
+    if files::raw_identity(&dir).is_err() {
+        result.damaged = true;
+        return result;
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                result.damaged = true;
+                continue;
+            };
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(crate::usage_ledger::monthly::shard)
+            {
+                if entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                    names.push(entry.path())
+                } else {
+                    result.damaged = true
+                }
+            }
+        }
+    }
+    names.sort();
+    let limit = max_rows.clamp(1, MAX_READ_LIMIT);
+    let mut seen = std::collections::HashSet::new();
+    for path in names {
+        let part = read_shard_tail(&path, limit);
+        result.damaged |= part.damaged;
+        result.truncated |= part.truncated;
+        result.rows.extend(part.rows.into_iter().filter(|r| {
+            if let (Some(c), Some(t)) = (r["conversationId"].as_str(), r["id"].as_str())
+                && r["usageScope"] == "runtime_turn"
+            {
+                return seen.insert((c.to_owned(), t.to_owned()));
+            }
+            true
+        }));
+        if result.rows.len() > limit {
+            result
+                .rows
+                .sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
+            result.rows.drain(..result.rows.len() - limit);
+            result.truncated = true;
+        }
+    }
+    result
+}
+fn read_shard_tail(file_path: &Path, max_rows: usize) -> UsageRequestCoverage {
+    let (mut file, ident) = match files::open(file_path, u64::MAX) {
         Ok(Some(file)) => file,
         Ok(None) => return UsageRequestCoverage::default(),
         Err(_) => {

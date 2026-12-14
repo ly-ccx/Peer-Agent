@@ -406,13 +406,27 @@ impl ConversationStore {
     ) -> Result<ConversationMetadataSnapshot, StoreError> {
         let path = self.directory.join("index.jsonl");
         let before = identity(&path)?.ok_or(StoreError::NotFound)?;
+        if let Some(mut row) = crate::conversation_records::indexed(&path, conversation_id) {
+            if let Some(home) = self.directory.parent() {
+                crate::usage_ledger::monthly::apply(home, &mut row.metadata)
+            }
+            return Ok(ConversationMetadataSnapshot {
+                metadata: Some(row.metadata),
+                source_revision: files::fingerprint(&[row.version]),
+            });
+        }
         let snapshot = self.read_index_snapshot()?;
         snapshot.check(&path)?;
         if identity(&path)?.as_ref() != Some(&before) {
             return Err(StoreError::VersionChanged);
         }
         Ok(ConversationMetadataSnapshot {
-            metadata: snapshot.metadata(conversation_id).cloned(),
+            metadata: snapshot.metadata(conversation_id).cloned().map(|mut meta| {
+                if let Some(home) = self.directory.parent() {
+                    crate::usage_ledger::monthly::apply(home, &mut meta)
+                }
+                meta
+            }),
             source_revision: files::fingerprint(&[Some(before)]),
         })
     }
@@ -756,6 +770,9 @@ impl ConversationStore {
         id: &str,
         message_id: &str,
     ) -> Result<HistorySnapshot, StoreError> {
+        if let Ok(snapshot) = crate::store_index::tail::exact(self, id, message_id) {
+            return Ok(snapshot);
+        }
         let (message, mut snapshot) = self.fold_committed(
             id,
             || None,
@@ -810,6 +827,9 @@ impl ConversationStore {
         if limit == 0 || budget == 0 || budget > MAX_HISTORY_BYTES {
             return Err(StoreError::InvalidInput);
         }
+        if let Ok(rows) = crate::store_index::tail::kind(self, id, kind, limit, budget) {
+            return Ok(rows);
+        }
         let (recent, _) = self.fold_committed(
             id,
             || crate::conversation_records::RecentRows::new(limit, budget),
@@ -862,7 +882,16 @@ impl ConversationStore {
             depth: 64,
             string_bytes: budget,
         });
-        let index = files::read(&files[0], remaining)?.ok_or(StoreError::NotFound)?;
+        let index = if let Some((raw, version)) =
+            crate::store_index::metadata(&files[0], conversation_id)
+        {
+            if version != before[0] {
+                return Err(StoreError::VersionChanged);
+            }
+            raw
+        } else {
+            files::read(&files[0], remaining)?.ok_or(StoreError::NotFound)?
+        };
         remaining = remaining
             .checked_sub(index.len())
             .ok_or(StoreError::HistoryLimit)?;

@@ -438,7 +438,7 @@ fn find_position(index: &[Value], id: &str) -> Option<usize> {
 }
 
 fn decode_jsonl_messages(path: &Path) -> Result<Vec<Value>, StoreError> {
-    let Some((file, _)) = files::open(path, u64::MAX)? else {
+    let Some((file, _)) = files::open_logical(path, u64::MAX)? else {
         return Ok(Vec::new());
     };
     let mut reader = BufReader::new(file);
@@ -527,7 +527,7 @@ fn read_jsonl_byte_window(
     limit: usize,
     before_byte: Option<u64>,
 ) -> Result<(Vec<Value>, Option<String>, bool), StoreError> {
-    let Some((mut file, identity)) = files::open(path, u64::MAX)? else {
+    let Some((mut file, identity)) = files::open_logical(path, u64::MAX)? else {
         return Ok((Vec::new(), None, false));
     };
     let size = identity.size;
@@ -672,7 +672,13 @@ impl ConversationStore {
         if files::identity(&path)?.is_none() {
             return Ok(Vec::new());
         }
-        let rows = log::read_records(&path, None)?;
+        if let Some(rows) = crate::store_index::conversations(&path) {
+            return Ok(rows.into_iter().map(normalize_meta).collect());
+        }
+        let mut rows = log::read_records(&path, None)?;
+        if let Some(root) = self.directory.parent() {
+            crate::usage_ledger::monthly::apply_all(root, &mut rows)
+        }
         Ok(rows.into_iter().map(normalize_meta).collect())
     }
 
@@ -771,12 +777,21 @@ impl ConversationStore {
             None
         };
 
-        Ok(json!({
+        let mut page = json!({
             "items": page_items,
             "nextCursor": next_cursor,
             "hasMore": has_more,
             "total": total,
-        }))
+        });
+        if let Some(root) = self.directory.parent()
+            && root.join(".store-index.lease").is_file()
+            && crate::store_index::open(root).is_err()
+        {
+            page["partial"] = Value::Bool(true);
+            page["watermark"] =
+                Value::String(files::fingerprint(&[files::identity(&self.index_path())?]));
+        }
+        Ok(page)
     }
 
     pub fn list_all_metas_with_counts(&self) -> Result<Vec<Value>, StoreError> {
@@ -1005,11 +1020,13 @@ impl ConversationStore {
         if !valid_id(id, false) {
             return Err(StoreError::InvalidInput);
         }
-        let index = self.read_index_snapshot()?;
-        let Some(row) = index.metadata(id) else {
+        if files::identity(&self.index_path())?.is_none() {
+            return Ok(None);
+        }
+        let Some(row) = self.read_metadata(id)?.metadata else {
             return Ok(None);
         };
-        let meta = with_message_count(normalize_meta(row.clone()));
+        let meta = with_message_count(normalize_meta(row));
         let body_path = self.directory.join(format!("{id}.jsonl"));
         let stream_path = self.directory.join(format!("{id}.stream.json"));
 
@@ -1023,6 +1040,19 @@ impl ConversationStore {
             })));
         }
 
+        let before = before.filter(|v| !v.is_empty());
+        if before.is_none_or(|v| !v.bytes().all(|b| b.is_ascii_digit())) {
+            let n = limit.filter(|n| *n > 0).unwrap_or(DEFAULT_OPEN_WINDOW);
+            match crate::store_index::tail::page(self, id, before, n) {
+                Ok((window, cursor)) => {
+                    return Ok(Some(
+                        json!({"meta":meta,"window":window,"cursor":cursor,"hasMore":cursor.is_some()}),
+                    ));
+                }
+                Err(e) if before.is_some_and(|v| v.starts_with("p1.")) => return Err(e),
+                _ => (),
+            }
+        }
         let before_byte = if let Some(raw_before) = before.filter(|s| !s.is_empty()) {
             if !raw_before.bytes().all(|b| b.is_ascii_digit()) {
                 return Ok(Some(json!({
@@ -1108,22 +1138,33 @@ impl ConversationStore {
         let directory = self.write_directory()?;
         let _held = crate::conversation_write::locks(&directory, None, None)?;
         let file = directory.join("index.jsonl");
-        let mut index = log::read_records(&file, None)?;
-        let Some(pos) = find_position(&index, id) else {
+        let Some(selected) = crate::conversation_records::find_index_row(&file, id, None)? else {
             return Ok(None);
         };
-        let now = now_iso()?;
-        index[pos]["title"] = json!(title);
-        index[pos]["titleSource"] = json!(
+        let mut row = selected.metadata;
+        row["title"] = json!(title);
+        row["titleSource"] = json!(
             source
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("manual")
         );
-        index[pos]["updatedAt"] = json!(now);
-        preview(&mut index[pos], &[]);
-        let updated = with_message_count(normalize_meta(index[pos].clone()));
-        log::replace_records(&file, &index, None)?;
+        row["updatedAt"] = json!(now_iso()?);
+        preview(&mut row, &[]);
+        let updated = with_message_count(normalize_meta(row.clone()));
+        let check = || _held.iter().try_for_each(crate::DirectoryLock::check_owned);
+        if crate::store_index::entities::writable(&file)? {
+            crate::store_index::entities::single(&file, row, &selected.version, check)?;
+        } else {
+            let staged = crate::conversation_records::prepare_index(
+                &file,
+                id,
+                &selected.version,
+                &log::encode_record(&row)?,
+                None,
+            )?;
+            log::publish_replacement(&file, staged, &selected.version, None, check)?;
+        }
         self.write_change_event(&updated, "metadata-updated");
         Ok(Some(updated))
     }

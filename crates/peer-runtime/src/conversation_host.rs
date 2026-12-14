@@ -2798,7 +2798,13 @@ impl Host<'_> {
             .map_err(|_| HostError("native_skill_source_changed"))?;
         let (run, meta) = self
             .store
-            .read_conversation_execution_and_metadata(&self.identity.conversation_id)?;
+            .read_conversation_execution_and_metadata(&self.identity.conversation_id)
+            .map_err(|error| match error {
+                // A replaced baseline is detected before a new metadata row
+                // can be read. Preserve the same snapshot fence as a row edit.
+                peer_store::StoreError::VersionChanged => HostError("CONTEXT_SNAPSHOT_CHANGED"),
+                other => HostError::from(other),
+            })?;
         let run = run.ok_or(HostError("conversation_execution_changed"))?;
         if run.identity != self.identity
             || run.owner != *self.run.owner()

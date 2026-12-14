@@ -82,38 +82,24 @@ async fn sixth_read(phase: &'static str, mutation: &'static str) {
                     .unwrap();
             } else if matches!(mutation, "binding" | "old_owner" | "unknown") {
                 // Publish a different execution scope between validation and Grant CAS.
-                let index = path.join("conversations/index.jsonl");
-                let mut rows: Vec<Value> = fs::read_to_string(&index)
-                    .unwrap()
-                    .lines()
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .collect();
-                let row = rows.iter_mut().find(|r| r["id"] == id).unwrap();
-                match mutation {
-                    "binding" => row["workspacePath"] = json!("foreign-scope"),
-                    "old_owner" => {
-                        row["runtimeExecution"]["owner"]["hostId"] = json!("replacement-owner")
-                    }
-                    "unknown" => {
-                        let pending = row["runtimeExecution"]["pendingTools"]
-                            .as_array_mut()
-                            .unwrap()
-                            .iter_mut()
-                            .find(|p| p["toolCallId"] == call)
-                            .unwrap();
-                        pending["phase"] = json!("outcome_unknown");
-                    }
-                    _ => unreachable!(),
-                }
-                let replacement = index.with_extension("fixture");
-                fs::write(
-                    &replacement,
-                    rows.iter()
-                        .map(|row| format!("{row}\n"))
-                        .collect::<String>(),
-                )
-                .unwrap();
-                fs::rename(replacement, index).unwrap();
+                ConversationStore::new(&path)
+                    .fixture_edit_metadata(id, |row| match mutation {
+                        "binding" => row["workspacePath"] = json!("foreign-scope"),
+                        "old_owner" => {
+                            row["runtimeExecution"]["owner"]["hostId"] = json!("replacement-owner")
+                        }
+                        "unknown" => {
+                            let pending = row["runtimeExecution"]["pendingTools"]
+                                .as_array_mut()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|p| p["toolCallId"] == call)
+                                .unwrap();
+                            pending["phase"] = json!("outcome_unknown");
+                        }
+                        _ => unreachable!(),
+                    })
+                    .unwrap();
             } else {
                 let store = ConversationStore::new(&path);
                 store
@@ -585,14 +571,25 @@ async fn loop_and_cleanup_failures_keep_phase_codes_one_bill_and_current_generat
             .unwrap()
             .metadata
             .unwrap();
-        assert!(row["lifetimeUsage"].is_null());
+        // Facts stay free of accounting writes even when the independent
+        // consumer has already published the per-conversation total.
+        let facts = host.conversations().read_index_snapshot().unwrap();
+        let stored = facts.metadata(cid).unwrap();
+        assert!(stored["lifetimeUsage"].is_null());
+        assert!(stored["runtimeTurnCount"].is_null());
+        if row["runtimeTurnCount"].is_null() {
+            assert!(row["lifetimeUsage"].is_null());
+        } else {
+            assert_eq!(row["runtimeTurnCount"], 1);
+            assert_eq!(row["lifetimeUsage"]["inputTokens"], 15);
+            assert_eq!(row["lifetimeUsage"]["outputTokens"], 4);
+        }
         let ledger: Vec<Value> = pending::pending_rows(home.path())
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(ledger.len(), 1);
         assert_eq!(ledger[0]["totalTokens"], 19);
-        assert!(row["runtimeTurnCount"].is_null());
         assert_eq!(ledger[0]["inputTokens"], 15);
         assert_eq!(ledger[0]["outputTokens"], 4);
         match change {

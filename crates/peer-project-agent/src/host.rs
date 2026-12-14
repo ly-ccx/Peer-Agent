@@ -1559,69 +1559,83 @@ impl NativeProjectHost {
                 }),
             );
         }
-        let ((mut settled, legacy_cards, failed_turns), _) = self.conversations.fold_committed(
-            conversation_id,
-            || (HashSet::new(), HashSet::new(), HashMap::new()),
-            |(settled, legacy_cards, failed_turns), message, _| {
-                let terminal = match (message["kind"].as_str(), message["card"].as_str()) {
-                    (Some("agent_turn"), _) => {
-                        message["turnKind"] == "user"
-                            && matches!(
-                                message["meta"]["diagnosticTiming"]["outcome"].as_str(),
-                                Some("stopped" | "done")
-                            )
-                    }
-                    (Some("system_card"), Some("agent_stopped")) => message["turnKind"] != "wake",
-                    (Some("system_card"), Some("agent_unavailable")) => {
-                        let eligible = message["meta"]["inputAdmissionHeld"] != true
-                            && message["meta"]["inputAutoRetryHeld"] != true
-                            && message["meta"]["httpStatus"] != 429
-                            && !message["meta"]["errorCode"].as_str().is_some_and(|code| {
-                                matches!(
-                                    code,
-                                    "model_auth_rejected"
-                                        | "codex_unauthorized"
-                                        | "claude_unauthorized"
-                                        | "runtime_acp_auth_required"
-                                        | "codex_usage_limit"
-                                        | "claude_usage_limit"
-                                ) || code.contains("rate_limit")
-                            })
-                            && message["meta"]["errorCode"]
-                                .as_str()
-                                .and_then(account_admission_code)
-                                .is_none();
-                        // Older failure cards had no replyTo. Only a matching
-                        // terminal user turn can supply their missing anchor.
-                        if eligible
-                            && message["turnKind"].is_null()
-                            && message["replyTo"].as_array().is_none_or(Vec::is_empty)
-                            && let Some(id) = message["turnId"].as_str().filter(|id| !id.is_empty())
-                        {
-                            legacy_cards.insert(id.to_owned());
-                        }
-                        eligible && message["turnKind"] == "user"
-                    }
-                    _ => false,
-                };
-                if let Some([anchor]) = message["replyTo"].as_array().map(Vec::as_slice)
-                    && let Some(anchor) = anchor.as_str()
-                    && let Some(attempt) = attempts.get(anchor)
-                    && attempt.as_deref().is_none_or(|id| message["turnId"] == id)
-                {
-                    if terminal {
-                        settled.insert(anchor.to_owned());
-                    } else if message["kind"] == "agent_turn"
-                        && message["turnKind"] == "user"
-                        && message["meta"]["diagnosticTiming"]["outcome"] == "error"
-                        && let Some(id) = message["turnId"].as_str()
-                    {
-                        failed_turns.insert(id.to_owned(), anchor.to_owned());
-                    }
+        let mut settled = HashSet::new();
+        let mut legacy_cards = HashSet::new();
+        let mut failed_turns = HashMap::new();
+        let mut visit = |message: serde_json::Value| {
+            let terminal = match (message["kind"].as_str(), message["card"].as_str()) {
+                (Some("agent_turn"), _) => {
+                    message["turnKind"] == "user"
+                        && matches!(
+                            message["meta"]["diagnosticTiming"]["outcome"].as_str(),
+                            Some("stopped" | "done")
+                        )
                 }
-                Ok(())
-            },
-        )?;
+                (Some("system_card"), Some("agent_stopped")) => message["turnKind"] != "wake",
+                (Some("system_card"), Some("agent_unavailable")) => {
+                    let eligible = message["meta"]["inputAdmissionHeld"] != true
+                        && message["meta"]["inputAutoRetryHeld"] != true
+                        && message["meta"]["httpStatus"] != 429
+                        && !message["meta"]["errorCode"].as_str().is_some_and(|code| {
+                            matches!(
+                                code,
+                                "model_auth_rejected"
+                                    | "codex_unauthorized"
+                                    | "claude_unauthorized"
+                                    | "runtime_acp_auth_required"
+                                    | "codex_usage_limit"
+                                    | "claude_usage_limit"
+                            ) || code.contains("rate_limit")
+                        })
+                        && message["meta"]["errorCode"]
+                            .as_str()
+                            .and_then(account_admission_code)
+                            .is_none();
+                    // Older failure cards had no replyTo. Only a matching
+                    // terminal user turn can supply their missing anchor.
+                    if eligible
+                        && message["turnKind"].is_null()
+                        && message["replyTo"].as_array().is_none_or(Vec::is_empty)
+                        && let Some(id) = message["turnId"].as_str().filter(|id| !id.is_empty())
+                    {
+                        legacy_cards.insert(id.to_owned());
+                    }
+                    eligible && message["turnKind"] == "user"
+                }
+                _ => false,
+            };
+            if let Some([anchor]) = message["replyTo"].as_array().map(Vec::as_slice)
+                && let Some(anchor) = anchor.as_str()
+                && let Some(attempt) = attempts.get(anchor)
+                && attempt.as_deref().is_none_or(|id| message["turnId"] == id)
+            {
+                if terminal {
+                    settled.insert(anchor.to_owned());
+                } else if message["kind"] == "agent_turn"
+                    && message["turnKind"] == "user"
+                    && message["meta"]["diagnosticTiming"]["outcome"] == "error"
+                    && let Some(id) = message["turnId"].as_str()
+                {
+                    failed_turns.insert(id.to_owned(), anchor.to_owned());
+                }
+            }
+        };
+        match self
+            .conversations
+            .input_receipts(conversation_id, &attempts)
+        {
+            Ok(rows) => rows.into_iter().for_each(visit),
+            Err(_) => {
+                self.conversations.fold_committed(
+                    conversation_id,
+                    || (),
+                    |_, row, _| {
+                        visit(row);
+                        Ok(())
+                    },
+                )?;
+            }
+        }
         settled.extend(
             failed_turns
                 .into_iter()
