@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { BotAttentionItem } from '@peer-agent/protocol';
+import type { BotAttentionItem, InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { clientApi } from '../clientApi';
 import { Overlay } from '../app/components/Overlay';
@@ -8,12 +8,13 @@ import { CardView } from './conversation/CardView';
 import './styles/bot-attention.css';
 
 /** Live host facts; never a second store of approvals or task state. */
-export function AttentionSheet({ workspaceId, i18n, onClose, onLocate, onOpenPlan, onChanged }: {
+export function AttentionSheet({ workspaceId, i18n, onClose, onLocate, onOpenPlan, onCiteToBot, onChanged }: {
   readonly workspaceId?: string;
   readonly i18n: I18nRuntime;
   readonly onClose: () => void;
   readonly onLocate: (item: BotAttentionItem) => void;
   readonly onOpenPlan?: (workspaceId: string, sessionId: string) => void;
+  readonly onCiteToBot?: (workspaceId: string, ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly onChanged: () => void;
 }) {
   const [items, setItems] = useState<readonly BotAttentionItem[]>([]);
@@ -23,6 +24,7 @@ export function AttentionSheet({ workspaceId, i18n, onClose, onLocate, onOpenPla
   const refreshedDeadline = useRef<string | null>(null);
   const locateAfterClose = useRef<BotAttentionItem | null>(null);
   const planAfterClose = useRef<{ workspaceId: string; sessionId: string } | null>(null);
+  const citeAfterClose = useRef<{ workspaceId: string; ref: InputDraftTaskRef; prefillText?: string } | null>(null);
   const reload = () => { setRevision(n => n + 1); onChanged(); };
   useEffect(() => {
     const request = ++epoch.current;
@@ -64,7 +66,7 @@ export function AttentionSheet({ workspaceId, i18n, onClose, onLocate, onOpenPla
   }, [items, state, workspaceId]);
   const grouped = new Map<string, BotAttentionItem[]>();
   for (const item of items) grouped.set(item.workspaceId, [...(grouped.get(item.workspaceId) || []), item]);
-  return <Overlay ariaLabel={i18n.t('projectAgent.attention.title')} panelClassName="bot-sheet bot-attention-sheet" onClose={() => { const target = locateAfterClose.current; onClose(); if (target) onLocate(target); const plan = planAfterClose.current; if (plan) onOpenPlan?.(plan.workspaceId, plan.sessionId); }}>
+  return <Overlay ariaLabel={i18n.t('projectAgent.attention.title')} panelClassName="bot-sheet bot-attention-sheet" onClose={() => { const target = locateAfterClose.current; onClose(); if (target) onLocate(target); const plan = planAfterClose.current; if (plan) onOpenPlan?.(plan.workspaceId, plan.sessionId); const cite = citeAfterClose.current; if (cite) onCiteToBot?.(cite.workspaceId, cite.ref, cite.prefillText); }}>
     {({ requestClose }) => <>
       <header className="bot-sheet-head">
         <div><h2>{i18n.t('projectAgent.attention.title')}</h2><p>{i18n.t('projectAgent.attention.subtitle')}</p></div>
@@ -80,7 +82,8 @@ export function AttentionSheet({ workspaceId, i18n, onClose, onLocate, onOpenPla
             <p className="bot-attention-kind">{i18n.t(item.kind === 'question' ? 'projectAgent.attention.question' : item.kind === 'approval' ? 'projectAgent.attention.approval' : 'projectAgent.attention.confirmation')}</p>
             {!item.card || (item.kind === 'question' && (item.title !== item.card.content || item.card.cardId.startsWith('card:question:reply:'))) ? <p className="bot-attention-title">{item.title}</p> : null}
             {item.card ? <CardView workspaceId={item.workspaceId} cards={[item.card]} i18n={i18n} onDone={reload} previewPlan
-              onOpenWork={onOpenPlan ? sessionId => { planAfterClose.current = { workspaceId: item.workspaceId, sessionId }; requestClose(); } : undefined} /> : null}
+              onOpenWork={onOpenPlan ? sessionId => { planAfterClose.current = { workspaceId: item.workspaceId, sessionId }; requestClose(); } : undefined}
+              onCiteToBot={onCiteToBot ? (ref, prefillText) => { citeAfterClose.current = { workspaceId: item.workspaceId, ref, prefillText }; requestClose(); } : undefined} /> : null}
             {item.messageId || item.sessionId ? <button type="button" className="bot-attention-source" onClick={() => { locateAfterClose.current = item; requestClose(); }}>{i18n.t('projectAgent.attention.openSource')}<PeerIcon name="arrowUpRight" size={14} /></button> : null}
           </article>)}
         </section>)}

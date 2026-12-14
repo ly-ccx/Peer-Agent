@@ -3,7 +3,7 @@ import { ReplyResourceContext } from './ReplyResourceContext';
 import { referencesForReplyParagraph } from '../state/botResourceReference';
 import { useRef } from 'react';
 import { useStreamingMarkdownSlot } from '../../chat/state/useStreamingMarkdownSlot';
-import { parseQuietReply } from '@peer-agent/protocol';
+import { parseQuietReply, type InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
 import { stripHistoricalLocalRecordForDisplay } from '../../chat/state/historicalLocalRecord';
@@ -46,7 +46,7 @@ function actionDetails(
 }
 
 /** One DOM carrier from receipt to delivery, including yields, recovery and terminal cards. */
-export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, onOpenPage, detailsExpanded = false, replyThread, replyThreadExpanded = false, onOpenReplyThread, latest = false, workIndex, taskRows, onOpenWork, beforeProcessToggle }: {
+export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds, anchors, highlighted, i18n, onJump, onQuote, onReload, onOpenDetails, onOpenPage, detailsExpanded = false, replyThread, replyThreadExpanded = false, onOpenReplyThread, latest = false, workIndex, taskRows, onOpenWork, onCiteToBot, beforeProcessToggle }: {
   readonly actionsReady?: boolean;
   readonly latest?: boolean;
   readonly detailsExpanded?: boolean;
@@ -60,6 +60,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
   readonly onReload: () => void; readonly onOpenDetails?: (id: string) => void;
   readonly onOpenPage?: (pageId: string) => void;
   readonly workIndex: BotWorkIndex; readonly taskRows: readonly BotWorkRow[]; readonly onOpenWork: (sessionId: string) => void;
+  readonly onCiteToBot?: (ref: InputDraftTaskRef, prefillText?: string) => void;
 }) {
   const body = useRef<HTMLDivElement>(null);
   const message = reply.message;
@@ -113,7 +114,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
       beforeToggle={beforeProcessToggle} />
     <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={inlineEvidenceRefs} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
     <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
-    <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />
+    <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} onCiteToBot={onCiteToBot} />
     {onQuote && isAgentReply && cleanMessageContent.trim() ? <BotSelectionQuote root={body} label={i18n.t('projectAgent.chat.quote')} onQuote={excerpt => onQuote(message.id, excerpt)} /> : null}
     {message?.turnId && message.meta.learned?.map(reference => <LearnedMemoryChip key={reference.id} workspaceId={workspaceId} turnId={message.turnId!} reference={reference} i18n={i18n} />)}
     {running || !message ? <ReplyPresence reply={reply} i18n={i18n} onReload={onReload} onOpenDetails={openDetails} />

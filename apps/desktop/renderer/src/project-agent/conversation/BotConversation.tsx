@@ -4,7 +4,7 @@ import { interactionLayers } from '../../app/components/interactionLayers';
 import { BrowserEvidenceContext } from './BrowserEvidenceLink';
 import { GlobalBotModelConnection } from './GlobalBotModelConnection';
 import type { I18nRuntime } from '@peer-agent/i18n';
-import { BOT_CONTEXT_BOUNDARY_KIND, generateAvatar, isGlobalBotProfile, type BotProfile, type BotAvatar as BotAvatarModel, type InputDraftValue, type RuntimeBinding } from '@peer-agent/protocol';
+import { BOT_CONTEXT_BOUNDARY_KIND, generateAvatar, isGlobalBotProfile, type BotProfile, type BotAvatar as BotAvatarModel, type InputDraftTaskRef, type InputDraftValue, type RuntimeBinding } from '@peer-agent/protocol';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { clientApi } from '../../clientApi';
@@ -132,6 +132,7 @@ function BotConversationContent({
   historyTotal = 0,
   focusRequest = null,
   citeRequest = null,
+  onCiteToBot,
   onRefreshWork,
   activeRuntimeBinding = null,
   onAvatarRuntime,
@@ -197,6 +198,7 @@ function BotConversationContent({
   readonly historyTotal?: number;
   readonly focusRequest?: WorkPanelFocusRequest | null;
   readonly citeRequest?: CiteTaskRequest | null;
+  readonly onCiteToBot?: (ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly onRefreshWork: () => Promise<void>;
   readonly activeRuntimeBinding?: RuntimeBinding | null;
   readonly onAvatarRuntime?: (runtime: BotAvatarRuntimeProps) => void;
@@ -247,6 +249,28 @@ function BotConversationContent({
     if (focusMessageId) { setHighlightedId(focusMessageId); setHighlightRequestId(value => value + 1); }
   }, [focusMessageId, focusRequestId]);
   const setQuote = (quote: InputDraftValue['quote']) => conversation.recovery.session.edit({ quote });
+  const citeToBot = useCallback((ref: InputDraftTaskRef, prefillText?: string) => {
+    if (onCiteToBot) {
+      onCiteToBot(ref, prefillText);
+    } else {
+      const current = session.getSnapshot().draft;
+      const existing = current.taskRefs ?? [];
+      const alreadyCited = existing.some((item) => item.sessionId === ref.sessionId);
+      const nextRefs = alreadyCited || existing.length >= 5 ? existing : [...existing, ref];
+      const trimmed = current.text.trim();
+      const nextText = !prefillText ? undefined
+        : !trimmed ? prefillText
+        : current.text.includes(prefillText) ? undefined
+        : `${current.text.trimEnd()}\n\n${prefillText}`;
+      session.edit({
+        taskRefs: nextRefs,
+        ...(nextText !== undefined ? { text: nextText } : {}),
+      });
+    }
+    requestAnimationFrame(() => {
+      thread.current?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)')?.focus();
+    });
+  }, [onCiteToBot, session]);
   const context = useMemo(() => taskConversationContext(workspaceId, contextSessionId, conversation.messages, workIndex),
     [workspaceId, contextSessionId, conversation.messages, workIndex]);
   const publishedContext = useRef<string | undefined>(undefined);
@@ -517,6 +541,7 @@ function BotConversationContent({
             return result;
           }}
           onLocateSession={onLocateSession}
+          onCiteToBot={citeToBot}
           onOpenMatter={target => {
             if (target.focusDecision && coverWorkPanel) onRevealWorkPanel?.();
             onOpenMatter(target);

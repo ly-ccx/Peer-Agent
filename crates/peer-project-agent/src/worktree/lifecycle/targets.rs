@@ -33,6 +33,10 @@ pub(crate) fn base_tip(repo: &Path, name: &str) -> Option<String> {
     resolve_commit(repo, &format!("refs/heads/{name}"))
 }
 
+pub(crate) fn resolve_base_tip(repo: &Path, name: &str, reference: &str) -> Option<String> {
+    base_tip(repo, name).or_else(|| remote_ref(reference).and_then(|r| resolve_commit(repo, &r)))
+}
+
 fn landed(repo: &Path, binding: &Value, target: Option<&str>) -> Option<Value> {
     let base = binding["baseCommit"]
         .as_str()
@@ -129,8 +133,7 @@ pub(crate) fn diagnose(binding: &Value, snapshot: &mut Value) {
     snapshot["baseWorktreePath"] = Value::Null;
     let mut blocked = None;
     if let Some(name) = base {
-        let tip = base_tip(repo, name)
-            .or_else(|| remote_ref(reference).and_then(|r| resolve_commit(repo, &r)));
+        let tip = resolve_base_tip(repo, name, reference);
         snapshot["baseBranchTip"] = json!(tip);
         if tip.is_none()
             || binding["branch"] == name
@@ -195,6 +198,18 @@ pub(crate) fn diagnose(binding: &Value, snapshot: &mut Value) {
         });
         snapshot["reason"] = json!(reason);
         snapshot["stoppedReason"] = json!(reason);
+        if hit.is_some()
+            && let Some(obj) = snapshot.as_object_mut()
+        {
+            for key in [
+                "conflictFiles",
+                "conflictFilesTotal",
+                "conflictFilesTruncated",
+                "conflictFilesUnknown",
+            ] {
+                obj.remove(key);
+            }
+        }
     }
 }
 

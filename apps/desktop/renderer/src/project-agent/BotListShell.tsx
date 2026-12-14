@@ -253,7 +253,7 @@ export function BotListShell({
   const [inspect, setInspect] = useState<BotInspect | null>(null);
   const [taskContext, setTaskContext] = useState<TaskConversationContext | null>(null);
   const [taskRequest, setTaskRequest] = useState<(TaskConversationRequest & { readonly viewIdentity: string }) | null>(null);
-  const [citeRequest, setCiteRequest] = useState<(CiteTaskRequest & { readonly viewIdentity: string }) | null>(null);
+  const [citeRequest, setCiteRequest] = useState<(CiteTaskRequest & { readonly workspaceId: string; readonly viewIdentity?: string }) | null>(null);
   const [nav, setNav] = useState<NavigationState>(() => initialNavigationState(list.openedId));
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
   const inspectorOpen = inspectorTab !== null;
@@ -785,6 +785,7 @@ export function BotListShell({
   const handleCiteToBot = useCallback((ref: InputDraftTaskRef, prefillText?: string) => {
     if (!opened || !switchKey) return;
     setCiteRequest((current) => ({
+      workspaceId: opened.workspaceId,
       viewIdentity: switchKey,
       ref,
       prefillText,
@@ -792,6 +793,17 @@ export function BotListShell({
     }));
     openBotView(opened.workspaceId);
   }, [opened, openBotView, switchKey]);
+
+  const handleCiteWorkspaceToBot = useCallback((targetWorkspaceId: string, ref: InputDraftTaskRef, prefillText?: string) => {
+    setCiteRequest((current) => ({
+      workspaceId: targetWorkspaceId,
+      viewIdentity: targetWorkspaceId === opened?.workspaceId ? switchKey : undefined,
+      ref,
+      prefillText,
+      id: (current?.id ?? 0) + 1,
+    }));
+    openBotView(targetWorkspaceId);
+  }, [opened?.workspaceId, openBotView, switchKey]);
 
   const handleBackToBotFromTask = useCallback((focusMessageId?: string) => {
     if (!opened || !switchKey) return;
@@ -1223,7 +1235,8 @@ export function BotListShell({
                   contextSessionId={activeTaskSessionId}
                   onTaskContext={setTaskContext}
                   taskRequest={taskRequest?.viewIdentity === switchKey ? taskRequest : null}
-                  citeRequest={citeRequest?.viewIdentity === switchKey ? citeRequest : null}
+                  citeRequest={citeRequest?.workspaceId === opened.workspaceId && (!citeRequest.viewIdentity || citeRequest.viewIdentity === switchKey) ? citeRequest : null}
+                  onCiteToBot={handleCiteToBot}
                   historyTotal={openedHistoryTotal}
                   focusRequest={workFocus?.token ? workFocus : null}
                   replyDetailsId={inspect?.replyId ?? null}
@@ -1450,7 +1463,7 @@ export function BotListShell({
         />
       ) : null}
       {attention ? <AttentionSheet workspaceId={attention.workspaceId} i18n={i18n}
-        onClose={() => setAttention(null)} onOpenPlan={openTaskView} onChanged={() => { void list.reload(); }}
+        onClose={() => setAttention(null)} onOpenPlan={openTaskView} onCiteToBot={handleCiteWorkspaceToBot} onChanged={() => { void list.reload(); }}
         onLocate={item => {
           if (item.messageId) {
             openBotView(item.workspaceId);

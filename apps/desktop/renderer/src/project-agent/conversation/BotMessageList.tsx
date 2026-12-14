@@ -1,7 +1,7 @@
 import { HandoffReceiptScope } from './HandoffReceiptScope';
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
 import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
-import { BOT_CONTEXT_BOUNDARY_KIND } from '@peer-agent/protocol';
+import { BOT_CONTEXT_BOUNDARY_KIND, type InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotAvatar as BotAvatarModel } from '@peer-agent/protocol';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -82,6 +82,7 @@ export function BotMessageList({
   onDiscard,
   onRestoreToDraft,
   onLocateSession,
+  onCiteToBot,
   onOpenMatter,
   onOpenMatterEvidence,
   onOpenDetails,
@@ -130,6 +131,7 @@ export function BotMessageList({
   readonly onDiscard?: (inputId: string) => Promise<import('@peer-agent/protocol').ProjectInputMutationResult> | void;
   readonly onRestoreToDraft?: (inputId: string) => Promise<import('@peer-agent/protocol').ProjectInputMutationResult> | void;
   readonly onLocateSession: (sessionId: string) => void;
+  readonly onCiteToBot?: (ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly onOpenMatter?: (matter: MatterTarget) => void;
   readonly onOpenMatterEvidence?: (reference: string) => void;
   readonly onOpenDetails?: (replyId: string) => void;
@@ -278,7 +280,7 @@ export function BotMessageList({
             i18n={i18n} anchors={anchors} highlighted={replyRowContains(row, highlighted)} onJump={onJump} onQuote={onQuote}
             latest={row === latestReply} detailsExpanded={replyRowContains(row, expandedReplyId)}
             replyThread={replyThread} replyThreadExpanded={replyThreadExpanded} onOpenReplyThread={onOpenReplyThread}
-            onReload={onReload} onOpenDetails={onOpenDetails} onOpenPage={onOpenPage} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} />;
+            onReload={onReload} onOpenDetails={onOpenDetails} onOpenPage={onOpenPage} workIndex={workIndex} taskRows={taskReferences.get(row) ?? []} onOpenWork={onLocateSession} onCiteToBot={onCiteToBot} />;
         })() : row.type === 'separator' ? (
           <p key={row.id} className="bot-separator">{separatorText(row, i18n)}</p>
         ) : row.message.kind === BOT_CONTEXT_BOUNDARY_KIND ? (
@@ -337,6 +339,7 @@ export function BotMessageList({
             onOpenDetails={onOpenDetails ? () => onOpenDetails(row.message.id) : undefined}
             workIndex={workIndex}
             onOpenWork={onLocateSession}
+            onCiteToBot={onCiteToBot}
             welcome={rows.length === 1 && row.message.cards.some((card) => card.kind === 'familiarize')}
             avatar={avatar}
             label={label}
@@ -375,6 +378,7 @@ export function BotMessageList({
               workIndex={workIndex}
               taskRows={taskReferences.get(row) ?? []}
               onOpenWork={onLocateSession}
+              onCiteToBot={onCiteToBot}
             />;
           })()
         )}
@@ -403,6 +407,7 @@ function SystemCard({
   onOpenDetails,
   workIndex,
   onOpenWork,
+  onCiteToBot,
   activity,
   processRounds,
   narration = [],
@@ -422,6 +427,7 @@ function SystemCard({
   readonly onOpenDetails?: () => void;
   readonly workIndex: BotWorkIndex;
   readonly onOpenWork: (sessionId: string) => void;
+  readonly onCiteToBot?: (ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly activity?: ProjectAgentActivity;
   readonly processRounds?: readonly BotToolRound[];
   readonly narration?: readonly BotNarrationSegment[];
@@ -445,7 +451,7 @@ function SystemCard({
       <ReplyAnchors ids={referenceIds} anchors={anchors} i18n={i18n} onJump={onJump} />
       <BotNarration segments={narration} live={isActivityRunning(activity ?? null)} />
       {retired ? <RecoveryHistory messageKey={agentFailurePresentation(cards[0]).messageKey} createdAt={message.createdAt} highlighted={highlighted} i18n={i18n} onOpenDetails={onOpenDetails} />
-        : <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />}
+        : <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} onCiteToBot={onCiteToBot} />}
       {!welcome && !retired && (activity || processRounds?.length || cards.some(card => card.kind === 'agent_stopped' || card.kind === 'agent_unavailable')) ?
         <ReplyContext i18n={i18n} onOpenDetails={onOpenDetails} /> : null}
     </div>

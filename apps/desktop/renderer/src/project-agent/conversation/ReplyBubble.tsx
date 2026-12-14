@@ -1,5 +1,5 @@
 import { ReplyResourceContext } from './ReplyResourceContext';
-import { parseQuietReply } from '@peer-agent/protocol';
+import { parseQuietReply, type InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { memo, useRef } from 'react';
 import { MarkdownMessage } from '../../chat/components/markdown/MarkdownMessage';
@@ -40,6 +40,7 @@ export const ReplyBubble = memo(function ReplyBubble({
   workIndex,
   taskRows,
   onOpenWork,
+  onCiteToBot,
   narration = [],
   beforeProcessToggle,
 }: {
@@ -63,6 +64,7 @@ export const ReplyBubble = memo(function ReplyBubble({
   readonly workIndex: BotWorkIndex;
   readonly taskRows: readonly BotWorkRow[];
   readonly onOpenWork: (sessionId: string) => void;
+  readonly onCiteToBot?: (ref: InputDraftTaskRef, prefillText?: string) => void;
   readonly narration?: readonly BotNarrationSegment[];
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -96,7 +98,7 @@ export const ReplyBubble = memo(function ReplyBubble({
       {blockedClaim && <WorkspaceProtection key={blockedClaim} workspaceId={workspaceId} claimId={blockedClaim} i18n={i18n} />}
       <InlineInteractiveReplies workspaceId={workspaceId} evidenceRefs={message.meta?.evidenceRefs ?? []} isZh={Boolean(i18n.locale?.startsWith('zh'))} />
       <ReplyTaskReferences rows={taskRows} i18n={i18n} onOpen={onOpenWork} />
-      <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={message.cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} />
+      <CardView actionsReady={actionsReady} workspaceId={workspaceId} cards={message.cards} i18n={i18n} workIndex={workIndex} onOpenWork={onOpenWork} onCiteToBot={onCiteToBot} />
       {onQuote && cleanContent.trim() ? <BotSelectionQuote root={bodyRef} label={i18n.t('projectAgent.chat.quote')} onQuote={onQuote} /> : null}
       <MessageActionBar i18n={i18n} content={cleanContent} latest={latest}
         onQuote={onQuote && cleanContent.trim() ? () => onQuote(cleanContent) : undefined}

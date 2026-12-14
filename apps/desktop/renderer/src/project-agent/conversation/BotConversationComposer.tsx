@@ -215,10 +215,14 @@ export function BotConversationComposer({
     }
     setTaskRefLimit(false);
     const nextRefs = alreadyCited ? existing : [...existing, ref];
-    const shouldPrefill = Boolean(prefillText && !current.text.trim());
+    const trimmed = current.text.trim();
+    const nextText = !prefillText ? undefined
+      : !trimmed ? prefillText
+      : current.text.includes(prefillText) ? undefined
+      : `${current.text.trimEnd()}\n\n${prefillText}`;
     session.edit({
       taskRefs: nextRefs,
-      ...(shouldPrefill ? { text: prefillText } : {}),
+      ...(nextText !== undefined ? { text: nextText } : {}),
     });
   }, [session]);
 

@@ -417,6 +417,8 @@ export type TranslationKey =
   | 'projectAgent.handoff.later'
   | 'projectAgent.handoff.recheck_target'
   | 'projectAgent.handoff.resolve_conflict_in_task'
+  | 'projectAgent.handoff.ask_lead_bot'
+  | 'projectAgent.handoff.leadBotDrafted'
   | 'projectAgent.handoff.handle_manually'
   | 'projectAgent.handoff.discard_changes'
   | 'projectAgent.handoff.confirm'
@@ -427,9 +429,18 @@ export type TranslationKey =
   | 'projectAgent.handoff.operation'
   | 'projectAgent.handoff.both'
   | 'projectAgent.handoff.files'
+  | 'projectAgent.handoff.filesForBranch'
   | 'projectAgent.handoff.unknownFiles'
+  | 'projectAgent.handoff.unknownFilesForBranch'
   | 'projectAgent.handoff.more'
   | 'projectAgent.handoff.changed'
+  | 'projectAgent.handoff.stale'
+  | 'projectAgent.handoff.matterClosed'
+  | 'projectAgent.handoff.reconciling'
+  | 'projectAgent.handoff.running'
+  | 'projectAgent.handoff.worktreeMismatch'
+  | 'projectAgent.handoff.cleanupFailed'
+  | 'projectAgent.handoff.leaseRequired'
   | 'projectAgent.handoff.worktree'
   | 'projectAgent.handoff.evidence'
   | 'projectAgent.handoff.securityCheck'
@@ -2853,6 +2864,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.handoff.later': '稍后处理',
     'projectAgent.handoff.recheck_target': '重新检查',
     'projectAgent.handoff.resolve_conflict_in_task': '让任务解决冲突',
+    'projectAgent.handoff.ask_lead_bot': '让主 Bot 解冲突并合回',
+    'projectAgent.handoff.leadBotDrafted': '已将解冲突合回请求填入下方输入框，可直接发送给主 Bot。',
     'projectAgent.handoff.handle_manually': '我自己处理',
     'projectAgent.handoff.discard_changes': '放弃这次改动',
     'projectAgent.handoff.confirm': '确认放弃未合回改动？',
@@ -2863,9 +2876,18 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.handoff.operation': '目标工作区有未完成的 Git 操作（{operation}），尚未开始合并。',
     'projectAgent.handoff.both': '目标工作区有 {modified} 处修改、{untracked} 个未跟踪文件和未完成的 Git 操作（{operation}），尚未开始合并。',
     'projectAgent.handoff.files': '以下文件存在合并冲突，目标工作区已恢复。',
+    'projectAgent.handoff.filesForBranch': '合入 {branch} 时以下文件存在合并冲突，目标工作区已恢复：',
     'projectAgent.handoff.unknownFiles': '目标工作区已恢复，暂时无法获取冲突文件列表。',
+    'projectAgent.handoff.unknownFilesForBranch': '合入 {branch} 时存在合并冲突，目标工作区已恢复，暂时无法获取冲突文件列表。',
     'projectAgent.handoff.more': '+{count} 个文件',
-    'projectAgent.handoff.changed': '目标分支或提交已变化，请核对原目标后重新检查。',
+    'projectAgent.handoff.changed': '目标或基线分支已有新提交，已为你刷新最新状态，请再试一次。',
+    'projectAgent.handoff.stale': '任务合回状态已更新，已为你刷新最新操作。',
+    'projectAgent.handoff.matterClosed': '该任务书已交付收口，请交由主 Bot 协助解冲突并合回。',
+    'projectAgent.handoff.reconciling': '上一笔合回操作正在核对结果，请稍候重新检查。',
+    'projectAgent.handoff.running': '任务仍在收尾中，请稍候再试。',
+    'projectAgent.handoff.worktreeMismatch': '任务工作树或分支状态已变化，已保护现场未执行合并；请查看任务详情核对。',
+    'projectAgent.handoff.cleanupFailed': '任务工作树清理未完成，文件已保留；请检查工作树状态后重试。',
+    'projectAgent.handoff.leaseRequired': '当前窗口暂未持有该项目执行权，请刷新或接管后再试。',
     'projectAgent.handoff.worktree': '任务工作树有未提交改动或未完成的 Git 操作。',
     'projectAgent.handoff.evidence': '缺少候选提交的核验证据，暂时无法合回。',
     'projectAgent.handoff.securityCheck': '合回前安全扫描未通过（新增改动包含疑似敏感凭证、二进制文件或超出扫描上限），请核查改动内容。',
@@ -5000,6 +5022,8 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.handoff.later': 'Handle later',
     'projectAgent.handoff.recheck_target': 'Recheck',
     'projectAgent.handoff.resolve_conflict_in_task': 'Let the task resolve conflicts',
+    'projectAgent.handoff.ask_lead_bot': 'Ask lead bot to resolve & merge',
+    'projectAgent.handoff.leadBotDrafted': 'Conflict resolution request drafted in the composer below. Send it to the lead bot.',
     'projectAgent.handoff.handle_manually': 'I’ll handle it',
     'projectAgent.handoff.discard_changes': 'Discard changes',
     'projectAgent.handoff.confirm': 'Discard unmerged changes?',
@@ -5010,9 +5034,18 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.handoff.operation': 'An unfinished Git operation ({operation}) prevented the merge from starting.',
     'projectAgent.handoff.both': 'The target has {modified} modified files, {untracked} untracked files and an unfinished Git operation ({operation}). The merge has not started.',
     'projectAgent.handoff.files': 'These files conflict. The target checkout has been restored.',
+    'projectAgent.handoff.filesForBranch': 'Merging into {branch} hit conflicts in these files (target checkout restored):',
     'projectAgent.handoff.unknownFiles': 'The target checkout has been restored. The list of conflicting files is unavailable.',
+    'projectAgent.handoff.unknownFilesForBranch': 'Merging into {branch} hit conflicts. The target checkout has been restored, but the conflicting file list is unavailable.',
     'projectAgent.handoff.more': '+{count} more files',
-    'projectAgent.handoff.changed': 'The target branch or commit changed. Verify the original target and recheck.',
+    'projectAgent.handoff.changed': 'The target or base branch has new commits. The latest status has been refreshed—please try again.',
+    'projectAgent.handoff.stale': 'The handoff state has changed. Available actions have been refreshed.',
+    'projectAgent.handoff.matterClosed': 'This Matter is already delivered. Ask the lead bot to help resolve conflicts and merge.',
+    'projectAgent.handoff.reconciling': 'The previous handoff operation is still being reconciled. Please recheck shortly.',
+    'projectAgent.handoff.running': 'The task is still wrapping up. Please try again shortly.',
+    'projectAgent.handoff.worktreeMismatch': 'The task worktree or branch identity changed, so the merge stopped to protect your files. Check task details.',
+    'projectAgent.handoff.cleanupFailed': 'Could not clean up the task worktree. Files were preserved; check the worktree state and try again.',
+    'projectAgent.handoff.leaseRequired': 'This window does not currently hold execution control for this project. Refresh or take over and try again.',
     'projectAgent.handoff.worktree': 'The task worktree has local changes or an unfinished Git operation.',
     'projectAgent.handoff.evidence': 'Review evidence for the candidate commit is missing.',
     'projectAgent.handoff.securityCheck': 'Pre-handoff security scan failed (possible secret, binary file, or diff limit exceeded in added lines). Inspect the changed files.',

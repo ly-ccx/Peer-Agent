@@ -29,7 +29,8 @@ function Conversation() {
         {scope.id ? '继续检查下一个任务。' : '任务分支已推送。'}
       </p>}
       <HandoffReceiptScope scope={scope} i18n={i18n} onOpenWork={session => window.opened = session}>
-        <CardView cards={cards} i18n={i18n} workspaceId="fixture" onOpenWork={() => {}} />
+        <CardView cards={cards} i18n={i18n} workspaceId="fixture" onOpenWork={() => {}}
+          onCiteToBot={(ref, prefillText) => { window.cited = { ref, prefillText }; }} />
       </HandoffReceiptScope>
       {showComposer && <div className="bot-composer" style={{margin:'18px 0'}}>
         <textarea aria-label="输入消息" placeholder="发送消息" readOnly />
@@ -42,9 +43,10 @@ createRoot(document.getElementById('root')).render(<Conversation />);
 
 function install() {
   const view = new URLSearchParams(location.search).get('view');
-  const conflict = view === 'conflict';
+  const conflict = view === 'conflict' || view === 'conflict-delivered';
   window.actions = [];
   window.inputs = [];
+  window.cited = null;
   window.cards = [12, 11].map(number => {
     const sessionId = 'task-' + number;
     const questionId = 'handoff-' + number;
@@ -62,7 +64,12 @@ function install() {
       else data.targetBranch += '-preserve-connection-state-across-workspace-and-configuration-changes';
     } else if (number === 12) {
       data.stoppedReason = 'merge_conflict';
-      data.actions = ['resolve_conflict_in_task', 'handle_manually', 'discard_changes'];
+      data.taskBranch = 'PeerAgent/task/settings-hover-12';
+      data.deliveryMode = view === 'conflict-delivered' ? 'isolated_base_worktree' : 'main_checkout';
+      data.expectedBaseBranch = 'PeerAgent/rc-55-train';
+      data.actions = view === 'conflict-delivered'
+        ? ['handle_manually', 'discard_changes', 'publish_branch_for_pr', 'mark_already_landed']
+        : ['resolve_conflict_in_task', 'handle_manually', 'discard_changes'];
       data.conflictFiles = ['apps/desktop/renderer/src/project-agent/conversation/BotWorkSessionRow.tsx',
         'apps/desktop/renderer/src/project-agent/styles/bot-work-panel.css',
         'crates/peer-project-agent/src/cards.rs', 'packages/i18n/src/index.ts',
@@ -136,7 +143,7 @@ function measure() {
       const style = getComputedStyle(node);
       return parseFloat(style.borderTopWidth) || parseFloat(style.borderBottomWidth);
     }).length, hr: document.querySelectorAll('.bot-handoff hr').length,
-    rawCodes: /target_workspace_dirty|target_branch_mismatch|merge_conflict|base_branch_checked_out_dirty/.test(document.body.innerText),
+    rawCodes: /target_workspace_dirty|target_branch_mismatch|merge_conflict|base_branch_checked_out_dirty|HANDOFF_TARGET_MISMATCH|STALE_HANDOFF_CARD|MATTER_NOT_ACTIVE|target_tip_changed/.test(document.body.innerText),
     width: innerWidth, cardWidth: first.width, gap: second ? second.top - first.bottom : null, minContrast: Math.min(...ratios), ratios,
     minButtonHeight: Math.min(...buttons.map(button => button.offsetHeight)),
     overflow: Math.max(document.documentElement.scrollWidth - innerWidth,
@@ -206,7 +213,7 @@ test('isolated handoff cards use only structured actions in both Frost themes', 
       await open('history', theme);
       await page.locator('.bot-system').waitFor({ state: 'attached' });
       await empty('reopened');
-      for (const view of ['same-branch-dirty', 'branch-mismatch-dirty', 'already-landed', 'published', 'conflict', 'confirm']) {
+      for (const view of ['same-branch-dirty', 'branch-mismatch-dirty', 'already-landed', 'published', 'conflict', 'conflict-delivered', 'confirm']) {
         await open(view === 'confirm' ? 'conflict' : view, theme);
         const cards = page.locator('.bot-handoff');
         await cards.first().waitFor();
@@ -219,9 +226,19 @@ test('isolated handoff cards use only structured actions in both Frost themes', 
         if (view === 'same-branch-dirty') {
           assert.equal(await page.locator('[data-action=resolve_conflict_in_task]').count(), 0);
           await page.getByText(/8 处修改、3 个未跟踪文件/).waitFor();
-        } else if (view === 'conflict' || view === 'confirm') {
+        } else if (view === 'conflict' || view === 'conflict-delivered' || view === 'confirm') {
           assert.equal(await page.locator('.bot-handoff-files code').count(), 5);
           await page.getByText('+1 个文件').waitFor();
+        }
+        if (view === 'conflict-delivered') {
+          assert.equal(await page.locator('[data-action=resolve_conflict_in_task]').count(), 0);
+          await page.locator('[data-action=ask_lead_bot]').click();
+          await page.locator('.bot-handoff-notice[role=status]').waitFor();
+          const cited = await page.evaluate(() => window.cited);
+          assert.equal(cited?.ref?.sessionId, 'task-12');
+          assert.match(cited?.prefillText ?? '', /PeerAgent\/task\/settings-hover-12/);
+          assert.match(cited?.prefillText ?? '', /PeerAgent\/rc-55-train/);
+          assert.match(cited?.prefillText ?? '', /BotWorkSessionRow\.tsx/);
         }
         if (view === 'branch-mismatch-dirty') {
           await capture(name + "-" + width + "-" + view + "-collapsed.png");
@@ -249,7 +266,8 @@ test('isolated handoff cards use only structured actions in both Frost themes', 
         }
         const action = { confirm: 'confirm', 'same-branch-dirty': 'recheck_target',
           'already-landed': 'mark_already_landed', 'published': 'mark_already_landed',
-          'branch-mismatch-dirty': 'merge_to_base_branch', conflict: 'resolve_conflict_in_task' }[view];
+          'branch-mismatch-dirty': 'merge_to_base_branch', conflict: 'resolve_conflict_in_task',
+          'conflict-delivered': 'handle_manually' }[view];
         await page.locator('[data-action=' + action + ']').first().click();
         assert.equal(await cards.first().getAttribute('aria-busy'), 'true');
         assert.equal(await cards.last().getAttribute('aria-busy'), 'false');

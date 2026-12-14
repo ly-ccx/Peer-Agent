@@ -450,3 +450,53 @@ test('handoff terminal receipts and stopped reasons never format internal codes'
   assert.deepEqual(handoffActions('already_landed'), ['mark_already_landed']);
   assert.equal(handoffActions('stopped', 'target_branch_mismatch', true).includes('merge_now'), false);
 });
+
+test('handoffReason normalizes and maps all backend error codes and preserves conflict priority over branchMismatch', async () => {
+  const { handoffReason, handoffActions } = await import('./handoff-card.ts');
+  const expected: ReadonlyArray<readonly [string, string]> = [
+    ['HANDOFF_TARGET_MISMATCH', 'changed'],
+    ['handoff_target_mismatch', 'changed'],
+    ['target_tip_changed', 'changed'],
+    ['target_branch_changed', 'changed'],
+    ['target_branch_moved', 'changed'],
+    ['STALE_HANDOFF_CARD', 'stale'],
+    ['HANDOFF_ACTION_NOT_ALLOWED', 'stale'],
+    ['operation_mismatch', 'stale'],
+    ['worktree_already_cleaned', 'stale'],
+    ['MATTER_NOT_ACTIVE', 'matterClosed'],
+    ['RUN_CLOSED', 'matterClosed'],
+    ['HANDOFF_RECONCILIATION_REQUIRED', 'reconciling'],
+    ['handoff_reconciliation_required', 'reconciling'],
+    ['execution_stop_unconfirmed', 'running'],
+    ['worktree_identity_mismatch', 'worktreeMismatch'],
+    ['ISOLATION_BLOCKED', 'worktreeMismatch'],
+    ['UNSAFE_WORKTREE_PATH', 'worktreeMismatch'],
+    ['cleanup_failed', 'cleanupFailed'],
+    ['worktree_cleanup_dirty', 'cleanupFailed'],
+    ['worktree_cleanup_reconciliation_required', 'cleanupFailed'],
+    ['LEASE_REQUIRED', 'leaseRequired'],
+    [' MERGE_CONFLICT ', 'conflict'],
+  ];
+  const deliveryBinding: GoalDeliveryBinding = {
+    executionIsolation: 'worktree', repoId: 'r',
+    targetBranch: 'PeerAgent/rc-55-train', targetBranchSource: 'workspace_head', boundAt: 't',
+  };
+  for (const [code, category] of expected) {
+    assert.equal(handoffReason(code), category, code);
+    for (const locale of ['zh', 'en'] as const) {
+      const formatted = formatGoalDeliveryHandoff(
+        { deliveryBinding, deliveryHandoff: { status: 'stopped', stoppedReason: code, updatedAt: 't' } },
+        { locale },
+      )!;
+      assert.doesNotMatch(formatted, /_/, `${code} (${locale}): ${formatted}`);
+    }
+  }
+  assert.deepEqual(
+    handoffActions('stopped', 'merge_conflict', true),
+    ['resolve_conflict_in_task', 'handle_manually', 'discard_changes', 'publish_branch_for_pr', 'mark_already_landed'],
+  );
+  assert.deepEqual(
+    handoffActions('stopped', 'MERGE_CONFLICT', true),
+    ['resolve_conflict_in_task', 'handle_manually', 'discard_changes', 'publish_branch_for_pr', 'mark_already_landed'],
+  );
+});

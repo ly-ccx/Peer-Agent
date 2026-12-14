@@ -2765,3 +2765,255 @@ async fn background_maintenance_triggers_throttled_worktree_gc() {
     assert_eq!(rep3.reclaimed_worktrees, 1, "{rep3:?}");
     assert!(!second_tree.exists());
 }
+
+#[test]
+fn merge_to_base_branch_auto_refreshes_advanced_base_tip_without_target_mismatch() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    init(repo);
+    git(repo, &["checkout", "-b", "train"]);
+    fs::write(repo.join("train.txt"), "base").unwrap();
+    git(repo, &["add", "train.txt"]);
+    let train_t0 = commit(repo, "train base");
+    git(repo, &["checkout", "-b", "feature/other"]);
+    fs::write(repo.join("other.txt"), "other").unwrap();
+    git(repo, &["add", "other.txt"]);
+    let other_t0 = commit(repo, "other base");
+
+    // Two parallel tasks spawned from `train` while main checkout is on `feature/other`.
+    let (s1, mut p1) = f.spawn("worktree", None, Some("train"));
+    let (s2, mut p2) = f.spawn("worktree", None, Some("train"));
+
+    let wt1 = tree(&p1["deliveryBinding"]).to_owned();
+    fs::write(wt1.join("first.txt"), "task-1").unwrap();
+    git(&wt1, &["add", "first.txt"]);
+    commit(&wt1, "task 1 change");
+    p1["successCriteria"] = json!([{
+        "id": "c1", "kind": "file-contains", "path": "first.txt", "expect": "task-1",
+    }]);
+    let sup = f.host.supervisor();
+    let snap1 = sup.observe_delivery_review(&p1);
+    sup.evaluate_deterministic_criteria(&mut p1);
+    let mut refs1 = sup.indexed_evidence_refs_for_plan(&p1);
+    refs1.insert(sup.finish_delivery_review(&mut p1, snap1, &refs1).unwrap());
+    SessionSupervisor::complete_worker_plan(&mut p1, refs1);
+    p1["resultAcceptance"] =
+        json!({"acceptedAt": crate::now_iso_offset_ms(1), "acceptedBy": "user"});
+    sup.save_plan_json(&p1).unwrap();
+
+    let wt2 = tree(&p2["deliveryBinding"]).to_owned();
+    fs::write(wt2.join("second.txt"), "task-2").unwrap();
+    git(&wt2, &["add", "second.txt"]);
+    commit(&wt2, "task 2 change");
+    p2["successCriteria"] = json!([{
+        "id": "c2", "kind": "file-contains", "path": "second.txt", "expect": "task-2",
+    }]);
+    let snap2 = sup.observe_delivery_review(&p2);
+    sup.evaluate_deterministic_criteria(&mut p2);
+    let mut refs2 = sup.indexed_evidence_refs_for_plan(&p2);
+    refs2.insert(sup.finish_delivery_review(&mut p2, snap2, &refs2).unwrap());
+    SessionSupervisor::complete_worker_plan(&mut p2, refs2);
+    p2["resultAcceptance"] =
+        json!({"acceptedAt": crate::now_iso_offset_ms(2), "acceptedBy": "user"});
+    sup.save_plan_json(&p2).unwrap();
+
+    // Snapshot BOTH cards BEFORE either merges (both carry stale targetTip and baseBranchTip = train_t0).
+    let fact1 = crate::acceptance::build_handoff_fact(&p1, &s1.session_id).unwrap();
+    let fact2 = crate::acceptance::build_handoff_fact(&p2, &s2.session_id).unwrap();
+    assert_eq!(fact1.handoff["baseBranchTip"], train_t0);
+    assert_eq!(fact2.handoff["baseBranchTip"], train_t0);
+    assert_eq!(fact2.handoff["targetTip"], other_t0);
+
+    // Also advance the main checkout on `feature/other` so `expectedTargetTip` is stale too.
+    fs::write(repo.join("other.txt"), "other-updated").unwrap();
+    git(repo, &["add", "other.txt"]);
+    let other_t1 = commit(repo, "advance main checkout");
+
+    let req1: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
+        "workspaceId": f.scope,
+        "sessionId": s1.session_id,
+        "questionId": fact1.question_id,
+        "cardId": format!("card:question:{}:{}", s1.session_id, fact1.question_id),
+        "action": "merge_to_base_branch",
+        "operationId": "merge-parallel-1",
+        "expectedTargetBranch": "feature/other",
+        "expectedTargetTip": other_t0,
+    }))
+    .unwrap();
+    let res1 = f.host.act_handoff_card(&req1);
+    assert_eq!(res1["ok"], true, "{res1}");
+    assert_eq!(res1["status"], "delivered", "{res1}");
+    assert_eq!(res1["deliveryMode"], "isolated_base_worktree");
+    let train_t1 = git(repo, &["rev-parse", "refs/heads/train"]);
+    assert_ne!(train_t1, train_t0);
+
+    // Click MergeToBaseBranch on Task 2 with its stale card snapshot — must auto-refresh `train` HEAD
+    // to `train_t1` under `common_lock` and merge cleanly without HANDOFF_TARGET_MISMATCH / target_tip_changed.
+    let req2: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
+        "workspaceId": f.scope,
+        "sessionId": s2.session_id,
+        "questionId": fact2.question_id,
+        "cardId": format!("card:question:{}:{}", s2.session_id, fact2.question_id),
+        "action": "merge_to_base_branch",
+        "operationId": "merge-parallel-2",
+        "expectedTargetBranch": "feature/other",
+        "expectedTargetTip": other_t0,
+    }))
+    .unwrap();
+    let res2 = f.host.act_handoff_card(&req2);
+    assert_eq!(res2["ok"], true, "{res2}");
+    assert_eq!(res2["status"], "delivered", "{res2}");
+    assert_eq!(res2["deliveryMode"], "isolated_base_worktree");
+    assert_eq!(res2["deliveredTargetBranch"], "train");
+    let train_t2 = git(repo, &["rev-parse", "refs/heads/train"]);
+    assert_ne!(train_t2, train_t1);
+    assert_eq!(git(repo, &["show", "train:first.txt"]), "task-1");
+    assert_eq!(git(repo, &["show", "train:second.txt"]), "task-2");
+    assert_eq!(git(repo, &["branch", "--show-current"]), "feature/other");
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), other_t1);
+}
+
+#[test]
+fn merge_to_base_branch_conflict_preserves_conflict_files_across_projection() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    init(repo);
+    git(repo, &["checkout", "-b", "train"]);
+    fs::write(repo.join("shared.txt"), "base-line").unwrap();
+    git(repo, &["add", "shared.txt"]);
+    commit(repo, "train shared base");
+    git(repo, &["checkout", "-b", "feature/other"]);
+    fs::write(repo.join("other.txt"), "other").unwrap();
+    git(repo, &["add", "other.txt"]);
+    let other_t0 = commit(repo, "other base");
+
+    let (s1, mut p1) = f.spawn("worktree", None, Some("train"));
+    let (s2, mut p2) = f.spawn("worktree", None, Some("train"));
+    let sup = f.host.supervisor();
+
+    let wt1 = tree(&p1["deliveryBinding"]).to_owned();
+    fs::write(wt1.join("shared.txt"), "task-1-content").unwrap();
+    git(&wt1, &["add", "shared.txt"]);
+    commit(&wt1, "task 1 edit shared");
+    p1["successCriteria"] = json!([{
+        "id": "c1", "kind": "file-contains", "path": "shared.txt", "expect": "task-1-content",
+    }]);
+    let snap1 = sup.observe_delivery_review(&p1);
+    sup.evaluate_deterministic_criteria(&mut p1);
+    let mut refs1 = sup.indexed_evidence_refs_for_plan(&p1);
+    refs1.insert(sup.finish_delivery_review(&mut p1, snap1, &refs1).unwrap());
+    SessionSupervisor::complete_worker_plan(&mut p1, refs1);
+    p1["resultAcceptance"] =
+        json!({"acceptedAt": crate::now_iso_offset_ms(1), "acceptedBy": "user"});
+    sup.save_plan_json(&p1).unwrap();
+
+    let wt2 = tree(&p2["deliveryBinding"]).to_owned();
+    fs::write(wt2.join("shared.txt"), "task-2-conflicting-content").unwrap();
+    git(&wt2, &["add", "shared.txt"]);
+    let task2_head = commit(&wt2, "task 2 conflicting edit");
+    p2["successCriteria"] = json!([{
+        "id": "c2", "kind": "file-contains", "path": "shared.txt", "expect": "task-2-conflicting-content",
+    }]);
+    let snap2 = sup.observe_delivery_review(&p2);
+    sup.evaluate_deterministic_criteria(&mut p2);
+    let mut refs2 = sup.indexed_evidence_refs_for_plan(&p2);
+    refs2.insert(sup.finish_delivery_review(&mut p2, snap2, &refs2).unwrap());
+    SessionSupervisor::complete_worker_plan(&mut p2, refs2);
+    p2["resultAcceptance"] =
+        json!({"acceptedAt": crate::now_iso_offset_ms(2), "acceptedBy": "user"});
+    sup.save_plan_json(&p2).unwrap();
+
+    // Land Task 1 onto `train` first so `train` advances.
+    let fact1 = crate::acceptance::build_handoff_fact(&p1, &s1.session_id).unwrap();
+    let req1: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
+        "workspaceId": f.scope,
+        "sessionId": s1.session_id,
+        "questionId": fact1.question_id,
+        "cardId": format!("card:question:{}:{}", s1.session_id, fact1.question_id),
+        "action": "merge_to_base_branch",
+        "operationId": "merge-conflict-1",
+        "expectedTargetBranch": "feature/other",
+        "expectedTargetTip": other_t0,
+    }))
+    .unwrap();
+    assert_eq!(f.host.act_handoff_card(&req1)["status"], "delivered");
+    let train_t1 = git(repo, &["rev-parse", "refs/heads/train"]);
+
+    // Now click MergeToBaseBranch on Task 2 — must hit real conflict against `train_t1`
+    // and record `status: "stopped"`, `reason: "merge_conflict"`, and exact `conflictFiles`.
+    let fact2 = crate::acceptance::build_handoff_fact(&p2, &s2.session_id).unwrap();
+    let task2_branch = p2["deliveryBinding"]["branch"].as_str().unwrap().to_owned();
+    let req2: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
+        "workspaceId": f.scope,
+        "sessionId": s2.session_id,
+        "questionId": fact2.question_id,
+        "cardId": format!("card:question:{}:{}", s2.session_id, fact2.question_id),
+        "action": "merge_to_base_branch",
+        "operationId": "merge-conflict-2",
+        "expectedTargetBranch": "feature/other",
+        "expectedTargetTip": other_t0,
+    }))
+    .unwrap();
+    let conflict = f.host.act_handoff_card(&req2);
+    assert_eq!(conflict["ok"], false, "{conflict}");
+    assert_eq!(conflict["handled"], true, "{conflict}");
+    assert_eq!(conflict["status"], "stopped", "{conflict}");
+    assert_eq!(conflict["reason"], "merge_conflict", "{conflict}");
+    assert_eq!(conflict["stoppedReason"], "merge_conflict", "{conflict}");
+    assert_eq!(
+        conflict["conflictFiles"],
+        json!(["shared.txt"]),
+        "{conflict}"
+    );
+    assert_eq!(conflict["conflictFilesTotal"], 1, "{conflict}");
+    assert_eq!(conflict["expectedBaseBranch"], "train", "{conflict}");
+    assert_eq!(conflict["targetBranch"], "train", "{conflict}");
+    assert_eq!(conflict["baseBranchTip"], train_t1, "{conflict}");
+    assert_eq!(conflict["taskBranch"], task2_branch, "{conflict}");
+
+    // Dirty the main checkout on `feature/other` and re-project cards:
+    // active conflict facts and conflictFiles MUST NOT be overwritten by target_branch_mismatch or target_workspace_dirty.
+    fs::write(repo.join("dirty.txt"), "untracked").unwrap();
+    let refreshed_plan = sup.read_plan(&s2.plan_id).unwrap();
+    let projected_fact =
+        crate::acceptance::build_handoff_fact(&refreshed_plan, &s2.session_id).unwrap();
+    assert_eq!(projected_fact.handoff["status"], "stopped");
+    assert_eq!(projected_fact.handoff["stoppedReason"], "merge_conflict");
+    assert_eq!(
+        projected_fact.handoff["conflictFiles"],
+        json!(["shared.txt"])
+    );
+    assert_eq!(projected_fact.handoff["expectedBaseBranch"], "train");
+    assert_eq!(projected_fact.handoff["targetBranch"], "train");
+    assert_eq!(projected_fact.handoff["taskBranch"], task2_branch);
+    assert_eq!(projected_fact.handoff["branchMismatch"], true);
+
+    let cards =
+        crate::cards::project_workspace_cards(&sup.data_home, &f.scope, &[], &now_iso()).unwrap();
+    let card = cards
+        .iter()
+        .find(|c| c["handoff"].is_object() && c["refs"]["sessionId"] == s2.session_id)
+        .expect("conflict card must remain projected");
+    assert_eq!(card["handoff"]["status"], "stopped", "{card}");
+    assert_eq!(card["handoff"]["stoppedReason"], "merge_conflict", "{card}");
+    assert_eq!(
+        card["handoff"]["conflictFiles"],
+        json!(["shared.txt"]),
+        "{card}"
+    );
+    assert_eq!(card["handoff"]["taskBranch"], task2_branch, "{card}");
+    assert!(
+        card["handoff"]["actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("resolve_conflict_in_task"))
+    );
+
+    // Once the task commit actually lands onto `train`, read-only projection clears the conflict to `already_landed`.
+    git(repo, &["branch", "-f", "train", &task2_head]);
+    let landed_fact =
+        crate::acceptance::build_handoff_fact(&refreshed_plan, &s2.session_id).unwrap();
+    assert_eq!(landed_fact.handoff["status"], "already_landed");
+    assert_eq!(landed_fact.handoff["stoppedReason"], "already_landed");
+    assert!(landed_fact.handoff["conflictFiles"].is_null());
+}

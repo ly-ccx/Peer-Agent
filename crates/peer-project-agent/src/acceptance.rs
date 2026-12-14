@@ -117,7 +117,8 @@ pub fn verdict_ref_for(session_id: &str, outcome: &str) -> String {
 pub use peer_protocol::handoff::{HandoffAction, HandoffCardRequest};
 
 pub fn is_handoff_conflict(handoff: &Value) -> bool {
-    handoff["status"] == "stopped" && handoff["stoppedReason"] == "merge_conflict"
+    handoff["status"] == "stopped"
+        && (handoff["stoppedReason"] == "merge_conflict" || handoff["reason"] == "merge_conflict")
 }
 
 pub(crate) fn handoff_actions(handoff: &Value) -> &'static [HandoffAction] {
@@ -163,6 +164,8 @@ pub(crate) fn with_handoff_binding(mut receipt: Value, binding: &Value) -> Value
         ("targetBranch", "targetBranch"),
         ("targetTip", "expectedTargetTip"),
         ("targetTip", "targetTip"),
+        ("taskBranch", "taskBranch"),
+        ("taskBranch", "branch"),
         ("repoId", "repoId"),
         ("repoId", "repoKey"),
         ("baseRef", "baseRef"),
