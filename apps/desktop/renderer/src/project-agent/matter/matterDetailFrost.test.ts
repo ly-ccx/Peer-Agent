@@ -535,3 +535,283 @@ test('bot-matter.css enforces Frost pulse/ripple motion, review_failed danger to
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*\.matter-review-pulse[\s\S]*animation:\s*none[\s\S]*\.matter-review-pulse::after[\s\S]*display:\s*none/);
   assert.match(css, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*\.matter-review-pulse[\s\S]*\.matter-ledger-status::before/);
 });
+
+test('MatterDetailView renders criteria without Evidence buttons even when verification evidenceRefs exist', () => {
+  const { MatterDetailView } = load(join(rendererSrc, 'project-agent/matter/MatterDetailView.tsx')) as {
+    MatterDetailView: React.ComponentType<Record<string, unknown>>;
+  };
+  const { createI18n } = require('@peer-agent/i18n');
+  const verifiedMatter: Matter = {
+    ...baseMatter,
+    status: 'delivered',
+    lifecycleState: 'done',
+    doneMeans: [
+      { id: 'c1', text: '完成标准清单保持简洁排版', status: 'met' },
+      { id: 'c2', text: '旧规则项按计划豁免', status: 'waived' },
+      { id: 'c3', text: '待补充回归用例', status: 'open' },
+    ],
+    review: {
+      reviewId: 'rev-1',
+      briefRevision: 1,
+      candidateVersion: 'v1',
+      reviewedAt: '2026-12-14T00:55:00.000Z',
+      reviewedBy: 'peer-dev',
+      candidate: { sessionId: 'run-1', followUpEpoch: 0, resultRevision: 'rev-1' },
+      criteria: [
+        { criterionId: 'c1', status: 'met', summary: '已核对完成', evidenceRefs: ['tool-result://call-1', 'edit_file', 'runs/run-1/report.md'] },
+        { criterionId: 'c2', status: 'waived', summary: '已豁免', evidenceRefs: ['runs/run-1/report.md'] },
+      ],
+    },
+    delivery: {
+      summary: '已完成收口',
+      deliveredAt: '2026-12-14T01:00:00.000Z',
+      evidenceRefs: ['runs/run-1/report.md'],
+      review: {
+        reviewId: 'rev-1',
+        briefRevision: 1,
+        candidateVersion: 'v1',
+        reviewedAt: '2026-12-14T00:55:00.000Z',
+        reviewedBy: 'peer-dev',
+        candidate: { sessionId: 'run-1', followUpEpoch: 0, resultRevision: 'rev-1' },
+        criteria: [
+          { criterionId: 'c1', status: 'met', summary: '已核对完成', evidenceRefs: ['tool-result://call-1', 'tool-result://call-2', 'edit_file'] },
+          { criterionId: 'c2', status: 'waived', summary: '已豁免', evidenceRefs: ['tool-result://call-3'] },
+        ],
+      },
+    },
+  };
+  for (const [locale, isZh, labels] of [
+    ['zh-CN', true, ['已验', '已豁免', '待验']],
+    ['en-US', false, ['Verified', 'Waived', 'Pending']],
+  ] as const) {
+    const html = renderToStaticMarkup(React.createElement(MatterDetailView, {
+      workspaceId: 'ws-1',
+      matterId: verifiedMatter.matterId,
+      hidden: false,
+      isZh,
+      botName: 'peer-dev',
+      i18n: createI18n(locale),
+      workIndex: { byId: new Map(), groups: [], total: 0, running: 0, attention: 0 },
+      onRun: () => {},
+      onEvidence: () => {},
+      read: {
+        value: {
+          matter: verifiedMatter,
+          activities: blankSpamActivities,
+          runs: [{ sessionId: 'run-1', followUpEpoch: 0, planId: 'plan-1', role: 'worker', state: 'settled', hostStatus: 'result_ready' }],
+          nextActivitySeq: null,
+          nextRunOffset: null,
+        },
+        messages: [],
+        threadError: null,
+        error: null,
+        reload: async () => {},
+        loadActivities: async () => {},
+        loadRuns: async () => {},
+      },
+    }));
+    const listMatch = html.match(/<ul class="matter-ledger-criteria">[\s\S]*?<\/ul>/);
+    assert.ok(listMatch, `expected .matter-ledger-criteria list for ${locale}`);
+    const listHtml = listMatch[0];
+    assert.match(listHtml, /完成标准清单保持简洁排版/);
+    assert.match(listHtml, /旧规则项按计划豁免/);
+    assert.match(listHtml, /待补充回归用例/);
+    for (const label of labels) assert.match(listHtml, new RegExp(label));
+    assert.doesNotMatch(listHtml, /<button\b/);
+    assert.doesNotMatch(listHtml, /证据|Evidence|arrowUpRight/);
+  }
+  const css = readFileSync(join(rendererSrc, 'project-agent/styles/bot-matter.css'), 'utf8');
+  assert.doesNotMatch(css, /\.matter-ledger-criteria\s+li\s*>\s*button/);
+  assert.match(css, /\.matter-ledger-criteria\s+li\s*\{[^}]*grid-template-columns:\s*16px minmax\(0, 1fr\) auto/);
+});
+
+test('MatterSplit uses single-layer breadcrumb back nav, Frost evidence pane, hidden detail pane, and Escape close', () => {
+  const { createI18n } = require('@peer-agent/i18n');
+  const states: unknown[] = [];
+  const refs: Array<{ current: unknown }> = [];
+  let stateIndex = 0;
+  let refIndex = 0;
+  type OnEvidenceFn = (ref: string, turnId?: string, task?: { sessionId: string; planId: string; followUpEpoch: number }) => void;
+  const captured: { onEvidence: OnEvidenceFn | null; detailHidden: boolean | undefined } = {
+    onEvidence: null,
+    detailHidden: undefined,
+  };
+
+  const hookReact = {
+    ...React,
+    useState<T>(initial: T | (() => T)) {
+      const idx = stateIndex++;
+      if (!(idx in states)) states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      const setState = (next: T | ((prev: T) => T)) => {
+        states[idx] = typeof next === 'function' ? (next as (prev: T) => T)(states[idx] as T) : next;
+      };
+      return [states[idx], setState];
+    },
+    useRef<T>(initial: T) {
+      const idx = refIndex++;
+      if (!(idx in refs)) refs[idx] = { current: initial };
+      return refs[idx];
+    },
+    useCallback<T extends (...args: never[]) => unknown>(fn: T) { return fn; },
+    useId() { return 'matter-menu-test'; },
+    useLayoutEffect(fn: () => void) { fn(); },
+  };
+
+  const splitFile = join(rendererSrc, 'project-agent/workspace/MatterSplit.tsx');
+  const splitExports: Record<string, unknown> = {};
+  const splitOut = ts.transpileModule(readFileSync(splitFile, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
+    fileName: splitFile,
+  }).outputText;
+
+  runInNewContext(splitOut, {
+    exports: splitExports,
+    require(id: string) {
+      if (id === 'react') return hookReact;
+      if (id === 'react/jsx-runtime') return jsx;
+      if (id === '../state/TaskCancellation') return { TaskCancellationProvider: ({ children }: { children: React.ReactNode }) => children };
+      if (id === '../../app/components/Overlay') return { Overlay: () => null };
+      if (id === '../../clientApi') return { clientApi: {} };
+      if (id === '../drawer/EvidenceView') {
+        return {
+          EvidenceView: ({ evidence }: { evidence: { evidenceRef: string } }) =>
+            React.createElement('div', { 'data-evidence-view': evidence.evidenceRef }, evidence.evidenceRef),
+        };
+      }
+      if (id === '../state/drawerState') return { readDrawerSession: () => null };
+      if (id === '../state/botWorkState') return { indexBotWork: () => ({ byId: new Map(), groups: [], total: 0, running: 0, attention: 0 }) };
+      if (id === './workspaceRead') return { useWorkspaceRead: () => ({ data: null, refresh() {} }) };
+      if (id === '../../ui/icons') return { PeerIcon: ({ name }: { name: string }) => React.createElement('span', { 'data-peer-icon': name }) };
+      if (id === '../matter/collaboration') return { matterForceCloseReason: () => '' };
+      if (id === '../matter/MatterHandoffDialog') return { MatterHandoffDialog: () => null };
+      if (id === '../state/matterDisplayState') return { matterPresentation: () => ({ display: 'running' }) };
+      if (id === '../matter/matterState') {
+        return {
+          useMatterDetail: () => ({
+            value: { matter: baseMatter, activities: [], runs: [], nextActivitySeq: null, nextRunOffset: null },
+            reload: async () => {},
+          }),
+        };
+      }
+      if (id === '../../chat/state/compositionGuard') return { isImeKey: () => false };
+      if (id === '../matter/MatterDetailView') {
+        return {
+          MatterDetailView: (props: { hidden: boolean; onEvidence: OnEvidenceFn }) => {
+            captured.detailHidden = props.hidden;
+            captured.onEvidence = props.onEvidence;
+            return React.createElement('main', { className: 'matter-detail', hidden: props.hidden }, 'DETAIL_PANE');
+          },
+        };
+      }
+      throw new Error(`Unexpected require in MatterSplit test: ${id}`);
+    },
+    document: { activeElement: null },
+    HTMLElement: class HTMLElement {},
+    requestAnimationFrame(cb: () => void) { cb(); return 1; },
+    crypto: globalThis.crypto,
+  }, { filename: splitFile });
+
+  const MatterSplit = splitExports.MatterSplit as (props: Record<string, unknown>) => React.ReactElement;
+  let backCalls = 0;
+  let closeCalls = 0;
+  const renderSplit = (locale: 'zh-CN' | 'en-US') => {
+    stateIndex = 0;
+    refIndex = 0;
+    const element = MatterSplit({
+      target: { workspaceId: 'ws-1', matterId: baseMatter.matterId },
+      full: false,
+      hidden: false,
+      embedded: true,
+      onBack: () => { backCalls += 1; },
+      onFull: () => {},
+      onClose: () => { closeCalls += 1; },
+      onRun: () => {},
+      onOrigin: () => {},
+      work: { byId: new Map(), groups: [], total: 0, running: 0, attention: 0 },
+      i18n: createI18n(locale),
+      botName: 'peer-dev',
+    });
+    return { element, html: renderToStaticMarkup(element) };
+  };
+
+  function findFirst(node: unknown, predicate: (el: React.ReactElement<Record<string, unknown>>) => boolean): React.ReactElement<Record<string, unknown>> | null {
+    if (!node || typeof node !== 'object') return null;
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const found = findFirst(child, predicate);
+        if (found) return found;
+      }
+      return null;
+    }
+    const el = node as React.ReactElement<Record<string, unknown>>;
+    if (el.props && predicate(el)) return el;
+    return el.props && 'children' in el.props ? findFirst(el.props.children, predicate) : null;
+  }
+
+  // 1. Default state: breadcrumb shows Work panel / Matter #4 and detail pane is visible.
+  const closedZh = renderSplit('zh-CN');
+  assert.match(closedZh.html, /工作现场/);
+  assert.match(closedZh.html, /任务书 #4/);
+  assert.doesNotMatch(closedZh.html, /matter-evidence-pane|data-evidence-open|查看内容/);
+  assert.equal(captured.detailHidden, false);
+  assert.ok(captured.onEvidence);
+
+  // 2. Open evidence: single-layer breadcrumb (< 任务书 #4 / 查看内容), no duplicate 返回任务书, Frost pane wraps EvidenceView, detail pane hidden.
+  captured.onEvidence('runs/run-1/report.md', undefined, { sessionId: 'run-1', planId: 'plan-1', followUpEpoch: 0 });
+  const openZh = renderSplit('zh-CN');
+  assert.match(openZh.html, /data-evidence-open="true"/);
+  assert.match(openZh.html, /<nav[^>]*>[\s\S]*?<button[^>]*>[\s\S]*?任务书 #4<\/button>[\s\S]*?<span>查看内容<\/span><\/nav>/);
+  assert.doesNotMatch(openZh.html, /工作现场|返回任务书|Back to dossier/);
+  assert.match(openZh.html, /<section class="matter-evidence-pane"[\s\S]*?<div class="matter-evidence-body"><div data-evidence-view="runs\/run-1\/report\.md">/);
+  assert.match(openZh.html, /<main class="matter-detail" hidden="">/);
+  assert.equal(captured.detailHidden, true);
+
+  // English copy when evidence is open.
+  const openEn = renderSplit('en-US');
+  assert.match(openEn.html, /<nav[^>]*>[\s\S]*?<button[^>]*>[\s\S]*?Matter #4<\/button>[\s\S]*?<span>View content<\/span><\/nav>/);
+  assert.doesNotMatch(openEn.html, /Back to dossier|Work panel/);
+
+  // 3. Clicking the top breadcrumb back button closes evidence directly without invoking onBack.
+  const headerNav = findFirst(openZh.element, el => el.type === 'nav');
+  const backButton = findFirst(headerNav, el => el.type === 'button');
+  assert.ok(backButton && typeof backButton.props.onClick === 'function');
+  (backButton.props.onClick as () => void)();
+  const afterBack = renderSplit('zh-CN');
+  assert.equal(backCalls, 0);
+  assert.doesNotMatch(afterBack.html, /matter-evidence-pane|data-evidence-open/);
+  assert.equal(captured.detailHidden, false);
+
+  // 4. Pressing Escape closes evidence without calling onClose; pressing Escape again calls onClose.
+  captured.onEvidence!('runs/run-1/report.md');
+  const reopened = renderSplit('zh-CN');
+  assert.match(reopened.html, /data-evidence-open="true"/);
+  let prevented = false;
+  let stopped = false;
+  (reopened.element.props as { onKeyDown: (e: unknown) => void }).onKeyDown({
+    key: 'Escape',
+    defaultPrevented: false,
+    nativeEvent: {},
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.equal(closeCalls, 0);
+  const afterEsc = renderSplit('zh-CN');
+  assert.doesNotMatch(afterEsc.html, /matter-evidence-pane|data-evidence-open/);
+  assert.equal(captured.detailHidden, false);
+
+  (afterEsc.element.props as { onKeyDown: (e: unknown) => void }).onKeyDown({
+    key: 'Escape',
+    defaultPrevented: false,
+    nativeEvent: {},
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.equal(closeCalls, 1);
+
+  const css = readFileSync(join(rendererSrc, 'project-agent/styles/bot-matter.css'), 'utf8');
+  assert.match(css, /\.matter-evidence-pane\s*\{[\s\S]*flex:\s*1;[\s\S]*min-height:\s*0;[\s\S]*overflow:\s*auto;[\s\S]*background:\s*var\(--paper-sheet\);/);
+  assert.match(css, /\.matter-evidence-body\s*\{[\s\S]*padding:\s*var\(--space-4\)\s+var\(--space-4\)\s+var\(--space-5\);/);
+  assert.match(css, /\.matter-detail-layer\[data-evidence-open="true"\]\s*>\s*\.matter-detail,\s*\.ws-matter\[data-evidence-open="true"\]\s*>\s*\.matter-detail\s*\{\s*display:\s*none;\s*\}/);
+});
