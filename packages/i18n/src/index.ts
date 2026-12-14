@@ -630,6 +630,37 @@ export type TranslationKey =
   | 'projectAgent.chat.copied'
   | 'projectAgent.chat.copyFailed'
   | 'projectAgent.chat.quoteReply'
+  | 'projectAgent.chat.replyThread.replied'
+  | 'projectAgent.chat.replyThread.countOne'
+  | 'projectAgent.chat.replyThread.countMany'
+  | 'projectAgent.chat.replyThread.previewQuote'
+  | 'projectAgent.chat.replyThread.imageFallback'
+  | 'projectAgent.chat.replyThread.attachmentFallback'
+  | 'projectAgent.chat.replyThread.view'
+  | 'projectAgent.chat.replyThread.barLabel'
+  | 'projectAgent.chat.replyThread.drawerTitle'
+  | 'projectAgent.chat.replyThread.filterLabel'
+  | 'projectAgent.chat.replyThread.filterPaired'
+  | 'projectAgent.chat.replyThread.filterUserOnly'
+  | 'projectAgent.chat.replyThread.originMeta'
+  | 'projectAgent.chat.replyThread.originLabel'
+  | 'projectAgent.chat.replyThread.jumpOrigin'
+  | 'projectAgent.chat.replyThread.expandOrigin'
+  | 'projectAgent.chat.replyThread.collapseOrigin'
+  | 'projectAgent.chat.replyThread.divider'
+  | 'projectAgent.chat.replyThread.quoteOrdinal'
+  | 'projectAgent.chat.replyThread.jump'
+  | 'projectAgent.chat.replyThread.botFollowup'
+  | 'projectAgent.chat.replyThread.loadedOnlyHint'
+  | 'projectAgent.chat.replyThread.loadOlder'
+  | 'projectAgent.chat.replyThread.empty'
+  | 'projectAgent.chat.replyThread.unavailable'
+  | 'projectAgent.chat.replyThread.placeholder'
+  | 'projectAgent.chat.replyThread.send'
+  | 'projectAgent.chat.replyThread.composerNote'
+  | 'projectAgent.chat.replyThread.sendFailed'
+  | 'projectAgent.chat.replyThread.imagesCount'
+  | 'projectAgent.chat.replyThread.attachmentsCount'
   | 'projectAgent.chat.detailsShort'
   | 'projectAgent.chat.quoteRemove'
   | 'projectAgent.chat.protocolLeakFallback'
@@ -3023,6 +3054,37 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.copied': '已复制',
     'projectAgent.chat.copyFailed': '复制失败',
     'projectAgent.chat.quoteReply': '引用回复',
+    'projectAgent.chat.replyThread.replied': '已回复',
+    'projectAgent.chat.replyThread.countOne': '{count} 条回复',
+    'projectAgent.chat.replyThread.countMany': '{count} 条回复',
+    'projectAgent.chat.replyThread.previewQuote': '“{text}”',
+    'projectAgent.chat.replyThread.imageFallback': '[图片]',
+    'projectAgent.chat.replyThread.attachmentFallback': '[附件]',
+    'projectAgent.chat.replyThread.view': '查看',
+    'projectAgent.chat.replyThread.barLabel': '已回复，共 {count} 条回复，查看回复列表',
+    'projectAgent.chat.replyThread.drawerTitle': '回复列表',
+    'projectAgent.chat.replyThread.filterLabel': '显示范围',
+    'projectAgent.chat.replyThread.filterPaired': '含 Bot 回应',
+    'projectAgent.chat.replyThread.filterUserOnly': '仅我的引用',
+    'projectAgent.chat.replyThread.originMeta': '原消息 · {time}',
+    'projectAgent.chat.replyThread.originLabel': '原消息',
+    'projectAgent.chat.replyThread.jumpOrigin': '定位原文',
+    'projectAgent.chat.replyThread.expandOrigin': '展开全文',
+    'projectAgent.chat.replyThread.collapseOrigin': '收起原文',
+    'projectAgent.chat.replyThread.divider': '全部引用回复（按时间）',
+    'projectAgent.chat.replyThread.quoteOrdinal': '第 {index} 条引用',
+    'projectAgent.chat.replyThread.jump': '定位',
+    'projectAgent.chat.replyThread.botFollowup': '{name} 回应',
+    'projectAgent.chat.replyThread.loadedOnlyHint': '仅统计已加载的历史消息',
+    'projectAgent.chat.replyThread.loadOlder': '加载更早消息',
+    'projectAgent.chat.replyThread.empty': '暂无针对此消息的引用回复，可在下方直接发一条。',
+    'projectAgent.chat.replyThread.unavailable': '未找到原消息，可能已被移出当前会话窗口。',
+    'projectAgent.chat.replyThread.placeholder': '针对这条消息继续引用回复…',
+    'projectAgent.chat.replyThread.send': '发送引用回复',
+    'projectAgent.chat.replyThread.composerNote': '发送后将作为引用回复同步写入主会话，并自动更新计数',
+    'projectAgent.chat.replyThread.sendFailed': '发送失败，请重试',
+    'projectAgent.chat.replyThread.imagesCount': '{count} 张图片',
+    'projectAgent.chat.replyThread.attachmentsCount': '{count} 个附件',
     'projectAgent.chat.detailsShort': '详情',
     'projectAgent.chat.quoteRemove': '取消引用',
     'projectAgent.chat.protocolLeakFallback': '该回复仅包含无效的工具调用格式，已自动隐藏。请重试或继续追问。',
@@ -5127,6 +5189,37 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.copied': 'Copied',
     'projectAgent.chat.copyFailed': 'Copy failed',
     'projectAgent.chat.quoteReply': 'Quote',
+    'projectAgent.chat.replyThread.replied': 'Replied',
+    'projectAgent.chat.replyThread.countOne': '{count} reply',
+    'projectAgent.chat.replyThread.countMany': '{count} replies',
+    'projectAgent.chat.replyThread.previewQuote': '“{text}”',
+    'projectAgent.chat.replyThread.imageFallback': '[Image]',
+    'projectAgent.chat.replyThread.attachmentFallback': '[Attachment]',
+    'projectAgent.chat.replyThread.view': 'View',
+    'projectAgent.chat.replyThread.barLabel': 'Replied, {count} replies, view reply thread',
+    'projectAgent.chat.replyThread.drawerTitle': 'Reply thread',
+    'projectAgent.chat.replyThread.filterLabel': 'Display scope',
+    'projectAgent.chat.replyThread.filterPaired': 'With Bot replies',
+    'projectAgent.chat.replyThread.filterUserOnly': 'My quotes only',
+    'projectAgent.chat.replyThread.originMeta': 'Original · {time}',
+    'projectAgent.chat.replyThread.originLabel': 'Original',
+    'projectAgent.chat.replyThread.jumpOrigin': 'Jump to original',
+    'projectAgent.chat.replyThread.expandOrigin': 'Expand',
+    'projectAgent.chat.replyThread.collapseOrigin': 'Collapse',
+    'projectAgent.chat.replyThread.divider': 'All quoted replies (chronological)',
+    'projectAgent.chat.replyThread.quoteOrdinal': 'Quote #{index}',
+    'projectAgent.chat.replyThread.jump': 'Jump',
+    'projectAgent.chat.replyThread.botFollowup': '{name} replied',
+    'projectAgent.chat.replyThread.loadedOnlyHint': 'Counts loaded history only',
+    'projectAgent.chat.replyThread.loadOlder': 'Load earlier',
+    'projectAgent.chat.replyThread.empty': 'No quoted replies for this message yet. Send one below.',
+    'projectAgent.chat.replyThread.unavailable': 'Original message is not in the loaded conversation window.',
+    'projectAgent.chat.replyThread.placeholder': 'Reply quoting this message…',
+    'projectAgent.chat.replyThread.send': 'Send quoted reply',
+    'projectAgent.chat.replyThread.composerNote': 'Sent as a quoted reply in the main chat; count updates automatically.',
+    'projectAgent.chat.replyThread.sendFailed': 'Failed to send. Please try again.',
+    'projectAgent.chat.replyThread.imagesCount': '{count} image(s)',
+    'projectAgent.chat.replyThread.attachmentsCount': '{count} attachment(s)',
     'projectAgent.chat.detailsShort': 'Details',
     'projectAgent.chat.quoteRemove': 'Remove quote',
     'projectAgent.chat.protocolLeakFallback': 'This reply contained only invalid tool-call markup and was hidden. Please retry or ask again.',

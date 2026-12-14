@@ -19,6 +19,8 @@ import { quoteRefsFor } from '../state/botConversationState';
 import { replyDetailsRow } from '../state/botActivityState';
 import { useReplyDetailsRow } from '../state/useReplyDetailsRow';
 import { ReplyDetails } from './ReplyDetails';
+import { ReplyThreadDrawer } from './ReplyThreadDrawer';
+import { indexBotReplyThreads, replyThreadForMessage, resolveReplyThreadOrigin } from '../state/replyThreadState';
 import { BotDocumentPreview } from './BotDocumentPreview';
 import { useBotConversation } from '../state/useBotConversation';
 import type { BotModelsControlState } from '../state/useBotModels';
@@ -109,6 +111,11 @@ function BotConversationContent({
   replyDetailsTarget = null,
   expandedReplyId,
   onCloseReplyDetails,
+  replyThreadId = null,
+  replyThreadTarget = null,
+  expandedReplyThreadId = null,
+  onCloseReplyThread,
+  onReplyThreadCount,
   workPanelTarget = null,
   projectMaterialsTarget,
   suppressWorkPanel,
@@ -169,6 +176,11 @@ function BotConversationContent({
   readonly replyDetailsTarget?: HTMLElement | null;
   readonly expandedReplyId?: string | null;
   readonly onCloseReplyDetails?: () => void;
+  readonly replyThreadId?: string | null;
+  readonly replyThreadTarget?: HTMLElement | null;
+  readonly expandedReplyThreadId?: string | null;
+  readonly onCloseReplyThread?: () => void;
+  readonly onReplyThreadCount?: (count: number | undefined) => void;
   readonly coverWorkPanel?: boolean;
   readonly onRevealWorkPanel?: () => void;
   readonly onCloseMatterPane?: () => void;
@@ -263,6 +275,22 @@ function BotConversationContent({
   const detailsKey = detailsRow?.type === 'activity' ? detailsRow.activity.turnId
     : detailsRow?.type === 'message' ? detailsRow.message.turnId ?? detailsRow.message.id : replyDetailsId ?? '';
   const relatedReply = conversation.viewRows.find(row => row.type === 'reply' && replyRowContains(row, replyDetailsId));
+  const replyThreads = useMemo(
+    () => indexBotReplyThreads(conversation.messages, conversation.viewRows),
+    [conversation.messages, conversation.viewRows],
+  );
+  const activeReplyThread = replyThreadId ? replyThreadForMessage(replyThreads, replyThreadId) : undefined;
+  const activeReplyThreadOrigin = replyThreadId
+    ? (activeReplyThread?.targetMessage ?? resolveReplyThreadOrigin(replyThreads, replyThreadId))
+    : undefined;
+  const activeReplyThreadRow = useMemo(
+    () => (replyThreadId ? conversation.viewRows.find(row => replyRowContains(row, replyThreadId)) : undefined),
+    [conversation.viewRows, replyThreadId],
+  );
+  const activeReplyThreadCount = replyThreadId ? (activeReplyThread?.count ?? 0) : undefined;
+  useEffect(() => {
+    onReplyThreadCount?.(activeReplyThreadCount);
+  }, [onReplyThreadCount, activeReplyThreadCount]);
   const loadedDetail = details.row;
   const previousSlice = previousReplyTurnId(loadedDetail);
   const seedIds = relatedReply?.type === 'reply' ? [...relatedReplyDetailIds(relatedReply, detailsKey)] : [];
@@ -392,6 +420,23 @@ function BotConversationContent({
         workspaceId={workspaceId} botName={label} workspacePath={modelControls.path} workIndex={workIndex} i18n={i18n}
         disclosure={detailsDisclosure}
         onOpenWork={onLocateSession} /></BotDocumentPreview>, replyDetailsTarget) : null}
+      {replyThreadId && replyThreadTarget ? createPortal(
+        <BotDocumentPreview workspaceId={workspaceId} i18n={i18n}
+          fromDetail={{ workspaceId, kind: 'reply_thread', replyThreadId }}>
+          <ReplyThreadDrawer
+            summary={activeReplyThread}
+            originMessage={activeReplyThreadOrigin}
+            botName={label}
+            hasOlder={conversation.hasOlder}
+            onLoadOlder={conversation.loadOlder}
+            onJump={(messageId) => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }}
+            onSendQuotedReply={conversation.sendQuotedReply}
+            readOnly={Boolean(conversation.threadRuntime?.handoffDestinationId)}
+            i18n={i18n}
+          />
+        </BotDocumentPreview>,
+        replyThreadTarget,
+      ) : null}
       {!connectInline ? <BotInputDeliveryControl workspaceId={workspaceId} actionsReady={conversation.deliveryVerified} blocker={suppressExecutionFailureBanner(conversation.inputDelivery.deliveryBlocker, conversation.messages) ? null : conversation.inputDelivery.deliveryBlocker ?? null}
         i18n={i18n} reload={conversation.reload} openSettings={onOpenProviders} /> : null}
       {recoveryShown ? <BotRecoveryControl key={workspaceId} workspaceId={workspaceId} status={conversation.runtimeRecovery} settled={!recoveryNeeded}
@@ -478,6 +523,23 @@ function BotConversationContent({
           }}
           onOpenMatterEvidence={openEvidence}
           expandedReplyId={expandedReplyId}
+          replyThreads={replyThreads}
+          expandedReplyThreadId={expandedReplyThreadId}
+          onOpenReplyThread={onInspect ? (targetId) => {
+            if (expandedReplyThreadId && (
+              expandedReplyThreadId === targetId
+              || activeReplyThread?.targetMessageId === targetId
+              || (activeReplyThreadRow && replyRowContains(activeReplyThreadRow, targetId))
+            )) {
+              onCloseReplyThread?.();
+              return;
+            }
+            onInspect({
+              replyThreadId: targetId,
+              evidence: null,
+              rounds: null,
+            });
+          } : undefined}
           onOpenDetails={onInspect ? (replyId) => {
             if (expandedReplyId && (expandedReplyId === replyId || relatedReply && replyRowContains(relatedReply, replyId))) {
               onCloseReplyDetails?.();

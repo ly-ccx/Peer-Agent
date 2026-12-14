@@ -237,6 +237,7 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
   const [focusRequest, setFocusRequest] = useState(0);
   const returnFocus = useRef<HTMLElement | null>(null);
   const restoreReplyId = useRef<string | null>(null);
+  const restoreReplyThread = useRef(false);
   const [bounds, setBounds] = useState<(ReturnType<typeof resourceLayoutBounds> & { viewport: number }) | null>(null);
   // No measurement is not evidence that the user's window is narrow.
   const compact = bounds?.compact ?? false;
@@ -310,8 +311,9 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     focusAfterIntent.current = false;
     if (!workbench.open) {
       const primary = root.current?.querySelector<HTMLElement>('.bot-resource-primary');
-      if (primary) restoreResourceWorkspaceFocus(primary, returnFocus.current, restoreReplyId.current);
+      if (primary) restoreResourceWorkspaceFocus(primary, returnFocus.current, restoreReplyId.current, restoreReplyThread.current);
       restoreReplyId.current = null;
+      restoreReplyThread.current = false;
       return;
     }
     const target = focusArea === 'resource'
@@ -351,7 +353,11 @@ export function BotResourceLayout({ owner, active, isZh, children }: {
     launch,
     close: () => {
       if (!workbench.open) return;
-      restoreReplyId.current = root.current?.querySelector('.bot-reply-details')?.getAttribute('data-reply-id') ?? null;
+      const replyThreadTarget = root.current?.querySelector('.bot-reply-thread-drawer')?.getAttribute('data-reply-thread-target') ?? null;
+      restoreReplyThread.current = Boolean(replyThreadTarget);
+      restoreReplyId.current = replyThreadTarget
+        ?? root.current?.querySelector('.bot-reply-details')?.getAttribute('data-reply-id')
+        ?? null;
       const element = pane.current, frame = root.current;
       if (motionAllowed && ready && active && element && frame && owner?.conversationId) {
         const rect = element.getBoundingClientRect(), panel = element.querySelector('.resource-workspace')?.getBoundingClientRect();
