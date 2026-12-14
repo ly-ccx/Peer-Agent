@@ -589,3 +589,72 @@ for (const wire of ['gemini', 'anthropic-messages']) {
     await assert.rejects(listOpenAICompatibleModels(config), /models_pagination_invalid/);
   });
 }
+
+test('listOpenAICompatibleModels enriches from registryCachePath without re-fetching models.dev', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { resetModelsDevRegistryCacheForTests } = await import('./models-dev-registry.mjs');
+
+  const dir = mkdtempSync(join(tmpdir(), 'peer-catalog-cache-'));
+  const registryCachePath = join(dir, 'cache', 'models-dev-registry.json');
+  let registryCalls = 0;
+  try {
+    resetModelsDevRegistryCacheForTests();
+    const first = await listOpenAICompatibleModels({
+      baseUrl: 'https://api.openai.com/v1',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({ data: [{ id: 'gpt-7.2-catalog-cache' }] }),
+      }),
+      registryFetchImpl: async () => {
+        registryCalls += 1;
+        return {
+          ok: true,
+          json: async () => ({
+            openai: {
+              models: {
+                'gpt-7.2-catalog-cache': {
+                  id: 'gpt-7.2-catalog-cache',
+                  name: 'GPT-7.2 Catalog Cache',
+                  reasoning: true,
+                  modalities: { input: ['text', 'image'] },
+                  limit: { context: 1_050_000, output: 128_000 },
+                  reasoning_options: [{ type: 'effort', values: ['low', 'high', 'max'] }],
+                  cost: { input: 6, output: 30 },
+                },
+              },
+            },
+          }),
+        };
+      },
+      registryCachePath,
+    });
+    assert.equal(registryCalls, 1);
+    assert.equal(first.models[0].supportsVision, true);
+    assert.equal(first.models[0].contextWindow, 1_050_000);
+    assert.deepEqual(first.models[0].reasoningEffortValues, ['low', 'high', 'max']);
+
+    // Clear in-memory cache; second list should enrich from disk cache without hitting network.
+    resetModelsDevRegistryCacheForTests();
+    const second = await listOpenAICompatibleModels({
+      baseUrl: 'https://api.openai.com/v1',
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({ data: [{ id: 'gpt-7.2-catalog-cache' }] }),
+      }),
+      registryFetchImpl: async () => {
+        registryCalls += 1;
+        throw new Error('should not hit network when disk cache is fresh');
+      },
+      registryCachePath,
+    });
+    assert.equal(registryCalls, 1);
+    assert.equal(second.models[0].supportsVision, true);
+    assert.equal(second.models[0].contextWindow, 1_050_000);
+    assert.equal(second.models[0].inputPrice, 6);
+  } finally {
+    resetModelsDevRegistryCacheForTests();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

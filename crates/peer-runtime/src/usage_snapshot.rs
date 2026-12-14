@@ -680,7 +680,10 @@ mod tests {
             let query = serde_json::from_value(params).unwrap();
             let result =
                 serde_json::to_value(snapshot(root.path(), query, &cancel).await.unwrap()).unwrap();
-            assert_eq!(result["catalogVersion"], "2026-12-05");
+            assert_eq!(
+                result["catalogVersion"],
+                peer_protocol::model_pricing::catalog_version()
+            );
             assert_eq!(result["l1"]["page"]["rows"][0]["costBasis"], "api_actual");
             assert_eq!(result["l1"]["page"]["rows"][0]["estimatedCost"], "1.25");
             assert_eq!(

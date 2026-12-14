@@ -32,6 +32,8 @@ export function createProviderAccessApplicationService({
   refreshOAuthTokens,
   getApiKeyRequestConfig,
   fetchWithRecovery,
+  registryFetchImpl,
+  registryCachePath,
   openExternal,
   writeClipboard,
   sendOAuthEvent,
@@ -57,6 +59,10 @@ export function createProviderAccessApplicationService({
     wait: assertFunction(wait, 'wait'),
   };
   const ops = Object.freeze({ ...DEFAULT_OPERATIONS, ...operations });
+  const registryCatalogOptions = Object.freeze({
+    ...(typeof registryFetchImpl === 'function' ? { registryFetchImpl } : {}),
+    ...(typeof registryCachePath === 'string' && registryCachePath ? { registryCachePath } : {}),
+  });
   let activeOAuthLogin = null;
   let activeOAuthVerificationUrl = null;
 
@@ -176,7 +182,10 @@ export function createProviderAccessApplicationService({
         if (!requestConfig) return { success: false, models: [], error: 'api_key_not_configured' };
         // 渠道声明目录平面覆盖(如 DeepSeek)时由统一入口切平面并按需兜底；
         // 其余渠道与历史行为一致，失败原样报错。
-        const { models, source, error } = await ops.listModelCatalogForChannel(requestConfig);
+        const { models, source, error } = await ops.listModelCatalogForChannel({
+          ...requestConfig,
+          ...registryCatalogOptions,
+        });
         return { success: true, models, source, ...(error ? { error } : {}) };
       }
       const tokens = credential?.tokens || null;
@@ -241,6 +250,7 @@ export function createProviderAccessApplicationService({
               headers: catalogConfig.headers,
             }
           : undefined,
+        ...registryCatalogOptions,
       });
       return { success: true, models, source, ...(error ? { error } : {}) };
     } catch (error) {

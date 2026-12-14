@@ -92,6 +92,7 @@ import { collectUsageDaily } from './usage-daily.mjs';
 import { collectUsageDay } from './usage-day.mjs';
 import { listChannelDescriptors, listServiceTemplates, resolveChannel } from './provider-channels.mjs';
 import { fetchWithConnectionRecovery } from './provider-transports/recovering-fetch.mjs';
+import { resolveModelsDevCachePath } from './provider-adapters/models-dev-registry.mjs';
 import { createHostRestarter } from './host-restart.mjs';
 import { createHostRestartApplicationService } from './host-restart-application-service.mjs';
 import { createMcpApplicationService } from './mcp-application-service.mjs';
@@ -1433,11 +1434,16 @@ const pendingTaskApplicationService = createPendingTaskApplicationService({
   },
 });
 
+const modelsDevCachePath = resolveModelsDevCachePath(dataHome);
+
 const providerConfigurationApplicationService = createProviderConfigurationApplicationService({
   listChannels: () => listChannelDescriptors(),
   listServiceTemplates: () => listServiceTemplates(),
   refreshExpiredOAuth: () => refreshExpiredOAuthProviders({ llmConfigStore }),
-  backfillMissingPricing: () => llmConfigStore.backfillMissingPricingFromModelsDev(),
+  backfillMissingPricing: () => llmConfigStore.backfillMissingPricingFromModelsDev({
+    fetchImpl: fetchWithConnectionRecovery,
+    cachePath: modelsDevCachePath,
+  }),
   listProviders: () => llmConfigStore.listProviders(),
   listGroups: () => llmConfigStore.listGroups(),
   addProvider: (config) => llmConfigStore.addProvider(config),
@@ -1508,6 +1514,8 @@ const providerAccessApplicationService = createProviderAccessApplicationService(
   refreshOAuthTokens: (id, tokens, refresh) => llmConfigStore.refreshOAuthTokens(id, tokens, refresh),
   getApiKeyRequestConfig: (id) => llmConfigStore.getApiKeyRequestConfig(id, { timeoutMs: 0 }),
   fetchWithRecovery: (url, init, context) => fetchWithConnectionRecovery(url, init, context),
+  registryFetchImpl: fetchWithConnectionRecovery,
+  registryCachePath: modelsDevCachePath,
   openExternal: (url) => shell.openExternal(url),
   writeClipboard: (text) => clipboard.writeText(text),
   sendOAuthEvent: (sender, channel, payload) => {

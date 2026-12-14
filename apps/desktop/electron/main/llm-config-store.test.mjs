@@ -1846,6 +1846,56 @@ test('backfillMissingPricingFromModelsDev does not thrash ChatGPT subscription c
   assert.equal(reloaded.cacheReadPrice, 0.25);
 }));
 
+test('backfillMissingPricingFromModelsDev backfills gpt-6.3-astra vision, window, effort and pricing idempotently', async () => withStore(async ({ dir, configFile }) => {
+  const store = createLlmConfigStore({ configFile });
+  const provider = store.addProvider({
+    name: 'OpenAI API',
+    channelId: 'openai',
+    provider: 'openai',
+    authMethod: 'api_key',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-5.4',
+    apiKey: 'sk-test',
+  });
+  const added = store.addModel(provider.groupId, {
+    model: 'gpt-6.3-astra',
+  });
+
+  // Unknown capability/window fields must stay undefined on addProvider/addModel save so backfill can populate them.
+  assert.equal(added.supportsVision, undefined);
+  assert.equal(added.supportsReasoning, undefined);
+  assert.equal(added.contextWindow, undefined);
+  assert.equal(added.maxOutputTokens, undefined);
+  assert.equal(added.inputPrice, undefined);
+
+  const cachePath = path.join(dir, 'cache', 'models-dev-registry.json');
+  const first = await store.backfillMissingPricingFromModelsDev({ cachePath });
+  assert.equal(first.updated, 2);
+  assert.equal(first.examined, 2);
+
+  const reloaded = store.listProviders().find((item) => item.id === added.id);
+  assert.equal(reloaded.supportsVision, true);
+  assert.equal(reloaded.supportsReasoning, true);
+  assert.equal(reloaded.contextWindow, 1_050_000);
+  assert.equal(reloaded.maxOutputTokens, 128_000);
+  assert.deepEqual(reloaded.reasoningEffortValues, ['low', 'medium', 'high', 'xhigh', 'max']);
+  assert.equal(typeof reloaded.inputPrice, 'number');
+  assert.equal(typeof reloaded.outputPrice, 'number');
+  assert.equal(reloaded.pricingSource, 'models.dev-reference');
+  assert.equal(reloaded.metadataSource, 'models.dev');
+
+  // Verify persistence on disk and strict idempotency on second run.
+  const persisted = JSON.parse(readFileSync(configFile, 'utf8'));
+  const saved = (Array.isArray(persisted) ? persisted : persisted.models).find((item) => item.id === added.id);
+  assert.equal(saved.supportsVision, true);
+  assert.equal(saved.contextWindow, 1_050_000);
+  assert.equal(saved.maxOutputTokens, 128_000);
+
+  const second = await store.backfillMissingPricingFromModelsDev({ cachePath });
+  assert.equal(second.updated, 0);
+  assert.equal(second.examined, 2);
+}));
+
 
 test('duplicateModel clones model metadata in the same group with -copy model id', () => withStore(({ configFile }) => {
   const store = createLlmConfigStore({ configFile });
