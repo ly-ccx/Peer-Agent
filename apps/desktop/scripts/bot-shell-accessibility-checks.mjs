@@ -67,15 +67,22 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
     await page.setViewportSize(viewport);
   }
   await checkWorkPanelShortcut({ page });
-  const trigger = page.getByRole('button', { name: '机器人设置', exact: true }); await trigger.focus(); await trigger.press('Enter');
+  const trigger = page.getByRole('button', { name: '机器人设置', exact: true });
+  assert.equal(await trigger.evaluate(node => node.matches('.bot-drawer-settings-toggle')), true);
+  await trigger.focus();
+  assert.equal(await focused(trigger), true);
+  await trigger.press('Enter');
   const tabs = page.locator('.bot-drawer-tabs');
   assert.deepEqual(await tabs.getByRole('tab').allInnerTexts(), ['通用', '大脑与能力', '记忆', '权限与授权']);
   await until(() => page.locator(BOT_DETAIL_SURFACE).evaluate(node => node.contains(document.activeElement)), Boolean);
   await tabs.getByRole('tab', { selected: true }).focus();
   assert.equal(await trigger.getAttribute('aria-label'), '机器人设置');
   assert.equal(await trigger.getAttribute('title'), '机器人设置');
-  assert.equal(await trigger.locator('.bot-avatar').count(), 1);
-  assert.equal(await trigger.locator('.bot-main-title').innerText(), 'project-000');
+  const identity = page.locator('.bot-main-identity');
+  assert.equal(await identity.getAttribute('aria-label'), 'project-000 · 机器人设置');
+  assert.equal(await identity.getAttribute('title'), '机器人设置');
+  assert.equal(await identity.locator('.bot-avatar').count(), 1);
+  assert.equal(await identity.locator('.bot-main-title').innerText(), 'project-000');
   assert.equal(await tabs.getByRole('tab', { name: '通用', exact: true }).getAttribute('aria-selected'), 'true', 'Bot settings enters configuration directly');
   const header = await page.locator('.bot-main-head').evaluate(node => {
     const rect = node.getBoundingClientRect(), avatar = node.querySelector('.bot-avatar').getBoundingClientRect();
@@ -106,6 +113,15 @@ export async function checkBotShellAccessibility({ page, app, until, report, cap
   assert.equal(await trigger.getAttribute('aria-expanded'), 'false');
   assert.equal(await page.locator('.bot-drawer-dock:not([inert]), .pa-overlay-panel.bot-drawer-panel').count(), 0);
   checks.push('docked drawer enters selected tab, roves with arrows/endpoints, closes with focus returned; hidden dock is inert');
+
+  await identity.focus();
+  assert.equal(await focused(identity), true);
+  await identity.press('Enter');
+  await page.locator(BOT_DETAIL_SURFACE).waitFor();
+  assert.equal(await identity.getAttribute('aria-expanded'), 'true');
+  await identity.click();
+  await until(() => page.locator(BOT_DETAIL_SURFACE).count(), count => count === 0);
+  assert.equal(await identity.getAttribute('aria-expanded'), 'false');
 
   await page.setViewportSize({ width: 900, height: 780 });
   await trigger.focus(); await trigger.press('Enter');

@@ -1344,6 +1344,21 @@ impl MatterWrite<'_> {
         Ok(())
     }
 
+    /// Read the committed result during settlement, scoped to the original Matter.
+    /// Request admission and caller retries still require fingerprint-checked replay.
+    pub fn dispatch_receipt(
+        &self,
+        operation: &str,
+        matter: &str,
+    ) -> MatterStoreResult<Option<Value>> {
+        let receipt: Option<String> = self.db.query_row(
+            "SELECT receipt_json FROM matter_idempotency WHERE scope=?1 AND operation_id=?2 AND matter_id=?3",
+            params![self.scope, operation, matter],
+            |row| row.get(0),
+        ).optional()?;
+        receipt.as_deref().map(decode).transpose()
+    }
+
     pub fn replace_operation_receipt(
         &self,
         operation: &str,

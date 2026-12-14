@@ -610,6 +610,7 @@ impl MatterService {
         let mut criteria = Vec::new();
         let mut retry_blocked = false;
         let mut review_repo = None;
+        let mut admitted = None;
         let reserve = self.mutate(op, &json!(["dispatch",id,versions.revision,request]), |tx| {
             let mut doc = checked(tx, id, versions)?;
             crate::orchestration::workbench::guard_matter(tx,id)?;
@@ -653,7 +654,15 @@ impl MatterService {
             }))?;
             bump(&mut doc, true);
             tx.replace(id, versions, &doc)?;
-            Ok(receipt(&doc, &activity))
+            // Recovery discards pending intents as unadmitted. Publish the reservation
+            // and its admission together so it cannot discard a live dispatch.
+            let intent = tx.dispatch_intent(id, &activity.activity_id)?.ok_or(MatterStoreError::NotFound)?;
+            if !tx.set_intent_state(intent.id, "pending", "dispatched")? {
+                return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
+            }
+            let result = receipt(&doc, &activity);
+            admitted = Some((intent.id, doc));
+            Ok(result)
         })?;
         if reserve.replay {
             if reserve.receipt["rejection"] == "EXECUTION_CRITERIA_LIMIT" {
@@ -664,22 +673,9 @@ impl MatterService {
             }
             return Ok(reserve);
         }
-        let doc = self.read(op.scope, |read| {
-            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
-        })?;
+        let (intent, doc) = admitted.ok_or(MatterStoreError::NotFound)?;
         let brief_revision = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
         let activity_id = reserve.receipt["activityId"].as_str().ok_or_else(invalid)?;
-        let intent = self.store.write(op.scope, |tx| -> Result<_> {
-            let intent = tx
-                .dispatch_intent(id, activity_id)?
-                .ok_or(MatterStoreError::NotFound)?;
-            if !tx.set_intent_state(intent.id, "pending", "dispatched")?
-                || doc["cancelSettling"] == true
-            {
-                return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
-            }
-            Ok(intent.id)
-        })?;
         let binding = RunBinding {
             matter_id: id.to_owned(),
             operation_id: op.id.to_owned(),
@@ -825,6 +821,28 @@ impl MatterService {
                 .ok_or(MatterStoreError::NotFound)?;
             let session = run["sessionId"].as_str().ok_or_else(invalid)?;
             let epoch = run["followUpEpoch"].as_u64().ok_or_else(invalid)?;
+            // A foreground pump can reconcile the published plan before its
+            // dispatcher returns. Only the same committed effect is replayable.
+            if reservation.state == "settled" {
+                let receipt = tx
+                    .dispatch_receipt(operation, id)?
+                    .filter(|receipt| {
+                        reservation.id == intent
+                            && reservation.payload["operationId"] == operation
+                            && receipt["run"]["sessionId"] == session
+                            && receipt["run"]["followUpEpoch"] == epoch
+                            && receipt["run"]["planId"] == run["planId"]
+                            && receipt["run"]["attemptId"] == run["attemptId"]
+                    })
+                    .ok_or(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"))?;
+                return Ok((
+                    MatterCommit {
+                        receipt,
+                        replay: true,
+                    },
+                    None,
+                ));
+            }
             let new_run = reservation.payload["sessionId"].as_str() != Some(session);
             tx.link_run(id, session, epoch, run)?;
             record_run_blocker(tx, id, run, None)?;
@@ -1679,6 +1697,42 @@ mod tests {
         .unwrap();
         let cancelled_session = pending.receipt["run"]["sessionId"].as_str().unwrap();
         assert_eq!(pending.receipt["run"]["state"], "blocked");
+        // Simulate the second finisher after recovery won the commit race.
+        let intent = service
+            .read(scope, |read| {
+                let read = read.unwrap();
+                let confirmed = read.recent_activities(cancel_id, 1)?.pop().unwrap();
+                let activity = confirmed.payload["reservationActivityId"].as_str().unwrap();
+                Ok(read.dispatch_intent(cancel_id, activity)?.unwrap())
+            })
+            .unwrap();
+        let plan = host
+            .supervisor()
+            .find_plan_by_session(scope, cancelled_session)
+            .unwrap();
+        let finish = |run: &Value| {
+            service.finish_dispatch(
+                scope,
+                "cancel-blocked",
+                cancel_id,
+                intent.id,
+                &intent.activity_id,
+                (&plan, run),
+            )
+        };
+        let replay = finish(&pending.receipt["run"]).unwrap();
+        assert!(replay.replay);
+        assert_eq!(replay.receipt, pending.receipt);
+        let mut wrong_epoch = pending.receipt["run"].clone();
+        wrong_epoch["followUpEpoch"] = json!(1);
+        assert!(matches!(
+            finish(&wrong_epoch),
+            Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"))
+        ));
+        assert_eq!(
+            detail(cancel_id)["matter"]["revision"],
+            pending.receipt["revision"]
+        );
         service
             .cancel(
                 scope,
