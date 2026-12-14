@@ -438,6 +438,7 @@ export async function listOpenAICompatibleModels({
   timeoutMs = 15000,
   fetchImpl,
   registryFetchImpl,
+  registryCachePath,
   modelCatalog,
 } = {}) {
   if (modelCatalog) {
@@ -448,6 +449,7 @@ export async function listOpenAICompatibleModels({
       timeoutMs,
       fetchImpl,
       registryFetchImpl,
+      registryCachePath,
       modelCatalog,
     });
   }
@@ -497,10 +499,11 @@ export async function listOpenAICompatibleModels({
   }
   const providerModels = sortNewestFirst([...rows.values()]);
   // A provider fetch mock should not accidentally become the registry transport too.
-  // Production enrichment uses the bundled pricing catalog.
-  const registry = fetchImpl && !registryFetchImpl
+  // Production enrichment passes registryFetchImpl + registryCachePath (online refresh
+  // with local disk cache merged over the bundled offline pricing catalog).
+  const registry = fetchImpl && !registryFetchImpl && !registryCachePath
     ? new Map()
-    : await fetchModelsDevRegistry({ fetchImpl: registryFetchImpl });
+    : await fetchModelsDevRegistry({ fetchImpl: registryFetchImpl, cachePath: registryCachePath });
   const referenceModels = catalogWire === 'gemini' && new URL(root).origin === 'https://generativelanguage.googleapis.com'
     ? providerModels.map(model => ({ ...model, ...geminiReferencePrice(model.id) }))
     : providerModels;

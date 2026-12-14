@@ -293,3 +293,44 @@ test('ChatGPT list passes only identity and intent to Core without desktop crede
   } });
   assert.deepEqual(await service.listModels('p1', true), reply);
 });
+
+test('api_key listModels and fetchModels forward registryFetchImpl and registryCachePath', async () => {
+  const seen = [];
+  const registryFetchImpl = async () => ({ ok: true, json: async () => ({}) });
+  const registryCachePath = '/tmp/peer-test/cache/models-dev-registry.json';
+  const { service } = createHarness({
+    ports: {
+      listProviders: () => [{ id: 'p1', authMethod: 'api_key', channelId: 'openai' }],
+      getApiKeyRequestConfig: (id) => ({
+        id,
+        wire: 'openai-chat',
+        baseUrl: 'https://api.openai.com/v1',
+        headers: { Authorization: 'Bearer k' },
+        apiKey: 'k',
+      }),
+      registryFetchImpl,
+      registryCachePath,
+    },
+    operations: {
+      listModelCatalogForChannel: async (requestConfig) => {
+        seen.push(requestConfig);
+        return { models: [{ id: 'gpt-6.3-astra' }], source: 'remote' };
+      },
+    },
+  });
+
+  const listed = await service.listModels('p1');
+  assert.equal(listed.success, true);
+  const fetched = await service.fetchModels({
+    channelId: 'openai',
+    authMethod: 'api_key',
+    apiKey: 'form-key',
+    baseUrl: 'https://api.openai.com/v1',
+  });
+  assert.equal(fetched.success, true);
+  assert.equal(seen.length, 2);
+  for (const requestConfig of seen) {
+    assert.equal(requestConfig.registryFetchImpl, registryFetchImpl);
+    assert.equal(requestConfig.registryCachePath, registryCachePath);
+  }
+});

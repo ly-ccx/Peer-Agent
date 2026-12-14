@@ -1211,11 +1211,11 @@ export function createLlmConfigStore({
       longContextOutputPrice: isSubscription ? subscriptionMetadata?.longContextOutputPrice : input.longContextOutputPrice,
       supportsVision: isSubscription
         ? subscriptionMetadata?.supportsVision
-        : supportsVision,
+        : (supportsVision ?? undefined),
       // 订阅链路(codex/responses)原生支持思考强度,默认开启。
       supportsReasoning: isSubscription
         ? (subscriptionMetadata?.supportsReasoning ?? true)
-        : supportsReasoning,
+        : (supportsReasoning ?? undefined),
       supportsPromptCaching: isSubscription
         ? (subscriptionMetadata?.supportsPromptCaching ?? subscriptionMetadata?.cacheReadPrice !== undefined)
         : supportsPromptCaching,
@@ -1735,15 +1735,16 @@ export function createLlmConfigStore({
 
 
   /**
-   * Backfill missing price fields for saved models from models.dev.
-   * Only fills undefined price fields; never overwrites existing values.
+   * Backfill missing price and capability/window fields for saved models from models.dev.
+   * Only fills undefined fields; never overwrites existing values.
    */
   async function backfillMissingPricingFromModelsDev({
     fetchImpl,
+    cachePath,
     timeoutMs,
     cacheTtlMs,
   } = {}) {
-    const registry = await fetchModelsDevRegistry({ fetchImpl, timeoutMs, cacheTtlMs });
+    const registry = await fetchModelsDevRegistry({ fetchImpl, cachePath, timeoutMs, cacheTtlMs });
     if (!registry || registry.size === 0) {
       return { updated: 0, examined: 0, skipped: true };
     }

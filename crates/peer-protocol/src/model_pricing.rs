@@ -834,9 +834,10 @@ mod tests {
 
     #[test]
     fn verifies_snapshot_integrity_before_admitting_rates() {
-        assert_eq!(catalog_version(), "2026-12-05");
+        assert_eq!(catalog_version(), "2026-12-14");
         assert_eq!(catalog_digest().len(), 64);
-        let altered = BUNDLED.replacen("2026-12-05", "2026-12-06", 1);
+        let altered = BUNDLED.replacen(catalog_version(), "2026-12-15", 1);
+        assert_ne!(altered, BUNDLED);
         assert!(Catalog::parse(&altered).is_none());
     }
 }
