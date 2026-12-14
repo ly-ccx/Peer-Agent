@@ -139,6 +139,8 @@ pub struct ForegroundTickReport {
     pub continue_user_inputs: bool,
 }
 
+pub const WORKTREE_GC_MIN_INTERVAL_MS: i64 = 15 * 60 * 1000;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MaintenanceReport {
@@ -150,6 +152,10 @@ pub struct MaintenanceReport {
     pub flushed_digest: bool,
     pub recovered_verifications: usize,
     pub settled_deliveries: usize,
+    #[serde(default)]
+    pub reclaimed_worktrees: usize,
+    #[serde(default)]
+    pub trimmed_worktree_caches: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -396,6 +402,7 @@ pub struct NativeProjectHost {
     active_wakes: Mutex<HashMap<String, ActiveWakeEntry>>,
     active_candidate_reviews: Arc<Mutex<HashMap<(String, String), ActiveWakeEntry>>>,
     active_conversations: Mutex<HashMap<String, String>>,
+    worktree_gc_last_run: Mutex<HashMap<String, i64>>,
     directory: BotDirectory,
     conversations: ConversationStore,
     digests: DigestQueue,
@@ -602,6 +609,7 @@ impl NativeProjectHost {
             active_wakes: Mutex::new(HashMap::new()),
             active_candidate_reviews: Arc::new(Mutex::new(HashMap::new())),
             active_conversations: Mutex::new(HashMap::new()),
+            worktree_gc_last_run: Mutex::new(HashMap::new()),
             host_identity,
             data_home: home,
         })
@@ -4560,7 +4568,77 @@ impl NativeProjectHost {
                 .is_some();
         }
 
+        // 6. Throttled, non-blocking automatic GC sweep for idle terminal worktrees
+        if !cancel.is_cancelled()
+            && !self.workspace_busy(workspace_id)
+            && !self.inputs.has_pending(workspace_id)
+            && self.holds_lease_generation(workspace_id, &epoch)
+        {
+            let gc_now_ms = parse_iso_ms(at_iso)
+                .or_else(|| parse_iso_ms(&now_iso()))
+                .unwrap_or_default();
+            if self.claim_worktree_gc_slot(workspace_id, gc_now_ms) {
+                let supervisor = Arc::clone(&self.supervisor);
+                let coordination = Arc::clone(&self.coordination);
+                let ws = workspace_id.to_owned();
+                let lease_epoch = epoch.clone();
+                let gc_cancel = cancel.child_token();
+                match tokio::task::spawn_blocking(move || {
+                    supervisor.sweep_reclaimable_worktrees_controlled(
+                        &ws,
+                        crate::DEFAULT_WORKTREE_GC_MIN_IDLE_SECS,
+                        &|| coordination.holds_generation(&ws, &lease_epoch),
+                        &|| gc_cancel.is_cancelled(),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(gc)) => {
+                        report.reclaimed_worktrees = gc.removed_worktrees.len();
+                        report.trimmed_worktree_caches = gc.trimmed_build_caches.len();
+                        if !gc.removed_worktrees.is_empty()
+                            || !gc.trimmed_build_caches.is_empty()
+                            || gc.errors > 0
+                        {
+                            peer_runtime::diagnostics::stderr_line(format_args!(
+                                "project-host worktree-gc workspace={workspace_id} removed={} trimmed={} skipped={} errors={}",
+                                gc.removed_worktrees.len(),
+                                gc.trimmed_build_caches.len(),
+                                gc.skipped,
+                                gc.errors,
+                            ));
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        peer_runtime::diagnostics::stderr_line(format_args!(
+                            "project-host worktree-gc failed workspace={workspace_id} code={}",
+                            error.code,
+                        ));
+                    }
+                    Err(join_error) => {
+                        peer_runtime::diagnostics::stderr_line(format_args!(
+                            "project-host worktree-gc task failed workspace={workspace_id}: {join_error}",
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(report)
+    }
+
+    fn claim_worktree_gc_slot(&self, workspace_id: &str, now_ms: i64) -> bool {
+        let Ok(mut guard) = self.worktree_gc_last_run.lock() else {
+            return false;
+        };
+        if let Some(&last_ms) = guard.get(workspace_id)
+            && now_ms >= last_ms
+            && now_ms - last_ms < WORKTREE_GC_MIN_INTERVAL_MS
+        {
+            return false;
+        }
+        guard.insert(workspace_id.to_owned(), now_ms);
+        true
     }
 
     pub fn read_interactive_result_summary(

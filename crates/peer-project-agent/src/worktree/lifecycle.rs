@@ -803,6 +803,138 @@ impl GoalWorktreeAdapter {
         safe_git(&handle.repository_root, &args)?;
         Ok(absent(&handle.worktree_path)? && !registered_tree(handle, require_exclusive)?)
     }
+
+    /// Atomically stages a git-ignored top-level `target/` build directory out of a
+    /// managed worktree into its sibling plan directory so callers can release locks
+    /// before running `fs::remove_dir_all`. Never follows symlinks or touches tracked
+    /// or non-ignored untracked files.
+    pub(crate) fn stage_ignored_target_reclamation(
+        &self,
+        handle: &WorktreeHandle,
+        plan_id: &str,
+    ) -> Result<Option<PathBuf>, ProjectError> {
+        self.check_matter_cleanup_path(handle, plan_id)?;
+        if absent(&handle.worktree_path)? {
+            return Ok(None);
+        }
+        let common = Self::canonical_common(handle)?;
+        if !registered_tree(handle, true)?
+            || !verify_handle_for_cleanup(handle, &common)
+            || !metadata_idle(&handle.worktree_path)?
+        {
+            return Ok(None);
+        }
+        let root = handle
+            .worktree_path
+            .canonicalize()
+            .map_err(|_| ProjectError::code("worktree_state_unavailable"))?;
+        let target = root.join("target");
+        match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ProjectError::code("worktree_state_unavailable")),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return Ok(None),
+            Ok(_) => {}
+        }
+        let canon_target = target
+            .canonicalize()
+            .map_err(|_| ProjectError::code("UNSAFE_WORKTREE_PATH"))?;
+        if canon_target != root.join("target")
+            || !canon_target.starts_with(&root)
+            || canon_target.parent() != Some(root.as_path())
+        {
+            return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+        }
+        let ignored =
+            git_output(&root, &["check-ignore", "-q", "--", "target"]).map_err(git_io_error)?;
+        if ignored.status.code() != Some(0) {
+            return Ok(None);
+        }
+        if !local_checkout_git(&root, &["ls-files", "-z", "--", "target"])?.is_empty() {
+            return Ok(None);
+        }
+        if !local_checkout_git(
+            &root,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                "target",
+            ],
+        )?
+        .is_empty()
+        {
+            return Ok(None);
+        }
+        let final_meta = fs::symlink_metadata(&target)
+            .map_err(|_| ProjectError::code("worktree_state_unavailable"))?;
+        if final_meta.file_type().is_symlink() || !final_meta.is_dir() {
+            return Ok(None);
+        }
+        let worktrees_root = self
+            .worktrees_root
+            .canonicalize()
+            .map_err(|_| ProjectError::code("UNSAFE_WORKTREE_PATH"))?;
+        let parent = root
+            .parent()
+            .ok_or_else(|| ProjectError::code("UNSAFE_WORKTREE_PATH"))?;
+        let canon_parent = parent
+            .canonicalize()
+            .map_err(|_| ProjectError::code("UNSAFE_WORKTREE_PATH"))?;
+        if canon_parent != parent
+            || !canon_parent.starts_with(&worktrees_root)
+            || canon_parent == worktrees_root
+        {
+            return Err(ProjectError::code("UNSAFE_WORKTREE_PATH"));
+        }
+        let staging = canon_parent.join(format!(".gc-target-{}", uuid::Uuid::new_v4()));
+        fs::rename(&canon_target, &staging)
+            .map_err(|_| ProjectError::code("worktree_remove_failed"))?;
+        Ok(Some(staging))
+    }
+
+    pub(crate) fn cleanup_staged_gc_targets(&self, plan_id: &str) {
+        let Ok(worktrees_root) = self.worktrees_root.canonicalize() else {
+            return;
+        };
+        let expected = self.worktree_dir(plan_id);
+        let Some(plan_dir) = expected.parent() else {
+            return;
+        };
+        let Ok(meta) = fs::symlink_metadata(plan_dir) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+        let Ok(canon_plan_dir) = plan_dir.canonicalize() else {
+            return;
+        };
+        if !canon_plan_dir.starts_with(&worktrees_root) || canon_plan_dir == worktrees_root {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&canon_plan_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with(".gc-target-") {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(entry_meta) = fs::symlink_metadata(&path)
+                && !entry_meta.file_type().is_symlink()
+                && entry_meta.is_dir()
+                && path
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|canon| canon.parent() == Some(canon_plan_dir.as_path()))
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
 }
 
 fn verify_handle_for_cleanup(handle: &WorktreeHandle, common: &Path) -> bool {

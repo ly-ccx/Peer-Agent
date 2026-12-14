@@ -47,6 +47,7 @@ impl SessionSupervisor {
         );
         let hit = &snapshot["alreadyLandedOn"];
         if hit.is_object() {
+            receipt["alreadyLanded"] = json!(true);
             receipt["landedRef"] = hit["ref"].clone();
             receipt["landedCommit"] = hit["commit"].clone();
             receipt["matchKind"] = hit["matchKind"].clone();

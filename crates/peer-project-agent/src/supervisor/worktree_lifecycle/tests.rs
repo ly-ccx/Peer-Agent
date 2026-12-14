@@ -1947,3 +1947,821 @@ fn handoff_resolve_conflict_failure_in_matter_ledger_does_not_leave_dirty_execut
     );
     assert!(after["handoffRepair"].is_null());
 }
+
+fn setup_ignored_target(worktree: &Path, relative_file: &str) -> PathBuf {
+    let file = worktree.join("target").join(relative_file);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "compiled artifact").unwrap();
+    file
+}
+
+#[test]
+fn cleanup_preview_accepts_base_ref_merged_worktree_while_main_is_on_other_branch() {
+    for mode in ["local_base_ref", "remote_origin_base_ref"] {
+        let f = Fixture::new();
+        let repo = f.workspace.path();
+        init(repo);
+        fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        git(repo, &["add", ".gitignore"]);
+        commit(repo, "ignore target");
+        git(repo, &["checkout", "-b", "train"]);
+        fs::write(repo.join("train.txt"), "train base").unwrap();
+        git(repo, &["add", "train.txt"]);
+        let train_base = commit(repo, "train base");
+        if mode == "remote_origin_base_ref" {
+            git(
+                repo,
+                &["update-ref", "refs/remotes/origin/train", &train_base],
+            );
+        }
+        // Main checkout sits on a completely different branch when the worktree is spawned
+        // and later when cleanup_preview/cleanup_run run.
+        git(repo, &["checkout", "-b", "feature/other"]);
+        fs::write(repo.join("other.txt"), "other work").unwrap();
+        git(repo, &["add", "other.txt"]);
+        commit(repo, "other branch work");
+
+        let base_ref = if mode == "remote_origin_base_ref" {
+            "origin/train"
+        } else {
+            "train"
+        };
+        let (_summary, mut plan) = f.spawn("worktree", None, Some(base_ref));
+        assert_eq!(plan["deliveryBinding"]["targetBranch"], "feature/other");
+        assert_eq!(plan["deliveryBinding"]["baseRef"], base_ref);
+        let task_head = worker_commit(&plan);
+        let branch = plan["deliveryBinding"]["branch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let worktree = tree(&plan["deliveryBinding"]).to_owned();
+        reviewed(&f, &mut plan);
+        setup_ignored_target(&worktree, "debug/deps/crate.rlib");
+
+        // Land the task commit into `train` (or `origin/train`) while main stays on `feature/other`.
+        if mode == "remote_origin_base_ref" {
+            git(
+                repo,
+                &["update-ref", "refs/remotes/origin/train", &task_head],
+            );
+        } else {
+            git(repo, &["branch", "-f", "train", &task_head]);
+        }
+        assert_eq!(git(repo, &["branch", "--show-current"]), "feature/other");
+
+        let sup = f.host.supervisor();
+        let ws = &f.scope;
+        crate::verifier::delegated_access(&sup.data_home, ws).unwrap();
+        let revision = PolicyStore::new(&sup.data_home)
+            .read_existing(ws)
+            .unwrap()
+            .revision;
+        let binding = sup.index_binding(&plan).unwrap().unwrap();
+        let preview = sup
+            .owner_workbench(
+                &sup.data_home,
+                ws,
+                revision,
+                "project.worktree.cleanup_preview",
+                &json!({"worktreeId": binding.id, "policy": "safe"}),
+            )
+            .unwrap();
+        let target = &preview["targets"][0];
+        assert_eq!(target["decision"], "remove", "{mode}: {preview}");
+        assert_eq!(target["reasons"], json!([]), "{mode}: {preview}");
+        assert_eq!(target["willRemoveIgnoredFiles"], true);
+        assert_eq!(target["branchWillBeRetained"], true);
+
+        let result = sup
+            .owner_workbench(
+                &sup.data_home,
+                ws,
+                revision,
+                "project.worktree.cleanup_run",
+                &json!({
+                    "worktreeId": binding.id,
+                    "expectedVersion": binding.version,
+                    "previewId": preview["previewId"],
+                    "operationId": format!("clean-{mode}"),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            result["targets"][0]["status"], "removed",
+            "{mode}: {result}"
+        );
+        assert_eq!(result["targets"][0]["branchDeleted"], false);
+        assert_eq!(result["targets"][0]["branchReason"], "branch_has_commits");
+        assert!(!worktree.exists(), "{mode}: worktree dir must be removed");
+        assert_eq!(
+            git(repo, &["rev-parse", &format!("refs/heads/{branch}")]),
+            task_head,
+            "{mode}: task branch must be preserved"
+        );
+        assert_eq!(git(repo, &["branch", "--show-current"]), "feature/other");
+    }
+}
+
+#[test]
+fn cleanup_preview_accepts_closed_external_already_landed_worktree() {
+    for landing_kind in ["ancestor", "patch_equivalent"] {
+        let f = Fixture::new();
+        let repo = f.workspace.path();
+        init(repo);
+        fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        git(repo, &["add", ".gitignore"]);
+        commit(repo, "ignore target");
+        git(repo, &["checkout", "-b", "train"]);
+        fs::write(repo.join("train.txt"), "train").unwrap();
+        git(repo, &["add", "train.txt"]);
+        let train_base = commit(repo, "train base");
+        git(
+            repo,
+            &["update-ref", "refs/remotes/origin/train", &train_base],
+        );
+        git(repo, &["checkout", "-b", "feature/other"]);
+        fs::write(repo.join("other.txt"), "other").unwrap();
+        git(repo, &["add", "other.txt"]);
+        commit(repo, "other work");
+
+        let (summary, mut plan) = f.spawn("worktree", None, Some("origin/train"));
+        let task_head = worker_commit(&plan);
+        let worktree = tree(&plan["deliveryBinding"]).to_owned();
+        reviewed(&f, &mut plan);
+        setup_ignored_target(&worktree, "debug/build.out");
+
+        let sup = f.host.supervisor();
+        let ws = &f.scope;
+        crate::verifier::delegated_access(&sup.data_home, ws).unwrap();
+        let revision = PolicyStore::new(&sup.data_home)
+            .read_existing(ws)
+            .unwrap()
+            .revision;
+        let service = crate::matter::MatterService::new(&sup.data_home);
+        let opened = service
+            .create_user(
+                ws,
+                &format!("create-closed-{landing_kind}"),
+                serde_json::from_value(json!({
+                    "title": "Already landed matter",
+                    "goal": "Verify closed_external cleanup preview",
+                    "doneMeans": "Cleanable",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+        plan["delegationOrigin"]["matterId"] = json!(&matter_id);
+        sup.save_plan_json(&plan).unwrap();
+
+        if landing_kind == "ancestor" {
+            git(
+                repo,
+                &["update-ref", "refs/remotes/origin/train", &task_head],
+            );
+        } else {
+            // Simulate a squash/cherry-pick onto an advanced `origin/train` commit so
+            // `task_head` is patch-equivalent rather than a git parent ancestor.
+            git(repo, &["checkout", "train"]);
+            fs::write(repo.join("unrelated.txt"), "upstream commit").unwrap();
+            git(repo, &["add", "unrelated.txt"]);
+            commit(repo, "upstream advance");
+            git(repo, &["cherry-pick", &task_head]);
+            let landed_sha = git(repo, &["rev-parse", "HEAD"]);
+            git(
+                repo,
+                &["update-ref", "refs/remotes/origin/train", &landed_sha],
+            );
+            git(repo, &["checkout", "feature/other"]);
+        }
+
+        let resolved = sup
+            .owner_workbench(
+                &sup.data_home,
+                ws,
+                revision,
+                "project.worktree.handoff_resolve",
+                &json!({
+                    "matterId": matter_id,
+                    "action": "mark_already_landed",
+                    "operationId": format!("resolve-{landing_kind}"),
+                }),
+            )
+            .unwrap();
+        assert_eq!(resolved["status"], "closed_external", "{resolved}");
+        assert!(worktree.exists(), "retained until cleanup");
+
+        let updated = sup.read_plan(&summary.plan_id).unwrap();
+        assert_eq!(updated["deliveryHandoff"]["status"], "closed_external");
+        assert_eq!(updated["deliveryHandoff"]["alreadyLanded"], true);
+        assert!(updated["deliveryHandoff"]["landedCommit"].is_string());
+
+        let binding = sup.index_binding(&updated).unwrap().unwrap();
+        let preview = sup
+            .owner_workbench(
+                &sup.data_home,
+                ws,
+                revision,
+                "project.worktree.cleanup_preview",
+                &json!({"worktreeId": binding.id, "policy": "safe"}),
+            )
+            .unwrap();
+        assert_eq!(
+            preview["targets"][0]["decision"], "remove",
+            "{landing_kind}: {preview}"
+        );
+        assert_eq!(
+            preview["targets"][0]["reasons"],
+            json!([]),
+            "{landing_kind}: {preview}"
+        );
+
+        // Legacy persisted `closed_external` receipts that predate explicit `alreadyLanded: true`
+        // (only recording `landedCommit`) must also preview as `remove`.
+        let mut legacy = updated.clone();
+        legacy["deliveryHandoff"]
+            .as_object_mut()
+            .unwrap()
+            .remove("alreadyLanded");
+        sup.save_plan_json(&legacy).unwrap();
+        let legacy_preview = sup.cleanup_snapshot(&legacy).unwrap();
+        assert_eq!(
+            legacy_preview["decision"], "remove",
+            "{landing_kind} legacy: {legacy_preview}"
+        );
+
+        // Adding a new unmerged commit after `mark_already_landed` must block again.
+        fs::write(worktree.join("extra.rs"), "new work after handoff").unwrap();
+        git(&worktree, &["add", "extra.rs"]);
+        commit(&worktree, "extra unmerged work");
+        let blocked = sup.cleanup_snapshot(&updated).unwrap();
+        assert_eq!(blocked["decision"], "blocked", "{landing_kind}: {blocked}");
+        assert!(
+            blocked["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("unmerged_commits")),
+            "{landing_kind}: {blocked}"
+        );
+    }
+}
+
+#[test]
+fn cleanup_preview_unblocks_terminal_failed_while_preserving_unknown_dirty_and_active_guards() {
+    use peer_protocol::{ConversationStopObservation, NativeProcessRecorder};
+    use peer_store::NewConversationExecution;
+
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    init(repo);
+    fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    git(repo, &["add", ".gitignore"]);
+    commit(repo, "ignore target");
+    let sup = f.host.supervisor();
+    let ws = &f.scope;
+    crate::verifier::delegated_access(&sup.data_home, ws).unwrap();
+    let revision = PolicyStore::new(&sup.data_home)
+        .read_existing(ws)
+        .unwrap()
+        .revision;
+
+    // 1. Clean terminal `failed` worktree (no unknown outcome, no new commits, with ignored target/
+    //    and a stopped worker conversation whose usage accounting was not yet committed).
+    let (failed_summary, mut failed_plan) = f.spawn("worktree", None, None);
+    let failed_tree = tree(&failed_plan["deliveryBinding"]).to_owned();
+    setup_ignored_target(&failed_tree, "debug/build.o");
+    let worker_conv = f
+        .host
+        .conversations()
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: None,
+                title: "Failed worker",
+                workspace_id: ws,
+                workspace_path: repo.to_str(),
+                role: "work_session",
+                parent_conversation_id: failed_plan["delegationOrigin"]["parentConversationId"]
+                    .as_str(),
+                mode: "goal",
+                created_at: &now_iso(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let worker_cid = worker_conv["id"].as_str().unwrap().to_owned();
+    let history = f
+        .host
+        .conversations()
+        .read_committed(&worker_cid, None, 1024 * 1024)
+        .unwrap();
+    let at = now_iso();
+    let owner = NativeProcessRecorder {
+        boot_id: "boot-test".into(),
+        pid: std::process::id(),
+        pid_start: "start-test".into(),
+        host_id: "host-test".into(),
+        acquired_at: at.clone(),
+    };
+    let parent_cid = failed_plan["delegationOrigin"]["parentConversationId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (mut token, _) = f
+        .host
+        .conversations()
+        .claim_worker_tool_execution(
+            &history,
+            &NewConversationExecution {
+                stream_id: "failed-stream",
+                engine: "peer-native",
+                owner: &owner,
+                attribution: &json!({
+                    "id": "failed-stream",
+                    "streamId": "failed-stream",
+                    "at": at,
+                    "role": "work_session",
+                    "workspaceId": ws,
+                }),
+                selected_model: None,
+                at: &at,
+            },
+            ws,
+            &parent_cid,
+        )
+        .unwrap();
+    f.host
+        .conversations()
+        .stop_conversation_admission(&mut token, &at)
+        .unwrap();
+    // Finish without acknowledging usage: stop is proven, zero pending tools/handles.
+    f.host
+        .conversations()
+        .finish_conversation_execution(
+            &mut token,
+            &ConversationStopObservation {
+                owner,
+                observed_at: at.clone(),
+                runner_idle: true,
+                admission_closed: true,
+                handles_ended: true,
+            },
+            &at,
+        )
+        .unwrap();
+    failed_plan["delegationOrigin"]["workerConversationId"] = json!(&worker_cid);
+    sup.save_plan_json(&failed_plan).unwrap();
+    assert!(
+        sup.fail_session(
+            ws,
+            &failed_summary.session_id,
+            "WORKER_FAILED",
+            "Ended.",
+            true
+        )
+        .unwrap()
+    );
+    failed_plan = sup.read_plan(&failed_summary.plan_id).unwrap();
+    let view = sup.worker_view(&failed_plan).unwrap();
+    assert_eq!(view["executionState"], "failed");
+    assert_eq!(view["disposition"], "settled");
+
+    let binding = sup.index_binding(&failed_plan).unwrap().unwrap();
+    let preview = sup
+        .owner_workbench(
+            &sup.data_home,
+            ws,
+            revision,
+            "project.worktree.cleanup_preview",
+            &json!({"worktreeId": binding.id, "policy": "safe"}),
+        )
+        .unwrap();
+    assert_eq!(preview["targets"][0]["decision"], "remove", "{preview}");
+    assert_eq!(preview["targets"][0]["reasons"], json!([]), "{preview}");
+
+    // Missing conversation record on a historical failed plan must not fail preview with NOT_FOUND.
+    let mut missing_conv = failed_plan.clone();
+    missing_conv["delegationOrigin"]["workerConversationId"] = json!("deleted-legacy-worker-conv");
+    assert_eq!(
+        sup.cleanup_snapshot(&missing_conv).unwrap()["decision"],
+        "remove"
+    );
+
+    // 2. Genuine `unknownOutcome` variants must remain strictly blocked as `active_or_unknown`.
+    let mut unknown_runtime_outcome = failed_plan.clone();
+    unknown_runtime_outcome["delegationOrigin"]["runtimeOutcome"] = json!("unknown");
+    let snap = sup.cleanup_snapshot(&unknown_runtime_outcome).unwrap();
+    assert_eq!(snap["decision"], "blocked");
+    assert!(
+        snap["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("active_or_unknown"))
+    );
+
+    let mut awaiting_unknown = failed_plan.clone();
+    super::external_worker::mark_unknown(&mut awaiting_unknown);
+    let snap = sup.cleanup_snapshot(&awaiting_unknown).unwrap();
+    assert_eq!(snap["decision"], "blocked");
+    assert!(
+        snap["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("active_or_unknown"))
+    );
+
+    let mut write_reconcile = failed_plan.clone();
+    write_reconcile["runner"]["blockedReason"] = json!(WORKTREE_WRITE_RECONCILIATION);
+    let snap = sup.cleanup_snapshot(&write_reconcile).unwrap();
+    assert_eq!(snap["decision"], "blocked");
+    assert!(
+        snap["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("active_or_unknown"))
+    );
+
+    // 3. Dirty tracked and untracked files on a terminal failed worktree remain strictly blocked.
+    fs::write(failed_tree.join("file"), "dirty edit").unwrap();
+    let dirty_snap = sup.cleanup_snapshot(&failed_plan).unwrap();
+    assert_eq!(dirty_snap["decision"], "blocked");
+    assert!(
+        dirty_snap["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("dirty_tracked"))
+    );
+    git(&failed_tree, &["checkout", "--", "file"]);
+
+    fs::write(failed_tree.join("untracked.rs"), "untracked").unwrap();
+    let untracked_snap = sup.cleanup_snapshot(&failed_plan).unwrap();
+    assert_eq!(untracked_snap["decision"], "blocked");
+    assert!(
+        untracked_snap["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("untracked_files"))
+    );
+    fs::remove_file(failed_tree.join("untracked.rs")).unwrap();
+
+    // 4. Active running worktree remains strictly blocked as `active_or_unknown`.
+    let (_active_summary, mut active_plan) = f.spawn("worktree", None, None);
+    active_plan["status"] = json!("executing");
+    active_plan["delegationOrigin"]["phase"] = json!("running");
+    active_plan["runner"]["status"] = json!("running");
+    sup.save_plan_json(&active_plan).unwrap();
+    let active_snap = sup.cleanup_snapshot(&active_plan).unwrap();
+    assert_eq!(active_snap["decision"], "blocked");
+    assert!(
+        active_snap["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("active_or_unknown"))
+    );
+}
+
+#[test]
+fn sweep_reclaimable_worktrees_reclaims_idle_terminal_and_trims_only_ignored_target() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    init(repo);
+    fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    git(repo, &["add", ".gitignore"]);
+    commit(repo, "ignore target");
+    git(repo, &["checkout", "-b", "train"]);
+    fs::write(repo.join("train.txt"), "train").unwrap();
+    git(repo, &["add", "train.txt"]);
+    commit(repo, "train base");
+    git(repo, &["checkout", "-b", "feature/other"]);
+    fs::write(repo.join("other.txt"), "other").unwrap();
+    git(repo, &["add", "other.txt"]);
+    commit(repo, "other base");
+
+    let sup = f.host.supervisor();
+    let ws = &f.scope;
+    let stale_at = crate::now_iso_offset_ms(-2 * 3600 * 1000);
+    let fresh_at = now_iso();
+
+    // Lease is strictly required.
+    assert_eq!(
+        sup.sweep_reclaimable_worktrees(ws, false, 1800)
+            .unwrap_err()
+            .code,
+        "LEASE_REQUIRED"
+    );
+
+    // 1. Eligible idle terminal worktree merged into `train` (has commits + ignored target/).
+    let (merged_summary, mut merged_plan) = f.spawn("worktree", None, Some("train"));
+    let merged_head = worker_commit(&merged_plan);
+    let merged_branch = merged_plan["deliveryBinding"]["branch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let merged_tree = tree(&merged_plan["deliveryBinding"]).to_owned();
+    reviewed(&f, &mut merged_plan);
+    git(repo, &["branch", "-f", "train", &merged_head]);
+    setup_ignored_target(&merged_tree, "debug/merged.rlib");
+    merged_plan["updatedAt"] = json!(&stale_at);
+    sup.save_plan_json(&merged_plan).unwrap();
+
+    // 2. Eligible idle zero-commit terminal `failed` worktree (with ignored target/).
+    let (failed_summary, mut failed_plan) = f.spawn("worktree", None, Some("train"));
+    let failed_branch = failed_plan["deliveryBinding"]["branch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let failed_tree = tree(&failed_plan["deliveryBinding"]).to_owned();
+    setup_ignored_target(&failed_tree, "debug/failed.o");
+    assert!(
+        sup.fail_session(
+            ws,
+            &failed_summary.session_id,
+            "WORKER_FAILED",
+            "Ended.",
+            true
+        )
+        .unwrap()
+    );
+    failed_plan = sup.read_plan(&failed_summary.plan_id).unwrap();
+    failed_plan["updatedAt"] = json!(&stale_at);
+    sup.save_plan_json(&failed_plan).unwrap();
+
+    // 3. Within grace period terminal worktree: must be skipped entirely (dir + target kept).
+    let (fresh_summary, mut fresh_plan) = f.spawn("worktree", None, Some("train"));
+    let fresh_tree = tree(&fresh_plan["deliveryBinding"]).to_owned();
+    let fresh_target_file = setup_ignored_target(&fresh_tree, "debug/fresh.o");
+    sup.control_session(ws, &fresh_summary.session_id, "cancel", "done", true)
+        .unwrap();
+    fresh_plan = sup.read_plan(&fresh_summary.plan_id).unwrap();
+    fresh_plan["updatedAt"] = json!(&fresh_at);
+    sup.save_plan_json(&fresh_plan).unwrap();
+
+    // 4. Active running worktree (even with old updatedAt): must be skipped entirely.
+    let (_active_summary, mut active_plan) = f.spawn("worktree", None, Some("train"));
+    let active_tree = tree(&active_plan["deliveryBinding"]).to_owned();
+    let active_target_file = setup_ignored_target(&active_tree, "debug/active.o");
+    active_plan["status"] = json!("executing");
+    active_plan["delegationOrigin"]["phase"] = json!("running");
+    active_plan["runner"]["status"] = json!("running");
+    active_plan["updatedAt"] = json!(&stale_at);
+    sup.save_plan_json(&active_plan).unwrap();
+
+    // 5. Idle terminal dirty worktree: Path A skips (preserves dir/edits/untracked),
+    //    Path B removes ONLY git-ignored `target/`.
+    let (dirty_summary, mut dirty_plan) = f.spawn("worktree", None, Some("train"));
+    let dirty_tree = tree(&dirty_plan["deliveryBinding"]).to_owned();
+    fs::write(dirty_tree.join("file"), "unsaved tracked edit").unwrap();
+    fs::write(dirty_tree.join("scratch.txt"), "unsaved untracked").unwrap();
+    setup_ignored_target(&dirty_tree, "debug/dirty.o");
+    sup.control_session(ws, &dirty_summary.session_id, "cancel", "done", true)
+        .unwrap();
+    dirty_plan = sup.read_plan(&dirty_summary.plan_id).unwrap();
+    dirty_plan["updatedAt"] = json!(&stale_at);
+    sup.save_plan_json(&dirty_plan).unwrap();
+
+    // 6. Idle terminal unmerged worktree: Path A skips (preserves commits, source & untracked),
+    //    Path B deletes ONLY git-ignored `target/` without touching source or untracked files.
+    let (unmerged_summary, mut unmerged_plan) = f.spawn("worktree", None, Some("train"));
+    let unmerged_head = worker_commit(&unmerged_plan);
+    let unmerged_tree = tree(&unmerged_plan["deliveryBinding"]).to_owned();
+    fs::write(unmerged_tree.join("notes.txt"), "keep untracked notes").unwrap();
+    fs::create_dir_all(unmerged_tree.join("keep_dir")).unwrap();
+    fs::write(unmerged_tree.join("keep_dir/data.txt"), "keep non-target").unwrap();
+    setup_ignored_target(&unmerged_tree, "debug/unmerged.o");
+    sup.control_session(ws, &unmerged_summary.session_id, "cancel", "done", true)
+        .unwrap();
+    unmerged_plan = sup.read_plan(&unmerged_summary.plan_id).unwrap();
+    unmerged_plan["updatedAt"] = json!(&stale_at);
+    sup.save_plan_json(&unmerged_plan).unwrap();
+
+    // 7. Idle terminal unmerged worktree with a force-tracked file inside `target/`:
+    //    Path B must refuse to delete `target/` because tracked files live inside it!
+    let (tracked_target_summary, mut tracked_target_plan) =
+        f.spawn("worktree", None, Some("train"));
+    let tracked_target_tree = tree(&tracked_target_plan["deliveryBinding"]).to_owned();
+    let tracked_in_target = setup_ignored_target(&tracked_target_tree, "keep-tracked.txt");
+    git(
+        &tracked_target_tree,
+        &["add", "-f", "target/keep-tracked.txt"],
+    );
+    commit(&tracked_target_tree, "force-add file inside target");
+    sup.control_session(
+        ws,
+        &tracked_target_summary.session_id,
+        "cancel",
+        "done",
+        true,
+    )
+    .unwrap();
+    tracked_target_plan = sup.read_plan(&tracked_target_summary.plan_id).unwrap();
+    tracked_target_plan["updatedAt"] = json!(&stale_at);
+    sup.save_plan_json(&tracked_target_plan).unwrap();
+
+    let report = sup.sweep_reclaimable_worktrees(ws, true, 30 * 60).unwrap();
+    assert_eq!(report.errors, 0, "{report:?}");
+
+    // Path A removed both eligible idle worktrees and stamped `reason: "auto_gc"`.
+    assert!(report.removed_worktrees.contains(&merged_summary.plan_id));
+    assert!(report.removed_worktrees.contains(&failed_summary.plan_id));
+    assert!(!merged_tree.exists());
+    assert!(!failed_tree.exists());
+    let merged_after = sup.read_plan(&merged_summary.plan_id).unwrap();
+    assert_eq!(merged_after["worktreeCleanup"]["status"], "cleaned");
+    assert_eq!(merged_after["worktreeCleanup"]["reason"], "auto_gc");
+    assert_eq!(
+        merged_after["worktreeCleanup"]["branchReason"],
+        "branch_has_commits"
+    );
+    assert_eq!(
+        git(repo, &["rev-parse", &format!("refs/heads/{merged_branch}")]),
+        merged_head,
+        "auto_gc must preserve git branch ref when branchWillBeRetained == true"
+    );
+    let failed_after = sup.read_plan(&failed_summary.plan_id).unwrap();
+    assert_eq!(failed_after["worktreeCleanup"]["status"], "cleaned");
+    assert_eq!(failed_after["worktreeCleanup"]["reason"], "auto_gc");
+    assert_eq!(
+        git(repo, &["branch", "--list", &failed_branch]),
+        "",
+        "zero-commit branch ref can be cleaned"
+    );
+
+    // Grace-period and active worktrees remained completely untouched.
+    assert!(fresh_tree.exists());
+    assert!(fresh_target_file.is_file());
+    assert!(active_tree.exists());
+    assert!(active_target_file.is_file());
+
+    // Dirty and unmerged idle worktrees were retained with source/untracked intact,
+    // while their git-ignored `target/` caches were safely removed.
+    assert!(dirty_tree.exists());
+    assert!(!dirty_tree.join("target").exists());
+    assert_eq!(
+        fs::read_to_string(dirty_tree.join("file")).unwrap(),
+        "unsaved tracked edit"
+    );
+    assert_eq!(
+        fs::read_to_string(dirty_tree.join("scratch.txt")).unwrap(),
+        "unsaved untracked"
+    );
+    assert!(report.trimmed_build_caches.contains(&dirty_summary.plan_id));
+
+    assert!(unmerged_tree.exists());
+    assert!(!unmerged_tree.join("target").exists());
+    assert_eq!(git(&unmerged_tree, &["rev-parse", "HEAD"]), unmerged_head);
+    assert_eq!(
+        fs::read_to_string(unmerged_tree.join("file")).unwrap(),
+        "worker"
+    );
+    assert_eq!(
+        fs::read_to_string(unmerged_tree.join("notes.txt")).unwrap(),
+        "keep untracked notes"
+    );
+    assert_eq!(
+        fs::read_to_string(unmerged_tree.join("keep_dir/data.txt")).unwrap(),
+        "keep non-target"
+    );
+    assert!(
+        report
+            .trimmed_build_caches
+            .contains(&unmerged_summary.plan_id)
+    );
+
+    // Tracked file inside `target/` prevented Path B from touching `target/`.
+    assert!(tracked_target_tree.exists());
+    assert!(tracked_in_target.is_file());
+    assert!(
+        !report
+            .trimmed_build_caches
+            .contains(&tracked_target_summary.plan_id)
+    );
+}
+
+#[test]
+fn path_b_refuses_non_ignored_and_symlink_target_directories() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    init(repo);
+    // Deliberately NO `.gitignore` entry for `target/`!
+    let sup = f.host.supervisor();
+    let ws = &f.scope;
+    let stale_at = crate::now_iso_offset_ms(-2 * 3600 * 1000);
+
+    let (summary, mut plan) = f.spawn("worktree", None, None);
+    worker_commit(&plan);
+    let wt = tree(&plan["deliveryBinding"]).to_owned();
+    let non_ignored_target = setup_ignored_target(&wt, "debug/not-ignored.o");
+    sup.control_session(ws, &summary.session_id, "cancel", "done", true)
+        .unwrap();
+    plan = sup.read_plan(&summary.plan_id).unwrap();
+    plan["updatedAt"] = json!(&stale_at);
+    sup.save_plan_json(&plan).unwrap();
+
+    let report = sup.sweep_reclaimable_worktrees(ws, true, 30 * 60).unwrap();
+    assert!(report.trimmed_build_caches.is_empty(), "{report:?}");
+    assert!(non_ignored_target.is_file());
+
+    #[cfg(unix)]
+    {
+        fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        git(repo, &["add", ".gitignore"]);
+        commit(repo, "ignore target");
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, "do not delete").unwrap();
+
+        let (sym_summary, mut sym_plan) = f.spawn("worktree", None, None);
+        worker_commit(&sym_plan);
+        let sym_wt = tree(&sym_plan["deliveryBinding"]).to_owned();
+        std::os::unix::fs::symlink(outside.path(), sym_wt.join("target")).unwrap();
+        sup.control_session(ws, &sym_summary.session_id, "cancel", "done", true)
+            .unwrap();
+        sym_plan = sup.read_plan(&sym_summary.plan_id).unwrap();
+        sym_plan["updatedAt"] = json!(&stale_at);
+        sup.save_plan_json(&sym_plan).unwrap();
+
+        let report = sup.sweep_reclaimable_worktrees(ws, true, 30 * 60).unwrap();
+        assert!(!report.trimmed_build_caches.contains(&sym_summary.plan_id));
+        assert!(outside_file.is_file());
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "do not delete");
+    }
+}
+
+#[tokio::test]
+async fn background_maintenance_triggers_throttled_worktree_gc() {
+    let f = Fixture::new();
+    let repo = f.workspace.path();
+    init(repo);
+    fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    git(repo, &["add", ".gitignore"]);
+    commit(repo, "ignore target");
+
+    let sup = f.host.supervisor();
+    let ws = &f.scope;
+    let stale_at = crate::now_iso_offset_ms(-2 * 3600 * 1000);
+    let cancel = CancellationToken::new();
+
+    let (first_summary, mut first_plan) = f.spawn("worktree", None, None);
+    let first_tree = tree(&first_plan["deliveryBinding"]).to_owned();
+    setup_ignored_target(&first_tree, "debug/first.o");
+    assert!(
+        sup.fail_session(
+            ws,
+            &first_summary.session_id,
+            "WORKER_FAILED",
+            "Ended.",
+            true
+        )
+        .unwrap()
+    );
+    first_plan = sup.read_plan(&first_summary.plan_id).unwrap();
+    first_plan["updatedAt"] = json!(&stale_at);
+    sup.save_plan_json(&first_plan).unwrap();
+
+    let t0 = now_iso();
+    let rep1 = f
+        .host
+        .run_background_maintenance(ws, &t0, None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(rep1.reclaimed_worktrees, 1, "{rep1:?}");
+    assert!(!first_tree.exists());
+
+    // Create a second eligible stale worktree; running maintenance 5 minutes later must be throttled.
+    let (second_summary, mut second_plan) = f.spawn("worktree", None, None);
+    let second_tree = tree(&second_plan["deliveryBinding"]).to_owned();
+    setup_ignored_target(&second_tree, "debug/second.o");
+    assert!(
+        sup.fail_session(
+            ws,
+            &second_summary.session_id,
+            "WORKER_FAILED",
+            "Ended.",
+            true
+        )
+        .unwrap()
+    );
+    second_plan = sup.read_plan(&second_summary.plan_id).unwrap();
+    second_plan["updatedAt"] = json!(&stale_at);
+    sup.save_plan_json(&second_plan).unwrap();
+
+    let t_5m = crate::now_iso_offset_ms(5 * 60 * 1000);
+    let rep2 = f
+        .host
+        .run_background_maintenance(ws, &t_5m, None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(rep2.reclaimed_worktrees, 0, "must throttle within 15 min");
+    assert!(second_tree.exists());
+
+    // After 16 minutes, the throttle expires and the second stale worktree is reclaimed.
+    let t_16m = crate::now_iso_offset_ms(16 * 60 * 1000);
+    let rep3 = f
+        .host
+        .run_background_maintenance(ws, &t_16m, None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(rep3.reclaimed_worktrees, 1, "{rep3:?}");
+    assert!(!second_tree.exists());
+}
