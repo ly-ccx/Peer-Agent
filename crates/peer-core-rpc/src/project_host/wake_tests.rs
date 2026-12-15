@@ -14,7 +14,7 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(45);
 
-fn start_engine(home: &Path, model_loader: Option<ModelLoader>) -> Arc<CoreEngine> {
+pub(super) fn start_engine(home: &Path, model_loader: Option<ModelLoader>) -> Arc<CoreEngine> {
     let mut config = CoreServerConfig::new("0.1.0-test", home.to_owned());
     config.model_loader = model_loader;
     let engine = CoreEngine::new(config, CancellationToken::new(), None).unwrap();
@@ -31,7 +31,7 @@ fn submit(runtime: &ProjectHostRuntime, workspace: &str, input: &str) {
         .unwrap();
 }
 
-async fn wait_for_pump_exit(runtime: &ProjectHostRuntime, workspace: &str) {
+pub(super) async fn wait_for_pump_exit(runtime: &ProjectHostRuntime, workspace: &str) {
     timeout(DEADLINE, async {
         while runtime.wakes.lock().unwrap().active.contains_key(workspace) {
             tokio::task::yield_now().await;
@@ -617,25 +617,24 @@ async fn paused_after_user_failure_admits_background_wakes_and_runtime_switch_cl
         .unwrap()
         .agent_conversation_id
         .unwrap();
-    let thread = "matter-thread";
-    runtime
-        .host
-        .conversations()
-        .create_project_conversation(
-            &peer_store::NewProjectConversation {
-                id: Some(thread),
-                title: "Matter thread",
-                workspace_id: &workspace,
-                workspace_path: None,
-                role: "matter_thread",
-                parent_conversation_id: Some(&parent),
-                mode: "project_agent",
-                created_at: &now_iso(),
-            },
-            None,
-            None,
+    let matter = peer_project_agent::matter::MatterService::new(home.path())
+        .create_user(
+            &workspace,
+            "wake-matter",
+            serde_json::from_value(
+                json!({"title":"Wake","goal":"Choose a path","doneMeans":"Answered"}),
+            )
+            .unwrap(),
         )
         .unwrap();
+    let thread = matter.receipt["matterId"].as_str().unwrap();
+    super::handoff_recovery_tests::fixture::seed_active_run(
+        home.path(),
+        &workspace,
+        thread,
+        "wake-session",
+        "wake-plan",
+    );
     runtime.host.supervisor().save_plan_json(&json!({
         "planId":"wake-plan","conversationId":"worker","title":"Question","status":"accepted","updatedAt":now_iso(),
         "delegationOrigin":{"workspaceId":workspace,"parentConversationId":parent,
@@ -675,6 +674,15 @@ async fn paused_after_user_failure_admits_background_wakes_and_runtime_switch_cl
     assert!(!runtime.host.inbox().has_pending(&workspace));
     assert!(runtime.host.has_pending_wake_work(&workspace));
     assert!(!runtime.is_paused_after_failure(&workspace));
+    assert!(
+        runtime
+            .host
+            .conversations()
+            .read_metadata(thread)
+            .unwrap()
+            .metadata
+            .is_none()
+    );
     runtime.wake_workspace_from_heartbeat(&workspace);
     wait_for_pump_exit(runtime, &workspace).await;
     let state = runtime.host.coordination().read_state(&workspace).unwrap();
@@ -1729,7 +1737,7 @@ for raw in sys.stdin:
     engine.shutdown_and_drain().await;
 }
 
-fn mock_loopback_loader(endpoint: String) -> ModelLoader {
+pub(super) fn mock_loopback_loader(endpoint: String) -> ModelLoader {
     use crate::ResolvedTurnModel;
     use peer_runtime::model::{ModelConfig, wire::Wire};
 

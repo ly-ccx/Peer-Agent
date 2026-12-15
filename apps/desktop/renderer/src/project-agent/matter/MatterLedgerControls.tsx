@@ -38,12 +38,13 @@ function blockerText(blocker: MatterClosingBlocker, zh: boolean) {
 
 type ClosePreview = Extract<MatterResult<'close_preview'>, { ok: true }>;
 
-export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh, moreRuns }: {
+export function MatterLedgerControls({ parentWait, workspaceId, matter, runs, zh, onRefresh, moreRuns }: {
   workspaceId: string;
   matter: Matter;
   runs: readonly MatterRun[];
   zh: boolean;
   onRefresh: () => void;
+  parentWait?: string;
   moreRuns?: boolean;
 }) {
   const { matterId } = matter;
@@ -58,7 +59,7 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
   const branch = run?.git?.taskBranch ?? run?.deliveryBinding?.taskBranch;
 
   const active = !['delivered', 'cancelled'].includes(matter.status) && !matter.cancelSettling;
-  const wait = matter.waitingOn?.reason ?? matter.waiting?.reason;
+  const wait = parentWait ?? matter.waitingOn?.reason ?? matter.waiting?.reason;
   const [editing, setEditing] = useState<MatterExternalLinkInput | null>(null);
   const [closing, setClosing] = useState(false);
   const [extraBlockers, setExtraBlockers] = useState<{ revision: number; items: readonly MatterClosingBlocker[] }>();

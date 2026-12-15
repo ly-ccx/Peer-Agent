@@ -2315,7 +2315,7 @@ impl NativeProjectHost {
         }
         let at = parse_iso_ms(&now_iso()).unwrap_or(0);
         let mut changed = false;
-        for event in self.supervisor.coordination_wakes(workspace, None, at)? {
+        for event in self.supervisor.prepare_coordination_wakes(workspace, at)? {
             let target = event["targetConversationId"].as_str().unwrap_or(parent);
             let events = std::slice::from_ref(&event);
             if event["kind"] == "worker_question" && event["payload"]["loopGuardTriggered"] == true
@@ -2485,7 +2485,7 @@ impl NativeProjectHost {
         let matter_service = MatterService::new(&self.data_home);
         let mut pending = self
             .supervisor
-            .coordination_wakes(workspace_id, None, now_ms)
+            .prepare_coordination_wakes(workspace_id, now_ms)
             .unwrap_or_default();
         pending.extend(matter_service.wake_events(workspace_id).unwrap_or_default());
         let main_held = self.conversation_busy(&main_id) || self.is_wake_held(workspace_id, now_ms);
@@ -2816,7 +2816,7 @@ impl NativeProjectHost {
         let matter_service = MatterService::new(&self.data_home);
         let mut pending = self
             .supervisor
-            .coordination_wakes(workspace_id, None, now_ms)?;
+            .prepare_coordination_wakes(workspace_id, now_ms)?;
 
         // The compatibility inbox predates Matter. Its per-session hints must
         // never carry a Matter Worker report into the parent Bot's main chat.
@@ -4262,6 +4262,10 @@ impl NativeProjectHost {
                                 let _ = self.inbox.read_cursor(workspace_id);
                             }
                             "tasks" => {
+                                self.supervisor.prepare_coordination_wakes(
+                                    workspace_id,
+                                    parse_iso_ms(&now_iso()).unwrap_or_default(),
+                                )?;
                                 self.supervisor.recover_parent_coordination(workspace_id)?;
                                 counts.recovered_sessions = Box::pin(
                                     self.supervisor
@@ -6573,6 +6577,37 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0]["sessionId"], "sess-2");
         assert_eq!(filtered[1]["kind"], "result_ready");
+    }
+
+    #[test]
+    fn busy_matter_question_remains_due_until_the_thread_is_available() {
+        let f = crate::supervisor::parent_coordination::thread_tests::Fixture::new();
+        f.ask();
+        let host = &f.host;
+        let batch = host.inbox().take_batch(&f.scope, i64::MAX, true);
+        host.inbox()
+            .commit_batch(&f.scope, batch.through_seq, true)
+            .unwrap();
+        let parent = host
+            .profiles()
+            .read(&f.scope)
+            .unwrap()
+            .agent_conversation_id
+            .unwrap();
+        let busy = host
+            .admit_conversation(&f.scope, &f.id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            host.pending_wake_target(&f.scope, Some(&parent)),
+            Some(parent.clone())
+        );
+        assert!(host.supervisor().has_due_coordination_wakes(&f.scope, 100));
+        drop(busy);
+        assert_eq!(
+            host.pending_wake_target(&f.scope, Some(&parent)),
+            Some(f.id)
+        );
     }
 
     #[tokio::test]

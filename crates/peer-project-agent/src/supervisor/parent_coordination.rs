@@ -25,6 +25,18 @@ pub(crate) struct ParentDispatch {
     pub(crate) input_id: String,
 }
 
+#[derive(PartialEq)]
+enum CoordinationTarget {
+    Ready,
+    MissingMatterThread,
+}
+
+#[derive(Default)]
+struct WakeScan {
+    ready: Vec<Value>,
+    missing: Vec<Binding>,
+}
+
 pub(super) struct WorkerCoordination {
     hub: Arc<CoordinationHub>,
     transitions: Arc<Mutex<()>>,
@@ -105,6 +117,16 @@ pub(crate) fn fixture_direct_tail(
 pub(crate) fn assert_matter_target(plan: &Value, target: &str) {
     let bound = binding(plan, Some("fixture-worker")).unwrap();
     assert_eq!(bound.target_conversation(), Some(target));
+}
+
+fn unobserved(wake: &Value) -> bool {
+    let seq = |value: &Value| value.as_str()?.parse::<u64>().ok();
+    let Some(current) = seq(&wake["seq"]) else {
+        return false;
+    };
+    current > 0
+        && (wake["observedSeq"].is_null()
+            || seq(&wake["observedSeq"]).is_some_and(|old| old < current))
 }
 
 fn stopped(plan: &Value) -> bool {
@@ -543,6 +565,19 @@ impl SessionSupervisor {
         parent: Option<&str>,
         row: &Value,
     ) -> Result<(Binding, Value), ProjectError> {
+        let (bound, plan, target) = self.classify_target(workspace, parent, row)?;
+        if target != CoordinationTarget::Ready {
+            return Err(ProjectError::code("out_of_scope"));
+        }
+        Ok((bound, plan))
+    }
+
+    fn classify_target(
+        &self,
+        workspace: &str,
+        parent: Option<&str>,
+        row: &Value,
+    ) -> Result<(Binding, Value, CoordinationTarget), ProjectError> {
         let stored = stored_binding(row)?;
         if stored.workspace_id != workspace
             || stored.target_conversation().is_none()
@@ -570,16 +605,23 @@ impl SessionSupervisor {
         )? {
             return Err(ProjectError::code("out_of_scope"));
         }
-        if stored.matter_id.is_some() {
-            let target = stored
-                .target_conversation()
-                .ok_or_else(|| ProjectError::code("out_of_scope"))?;
-            let exists = self.conversations.read_metadata(target)?.metadata.is_some();
-            if !exists {
+        let target = if let Some(id) = stored.matter_id.as_deref() {
+            if stored.target_conversation() != Some(id) {
                 return Err(ProjectError::code("out_of_scope"));
             }
-        }
-        Ok((stored, plan))
+            match self.conversations.read_metadata(id)?.metadata {
+                Some(meta)
+                    if crate::runtime_binding::matter_conversation_owned(&profile, id, &meta) =>
+                {
+                    CoordinationTarget::Ready
+                }
+                Some(_) => return Err(ProjectError::code("out_of_scope")),
+                None => CoordinationTarget::MissingMatterThread,
+            }
+        } else {
+            CoordinationTarget::Ready
+        };
+        Ok((stored, plan, target))
     }
 
     pub(crate) fn escalate_worker_question(
@@ -1204,8 +1246,8 @@ impl SessionSupervisor {
     }
 
     pub(crate) fn has_due_coordination_wakes(&self, workspace: &str, now_ms: i64) -> bool {
-        self.coordination_wakes(workspace, None, now_ms)
-            .is_ok_and(|events| !events.is_empty())
+        self.scan_wakes(workspace, None, now_ms)
+            .is_ok_and(|scan| !scan.ready.is_empty() || !scan.missing.is_empty())
     }
 
     pub(crate) fn coordination_wakes(
@@ -1214,13 +1256,78 @@ impl SessionSupervisor {
         parent: Option<&str>,
         now_ms: i64,
     ) -> Result<Vec<Value>, ProjectError> {
+        Ok(self.scan_wakes(workspace, parent, now_ms)?.ready)
+    }
+
+    // Only host write paths call this. An earlier probe cannot authorize creation:
+    // re-read the journal and plans under the same lock as answers and cancellation.
+    pub(crate) fn prepare_coordination_wakes(
+        &self,
+        workspace: &str,
+        now_ms: i64,
+    ) -> Result<Vec<Value>, ProjectError> {
+        let scan = self.scan_wakes(workspace, None, now_ms)?;
+        if scan.missing.is_empty() {
+            return Ok(scan.ready);
+        }
+        let hub = self.coordination_hub()?;
+        let epoch = hub
+            .lease_epoch(workspace)
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        let _transition = self.transition_lock()?;
+        let current = self.scan_wakes(workspace, None, now_ms)?;
+        let profile = self
+            .profiles
+            .read_strict(workspace)?
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("out_of_scope"))?;
+        let root = profile
+            .agent_conversation_id
+            .as_deref()
+            .ok_or_else(|| ProjectError::code("out_of_scope"))?;
+        let service = crate::matter::MatterService::new(&self.data_home);
+        let mut attempted = HashSet::new();
+        for bound in current.missing {
+            let Some(id) = bound.matter_id.as_deref() else {
+                continue;
+            };
+            if !attempted.insert(id.to_owned()) {
+                continue;
+            }
+            if !hub.holds_generation(workspace, &epoch) {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            let result = service.ensure_coordination_thread(id, &bound, root);
+            let mut retry = self
+                .thread_retry_after
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            retry.retain(|_, deadline| *deadline > now_ms);
+            if let Err(error) = result {
+                retry.insert(id.to_owned(), now_ms.saturating_add(15_000));
+                peer_runtime::diagnostics::stderr_line(format_args!(
+                    "coordination_thread_retry workspace={workspace} matter={id} error={error:?}"
+                ));
+            }
+        }
+        // Never deliver a missing target or reuse a pre-creation authorization.
+        self.coordination_wakes(workspace, None, now_ms)
+    }
+
+    fn scan_wakes(
+        &self,
+        workspace: &str,
+        parent: Option<&str>,
+        now_ms: i64,
+    ) -> Result<WakeScan, ProjectError> {
         let hub = self.coordination_hub()?;
         if !hub.has_parent_protocol(workspace) || !hub.holds(workspace) {
-            return Ok(vec![]);
+            return Ok(WakeScan::default());
         }
         let snapshot = hub.read_shared_snapshot(workspace)?;
         let state = &snapshot.state;
         let mut ready = Vec::new();
+        let mut missing = Vec::new();
         for wake in state["parentCoordination"]["wakes"]
             .as_object()
             .into_iter()
@@ -1231,7 +1338,7 @@ impl SessionSupervisor {
                 kind,
                 "worker_notice" | "worker_question" | "user_decision_receipt"
             ) || wake["dueMs"].as_i64().is_none_or(|due| due > now_ms)
-                || wake["seq"] == wake["observedSeq"]
+                || !unobserved(wake)
             {
                 continue;
             }
@@ -1241,7 +1348,7 @@ impl SessionSupervisor {
             }) {
                 continue;
             }
-            let (bound, plan) = match self.checked_plan_for_row(workspace, parent, wake) {
+            let (bound, plan, target) = match self.classify_target(workspace, parent, wake) {
                 Ok(pair) => pair,
                 Err(error) => {
                     let permanent = matches!(
@@ -1274,6 +1381,37 @@ impl SessionSupervisor {
             {
                 continue;
             }
+            if state["parentCoordination"]["erasedSessions"][&bound.session_id].is_string()
+                || row["binding"] != wake["binding"]
+                || (kind == "worker_notice"
+                    && (row["noticeId"] != wake["noticeId"] || row["seq"] != wake["seq"]))
+                || (kind != "worker_notice" && row["requestId"] != wake["requestId"])
+            {
+                continue;
+            }
+            if let Some(matter) = bound.matter_id.as_deref() {
+                if !crate::matter::MatterService::new(&self.data_home)
+                    .current_coordination_worker(matter, &bound)
+                {
+                    continue;
+                }
+                if target == CoordinationTarget::MissingMatterThread {
+                    if kind != "user_decision_receipt"
+                        && !self
+                            .thread_retry_after
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(matter)
+                            .is_some_and(|deadline| *deadline > now_ms)
+                        && hub
+                            .lease_epoch(workspace)
+                            .is_some_and(|epoch| hub.holds_generation(workspace, &epoch))
+                    {
+                        missing.push(bound);
+                    }
+                    continue;
+                }
+            }
             let safe = crate::coordination_log::safe_coordination_row(&self.data_home, &plan, row);
             let payload = match kind {
                 "worker_notice" => {
@@ -1305,7 +1443,7 @@ impl SessionSupervisor {
             )
         });
         ready.truncate(32);
-        Ok(ready)
+        Ok(WakeScan { ready, missing })
     }
 
     pub(crate) fn admit_coordination_wakes(
@@ -1770,3 +1908,6 @@ mod tests {
         host.close();
     }
 }
+
+#[cfg(test)]
+pub(crate) mod thread_tests;
