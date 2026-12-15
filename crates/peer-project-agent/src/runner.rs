@@ -6425,14 +6425,27 @@ impl ProjectAgentRunner {
         }
         // A durable transcript append can block the foreground reactor while it
         // flushes to disk, delaying the model connection's cancellation cleanup.
+        let bus_parent = isolated
+            .filter(|ctx| ctx.bus_origin.is_some())
+            .and_then(|_| profile.as_ref()?.agent_conversation_id.clone())
+            .filter(|id| {
+                owned_conversation.is_some_and(|meta| {
+                    meta["role"] == "bus_delivery" && meta["parentConversationId"] == *id
+                })
+            });
         let recorded = {
             let home = self.data_home.clone();
             let conversation = opts.conversation_id.to_owned();
             let at = finished_at.clone();
             tokio::task::spawn_blocking(move || {
-                ConversationStore::new(&home)
+                let store = ConversationStore::new(&home);
+                let committed = store
                     .append_message_idempotent(&conversation, &agent_turn_msg, &at, None)
-                    .is_ok()
+                    .is_ok();
+                if committed && let Some(parent) = bus_parent {
+                    crate::quiet_feed::publish_bus_summary(&store, &parent, &agent_turn_msg, &at);
+                }
+                committed
             })
             .await
             .unwrap_or(false)
