@@ -1383,3 +1383,254 @@ fn thread_handoff_refuses_invalid_parent_before_stopping() {
         b"Original report"
     );
 }
+
+impl Fixture {
+    fn retry_turn(&self) -> LiveDispatch<'_> {
+        LiveDispatch {
+            scope: &self.scope,
+            workspace: self.workspace.path(),
+            conversation_id: &self.parent,
+            anchors: &[],
+            holds_lease: true,
+        }
+    }
+    fn revise(&self, op: &str, role: &str) -> Value {
+        MatterService::new(self.home.path()).matter_post(&self.scope,&json!({"operationId":op,"matterId":self.matter,"kind":"revision_request","body":"Check the remaining issue."}),role).unwrap()
+    }
+    fn publish_diff(&self, version: i64, files: u64) {
+        let written = MatterFiles::new(self.home.path())
+            .write_run_diff(
+                &self.matter,
+                &self.run,
+                &json!({"diffStatus":"ready","filesChanged":files,"insertions":files}).to_string(),
+            )
+            .unwrap();
+        self.service
+            .register(
+                &self.scope,
+                &self.matter,
+                "diff",
+                &self.run,
+                version,
+                &written,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn idle_mixed_retries_escalate_once_and_owner_answer_resets() {
+    let f = Fixture::new();
+    f.publish_diff(1, 0);
+    assert_eq!(f.revise("revision-1", "parent_bot")["ok"], true);
+    let next = f.handoff();
+    assert!(next["runId"].is_string());
+    assert_eq!(f.revise("revision-2", "parent_bot")["ok"], true);
+    let count = || f.supervisor().workspace_matter_plans(&f.scope).len();
+    let before = count();
+    f.service
+        .store
+        .write(&f.scope, |tx| -> Result<()> {
+            let doc = tx.get(&f.matter)?;
+            for status in ["result_ready", "other"] {
+                let op = Operation {
+                    scope: &f.scope,
+                    id: status,
+                    actor: Actor::Host,
+                    memory_refs: &[],
+                };
+                let activity = op.record(tx, &doc, "status_changed", "", json!({}))?;
+                tx.enqueue(
+                    &f.matter,
+                    &activity.activity_id,
+                    "wake_matter_thread",
+                    &json!({"status":status,"resultRevision":"candidate"}),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let due = || {
+        f.service
+            .due_candidate_review_matter_ids(&f.scope, i64::MAX)
+            .unwrap()
+    };
+    assert_eq!(due(), vec![f.matter.clone()]);
+    let handoff = || {
+        f.service.handoff_supervised(f.supervisor(),&f.retry_turn(),&json!({"operationId":"handoff-4","matterId":f.matter,"brief":"Continue reviewing."})).unwrap()
+    };
+    let receipt = handoff();
+    assert_eq!(receipt["circuitBreakerTripped"], true);
+    assert_eq!(receipt["autoEscalatedToOwner"], true);
+    assert_eq!(receipt["autonomousStreak"], 3);
+    assert_eq!(receipt["noProgressStreak"], 3);
+    assert_eq!(handoff()["deduped"], true);
+    assert_eq!(
+        f.revise("blocked-revision", "parent_bot")["eventId"],
+        receipt["eventId"]
+    );
+    assert_eq!(count(), before);
+    assert!(due().is_empty());
+    assert!(
+        f.service
+            .outbox(&f.scope)
+            .unwrap()
+            .iter()
+            .any(|item| item.payload["status"] == "other")
+    );
+    let doc = f.document();
+    assert_eq!(doc["activeRunId"], next["runId"]);
+    assert_eq!(doc["needsYou"], true);
+    assert_eq!(doc["status"], "waiting");
+    assert_eq!(
+        doc["needsYouDecision"]["options"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(f.open().len(), 1);
+    assert_eq!(f.open()[0]["kind"], "needs_you");
+    f.assert_lifecycle("waiting_input", json!("owner"));
+    f.service
+        .answer_decision(
+            &f.scope,
+            "owner-answer",
+            &f.matter,
+            None,
+            Answer {
+                request_id: doc["needsYouDecision"]["requestId"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                decision_revision: Some(1),
+                option_id: Some("continue".into()),
+                text: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(f.document()["needsYou"], false);
+    assert!(f.revise("after-answer", "parent_bot")["circuitBreakerTripped"].is_null());
+    assert_eq!(handoff()["deduped"], true);
+}
+
+#[test]
+fn repeated_diff_is_idle_but_owner_revision_is_never_blocked() {
+    let f = Fixture::new();
+    for i in 1..=4 {
+        f.publish_diff(i, 1);
+        let receipt = f.revise(&format!("revision-{i}"), "parent_bot");
+        assert_eq!(receipt["circuitBreakerTripped"] == true, i == 4);
+    }
+    assert!(f.revise("owner-revision", "owner")["circuitBreakerTripped"].is_null());
+    assert_eq!(f.document()["needsYou"], false);
+    assert!(f.open().is_empty());
+    assert!(f.revise("new-revision", "parent_bot")["circuitBreakerTripped"].is_null());
+}
+
+#[test]
+fn six_changing_diffs_hit_absolute_limit_without_counting_replays() {
+    let f = Fixture::new();
+    for i in 1..=6 {
+        let op = format!("revision-{i}");
+        let receipt = f.revise(&op, "parent_bot");
+        assert!(receipt["circuitBreakerTripped"].is_null());
+        assert_eq!(f.revise(&op, "parent_bot")["deduped"], true);
+        f.publish_diff(i, i as u64);
+    }
+    let receipt = f.revise("seventh", "parent_bot");
+    assert_eq!(receipt["autonomousStreak"], 6);
+    assert_eq!(receipt["noProgressStreak"], 0);
+    assert_eq!(receipt["circuitBreakerTripped"], true);
+    assert_eq!(f.revise("seventh", "parent_bot")["deduped"], true);
+    assert_eq!(f.open().len(), 1);
+}
+
+#[test]
+fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
+    use peer_protocol::LocalAccessLevel::*;
+    for level in [RestrictedLocal, AskBeforeLocal, SessionLocal, FullLocal] {
+        let f = Fixture::new();
+        for args in [
+            vec!["init", "-q"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "base",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(f.workspace.path())
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let turn = f.retry_turn();
+        let opened=f.service.dispatch_supervised(f.supervisor(),&turn,&json!({"operationId":"research","title":"Inspect","goal":"Read the project","doneMeans":"Report","specBody":"Review the code.","isolation":"read_only"})).unwrap();
+        let old = opened["runId"].as_str().unwrap();
+        let policy = crate::verifier::delegated_access(f.home.path(), &f.scope).unwrap();
+        peer_store::PolicyStore::new(f.home.path())
+            .update_existing(&f.scope, policy.snapshot().unwrap().1, level, &now())
+            .unwrap();
+        let args = json!({"operationId":"write-upgrade","matterId":opened["matterId"],"brief":"Apply the edit.","upgradeToWrite":{"targetRepo":"."}});
+        let call = |args: &Value| f.service.handoff_supervised(f.supervisor(), &turn, args);
+        let mut invalid = args.clone();
+        invalid["narrow"] = json!({});
+        assert!(matches!(
+            call(&invalid),
+            Err(MatterError::Rejected("invalid_upgrade"))
+        ));
+        invalid = args.clone();
+        invalid["upgradeToWrite"]["grantOrigin"] = json!("forged");
+        assert!(matches!(
+            call(&invalid),
+            Err(MatterError::Rejected("invalid_upgrade"))
+        ));
+        if matches!(level, RestrictedLocal | AskBeforeLocal) {
+            assert!(matches!(
+                call(&args),
+                Err(MatterError::Rejected("independent_approval_required"))
+            ));
+            assert_ne!(f.plan(old)["status"], "cancelled");
+            continue;
+        }
+        let result = call(&args).unwrap();
+        let new = result["runId"].as_str().unwrap();
+        let contract = f
+            .service
+            .store
+            .read(&f.scope, |r| r.unwrap().execution_contract(new))
+            .unwrap()
+            .unwrap();
+        assert_eq!(contract["execution_mode"], "write");
+        assert_eq!(contract["read_only"], false);
+        assert_eq!(contract["isolation"], "worktree");
+        assert!(
+            contract["grant_origin"]
+                .as_str()
+                .unwrap()
+                .starts_with("upgrade:")
+        );
+        let plan = f.plan(new);
+        let path = Path::new(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
+        assert_ne!(
+            path.canonicalize().unwrap(),
+            f.workspace.path().canonicalize().unwrap()
+        );
+        assert!(path.join(".git").is_file());
+        let replay = call(&args).unwrap();
+        assert_eq!(replay["deduped"], true);
+        assert_eq!(replay["runId"], new);
+        let mut again = args.clone();
+        again["operationId"] = json!("again");
+        assert!(matches!(
+            call(&again),
+            Err(MatterError::Rejected("invalid_upgrade"))
+        ));
+    }
+}

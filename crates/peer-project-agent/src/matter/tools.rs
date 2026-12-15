@@ -192,7 +192,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_handoff_run",
             "After the previous process tree has stopped, start the next Run and publish a pointer pack for spec.md, report.md, diff.json and run-brief.md.",
-            json!({"matterId":text,"operationId":text,"brief":text,"narrow":{"type":"object","additionalProperties":false,"properties":{"force_read_only":{"type":"boolean"},"drop_capabilities":{"type":"array","items":text}},"required":["force_read_only","drop_capabilities"]},"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
+            json!({"matterId":text,"operationId":text,"brief":text,"upgradeToWrite":{"type":"object","additionalProperties":false,"description":"Upgrade a read-only research Run into an isolated Git worktree write Run with FullLocal or SessionLocal authorization. Mutually exclusive with narrow.","properties":{"targetRepo":text,"baseRef":text}},"narrow":{"type":"object","additionalProperties":false,"properties":{"force_read_only":{"type":"boolean"},"drop_capabilities":{"type":"array","items":text}},"required":["force_read_only","drop_capabilities"]},"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
             &["matterId", "operationId", "brief"],
         ),
         (
@@ -421,14 +421,19 @@ impl MatterService {
             }
             "local.matter.handoff_run" => self.handoff_supervised(supervisor, &turn, args)?,
             "local.matter.matter_post" => {
+                if args.get("authorRole").is_some() {
+                    return Err(invalid());
+                }
                 let value = self.matter_post(&state.workspace_id, args, "parent_bot")?;
-                if let Some(session) = self.deliver_run_message(
-                    supervisor,
-                    &state.workspace_id,
-                    value["matterId"].as_str().ok_or_else(invalid)?,
-                    value["eventId"].as_str().ok_or_else(invalid)?,
-                    state.holds_lease,
-                )? {
+                if value["circuitBreakerTripped"] != true
+                    && let Some(session) = self.deliver_run_message(
+                        supervisor,
+                        &state.workspace_id,
+                        value["matterId"].as_str().ok_or_else(invalid)?,
+                        value["eventId"].as_str().ok_or_else(invalid)?,
+                        state.holds_lease,
+                    )?
+                {
                     state.messaged_session_ids.push(session);
                 }
                 value
