@@ -52,7 +52,7 @@ function renderHeader(status: string, startedAt?: string, endedAt?: string) {
 test('header duration displays live or settled time with a localized start timestamp', (t) => {
   t.mock.method(Date, 'now', () => Date.parse('2026-11-26T01:07:12Z'));
   const running = renderHeader('running', start);
-  assert.match(running, /<span class="bot-task-duration" title="发起：[\s\S]+开始处理：[\s\S]+">1:05:12<\/span>/);
+  assert.match(running, /<span class="bot-task-duration" title="累计用时（含等待时间）\n发起：[^\n]+\n开始处理：[^\n]+\n排队等待：2 分 0 秒">1:05:12<\/span>/);
   assert.match(renderHeader('accepted', start, '2026-11-26T01:07:12Z'), /bot-task-duration[^>]*>1 小时 05 分<\/span>/);
   assert.equal(renderHeader('queued', start), '');
   assert.equal(renderHeader('running'), '');
