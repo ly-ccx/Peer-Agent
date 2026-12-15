@@ -27,7 +27,8 @@ interface MotionWatcher {
   readonly cancelled: () => boolean;
 }
 
-function mountBotWorkPanel(initialWidth: number, initialProps: { readonly widePreference?: boolean } = {}) {
+function mountBotWorkPanel(initialWidth: number, initialProps: { readonly widePreference?: boolean } = {}, list: unknown = null) {
+  const calls: string[] = [];
   let width = initialWidth;
   let observerCallback: (() => void) | null = null;
   let activeProps = { ...initialProps };
@@ -138,11 +139,14 @@ function mountBotWorkPanel(initialWidth: number, initialProps: { readonly widePr
       if (id === '../state/useBotSwitchView') return { useBotSwitchSlot: () => null };
       if (id === '../matter/MatterWorkList') return { MatterWorkList: () => null, WorkHistory: () => null };
       if (id === '../matter/collaboration') return { matterQuickCancelRequest: () => ({}) };
-      if (id === '../matter/MatterLedgerControls') return { MatterLedgerControls: () => null };
-      if (id === '../matter/matterState') return { useMatterList: () => ({ value: null, loading: false, error: null, reload: async () => {}, loadMore: async () => {} }) };
+      if (id === '../matter/MatterLedgerControls') return { MatterLedgerControls: 'ledger-controls' };
+      if (id === '../matter/matterState') return { useMatterList: () => ({ value: list, loading: false, error: null, reload: async () => {}, loadMore: async () => {} }) };
       if (id === './ArchivedWorkActions') return { ArchivedWorkActions: () => null, ClassicWorkHistory: () => null };
-      if (id === '../../ui/resources/useResourceState') return { useResourceRead: () => ({ value: null, error: null, reload: async () => {}, snapshot: () => ({ loaded: false }) }) };
-      if (id === '../../clientApi') return { clientApi: {} };
+      if (id === '../../ui/resources/useResourceState') return { useResourceRead: (_key: string, read: () => Promise<unknown>, enabled: boolean) => {
+        if (enabled) void read();
+        return { value: enabled ? { matter: {} } : null, snapshot: () => ({ loaded: false }) };
+      } };
+      if (id === '../../clientApi') return { clientApi: { projectMatter: async ({ method }: { method: string }) => { calls.push(method); return { ok: true }; } } };
       if (id === '../../app/state/desktopShortcuts') return { useDesktopShortcuts: () => ({ bindings: { toggleDrawer: { accelerator: 'P' } } }), displayShortcut: (value: string) => value };
       if (id === '../../ui/icons') return icons;
       if (id === '../../chat/state/compositionGuard') return { isImeKey: () => false };
@@ -265,6 +269,7 @@ function mountBotWorkPanel(initialWidth: number, initialProps: { readonly widePr
   };
 
   return {
+    calls,
     get nodes() {
       return findNodes();
     },
@@ -390,4 +395,18 @@ test('bot-work-panel.css snaps stale wide panels below 740px and disables transi
   assert.equal((narrowWideRule as Map<string, string>).get('transition'), 'none');
   assert.ok(snapRule, 'Missing .bot-work-panel[data-layout-snap="true"] rule');
   assert.equal((snapRule as Map<string, string>).get('transition'), 'none');
+});
+
+test('waiting matters stay in the overview list without a second read or a pinned ledger', () => {
+  const matter = { matterId: 'm57', number: 57, title: '复核', revision: 1, status: 'waiting',
+    lifecycleState: 'waiting_input', waitingOn: 'parent_bot', needsYou: false, lastEffectiveChangeAt: '2026-12-12T00:31:00Z' };
+  const panel = mountBotWorkPanel(1200, { widePreference: true }, {
+    active: [matter], activeCount: 1, needsYou: [], delivered: [], cancelled: [],
+  });
+  const nodes = elements(panel.nodes.aside);
+  assert.equal(panel.nodes.aside.props.hidden, false);
+  assert.ok(nodes.some(node => Array.isArray(node.props.matters) && node.props.matters[0]?.matterNumber === 57));
+  assert.ok(!nodes.some(node => node.type === 'ledger-controls' || node.props.className === 'matter-thin-ledger'
+    || node.props.className === 'matter-thin-status' || node.props.children === '等待外部确认'));
+  assert.ok(!panel.calls.includes('get'));
 });

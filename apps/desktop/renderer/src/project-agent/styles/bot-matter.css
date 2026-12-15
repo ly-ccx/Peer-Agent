@@ -487,7 +487,7 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 .matter-ledger-cover code { margin-inline-end: 4px; color: var(--graphite-soft); font: 500 12px var(--font-mono); }
 .matter-ledger-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; color: var(--graphite-soft); font-size: 12px; }
 .matter-ledger-review-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; flex-shrink: 0; }
-.matter-meta-sep { color: color-mix(in srgb, var(--graphite-soft) 55%, transparent); }
+.matter-meta-sep { color: var(--graphite-soft); }
 .matter-origin-link {
   display: inline-flex;
   align-items: center;

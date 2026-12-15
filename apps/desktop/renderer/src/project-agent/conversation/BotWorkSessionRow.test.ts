@@ -538,7 +538,7 @@ test('bot-work-panel.css aligns row title engine icon and truncated title text o
   assert.equal(rowTitle.decls.get('display'), 'flex');
   assert.equal(rowTitle.decls.get('align-items'), 'center');
   assert.equal(rowTitle.decls.get('gap'), '5px');
-  assert.equal(rowTitle.decls.get('flex'), '1');
+  assert.equal(rowTitle.decls.get('flex'), '1 1 auto');
   assert.equal(rowTitle.decls.get('min-width'), '0');
   assert.equal(rowTitle.decls.get('flex-direction'), undefined, '.bot-work-panel-row-title must stay a horizontal flex row');
   assert.equal(rowTitle.decls.get('overflow'), undefined, 'overflow must live on .bot-work-panel-row-title-text');
@@ -665,6 +665,21 @@ test('BotWorkSessionRow renders engine badge and title-text as direct flex sibli
 
     if (item.row.status === 'attention') {
       assert.match(html, /class="bot-work-panel-pending"/, `${item.label} should retain attention status pill`);
+    }
+  }
+});
+
+test('waiting rows show only the specific hint and keep the full context accessible', () => {
+  for (const [waitingOn, hint] of [['parent_bot', '等待主 Bot 回复'], ['external', '等待外部引擎']] as const) {
+    const row = makeMatterRow({ number: 57, status: 'waiting', lifecycleState: 'waiting_input', needsYou: false, waitingOn });
+    for (const onQuickCancel of [undefined, async () => true]) {
+      const { nodes } = mountRow({ row, onQuickCancel }).render();
+      const status = nodes.find(node => node.props.className === 'bot-work-matter-status');
+      assert.equal(textOf(status), hint);
+      const button = nodes.find(node => node.props['aria-label']?.startsWith('#57'));
+      for (const label of [button?.props.title, button?.props['aria-label']]) {
+        assert.ok(label?.includes(row.title) && label.includes('等待输入') && label.includes(hint));
+      }
     }
   }
 });

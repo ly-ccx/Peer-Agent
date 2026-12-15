@@ -52,7 +52,7 @@ function stub(id: string): unknown | undefined {
   }
   if (id.endsWith('/DirectToolApprovalCards')) return { DirectToolApprovalCards: () => null };
   if (id.endsWith('/BotRecoveryControl')) return { BotInputDeliveryControl: () => null };
-  if (id.endsWith('/MatterLedgerControls')) return { MatterLedgerControls: () => React.createElement('div', { 'data-controls': 'true' }) };
+  if (id.endsWith('/useRuntimeDirectory')) return { useRuntimeDirectory: () => ({ entries: [] }) };
   if (id.endsWith('/MatterObjects')) return { MatterObjects: () => React.createElement('div', { 'data-objects': 'true' }) };
   if (id.endsWith('/useCompositionGuard')) return { useCompositionGuard: () => ({ active: () => false, start() {}, end() {}, keyUp() {}, keyDown: () => false }) };
   return undefined;
@@ -214,6 +214,7 @@ test('MatterDetailView embeds run link in stalled callout and omits duplicate Mi
           role: 'worker',
           state: 'settled',
           hostStatus: 'failed',
+          runtimeIdentity: { runRuntimeKind: 'peer', runtimeInstanceId: 'peer' },
           failureCode: 'matter_delivery_persist_failed',
           deliveryReasonCode: 'matter_delivery_report_rejected',
           git: { repo: 'Peer-Agent', baseBranch: 'main', baseSha: '447ce088', taskBranch: 'work/4', isolation: 'worktree' },
@@ -229,6 +230,11 @@ test('MatterDetailView embeds run link in stalled callout and omits duplicate Mi
       loadRuns: async () => {},
     },
   }));
+  const fold = html.match(/<details class="[^"]*matter-ledger-links"[^>]*>[\s\S]*?<\/details>/)?.[0];
+  assert.ok(fold);
+  for (const text of ['执行信息与外链', 'matter-thin-ledger', '执行引擎', 'Peer Core', 'work/4', '管理外链', '第 1 次尝试', '交接引擎…', '结案…']) {
+    assert.ok(fold.includes(text), text);
+  }
   assert.match(html, /matter-callout-card is-stalled/);
   assert.match(html, /等待主 Bot 回复/);
   assert.equal(html.match(/matter_delivery_report_rejected/g)?.length, 1);
