@@ -2141,7 +2141,11 @@ impl SessionSupervisor {
         self.projected_delegated_summaries()
             .iter()
             .filter(|summary| summary.workspace_id == workspace_id && summary.matter_id.is_some())
-            .filter_map(|summary| self.read_plan(&summary.plan_id).ok())
+            .filter_map(|summary| {
+                self.read_projection_plan(&summary.plan_id)
+                    .ok()
+                    .map(|p| (*p).clone())
+            })
             .filter(|plan| {
                 plan["delegationOrigin"]["workspaceId"] == workspace_id
                     && plan["delegationOrigin"]["matterId"].is_string()

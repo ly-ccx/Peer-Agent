@@ -153,7 +153,7 @@ impl MatterService {
         if versions.brief_revision.is_none() || !(1..=16).contains(&request.criteria.len()) {
             return Err(invalid());
         }
-        self.reconcile_activity(op.scope, id)?;
+        self.reconcile_activity(supervisor, op.scope, id)?;
         let _transition = supervisor.transition_lock_for_matter()?;
         self.mutate(op, &json!(["review", id, versions.revision, versions.brief_revision, request]), |tx| {
             let mut doc = checked(tx, id, versions)?;

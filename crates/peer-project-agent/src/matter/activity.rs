@@ -12,45 +12,77 @@ type CoordinationLogReader =
     fn(&Path, &CoordinationLogQuery) -> std::result::Result<CoordinationLogPage, ProjectError>;
 
 impl MatterService {
-    pub(super) fn reconcile_active_activity(&self, scope: &str) -> Result<()> {
-        let mut after_number = 0;
-        loop {
-            let rows = self.read(scope, |read| {
-                read.map(|reader| reader.activity_targets(after_number, BATCH as u32))
-                    .transpose()
-                    .map(|rows| rows.unwrap_or_default())
-                    .map_err(Into::into)
-            })?;
-            if rows.is_empty() {
-                return Ok(());
+    pub(super) fn reconcile_active_activity(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        scope: &str,
+        targets: Option<&HashSet<String>>,
+    ) -> Result<()> {
+        let sources = self.read(scope, |read| {
+            let Some(read) = read else {
+                return Ok(Vec::new());
+            };
+            if let Some(ids) = targets {
+                let mut rows = Vec::new();
+                for id in ids {
+                    rows.extend(read.activity_sources(Some(id))?);
+                }
+                Ok(rows)
+            } else {
+                Ok(read.activity_sources(None)?)
             }
-            for (id, number) in rows {
-                self.reconcile_activity(scope, &id)?;
-                after_number = number;
-            }
-        }
-    }
-
-    pub(super) fn reconcile_activity(&self, scope: &str, id: &str) -> Result<()> {
-        let (doc, thread_mark, coordination_mark, has_runs) = self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let doc = read.get(id)?;
-            Ok((
-                doc,
-                read.activity_watermark(id, THREAD)?,
-                read.activity_watermark(id, COORDINATION)?,
-                !read.runs(id, 0, 1, false)?.is_empty(),
-            ))
         })?;
-        if !protected_history(&doc) {
+        let ids: HashSet<_> = sources
+            .iter()
+            .filter(|row| row.3)
+            .map(|row| row.0.as_str())
+            .collect();
+        let mut snapshot = if ids.is_empty() {
+            Default::default()
+        } else {
+            crate::coordination_log::activity_snapshot(&self.home, supervisor, scope, &ids)
+                .unwrap_or_default()
+        };
+        if sources.is_empty() {
             return Ok(());
         }
+        // Negative lookup only. Existing threads still pass the canonical
+        // metadata ownership and committed-history checks below.
+        let index = ConversationStore::new(&self.home)
+            .read_index_snapshot()
+            .ok();
+        for (id, thread_mark, coordination_mark, _) in sources {
+            if index.as_ref().is_some_and(|i| i.metadata(&id).is_none())
+                && snapshot
+                    .get(&id)
+                    .is_none_or(|items| items.len() <= coordination_mark as usize)
+            {
+                continue;
+            }
+            let coordination = snapshot.remove(&id).unwrap_or_default();
+            self.admit_sources(scope, &id, thread_mark, coordination_mark, coordination)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reconcile_activity(
+        &self,
+        supervisor: &crate::SessionSupervisor,
+        scope: &str,
+        id: &str,
+    ) -> Result<()> {
+        self.reconcile_active_activity(supervisor, scope, Some(&HashSet::from([id.to_owned()])))
+    }
+
+    fn admit_sources(
+        &self,
+        scope: &str,
+        id: &str,
+        thread_mark: u64,
+        coordination_mark: u64,
+        coordination: Vec<CoordinationExchangeItem>,
+    ) -> Result<()> {
         let threads = self.thread_activity(scope, id, thread_mark)?;
-        let coordination = if has_runs {
-            self.coordination_activity(scope, id, crate::coordination_log)?
-        } else {
-            Vec::new()
-        };
         if threads.is_empty() && coordination.len() <= coordination_mark as usize {
             return Ok(());
         }

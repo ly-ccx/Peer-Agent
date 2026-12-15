@@ -1112,7 +1112,7 @@ impl ProjectHostRuntime {
                 .unwrap_or_else(|| self.peer.shutdown_child_token());
             if self.ensure_workspace_ready(&ws_id, &cancel).await {
                 changed_ws.push(ws_id.clone());
-                self.host.settle_worker_matter(&ws_id);
+                self.host.settle_worker_matter_async(&ws_id, &cancel).await;
                 self.dispatch_candidate_reviews(&ws_id);
                 if self.has_pending_wake(&ws_id) {
                     self.wake_workspace(&ws_id);
@@ -1245,7 +1245,7 @@ impl ProjectHostRuntime {
                 }
             } else if self.ensure_workspace_ready(&ws_id, &cancel).await {
                 self.emit_changed(vec![ws_id.clone()]);
-                self.host.settle_worker_matter(&ws_id);
+                self.host.settle_worker_matter_async(&ws_id, &cancel).await;
                 self.dispatch_candidate_reviews(&ws_id);
                 if self.has_pending_wake(&ws_id) {
                     self.wake_workspace_from_heartbeat(&ws_id);
@@ -1535,10 +1535,18 @@ impl ProjectHostRuntime {
         }
         // A wake queued while the current turn was running can outlive its failure.
         if let Some(parent) = conv_id.as_deref()
-            && self
-                .host
-                .settle_held_coordination(workspace_id, parent)
+            && {
+                let host = self.host.clone();
+                let ws = workspace_id.to_owned();
+                let parent = parent.to_owned();
+                let cancel = loop_cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    !cancel.is_cancelled()
+                        && host.settle_held_coordination(&ws, &parent).unwrap_or(false)
+                })
+                .await
                 .unwrap_or(false)
+            }
         {
             self.emit_changed(vec![workspace_id.to_owned()]);
         }
@@ -1553,7 +1561,9 @@ impl ProjectHostRuntime {
         // recovered reply can produce its card even with no model available.
         // Candidate review wakes are dispatched off `workspace_lock` once this
         // locked foreground tick returns.
-        self.host.settle_worker_matter(workspace_id);
+        self.host
+            .settle_worker_matter_async(workspace_id, loop_cancel)
+            .await;
         if !self.host.has_pending_foreground_work(workspace_id)
             && !self
                 .host
@@ -2052,9 +2062,15 @@ impl ProjectHostRuntime {
                         Ok(Err(err)) => err.code(),
                         Ok(Ok(_)) => unreachable!(),
                     };
-                    let _ =
-                        self.host
-                            .record_candidate_review_failure(&workspace_id, &matter_id, code);
+                    let _ = self
+                        .host
+                        .record_candidate_review_failure(
+                            &workspace_id,
+                            &matter_id,
+                            code,
+                            &review_cancel,
+                        )
+                        .await;
                     stderr_line(format_args!(
                         "candidate review model prep failed for {workspace_id}/{matter_id}: {code}"
                     ));
@@ -2157,7 +2173,7 @@ impl ProjectHostRuntime {
                 ))
                 .await;
                 if joined.is_ok() && !cancel.is_cancelled() {
-                    rt.host.settle_worker_matter(&ws);
+                    rt.host.settle_worker_matter_async(&ws, &cancel).await;
                     rt.dispatch_candidate_reviews(&ws);
                 }
                 if let Err(error) = joined {
@@ -2172,7 +2188,7 @@ impl ProjectHostRuntime {
                                 .as_deref()
                                 .is_some_and(|l| rt.host.holds_lease_generation(&ws, l)),
                         ) {
-                            Ok(true) => rt.host.settle_worker_matter(&ws),
+                            Ok(true) => rt.host.settle_worker_matter_async(&ws, &cancel).await,
                             Ok(false) => {}
                             Err(err) => {
                                 stderr_line(format_args!("worker settlement {sid}: {}", err.code))

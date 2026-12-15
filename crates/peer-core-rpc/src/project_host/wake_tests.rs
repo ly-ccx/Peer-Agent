@@ -2763,7 +2763,13 @@ async fn outbox_failure_after_terminal_turn_publishes_without_activity() {
 
     assert_eq!(
         rt.host
-            .record_candidate_review_failure(ws, &id, "model_transport_failed")
+            .record_candidate_review_failure(
+                ws,
+                &id,
+                "model_transport_failed",
+                &super::CancellationToken::new()
+            )
+            .await
             .unwrap(),
         1
     );

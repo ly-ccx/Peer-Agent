@@ -319,14 +319,24 @@ impl MatterService {
         scope: &str,
         changes: &mut Vec<Value>,
     ) -> Result<bool> {
+        // Only delivered Matters can recover an acceptance. This is a
+        // prefilter; the recovery path still rechecks the live document.
+        let delivered = self.read(scope, |read| {
+            Ok(read
+                .map(|r| r.delivered_ids())
+                .transpose()?
+                .unwrap_or_default())
+        })?;
         let mut recovered_acceptance = false;
         for plan in supervisor.workspace_matter_plans(scope) {
             let origin = &plan["delegationOrigin"];
             let Some(id) = origin["matterId"].as_str() else {
                 continue;
             };
-            recovered_acceptance |=
-                self.recover_candidate_acceptance(supervisor, scope, id, &plan)?;
+            if delivered.contains(id) {
+                recovered_acceptance |=
+                    self.recover_candidate_acceptance(supervisor, scope, id, &plan)?;
+            }
             if !matches!(
                 supervisor.summarize(&plan).status.as_str(),
                 "result_ready" | "accepted"
@@ -692,7 +702,9 @@ mod tests {
                 })
                 .unwrap();
         }
-        service.reconcile_activity(scope, id).unwrap();
+        service
+            .reconcile_activity(host.supervisor(), scope, id)
+            .unwrap();
         let feed = crate::quiet_feed::project_quiet_feed(
             crate::quiet_feed::QuietFeedProjector {
                 data_home: home.path(),
