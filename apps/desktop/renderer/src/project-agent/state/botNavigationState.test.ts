@@ -7,6 +7,7 @@ import {
   canGoBack,
   canGoForward,
   currentNavigationView,
+  dismissWorkMatter,
   historyTotalOf,
   initialNavigationState,
   isSessionInCurrentList,
@@ -187,4 +188,24 @@ test('the current task summary preserves separate verification and awaiting-repo
   assert.equal(summarizeActiveSessions([sessions[0]], i18n).leadSpinning, true);
   assert.deepEqual(summarizeActiveSessions([sessions[0], sessions[3]], createI18n('en-US')).segments,
     ['Verifying 1', 'Awaiting report 1']);
+});
+
+test('work matter breadcrumb, repeat selection and history share one chat route', () => {
+  const chat = initialNavigationState('bot');
+  const select = (number: number) => ({
+    kind: 'workMatter' as const, workspaceId: 'bot', matter: { matterId: String(number), number, title: 'Task' },
+  });
+  let state = chat;
+  for (const id of [58, 58, 59, 58]) {
+    const target = select(id);
+    state = navigateTo(state, target);
+    state = navigateTo(state, target);
+    assert.equal(state.stack.length, 2);
+    assert.deepEqual(currentNavigationView(navigateForward(navigateBack(state))), target);
+    state = dismissWorkMatter(state);
+    assert.deepEqual(currentNavigationView(state), currentNavigationView(chat));
+  }
+  const pair = navigateTo(navigateTo(state, select(58)), select(59));
+  assert.deepEqual(currentNavigationView(navigateBack(pair)), select(58));
+  assert.deepEqual(currentNavigationView(dismissWorkMatter(pair)), currentNavigationView(chat));
 });

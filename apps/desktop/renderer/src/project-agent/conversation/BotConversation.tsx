@@ -158,7 +158,7 @@ function BotConversationContent({
   readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
   readonly onOpenPage?: (pageId: string) => void;
   readonly onOpenAutomations: (trigger: HTMLButtonElement, automationId?: string) => void;
-  readonly wideWorkPanelPreference?: boolean;
+  readonly wideWorkPanelPreference?: boolean | 'docked';
   readonly onWideWorkPanelPreference?: (open: boolean) => void;
   readonly onDismissWorkFocus?: () => void;
   readonly onOpenProviders?: () => void;
@@ -569,6 +569,7 @@ function BotConversationContent({
             });
           } : undefined}
           onOpenDetails={onInspect ? (replyId) => {
+            if (!replyId.trim() || !replyDetailsRow(replyId, conversation.rows, conversation.messages)) return;
             if (expandedReplyId && (expandedReplyId === replyId || relatedReply && replyRowContains(relatedReply, replyId))) {
               onCloseReplyDetails?.();
               return;
