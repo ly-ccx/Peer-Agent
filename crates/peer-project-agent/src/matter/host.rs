@@ -9,6 +9,8 @@ use peer_store::{
 
 mod delivery_reply;
 mod failure_receipt;
+#[cfg(test)]
+mod idle_tests;
 
 impl MatterError {
     pub(crate) fn project_error(self) -> ProjectError {
@@ -569,23 +571,38 @@ impl MatterService {
         scope: &str,
         main: &str,
     ) -> Result<Vec<Value>> {
+        // One connection per pass, with a fresh transaction, file identity
+        // and erasure checks on each read. Writes keep their own CAS boundary.
+        let mut pass = Self::new(&self.home);
+        pass.store.begin_read_request()?;
+        pass.pump_pass(supervisor, scope, main)
+    }
+
+    fn pump_pass(
+        &self,
+        supervisor: &SessionSupervisor,
+        scope: &str,
+        main: &str,
+    ) -> Result<Vec<Value>> {
         let mut changed = self.resume_handoffs(supervisor, scope)?;
         changed.extend(self.reconcile_runs(supervisor, scope)?);
         let mut runs_changed = self.reclaim_expired_runs(supervisor, scope)? > 0;
-        self.reconcile_active_activity(scope)?;
+        self.reconcile_active_activity(supervisor, scope, None)?;
+        let initial = changed.len();
+        let mut dirty = HashSet::new();
         runs_changed |= self.reconcile_candidate_reviews(supervisor, scope, &mut changed)?;
         let intents = self.outbox(scope)?;
         for intent in &intents {
             match intent.kind.as_str() {
                 "dispatch_run" => {
-                    runs_changed = true;
+                    runs_changed |= intent.state == "pending";
                     if let Some(receipt) = self.reconcile_dispatch(supervisor, scope, intent)? {
+                        runs_changed = true;
                         changed.push(receipt);
                     }
                 }
                 "stop_run" => {
-                    runs_changed = true;
-                    self.stop_runs(supervisor, scope, intent)?;
+                    runs_changed |= self.stop_runs(supervisor, scope, intent)?;
                 }
                 "emit_decision_gate" if intent.state == "pending" => {
                     let at = intent.payload["createdAt"].as_str().ok_or_else(invalid)?;
@@ -642,6 +659,7 @@ impl MatterService {
                     && intent.state == "pending" =>
                 {
                     self.deliver_candidate_review_receipt(supervisor, scope, intent, main)?;
+                    dirty.insert(intent.matter_id.clone());
                 }
                 "memory_delivery_candidate"
                     if intent.state == "pending"
@@ -657,9 +675,23 @@ impl MatterService {
         if runs_changed {
             changed.extend(self.reconcile_runs(supervisor, scope)?);
         }
-        self.reconcile_active_activity(scope)?;
-        changed.extend(self.reconcile_coordination(supervisor, scope)?);
-        self.reconcile_active_activity(scope)?;
+        dirty.extend(
+            changed[initial..]
+                .iter()
+                .filter_map(|v| v["matterId"].as_str().map(str::to_owned)),
+        );
+        if !dirty.is_empty() {
+            self.reconcile_active_activity(supervisor, scope, Some(&dirty))?;
+        }
+        let coordination = self.reconcile_coordination(supervisor, scope)?;
+        if !coordination.is_empty() {
+            let ids = coordination
+                .iter()
+                .filter_map(|v| v["matterId"].as_str().map(str::to_owned))
+                .collect();
+            self.reconcile_active_activity(supervisor, scope, Some(&ids))?;
+            changed.extend(coordination);
+        }
         if self.recover_reported_acceptance(supervisor, scope)? {
             changed.extend(self.reconcile_runs(supervisor, scope)?);
         }
@@ -810,7 +842,7 @@ impl MatterService {
         supervisor: &SessionSupervisor,
         scope: &str,
         intent: &OutboxIntent,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (runs, has_unresolved_dispatch) = self.read(scope, |read| {
             let read = read.ok_or(MatterStoreError::NotFound)?;
             Ok((
@@ -819,9 +851,11 @@ impl MatterService {
             ))
         })?;
         if runs.is_empty() && !has_unresolved_dispatch {
+            // Clearing the stop intent releases the final cancellation fence.
             self.settle(scope, intent)?;
-            return Ok(());
+            return Ok(true);
         }
+        let mut changed = false;
         for run in runs {
             let Some(session) = run["sessionId"].as_str() else {
                 continue;
@@ -829,14 +863,17 @@ impl MatterService {
             if matches!(
                 run["state"].as_str(),
                 Some("queued" | "running" | "waiting" | "blocked")
-            ) && supervisor
-                .control_session(scope, session, "cancel", "Matter cancelled", true)
-                .is_err()
-            {
-                return Ok(());
+            ) {
+                if supervisor
+                    .control_session(scope, session, "cancel", "Matter cancelled", true)
+                    .is_err()
+                {
+                    break;
+                }
+                changed = true;
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn reconcile_runs(&self, supervisor: &SessionSupervisor, scope: &str) -> Result<Vec<Value>> {
@@ -844,8 +881,21 @@ impl MatterService {
 
         let mut changes = Vec::new();
         let mut recent_worker_events = None;
-        let _transition = supervisor.transition_lock_for_matter()?;
-        for mut plan in supervisor.workspace_matter_plans(scope) {
+        // Discover candidates without holding the transition lock. Re-read
+        // each canonical plan under the fence before deriving any writes.
+        let catalog = supervisor.projected_delegated_summaries();
+        for candidate in catalog
+            .iter()
+            .filter(|s| s.workspace_id == scope && s.matter_id.is_some())
+        {
+            let _transition = supervisor.transition_lock_for_matter()?;
+            let Ok(current) = supervisor.read_projection_plan(&candidate.plan_id) else {
+                continue;
+            };
+            if current["delegationOrigin"]["workspaceId"] != scope {
+                continue;
+            }
+            let mut plan = (*current).clone();
             let Some((id, revision)) = super::bound_matter_ref(&plan) else {
                 continue;
             };

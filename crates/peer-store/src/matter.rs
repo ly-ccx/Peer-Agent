@@ -637,6 +637,39 @@ impl MatterRead<'_> {
         )?)
     }
 
+    pub fn delivered_ids(&self) -> MatterStoreResult<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT matter_id FROM matters WHERE scope=?1 AND status='delivered'")?;
+        Ok(stmt
+            .query_map([self.scope], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn activity_sources(
+        &self,
+        target: Option<&str>,
+    ) -> MatterStoreResult<Vec<(String, u64, u64, bool)>> {
+        let predicate = if target.is_some() {
+            "m.matter_id=?2"
+        } else {
+            "?2 IS NULL"
+        };
+        let mut stmt=self.db.prepare(&format!(
+            "SELECT m.matter_id,
+             COALESCE((SELECT MAX(ordinal) FROM matter_activity_admissions WHERE matter_id=m.matter_id AND stream='thread'),0),
+             COALESCE((SELECT MAX(ordinal) FROM matter_activity_admissions WHERE matter_id=m.matter_id AND stream='coordination'),0),
+             EXISTS(SELECT 1 FROM matter_runs r WHERE r.scope=m.scope AND r.matter_id=m.matter_id)
+             FROM matters m WHERE m.scope=?1 AND {predicate}
+             AND m.status!='cancelled' AND m.cancel_settling=0 AND json_extract(m.document,'$.historyWithheld') IS NOT 1
+             ORDER BY m.number"))?;
+        Ok(stmt
+            .query_map(params![self.scope, target], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+
     pub fn activity_targets(
         &self,
         after_number: u64,
@@ -972,10 +1005,10 @@ impl MatterRead<'_> {
             .optional()?)
     }
 
-    pub fn has_unclassified_candidate_review(&self) -> MatterStoreResult<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(
-              SELECT 1 FROM matters m JOIN matter_runs r ON r.matter_id=m.matter_id
+    const REVIEW_SQL: &'static str = "SELECT EXISTS(
+              SELECT 1 FROM matters m JOIN matter_runs r ON r.matter_id=m.matter_id AND r.scope=m.scope
+                AND r.rowid=(SELECT MAX(r2.rowid) FROM matter_runs r2
+                    WHERE r2.scope=m.scope AND r2.matter_id=m.matter_id)
               WHERE m.scope=?1 AND m.status NOT IN ('delivered','cancelled')
                 AND r.session_id=json_extract(m.document,'$.activeRunId')
                 AND r.state='settled' AND json_extract(r.document,'$.hostStatus')='result_ready'
@@ -994,10 +1027,11 @@ impl MatterRead<'_> {
                             json_extract(m.document,'$.candidateReview.phase') IS NOT 'needs_owner_decision')
                         OR (o.state='unknown' AND json_extract(m.document,'$.candidateReview.phase')='awaiting_review'))
                 )
-            )",
-            params![self.scope],
-            |row| row.get(0),
-        )?)
+            )";
+    pub fn has_unclassified_candidate_review(&self) -> MatterStoreResult<bool> {
+        Ok(self
+            .db
+            .query_row(Self::REVIEW_SQL, params![self.scope], |row| row.get(0))?)
     }
 
     pub fn candidate_wake(
@@ -1436,6 +1470,55 @@ mod tests {
         })
     }
 
+    #[test]
+    fn latest_run_review_truth() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(dir.path());
+        create(&store, "m", "op").unwrap();
+        store.write("scope",|tx| -> MatterStoreResult<()> {
+            for sql in [MatterRead::REVIEW_SQL.to_owned(),MatterRead::REVIEW_SQL.replace("MAX(r2.rowid)","r2.rowid").replace("r2.matter_id=m.matter_id)","r2.matter_id=m.matter_id ORDER BY r2.rowid DESC LIMIT 1)")] {
+                let plan=tx.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?.query_map(["scope"],|row|row.get::<_,String>(3))?.collect::<Result<Vec<_>,_>>()?.join("\n");
+                println!("{plan}");
+                assert!(plan.contains("SEARCH r2 USING") && !plan.contains("SCAN r"));
+            }
+            let mut doc=tx.get("m")?;
+            doc["activeRunId"]=json!("s");
+            let check=|doc:&Value,expected:bool| -> MatterStoreResult<()> {
+                tx.db.execute("UPDATE matters SET document=?1",[doc.to_string()])?;
+                assert_eq!(tx.has_unclassified_candidate_review()?,expected,"{doc}");
+                Ok(())
+            };
+            let run=|epoch,host:&str|tx.link_run("m","s",epoch,&json!({"role":"worker","executionMode":"write","state":if host=="running" {"running"} else {"settled"},"hostStatus":host,"briefRevision":1,"resultRevision":epoch}));
+            for epoch in 0..=1 {
+                run(epoch,"result_ready")?;
+                let event=format!("e{epoch}");
+                tx.activity("m",&mut Activity{activity_id:event.clone(),seq:0,kind:"run_settled".into(),actor_kind:"host".into(),body:String::new(),payload:json!({}),operation_id:event.clone(),created_at:"2026-12-01T00:00:00Z".into()})?;
+                tx.enqueue("m",&event,"wake_matter_thread",&json!({"sessionId":"s","followUpEpoch":epoch,"resultRevision":epoch,"wakeRetry":{"exhausted":epoch==1}}))?;
+                check(&doc,false)?;
+                tx.set_intent_state(tx.terminal_wake_id("m",&event)?,"pending","settled")?;
+                check(&doc,true)?;
+            }
+            for state in ["running","failed","verification_failed"] {run(1,state)?;check(&doc,false)?;}
+            run(1,"result_ready")?;
+            doc["candidateReview"]=json!({"candidate":{"resultRevision":0},"phase":"awaiting_review"});
+            check(&doc,true)?;
+            doc["candidateReview"]["candidate"]["resultRevision"]=json!(1);
+            check(&doc,false)?;
+            doc["candidateReview"]["phase"]=json!("reviewing");
+            check(&doc,true)?;
+            doc["candidateReview"]["phase"]=json!("awaiting_review");
+            doc["needsYou"]=json!(true);
+            check(&doc,true)?;
+            doc["candidateReview"]["phase"]=json!("needs_owner_decision");
+            check(&doc,false)?;
+            doc["needsYou"]=json!(false);
+            tx.db.execute("UPDATE matter_outbox SET state='unknown' WHERE activity_id='e1'",[])?;
+            doc["candidateReview"]["phase"]=json!("awaiting_review");
+            check(&doc,true)?;
+            doc["candidateReview"]["phase"]=json!("review_failed");
+            check(&doc,false)
+        }).unwrap();
+    }
     #[test]
     fn exhausted_wake_keeps_legacy_error_and_fences_old_manual_requests() {
         let dir = tempfile::tempdir().unwrap();

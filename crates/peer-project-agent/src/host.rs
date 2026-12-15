@@ -6,6 +6,7 @@
 
 pub(crate) mod conversation_runtime;
 mod delivery;
+mod matter_pump;
 pub use conversation_runtime::ConversationHandoffRequest;
 
 use crate::matter::{ConversationThreadTarget, MatterService};
@@ -412,7 +413,8 @@ pub struct NativeProjectHost {
     digests: DigestQueue,
     interactive_results: InteractiveResultStore,
     inputs_consumed_listener: Mutex<Option<InputsConsumedListener>>,
-    matter_changed_listener: Mutex<Option<MatterChangedListener>>,
+    matter_changed_listener: Arc<Mutex<Option<MatterChangedListener>>>,
+    pump_flights: Mutex<HashMap<String, Arc<matter_pump::Flight>>>,
 }
 
 fn reap_stale_resource_claims(home: &Path, current_host_epoch: &str) -> Result<(), ProjectError> {
@@ -605,7 +607,8 @@ impl NativeProjectHost {
             digests: DigestQueue::new(&home),
             interactive_results: InteractiveResultStore::new(&home),
             inputs_consumed_listener: Mutex::new(None),
-            matter_changed_listener: Mutex::new(None),
+            matter_changed_listener: Default::default(),
+            pump_flights: Default::default(),
             supervisor,
             runner,
             failure_holds: Mutex::new(HashMap::new()),
@@ -1283,7 +1286,8 @@ impl NativeProjectHost {
         }
 
         // Step 2: Run main Bot turn for each pending user input (user input priority).
-        self.pump_matter(workspace_id, &conv_id);
+        self.pump_matter_async(workspace_id, Some(&conv_id), cancel)
+            .await;
 
         let mut pending = consumed.pending_execution;
         // Closing a turn and advancing the execution cursor are separate durable writes.
@@ -1489,7 +1493,8 @@ impl NativeProjectHost {
             };
             self.record_failure_hold(&hold_key, &outcome, parse_iso_ms(&now_iso()).unwrap_or(0));
             self.publish_matter_changes(workspace_id, &outcome.matter_changes);
-            self.pump_matter(workspace_id, &conv_id);
+            self.pump_matter_async(workspace_id, Some(&conv_id), cancel)
+                .await;
             report.delivery_commit_failed |= outcome.delivery_commit_failed;
             report.bot_turns_run += 1;
             let should_mark_executed = !matches!(
@@ -1925,11 +1930,12 @@ impl NativeProjectHost {
         })
     }
 
-    pub fn record_candidate_review_failure(
+    pub async fn record_candidate_review_failure(
         &self,
         workspace_id: &str,
         matter_id: &str,
         reason: &str,
+        cancel: &CancellationToken,
     ) -> Result<usize, ProjectError> {
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         let matter_service = MatterService::new(&self.data_home);
@@ -1952,7 +1958,8 @@ impl NativeProjectHost {
             .filter(BotProfile::is_active)
             .and_then(|profile| profile.agent_conversation_id)
         {
-            self.pump_matter(workspace_id, &parent_id);
+            self.pump_matter_async(workspace_id, Some(&parent_id), cancel)
+                .await;
         }
         Ok(updated)
     }
@@ -2602,7 +2609,8 @@ impl NativeProjectHost {
                 Err(err) => {
                     self.record_matter_failure(workspace_id, &events, now_ms, err.code, None)
                         .map_err(|error| error.project_error())?;
-                    self.pump_matter(workspace_id, &parent_id);
+                    self.pump_matter_async(workspace_id, Some(&parent_id), wake_cancel)
+                        .await;
                     return Err(err);
                 }
             };
@@ -2656,7 +2664,8 @@ impl NativeProjectHost {
                         None,
                     )
                     .map_err(|error| error.project_error())?;
-                    self.pump_matter(workspace_id, &parent_id);
+                    self.pump_matter_async(workspace_id, Some(&parent_id), wake_cancel)
+                        .await;
                 }
                 return Err(error);
             }
@@ -2682,12 +2691,13 @@ impl NativeProjectHost {
             &outcome,
             wake_cancel,
             now_ms,
-        )?;
+        )
+        .await?;
         Ok(Some(outcome))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn settle_matter_thread_wake_outcome(
+    async fn settle_matter_thread_wake_outcome(
         &self,
         matter_service: &MatterService,
         workspace_id: &str,
@@ -2761,7 +2771,8 @@ impl NativeProjectHost {
             )
             .map_err(|error| error.project_error())?;
         }
-        self.pump_matter(workspace_id, parent_id);
+        self.pump_matter_async(workspace_id, Some(parent_id), wake_cancel)
+            .await;
         if should_settle && let TurnEndKind::ReplyCommitted { message_id } = &outcome.end {
             matter_service
                 .publish_delivery_reply(
@@ -3285,7 +3296,8 @@ impl NativeProjectHost {
                 &outcome,
                 &wake_cancel,
                 now_ms,
-            )?;
+            )
+            .await?;
             return Ok(Some(outcome));
         }
         if events.iter().any(|event| event["botWaitId"].is_string()) {
@@ -4258,7 +4270,8 @@ impl NativeProjectHost {
                                 .await?;
                                 let _ = self.obligation_service().suspend_live(workspace_id);
                                 if let Some(ref conv_id) = conv_id_opt {
-                                    self.pump_matter(workspace_id, conv_id);
+                                    self.pump_matter_async(workspace_id, Some(conv_id), cancel)
+                                        .await;
                                     self.reconcile_deliveries(
                                         workspace_id,
                                         conv_id,
@@ -4609,7 +4622,8 @@ impl NativeProjectHost {
         }
 
         if let Some(conversation_id) = &profile.agent_conversation_id {
-            self.pump_matter(workspace_id, conversation_id);
+            self.pump_matter_async(workspace_id, Some(conversation_id), cancel)
+                .await;
             report.settled_deliveries = self
                 .reconcile_deliveries(
                     workspace_id,

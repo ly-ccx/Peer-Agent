@@ -274,27 +274,87 @@ fn notify(job: Job) {
     }
 }
 
-fn maintain(directory: &Path) {
-    if let Some(home) = directory.parent().filter(|home| home.is_dir())
-        && let Err(e) = crate::store_index::maintain(home)
+struct Repair {
+    next: Instant,
+    failure: Option<(u64, &'static str, u64)>,
+}
+
+// Probe source metadata only during a failure streak. Exclude the index and
+// its temporary files so our own failed rebuild cannot reset the cooldown.
+fn source_stamp(root: &Path) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    let mut paths = vec![
+        root.join("conversations/index.jsonl"),
+        root.join("goal-plans/index.jsonl"),
+        root.join("conversations/.usage-ledger-transaction"),
+    ];
+    for dir in ["usage", "usage/outbox", "conversations/.usage-ready"] {
+        paths.extend(
+            fs::read_dir(root.join(dir))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|p| {
+                    matches!(
+                        p.extension().and_then(|s| s.to_str()),
+                        Some("jsonl" | "json")
+                    )
+                }),
+        );
+    }
+    paths.sort();
+    for path in paths {
+        path.hash(&mut hash);
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|m| crate::file_stat_token(&m))
+            .hash(&mut hash);
+    }
+    hash.finish()
+}
+
+fn repair_if_stale(directory: &Path, repair: &mut HashMap<PathBuf, Repair>, now: Instant) {
+    repair_index(directory, repair, now, false);
+}
+
+fn repair_index(
+    directory: &Path,
+    repair: &mut HashMap<PathBuf, Repair>,
+    now: Instant,
+    force: bool,
+) -> bool {
+    let Some(root) = directory.parent().filter(|root| root.is_dir()) else {
+        return false;
+    };
+    let previous = repair.get(root);
+    let failure = previous.and_then(|p| p.failure);
+    let changed = failure.is_some_and(|(stamp, _, _)| source_stamp(root) != stamp);
+    if !changed && previous.is_some_and(|p| now < p.next) && (!force || failure.is_some()) {
+        return false;
+    }
+    let mut state = Repair {
+        next: now + Duration::from_secs(2),
+        failure: None,
+    };
+    let mut warned = false;
+    if (force || failure.is_some() || crate::store_index::needs_refresh(root))
+        && let Err(error) = crate::store_index::maintain(root)
     {
-        let _ = ALERTS.try_send(("store-index".into(), e));
+        let stamp = source_stamp(root);
+        let same = failure.filter(|(old, code, _)| *old == stamp && *code == error.code());
+        let delay = same.map_or(2, |(_, _, last)| (last * 2).min(60));
+        state.next = now + Duration::from_secs(delay);
+        state.failure = Some((stamp, error.code(), delay));
+        if same.is_none() {
+            let _ = ALERTS.try_send(("store-index".into(), error));
+            warned = true;
+        }
         MISSED.store(true, Ordering::Release);
     }
-}
-// A ready database can predate the first snapshot, or miss a projection
-// after a successful fact append. Probe both source stamps without scanning.
-fn repair_if_stale(directory: &Path, repair: &mut HashMap<PathBuf, Instant>, now: Instant) {
-    let Some(root) = directory.parent() else {
-        return;
-    };
-    if !root.is_dir() || repair.get(root).is_some_and(|next| now < *next) {
-        return;
-    }
-    repair.insert(root.to_owned(), now + Duration::from_secs(2));
-    if crate::store_index::needs_refresh(root) {
-        maintain(directory);
-    }
+    repair.insert(root.to_owned(), state);
+    warned
 }
 
 fn consume(rx: mpsc::Receiver<Job>) {
@@ -302,14 +362,14 @@ fn consume(rx: mpsc::Receiver<Job>) {
     let mut published = HashSet::new();
     let mut retries = HashMap::new();
     let mut wal_check = Instant::now();
-    let mut repair = HashMap::<PathBuf, Instant>::new();
+    let mut repair = HashMap::<PathBuf, Repair>::new();
     let mut sweep = Instant::now() + Duration::from_secs(60);
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(job) => {
                 published.insert(job.directory.clone());
                 if roots.insert(job.directory.clone()) {
-                    maintain(&job.directory);
+                    repair_index(&job.directory, &mut repair, Instant::now(), true);
                     scan_home(&job.directory, &mut retries);
                 } else {
                     repair_if_stale(&job.directory, &mut repair, Instant::now());
@@ -354,10 +414,10 @@ fn consume(rx: mpsc::Receiver<Job>) {
         }
         if now >= sweep {
             roots.retain(|root| root.exists());
-            repair.retain(|_, next| *next > now);
+            repair.retain(|path, _| path.is_dir());
             for root in &roots {
                 published.insert(root.clone());
-                maintain(root);
+                repair_index(root, &mut repair, now, true);
             }
             if MISSED.swap(false, Ordering::AcqRel) {
                 for root in &roots {
@@ -812,4 +872,43 @@ fn empty_home_first_snapshot_and_missed_publication_repair_before_sweep() {
         serde_json::from_slice::<Value>(&raw).unwrap()["title"],
         "recovered"
     );
+}
+
+#[test]
+fn broken_source_repairs_back_off_without_losing_facts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("conversations");
+    let usage = tmp.path().join("usage");
+    fs::create_dir_all(&usage).unwrap();
+    let source = usage.join("requests.jsonl");
+    fs::write(&source, b"{\"usageScope\":\"runtime_turn\"}\n").unwrap();
+    let outbox = usage.join("outbox");
+    fs::create_dir_all(&outbox).unwrap();
+    let pending = outbox.join("pending.jsonl");
+    fs::write(&pending, b"{}\n").unwrap();
+    let mut repairs = HashMap::new();
+    let mut now = Instant::now();
+    for delay in [2, 4, 8, 16, 32, 60, 60] {
+        assert_eq!(repair_index(&dir, &mut repairs, now, true), delay == 2);
+        assert_eq!(repairs[tmp.path()].next - now, Duration::from_secs(delay));
+        assert!(!repair_index(
+            &dir,
+            &mut repairs,
+            now + Duration::from_secs(1),
+            true
+        ));
+        assert_eq!(
+            fs::read(&source).unwrap(),
+            b"{\"usageScope\":\"runtime_turn\"}\n"
+        );
+        now += Duration::from_secs(delay);
+    }
+    now -= Duration::from_secs(59);
+    fs::write(&source, b"still broken\n").unwrap();
+    assert!(repair_index(&dir, &mut repairs, now, false));
+    fs::write(&source, b"").unwrap();
+    repair_if_stale(&dir, &mut repairs, now);
+    assert_eq!(fs::read(pending).unwrap(), b"{}\n");
+    assert!(repairs[tmp.path()].failure.is_none());
+    assert!(!crate::store_index::needs_refresh(tmp.path()));
 }
