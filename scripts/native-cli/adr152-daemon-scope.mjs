@@ -81,7 +81,7 @@ async function audit(otherConversations) {
   let socket;
   let stderr = '';
   daemon.stderr.on('data', chunk => { stderr += chunk; });
-  const stopped = once(daemon, 'exit');
+  const stopped = once(daemon, 'close');
   try {
     await Promise.race([once(daemon.stdout, 'data'),
       stopped.then(([code]) => { throw new Error('Daemon exited before ready: ' + code + ' ' + stderr); })]);
