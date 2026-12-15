@@ -19,7 +19,7 @@ pub use claude::{
 };
 mod checkout;
 pub use checkout::WorkerCheckout;
-mod cli_resolve;
+pub(crate) mod cli_resolve;
 mod installer;
 pub use installer::{
     ArchiveOverride, HostTools, InstallProgress, InstallReceipt, ManagedInstallRequest,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::harness::cli_resolve::{resolve_program_in_path, resolve_toolchain_path};
 use crate::input_diagnostic::{
     InputDiagnostic,
     shell::{
@@ -283,25 +284,20 @@ impl PreparedEffect for ShellEffect {
                         crate::sandbox_runtime::SANDBOX_UNAVAILABLE,
                     );
                 }
+                let path = resolve_toolchain_path(&scoped.programs()).await;
+                if let Err(error) = port.check().await.and_then(|()| scoped.check_current()) {
+                    return EffectOutcome::not_dispatched(error.0);
+                }
+                if cancel.is_cancelled() {
+                    return EffectOutcome::not_dispatched("CANCELLED");
+                }
                 let ran = tokio::time::timeout(
                     timeout,
-                    tokio::task::spawn_blocking(move || scoped.run()),
+                    tokio::task::spawn_blocking(move || scoped.run_with_path(&path)),
                 )
                 .await;
                 match ran {
-                    Ok(Ok(Ok((code, stdout, stderr)))) => EffectOutcome {
-                        status: if code == 0 { "success" } else { "failed" },
-                        output: json!({"stdout":stdout,"stderr":stderr,"exitCode":code,"timedOut":false,"cancelled":false}),
-                        error: None,
-                        artifacts: vec![],
-                        ended: true,
-                        materialization: None,
-                        input_diagnostic: None,
-                        not_dispatched: false,
-                    },
-                    Ok(Ok(Err(_))) => {
-                        EffectOutcome::not_dispatched(crate::sandbox_runtime::SANDBOX_UNAVAILABLE)
-                    }
+                    Ok(Ok(result)) => scoped::outcome(result),
                     Ok(Err(_)) => EffectOutcome::failed("execution_outcome_unknown"),
                     Err(_) => EffectOutcome::failed("shell_timeout"),
                 }
@@ -372,6 +368,10 @@ impl ShellEffect {
     ) -> Result<tokio::process::Child, HostError> {
         port.check().await?;
         let mut command = platform_shell(&self.command);
+        command.env(
+            "PATH",
+            resolve_toolchain_path(&["pnpm", "rg", "cargo"]).await,
+        );
         #[cfg(unix)]
         command.process_group(0);
         command

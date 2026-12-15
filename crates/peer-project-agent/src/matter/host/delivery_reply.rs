@@ -439,7 +439,7 @@ mod tests {
                 f.host.conversations().append_message_idempotent(&id,&json!({
                     "id":if case=="fallback"{"reply-wake-fallback-test"}else{"reply-test"},
                     "kind":"agent_reply","role":"assistant","turnId":"prior","createdAt":time,
-                    "content":match case{"quiet"=>"NO_REPLY","empty"=>"",_=>"A reply"},
+                    "content":match case{"quiet"=>"NO_REPLY","empty"=>"","reply"=>"[任务](matter:uuid) **完成**",_=>"A reply"},
                     "meta":{"matterWakeEventIds":[events[0]["eventId"]]}
                 }),time,None).unwrap();
             }
@@ -450,6 +450,9 @@ mod tests {
                 case == "reply",
                 "{case}: {state}"
             );
+            if case == "reply" {
+                assert_eq!(state["summary"], "任务 完成");
+            }
             if case == "superseded" {
                 assert_eq!(state["kind"], "superseded");
                 assert_eq!(state["bySessionId"], "new");

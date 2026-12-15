@@ -8,7 +8,7 @@ import { PeerIcon } from '../../ui/icons';
 import type { ChatTranscriptContext } from '../../chat/state/types';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
 import { BotAccessControl } from '../BotAccessControl';
-import { readDrawerSession, formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
+import { hasCompletedReport, readDrawerSession, formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from '../state/drawerState';
 import type { TaskReportRead } from '../state/taskDetailState';
 import { useTaskCancellation } from '../state/TaskCancellation';
 import { taskCancellationFocus } from '../state/taskCancellationFocus';
@@ -425,7 +425,8 @@ function TaskWorkspace({
     );
   }
 
-  const statusLabel = formatDrawerSessionStatus(session, i18n, undefined, parentActive);
+  const reportCompleted = isAwaitingBotReport(session) && hasCompletedReport(session, matterRun);
+  const statusLabel = reportCompleted ? i18n.t('projectAgent.chat.work.reported') : formatDrawerSessionStatus(session, i18n, undefined, parentActive);
   const followUp = session.followUp;
   const ended = followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused'].includes(session.status);
   const tone = pendingApproval || followUp?.owner === 'user'
@@ -634,6 +635,7 @@ function TaskWorkspace({
             <div className="bot-task-composer-frame">
               {!showInlinePlan ? <ComposerTouchBar
                 kind="task"
+                reportCompleted={reportCompleted}
                 parentActive={parentActive}
                 session={session}
                 hasPendingApproval={Boolean(pendingApproval)}
@@ -660,7 +662,7 @@ function TaskWorkspace({
                 i18n={i18n}
                 isZh={isZh}
                 onFeedback={setFeedback}
-                onCancel={showInlinePlan && canCancelTask(session.status, session.cancelable) ? onCancel : undefined}
+                onCancel={showInlinePlan && !reportCompleted && canCancelTask(session.status, session.cancelable) ? onCancel : undefined}
                 cancelBusy={cancelBusy}
               />
             </div>

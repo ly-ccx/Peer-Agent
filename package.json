@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "pnpm --filter @peer-agent/desktop dev",
     "build": "pnpm -r --workspace-concurrency=1 build",
+    "i18n:check": "node apps/desktop/scripts/check-project-agent-i18n.mjs && node --test apps/desktop/scripts/check-project-agent-i18n.test.mjs",
     "ipc:check": "pnpm --filter @peer-agent/desktop ipc:check",
     "ui:check": "node scripts/check-ui-conventions.mjs && node --test scripts/check-ui-conventions.test.mjs apps/desktop/renderer/src/styles/frostTokenContract.test.ts apps/desktop/renderer/src/styles/segmentMenuContract.test.ts apps/desktop/renderer/src/styles/css-variables.test.ts apps/desktop/renderer/src/styles/visual-contract.test.ts apps/desktop/renderer/src/automations/automationI18n.test.ts apps/desktop/renderer/src/project-agent/shellHeaderAlignment.test.ts",
     "ui:test": "node --test scripts/check-ui-conventions.test.mjs apps/desktop/scripts/shared-ui-convention-checks.test.mjs",

@@ -332,11 +332,12 @@ test('the archived ledger uses the catalog total instead of the loaded page', ()
 
 test('task workspace Touch Bar animates only real execution or verification and uses the matching action', () => {
   const followUp = { owner: 'bot', inCurrentList: true, reason: 'awaiting_acceptance_technical' };
-  const renderWorkspace = (facts: Record<string, unknown>, locale: 'zh-CN' | 'en-US' = 'zh-CN') => {
+  const renderWorkspace = (facts: Record<string, unknown>, locale: 'zh-CN' | 'en-US' = 'zh-CN', run?: Record<string, unknown>) => {
     const liveSession = readDrawerSession({ sessionId: 'task', title: 'Prepare report', cancelable: true, ...facts })!;
     const i18n = createI18n(locale);
     return renderToStaticMarkup(createElement(TaskWorkspaceView, {
       workspaceId: 'ws', workspacePath: '/fixture', profile: { displayName: 'Peer' } as BotProfile,
+      matterRun: run as import('@peer-agent/protocol').MatterRun | undefined,
       sessionId: liveSession.sessionId, session: liveSession, title: liveSession.title, titleId: 'title',
       taskReport: { detail: null, state: 'ready', refresh() {} }, models: [], context: null, inspectorId: 'inspector', inspectorTab: null,
       inspectorTriggerRef: { current: null }, i18n, isZh: locale === 'zh-CN', onOpenInspectorTab() {}, onCloseInspector() {},
@@ -358,6 +359,18 @@ test('task workspace Touch Bar animates only real execution or verification and 
   assert.match(awaiting, /title="撤回任务" aria-label="撤回任务"><svg data-icon="close"><\/svg><span>撤回<\/span>/);
   assert.doesNotMatch(awaiting, /motion-spin|>停止</);
   assert.doesNotMatch(renderWorkspace({ status: 'result_ready', cancelable: false, followUp }), /撤回任务/);
+
+  const ready = { status: 'result_ready', followUp, resultRevision: 'new' };
+  const completed = { sessionId: 'task', resultRevision: 'new', finalizationState: { kind: 'completed' } };
+  const reported = renderWorkspace(ready, 'zh-CN', completed);
+  assert.match(reported, /已汇报，待确认/);
+  assert.match(reported, /引用回对话.*起草重跑请求/);
+  assert.doesNotMatch(reported, /等待主机器人汇报结果|撤回|motion-spin/);
+  assert.match(renderWorkspace(ready, 'en-US', completed), /Reported · awaiting confirmation/);
+  for (const change of [{ followUpEpoch: 1 }, { resultRevision: 'old' },
+    { finalizationState: { kind: 'queued' } }, { finalizationState: { kind: 'running' } }]) {
+    assert.match(renderWorkspace(ready, 'zh-CN', { ...completed, ...change }), /等待主机器人汇报结果.*撤回任务/);
+  }
 
   const awaitingEnglish = renderWorkspace({ status: 'result_ready', followUp }, 'en-US');
   assert.match(awaitingEnglish, /Waiting for main bot report/);

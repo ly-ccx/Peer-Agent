@@ -51,35 +51,71 @@ fn identity(doc: &Value, run: &Value) -> Option<Value> {
     }))
 }
 
-pub(super) fn safe_excerpt(text: &str) -> String {
-    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let excerpt = lines
-        .filter(|line| {
-            ![
-                "file://",
-                "/Users/",
-                "/home/",
-                "/private/",
-                "/tmp/",
-                "/var/",
-                "leaseToken",
-                "fencing_token",
-            ]
-            .into_iter()
-            .any(|fragment| line.contains(fragment))
-                && !line.contains("/.peer-agent")
-                && !line.contains("/.gemini")
-                && !line.split_whitespace().any(|word| {
-                    let word = word.trim_start_matches(['`', '"', '\'', '(', '[']);
-                    word.starts_with('/')
-                        || word.starts_with("~/")
-                        || word.as_bytes().get(1..3).is_some_and(|s| s == b":\\")
-                })
+fn safe_line(line: &str) -> bool {
+    ![
+        "file://",
+        "/Users/",
+        "/home/",
+        "/private/",
+        "/tmp/",
+        "/var/",
+        "leaseToken",
+        "fencing_token",
+    ]
+    .into_iter()
+    .any(|fragment| line.contains(fragment))
+        && !line.contains("/.peer-agent")
+        && !line.contains("/.gemini")
+        && !line.split_whitespace().any(|word| {
+            let word = word.trim_start_matches(['`', '"', '\'', '(', '[']);
+            word.starts_with('/')
+                || word.starts_with("~/")
+                || word.as_bytes().get(1..3).is_some_and(|s| s == b":\\")
         })
+}
+
+fn plain_excerpt(line: &str) -> String {
+    static PREFIX: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^(?:(?:#{1,6}|>|-|\*)\s+)+").unwrap());
+    static LINK: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"!?\[([^\[\]]+)\]\((?:[^()]|\([^()]*\))*\)").unwrap());
+    static INLINE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\*\*([^*]+)\*\*|__(.+?)__|\*([^*]+)\*|\x60([^\x60]+)\x60").unwrap()
+    });
+    // Resolve nested formatting as well. Each substitution only removes markup.
+    let mut plain = line.to_owned();
+    for _ in 0..8 {
+        let unprefixed = PREFIX.replace(&plain, "");
+        let labels = LINK.replace_all(&unprefixed, "$1");
+        let text = INLINE.replace_all(&labels, "$1$2$3$4");
+        if text.len() == plain.len() {
+            return text.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+        plain = text.into_owned();
+    }
+    // Omit pathological nesting instead of rescanning an unbounded reply.
+    String::new()
+}
+
+pub(super) fn safe_excerpt(text: &str) -> String {
+    let excerpt = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && safe_line(line))
         .take(2)
+        .map(plain_excerpt)
+        .filter(|line| !line.is_empty() && safe_line(line))
         .collect::<Vec<_>>()
         .join(" ");
     crate::runner::redact_continuity_text(&excerpt, 240)
+}
+
+fn saved_review(saved: &Value) -> Value {
+    let mut projected = saved.clone();
+    if let Some(summary) = saved["leadSummary"].as_str() {
+        projected["leadSummary"] = json!(safe_excerpt(summary));
+    }
+    projected
 }
 
 fn wake_key(home: &Path, matter: &str, wake: &str) -> ActiveReviewKey {
@@ -170,7 +206,7 @@ pub(super) fn project_review(
         if phase(&doc["candidateReview"], Phase::RevisionRequested)
             && doc["candidateReview"]["candidate"]["briefRevision"] == doc["briefRevision"]
         {
-            return Ok(doc["candidateReview"].clone());
+            return Ok(saved_review(&doc["candidateReview"]));
         }
         return Ok(Value::Null);
     };
@@ -198,13 +234,13 @@ pub(super) fn project_review(
                 .into_iter()
                 .any(|value| phase(saved, value)))
     {
-        return Ok(saved.clone());
+        return Ok(saved_review(saved));
     }
     let wake = tx.candidate_wake(id, session, epoch, revision)?;
     let Some((activity, state, payload)) = wake else {
         return Ok(
             if saved["candidate"] == candidate && phase(saved, Phase::ReviewFailed) {
-                saved.clone()
+                saved_review(saved)
             } else {
                 review
             },
@@ -221,7 +257,7 @@ pub(super) fn project_review(
         return Ok(review);
     }
     if state != "pending" && saved["candidate"] == candidate && phase(saved, Phase::ReviewFailed) {
-        review = saved.clone();
+        review = saved_review(saved);
     }
     if state == "unknown" && payload["wakeRetry"]["exhausted"] == true {
         review["phase"] = json!(Phase::ReviewFailed);
@@ -827,6 +863,25 @@ mod tests {
     }
 
     #[test]
+    fn summary_removes_markdown_without_revealing_sensitive_targets() {
+        let raw = "[猫猫图标统一任务](matter:uuid) 的代码已经提交，但**暂时不能确认验收通过**。";
+        let expected = "猫猫图标统一任务 的代码已经提交，但暂时不能确认验收通过。";
+        assert_eq!(safe_excerpt(raw), expected);
+        assert_eq!(safe_excerpt(expected), expected);
+        assert_eq!(safe_excerpt("**\x60[任务](matter:id)\x60**"), "任务");
+        assert_eq!(
+            safe_excerpt(
+                "# [一](session:abc)   [二](https://host/a(b))\n> - __三__ *四* \x60五\x60\n忽略"
+            ),
+            "一 二 三 四 五"
+        );
+        assert_eq!(
+            safe_excerpt("[隐私](file:///Users/me/key)\n* leaseToken=abc\n**/secret/key**\n* 安全"),
+            "安全"
+        );
+    }
+
+    #[test]
     fn receipt_excerpt_drops_paths_and_bounds_text() {
         assert_eq!(
             safe_excerpt(
@@ -868,6 +923,17 @@ mod tests {
             .read(scope, |read| {
                 let read = read.unwrap();
                 let doc = read.get(id)?;
+                let run = json!({"sessionId":"old","state":"settled","hostStatus":"result_ready",
+                    "resultRevision":at,"briefRevision":doc["briefRevision"]});
+                let mut history = doc.clone();
+                history["candidateReview"] = json!({"candidate":identity(&doc,&run).unwrap(),
+                    "phase":"awaiting_confirmation","leadSummary":"[任务](matter:uuid) **完成**"});
+                let projected = project_review(home.path(), read, &history, &run, false)?;
+                assert_eq!(projected["leadSummary"], "任务 完成");
+                assert_eq!(
+                    history["candidateReview"]["leadSummary"],
+                    "[任务](matter:uuid) **完成**"
+                );
                 let verifying_updated = review_projection(
                     home.path(),
                     read,

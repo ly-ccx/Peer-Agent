@@ -125,11 +125,13 @@ impl ForegroundShell {
             }),
         )
         .await?;
+        let path = super::resolve_toolchain_path(&["pnpm", "rg", "cargo"]).await;
         port.check().await?;
         artifacts
             .check_current()
             .map_err(|_| HostError("shell_artifact_unavailable"))?;
-        let worker = ShellSession::spawn(cwd).map_err(|_| HostError("shell_spawn_failed"))?;
+        let worker =
+            ShellSession::spawn(cwd, &path).map_err(|_| HostError("shell_spawn_failed"))?;
         let pid = worker.pid();
         slot.shell = Some(worker);
         port.command_started(pid).await

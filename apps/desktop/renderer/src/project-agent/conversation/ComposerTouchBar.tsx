@@ -7,6 +7,7 @@ import { canCancelTask } from '../state/botWorkState';
 
 export interface TaskWorkspaceTouchBarProps {
   readonly kind: 'task';
+  readonly reportCompleted?: boolean;
   readonly parentActive?: boolean;
   readonly session: DrawerSession;
   readonly hasPendingApproval: boolean;
@@ -25,11 +26,12 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
   const isZh = props.i18n.locale.startsWith('zh');
   const { session, hasPendingApproval, i18n } = props;
   const followUp = session.followUp;
-  const ended = followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused', 'failed'].includes(session.status);
+  const reported = props.reportCompleted && isAwaitingBotReport(session);
+  const ended = reported || (followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused', 'failed'].includes(session.status));
   const verifyFailed = isVerificationFailed(session);
   const awaitingReport = isAwaitingBotReport(session);
   const cancelable = !ended && (canCancelTask(session.status, session.cancelable) || session.status === 'stopping');
-  const statusText = formatDrawerSessionStatus(session, i18n, undefined, props.parentActive);
+  const statusText = reported ? i18n.t('projectAgent.chat.work.reported') : formatDrawerSessionStatus(session, i18n, undefined, props.parentActive);
   const verifyAttempts = session.verification?.reviewAttempts.length ?? 0;
   const canReverify = verifyFailed && verifyAttempts < 3;
   const reverifyExhausted = verifyFailed && verifyAttempts >= 3;
