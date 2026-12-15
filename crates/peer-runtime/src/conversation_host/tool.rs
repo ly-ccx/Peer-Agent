@@ -496,6 +496,8 @@ impl Host<'_> {
                         hook.error
                             .map(|error| error.0)
                             .unwrap_or("hook_interrupted")
+                    } else if grant.facts["reason"] == "read_only_shell_denied" {
+                        "read_only_shell_denied"
                     } else if input_unavailable {
                         interaction::UNAVAILABLE
                     } else if let Some(reason) = grant.goal_denial {

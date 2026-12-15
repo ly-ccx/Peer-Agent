@@ -16,10 +16,7 @@ use crate::{
     now_iso,
     scheduler::{ExecutionScheduler, SelectionOutcome},
     sha256_json,
-    verifier::{
-        WORK_SESSION_EXCLUDED_CAPABILITY_PREFIXES, delegated_access,
-        resolve_work_session_profile_with_interactive,
-    },
+    verifier::{delegated_access, resolve_work_session_profile_with_interactive},
     worktree::{self, Baseline, GoalWorktreeAdapter, HandoffOutcome, WorktreeHandle},
 };
 use peer_protocol::{
@@ -1676,18 +1673,19 @@ impl SessionSupervisor {
             && self.is_interactive_results_enabled()
     }
 
-    fn check_delegation_capabilities(&self, req: &SpawnSessionRequest) -> Result<(), ProjectError> {
+    pub(crate) fn check_delegation_capabilities(
+        &self,
+        read_only: bool,
+        required: &[String],
+    ) -> Result<(), ProjectError> {
         let mut needs_publish = false;
         let mut needs_inspect = false;
-        for raw in &req.required_capabilities {
+        for raw in required {
             let cap = raw.trim().to_ascii_lowercase();
             if cap.is_empty() {
                 continue;
             }
-            if WORK_SESSION_EXCLUDED_CAPABILITY_PREFIXES
-                .iter()
-                .any(|prefix| cap.starts_with(prefix))
-            {
+            if crate::verifier::is_excluded_capability(&cap) {
                 return Err(ProjectError::new(
                     "capability_not_available",
                     format!("Delegated worker cannot be granted excluded capability `{raw}`"),
@@ -1701,22 +1699,14 @@ impl SessionSupervisor {
                 needs_inspect = true;
                 continue;
             }
-            if req.read_only
-                && matches!(
-                    cap.as_str(),
-                    "local.file.write"
-                        | "local.file.edit"
-                        | "write_file"
-                        | "edit_file"
-                        | "local.shell.exec"
-                        | "local.shell.stop"
-                        | "run_command"
-                )
+            if read_only
+                && crate::verifier::expand_requested_capabilities(&cap)
+                    .contains(&"local.file.write")
             {
                 return Err(ProjectError::new(
                     "capability_not_available",
                     format!(
-                        "Read-only delegated worker cannot be granted `{raw}`; set readOnly=false if project writes or commands are required"
+                        "Read-only delegated worker cannot be granted `{raw}`; set readOnly=false if project writes are required"
                     ),
                 ));
             }
@@ -2757,7 +2747,7 @@ impl SessionSupervisor {
             }
             req.target_repo.clone_from(&handoff.repo_key);
         }
-        self.check_delegation_capabilities(&req)?;
+        self.check_delegation_capabilities(req.read_only, &req.required_capabilities)?;
         let selection = self.resolve_worker_selection_for_isolation(
             &req.workspace_id,
             req.runtime_spec.as_ref(),
@@ -2777,20 +2767,6 @@ impl SessionSupervisor {
         let at = now_iso();
 
         let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
-        let research_root = matter
-            .as_ref()
-            .filter(|(binding, _)| binding.execution_mode == "read_only_research")
-            .map(|_| {
-                self.data_home
-                    .join("project-runtime")
-                    .join(&req.workspace_id)
-                    .join("matter-research")
-                    .join(&plan_id)
-            });
-        if let Some(path) = &research_root {
-            fs::create_dir_all(path)
-                .map_err(|error| ProjectError::new("IO_ERROR", error.to_string()))?;
-        }
         if !matches!(req.isolation.as_str(), "auto" | "none" | "worktree") {
             return Err(ProjectError::code("invalid_input"));
         }
@@ -2859,10 +2835,7 @@ impl SessionSupervisor {
                 binding["requestedIsolation"] = json!(req.isolation);
                 binding
             } else if req.read_only {
-                worktree::in_place_binding(
-                    &req.isolation,
-                    research_root.as_deref().unwrap_or(&req.workspace_path),
-                )
+                worktree::in_place_binding(&req.isolation, &req.workspace_path)
             } else {
                 self.worktrees.bind(
                     &plan_id,
@@ -3873,19 +3846,9 @@ impl SessionSupervisor {
                             | "local.file.write"
                             | "local.file.edit"
                             | "local.git.query"
+                            | "local.search.aggregate"
+                            | "local.image.read"
                             | "local.tool-result.read"
-                    )
-                });
-            }
-            if plan["delegationOrigin"]["matterExecutionMode"] == "read_only_research" {
-                session_profile.allowlist.retain(|cap| {
-                    matches!(
-                        cap.as_str(),
-                        "local.web.search"
-                            | "local.web.fetch"
-                            | "local.tool-result.read"
-                            | "local.delegation.worker_question"
-                            | "local.delegation.worker_notice"
                     )
                 });
             }

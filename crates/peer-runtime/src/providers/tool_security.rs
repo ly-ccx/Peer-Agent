@@ -59,7 +59,9 @@ pub(super) fn check_target(
     home: &Path,
     matter: Option<&Path>,
 ) -> Result<(), HostError> {
-    if !capability.starts_with("local.file.") && capability != "local.shell.exec" {
+    if !capability.starts_with("local.file.")
+        && !matches!(capability, "local.shell.exec" | "local.image.read")
+    {
         return Ok(());
     }
     let denied = HostError("protected_tool_target_denied");
@@ -165,7 +167,8 @@ fn denial(capability: &str, args: &Value, workspace: &Path) -> Option<&'static s
     let payload = match capability {
         "local.file.write" => args["content"].as_str(),
         "local.file.edit" => args["new_string"].as_str(),
-        "local.file.read" | "local.file.search" | "local.file.list" | "local.shell.exec" => None,
+        "local.image.read" | "local.file.read" | "local.file.search" | "local.file.list"
+        | "local.shell.exec" => None,
         _ => return None,
     };
     let canonical = std::fs::canonicalize(workspace).ok();

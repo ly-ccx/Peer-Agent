@@ -648,7 +648,18 @@ impl Host<'_> {
             .as_ref()
             .and_then(|policy| evaluate_automation_policy(policy, capability, permission, risk));
         let mut goal_denial = goal_intake.denial(&self.home);
-        let (mut granted, mut reason, terminal, prompted) = if self.worker.is_some()
+        let deny_shell = permission == ProviderPermission::Shell
+            && self
+                .delegated_contract
+                .as_ref()
+                .is_some_and(|contract| contract.read_only)
+            && (!matches!(risk, Some(ShellRisk::Inert | ShellRisk::LocalRead))
+                || !args["command"]
+                    .as_str()
+                    .is_some_and(crate::providers::shell_risk::diagnostic));
+        let (mut granted, mut reason, terminal, prompted) = if deny_shell {
+            (false, "read_only_shell_denied", None, false)
+        } else if self.worker.is_some()
             && (permission != ProviderPermission::Read || inside == Some(false))
         {
             (false, "explorer_scope_denied", None, false)

@@ -217,7 +217,7 @@ impl CapabilityProvider for ProjectCapabilityProvider {
                         "capabilityPreset": {
                             "type": "string",
                             "enum": ["read_only", "code_edit", "code_edit_and_shell", "web_research"],
-                            "description": "High-level capability intent preset (preferred over raw requiredCapabilities). `web_research` grants built-in read-only `local.web.search` and `local.web.fetch` even when readOnly=true; write/shell presets remain ignored when readOnly=true."
+                            "description": "Optional capability intent. Workers already have web tools and local diagnostics. Read-only workers cannot write files or run modifying commands."
                         },
                         "resourceTags": {"type":"array","maxItems":16,"items":{"type":"string"},"description":"Declared managed resources, e.g. cargo, gpu or port:3000."},
                         "requiredCapabilities": {
@@ -2670,16 +2670,8 @@ fn spawn_from_args(
                     .filter_map(Value::as_str)
                     .filter(|cap| {
                         !read_only
-                            || !matches!(
-                                cap.trim().to_ascii_lowercase().as_str(),
-                                "local.file.write"
-                                    | "local.file.edit"
-                                    | "write_file"
-                                    | "edit_file"
-                                    | "local.shell.exec"
-                                    | "local.shell.stop"
-                                    | "run_command"
-                            )
+                            || !crate::verifier::expand_requested_capabilities(cap)
+                                .contains(&"local.file.write")
                     })
                     .map(str::to_owned)
                     .collect()

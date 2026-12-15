@@ -42,7 +42,7 @@ pub(crate) use shell::{
     background_start_fields, restore_background_start_fields, shell_stop_outcome,
 };
 pub(crate) mod interaction;
-mod shell_risk;
+pub(crate) mod shell_risk;
 #[cfg(test)]
 mod tests;
 pub struct EffectOutcome {
@@ -268,12 +268,14 @@ pub struct ProviderRegistry {
     providers: Vec<Box<dyn CapabilityProvider>>,
     write_scope: Option<write_scope::WriteScope>,
     matter_reads: Option<PathBuf>,
+    pub(crate) image: file::ImageSlot,
 }
 #[derive(Clone, Copy)]
 pub(crate) enum ShellHostMode {
     OneShot,
     Work,
     Conversation,
+    ReadOnlyConversation,
 }
 
 impl Default for ProviderRegistry {
@@ -314,6 +316,7 @@ impl ProviderRegistry {
             data_home: None,
             write_scope: None,
             matter_reads: None,
+            image: Default::default(),
             providers: vec![
                 Box::<file::FileProvider>::default(),
                 Box::new(file::BatchSearchProvider),
@@ -326,6 +329,10 @@ impl ProviderRegistry {
             ],
         }
     }
+    pub(crate) fn add_image_reader(&mut self) {
+        self.register(Box::new(file::FileProvider::images(self.image.clone())));
+    }
+
     pub(crate) fn confine_writes(&mut self, scope: write_scope::WriteScope) {
         self.write_scope = Some(scope);
     }
@@ -364,7 +371,10 @@ impl ProviderRegistry {
         {
             return Err(HostError("skill_identity_invalid"));
         }
-        let ordinary = matches!(shell_mode, ShellHostMode::Conversation);
+        let ordinary = matches!(
+            shell_mode,
+            ShellHostMode::Conversation | ShellHostMode::ReadOnlyConversation
+        );
         let mut registry = Self::builtins(ordinary || !skills.mounted.is_empty(), shell_mode);
         registry.data_home = Some(home.to_owned());
         if !skills.mounted.is_empty() {
@@ -438,15 +448,10 @@ impl ProviderRegistry {
                     tools.remove(index);
                 }
                 let mut manifest = manifest;
-                if self.write_scope.is_some() {
-                    if capability.starts_with("local.mcp.") {
-                        continue;
-                    }
-                    if capability == "local.shell.exec" {
-                        manifest["description"] = json!(
-                            "Run one governed command from this task's execution root or a task-local cwd. Pipes, &&, ||, cd inside the worktree, and read-only git status/diff/log are allowed. File redirects stay inside the worktree. The origin project may be read when the host mounted it. Shell interpreters, command substitution, redirects outside the worktree, Git metadata changes, and credential paths are blocked. Programs that mutate files (rm, touch, chmod, mv, cp) are not started. Each child process needs explicit approval and runs without an OS filesystem sandbox. Task-local temporary and build paths are supplied through the environment."
-                        );
-                    }
+                if self.write_scope.is_some() && capability == "local.shell.exec" {
+                    manifest["description"] = json!(
+                        "Run one governed command from this task's execution root or a task-local cwd. Pipes, &&, ||, cd inside the worktree, and read-only git status/diff/log are allowed. File redirects stay inside the worktree. The origin project may be read when the host mounted it. Shell interpreters, command substitution, redirects outside the worktree, Git metadata changes, and credential paths are blocked. Programs that mutate files (rm, touch, chmod, mv, cp) are not started. Each child process needs explicit approval and runs without an OS filesystem sandbox. Task-local temporary and build paths are supplied through the environment."
+                    );
                 }
                 tools.push(ProjectedTool {
                     alias,

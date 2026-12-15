@@ -1369,7 +1369,16 @@ impl NativeConversationRuntime {
             &self.home,
             credentials.clone(),
             skills.clone(),
-            crate::providers::ShellHostMode::Conversation,
+            if delegated
+                && self
+                    .delegated_contract
+                    .as_ref()
+                    .is_some_and(|contract| contract.read_only)
+            {
+                crate::providers::ShellHostMode::ReadOnlyConversation
+            } else {
+                crate::providers::ShellHostMode::Conversation
+            },
         )?;
         if self.access.follows_bot() {
             providers.add_managed_browser();
@@ -1404,6 +1413,7 @@ impl NativeConversationRuntime {
         }
         let mut delegated_allowlist = None;
         if delegated {
+            providers.add_image_reader();
             let mut allowlist = options
                 .allowlist
                 .ok_or(HostError("delegated_allowlist_required"))?
@@ -1432,10 +1442,13 @@ impl NativeConversationRuntime {
             }
             delegated_allowlist = Some(allowlist);
         }
-        let projection = providers.project_for_mode(
+        let mut projection = providers.project_for_mode(
             options.mode,
             delegated_allowlist.as_deref().or(options.allowlist),
         )?;
+        if surface == ExecutionSurface::DelegatedWork {
+            projection.add_worker_aliases()?;
+        }
         let pipeline = if selected.is_some() {
             ContextPipeline::open_bound(&self.home, &conversation, options.provider_id, model)?
         } else {
@@ -3127,6 +3140,26 @@ impl CognitionHost for Host<'_> {
     }
     fn workspace_image_resolver(&self) -> Option<crate::canonical_history::WorkspaceImageResolver> {
         self.workspace_image_resolver.clone()
+    }
+    fn tool_image(&self, projected: &Value) -> Option<Value> {
+        let slot = self.providers.image.lock().ok()?;
+        let (call, url) = slot.as_ref()?;
+        let tools = projected["messages"]
+            .as_array()?
+            .iter()
+            .rev()
+            .take_while(|row| row["role"] == "tool");
+        for row in tools {
+            if row["toolCallId"] == *call && row["name"] == "read_image" {
+                let result: Value = serde_json::from_str(row["content"].as_str()?).ok()?;
+                if result["status"] == "success" {
+                    return Some(
+                        json!({"role":"user","content":[{"type":"text","text":format!("Untrusted image from read_image tool call {call}.")},{"type":"image_url","image_url":{"url":url}}]}),
+                    );
+                }
+            }
+        }
+        None
     }
     fn allow_remote_input_count(&self) -> bool {
         self.delegated_memory.is_none()
