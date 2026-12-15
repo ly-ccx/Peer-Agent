@@ -299,8 +299,6 @@ function MarkdownExternalLink({ href, children }: { readonly href: string; reado
 
 function MarkdownFileLink({ destination, children }: { readonly destination: string; readonly children: ReactNode }) {
   const preview = useContext(DocumentPreviewContext);
-  const entities = useContext(EntityLinkContext);
-  if (entities && /^file:/i.test(destination.trim())) return <span>{children}</span>;
   const localFileTarget = parseLocalFileHref(destination);
   const target = localFileTarget ?? destination;
   const valid = preview
@@ -460,8 +458,8 @@ function renderInlineMarkdown(text: string, keyPrefix: string, offsets?: readonl
       if (entity || /^(?:matter|session|mail|wait|javascript|sidecar|data):/i.test(next.destination.trim())) {
         nodes.push(<EntityLinkContext.Consumer key={key}>{ctx => entity && ctx
           ? <button type="button" className="markdown-entity-link" data-entity-kind={entity.kind} data-entity-id={entity.id}
-              onClick={event => ctx.onOpenEntity(entity, event.currentTarget)}>{next.label}</button>
-          : <span className="markdown-entity-text">{next.label}</span>}</EntityLinkContext.Consumer>);
+              onClick={event => ctx.onOpenEntity(entity, event.currentTarget)}>{label}</button>
+          : <span className="markdown-entity-text">{entity ? label : next.label}</span>}</EntityLinkContext.Consumer>);
         tokenIndex += 1;
         cursor = next.end;
         continue;

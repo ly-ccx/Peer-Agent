@@ -62,7 +62,22 @@ export function QuietIcon({ item, size = 16 }: { item: QuietTimelineItem; size?:
     case 'cross_bot_mail':
       return <ActorIcon actor={p.peerBot} />;
     case 'worker_handoff':
-      return <PeerIcon name="send" size={size} />;
+      return (
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M14.2 1.8 6.8 9.2" />
+          <path d="M14.2 1.8 9.6 14.2 6.8 9.2 1.8 6.4 14.2 1.8Z" />
+        </svg>
+      );
     case 'worker_status':
     case 'worker_delivery':
       return <ExecutorIcon kind={p.executor.id} manifestId={p.executor.id} size={size} />;

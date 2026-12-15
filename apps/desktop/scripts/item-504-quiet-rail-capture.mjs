@@ -23,21 +23,21 @@ const actor=(id,displayName)=>({id,displayName,kind:'bot'})
 const peerBot=actor('tide','落潮'), codex=actor('codex','Codex'), peer=actor('peer','Peer Core')
 const wait={waitId:'w',provider:actor('github','GitHub'),waitKind:'workflow_run',title:'GitHub Actions · Run 49441374869',createdAt:at(14),deadlineAt:at(60),status:settled?'fired':'armed',externalUrl:'https://github.com/ly-ccx/Peer-Agent/actions/runs/49441374869',summary:settled?'全部检查通过':'等待四项检查完成'}
 const mail={kind:'cross_bot_mail',direction:'inbound',peerBot,sender:peerBot,messageId:'m',subject:'【本机静载窗口协调】',preview:'请为签名打包预留本机静载窗口。',body:'[x](matter:504) <b>计划在 12:00 前进行签名包复验。请确认本机静载窗口。',correlationId:'rc55-042',deliveryState:'delivered'}
-const turn={kind:'silent_turn',turnId:'t',summary:{triggerKind:'bot_bus_mail',durationMs:25000,commandCount:2,toolCount:3,stepsPreview:[{label:'git status --short',status:'ok'},{label:'pnpm ui:check',status:'ok'}]},traceRef:'turn/t'}
-const matter={kind:'matter',matterId:'504',title:'#504 · 静默编排时间轨',status:'已交付',summary:'主会话时间轨和正文实体链接已接入。四项检查全部通过，等待终审。'}
+const turn={kind:'silent_turn',turnId:'t',summary:{triggerKind:'bot_bus_mail',durationMs:25000,commandCount:2,toolCount:3,stepsPreview:[{label:'git status --short',status:'ok'},{label:'pnpm ui:check',status:'completed'}]},traceRef:'turn/t'}
+const matter={kind:'matter',matterId:'504',title:'#504 · 静默编排时间轨',status:'delivered',summary:'主会话时间轨和正文实体链接已接入。四项检查全部通过，等待终审。'}
 const hand=(targetTitle,instructionPreview)=>({kind:'worker_handoff',targetTitle,instructionPreview,executor:codex})
 const status=(executor,statusText)=>({kind:'worker_status',executor,statusText})
 const delivery=(executor,summary)=>({kind:'worker_delivery',executor,summary})
 const payloads=[mail,turn,hand('派发前端实现','接入主会话静默时间轨和正文深链'),status(codex,'已建立独立工作树，正在核对基线'),status(peer,'已核对跨端协议与排序规则'),delivery(codex,'完成静默轮分组与跨页去重'),hand('派发交互复核','核对亮暗主题与焦点归还'),status(peer,'审阅时间轨的键盘导航'),delivery(peer,'双主题对比度检查通过'),hand('派发回归测试','验证历史窗口与连续回复'),status(codex,'桌面端类型检查通过'),delivery(peer,'已提交合并请求，等待 GitHub Actions')]
 if(settled)payloads.push({...wait,kind:'event_wait_settled',finalStatus:'fired',outcomeSummary:'全部检查通过'})
 const items=payloads.map((payload,n)=>({id:'i'+n,payload,sortKey:{occurredAtMs:Date.parse(at(n+1)),sourceRank:20,sourceSeq:n,stableId:'i'+n},inspectTarget:n<2?payload:n===12?{kind:'event_wait',waitId:'w'}:{kind:'matter',matterId:'504'}}))
-const details={silent_turn:turn,cross_bot_mail:mail,matter,event_wait:{...wait,kind:'event_wait'},work_session:{kind:'work_session',title:'交互复核',sessionId:'s',summary:'已完成'}}
+const details={silent_turn:turn,cross_bot_mail:mail,matter,event_wait:{...wait,kind:'event_wait'},work_session:{kind:'work_session',title:'交互复核',status:'completed',sessionId:'s',summary:'已完成'}}
 Object.assign(clientApi,{onProjectAgentChanged:()=>noop,projectBotReadQuietItemDetail:async({target})=>{
  if(window.failNext){const code=window.failNext;window.failNext=null;return {ok:false,code}}
  return {ok:true,detail:details[target.kind]}
 },projectMatter:async()=>({ok:true,active:[],delivered:[],cancelled:[],needsYou:[]})})
 const messages=[normalizeBotMessage({id:'u',kind:'user_input',role:'user',createdAt:at(0),content:'继续推进 #504，等 CI 结束再告诉我结果。'})]
-if(settled)messages.push(normalizeBotMessage({id:'r',kind:'agent_reply',role:'assistant',createdAt:at(20),content:'[事项 #504](matter:504) 已完成，四项检查全部通过。可以查看[复核会话](session:s)、[落潮的来信](mail:m)和[守望记录](wait:w)。'}))
+if(settled)messages.push(normalizeBotMessage({id:'r',kind:'agent_reply',role:'assistant',createdAt:at(20),content:'[**事项 #504**](matter:504) 已完成，四项检查全部通过。可以查看[复核会话](session:s)、[落潮的来信](mail:m)和[守望记录](wait:w)。'}))
 const rows=messages.map(message=>({type:'message',message}))
 const common={workspaceId:'fixture',workIndex,i18n}
 createRoot(document.getElementById('root')).render(<main style={{display:'flex',height:'100vh',color:'var(--graphite-base)'}}>
@@ -65,6 +65,45 @@ test('ADR 162 · real conversation rail and inspector', async (t) => {
     const row = l(selector);
     await row.click();
     await l('.quiet-detail[data-target="' + kind + '"] h3').waitFor();
+    const detail = await l('.quiet-detail').innerText();
+    assert.doesNotMatch(detail, /bot_bus_mail|workflow_run|\b(ok|completed|delivered)\b/);
+    const expected = {
+      silent_turn: '跨 Bot 协同来信',
+      event_wait: 'GitHub Actions 工作流',
+      cross_bot_mail: '已送达',
+      matter: '已交付',
+      work_session: '已完成',
+    };
+    assert.ok(detail.includes(expected[kind]), detail);
+    assert.deepEqual(
+      await l('.quiet-detail h3').evaluate((el) => {
+        const style = getComputedStyle(el);
+        return [style.fontSize, style.fontWeight];
+      }),
+      ['14px', '600'],
+    );
+    if (kind === 'silent_turn') {
+      assert.equal(await page.locator('.quiet-step-list li svg').count(), 4);
+      assert.equal(await page.locator('.quiet-step-list li').getByText('已完成').count(), 2);
+      assert.ok(
+        await l('.quiet-step-list code').evaluate((el) => {
+          const style = getComputedStyle(el);
+          return style.fontSize === '12px' && style.fontFamily.includes('Mono') && style.whiteSpace === 'nowrap';
+        }),
+      );
+    }
+    if (['event_wait', 'matter', 'work_session'].includes(kind)) {
+      assert.ok(
+        await l('.quiet-detail > button').evaluate((el) => {
+          const style = getComputedStyle(el);
+          return (
+            style.padding === '6px 12px' &&
+            style.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+            style.borderTopWidth === '0px'
+          );
+        }),
+      );
+    }
     if (kind === 'cross_bot_mail') {
       assert.equal(await page.locator('.quiet-body *').count(), 0);
       assert.match(await l('.quiet-body').textContent(), /matter:504/);
@@ -93,14 +132,20 @@ test('ADR 162 · real conversation rail and inspector', async (t) => {
         await l('.quiet-header').click();
         await l('.quiet-header').focus();
         await page.keyboard.press('ArrowDown');
-        assert.ok(await l('.quiet-track button').evaluate(el => document.activeElement === el));
+        assert.ok(await l('.quiet-track button').evaluate((el) => document.activeElement === el));
         await page.keyboard.press('ArrowUp');
-        assert.ok(await l('.quiet-header').evaluate(el => document.activeElement === el));
+        assert.ok(await l('.quiet-header').evaluate((el) => document.activeElement === el));
         await inspect('.quiet-steps', 'silent_turn');
         await inspect('.quiet-live', 'event_wait');
         await l('.quiet-steps').click();
         await l('.quiet-detail ol').waitFor();
       } else if (scene === 'c') {
+        const bold = l('[data-entity-kind=matter] strong');
+        assert.equal(await bold.innerText(), '事项 #504');
+        assert.equal(
+          await bold.evaluate((el) => getComputedStyle(el).color),
+          theme === 'light' ? 'rgb(29, 78, 216)' : 'rgb(122, 179, 255)',
+        );
         for (const [entity, kind] of Object.entries({
           mail: 'cross_bot_mail',
           session: 'work_session',
@@ -120,6 +165,12 @@ test('ADR 162 · real conversation rail and inspector', async (t) => {
         '-' +
         (theme === 'light' ? 'paper' : 'obsidian');
       assert.deepEqual(errors, []);
+      const plane = 'svg[width="14"] path[d="M14.2 1.8 6.8 9.2"]';
+      if (scene !== 'c') {
+        assert.equal(await l('.quiet-time').innerText(), '截至 12:00');
+        assert.equal(await page.locator('.quiet-icons ' + plane).count(), 1);
+      }
+      if (scene === 'a') assert.equal(await page.locator('[data-quiet=worker_handoff] ' + plane).count(), 3);
       await capture(name + '.png');
       const checks = await page.evaluate(() => {
         const all = (s) => Array.from(document.querySelectorAll(s));
@@ -159,8 +210,10 @@ test('ADR 162 · real conversation rail and inspector', async (t) => {
           honest:
             !document.body.innerText.includes('0ms') && !document.querySelector('.quiet-stack [class*=cursor]'),
           wait: all('.quiet-live').length,
-          pinned: all('.quiet-live').every(r => !r.closest('.quiet-track') && r.parentElement.previousElementSibling.matches('.quiet-header')),
-          dot: all('.quiet-live .quiet-dot').map(r => getComputedStyle(r).width),
+          pinned: all('.quiet-live').every(
+            (r) => !r.closest('.quiet-track') && r.parentElement.previousElementSibling.matches('.quiet-header'),
+          ),
+          dot: all('.quiet-live .quiet-dot').map((r) => getComputedStyle(r).width),
           trackEvents: all('.quiet-track [data-quiet]').length,
           rail: all('.quiet-track').map((r) => getComputedStyle(r).borderLeftWidth),
           icons: document.querySelector('.quiet-icons').childElementCount,

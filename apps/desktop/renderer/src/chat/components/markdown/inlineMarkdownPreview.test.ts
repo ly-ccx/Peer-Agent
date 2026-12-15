@@ -128,7 +128,9 @@ test('local file:// Markdown and angle links decode safely and open via Document
         opened.push(target);
       },
     },
-  }, inline(source, 'file-links')));
+  }, React.createElement(EntityLinkContext.Provider, {
+    value: { onOpenEntity: () => assert.fail('local file routed to entity handler') },
+  }, inline(source, 'file-links'))));
 
   assert.deepEqual(resolved, [
     '/Users/dev/demo.html',
@@ -317,16 +319,19 @@ test('Bot entity links dispatch only the four protocol references and stay inert
     if (type === 'button') clicks.push(() => props.onClick({ currentTarget: trigger }));
     return jsx.jsx(type, props, key);
   } } });
-  const source = ['matter:504', 'mail:m', 'session:s', 'wait:w', 'javascript:evil', 'sidecar://x', 'data:x', 'matter:../x', 'file:///x']
+  const source = ['matter:504', 'mail:m', 'session:s', 'wait:w', 'javascript:evil', 'sidecar://x', 'data:x', 'matter:../x']
     .map(dest => '[label](' + dest + ')').join(' ');
-  const nodes = inline(source, 'entities');
+  const nodes = inline('[**PR #727** `fix`](matter:m500) ' + source, 'entities');
   const plain = renderToStaticMarkup(React.createElement(React.Fragment, null, nodes));
   assert.doesNotMatch(plain, /<button|<a /);
   const html = renderToStaticMarkup(React.createElement(EntityLinkContext.Provider, {
     value: { onOpenEntity(ref, element) { assert.equal(element, trigger); calls.push(ref.kind + ':' + ref.id); } },
   }, nodes));
-  assert.equal(html.match(/data-entity-kind=/g)?.length, 4);
+  assert.equal(html.match(/data-entity-kind=/g)?.length, 5);
+  assert.match(html, /<strong>PR #727<\/strong> <code>fix<\/code><\/button>/);
+  assert.match(plain, /<strong>PR #727<\/strong> <code>fix<\/code><\/span>/);
+  assert.equal(html.match(/class="markdown-entity-text">label<\/span>/g)?.length, 4);
   assert.doesNotMatch(html, /<a |role="link"/);
   clicks.forEach(click => click());
-  assert.deepEqual(calls, ['matter:504', 'mail:m', 'session:s', 'wait:w']);
+  assert.deepEqual(calls, ['matter:m500', 'matter:504', 'mail:m', 'session:s', 'wait:w']);
 });

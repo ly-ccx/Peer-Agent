@@ -7,6 +7,7 @@ import {
 } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { PeerIcon } from '../../ui/icons';
+import { quietLabel, quietWaitSummary } from '../state/quietFeedLabels';
 import { quietDuration } from '../state/quietFeedGrouping';
 import { initialQuietState, quietReducer } from '../state/quietFeedInspectorState';
 import { ActorIcon, QuietContext, type RailProps } from './QuietEventRow';
@@ -137,24 +138,31 @@ function Details({
       return (
         <>
           <h3>{quietDuration(s.durationMs, i18n)}</h3>
-          <p>
-            {i18n.t('projectAgent.quiet.trigger')} · {s.triggerKind}
-          </p>
-          <p>
-            {i18n.t('projectAgent.quiet.tools', { count: s.toolCount })} ·{' '}
-            {i18n.t('projectAgent.quiet.commands', { count: s.commandCount })}
-          </p>
-          <ol>
-            {s.stepsPreview.map((step, i) => (
-              <li key={i}>
-                {step.label} · {step.status}
-              </li>
-            ))}
-          </ol>
-          {d.traceRef && (
-            <p>
-              {i18n.t('projectAgent.quiet.trace')} · {d.traceRef}
-            </p>
+          <p className="quiet-subtitle">{quietLabel(i18n, 'trigger', s.triggerKind)}</p>
+          <dl>
+            <dt>{i18n.t('projectAgent.quiet.activity')}</dt>
+            <dd>
+              {i18n.t('projectAgent.quiet.tools', { count: s.toolCount })} ·{' '}
+              {i18n.t('projectAgent.quiet.commands', { count: s.commandCount })}
+            </dd>
+            {d.traceRef && (
+              <>
+                <dt>{i18n.t('projectAgent.quiet.trace')}</dt>
+                <dd>{d.traceRef}</dd>
+              </>
+            )}
+          </dl>
+          {s.stepsPreview.length > 0 && (
+            <ol className="quiet-step-list">
+              {s.stepsPreview.map((step, i) => (
+                <li key={i}>
+                  <PeerIcon name="terminal" size={14} />
+                  <code title={step.label}>{step.label}</code>
+                  {['ok', 'completed', 'success'].includes(step.status) && <PeerIcon name="check" size={13} />}
+                  <span>{quietLabel(i18n, 'step', step.status)}</span>
+                </li>
+              ))}
+            </ol>
           )}
         </>
       );
@@ -166,46 +174,43 @@ function Details({
             <ActorIcon actor={d.sender} />
             {d.sender.displayName}
           </h3>
+          <p className="quiet-subtitle">{quietLabel(i18n, 'mail', d.deliveryState)}</p>
+          <dl>
+            <dt>{i18n.t('projectAgent.quiet.correlation')}</dt>
+            <dd>{d.correlationId}</dd>
+          </dl>
           <strong>{d.subject}</strong>
           <p className="quiet-body">{d.body}</p>
-          <p>
-            {i18n.t('projectAgent.quiet.correlation')} · {d.correlationId}
-          </p>
-          <p>
-            {i18n.t('projectAgent.quiet.status')} · {d.deliveryState}
-          </p>
         </>
       );
     case 'event_wait': {
       const url = safeWaitExternalUrl(d.waitKind, d.externalUrl ?? '');
-      const status =
-        d.status === 'armed'
-          ? i18n.t('projectAgent.quiet.waiting')
-          : d.status === 'fired'
-            ? i18n.t('projectAgent.quiet.fired')
-            : d.status === 'expired'
-              ? i18n.t('projectAgent.quiet.expired')
-              : d.status === 'cancelled'
-                ? i18n.t('projectAgent.quiet.cancelled')
-                : d.status === 'failed' ? i18n.t('projectAgent.quiet.waitFailed') : d.status;
+      const kind = quietLabel(i18n, 'waitKind', d.waitKind);
+      const date = (value: string) => new Date(value).toLocaleString(i18n.locale);
       return (
         <>
-          <h3>
+          <h3>{d.title && d.title !== d.waitKind ? d.title : kind}</h3>
+          <p className="quiet-subtitle">
             <i className="quiet-dot" />
-            {status}
-          </h3>
-          <strong>{d.title}</strong>
-          <p>
-            {d.waitKind} · {d.summary}
+            {quietLabel(i18n, 'wait', d.status)}
           </p>
-          <p>
-            {i18n.t('projectAgent.quiet.created')} · {new Date(d.createdAt).toLocaleString()}
-          </p>
-          {d.deadlineAt && (
-            <p>
-              {i18n.t('projectAgent.quiet.deadline')} · {new Date(d.deadlineAt).toLocaleString()}
-            </p>
-          )}
+          <dl>
+            {d.title && d.title !== d.waitKind && (
+              <>
+                <dt>{i18n.t('projectAgent.quiet.waitType')}</dt>
+                <dd>{kind}</dd>
+              </>
+            )}
+            <dt>{i18n.t('projectAgent.quiet.created')}</dt>
+            <dd>{date(d.createdAt)}</dd>
+            {d.deadlineAt && (
+              <>
+                <dt>{i18n.t('projectAgent.quiet.deadline')}</dt>
+                <dd>{date(d.deadlineAt)}</dd>
+              </>
+            )}
+          </dl>
+          {d.summary && <p className="quiet-body">{quietWaitSummary(i18n, d.summary)}</p>}
           {url && (
             <button type="button" onClick={() => void clientApi.openBrowserExternal(url)}>
               {i18n.t('projectAgent.quiet.github')}
@@ -219,7 +224,7 @@ function Details({
       return (
         <>
           <h3>{d.title}</h3>
-          <p>{d.status}</p>
+          <p className="quiet-subtitle">{quietLabel(i18n, 'work', d.status)}</p>
           <p className="quiet-body">{d.summary}</p>
           {d.kind === 'matter' ? (
             <OpenMatter {...{ i18n, workspaceId, onMatter }} matterId={d.matterId} />
