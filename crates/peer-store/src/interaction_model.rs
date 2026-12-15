@@ -27,7 +27,10 @@ use window_groups::{CollapseRun, WindowScan, advance_run};
 
 const TAIL_BYTES: u64 = 1024 * 1024;
 const WINDOW_BYTES: usize = 256 * 1024;
-const MODEL_SCHEMA: u32 = 8;
+// Preserve existing conditional-read tokens when only the disposable
+// quiet projection changes. Bump the wire version for visible changes.
+const WINDOW_VERSION: u32 = 8;
+const MODEL_SCHEMA: u32 = 9;
 type ProjectRecord = fn(&Path, &str, Value) -> InteractionRecord;
 
 #[derive(Default)]
@@ -78,6 +81,59 @@ pub struct InteractionWindow {
     pub change: InteractionChange,
 }
 
+/// Optional sibling projection, never part of the public messages array.
+#[derive(Clone, Debug, Default)]
+pub struct QuietWindow {
+    pub turns: Vec<Value>,
+    pub first: Option<String>,
+    pub before: Option<String>,
+    pub has_more: bool,
+    pub degraded: bool,
+}
+impl QuietWindow {
+    fn bounds(&mut self, messages: &[Value], more: bool) {
+        self.first = messages
+            .first()
+            .and_then(|m| m["createdAt"].as_str())
+            .map(str::to_owned);
+        self.has_more = more;
+    }
+    fn indexed(
+        &mut self,
+        db: &Connection,
+        before: Option<&str>,
+        messages: &[Value],
+        more: bool,
+    ) -> Result<(), StoreError> {
+        self.bounds(messages, more);
+        if let Some(id) = before {
+            self.before = db
+                .query_row(
+                    "SELECT json_extract(payload,'$.createdAt') FROM visible WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(invalid)?;
+        }
+        let start = if more {
+            self.first.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        let end = self.before.as_deref().unwrap_or("~");
+        let mut q=db.prepare("SELECT payload FROM turns t WHERE json_extract(payload,'$.createdAt')>=?1 AND json_extract(payload,'$.createdAt')<?2
+ AND (json_type(payload,'$.quietSummary')='object' OR json_extract(payload,'$.meta.replyCommittedId')='silent' OR
+ (json_extract(payload,'$.turnKind')='wake' AND NOT EXISTS (SELECT 1 FROM visible v WHERE v.turn_id=t.id AND json_extract(v.payload,'$.kind')='agent_reply')))
+ ORDER BY json_extract(payload,'$.createdAt') DESC,id DESC LIMIT 129").map_err(invalid)?;
+        for row in q
+            .query_map([start, end], |r| r.get::<_, String>(0))
+            .map_err(invalid)?
+        {
+            self.turns.push(decode(&row.map_err(invalid)?)?);
+        }
+        Ok(())
+    }
+}
 pub struct InteractionReader<'a> {
     records: ConversationRecords<'a>,
     model: PathBuf,
@@ -174,7 +230,7 @@ impl ConversationStore {
         };
         let index = files::fingerprint(std::slice::from_ref(&records.row.version));
         let source = records.snapshot(Vec::new()).source_revision;
-        let scope = serde_json::to_vec(&(MODEL_SCHEMA, &root, workspace, id))
+        let scope = serde_json::to_vec(&(WINDOW_VERSION, &root, workspace, id))
             .map_err(|_| StoreError::InvalidInput)?;
         let namespace = format!("{:x}", Sha256::digest(scope));
         let scope_path = |path: PathBuf| -> Result<_, StoreError> {
@@ -222,7 +278,7 @@ impl ConversationStore {
         );
         let model = root
             .join("cache/read-models/interactions/rust-v5")
-            .join(format!("{namespace}.sqlite"));
+            .join(format!("{namespace}-{MODEL_SCHEMA}.sqlite"));
         Ok(InteractionReader {
             records,
             model,
@@ -345,6 +401,13 @@ impl InteractionReader<'_> {
     }
 
     pub fn window(&self, query: InteractionQuery<'_>) -> Result<InteractionWindow, StoreError> {
+        self.window_with_quiet(query, None)
+    }
+    pub fn window_with_quiet(
+        &self,
+        query: InteractionQuery<'_>,
+        mut quiet: Option<&mut QuietWindow>,
+    ) -> Result<InteractionWindow, StoreError> {
         let InteractionQuery {
             limit,
             before,
@@ -364,6 +427,31 @@ impl InteractionReader<'_> {
             .and_then(source_bytes);
         let mut window = match self.checked_model() {
             Ok((db, published)) => {
+                if let Some(out) = quiet.as_mut()
+                    && offered_version.is_some()
+                {
+                    // Delta and unchanged responses still describe the full current tail.
+                    let load = || -> Result<_, StoreError> {
+                        let seq = match before {
+                            Some(id) => db
+                                .query_row(
+                                    "SELECT coalesce(window_start,seq) FROM visible WHERE id=?1",
+                                    [id],
+                                    |r| r.get(0),
+                                )
+                                .map_err(invalid)?,
+                            None => published.count.saturating_add(1),
+                        };
+                        let rows = query_rows(&db, seq, 0, limit, false)?;
+                        self.bounded_page(rows, limit, true, accept_fragments)
+                    };
+                    if load()
+                        .and_then(|(messages, _, more)| out.indexed(&db, before, &messages, more))
+                        .is_err()
+                    {
+                        out.degraded = true;
+                    }
+                }
                 if offered_version == Some(source_version.as_str()) && continuation.is_none() {
                     self.check()?;
                     return Ok(InteractionWindow {
@@ -447,6 +535,11 @@ impl InteractionReader<'_> {
                     let rows = query_rows(&db, before_seq, 0, limit, false)?;
                     let (messages, _, has_more) =
                         self.bounded_page(rows, limit, true, accept_fragments)?;
+                    if offered_version.is_none()
+                        && let Some(out) = quiet.as_mut()
+                    {
+                        out.degraded = out.indexed(&db, before, &messages, has_more).is_err();
+                    }
                     let turns = linked_turns(&db, &messages)?;
                     InteractionWindow {
                         messages,
@@ -477,6 +570,7 @@ impl InteractionReader<'_> {
                 };
                 let mut scan = WindowScan::new(limit, before, offered_bytes);
                 let mut turns = HashMap::new();
+                let mut replies = std::collections::HashSet::new();
                 let mut first_visible = true;
                 let tail_start = tail.rows.first().map(|row| row.0);
                 for (offset, _, row) in tail.rows {
@@ -484,6 +578,16 @@ impl InteractionReader<'_> {
                         turns.insert(message_id(&turn)?.to_owned(), turn);
                     }
                     if let Some(message) = row.visible {
+                        if let Some(out) = quiet.as_mut() {
+                            if before.is_some_and(|id| message["id"] == id) {
+                                out.before = message["createdAt"].as_str().map(str::to_owned);
+                            }
+                            if message["kind"] == "agent_reply" {
+                                replies.insert(
+                                    message["turnId"].as_str().unwrap_or_default().to_owned(),
+                                );
+                            }
+                        }
                         scan.push(
                             offset,
                             message,
@@ -526,6 +630,14 @@ impl InteractionReader<'_> {
                 let mut has_more = has_more || !tail.complete;
                 if messages.is_empty() {
                     has_more = false;
+                }
+                if let Some(out) = quiet {
+                    out.bounds(&messages, has_more);
+                    out.turns = turns
+                        .iter()
+                        .filter(|(id, _)| !replies.contains(*id))
+                        .map(|(_, turn)| turn.clone())
+                        .collect();
                 }
                 InteractionWindow {
                     messages,
@@ -1664,6 +1776,7 @@ fn build(request: &BuildRequest) -> Result<(), StoreError> {
              CREATE INDEX window_heads ON visible(seq) WHERE window_hidden=0;
              CREATE INDEX window_replacements ON visible(offset) WHERE window_payload IS NOT NULL;
              CREATE TABLE turns(id TEXT PRIMARY KEY, payload TEXT NOT NULL) WITHOUT ROWID;
+             CREATE INDEX turn_clock ON turns(json_extract(payload,'$.createdAt') DESC,id DESC);
              CREATE TABLE deliveries(id TEXT PRIMARY KEY) WITHOUT ROWID;
              CREATE TABLE card_facts(seq INTEGER PRIMARY KEY, payload TEXT NOT NULL);",
         ).map_err(invalid)?;

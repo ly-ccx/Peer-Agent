@@ -204,6 +204,7 @@ pub(crate) struct TurnAdmission<'a> {
 
 #[derive(Debug, Clone)]
 pub struct IsolatedBotContext {
+    pub bus_delivery_ids: Vec<String>,
     pub bus_origin: Option<(peer_protocol::memory::MemorySourceOrigin, String)>,
     pub public_history: Option<Value>,
     pub background: bool,
@@ -3129,6 +3130,7 @@ impl ProjectAgentRunner {
         let trace_generation = self
             .supervisor
             .coordination_trace_generation(opts.workspace_id);
+        let turn_started_at = Instant::now();
         let now_str = now_iso();
         let now_ms = parse_iso_ms(&now_str).unwrap_or(0);
         let conv_store = ConversationStore::new(&self.data_home);
@@ -6217,6 +6219,14 @@ impl ProjectAgentRunner {
             TurnEndKind::Yielded if cooperative_yield => "yielded",
             _ => "done",
         };
+        let quiet_summary = (matches!(&final_end, TurnEndKind::QuietSettled { .. })
+            || matches!(&final_end,TurnEndKind::ReplyCommitted{message_id} if message_id=="silent"))
+        .then(|| {
+            crate::quiet_feed::summarize(
+                &rounds_record,
+                turn_started_at.elapsed().as_millis() as u64,
+            )
+        });
         let trace_summary = reply_trace::totals(&model_trace, &rounds_record, duration_ms);
         let mut diagnostic_timing = json!({
             "startedAt": now_str,
@@ -6396,6 +6406,17 @@ impl ProjectAgentRunner {
             "createdAt": finished_at,
             "meta": meta,
         });
+        if let Some(summary) = quiet_summary {
+            crate::quiet_feed::attach_summary(
+                &mut agent_turn_msg,
+                summary,
+                opts.wake_events,
+                isolated
+                    .map(|ctx| ctx.bus_delivery_ids.as_slice())
+                    .unwrap_or_default(),
+                isolated.is_some_and(|ctx| ctx.background),
+            );
+        }
         if trace_offloaded {
             agent_turn_msg["traceRef"] = json!(turn_id);
         } else {

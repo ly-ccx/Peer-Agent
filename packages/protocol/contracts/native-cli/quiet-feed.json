@@ -1,0 +1,558 @@
+{
+  "page": {
+    "schemaVersion": 1,
+    "feedVersion": "1200d82a19d1acab",
+    "items": [
+      {
+        "id": "mail:del-1",
+        "occurredAt": "1970-01-01T00:00:00.001Z",
+        "sortKey": {
+          "occurredAtMs": 1,
+          "sourceRank": 10,
+          "sourceSeq": 1,
+          "stableId": "mail:del-1"
+        },
+        "payload": {
+          "kind": "cross_bot_mail",
+          "direction": "inbound",
+          "messageId": "msg-1",
+          "deliveryId": "del-1",
+          "peerBot": {
+            "kind": "bot",
+            "id": "builder",
+            "displayName": "Builder",
+            "avatarSeed": "builder"
+          },
+          "subject": "Build",
+          "preview": "Ready",
+          "mailKind": "question",
+          "correlationId": "chain-1",
+          "deliveryState": "completed"
+        },
+        "inspectTarget": {
+          "kind": "cross_bot_mail",
+          "messageId": "msg-1",
+          "deliveryId": "del-1"
+        }
+      },
+      {
+        "id": "turn:turn-2",
+        "occurredAt": "1970-01-01T00:00:00.001Z",
+        "sortKey": {
+          "occurredAtMs": 1,
+          "sourceRank": 20,
+          "sourceSeq": 1,
+          "stableId": "turn:turn-2"
+        },
+        "payload": {
+          "kind": "silent_turn",
+          "turnId": "turn-2",
+          "turnKind": "wake",
+          "summary": {
+            "schemaVersion": 1,
+            "disposition": "quiet_settled",
+            "durationMs": 1,
+            "commandCount": 1,
+            "toolCount": 1,
+            "triggerKind": "bot_bus_mail",
+            "triggerRefs": [
+              "mail:del-1"
+            ],
+            "stepsPreview": [
+              {
+                "category": "command",
+                "label": "git_status",
+                "status": "completed",
+                "durationMs": 1
+              }
+            ]
+          },
+          "causalMailId": "del-1"
+        },
+        "inspectTarget": {
+          "kind": "silent_turn",
+          "turnId": "turn-2"
+        }
+      },
+      {
+        "id": "activity:1",
+        "occurredAt": "1970-01-01T00:00:00.001Z",
+        "sortKey": {
+          "occurredAtMs": 1,
+          "sourceRank": 30,
+          "sourceSeq": 1,
+          "stableId": "activity:1"
+        },
+        "payload": {
+          "kind": "worker_handoff",
+          "matterId": "m-3",
+          "matterNumber": 1,
+          "sessionId": "sess-1",
+          "executor": {
+            "kind": "executor",
+            "id": "codex",
+            "displayName": "Codex",
+            "avatarSeed": "codex"
+          },
+          "targetTitle": "Review",
+          "instructionPreview": "Check tests",
+          "action": "dispatch"
+        },
+        "inspectTarget": {
+          "kind": "matter",
+          "matterId": "m-3",
+          "sessionId": "sess-1"
+        }
+      },
+      {
+        "id": "activity:2",
+        "occurredAt": "1970-01-01T00:00:00.001Z",
+        "sortKey": {
+          "occurredAtMs": 1,
+          "sourceRank": 40,
+          "sourceSeq": 1,
+          "stableId": "activity:2"
+        },
+        "payload": {
+          "kind": "worker_status",
+          "matterId": "m-3",
+          "matterNumber": 1,
+          "sessionId": "sess-1",
+          "executor": {
+            "kind": "executor",
+            "id": "codex",
+            "displayName": "Codex",
+            "avatarSeed": "codex"
+          },
+          "targetTitle": "Review",
+          "statusText": "Testing",
+          "phase": "running"
+        },
+        "inspectTarget": {
+          "kind": "work_session",
+          "sessionId": "sess-1"
+        }
+      },
+      {
+        "id": "activity:3",
+        "occurredAt": "1970-01-01T00:00:00.001Z",
+        "sortKey": {
+          "occurredAtMs": 1,
+          "sourceRank": 50,
+          "sourceSeq": 1,
+          "stableId": "activity:3"
+        },
+        "payload": {
+          "kind": "worker_delivery",
+          "matterId": "m-3",
+          "matterNumber": 1,
+          "sessionId": "sess-1",
+          "executor": {
+            "kind": "executor",
+            "id": "codex",
+            "displayName": "Codex",
+            "avatarSeed": "codex"
+          },
+          "targetTitle": "Review",
+          "outcome": "succeeded",
+          "summary": "PR #1",
+          "prNumber": 1
+        },
+        "inspectTarget": {
+          "kind": "matter",
+          "matterId": "m-3",
+          "sessionId": "sess-1"
+        }
+      },
+      {
+        "id": "wait:w-1",
+        "occurredAt": "1970-01-01T00:00:00.001Z",
+        "sortKey": {
+          "occurredAtMs": 1,
+          "sourceRank": 70,
+          "sourceSeq": 1,
+          "stableId": "wait:w-1"
+        },
+        "payload": {
+          "kind": "event_wait_settled",
+          "waitId": "w-1",
+          "provider": {
+            "kind": "provider",
+            "id": "github",
+            "displayName": "GitHub",
+            "avatarSeed": "github"
+          },
+          "waitKind": "pr",
+          "title": "PR #1",
+          "finalStatus": "fired",
+          "outcomeSummary": "merged",
+          "matterId": "m-3",
+          "externalUrl": "https://github.com/a/b/pull/1"
+        },
+        "inspectTarget": {
+          "kind": "event_wait",
+          "waitId": "w-1"
+        }
+      },
+      {
+        "id": "activity:4",
+        "occurredAt": "1970-01-01T00:00:00.001Z",
+        "sortKey": {
+          "occurredAtMs": 1,
+          "sourceRank": 80,
+          "sourceSeq": 1,
+          "stableId": "activity:4"
+        },
+        "payload": {
+          "kind": "coordination_event",
+          "eventKind": "matter_state_changed",
+          "actor": {
+            "kind": "bot",
+            "id": "owner",
+            "displayName": "Owner",
+            "avatarSeed": "owner"
+          },
+          "title": "PR #1",
+          "detail": "Delivered",
+          "matterId": "m-3"
+        },
+        "inspectTarget": {
+          "kind": "matter",
+          "matterId": "m-3",
+          "sessionId": "sess-1"
+        }
+      }
+    ],
+    "activeWaits": [
+      {
+        "waitId": "w-2",
+        "waitKind": "pr",
+        "provider": {
+          "kind": "provider",
+          "id": "github",
+          "displayName": "GitHub",
+          "avatarSeed": "github"
+        },
+        "title": "PR #1",
+        "status": "armed",
+        "createdAt": "1970-01-01T00:00:00.001Z",
+        "deadlineAt": "1970-01-01T01:00:00.000Z",
+        "matterId": "m-3",
+        "externalUrl": "https://github.com/a/b/pull/1",
+        "version": 1
+      }
+    ],
+    "truncated": false,
+    "degradedSources": [
+      "bus"
+    ]
+  },
+  "details": [
+    {
+      "kind": "silent_turn",
+      "turnId": "turn-2",
+      "summary": {
+        "schemaVersion": 1,
+        "disposition": "quiet_settled",
+        "durationMs": 1,
+        "commandCount": 1,
+        "toolCount": 1,
+        "triggerKind": "bot_bus_mail",
+        "triggerRefs": [
+          "mail:del-1"
+        ],
+        "stepsPreview": [
+          {
+            "category": "command",
+            "label": "git_status",
+            "status": "completed",
+            "durationMs": 1
+          }
+        ]
+      },
+      "traceRef": "turn-2"
+    },
+    {
+      "kind": "cross_bot_mail",
+      "messageId": "msg-1",
+      "subject": "Build",
+      "body": "Ready",
+      "deliveryId": "del-1",
+      "sender": {
+        "kind": "bot",
+        "id": "builder",
+        "displayName": "Builder",
+        "avatarSeed": "builder"
+      },
+      "correlationId": "chain-1",
+      "deliveryState": "completed"
+    },
+    {
+      "kind": "matter",
+      "matterId": "m-3",
+      "title": "PR #1",
+      "status": "completed",
+      "summary": "PR #1"
+    },
+    {
+      "kind": "work_session",
+      "sessionId": "sess-1",
+      "title": "PR #1",
+      "status": "completed",
+      "summary": "PR #1"
+    },
+    {
+      "kind": "event_wait",
+      "waitId": "w-1",
+      "title": "PR #1",
+      "status": "fired",
+      "summary": "PR #1",
+      "waitKind": "pr",
+      "createdAt": "1970-01-01T00:00:00.001Z",
+      "deadlineAt": "1970-01-01T01:00:00.000Z",
+      "externalUrl": "https://github.com/a/b/pull/1"
+    }
+  ],
+  "hrefs": [
+    [
+      "matter:m-1",
+      true
+    ],
+    [
+      "session:x_2",
+      true
+    ],
+    [
+      "mail:a.b",
+      true
+    ],
+    [
+      "wait:01",
+      true
+    ],
+    [
+      "mail:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      true
+    ],
+    [
+      "matter:",
+      false
+    ],
+    [
+      "matter:.",
+      false
+    ],
+    [
+      "mail:..",
+      false
+    ],
+    [
+      "wait:a..b",
+      false
+    ],
+    [
+      "session:x/y",
+      false
+    ],
+    [
+      "wait:x ",
+      false
+    ],
+    [
+      " wait:x",
+      false
+    ],
+    [
+      "wait:x\n",
+      false
+    ],
+    [
+      "wait:a%20",
+      false
+    ],
+    [
+      "Matter:x",
+      false
+    ],
+    [
+      "javascript:alert(1)",
+      false
+    ],
+    [
+      "data:x",
+      false
+    ],
+    [
+      "file://x",
+      false
+    ],
+    [
+      "sidecar://x",
+      false
+    ],
+    [
+      "https://x",
+      false
+    ],
+    [
+      "http:x",
+      false
+    ],
+    [
+      "mail:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      false
+    ],
+    [
+      "mail:中",
+      false
+    ],
+    [
+      "wait:a:b",
+      false
+    ],
+    [
+      "mail:\u0000",
+      false
+    ]
+  ],
+  "urls": [
+    [
+      "pr",
+      "https://github.com/a/b/pull/1",
+      true
+    ],
+    [
+      "workflow_run",
+      "https://github.com/a/b/actions/runs/1",
+      true
+    ],
+    [
+      "workflow_run",
+      "https://github.com/a/b/actions/runs/2/attempts/3",
+      true
+    ],
+    [
+      "pr",
+      "https://github.com/./b/pull/1",
+      false
+    ],
+    [
+      "pr",
+      "https://github.com/a/../pull/1",
+      false
+    ],
+    [
+      "pr",
+      "https://github.com/a/b/pull/0",
+      false
+    ],
+    [
+      "pr",
+      "https://github.com/a/b/actions/runs/1",
+      false
+    ],
+    [
+      "timer",
+      "https://github.com/a/b/pull/1",
+      false
+    ],
+    [
+      "pr",
+      "https://github.com/a/b/pull/1?x",
+      false
+    ],
+    [
+      "pr",
+      "http://github.com/a/b/pull/2",
+      false
+    ],
+    [
+      "pr",
+      "https://github.com/a/b/pull/1\n",
+      false
+    ],
+    [
+      "pr",
+      "https://github.com.evil/a/b/pull/1",
+      false
+    ],
+    [
+      "workflow_run",
+      "https://github.com/a/b/actions/runs/2/attempts/0",
+      false
+    ]
+  ],
+  "keys": [
+    {
+      "occurredAtMs": 0,
+      "sourceRank": 80,
+      "sourceSeq": 9,
+      "stableId": "z"
+    },
+    {
+      "occurredAtMs": 1,
+      "sourceRank": 10,
+      "sourceSeq": 9,
+      "stableId": "z"
+    },
+    {
+      "occurredAtMs": 1,
+      "sourceRank": 20,
+      "sourceSeq": 1,
+      "stableId": "a"
+    },
+    {
+      "occurredAtMs": 1,
+      "sourceRank": 20,
+      "sourceSeq": 1,
+      "stableId": "b"
+    },
+    {
+      "occurredAtMs": 1,
+      "sourceRank": 20,
+      "sourceSeq": 2,
+      "stableId": "a"
+    },
+    {
+      "occurredAtMs": 1,
+      "sourceRank": 20,
+      "sourceSeq": "9007199254740992",
+      "stableId": "z"
+    },
+    {
+      "occurredAtMs": 1,
+      "sourceRank": 20,
+      "sourceSeq": "9007199254740993",
+      "stableId": "a"
+    }
+  ],
+  "minimalPage": {
+    "schemaVersion": 1,
+    "feedVersion": "0123456789abcdef",
+    "items": [],
+    "truncated": false
+  },
+  "minimalDetail": {
+    "kind": "silent_turn",
+    "turnId": "turn-2",
+    "summary": {
+      "schemaVersion": 1,
+      "disposition": "quiet_settled",
+      "durationMs": 1,
+      "commandCount": 1,
+      "toolCount": 1,
+      "triggerKind": "bot_bus_mail",
+      "triggerRefs": [
+        "mail:del-1"
+      ],
+      "stepsPreview": [
+        {
+          "category": "command",
+          "label": "git_status",
+          "status": "completed",
+          "durationMs": 1
+        }
+      ]
+    }
+  }
+}

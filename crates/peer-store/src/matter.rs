@@ -265,6 +265,9 @@ impl MatterStore {
             }
             // Writable opens migrate older versions. Read-only opens never migrate.
             db.execute_batch(MATTER_CLOCK_INDEX)?;
+            db.execute_batch("CREATE INDEX IF NOT EXISTS idx_event_waits_scope_status_updated ON event_waits(scope,status,updated_at DESC);
+ CREATE INDEX IF NOT EXISTS settled_wait_clock ON event_waits(scope,updated_at DESC) WHERE status!='armed';
+ CREATE INDEX IF NOT EXISTS activity_clock ON matter_activities(created_at DESC,seq DESC,activity_id DESC);")?;
         } else if version == 0 {
             return Ok(None);
         }
@@ -687,6 +690,37 @@ impl MatterRead<'_> {
         self.activity_page(id, after, i64::MAX as u64, limit, false)
     }
 
+    pub fn quiet_activities(
+        &self,
+        start: &str,
+        end: &str,
+        limit: usize,
+    ) -> MatterStoreResult<Vec<(Value, Activity)>> {
+        if self.version < 2 {
+            return Ok(Vec::new());
+        }
+        let mut q=self.db.prepare("SELECT m.document,a.activity_id,a.seq,COALESCE(a.projection_kind,a.kind),a.actor_kind,a.body,a.payload_json,a.operation_id,a.created_at
+ FROM matter_activities a JOIN matters m USING(matter_id) WHERE m.scope=?1 AND a.created_at>=?2 AND a.created_at<?3
+ ORDER BY a.created_at DESC,a.seq DESC,a.activity_id DESC LIMIT ?4")?;
+        let mut rows = q.query(params![self.scope, start, end, limit])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push((
+                decode(&r.get::<_, String>(0)?)?,
+                Activity {
+                    activity_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    kind: r.get(3)?,
+                    actor_kind: r.get(4)?,
+                    body: r.get(5)?,
+                    payload: decode(&r.get::<_, String>(6)?)?,
+                    operation_id: r.get(7)?,
+                    created_at: r.get(8)?,
+                },
+            ))
+        }
+        Ok(out)
+    }
     pub fn recent_activities(&self, id: &str, limit: u32) -> MatterStoreResult<Vec<Activity>> {
         self.activity_page(id, 0, i64::MAX as u64, limit, true)
     }

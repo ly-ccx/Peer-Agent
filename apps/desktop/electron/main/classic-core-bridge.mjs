@@ -1439,6 +1439,10 @@ export function createClassicCoreBridge({
     }
   }
 
+  async function projectBotReadQuietItemDetail(params = {}) {
+    return requireClient().request('project.bot.readQuietItemDetail', params || {});
+  }
+
   async function projectBotReadConversation(params = {}) {
     return requireClient().request('project.bot.readConversation', params || {});
   }
@@ -1848,6 +1852,7 @@ export function createClassicCoreBridge({
     projectBotGet,
     projectBotListObligationGrants,
     projectBotReadConversation,
+    projectBotReadQuietItemDetail,
     projectMatter,
     projectBotListSessions,
     projectBotGetSession,

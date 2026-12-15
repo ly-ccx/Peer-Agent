@@ -592,3 +592,32 @@ fn adr160_terminal_matter_checks_revision_before_status_and_rolls_back_wait() {
         assert_eq!(f.row_counts(), before);
     }
 }
+
+#[tokio::test]
+async fn quiet_wait_turn_records_summary_without_reply() {
+    use crate::test_model::{mock_model, sse_text, start_mock_server};
+    let f = Fixture::new();
+    let server = start_mock_server(vec![Box::new(|_| sse_text("NO_REPLY"))]);
+    f.run(CREATE, &f.timer("quiet"), 1000).unwrap();
+    recovery::reconcile(f.home(), &f.ws, true, &Fake(2000)).unwrap();
+    assert!(recovery::dispatch(&f.host, &f.ws).unwrap());
+    f.host
+        .tick_foreground(
+            &f.ws,
+            &mock_model(&server.endpoint),
+            json!({}),
+            &peer_runtime::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let rows = f
+        .host
+        .conversations()
+        .read_committed(&f.conversation, None, 8 * 1024 * 1024)
+        .unwrap()
+        .history
+        .messages;
+    assert!(!rows.iter().any(|r| r["kind"] == "agent_reply"));
+    let turn = rows.iter().find(|r| r["kind"] == "agent_turn").unwrap();
+    assert_eq!(turn["quietSummary"]["triggerKind"], "event_wait");
+}

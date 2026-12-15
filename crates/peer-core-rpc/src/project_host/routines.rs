@@ -339,6 +339,7 @@ impl ProjectHostRuntime {
                                 text: &prompt,
                                 attachments: Vec::new(),
                                 context: IsolatedBotContext {
+                                    bus_delivery_ids: Vec::new(),
                                     bus_origin: None,
                                     public_history: None,
                                     background: true,

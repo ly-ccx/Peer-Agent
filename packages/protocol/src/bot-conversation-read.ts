@@ -9,12 +9,16 @@ export interface BotConversationReadAvailability {
 
 /** A continuation is valid only with the original version of the latest window. */
 export interface BotConversationWindowCondition {
+  readonly includeQuietFeed?: boolean;
+  readonly quietFeedVersion?: string;
   readonly sourceVersion?: string;
   readonly deltaCursor?: string;
 }
 
 /** Wire metadata for the Rust interaction window. No status denotes a regular window. */
 export interface BotConversationWindowVersion {
+  readonly quietFeed?: import("./quiet-feed.js").QuietFeedPage;
+  readonly quietFeedStatus?: "full" | "unchanged";
   readonly status?: 'unchanged' | 'delta' | 'refresh';
   readonly sourceVersion?: string;
   readonly baseSourceVersion?: string;

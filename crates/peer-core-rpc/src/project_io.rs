@@ -72,6 +72,10 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "page.archive" => (Write, |ctx, params| pages::handle(ctx, "archive", params)),
         "page.pin" => (Write, |ctx, params| pages::handle(ctx, "pin", params)),
         "project.bot.get" => (Interactive, project_bot_read::handle_bot_get),
+        "project.bot.readQuietItemDetail" => (
+            Interactive,
+            project_bot_read::handle_bot_read_quiet_item_detail,
+        ),
         "project.bot.listSessions" => (Interactive, project_bot_read::handle_bot_list_sessions),
         "project.bot.listObligationGrants" => (
             Interactive,

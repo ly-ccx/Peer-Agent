@@ -407,6 +407,7 @@ contextBridge.exposeInMainWorld('peerAgent', {
   projectAgentWriteInputDraft: (params) => ipcRenderer.invoke('project-agent:write-input-draft', params),
   projectMatter: (params) => ipcRenderer.invoke('project-agent:matter', params),
   projectAgentReadConversation: (params) => ipcRenderer.invoke('project-agent:read-conversation', params),
+  projectBotReadQuietItemDetail: (params) => ipcRenderer.invoke('project-agent:read-quiet-item-detail', params),
   projectAgentReadInputImage: (params) => ipcRenderer.invoke('project-agent:read-input-image', params),
   projectAgentReadEvidence: (params) => ipcRenderer.invoke('project-agent:read-evidence', params),
   projectAgentReadGitStatus: (params) => ipcRenderer.invoke('project-agent:read-git-status', params),

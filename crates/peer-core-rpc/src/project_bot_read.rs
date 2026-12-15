@@ -261,7 +261,18 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             Some(cursor.to_owned())
         }
     };
+    let host = ctx.project_host.host();
+    let include_quiet_feed = params["includeQuietFeed"] == true
+        && params["view"] == "interactions"
+        && process_for.is_none()
+        && params["matterId"].is_null()
+        && conversation_id.is_none_or(|id| {
+            host.profiles()
+                .read(workspace_id)
+                .is_some_and(|p| p.agent_conversation_id.as_deref() == Some(id))
+        });
     let opts = ReadConversationOptions {
+        include_quiet_feed,
         conversation_id: conversation_id.map(str::to_owned),
         source_version,
         delta_cursor,
@@ -288,11 +299,28 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             .and_then(Value::as_str)
             .map(str::to_owned),
     };
-    let mut page = ctx
-        .project_host
-        .host()
+    let mut raw = Default::default();
+    let mut page = host
         .directory()
-        .read_conversation(workspace_id, &opts);
+        .read_conversation_with_turns(workspace_id, &opts, &mut raw);
+    if include_quiet_feed && page["ok"] == true {
+        use peer_project_agent::quiet_feed::{QuietFeedProjector, project_quiet_feed};
+        let feed = project_quiet_feed(
+            QuietFeedProjector {
+                data_home: &ctx.config.data_home,
+                host,
+                workspace_id,
+            },
+            &raw,
+            opts.before.is_none(),
+        );
+        if params["quietFeedVersion"] == feed.feed_version {
+            page["quietFeedStatus"] = json!("unchanged");
+        } else {
+            page["quietFeedStatus"] = json!("full");
+            page["quietFeed"] = json!(feed);
+        }
+    }
     if opts.view.as_deref() == Some("interactions")
         && opts.before.is_none()
         && page["code"] != "NOT_FOUND"
@@ -324,6 +352,27 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
     Ok(page)
 }
 
+pub fn handle_bot_read_quiet_item_detail(
+    ctx: &ServerContext,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let ws = params["workspaceId"].as_str().unwrap_or_default();
+    let detail = serde_json::from_value(params["target"].clone())
+        .ok()
+        .and_then(|target| {
+            peer_project_agent::quiet_feed::read_quiet_item_detail(
+                &ctx.config.data_home,
+                ctx.project_host.host(),
+                ws,
+                &target,
+            )
+            .ok()
+        });
+    Ok(match detail {
+        Some(value) => json!({"ok":true,"detail":value}),
+        None => json!({"ok":false,"code":"NOT_FOUND"}),
+    })
+}
 pub fn handle_bot_list_sessions(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let workspace_id = params
         .get("workspaceId")
@@ -658,5 +707,63 @@ mod tests {
         assert_eq!(read_b["activity"]["phase"], "responding");
 
         engine.shutdown_and_drain().await;
+    }
+}
+
+#[cfg(test)]
+mod quiet_tests {
+    use super::*;
+    #[tokio::test]
+    async fn projection_opt_in_unchanged_and_detail_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let config = crate::CoreServerConfig::new("test", home.path().to_owned());
+        let engine =
+            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
+        let ctx = engine.context_for_client(1);
+        let host = ctx.project_host.host();
+        let (ws, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
+        let (denied, _) = host.bind_workspace(other.path(), Some("Other")).unwrap();
+        let conv = profile.agent_conversation_id.unwrap();
+        let at = "2026-12-11T00:00:00.000Z";
+        for row in [
+            json!({"id":"user","kind":"user_input","role":"user","createdAt":at,"content":"hello"}),
+            json!({"id":"turn","turnId":"turn","role":"assistant","kind":"agent_turn","turnKind":"wake","meta":{"replyCommittedId":"silent"},"createdAt":at,"content":""}),
+        ] {
+            host.conversations()
+                .append_message_idempotent(&conv, &row, at, None)
+                .unwrap();
+        }
+        let mut params = json!({"workspaceId":ws.workspace_id,"view":"interactions","presentationOnly":true,"conversationId":conv});
+        let read = |p: &Value| handle_bot_read_conversation(&ctx, p.clone()).unwrap();
+        let old = read(&params);
+        params["includeQuietFeed"] = json!(false);
+        assert_eq!(read(&params), old);
+        assert!(old.get("quietFeed").is_none());
+        params["includeQuietFeed"] = json!(true);
+        let full = read(&params);
+        assert_eq!(full["messages"], old["messages"]);
+        assert_eq!(full["quietFeedStatus"], "full", "{full}");
+        assert_eq!(
+            full["quietFeed"]["items"][0]["payload"]["turnId"], "turn",
+            "{full}"
+        );
+        params["quietFeedVersion"] = full["quietFeed"]["feedVersion"].clone();
+        let unchanged = read(&params);
+        assert_eq!(unchanged["quietFeedStatus"], "unchanged");
+        assert!(unchanged.get("quietFeed").is_none());
+        let detail = |id: &str| {
+            handle_bot_read_quiet_item_detail(
+                &ctx,
+                json!({"workspaceId":id,"target":full["quietFeed"]["items"][0]["inspectTarget"]}),
+            )
+            .unwrap()
+        };
+        assert_eq!(detail(&ws.workspace_id)["ok"], true);
+        assert_eq!(detail(&denied.workspace_id)["code"], "NOT_FOUND");
+        params["conversationId"] = Value::Null;
+        params["matterId"] = json!("other");
+        assert!(read(&params).get("quietFeedStatus").is_none());
     }
 }
