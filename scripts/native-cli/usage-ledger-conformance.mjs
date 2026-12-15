@@ -167,7 +167,28 @@ for(const [name,bytes,code] of [
  publish(f);assert.deepEqual(nodePeer(f),{ok:false,code});
  assert.deepEqual(readFileSync(f.ledger),bytes);assert.deepEqual(readFileSync(path.join(f.storeDir,'index.jsonl')),index);assert.equal(existsSync(f.intent),false);
 });
-function asyncWriter(command,args,f){return new Promise((resolve,reject)=>{const child=spawn(command,args,{stdio:['pipe','pipe','pipe']});let out='',err='';child.stdout.on('data',c=>out+=c);child.stderr.on('data',c=>err+=c);child.on('error',reject);child.on('exit',code=>code===0?resolve(JSON.parse(out)):reject(Error(err)));child.stdin.end(JSON.stringify({root:f.root,id:f.id,input:f.input}));});}
+function asyncWriter(command, args, f) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { out += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { err += chunk; });
+    child.on('error', reject);
+    child.on('close', (code, signal) => {
+      const diagnostics = () => JSON.stringify({ code, signal, out, err });
+      if (code !== 0) {
+        reject(new Error('Usage writer failed: ' + diagnostics()));
+        return;
+      }
+      try {
+        resolve(JSON.parse(out));
+      } catch (cause) {
+        reject(new Error('Invalid usage writer JSON: ' + diagnostics(), { cause }));
+      }
+    });
+    child.stdin.end(JSON.stringify({ root: f.root, id: f.id, input: f.input }));
+  });
+}
 {
   const f = fixture('race');
   const [a, b] = await Promise.all([asyncWriter(binary, [], f), asyncWriter(binary, [], f)]);
