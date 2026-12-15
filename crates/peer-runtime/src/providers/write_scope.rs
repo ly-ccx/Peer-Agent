@@ -44,6 +44,8 @@ pub(crate) fn recorded(error: &Value) -> Option<InputDiagnostic> {
 #[derive(Clone)]
 pub struct WriteScope {
     root: PathBuf,
+    /// Source checkout identity for Vault only. Never expands readable or writable paths.
+    pub(crate) task_repository: Option<PathBuf>,
     temporary: PathBuf,
     root_identity: String,
     temporary_identity: String,
@@ -83,6 +85,7 @@ impl WriteScope {
         let temporary_identity = identity(&temporary)?;
         Ok(Self {
             root: root.to_owned(),
+            task_repository: None,
             temporary,
             root_identity,
             temporary_identity,

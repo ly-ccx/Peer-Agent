@@ -66,15 +66,13 @@ impl Host<'_> {
             }
             return Some(target);
         }
+        let root = if capability == vault_rules::TASK_COMMIT_CAPABILITY {
+            self.providers.write_scope()?.task_repository.as_deref()?
+        } else {
+            &self.workspace
+        };
         let read = args["path"].as_str().map(Path::new);
-        vault_rules::observe_target(
-            &self.home,
-            workspace,
-            &self.workspace,
-            capability,
-            args,
-            read,
-        )
+        vault_rules::observe_target(&self.home, workspace, root, capability, args, read)
     }
 
     pub(super) fn bind_vault(
@@ -82,7 +80,8 @@ impl Host<'_> {
         capability: &str,
         args: &Value,
     ) -> Result<Option<VaultBinding>, HostError> {
-        if !vault_rules::persistent_capability(capability)
+        if capability != vault_rules::TASK_COMMIT_CAPABILITY
+            && !vault_rules::persistent_capability(capability)
             && peer_protocol::browser::BrowserCapability::from_id(capability).is_none()
         {
             return Ok(None);
@@ -96,6 +95,9 @@ impl Host<'_> {
             return Ok(None);
         };
         let Some(target) = self.vault_target(&workspace, capability, args) else {
+            if capability == vault_rules::TASK_COMMIT_CAPABILITY {
+                return Err(HostError("worktree_identity_mismatch"));
+            }
             return Ok(None);
         };
         let rule = if vault_rules::browser::is_classic_owner(&workspace) {
