@@ -13360,6 +13360,8 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     )
     .unwrap();
     assert_eq!(page.items[0].matter_id.as_deref(), Some(thread));
+    assert!(host.has_pending_wake_work(&workspace));
+    assert!(host.has_pending_foreground_work(&workspace));
     let target = session.session_id.clone();
     let bot = start_mock_server(vec![
         Box::new(|req| {

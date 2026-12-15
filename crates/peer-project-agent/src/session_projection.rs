@@ -2094,6 +2094,14 @@ fn project_session_value(
         && lc.blocked_reason.as_deref() == Some(reason)
     {
         session.insert("blockedReason".into(), json!(reason));
+        if let Some(row) = coordination_request
+            && row["coordinationWakeFailure"].is_object()
+        {
+            session.insert(
+                "coordinationWakeFailure".into(),
+                row["coordinationWakeFailure"].clone(),
+            );
+        }
     }
     session.insert(
         "executionOwnership".into(),

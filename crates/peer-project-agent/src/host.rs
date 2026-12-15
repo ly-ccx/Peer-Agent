@@ -370,6 +370,10 @@ impl PreparedInputDelivery {
             .transpose()
     }
 
+    pub fn has_fresh_input(&self) -> bool {
+        !self.inputs.consumed.is_empty()
+    }
+
     pub fn has_pending_execution(&self) -> bool {
         !self.inputs.pending_execution.is_empty()
     }
@@ -2272,24 +2276,38 @@ impl NativeProjectHost {
         workspace: &str,
         parent: &str,
     ) -> Result<bool, ProjectError> {
-        if self.inputs.has_pending(workspace) || !self.holds_lease(workspace) {
+        if matches!(
+            self.inputs.pending_probe(workspace),
+            crate::input_queue::PendingProbe::Pending { unread: 1.., .. }
+        ) || !self.holds_lease(workspace)
+        {
             return Ok(false);
         }
         let at = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let events: Vec<_> = self
-            .supervisor
-            .coordination_wakes(workspace, Some(parent), at)?
-            .into_iter()
-            .filter(|event| {
-                event["kind"] == "worker_question" && event["payload"]["loopGuardTriggered"] == true
-            })
-            .collect();
-        if events.is_empty() {
-            return Ok(false);
+        let mut changed = false;
+        for event in self.supervisor.coordination_wakes(workspace, None, at)? {
+            let target = event["targetConversationId"].as_str().unwrap_or(parent);
+            let events = std::slice::from_ref(&event);
+            if event["kind"] == "worker_question" && event["payload"]["loopGuardTriggered"] == true
+            {
+                self.supervisor
+                    .settle_coordination_wakes(workspace, target, events, false, false)?;
+            } else if let Some(hold) =
+                self.failure_hold(&Self::thread_hold_key(workspace, parent, target))
+                && hold.hold_until_ms > at
+            {
+                self.supervisor.retry_coordination_wakes(
+                    workspace,
+                    target,
+                    events,
+                    Some(hold.reason.as_str()),
+                )?;
+            } else {
+                continue;
+            }
+            changed = true;
         }
-        self.supervisor
-            .settle_coordination_wakes(workspace, parent, &events, false, false)?;
-        Ok(true)
+        Ok(changed)
     }
 
     fn has_runnable_input(&self, workspace_id: &str) -> Result<bool, ProjectError> {
@@ -2316,6 +2334,9 @@ impl NativeProjectHost {
     pub fn has_pending_wake_work(&self, workspace_id: &str) -> bool {
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         self.inbox.has_pending(workspace_id)
+            || self
+                .supervisor
+                .has_due_coordination_wakes(workspace_id, now_ms)
             || self.has_due_delivery(workspace_id, now_ms)
             || MatterService::new(&self.data_home).has_work(workspace_id)
     }
@@ -2394,6 +2415,36 @@ impl NativeProjectHost {
         workspace_id: &str,
         main_conversation: Option<&str>,
     ) -> Option<DirectRuntimeSelection> {
+        let target = self.pending_wake_target(workspace_id, main_conversation)?;
+        self.resolve_conversation_runtime_selection(workspace_id, &target)
+            .ok()
+    }
+
+    pub fn defer_coordination_after_model_failure(
+        &self,
+        workspace: &str,
+        main: Option<&str>,
+        code: &str,
+    ) -> Result<(), ProjectError> {
+        if self.holds_lease(workspace)
+            && let Some(target) = self.pending_wake_target(workspace, main)
+        {
+            let events = self.supervisor.coordination_wakes(
+                workspace,
+                Some(&target),
+                parse_iso_ms(&now_iso()).unwrap_or(0),
+            )?;
+            self.supervisor
+                .retry_coordination_wakes(workspace, &target, &events, Some(code))?;
+        }
+        Ok(())
+    }
+
+    fn pending_wake_target(
+        &self,
+        workspace_id: &str,
+        main_conversation: Option<&str>,
+    ) -> Option<String> {
         let main_id = main_conversation.map(str::to_owned).or_else(|| {
             self.profiles
                 .read(workspace_id)
@@ -2433,8 +2484,7 @@ impl NativeProjectHost {
         } else {
             main_id
         };
-        self.resolve_conversation_runtime_selection(workspace_id, &target)
-            .ok()
+        Some(target)
     }
 
     /// Run one read-only candidate review wake for a specific `matter_id` thread under a
@@ -3071,6 +3121,14 @@ impl NativeProjectHost {
                     false,
                     false,
                 )?;
+                if self.holds_lease_generation(workspace_id, &epoch) {
+                    self.supervisor.retry_coordination_wakes(
+                        workspace_id,
+                        conv_id,
+                        &events,
+                        Some(err.code),
+                    )?;
+                }
                 let _ = matter_service.record_wake_failure(workspace_id, &events, now_ms, err.code);
                 return Err(err);
             }
@@ -3121,7 +3179,14 @@ impl NativeProjectHost {
                     false,
                     false,
                 )?;
-                if !wake_cancel.is_cancelled() {
+                if !wake_cancel.is_cancelled() && self.holds_lease_generation(workspace_id, &epoch)
+                {
+                    self.supervisor.retry_coordination_wakes(
+                        workspace_id,
+                        conv_id,
+                        &events,
+                        Some(error.code),
+                    )?;
                     let _ = matter_service.record_wake_failure(
                         workspace_id,
                         &events,
@@ -3170,6 +3235,16 @@ impl NativeProjectHost {
                 && outcome.messaged_session_ids.is_empty()
                 && outcome.spawned_session_ids.is_empty(),
         )?;
+        if !wake_cancel.is_cancelled() {
+            let failure = match &outcome.end {
+                TurnEndKind::Failed { code } => Some(code.as_str()),
+                TurnEndKind::CircuitOpen => Some("circuit_open"),
+                _ if !observed => Some("coordination_turn_failed"),
+                _ => None,
+            };
+            self.supervisor
+                .retry_coordination_wakes(workspace_id, conv_id, &events, failure)?;
+        }
         self.publish_matter_changes(workspace_id, &outcome.matter_changes);
         if matter_thread {
             self.settle_matter_thread_wake_outcome(

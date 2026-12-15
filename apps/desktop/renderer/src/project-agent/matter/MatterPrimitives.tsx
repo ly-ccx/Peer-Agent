@@ -1,3 +1,4 @@
+import { matterWaitReason } from './collaboration';
 import type { MatterRun } from '@peer-agent/protocol';
 import type { BotWorkIndex } from '../state/botWorkState';
 import type { DrawerSession } from '../state/drawerState';
@@ -28,7 +29,13 @@ export function MatterBadge({ status, isZh }: { status: keyof typeof statusLabel
 
 export function matterSubline(row: MatterSummary, isZh: boolean) {
   if (row.cancelSettling) return isZh ? '取消处理中' : 'Cancelling';
-  if (row.waitReason) return isZh ? `等 ${row.waitReason}` : `Waiting for ${row.waitReason}`;
+  if (row.waitingOn === 'target_repository') return isZh ? '请选择目标仓库' : 'Select a target repository';
+  if (row.lifecycleState === 'cancelled') return row.cancelReason || (isZh ? '已取消' : 'Cancelled');
+  if (row.waitReason) {
+    const reason = matterWaitReason(row.waitReason, isZh);
+    if (reason !== row.waitReason) return reason;
+    return isZh ? `等 ${reason}` : `Waiting for ${reason}`;
+  }
   if (row.cancelReason) return row.cancelReason;
   if (row.needsYou) return isZh ? '等待你的决定' : 'Waiting for your decision';
   return ({

@@ -1138,6 +1138,16 @@ impl SessionSupervisor {
                     && let (Some(id), Some(revision)) =
                         (row["requestId"].as_str(), row["revision"].as_u64())
                 {
+                    // Retry the local handoff after a crash between failure and escalation.
+                    let wake = &state["parentCoordination"]["wakes"][id];
+                    if wake["kind"] == "worker_question"
+                        && wake["attempts"] == 3
+                        && row["responder"] == "parent"
+                        && let Some(target) = bound.target_conversation()
+                    {
+                        self.escalate_failed_wake(workspace, target, wake, revision)?;
+                        continue;
+                    }
                     hub.commit_parent_coordination(transaction(
                         bound,
                         Command::RecoverWake {
@@ -1216,7 +1226,7 @@ impl SessionSupervisor {
                 "eventId":format!("adr143-{id}-{seq}"),"kind":kind,"workspaceId":workspace,"sessionId":bound.session_id,
                 "at":wake["at"],"payload":payload,
                 "targetConversationId":bound.target_conversation(),
-                "coordinationWakeId":id,"coordinationSeq":seq,"priority":wake["priority"],"binding":bound,
+                "coordinationAttempts":wake["attempts"],"coordinationWakeId":id,"coordinationSeq":seq,"priority":wake["priority"],"binding":bound,
             }));
         }
         ready.sort_by_key(|event| {
@@ -1271,6 +1281,78 @@ impl SessionSupervisor {
         Ok(())
     }
 
+    // Successful model completion alone does not discharge an open question.
+    pub(crate) fn retry_coordination_wakes(
+        &self,
+        workspace: &str,
+        parent: &str,
+        events: &[Value],
+        failure: Option<&str>,
+    ) -> Result<(), ProjectError> {
+        for event in events {
+            let Some(id) = event["coordinationWakeId"].as_str() else {
+                continue;
+            };
+            if failure.is_none() && event["kind"] == "worker_notice" {
+                continue;
+            }
+            let _transition = self.transition_lock()?;
+            let Ok((bound, _)) = self.checked_plan_for_row(workspace, Some(parent), event) else {
+                continue;
+            };
+            let code = failure.unwrap_or("coordination_unanswered");
+            let wake = self
+                .coordination_hub()?
+                .commit_parent_coordination(transaction(
+                    bound,
+                    Command::FailWake {
+                        id: id.into(),
+                        seq: event["coordinationSeq"].as_str().unwrap_or_default().into(),
+                        attempts: event["coordinationAttempts"].as_u64().unwrap_or(0),
+                        code: code.into(),
+                    },
+                ))?;
+            if wake["kind"] == "worker_question" && wake["dueMs"].is_null() {
+                self.escalate_failed_wake(
+                    workspace,
+                    parent,
+                    &wake,
+                    event["payload"]["revision"].as_u64().unwrap_or_default(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn escalate_failed_wake(
+        &self,
+        workspace: &str,
+        parent: &str,
+        wake: &Value,
+        revision: u64,
+    ) -> Result<(), ProjectError> {
+        let code = wake["lastError"]
+            .as_str()
+            .unwrap_or("coordination_wake_failed");
+        self.escalate_worker_question_locked(
+            workspace,
+            parent,
+            EscalateWorkerQuestion {
+                request_id: wake["requestId"].as_str().map(str::to_owned),
+                source_notice_id: None,
+                expected_revision: revision,
+                reason: CoordinationEscalationReason::CoordinationWakeFailed,
+                parent_rationale: format!(
+                    "主机器人未能自动回复（{code}），请检查模型或直接在此回复。"
+                ),
+                recommended_option_id: None,
+                question: None,
+                options: None,
+            },
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn settle_coordination_wakes(
         &self,
         workspace: &str,
@@ -1321,9 +1403,9 @@ impl SessionSupervisor {
                 }
                 continue;
             }
-            // A successful turn observes a question even when it defers the answer.
+            // Only notices can be settled by observation. Questions require an answer.
             // User receipts retain their delivery obligation until consumed.
-            if !observe || event["kind"] == "user_decision_receipt" {
+            if !observe || event["kind"] != "worker_notice" {
                 continue;
             }
             let bound = stored_binding(event)?;
@@ -1354,6 +1436,74 @@ impl SessionSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_question_transfers_once_to_user_without_permission_request() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(root.path(), Some("Wake Bot")).unwrap();
+        let workspace = entry.workspace_id;
+        let parent = profile.agent_conversation_id.unwrap();
+        host.ensure_lease(&workspace).unwrap();
+        let supervisor = host.supervisor();
+        let plan = json!({
+            "planId":"retry-plan","conversationId":"worker","title":"Question","status":"accepted","updatedAt":now_iso(),
+            "delegationOrigin":{"workspaceId":workspace,"parentConversationId":parent,
+                "workerConversationId":"worker","sessionId":"retry-session","executionGeneration":"execution",
+                "depth":1,"phase":"running","readOnly":true},
+            "runner":{"status":"blocked","blockedReason":"waiting_parent_agent"},
+        });
+        supervisor.save_plan_json(&plan).unwrap();
+        let commit = |command, now_ms| {
+            let mut tx = transaction(binding(&plan, None).unwrap(), command);
+            tx.now_ms = now_ms;
+            host.coordination().commit_parent_coordination(tx).unwrap()
+        };
+        let row = commit(
+            Command::Question {
+                call_id: "question".into(),
+                legacy_request_id: None,
+                checkpoint_ref: "checkpoint".into(),
+                payload: validate_parent_question(json!({"question":"Which path?"})).unwrap(),
+                max_rounds: MAX_PARENT_QA_ROUNDS,
+                answer_observed_without_progress: false,
+            },
+            0,
+        );
+        let id = row["requestId"].as_str().unwrap();
+        for (attempts, at) in [(0, 0), (1, 15000)] {
+            commit(
+                Command::FailWake {
+                    id: id.into(),
+                    seq: row["seq"].as_str().unwrap().into(),
+                    attempts,
+                    code: "model_timeout".into(),
+                },
+                at,
+            );
+            assert!(!supervisor.has_due_coordination_wakes(&workspace, at + 1));
+        }
+        let events = supervisor
+            .coordination_wakes(&workspace, None, 75000)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        supervisor
+            .settle_coordination_wakes(&workspace, &parent, &events, true, true)
+            .unwrap();
+        assert!(host.has_pending_wake_work(&workspace));
+        supervisor
+            .retry_coordination_wakes(&workspace, &parent, &events, None)
+            .unwrap();
+        supervisor.recover_parent_coordination(&workspace).unwrap();
+        let state = host.coordination().read_state(&workspace).unwrap();
+        let request = &state["agentRequests"][id];
+        assert_eq!(request["responder"], "user");
+        assert_eq!(request["revision"], 2);
+        assert_eq!(request["escalationReason"], "coordination_wake_failed");
+        assert!(request["linkedNativeGate"].is_null());
+        assert!(!supervisor.has_due_coordination_wakes(&workspace, i64::MAX));
+    }
 
     #[test]
     fn competing_parent_escalations_publish_one_card_revision() {

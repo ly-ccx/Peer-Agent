@@ -297,6 +297,7 @@ pub enum MatterReviewPhase {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MatterWaitingOn {
+    TargetRepository,
     ParentBot,
     Owner,
     External,
@@ -374,31 +375,7 @@ pub fn derive_matter_lifecycle(
             Some(MatterWaitingOn::Owner),
         );
     }
-    if status == "waiting" {
-        return (
-            MatterLifecycleState::WaitingInput,
-            Some(waiting_from_source(doc)),
-        );
-    }
     let latest = runs.first();
-    if matches!(
-        latest.and_then(|run| run["hostStatus"].as_str()),
-        Some("result_ready" | "verifying")
-    ) {
-        return (MatterLifecycleState::InReview, None);
-    }
-    if latest.is_some_and(|run| {
-        run["state"] == "blocked"
-            || matches!(
-                run["hostStatus"].as_str(),
-                Some("blocked" | "waiting_agent")
-            )
-    }) {
-        return (
-            MatterLifecycleState::WaitingInput,
-            Some(MatterWaitingOn::ParentBot),
-        );
-    }
     if latest.is_some_and(|run| {
         matches!(
             run["hostStatus"].as_str(),
@@ -408,6 +385,43 @@ pub fn derive_matter_lifecycle(
         return (
             MatterLifecycleState::WaitingInput,
             Some(MatterWaitingOn::Owner),
+        );
+    }
+    if (status != "waiting" || doc["waiting"]["source"]["kind"] == "worker_coordination")
+        && doc["activeRunId"].as_str().is_none_or(str::is_empty)
+        && latest.is_some_and(|run| run["hostStatus"] == "cancelled" || run["state"] == "cancelled")
+    {
+        return (MatterLifecycleState::Cancelled, None);
+    }
+    if latest.is_some_and(|run| {
+        run["nextAction"] == "retry-isolation"
+            || run["blockReason"] == "needs-target"
+            || run["failureCode"] == "needs-target"
+            || run["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "needs-target"
+    }) {
+        return (
+            MatterLifecycleState::WaitingInput,
+            Some(MatterWaitingOn::TargetRepository),
+        );
+    }
+    if status == "waiting" {
+        return (
+            MatterLifecycleState::WaitingInput,
+            Some(waiting_from_source(doc)),
+        );
+    }
+    if matches!(
+        latest.and_then(|run| run["hostStatus"].as_str()),
+        Some("result_ready" | "verifying")
+    ) {
+        return (MatterLifecycleState::InReview, None);
+    }
+    if latest.is_some_and(|run| {
+        run["hostStatus"] == "waiting_agent" || run["blockReason"] == "waiting_parent_agent"
+    }) {
+        return (
+            MatterLifecycleState::WaitingInput,
+            Some(MatterWaitingOn::ParentBot),
         );
     }
     // A stopped run is not a live execution. WaitingInput without a role keeps
@@ -578,7 +592,6 @@ mod lifecycle_tests {
             "interrupted",
             "awaiting_outcome",
             "paused",
-            "cancelled",
         ] {
             let stopped = derive_matter_lifecycle(
                 &json!({"status":"in_progress"}),
@@ -595,7 +608,6 @@ mod lifecycle_tests {
             "interrupted",
             "awaiting_outcome",
             "paused",
-            "cancelled",
         ] {
             let stopped = derive_matter_lifecycle(
                 &json!({"status":"in_progress"}),
@@ -607,6 +619,31 @@ mod lifecycle_tests {
         }
         assert_eq!(
             derive_matter_lifecycle(&pending, &[json!({"state":"blocked"})], &[],),
+            (MatterLifecycleState::WaitingInput, None)
+        );
+        for run in [
+            json!({"state":"blocked","blockReason":"needs-target"}),
+            json!({"nextAction":"retry-isolation"}),
+        ] {
+            assert_eq!(
+                derive_matter_lifecycle(&pending, &[run], &[]),
+                (
+                    MatterLifecycleState::WaitingInput,
+                    Some(MatterWaitingOn::TargetRepository)
+                )
+            );
+        }
+        for run in [
+            json!({"state":"cancelled"}),
+            json!({"hostStatus":"cancelled"}),
+        ] {
+            assert_eq!(
+                derive_matter_lifecycle(&pending, &[run], &[]),
+                (MatterLifecycleState::Cancelled, None)
+            );
+        }
+        assert_eq!(
+            derive_matter_lifecycle(&pending, &[json!({"hostStatus":"waiting_agent"})], &[]),
             (
                 MatterLifecycleState::WaitingInput,
                 Some(MatterWaitingOn::ParentBot)

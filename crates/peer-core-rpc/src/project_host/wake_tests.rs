@@ -605,6 +605,88 @@ async fn paused_after_user_failure_admits_background_wakes_and_runtime_switch_cl
         "idle workspace with paused user input should pause heartbeat"
     );
 
+    // A persisted Matter question alone must pierce the stale user failure pause.
+    use peer_runtime::parent_coordination::{
+        journal::{Binding, Command as JournalCommand, Transaction},
+        validate_parent_question,
+    };
+    let parent = runtime
+        .host
+        .profiles()
+        .read(&workspace)
+        .unwrap()
+        .agent_conversation_id
+        .unwrap();
+    let thread = "matter-thread";
+    runtime
+        .host
+        .conversations()
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(thread),
+                title: "Matter thread",
+                workspace_id: &workspace,
+                workspace_path: None,
+                role: "matter_thread",
+                parent_conversation_id: Some(&parent),
+                mode: "project_agent",
+                created_at: &now_iso(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    runtime.host.supervisor().save_plan_json(&json!({
+        "planId":"wake-plan","conversationId":"worker","title":"Question","status":"accepted","updatedAt":now_iso(),
+        "delegationOrigin":{"workspaceId":workspace,"parentConversationId":parent,
+            "workerConversationId":"worker","sessionId":"wake-session","executionGeneration":"execution",
+            "matterId":thread,"matterThreadConversationId":thread,"depth":1,"phase":"running","readOnly":true},
+        "runner":{"status":"blocked","blockedReason":"waiting_parent_agent"}
+    })).unwrap();
+    let question = Transaction {
+        binding: Binding {
+            workspace_id: workspace.clone(),
+            parent_conversation_id: parent,
+            session_id: "wake-session".into(),
+            follow_up_epoch: 0,
+            execution_epoch: "execution".into(),
+            goal_revision: 0,
+            plan_id: "wake-plan".into(),
+            worker_conversation_id: "worker".into(),
+            matter_id: Some(thread.into()),
+            target_conversation_id: Some(thread.into()),
+        },
+        at: now_iso(),
+        now_ms: 0,
+        command: JournalCommand::Question {
+            call_id: "q1".into(),
+            legacy_request_id: None,
+            payload: validate_parent_question(json!({"question":"Which path?"})).unwrap(),
+            checkpoint_ref: "checkpoint".into(),
+            max_rounds: 6,
+            answer_observed_without_progress: false,
+        },
+    };
+    runtime
+        .host
+        .coordination()
+        .append_event(&workspace, question.event())
+        .unwrap();
+    assert!(!runtime.host.inbox().has_pending(&workspace));
+    assert!(runtime.host.has_pending_wake_work(&workspace));
+    assert!(!runtime.is_paused_after_failure(&workspace));
+    runtime.wake_workspace_from_heartbeat(&workspace);
+    wait_for_pump_exit(runtime, &workspace).await;
+    let state = runtime.host.coordination().read_state(&workspace).unwrap();
+    let wake = state["parentCoordination"]["wakes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(wake["attempts"], 1, "{wake}");
+    assert!(!runtime.host.has_pending_wake_work(&workspace));
+
     // Enqueue a background worker wake event in inbox -> heartbeat must NOT be paused!
     runtime
         .host

@@ -1,3 +1,4 @@
+import { matterWaitReason } from './collaboration';
 import { MatterWaitLinks } from './MatterWaitLinks';
 import { DecisionGateView, MatterAttentionStrip } from './DecisionGateCard';
 import { MatterEvidence, matterEvidenceTask, type OpenMatterEvidence } from './MatterEvidence';
@@ -387,7 +388,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
               {ownerWait ? <div className="matter-callout-card is-owner">
                 <div className="matter-callout-copy">
                   <strong className="matter-callout-title"><PeerIcon name="warning" size={14} /><span>{i18n.t('projectAgent.matterDetail.ownerConfirmTitle', { host })}</span></strong>
-                  <span className="matter-callout-desc">{matter.waitingOn?.reason || matter.waiting?.reason || i18n.t('projectAgent.matterDetail.ownerConfirmDescription')}</span>
+                  <span className="matter-callout-desc">{matterWaitReason(matter.waitingOn?.reason || matter.waiting?.reason || i18n.t('projectAgent.matterDetail.ownerConfirmDescription'), isZh)}</span>
                 </div>
                 <div className="matter-role-actions">
                   <button type="button" className="matter-role-go" disabled={busy} onClick={() => void closeNow()}>
@@ -681,7 +682,7 @@ function MatterStateDetails({ workspaceId, matter, runs, i18n, error, omitCurren
   ].filter(Boolean);
   return <>
     {matter.waiting && status !== 'attention' && matter.waiting.source.ref !== matter.needsYouDecision?.requestId && <div className="matter-ledger-banner" data-tone="wait">
-      <strong>{zh ? '等待中' : 'Waiting'}</strong><p>{matter.waiting.reason}</p>
+      <strong>{zh ? '等待中' : 'Waiting'}</strong><p>{matterWaitReason(matter.waiting.reason, zh)}</p>
     </div>}
     {status !== 'delivered' && reasons.length > 0 && <div className="matter-ledger-banner" data-tone="warning" role="status">
       <strong>{zh ? '结项前待核对' : 'Before closing'}</strong>

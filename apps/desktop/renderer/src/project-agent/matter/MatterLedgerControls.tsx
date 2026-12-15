@@ -1,3 +1,4 @@
+import { matterWaitReason } from './collaboration';
 import { useRef, useState, type FormEvent } from 'react';
 import type { Matter, MatterClosingBlocker, MatterExternalLinkInput, MatterResult, MatterRun } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -141,7 +142,7 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
 
   return <section className="matter-thin-ledger" aria-label={zh ? '执行与结案' : 'Execution and closure'}>
     {showTitle && <h3>{matter.title}</h3>}
-    {wait && <p className="matter-thin-wait">{zh ? '阻塞项' : 'Blocker'} · {wait}</p>}
+    {wait && <p className="matter-thin-wait">{zh ? '阻塞项' : 'Blocker'} · {matterWaitReason(wait, zh)}</p>}
     <dl className="matter-thin-kv">
       <div><dt>{zh ? '执行引擎' : 'Engine'}</dt><dd>
         {engineName}{branch && <> · <code>{branch}</code></>}

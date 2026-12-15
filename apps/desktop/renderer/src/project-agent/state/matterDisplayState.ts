@@ -69,6 +69,7 @@ const LIFECYCLE_KEYS: Record<MatterLifecycleState, TranslationKey> = {
 
 const WAIT_KEYS: Record<MatterWaitingOn, TranslationKey> = {
   owner: 'projectAgent.workPanel.lifecycle.wait.owner',
+  target_repository: 'projectAgent.workPanel.lifecycle.wait.target_repository',
   parent_bot: 'projectAgent.workPanel.lifecycle.wait.parent_bot',
   external: 'projectAgent.workPanel.lifecycle.wait.external',
 };
@@ -88,7 +89,7 @@ export function isMatterLifecycleState(value: unknown): value is MatterLifecycle
 
 /** Collaboration wait is a role. The older dossier wait is an object and stays out of this hint. */
 export function collaborationWaitingOn(value: unknown): MatterWaitingOn | undefined {
-  return value === 'owner' || value === 'parent_bot' || value === 'external' ? value : undefined;
+  return value === 'target_repository' || value === 'owner' || value === 'parent_bot' || value === 'external' ? value : undefined;
 }
 
 export function lifecycleDisplayState(state: MatterLifecycleState, waitingOn?: MatterWaitingOn): MatterDisplayState {
@@ -144,6 +145,9 @@ export function matterPresentation(matter: MatterDisplayInput): MatterPresentati
     return { display, labelKey: matterDisplayKey(display), ...(reviewPhase ? { reviewPhase } : {}) };
   }
   const waiting = collaborationWaitingOn(matter.waitingOn);
+  if (matter.lifecycleState === 'waiting_input' && waiting === 'target_repository') {
+    return { display, labelKey: WAIT_KEYS.target_repository, lifecycle: matter.lifecycleState };
+  }
   const unstarted = matter.lifecycleState === 'queued' && isUnstartedMatterDraft(matter);
   const labelKey = display === 'verification_failed' ? matterDisplayKey('verification_failed')
     : display === 'blocked' ? matterDisplayKey('blocked')
@@ -240,7 +244,7 @@ export function deriveMatterDisplayState(matter: MatterDisplayInput): MatterDisp
     if (matter.lifecycleState === 'done' || matter.lifecycleState === 'cancelled') {
       return lifecycleDisplayState(matter.lifecycleState, waiting);
     }
-    if (matter.lifecycleState === 'waiting_input' && (waiting === 'parent_bot' || waiting === 'external')) return 'waiting';
+    if (matter.lifecycleState === 'waiting_input' && (waiting === 'target_repository' || waiting === 'parent_bot' || waiting === 'external')) return 'waiting';
     const person = Boolean(matter.needsYou || unresolvedDecision(matter));
     if (matter.lifecycleState === 'waiting_input' && waiting === 'owner' && (person || !hostFailed(matter))) return 'attention';
     if (hostVerificationFailed(matter)) return 'verification_failed';

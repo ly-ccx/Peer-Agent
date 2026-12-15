@@ -246,17 +246,22 @@ fn row_summary(
         Some(read) if !id.is_empty() => read.run_summary_signal(id)?,
         _ => (0, None),
     };
+    let mut lifecycle_run = None;
     let mut projected_doc = None;
     let mut candidate_review = Value::Null;
     if let Some(read) = read
         && (matches!(
             latest_host_status.as_deref(),
-            Some("result_ready" | "accepted" | "verifying")
-        ) || worker_wait_run(doc).is_some()
+            Some("result_ready" | "accepted" | "verifying" | "blocked" | "cancelled")
+        ) || (run_count > 0 && latest_host_status.is_none())
+            || worker_wait_run(doc).is_some()
             || doc["status"] == "delivered")
         && let Some(mut latest_run) = read.runs(id, 0, 1, false)?.into_iter().next()
     {
-        if latest_host_status.as_deref() == Some("result_ready") {
+        if latest_host_status.as_deref() == Some("result_ready")
+            || latest_run["state"] == "blocked"
+            || latest_run["hostStatus"] == "blocked"
+        {
             project_run_host_status(home, scope, &mut latest_run);
             if let Some(status) = latest_run["hostStatus"].as_str() {
                 latest_host_status = Some(status.to_owned());
@@ -272,6 +277,7 @@ fn row_summary(
             let projected = projected_doc.insert(doc.clone());
             set_state(projected, Status::InProgress, None)?;
         }
+        lifecycle_run = Some(latest_run);
     }
     let doc = projected_doc.as_ref().unwrap_or(doc);
     let events = read
@@ -279,9 +285,12 @@ fn row_summary(
         .map(|read| read.open_collaboration_events(id))
         .transpose()?
         .unwrap_or_default();
-    let runs = latest_host_status
-        .as_ref()
-        .map(|status| json!({"hostStatus": status}))
+    let runs = lifecycle_run
+        .or_else(|| {
+            latest_host_status
+                .as_ref()
+                .map(|status| json!({"hostStatus": status}))
+        })
         .into_iter()
         .collect::<Vec<_>>();
     let (lifecycle, waiting_on) =

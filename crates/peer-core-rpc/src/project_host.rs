@@ -1519,15 +1519,15 @@ impl ProjectHostRuntime {
             return false;
         }
         // A wake queued while the current turn was running can outlive its failure.
+        if let Some(parent) = conv_id.as_deref()
+            && self
+                .host
+                .settle_held_coordination(workspace_id, parent)
+                .unwrap_or(false)
+        {
+            self.emit_changed(vec![workspace_id.to_owned()]);
+        }
         if self.is_paused_after_failure(workspace_id) {
-            if let Some(parent) = conv_id.as_deref()
-                && self
-                    .host
-                    .settle_held_coordination(workspace_id, parent)
-                    .unwrap_or(false)
-            {
-                self.emit_changed(vec![workspace_id.to_owned()]);
-            }
             return false;
         }
         if !self.ensure_workspace_ready(workspace_id, loop_cancel).await {
@@ -1634,6 +1634,26 @@ impl ProjectHostRuntime {
                         self.emit_conversation_changed(workspace_id, conv_id.as_deref());
                     }
                 }
+                // A previously delivered input may remain pending after model failure.
+                // Only a fresh send preempts a due wake's failure settlement.
+                if !prepared
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.has_fresh_input())
+                {
+                    let code = match &result {
+                        Err(_) => "MODEL_PREPARATION_TIMEOUT",
+                        Ok(Err(RoleLoadFailure::Runtime(denied))) => denied.code,
+                        _ => "MODEL_UNAVAILABLE",
+                    };
+                    if let Err(error) = self.host.defer_coordination_after_model_failure(
+                        workspace_id,
+                        conv_id.as_deref(),
+                        code,
+                    ) {
+                        stderr_line(format_args!("coordination wake failure: {}", error.code));
+                    }
+                    self.emit_changed(vec![workspace_id.to_owned()]);
+                }
                 if let Ok(promoted) = self
                     .host
                     .supervisor()
@@ -1667,6 +1687,9 @@ impl ProjectHostRuntime {
                     Err(_) => {
                         turn_cancel.cancel();
                         self.block_delivery(workspace_id, InputDeliveryStage::Model, "MODEL_PREPARATION_TIMEOUT");
+                        if !prepared.as_ref().is_some_and(|delivery| delivery.has_fresh_input()) {
+                            let _ = self.host.defer_coordination_after_model_failure(workspace_id,conv_id.as_deref(),"MODEL_PREPARATION_TIMEOUT");
+                        }
                         self.pause_after_failure(workspace_id);
                         return true;
                     }
