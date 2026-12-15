@@ -413,3 +413,19 @@ test('workerEvents helpers and statusChangeSummary produce readable progress for
     { sessionId: 'run-done', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'accepted' },
   ], true), null);
 });
+
+test('old terminal cleanup is neutral and historical while current cancellation is real', () => {
+  const activities = ['A', 'B', 'C'].map((sessionId, seq) => ({
+    activityId: sessionId, seq, kind: 'status_changed', actorKind: 'host', body: '', createdAt: '2026-12-15',
+    payload: { sessionId, previousHostStatus: seq ? 'running' : 'cancelled', hostStatus: seq === 1 ? 'failed' : 'cancelled',
+      ...(!seq && { liveIsolationLost: true, worktreeCleanup: { reason: 'auto_gc' } }) },
+  }));
+  const entries = foldMatterTimelineMilestones({ activities, events: [], isZh: true, activeRunId: 'C' });
+  assert.equal(entries[2]?.body, '历史工作树已清理');
+  assert.equal(entries[2]?.tone, 'default');
+  assert.match(entries[1]!.title, /^历史执行 ·/);
+  assert.doesNotMatch(entries[0]!.title, /历史执行/);
+  assert.equal(entries[0]?.tone, 'highlight');
+  assert.equal(statusChangeSummary(activities[0]!.payload, false), 'Historical worktree cleaned');
+  assert.equal(statusChangeSummary({ prev: 'cancelled', next: 'cancelled' }, true), '历史工作树已清理');
+});

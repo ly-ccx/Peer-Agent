@@ -523,10 +523,14 @@ impl SessionSupervisor {
         }
         let profile = self
             .profiles
-            .read(workspace)
+            .read_strict(workspace)?
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("out_of_scope"))?;
-        if profile.agent_conversation_id.as_deref() != Some(&stored.parent_conversation_id) {
+        if !crate::runtime_binding::authorized_main_conversation(
+            &self.conversations,
+            &profile,
+            &stored.parent_conversation_id,
+        )? {
             return Err(ProjectError::code("out_of_scope"));
         }
         if stored.matter_id.is_some() {
@@ -791,6 +795,7 @@ impl SessionSupervisor {
                 Ok(None)
             };
         }
+        self.checked_plan_for_row(workspace, parent_thread, row)?;
         let bound = binding(plan, None)?;
         if json!(bound) != row["binding"]
             || parent_thread.is_some_and(|thread| Some(thread) != bound.target_conversation())
@@ -1193,8 +1198,27 @@ impl SessionSupervisor {
             {
                 continue;
             }
-            let Ok((bound, plan)) = self.checked_plan_for_row(workspace, parent, wake) else {
+            // A scoped scan normally sees wakes for other threads too.
+            if parent.is_some_and(|id| {
+                stored_binding(wake).is_ok_and(|b| b.target_conversation() != Some(id))
+            }) {
                 continue;
+            }
+            let (bound, plan) = match self.checked_plan_for_row(workspace, parent, wake) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let permanent = matches!(
+                        error.code,
+                        "out_of_scope" | "coordination_request_stale" | "superseded"
+                    );
+                    eprintln!(
+                        "{}",
+                        json!({"event":"coordination_wake_filtered","workspaceId":workspace,"wakeId":wake["id"],"seq":wake["seq"],"reason":error.code,"retryable":!permanent})
+                    );
+                    // Leave the journal untouched for the next scan. One bad read
+                    // must not starve unrelated sessions.
+                    continue;
+                }
             };
             if matches!(kind, "worker_notice" | "worker_question")
                 && Self::is_handoff_repair_epoch(&plan)
@@ -1208,6 +1232,11 @@ impl SessionSupervisor {
             } else {
                 &state["agentRequests"][wake["requestId"].as_str().unwrap_or("")]
             };
+            if kind == "worker_question"
+                && (row["status"] != "open" || row["responder"] != "parent")
+            {
+                continue;
+            }
             let safe = crate::coordination_log::safe_coordination_row(&self.data_home, &plan, row);
             let payload = match kind {
                 "worker_notice" => {
@@ -1436,6 +1465,128 @@ impl SessionSupervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_scope_requires_each_link_to_be_a_direct_thread_of_the_same_root() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, mut profile) = host.bind_workspace(dir.path(), None).unwrap();
+        let (_, foreign) = host.bind_workspace(other.path(), None).unwrap();
+        let root = profile.agent_conversation_id.clone().unwrap();
+        let foreign = foreign.agent_conversation_id.unwrap();
+        let store = host.conversations();
+        let mut previous = root.clone();
+        for (id, role) in [
+            ("middle", "project_agent"),
+            ("tail", "project_agent"),
+            ("matter", "matter_thread"),
+            ("worker", "work_session"),
+        ] {
+            store
+                .create_project_conversation(
+                    &peer_store::NewProjectConversation {
+                        id: Some(id),
+                        title: "Test",
+                        workspace_id: &entry.workspace_id,
+                        workspace_path: None,
+                        role,
+                        parent_conversation_id: None,
+                        mode: "project_agent",
+                        created_at: &now_iso(),
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            store
+                .fixture_edit_metadata(id, |row| row["directConversationRoot"] = json!(root))
+                .unwrap();
+            if role == "project_agent" {
+                store
+                    .fixture_edit_metadata(&previous, |row| row["handoffDestinationId"] = json!(id))
+                    .unwrap();
+                previous = id.to_owned();
+            }
+        }
+        profile.active_conversation_id = Some("tail".into());
+        let allowed =
+            |id| crate::runtime_binding::authorized_main_conversation(store, &profile, id).unwrap();
+        for id in [&root, "middle", "tail"] {
+            assert!(allowed(id));
+        }
+        for id in [foreign.as_str(), "matter", "worker", "forged"] {
+            store
+                .fixture_edit_metadata(&root, |row| row["handoffDestinationId"] = json!(id))
+                .unwrap();
+            assert!(!allowed(id));
+            assert!(!allowed("tail"));
+        }
+    }
+
+    #[test]
+    fn restart_scans_only_open_questions_without_reissuing_closed_requests() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(root.path(), None).unwrap();
+        let workspace = entry.workspace_id;
+        host.ensure_lease(&workspace).unwrap();
+        let mut requests = vec![];
+        for index in 0..3 {
+            let plan = json!({
+                "planId":format!("plan-{index}"),"conversationId":format!("worker-{index}"),"title":"Question","status":"executing","updatedAt":now_iso(),
+                "delegationOrigin":{"workspaceId":workspace,"parentConversationId":profile.agent_conversation_id,
+                    "workerConversationId":format!("worker-{index}"),"sessionId":format!("session-{index}"),"executionGeneration":"execution",
+                    "depth":1,"phase":"running","readOnly":true},
+                "runner":{"status":"blocked","blockedReason":"waiting_parent_agent"}
+            });
+            host.supervisor().save_plan_json(&plan).unwrap();
+            let commit = |command| {
+                host.coordination()
+                    .commit_parent_coordination(transaction(binding(&plan, None).unwrap(), command))
+                    .unwrap()
+            };
+            let question = commit(Command::Question {
+                call_id: format!("call-{index}"),
+                legacy_request_id: None,
+                checkpoint_ref: "checkpoint".into(),
+                payload: validate_parent_question(json!({"question":"Which path?"})).unwrap(),
+                max_rounds: MAX_PARENT_QA_ROUNDS,
+                answer_observed_without_progress: false,
+            });
+            if index < 2 {
+                commit(Command::Close {
+                    request_id: question["requestId"].as_str().unwrap().into(),
+                    expected_revision: 1,
+                    reason: "cancelled".into(),
+                });
+            }
+            requests.push(question);
+        }
+        host.close();
+        let restarted = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        restarted.ensure_lease(&workspace).unwrap();
+        for _ in 0..2 {
+            let supervisor = restarted.supervisor();
+            supervisor.recover_parent_coordination(&workspace).unwrap();
+            let events = supervisor
+                .coordination_wakes(&workspace, None, i64::MAX)
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["payload"]["requestId"], requests[2]["requestId"]);
+            assert_eq!(events[0]["coordinationSeq"], requests[2]["seq"]);
+            let state = restarted.coordination().read_state(&workspace).unwrap();
+            assert_eq!(state["agentRequests"].as_object().unwrap().len(), 3);
+            for prior in &requests[..2] {
+                assert_eq!(
+                    state["agentRequests"][prior["requestId"].as_str().unwrap()]["status"],
+                    "closed"
+                );
+            }
+        }
+    }
 
     #[test]
     fn exhausted_question_transfers_once_to_user_without_permission_request() {

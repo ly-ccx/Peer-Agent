@@ -1,10 +1,11 @@
+import { createI18n } from '@peer-agent/i18n';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { WorkingPlanStepStatus, WorkingPlanView } from '@peer-agent/protocol';
 import { useMotionAllowed } from '../../app/hooks/useMotionAllowed';
 import { PeerIcon, type PeerIconName } from '../../ui/icons';
 import '../styles/task-working-plan-strip.css';
 
-type PlanExecutionState = 'running' | 'inactive' | 'stopped' | 'failed' | 'blocked';
+type PlanExecutionState = 'waiting_parent_agent' | 'running' | 'inactive' | 'stopped' | 'failed' | 'blocked';
 type PlanStatus = WorkingPlanStepStatus | 'stopped' | 'failed' | 'inactive';
 
 const stepIcons: Record<Exclude<PlanStatus, 'in_progress'>, PeerIconName> = {
@@ -104,7 +105,9 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
     ? { pending: '待处理', in_progress: '进行中', completed: '已完成', blocked: '受阻', stopped: '已停止', failed: '执行失败', inactive: '未在执行' }
     : { pending: 'Pending', in_progress: 'In progress', completed: 'Completed', blocked: 'Blocked', stopped: 'Stopped', failed: 'Failed', inactive: 'Inactive' };
   const planLabel = isZh ? '执行计划' : 'Working plan';
-  const preview = status === 'in_progress' ? current?.title : statuses[status];
+  const waiting = executionState === 'waiting_parent_agent' && !blocked && !workingPlan.steps.some(step => step.status === 'blocked');
+  const label = waiting ? createI18n(isZh ? 'zh-CN' : 'en-US').t('projectAgent.plan.waitingBot') : statuses[status];
+  const preview = waiting ? `${label} ·` : status === 'in_progress' ? current?.title : statuses[status];
   const progressLabel = isZh ? `已完成 ${completed} 项，共 ${total} 项` : `${completed} of ${total} steps completed`;
   const progressRatio = total > 0 ? Math.max(0, Math.min(1, completed / total)) : 0;
 
@@ -154,7 +157,7 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
         aria-hidden={!expanded} aria-label={isZh ? '计划步骤' : 'Plan steps'} data-open={expanded} data-status={status}>
         <div className="bot-working-plan-head">
           <PlanIndicator status={status} animate={expanded && motionAllowed} />
-          <span className="bot-working-plan-head-label">{planLabel} · {statuses[status]}</span>
+          <span className="bot-working-plan-head-label">{planLabel} · {label}</span>
           <div className="bot-working-plan-meter-wrap">
             <div className="bot-working-plan-track" role="progressbar" aria-label={planLabel}
               aria-valuemin={0} aria-valuemax={total} aria-valuenow={completed} aria-valuetext={progressLabel}

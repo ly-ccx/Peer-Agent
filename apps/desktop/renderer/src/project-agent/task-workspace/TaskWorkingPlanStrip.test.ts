@@ -1,3 +1,4 @@
+import { createI18n } from '@peer-agent/i18n';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -25,6 +26,7 @@ function component(motionAllowed = true) {
   let disclosure = 'closed';
   const jsx = (type: unknown, props: unknown) => typeof type === 'function' ? type(props) : { type, props };
   const imports: Record<string, unknown> = {
+    '@peer-agent/i18n': { createI18n },
     react: {
       useEffect() {},
       useLayoutEffect() {},
@@ -216,4 +218,17 @@ test('working plan strip is absent for missing and empty plans', () => {
   const render = component();
   assert.equal(render({ workingPlan: undefined }), null);
   assert.equal(render({ workingPlan: { ...plan, steps: [] } }), null);
+});
+
+test('Bot wait is neutral while hard blockers retain their warning', () => {
+  const render = component();
+  const workingPlan = { ...plan, total: 3, completed: 0, blocked: 0, steps: [plan.steps[1]!, plan.steps[2]!, plan.steps[2]!] };
+  const preview = (state: 'waiting_parent_agent' | 'blocked', isZh: boolean, value = workingPlan) => {
+    const [button] = nodes(render({ workingPlan: value, executionState: state, isZh }), 'button');
+    return nodes(button, 'span').flatMap(node => node.props.children).join(' ');
+  };
+  assert.match(preview('waiting_parent_agent', true), /等待主 Bot · 0 \/ 3/);
+  assert.match(preview('waiting_parent_agent', false), /Waiting on Bot ·/);
+  assert.match(preview('blocked', true), /受阻/);
+  assert.match(preview('waiting_parent_agent', true, { ...workingPlan, blocked: 1 }), /受阻/);
 });

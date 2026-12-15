@@ -302,8 +302,10 @@ fn read_coordination_log(
     snapshot: fn(&Path, &str, &[&str]) -> Result<CoordinationProjection, ProjectError>,
 ) -> Result<CoordinationLogPage, ProjectError> {
     let profile = authorized_profile(home, &query.workspace_id)?;
+    let conversations = peer_store::ConversationStore::new(home);
     let parent = profile
         .agent_conversation_id
+        .as_deref()
         .ok_or_else(|| ProjectError::code(OUT_OF_SCOPE))?;
     let limit = query.limit.unwrap_or(20);
     if !(1..=50).contains(&limit)
@@ -319,15 +321,19 @@ fn read_coordination_log(
         let Some(id) = origin["sessionId"].as_str() else {
             continue;
         };
-        if origin["parentConversationId"] == parent
-            && query
-                .session_id
-                .as_deref()
-                .is_none_or(|session| session == id)
+        if query
+            .session_id
+            .as_deref()
+            .is_none_or(|session| session == id)
             && query
                 .matter_id
                 .as_deref()
                 .is_none_or(|matter| origin["matterId"] == matter)
+            && crate::runtime_binding::authorized_main_conversation(
+                &conversations,
+                &profile,
+                origin["parentConversationId"].as_str().unwrap_or_default(),
+            )?
         {
             plans.insert(id.to_owned(), plan);
         }
@@ -442,7 +448,12 @@ pub(crate) fn coordination_item(
 ) -> Result<Value, ProjectError> {
     let profile = authorized_profile(home, workspace)?;
     let origin = &plan["delegationOrigin"];
-    if profile.agent_conversation_id.as_deref() != origin["parentConversationId"].as_str()
+    if origin["workspaceId"] != workspace
+        || !crate::runtime_binding::authorized_main_conversation(
+            &peer_store::ConversationStore::new(home),
+            &profile,
+            origin["parentConversationId"].as_str().unwrap_or_default(),
+        )?
         || origin["matterThreadConversationId"]
             .as_str()
             .or_else(|| origin["parentConversationId"].as_str())

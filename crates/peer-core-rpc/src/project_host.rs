@@ -2500,6 +2500,45 @@ impl ProjectHostRuntime {
         .map(|(model, _)| Some(model))
     }
 
+    fn recover_worker_selection(
+        &self,
+        origin: &Value,
+        saved: Option<&Value>,
+    ) -> Result<Value, RoleLoadFailure> {
+        let admission = &origin["runtimeAdmission"];
+        let identity: peer_protocol::runtime_harness::RuntimeFrozenIdentity =
+            serde_json::from_value(admission["identity"].clone())
+                .map_err(|_| RoleLoadFailure::Model("invalid_runtime_identity".into()))?;
+        if identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
+            return Err(RoleLoadFailure::Model("frozen_runtime_unavailable".into()));
+        }
+        let raw = &origin["modelSelection"]["worker"];
+        let mut selection = saved
+            .or_else(|| raw["modelProviderId"].is_string().then_some(raw))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        for (key, value) in [
+            ("modelProviderId", identity.model_provider_id),
+            ("modelId", identity.model),
+            ("reasoningEffort", identity.effort),
+        ] {
+            if let Some(value) = value {
+                if !selection[key].is_null() && selection[key] != value {
+                    return Err(RoleLoadFailure::Model(
+                        "frozen_model_identity_mismatch".into(),
+                    ));
+                }
+                selection[key] = value.into();
+            }
+        }
+        if !selection["modelProviderId"].is_string() || !selection["modelId"].is_string() {
+            return Err(RoleLoadFailure::Model("invalid_runtime_identity".into()));
+        }
+        peer_runtime::model_config::complete_frozen_selection(&self.data_home, &mut selection)
+            .map_err(|e| RoleLoadFailure::Model(e.code.to_owned()))?;
+        Ok(selection)
+    }
+
     async fn load_worker_model(
         &self,
         workspace_id: &str,
@@ -2509,7 +2548,7 @@ impl ProjectHostRuntime {
         let legacy = origin["coordinationBinding"].is_object();
         let admission = &origin["runtimeAdmission"];
         let epoch = origin["followUpEpoch"].as_u64().unwrap_or(0);
-        let has_identity = admission["identity"].is_object()
+        let has_identity = admission.is_object()
             && admission["epoch"] == epoch
             && origin["executionGeneration"]
                 .as_str()
@@ -2520,24 +2559,10 @@ impl ProjectHostRuntime {
             .transpose()
             .map_err(|_| RoleLoadFailure::Model("invalid_runtime_binding".into()))?;
         let saved = frozen_worker_selection(origin);
-        let recovered;
-        let frozen = if !legacy && has_identity {
-            let identity: peer_protocol::runtime_harness::RuntimeFrozenIdentity =
-                serde_json::from_value(admission["identity"].clone())
-                    .map_err(|_| RoleLoadFailure::Model("invalid_runtime_identity".into()))?;
-            if identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
-                return Err(RoleLoadFailure::Model("frozen_runtime_unavailable".into()));
-            }
-            if let Some(id) = identity.model_provider_id {
-                recovered = json!({"modelProviderId":id,"modelId":identity.model,
-                    "reasoningEffort":identity.effort,"fastMode":saved.is_some_and(|s|s["fastMode"] == true)});
-                Some(&recovered)
-            } else {
-                saved
-            }
-        } else {
-            saved
-        };
+        let recovered = (!legacy && has_identity)
+            .then(|| self.recover_worker_selection(origin, saved))
+            .transpose()?;
+        let frozen = recovered.as_ref().or(saved);
         if !legacy && !has_identity && !origin["workerRuntimeSelection"].is_object() {
             let profile = self
                 .host
@@ -3334,6 +3359,7 @@ mod yielded_turn_tests {
                 (Some("worker-entry".into()), None, true),
             ]
         );
+        origin["modelSelection"]["worker"]["modelProviderId"] = json!("recovery-entry");
         origin["runtimeAdmission"] = json!({"generation":"g","epoch":0,"identity":{
             "runRuntimeKind":"peer","runtimeInstanceId":"local:peer","modelProviderId":"recovery-entry",
             "model":"test-model","effort":"low","runId":"run","turnId":"turn","attemptId":"attempt"}});
@@ -3764,3 +3790,6 @@ mod image_approval_tests {
         engine.shutdown_and_drain().await;
     }
 }
+
+#[cfg(test)]
+mod handoff_recovery_tests;

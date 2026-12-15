@@ -131,15 +131,17 @@ export function MatterDossier({
     return () => { live = false; };
   }, [workspaceId, matter.matterId, matter.latestSeq, matter.revision, hasDossier]);
 
+  const activeRunId = 'activeRunId' in matter && typeof matter.activeRunId === 'string' ? matter.activeRunId : undefined;
   const timelineItems = useMemo(
     () => foldMatterTimelineMilestones({
+      activeRunId,
       activities,
       events: hasDossier ? events : [],
       isZh,
       botName,
       messages,
     }),
-    [activities, events, hasDossier, isZh, botName, messages],
+    [activeRunId, activities, events, hasDossier, isZh, botName, messages],
   );
 
   const lifecycle = isMatterLifecycleState(matter.lifecycleState) ? matter.lifecycleState : undefined;

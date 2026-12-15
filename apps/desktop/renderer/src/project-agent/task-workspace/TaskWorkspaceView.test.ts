@@ -40,7 +40,7 @@ const { TaskEvidenceInspector } = loadComponent('./TaskEvidenceInspector.tsx', {
   './taskFailureReason': await import('./taskFailureReason.ts'),
 });
 const { TaskWorkingPlanStrip } = loadComponent('./TaskWorkingPlanStrip.tsx', {
-  react, 'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-working-plan-strip.css': {},
+  '@peer-agent/i18n': { createI18n }, react, 'react/jsx-runtime': jsx, '../../ui/icons': icon, '../styles/task-working-plan-strip.css': {},
   '../../app/hooks/useMotionAllowed': { useMotionAllowed: () => true },
 });
 const capturedSceneCalls: Record<string, unknown>[] = [];

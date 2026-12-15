@@ -455,7 +455,9 @@ function TaskWorkspace({
     && !blockedExecution && !session.queueReason && !session.queuedBehind?.length;
   const executionState = session.status === 'failed' || isVerificationFailed(session) ? 'failed'
     : stopping || session.status === 'paused' || session.status === 'cancelled' ? 'stopped'
-      : blockedExecution ? 'blocked' : running ? 'running' : 'inactive';
+      : session.blockedReason === 'waiting_parent_agent' && !pendingApproval && !session.coordinationDecision
+        && !session.resourceBlocker && followUp?.owner !== 'user' ? 'waiting_parent_agent'
+        : blockedExecution ? 'blocked' : running ? 'running' : 'inactive';
   // The plan can replace plain running copy. Actionable lifecycle states still
   // use the touch bar, and the same cancel action stays available beside Send.
   const showInlinePlan = Boolean(running && workingPlan?.steps.length);

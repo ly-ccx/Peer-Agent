@@ -170,8 +170,9 @@ const SUBSTANTIVE_RUN_FIELDS: &[&str] = &[
 ];
 
 fn has_substantive_run_change(old: &Value, run: &Value) -> bool {
-    if old["liveIsolationLost"].as_bool().unwrap_or(false)
-        != run["liveIsolationLost"].as_bool().unwrap_or(false)
+    if old["state"] != "settled"
+        && old["liveIsolationLost"].as_bool().unwrap_or(false)
+            != run["liveIsolationLost"].as_bool().unwrap_or(false)
     {
         return true;
     }
@@ -945,6 +946,14 @@ impl MatterService {
                 || (run["hostStatus"] == "waiting_agent" && origin["matterWaitEventId"].is_string())
             {
                 let _ = self.close_external_session_meta(id, &summary.session_id, epoch);
+            }
+            // Worktree maintenance can change the plan timestamp long after settlement.
+            if old["state"] == "settled"
+                && run["state"] == "settled"
+                && old["hostStatus"] == run["hostStatus"]
+                && old["endedAt"].is_string()
+            {
+                run["endedAt"] = old["endedAt"].clone();
             }
             execution::retain_human_timeline_evidence(&mut run);
             let mut comparable = old.clone();
@@ -2288,6 +2297,77 @@ mod fair_delivery_tests {
                 .any(|ev| ev["kind"] == "matter_run_interrupted" && ev["sessionId"] == session_id),
             "expected matter_run_interrupted wake, got {wakes:?}"
         );
+    }
+
+    #[test]
+    fn reconcile_runs_keeps_prior_settlement_across_auto_gc_while_successor_waits() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host
+            .bind_workspace(workspace.path(), Some("GC Bot"))
+            .unwrap();
+        let scope = &entry.workspace_id;
+        let service = MatterService::new(home.path());
+        let opened = service
+            .create_user(
+                scope,
+                "create",
+                Brief {
+                    title: "Check".into(),
+                    goal: "Check settlement".into(),
+                    constraints: vec![],
+                    done_means: DoneMeans::Text("Settlement unchanged".into()),
+                },
+            )
+            .unwrap();
+        let matter = matter_id(&opened.receipt).unwrap();
+        let ended = "2026-12-15T01:05:10.874Z";
+        service.store.write(scope,|tx| -> Result<()> {
+            let mut doc = tx.get(matter)?;
+            let versions = current_versions(&doc);
+            set_state(&mut doc,Status::InProgress,None)?;
+            doc["activeRunId"]=json!("run-c");
+            bump(&mut doc,true);
+            tx.replace(matter,versions,&doc)?;
+            for (id,status,phase) in [("run-a","cancelled","cancelled"),("run-b","failed","failed"),("run-c","executing","running")] {
+                let mut plan = json!({"planId":format!("plan-{id}"),"title":"Test","status":status,"createdAt":ended,"updatedAt":ended,"tasks":[],
+                    "delegationOrigin":{"workspaceId":scope,"sessionId":id,"parentConversationId":profile.agent_conversation_id,
+                    "phase":phase,"matterId":matter,"matterExecutionMode":"write","matterBriefRevision":1,"followUpEpoch":0}});
+                if id=="run-c" {plan["runner"]=json!({"status":"blocked","blockedReason":"waiting_parent_agent"});}
+                let mut run = execution::run_fact(&plan,&host.supervisor().summarize(&plan),"write",1);
+                if id=="run-a" {
+                    run["git"]["isolation"]="worktree".into();
+                    plan["updatedAt"]="2026-12-15T05:43:56.769Z".into();
+                    plan["delegationOrigin"]["phase"]="paused".into();
+                    plan["worktreeCleanup"]=json!({"status":"cleaned","reason":"auto_gc"});
+                }
+                host.supervisor().save_plan_json(&plan).unwrap();
+                tx.link_run(matter,id,0,&run)?;
+            }
+            Ok(())
+        }).unwrap();
+        let before = service.get(scope, matter, &DetailPage::default()).unwrap();
+        for _ in 0..2 {
+            service.reconcile_runs(host.supervisor(), scope).unwrap();
+            let after = service.get(scope, matter, &DetailPage::default()).unwrap();
+            assert_eq!(after["activities"], before["activities"]);
+            assert_eq!(after["matter"]["activeRunId"], "run-c");
+            let read = |id| {
+                service
+                    .read(scope, |reader| Ok(reader.unwrap().run(matter, id, 0)?))
+                    .unwrap()
+            };
+            let prior = read("run-a");
+            assert_eq!(prior["endedAt"], ended);
+            assert_eq!(prior["liveIsolationLost"], true);
+            assert_eq!(
+                prior["deliveryBinding"]["worktreeCleanup"]["reason"],
+                "auto_gc"
+            );
+            assert_eq!(read("run-b")["hostStatus"], "failed");
+            assert_eq!(read("run-c")["hostStatus"], "waiting_agent");
+        }
     }
 
     #[test]

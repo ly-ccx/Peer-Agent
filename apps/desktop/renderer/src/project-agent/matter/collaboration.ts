@@ -1,3 +1,4 @@
+import { createI18n } from '@peer-agent/i18n';
 import type {
   MatterActivity,
   MatterArtifactRead,
@@ -582,8 +583,15 @@ export function buildLiveRunProgress(runs: readonly MatterRun[], isZh: boolean):
   };
 }
 
+function isHistoricalCleanup(payload: Record<string, unknown>): boolean {
+  const previous = readPayloadString(payload, ['previousHostStatus', 'oldHostStatus', 'from', 'prev']);
+  const next = readPayloadString(payload, ['hostStatus', 'nextHostStatus', 'to', 'next']);
+  return previous === next && ['cancelled', 'failed', 'completed', 'delivered'].includes(next);
+}
+
 export function statusChangeSummary(payload: Record<string, unknown> | undefined, isZh: boolean): string {
   if (!payload) return '';
+  if (isHistoricalCleanup(payload)) return createI18n(isZh ? 'zh-CN' : 'en-US').t('projectAgent.timeline.cleaned');
   const prevHost = readPayloadString(payload, ['previousHostStatus', 'oldHostStatus']);
   const nextHost = readPayloadString(payload, ['hostStatus', 'nextHostStatus']);
   const explicitFrom = readPayloadString(payload, ['from', 'fromStatus']);
@@ -714,6 +722,7 @@ function mergeUniqueRefs(left: readonly string[], right: readonly string[]): str
  * enriches status_changed payloads into human-readable transitions, and folds consecutive blank status_changed spam.
  */
 export function foldMatterTimelineMilestones(input: {
+  readonly activeRunId?: string;
   readonly activities: readonly MatterActivity[];
   readonly events: readonly MatterCollaborationEvent[];
   readonly isZh: boolean;
@@ -721,6 +730,7 @@ export function foldMatterTimelineMilestones(input: {
   readonly messages?: ReadonlyMap<string, TimelineMessageHint>;
 }): FoldedTimelineEntry[] {
   const { activities, events, isZh, botName, messages } = input;
+  const history = createI18n(isZh ? 'zh-CN' : 'en-US').t('projectAgent.timeline.history');
   const eventEntries: FoldedTimelineEntry[] = events.map(event => ({
     id: `event:${event.eventId || event.seq}`,
     source: 'event',
@@ -755,7 +765,8 @@ export function foldMatterTimelineMilestones(input: {
     const turnId = message?.turnId ?? (typeof payload.turnId === 'string' ? payload.turnId : undefined);
     const kind = activity.kind === 'run_dispatched' ? 'run_dispatch_rejected' : activity.kind;
     const rawBody = (activity.body || message?.content || '').trim();
-    const body = rawBody || (kind === 'status_changed' ? statusChangeSummary(payload, isZh) : '');
+    const cleanup = kind === 'status_changed' && isHistoricalCleanup(payload);
+    const body = kind === 'status_changed' && (cleanup || !rawBody) ? statusChangeSummary(payload, isZh) : rawBody;
     const evidenceRefs = extractEvidenceRefs(payload);
     const coordinate = payload.exchangeKind === 'delivery'
       ? (isZh ? '决定已投递' : 'Decision delivered')
@@ -804,7 +815,7 @@ export function foldMatterTimelineMilestones(input: {
       actor,
       body,
       createdAt: activity.createdAt,
-      tone: deriveTone(kind, payload),
+      tone: cleanup ? 'default' : deriveTone(kind, payload),
       foldedCount: 0,
       mustFix: [],
       evidenceRefs,
@@ -822,12 +833,18 @@ export function foldMatterTimelineMilestones(input: {
   });
 
   const folded: FoldedTimelineEntry[] = [];
-  for (const entry of combined) {
+  for (let entry of combined) {
+    const runId = entry.event?.runId || readPayloadString(entry.activity?.payload, ['runId', 'sessionId'])
+      || readPayloadString(entry.event?.payload, ['runId', 'sessionId']);
+    if (input.activeRunId && runId && runId !== input.activeRunId) {
+      entry = { ...entry, title: `${history} · ${entry.title}` };
+    }
     const previous = folded.at(-1);
     if (
       previous
       && isFoldableStatusSync(entry)
       && isFoldableStatusSync(previous)
+      && previous.title === entry.title
       && previous.actor === entry.actor
       && previous.body === entry.body
     ) {
