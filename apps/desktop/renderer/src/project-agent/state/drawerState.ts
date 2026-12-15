@@ -6,7 +6,7 @@ import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
+import type { MatterRun, CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
 import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
@@ -59,6 +59,7 @@ export interface DrawerSession {
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
+  readonly resultRevision?: string;
   readonly matterId?: string | null;
   readonly workingPlan?: WorkingPlanView;
   readonly parentSessionId?: string;
@@ -271,6 +272,13 @@ export function isActivelyVerifying(session: TaskStatusFacts): boolean {
   return !isVerificationFailed(session) && (session.verificationActive ?? session.status === 'verifying');
 }
 
+export function hasCompletedReport(session: DrawerSession, run?: MatterRun): boolean {
+  return run?.finalizationState?.kind === 'completed'
+    && run.sessionId === session.sessionId
+    && (run.followUpEpoch ?? 0) === (session.followUpEpoch ?? 0)
+    && (!run.resultRevision || !session.resultRevision || run.resultRevision === session.resultRevision);
+}
+
 export function isAwaitingBotReport(session: TaskStatusFacts): boolean {
   return session.status === 'result_ready' && session.followUp?.owner === 'bot'
     && !isVerificationFailed(session) && !isActivelyVerifying(session);
@@ -413,6 +421,7 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     ...(typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? { followUpEpoch: epoch } : {}),
     ...(readString(origin.parentSessionId) ? { parentSessionId: readString(origin.parentSessionId) } : {}),
     ...(readString(report.planId) || readString(record.planId) ? { planId: readString(report.planId) || readString(record.planId) } : {}),
+    ...(readString(record.resultRevision) ? { resultRevision: readString(record.resultRevision) } : {}),
     sourceRevision: readString(record.sourceRevision),
     observationRevision: readString(record.observationRevision),
     ...(verification ? { verification } : {}),

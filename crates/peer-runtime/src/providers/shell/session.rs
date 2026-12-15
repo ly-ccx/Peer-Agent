@@ -75,16 +75,17 @@ pub(super) enum AdmissionPoint {
 impl ShellSession {
     /// The Host records spawn intent before this call, then binds pid and the
     /// actual recorder before allowing the first exchange.
-    pub(super) fn spawn(cwd: &Path) -> io::Result<Self> {
-        Self::spawn_with(cwd, Path::new("/bin/sh"))
+    pub(super) fn spawn(cwd: &Path, path: &std::ffi::OsStr) -> io::Result<Self> {
+        Self::spawn_with(cwd, Path::new("/bin/sh"), path)
     }
 
-    fn spawn_with(cwd: &Path, program: &Path) -> io::Result<Self> {
+    fn spawn_with(cwd: &Path, program: &Path, path: &std::ffi::OsStr) -> io::Result<Self> {
         let (receive, send) = UnixStream::pair()?;
         receive.set_nonblocking(true)?;
         let (control, input) = tokio::net::UnixStream::from_std(receive)?.into_split();
         let mut command = tokio::process::Command::new(program);
         command
+            .env("PATH", path)
             .arg("-s")
             .current_dir(cwd)
             .env_remove("ENV")

@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 import type { WorkSessionFailure } from '@peer-agent/protocol';
 import { createI18n } from '@peer-agent/i18n';
-import { readDrawerSession } from '../state/drawerState.ts';
+import { hasCompletedReport, readDrawerSession } from '../state/drawerState.ts';
 import { frozenTaskModel } from './frozenTaskModel.ts';
 import { verdictStrip } from './verdictStrip.ts';
 
@@ -523,4 +523,16 @@ test('tool-only streaming shows elapsed time and a normal delivered report has n
     status: 'completed', matterId: 'm', matterRun: { reportPath: 'runs/task/report.md', hostStatus: 'accepted' },
   });
   assert.doesNotMatch(delivered, /matter-finalization/);
+});
+
+test('report completion is scoped to the current candidate', () => {
+  const session = readDrawerSession({ sessionId: 'task', status: 'result_ready', followUpEpoch: 2, resultRevision: 'new' })!;
+  const completed = { sessionId: 'task', followUpEpoch: 2, resultRevision: 'new', finalizationState: { kind: 'completed' } };
+  const matches = (changes: Record<string, unknown>) =>
+    hasCompletedReport(session, { ...completed, ...changes } as import('@peer-agent/protocol').MatterRun);
+  assert.ok(matches({}));
+  assert.ok(matches({ resultRevision: undefined }));
+  assert.ok(!matches({ sessionId: 'other' }));
+  assert.ok(!matches({ followUpEpoch: 1 }));
+  assert.ok(!matches({ resultRevision: 'old' }));
 });

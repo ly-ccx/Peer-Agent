@@ -863,3 +863,22 @@ fn retains_only_report_bound_native_verifier_evidence() {
         .unwrap();
     assert_eq!(rows, vec![valid]);
 }
+
+#[test]
+fn failed_shell_output_never_verifies_a_candidate() {
+    let indexed =
+        json!({"toolCallId":"c","capabilityId":"local.shell.exec","evidenceRef":"tool-result://c"});
+    let mut message = json!({
+        "permissionGrants":[{"toolCallId":"c","granted":true,"grantId":"g"}],
+        "segments":[{"type":"tool-call","toolCallId":"c","result":{
+            "status":"success","capabilityId":"local.shell.exec","output":{"stdout":"passed"},
+            "evidence":{"permissionGrantId":"g"}
+        }}]
+    });
+    assert_eq!(
+        positive_result_ref(&indexed, &message),
+        Some("tool-result://c")
+    );
+    message["segments"][0]["result"]["status"] = json!("failed");
+    assert_eq!(positive_result_ref(&indexed, &message), None);
+}

@@ -5,6 +5,7 @@
 //! metadata writes, and paths outside the write root stay denied.
 use super::*;
 use crate::input_diagnostic::InputDiagnostic;
+use std::{ffi::OsStr, io::ErrorKind};
 use write_scope::{BUILD_CONFLICT, COMMAND_DENIED};
 
 pub(super) struct ScopedCommand {
@@ -161,9 +162,20 @@ impl ScopedCommand {
         Ok(())
     }
 
-    pub(super) fn run(self) -> Result<(i32, String, String), &'static str> {
-        let steps = self.plan.ok_or("runtime_sandbox_unavailable")?;
-        execute(&steps)
+    pub(super) fn programs(&self) -> Vec<&str> {
+        self.plan
+            .iter()
+            .flatten()
+            .map(|step| step.argv[0].as_str())
+            .filter(|name| !matches!(*name, "cd" | "echo") && !name.contains(['/', '\\']))
+            .collect()
+    }
+
+    pub(super) fn run_with_path(self, path: &OsStr) -> RunResult {
+        execute(
+            &self.plan.expect("governed plan checked before dispatch"),
+            path,
+        )
     }
 }
 
@@ -971,7 +983,59 @@ fn echo_reduction(steps: &[Step]) -> Option<String> {
     Some(out)
 }
 
-fn execute(steps: &[Step]) -> Result<(i32, String, String), &'static str> {
+#[derive(Debug)]
+pub(super) struct ScopedRunError {
+    step_index: usize,
+    program: String,
+    phase: &'static str,
+    error_kind: &'static str,
+    dispatched_prior_step: bool,
+    stdout: String,
+    stderr: String,
+}
+
+type RunResult = Result<(i32, String, String), ScopedRunError>;
+
+pub(super) fn outcome(result: RunResult) -> EffectOutcome {
+    let (code, stdout, stderr, error, not_dispatched) = match result {
+        Ok((code, stdout, stderr)) => (code, stdout, stderr, None, false),
+        Err(e) => {
+            let (code, reason) = match (e.phase, e.error_kind) {
+                ("wait", _) => (1, "execution_outcome_unknown"),
+                ("spawn", "not_found") => (127, "command_not_found"),
+                (_, "permission_denied") => (126, "command_spawn_failed"),
+                _ => (1, "command_spawn_failed"),
+            };
+            let step = json!({"stepIndex":e.step_index,"program":e.program,"phase":e.phase,"errorKind":e.error_kind});
+            (
+                code,
+                e.stdout,
+                e.stderr,
+                Some((reason, step)),
+                !e.dispatched_prior_step && e.phase != "wait",
+            )
+        }
+    };
+    let mut output =
+        json!({"stdout":stdout,"stderr":stderr,"exitCode":code,"timedOut":false,"cancelled":false});
+    let error = error.map(|(reason, step)| {
+        output["failedStep"] = step;
+        reason
+    });
+    EffectOutcome {
+        status: if code == 0 { "success" } else { "failed" },
+        output,
+        error,
+        artifacts: vec![],
+        ended: true,
+        materialization: None,
+        input_diagnostic: None,
+        not_dispatched,
+    }
+}
+
+fn execute(steps: &[Step], path: &OsStr) -> RunResult {
+    let mut dispatched = false;
     let mut last = 0;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -999,22 +1063,60 @@ fn execute(steps: &[Step]) -> Result<(i32, String, String), &'static str> {
         let piped = steps
             .get(index + 1)
             .is_some_and(|next| next.link == Link::Pipe);
-        let produced = spawn_step(step, pending.take(), piped)?;
+        let produced = match spawn_step(step, pending.take(), path, &mut dispatched) {
+            Ok(output) => output,
+            Err((phase, kind)) => {
+                let name = &step.argv[0];
+                let program: String = if name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+                {
+                    name.chars().take(64).collect()
+                } else {
+                    "<program>".into()
+                };
+                let error_kind = match kind {
+                    ErrorKind::NotFound => "not_found",
+                    ErrorKind::PermissionDenied => "permission_denied",
+                    _ => "io_error",
+                };
+                let mut stderr = safe_output(&stderr);
+                if !stderr.is_empty() && !stderr.ends_with('\n') {
+                    stderr.push('\n');
+                }
+                let message = match (phase, kind) {
+                    ("spawn", ErrorKind::NotFound) => format!("command not found: {program}"),
+                    _ => format!("failed to {phase} {program}: {error_kind}"),
+                };
+                stderr.push_str(&format!("{message} (step {})\n", index + 1));
+                return Err(ScopedRunError {
+                    step_index: index,
+                    program,
+                    phase,
+                    error_kind,
+                    dispatched_prior_step: dispatched,
+                    stdout: safe_output(&stdout),
+                    stderr,
+                });
+            }
+        };
+        stderr.extend(produced.2);
         last = produced.0;
         if piped {
             pending = Some(produced.1);
         } else {
             stdout.extend(produced.1);
-            stderr.extend(produced.2);
         }
     }
-    truncate(&mut stdout);
-    truncate(&mut stderr);
-    Ok((
-        last,
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    ))
+    Ok((last, safe_output(&stdout), safe_output(&stderr)))
+}
+
+fn safe_output(bytes: &[u8]) -> String {
+    let mut safe =
+        peer_store::memory_markdown::redact_credential_text(&String::from_utf8_lossy(bytes))
+            .into_bytes();
+    truncate(&mut safe);
+    String::from_utf8_lossy(&safe).into_owned()
 }
 
 fn truncate(buf: &mut Vec<u8>) {
@@ -1024,17 +1126,27 @@ fn truncate(buf: &mut Vec<u8>) {
     }
 }
 
+type StepResult = Result<(i32, Vec<u8>, Vec<u8>), (&'static str, ErrorKind)>;
+
 fn spawn_step(
     step: &Step,
     input: Option<Vec<u8>>,
-    piped: bool,
-) -> Result<(i32, Vec<u8>, Vec<u8>), &'static str> {
+    path: &OsStr,
+    dispatched: &mut bool,
+) -> StepResult {
     if step.argv.first().map(String::as_str) == Some("echo") {
         let mut text = step.argv[1..].join(" ");
         text.push('\n');
         let bytes = text.into_bytes();
+        // Even an empty stderr redirect can create or truncate the destination.
+        if let Some((path, append)) = &step.stderr_file {
+            open_redirect(path, *append, dispatched)?;
+        }
         if let Some((path, append)) = &step.stdout_file {
-            write_redirect(path, *append, &bytes)?;
+            use std::io::Write;
+            open_redirect(path, *append, dispatched)?
+                .write_all(&bytes)
+                .map_err(|e| ("redirect", e.kind()))?;
             return Ok((0, Vec::new(), Vec::new()));
         }
         if step.stdout_null {
@@ -1042,7 +1154,13 @@ fn spawn_step(
         }
         return Ok((0, bytes, Vec::new()));
     }
-    let mut command = std::process::Command::new(&step.argv[0]);
+    let name = &step.argv[0];
+    let mut command = if name.contains(['/', '\\']) {
+        std::process::Command::new(name)
+    } else {
+        resolve_program_in_path(name, path).map_err(|kind| ("spawn", kind))?
+    };
+    command.env("PATH", path);
     command.args(&step.argv[1..]).current_dir(&step.cwd);
     command.stdin(if input.is_some() {
         std::process::Stdio::piped()
@@ -1050,23 +1168,28 @@ fn spawn_step(
         std::process::Stdio::null()
     });
     if let Some((path, append)) = &step.stdout_file {
-        command.stdout(std::process::Stdio::from(open_redirect(path, *append)?));
+        command.stdout(std::process::Stdio::from(open_redirect(
+            path, *append, dispatched,
+        )?));
     } else if step.stdout_null {
         command.stdout(std::process::Stdio::null());
     } else {
         command.stdout(std::process::Stdio::piped());
     }
     if let Some((path, append)) = &step.stderr_file {
-        command.stderr(std::process::Stdio::from(open_redirect(path, *append)?));
+        command.stderr(std::process::Stdio::from(open_redirect(
+            path, *append, dispatched,
+        )?));
     } else if step.stderr_null {
         command.stderr(std::process::Stdio::null());
     } else {
         command.stderr(std::process::Stdio::piped());
     }
-    let mut child = command.spawn().map_err(|_| "command_spawn_failed")?;
+    let mut child = command.spawn().map_err(|e| ("spawn", e.kind()))?;
+    *dispatched = true;
     let output = if let Some(mut data) = input {
         truncate(&mut data);
-        let mut stdin = child.stdin.take().ok_or("command_spawn_failed")?;
+        let mut stdin = child.stdin.take().ok_or(("wait", ErrorKind::Other))?;
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 use std::io::Write;
@@ -1074,11 +1197,9 @@ fn spawn_step(
             });
             child.wait_with_output()
         })
-        .map_err(|_| "command_wait_failed")?
+        .map_err(|e| ("wait", e.kind()))?
     } else {
-        child
-            .wait_with_output()
-            .map_err(|_| "command_wait_failed")?
+        child.wait_with_output().map_err(|e| ("wait", e.kind()))?
     };
     let code = output.status.code().unwrap_or(1);
     let mut out = if step.stdout_file.is_some() || step.stdout_null {
@@ -1095,27 +1216,23 @@ fn spawn_step(
         out.extend(err);
         return Ok((code, out, Vec::new()));
     }
-    if piped {
-        return Ok((code, out, err));
-    }
     Ok((code, out, err))
 }
 
-fn open_redirect(path: &Path, append: bool) -> Result<std::fs::File, &'static str> {
-    std::fs::OpenOptions::new()
+fn open_redirect(
+    path: &Path,
+    append: bool,
+    dispatched: &mut bool,
+) -> Result<std::fs::File, (&'static str, ErrorKind)> {
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .append(append)
         .truncate(!append)
         .open(path)
-        .map_err(|_| "redirect_unavailable")
-}
-
-fn write_redirect(path: &Path, append: bool, bytes: &[u8]) -> Result<(), &'static str> {
-    use std::io::Write;
-    let mut file = open_redirect(path, append)?;
-    file.write_all(bytes).map_err(|_| "redirect_unavailable")?;
-    Ok(())
+        .map_err(|e| ("redirect", e.kind()))?;
+    *dispatched = true;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -1136,13 +1253,140 @@ mod tests {
         ScopedCommand::prepare(scope, command, None, false)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn finder_path_reaches_governed_wrapper_and_its_interpreter() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, _root, scope) = scope_pair();
+        let bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, script) in [
+            ("pnpm", "#!/usr/bin/env node\n"),
+            ("node", "#!/bin/sh\necho fixture-node\n"),
+        ] {
+            std::fs::write(bin.join(name), script).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let cmd = prepare(&scope, "pnpm --version").unwrap();
+        let path =
+            crate::harness::cli_resolve::finder_toolchain(home.path(), &cmd.programs()).await;
+        assert!(
+            path.to_string_lossy()
+                .starts_with("/usr/bin:/bin:/usr/sbin:/sbin:")
+        );
+        let result = outcome(cmd.run_with_path(&path));
+        assert_eq!(result.output["stdout"], "fixture-node\n");
+        assert_eq!(result.status, "success");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_failures_preserve_dispatch_and_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, root, scope) = scope_pair();
+        let bin = home.path();
+        let run = |command| {
+            outcome(
+                prepare(&scope, command)
+                    .unwrap()
+                    .run_with_path(bin.as_os_str()),
+            )
+        };
+        // Inject a missing executable after admission without widening the governed language.
+        let mut cmd = prepare(&scope, "node --version").unwrap();
+        cmd.plan.as_mut().unwrap()[0].argv[0] = "nonexistent_peer_tool_xyz".into();
+        let missing = outcome(cmd.run_with_path(bin.as_os_str()));
+        assert_eq!(missing.status, "failed");
+        assert!(missing.not_dispatched);
+        assert_eq!(missing.error, Some("command_not_found"));
+        assert_eq!(missing.output["exitCode"], 127);
+        assert_eq!(
+            missing.output["failedStep"],
+            json!({"stepIndex":0,"program":"nonexistent_peer_tool_xyz","phase":"spawn","errorKind":"not_found"})
+        );
+        assert_eq!(
+            missing.output["stderr"],
+            "command not found: nonexistent_peer_tool_xyz (step 1)\n"
+        );
+        assert!(run("cd apps && node --version").not_dispatched);
+        let echoed = run("echo before 2> empty.txt && node --version");
+        assert!(!echoed.not_dispatched);
+        assert_eq!(echoed.output["stdout"], "before\n");
+        assert!(root.path().join("empty.txt").is_file());
+        let tool = bin.join("rg");
+        std::fs::write(&tool, "#!/bin/sh\necho before\necho warning >&2\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let denied = run("rg --version");
+        assert_eq!(denied.error, Some("command_spawn_failed"));
+        assert_eq!(
+            denied.output["failedStep"]["errorKind"],
+            "permission_denied"
+        );
+        assert_eq!(denied.output["exitCode"], 126);
+        assert!(denied.not_dispatched);
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let partial = run("rg --version && node --version");
+        assert!(!partial.not_dispatched);
+        assert_eq!(partial.error, Some("command_not_found"));
+        assert_eq!(partial.output["failedStep"]["stepIndex"], 1);
+        assert_eq!(partial.output["stdout"], "before\n");
+        assert_eq!(
+            partial.output["stderr"],
+            "warning\ncommand not found: node (step 2)\n"
+        );
+        std::fs::write(&tool, "#!/bin/sh\nexit 2\n").unwrap();
+        let failed = run("rg --version");
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.output["exitCode"], 2);
+        assert_eq!(failed.error, None);
+        assert!(!failed.not_dispatched);
+        std::fs::write(&tool, "#!/missing/peer/interpreter\n").unwrap();
+        let redirected = run("rg --version > output.txt");
+        assert_eq!(redirected.error, Some("command_not_found"));
+        assert!(!redirected.not_dispatched);
+        assert!(root.path().join("output.txt").is_file());
+        let mut redirect = prepare(&scope, "rg --version > output.txt").unwrap();
+        redirect.plan.as_mut().unwrap()[0].stdout_file =
+            Some((root.path().join("missing/file"), false));
+        let failure = outcome(redirect.run_with_path(bin.as_os_str()));
+        assert_eq!(failure.output["failedStep"]["phase"], "redirect");
+        assert_eq!(failure.error, Some("command_spawn_failed"));
+        assert!(failure.not_dispatched);
+        let unknown = outcome(Err(ScopedRunError {
+            step_index: 0,
+            program: "rg".into(),
+            phase: "wait",
+            error_kind: "io_error",
+            dispatched_prior_step: false,
+            stdout: String::new(),
+            stderr: String::new(),
+        }));
+        assert_eq!(unknown.error, Some("execution_outcome_unknown"));
+        assert!(!unknown.not_dispatched);
+        let rejected = ShellProvider::new(ShellHostMode::Work)
+            .prepare_in_scope(
+                "local.shell.exec",
+                json!({"command":"touch shell-sentinel"}),
+                root.path(),
+                home.path(),
+                Some(&scope),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(rejected.error.0, "runtime_sandbox_unavailable");
+        assert!(!root.path().join("shell-sentinel").exists());
+    }
+
     #[test]
     fn governed_compounds_run_and_escape_paths_stay_denied() {
         let (_home, root, scope) = scope_pair();
         let listed = prepare(&scope, "ls -la | head -n 5").unwrap();
         assert!(listed.governed());
         assert!(listed.echo().is_none());
-        let (code, stdout, _) = listed.run().unwrap();
+        let (code, stdout, _) = listed
+            .run_with_path(&std::env::var_os("PATH").unwrap())
+            .unwrap();
         assert_eq!(code, 0);
         assert!(stdout.contains("desktop") || stdout.contains("total") || stdout.contains('.'));
 
@@ -1238,7 +1482,9 @@ mod tests {
         };
         let read = prepare(&scope, &format!("cat {}", operand("README"))).unwrap();
         assert!(read.governed());
-        let (code, stdout, _) = read.run().unwrap();
+        let (code, stdout, _) = read
+            .run_with_path(&std::env::var_os("PATH").unwrap())
+            .unwrap();
         assert_eq!(code, 0);
         assert_eq!(stdout, "origin-body");
         assert!(prepare(&scope, &format!("echo bad > {}", operand("README"))).is_err());
@@ -1270,7 +1516,9 @@ mod tests {
         let big = root.path().join("big.bin");
         std::fs::write(&big, vec![b'x'; 200_000]).unwrap();
         let piped = prepare(&scope, "cat big.bin | cat").unwrap();
-        let (code, stdout, _) = piped.run().unwrap();
+        let (code, stdout, _) = piped
+            .run_with_path(&std::env::var_os("PATH").unwrap())
+            .unwrap();
         assert_eq!(code, 0);
         assert_eq!(stdout.len(), 200_000);
     }

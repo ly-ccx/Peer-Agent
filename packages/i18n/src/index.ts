@@ -870,6 +870,7 @@ export type TranslationKey =
   | 'projectAgent.chat.work.unavailableHint'
   | 'projectAgent.chat.work.waiting'
   | 'projectAgent.chat.work.awaitingReport'
+  | 'projectAgent.chat.work.reported'
   | 'projectAgent.chat.work.awaitingReportCount'
   | 'projectAgent.chat.work.verifyingCount'
   | 'projectAgent.chat.work.verificationFailed'
@@ -3371,6 +3372,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.work.unavailableHint': '暂时无法获取最新任务状态，请打开任务查看。',
     'projectAgent.chat.work.waiting': '等待跟进',
     'projectAgent.chat.work.awaitingReport': '等待主机器人汇报结果',
+    'projectAgent.chat.work.reported': '已汇报，待确认',
     'projectAgent.chat.work.awaitingReportCount': '待汇报 {count}',
     'projectAgent.chat.work.verifyingCount': '正在核对 {count} 项结果',
     'projectAgent.chat.work.verificationFailed': '结果未通过检查',
@@ -5583,6 +5585,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.work.unavailableHint': 'The latest status is unavailable. Open the task to check.',
     'projectAgent.chat.work.waiting': 'Awaiting follow-up',
     'projectAgent.chat.work.awaitingReport': 'Waiting for main bot report',
+    'projectAgent.chat.work.reported': 'Reported · awaiting confirmation',
     'projectAgent.chat.work.awaitingReportCount': 'Awaiting report {count}',
     'projectAgent.chat.work.verifyingCount': 'Verifying {count}',
     'projectAgent.chat.work.verificationFailed': 'Verification failed',
