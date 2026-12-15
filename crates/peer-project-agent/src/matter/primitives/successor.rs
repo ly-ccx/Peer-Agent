@@ -39,7 +39,7 @@ impl Drop for SuccessorLock {
 }
 
 impl MatterService {
-    // The OS lock only serializes recovery of the same operation. The durable
+    // The OS lock serializes retry admission and successor recovery. The durable
     // old-run CAS is still mandatory and is never cleared on an uncertain stop.
     pub(super) fn successor_guard(&self, scope: &str, id: &str) -> Result<SuccessorLock> {
         let key = crate::sha256_json(&json!([scope, id]));
@@ -65,6 +65,7 @@ impl MatterService {
     ) -> Result<Value> {
         if !host.holds_lease(scope)
             || host.data_home() != self.home
+            || args.get("upgradeToWrite").is_some()
             || !args["upgrade_request"].is_object()
         {
             return Err(MatterError::Rejected("owner_lease_required"));
@@ -97,13 +98,37 @@ impl MatterService {
         previous: &str,
         parent: &ExecutionContract,
     ) -> Result<(ValidatedContract, String, Option<String>)> {
-        let request: Upgrade = parse(args["upgrade_request"].clone())?;
+        let delegated = args.get("upgradeToWrite").is_some();
+        let request: Upgrade = if delegated {
+            let input = &args["upgradeToWrite"];
+            Upgrade {
+                execution_mode: ExecutionMode::Write,
+                isolation: Isolation::Worktree,
+                target_repo: input["targetRepo"].as_str().map(str::to_owned),
+                base_ref: input["baseRef"].as_str().map(str::to_owned),
+            }
+        } else {
+            parse(args["upgrade_request"].clone())?
+        };
         if !parent.read_only
             || request.execution_mode != ExecutionMode::Write
             || request.isolation != Isolation::Worktree
             || args.get("narrow").is_some()
         {
             return Err(MatterError::Rejected("invalid_upgrade"));
+        }
+        let policy = crate::verifier::delegated_access(&self.home, turn.scope)
+            .map_err(MatterError::RuntimeRejected)?
+            .snapshot()
+            .map_err(|_| MatterError::Rejected("permission_unavailable"))?;
+        if delegated
+            && !matches!(
+                policy.0,
+                peer_protocol::LocalAccessLevel::FullLocal
+                    | peer_protocol::LocalAccessLevel::SessionLocal
+            )
+        {
+            return Err(MatterError::Rejected("independent_approval_required"));
         }
         let runtime = args
             .get("targetRuntime")
@@ -129,10 +154,6 @@ impl MatterService {
         );
         let base = crate::worktree::baseline(&turn.workspace.join(&repo), reference.as_deref())
             .map_err(MatterError::Rejected)?;
-        let policy = crate::verifier::delegated_access(&self.home, turn.scope)
-            .map_err(MatterError::RuntimeRejected)?
-            .snapshot()
-            .map_err(|_| MatterError::Rejected("permission_unavailable"))?;
         if policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal {
             return Err(MatterError::Rejected("write_not_authorized"));
         }
@@ -291,7 +312,17 @@ impl MatterService {
             ),
             None => None,
         };
-        let fingerprint = if owner {
+        let delegated = args.get("upgradeToWrite").is_some();
+        let upgrade = owner || delegated;
+        let fingerprint = if delegated {
+            json!([
+                "handoff-write",
+                id,
+                brief,
+                args["targetRuntime"],
+                args["upgradeToWrite"]
+            ])
+        } else if owner {
             json!([
                 "upgrade_request",
                 id,
@@ -396,16 +427,16 @@ impl MatterService {
                 .ok_or(MatterError::Rejected("contract_missing"))?,
         )
         .map_err(|_| invalid())?;
-        let (contract, reference) = if owner {
+        let (contract, reference) = if upgrade {
             let (candidate, digest, reference) =
                 self.upgrade_contract(supervisor, turn, args, &previous_id, &parent)?;
-            if args["approvalDigest"].is_null() {
+            if owner && args["approvalDigest"].is_null() {
                 return Ok(
                     json!({"ok":true,"requiresApproval":true,"matterId":id,"previousRunId":previous_id,
                     "from":parent,"to":candidate.get(),"approvalDigest":digest}),
                 );
             }
-            if args["approvalDigest"] != digest {
+            if owner && args["approvalDigest"] != digest {
                 return Err(MatterError::Rejected("upgrade_approval_stale"));
             }
             (candidate, reference)
@@ -427,6 +458,13 @@ impl MatterService {
                     .map(str::to_owned),
             )
         };
+        if !owner
+            && !doc["pendingHandoff"].is_object()
+            && let Some(receipt) =
+                self.retry_breaker(turn.scope, id, operation, &fingerprint, None)?
+        {
+            return Ok(receipt);
+        }
         let reference = reference.as_deref();
         let c = contract.get();
         let mut payload = Value::Object(Default::default());
@@ -438,6 +476,7 @@ impl MatterService {
             "narrow",
             "upgrade_request",
             "approvalDigest",
+            "upgradeToWrite",
         ] {
             if let Some(value) = args.get(field) {
                 payload[field] = value.clone();
@@ -456,11 +495,12 @@ impl MatterService {
         }
         let current = pending["phase"].as_str().unwrap_or("");
         let preflight = || -> Result<()> {
-            if owner
-                && self
-                    .upgrade_contract(supervisor, turn, args, &previous_id, &parent)?
-                    .1
-                    != args["approvalDigest"]
+            if upgrade
+                && format!(
+                    "upgrade:{}",
+                    self.upgrade_contract(supervisor, turn, args, &previous_id, &parent)?
+                        .1
+                ) != c.grant_origin
             {
                 return Err(MatterError::Rejected("upgrade_approval_stale"));
             }
@@ -657,7 +697,7 @@ impl MatterService {
         {
             return Err(MatterError::Rejected("handoff_changed"));
         }
-        if owner
+        if upgrade
             && (next["deliveryBinding"]["baselineCommit"] != json!(c.base_ref)
                 || next["deliveryBinding"]["repoKey"] != json!(c.target_repo))
         {
@@ -667,7 +707,7 @@ impl MatterService {
             activation: Some(Activation {
                 fingerprint: &fingerprint,
                 pack: &pack,
-                new_root: owner,
+                new_root: upgrade,
             }),
             contract: &contract,
             scope: turn.scope,
@@ -691,4 +731,300 @@ impl MatterService {
             &activated["pendingHandoff"],
         )
     }
+}
+
+impl MatterService {
+    // Snapshot the evidence *before* each attempt. Re-reading the same Run
+    // after another follow-up would otherwise rewrite its entire history.
+    pub(super) fn retry_baseline(
+        &self,
+        read: &MatterRead<'_>,
+        id: &str,
+        run: Option<&str>,
+    ) -> Result<Value> {
+        let mut baseline = json!({"activitySeq":read.last_activity_seq(id)?});
+        let Some(run) = run else { return Ok(baseline) };
+        if let Some(diff) = read
+            .latest_matter_artifacts(id)?
+            .into_iter()
+            .find(|a| a.kind == "diff" && a.run_id == run)
+            && let Ok(slice) = MatterFiles::new(&self.home).read_artifact_slice(
+                id,
+                &diff.relative_path,
+                0,
+                peer_store::MAX_MATTER_ARTIFACT_BYTES,
+            )
+            && crate::sha256_hex(&slice.bytes) == diff.sha256
+            && let Ok(data) = serde_json::from_slice::<Value>(&slice.bytes)
+        {
+            if data["diffStatus"] == "ready"
+                && data["filesChanged"].as_u64().unwrap_or_default() > 0
+            {
+                baseline["code"] = json!(diff.sha256);
+            }
+            return Ok(baseline);
+        }
+        if let Some(fact) = read.run_by_identity(id, run, None)? {
+            let git = &fact["git"];
+            let files = git.get("changedFiles").unwrap_or(&fact["changedFiles"]);
+            if let Some(head) = git["headSha"].as_str().filter(|h| !h.is_empty())
+                && git["baseSha"] != head
+                && !files.as_array().is_some_and(Vec::is_empty)
+            {
+                baseline["code"] = json!(head);
+            } else if git["headSha"].is_null() && files.as_array().is_some_and(|f| !f.is_empty()) {
+                baseline["code"] = json!(crate::sha256_json(files));
+            }
+        }
+        Ok(baseline)
+    }
+
+    fn retry_counts(&self, read: &MatterRead<'_>, doc: &Value) -> Result<(usize, usize)> {
+        let id = matter_id(doc)?;
+        let mut after = self.retry_baseline(read, id, doc["activeRunId"].as_str())?;
+        let mut total = 0;
+        let mut idle = 0;
+        let mut end = read.latest_matter_event_seq(id)?;
+        while end > 0 {
+            let start = (end - 64).max(0);
+            for row in read
+                .list_matter_events(id, start, (end - start) as u32)?
+                .into_iter()
+                .rev()
+            {
+                if row.author_role == "owner" {
+                    return Ok((total, idle));
+                }
+                if row.kind != "handoff_run"
+                    && !(row.kind == "revision_request" && row.author_role == "parent_bot")
+                {
+                    continue;
+                }
+                let payload: Value =
+                    serde_json::from_str(&row.payload_json).map_err(|_| invalid())?;
+                if payload["staleRunReply"] == true {
+                    continue;
+                }
+                let before = &payload["retryBaseline"];
+                // Legacy owner upgrades were recorded as host handoffs.
+                if row.kind == "handoff_run"
+                    && before.is_null()
+                    && payload["parentContractDigest"].is_null()
+                    && payload["executionContract"]["grant_origin"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with("upgrade:"))
+                {
+                    return Ok((total, idle));
+                }
+                // UI reruns can exist only in the activity log.
+                if let Some(mut seq) = before["activitySeq"].as_u64() {
+                    while seq < after["activitySeq"].as_u64().unwrap_or_default() {
+                        let page = read.activities(id, seq, 100)?;
+                        let Some(last) = page.last() else { break };
+                        if page.iter().any(|a| a.actor_kind == "user") {
+                            return Ok((total, idle));
+                        }
+                        seq = last.seq;
+                    }
+                }
+                if total == idle && (after["code"].is_null() || after["code"] == before["code"]) {
+                    idle += 1;
+                }
+                total += 1;
+                after = before.clone();
+            }
+            end = start;
+        }
+        Ok((total, idle))
+    }
+
+    // Both admission paths hold the same per-Matter successor lock. Recheck
+    // under SQLite's write transaction before publishing a decision + receipt.
+    pub(super) fn retry_breaker(
+        &self,
+        scope: &str,
+        id: &str,
+        operation: &str,
+        fingerprint: &Value,
+        expected: Option<u64>,
+    ) -> Result<Option<Value>> {
+        let limit = |(total, idle): (usize, usize)| total >= 6 || idle >= 3;
+        let trip = self.read(scope, |r| {
+            let read = r.ok_or(MatterStoreError::NotFound)?;
+            let doc = read.get(id)?;
+            if doc["pendingHandoff"].is_object() {
+                return Err(MatterError::Rejected("handoff_pending"));
+            }
+            Ok(limit(self.retry_counts(read, &doc)?))
+        })?;
+        if !trip {
+            return Ok(None);
+        }
+        let mut mirror = None;
+        let commit = self.store.mutate(scope, operation, fingerprint, |tx| -> Result<Value> {
+            let mut doc = tx.get(id)?;
+            require_active(&doc)?;
+            let versions = current_versions(&doc);
+            if expected.is_some_and(|v| v != versions.revision) {
+                return Err(MatterStoreError::RevisionConflict {
+                    revision: versions.revision,
+                    brief_revision: doc["briefRevision"].as_u64().unwrap_or_default(),
+                }.into());
+            }
+            let (total, idle) = self.retry_counts(tx, &doc)?;
+            if !limit((total, idle)) {
+                return Err(MatterError::Rejected("handoff_changed"));
+            }
+            let mut receipt = json!({
+                "ok":true,"deduped":false,"matterId":id,
+                "circuitBreakerTripped":true,"autoEscalatedToOwner":true,
+                "reason":"autonomous_retry_limit_reached","autonomousStreak":total,"noProgressStreak":idle,
+                "lifecycleState":"waiting_input","waitingOn":"owner",
+                "message":"已触发父子自动重试熔断并自动转交主人确认。请停止继续打回或交接，直接向主人简要说明当前阻塞原因并等待回复。"
+            });
+            if !unresolved_decision(&doc) {
+                let op = Operation { scope, id: operation, actor: Actor::MainBot(id), memory_refs: &[] };
+                mirror = Some(escalate_retries(tx, &mut doc, &op, total, idle)?);
+                bump(&mut doc, true);
+                tx.replace(id, versions, &doc)?;
+            }
+            // Retire pending candidate reviews only. Owner replies and other
+            // thread messages retain their own delivery semantics.
+            for wake in tx.outbox(100)? {
+                if wake.matter_id == id && wake.kind == "wake_matter_thread"
+                    && wake.payload["status"] == "result_ready"
+                    && wake.payload["resultRevision"].is_string()
+                {
+                    tx.settle_superseded_wake(wake.id)?;
+                }
+            }
+            receipt["eventId"] = doc["needsYouDecision"]["sourceEventId"].clone();
+            receipt["seq"] = doc["latestSeq"].clone();
+            receipt["revision"] = doc["revision"].clone();
+            Ok(receipt)
+        })?;
+        if let Some(event) = mirror {
+            self.mirror_event(id, &event);
+        }
+        Ok(Some(commit.receipt))
+    }
+}
+
+fn escalate_retries(
+    tx: &MatterWrite<'_>,
+    doc: &mut Value,
+    op: &Operation<'_>,
+    total: usize,
+    idle: usize,
+) -> Result<MatterEventRow> {
+    let id = matter_id(doc)?.to_owned();
+    let reason = if idle >= 3 {
+        format!("最近 {idle} 轮未发现新代码变更")
+    } else {
+        "已达到自主重试上限".into()
+    };
+    let question =
+        format!("已连续自主重试 {total} 轮仍未完成，{reason}。已暂停自动重试，接下来如何处理？");
+    let draft = DecisionDraft {
+        context: "父子自动重试达到上限".into(),
+        question: question.clone(),
+        options: [
+            ("continue", "放行继续新一轮排查或修复"),
+            ("worktree", "切换隔离写入 worktree 重跑"),
+            ("pause", "暂停或取消该任务书"),
+        ]
+        .into_iter()
+        .map(|(id, label)| DecisionOption {
+            id: id.into(),
+            label: label.into(),
+            recommended: false,
+            summary: None,
+        })
+        .collect(),
+        approve_done_means: None,
+    };
+    let mut decision = prepare_decision(&draft, doc)?;
+    let event = tx.append_matter_event(
+        &id,
+        CollaborationEvent {
+            kind: "needs_you",
+            role: "parent_bot",
+            author: "parent_bot",
+            run_id: doc["activeRunId"].as_str().map(str::to_owned),
+            reply_to: None,
+            blocking: true,
+            body: &question,
+            payload: json!({
+                "blocking":true,"options":decision["options"],
+                "autonomousStreak":total,"noProgressStreak":idle
+            }),
+            artifact_path: None,
+            artifact_sha: None,
+            event_id: &event_id(op.id, "post"),
+        }
+        .into(),
+    )?;
+    decision["sourceEventId"] = json!(event.event_id);
+    decision["retryLimit"] = json!(true);
+    doc["latestSeq"] = json!(event.seq);
+    doc["needsYouDecision"] = decision.clone();
+    doc["needsYou"] = json!(true);
+    set_state(
+        doc,
+        Status::Waiting,
+        Some(&Waiting {
+            reason: question,
+            source: WakeSource {
+                kind: WakeKind::UserDecision,
+                r#ref: required_text(&decision, "requestId")?.into(),
+            },
+        }),
+    )?;
+    op.record(tx, doc, "decision_asked", "", decision)?;
+    Ok(event)
+}
+
+// A direct owner revision already carries the next instruction. Close only
+// the breaker decision and avoid enqueueing a second delivery to the Bot.
+pub(super) fn accept_owner_revision(
+    tx: &MatterWrite<'_>,
+    doc: &mut Value,
+    scope: &str,
+    operation: &str,
+    body: &str,
+) -> Result<()> {
+    let answer = event_id(operation, "retry-answer");
+    let id = matter_id(doc)?.to_owned();
+    let decision = &mut doc["needsYouDecision"];
+    decision["settledAt"] = json!(now());
+    decision["answerReceiptId"] = json!(answer);
+    decision["answerText"] = json!(body);
+    let receipt = decision.clone();
+    tx.append_matter_event(
+        &id,
+        CollaborationEvent {
+            kind: "owner_reply",
+            role: "owner",
+            author: "owner",
+            run_id: None,
+            reply_to: Some(required_text(&receipt, "sourceEventId")?.into()),
+            blocking: false,
+            body,
+            payload: json!({"requestId":receipt["requestId"]}),
+            artifact_path: None,
+            artifact_sha: None,
+            event_id: &answer,
+        }
+        .into(),
+    )?;
+    doc["needsYou"] = json!(doc["otherHumanGate"] == true || doc["openGateId"].is_string());
+    doc["lastDecisionReceipt"] = receipt.clone();
+    Operation {
+        scope,
+        id: operation,
+        actor: Actor::User,
+        memory_refs: &[],
+    }
+    .record(tx, doc, "decision_answered", body, receipt)?;
+    Ok(())
 }

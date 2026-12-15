@@ -455,6 +455,16 @@ impl MatterService {
             return Ok(receipt);
         }
         let expected = args["expectedRevision"].as_u64();
+        let autonomous = kind == "revision_request" && role == "parent_bot";
+        let _guard = autonomous
+            .then(|| self.successor_guard(scope, id))
+            .transpose()?;
+        if autonomous
+            && let Some(receipt) =
+                self.retry_breaker(scope, id, operation, &fingerprint, expected)?
+        {
+            return Ok(receipt);
+        }
         let reply_to = args["replyTo"].as_str();
         let blocking = match kind {
             "progress" | "reply" | "revision_request" => false,
@@ -538,6 +548,17 @@ impl MatterService {
                         payload["externalSessionRef"] = json!(session);
                     }
                 }
+            }
+            if role == "owner"
+                && kind == "revision_request"
+                && !stale
+                && unresolved_decision(&doc)
+                && doc["needsYouDecision"]["retryLimit"] == true
+            {
+                successor::accept_owner_revision(tx, &mut doc, scope, operation, body)?;
+            }
+            if autonomous && !stale {
+                payload["retryBaseline"] = self.retry_baseline(tx, id, run_id.as_deref())?;
             }
             let (artifact_path, artifact_sha) = self.spill_detail(tx, id, operation, args)?;
             let event = tx.append_matter_event(
@@ -2350,6 +2371,17 @@ impl MatterService {
         {
             return Err(MatterError::Rejected("independent_approval_required"));
         }
+        if let Some(input) = args.get("upgradeToWrite")
+            && (args.get("narrow").is_some()
+                || args.get("approvalDigest").is_some()
+                || !input.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(key, value)| {
+                        matches!(key.as_str(), "targetRepo" | "baseRef") && value.is_string()
+                    })
+                }))
+        {
+            return Err(MatterError::Rejected("invalid_upgrade"));
+        }
         self.handoff_inner(supervisor, turn, args, false)
     }
 
@@ -2666,7 +2698,11 @@ impl MatterService {
         let id = self.resolve_matter_id(scope, raw_id)?;
         let mut resolved = args.clone();
         resolved["matterId"] = json!(id);
+        resolved["authorRole"] = json!("parent_bot");
         let value = self.matter_post(scope, &resolved, "parent_bot")?;
+        if value["circuitBreakerTripped"] == true {
+            return Ok((value, None));
+        }
         let delivered = self.deliver_run_message(
             supervisor,
             scope,
@@ -2777,7 +2813,7 @@ impl MatterService {
             operation,
             if previous.is_some() { "handoff" } else { "run" },
         );
-        let started = CollaborationEvent {
+        let mut started = CollaborationEvent {
             kind: if previous.is_some() {
                 "handoff_run"
             } else {
@@ -2833,6 +2869,13 @@ impl MatterService {
                     )?
                 {
                     return Err(MatterError::Rejected("handoff_conflict"));
+                }
+                if doc["pendingHandoff"]["request"]["ownerApproved"] == true {
+                    started.role = "owner";
+                    started.author = "owner";
+                } else {
+                    started.payload["retryBaseline"] =
+                        self.retry_baseline(tx, matter_id, Some(previous_id))?;
                 }
                 doc["pendingHandoff"]["phase"] = json!("activated");
                 doc["pendingHandoff"]["fingerprint"] = fingerprint.clone();
