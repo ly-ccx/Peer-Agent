@@ -1,3 +1,4 @@
+import { QuietRail, quietSlots } from './QuietOrchestrationDigest';
 import { HandoffReceiptScope } from './HandoffReceiptScope';
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
 import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
@@ -58,6 +59,7 @@ function messageAvatarRuntime(row: BotConversationViewRow, fallback: {
 }
 
 export function BotMessageList({
+  quietFeed,
   receiptScope,
   workspaceId,
   readingIdentity = workspaceId, historyRevision,
@@ -99,6 +101,7 @@ export function BotMessageList({
   leading = null,
 }: {
   readonly workspaceId: string;
+  readonly quietFeed?: import('@peer-agent/protocol').QuietFeedPage;
   readonly receiptScope: object;
   readonly readingIdentity?: string;
   readonly historyRevision?: number;
@@ -159,6 +162,8 @@ export function BotMessageList({
   const followingNewInput = previousRows.current.followRequestId !== followRequestId;
   useLayoutEffect(() => { previousRows.current = { keys: rowKeys, followRequestId }; }, [rowKeys, followRequestId]);
   const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest, onLoadNewer, preserveMessageId: expandedReplyId ?? expandedReplyThreadId });
+  const slots = useMemo(() => quietFeed && quietSlots({ rows, quietItems: quietFeed.items, activeWaits: quietFeed.activeWaits }), [rows, quietFeed]);
+  const rail = { avatar, label, workspaceId, i18n, beforeProcessToggle: scroll.holdPosition };
   const focusedRequest = useRef<{ key: string; epoch: number; done: boolean } | null>(null);
   const focusKey = focusTaskRequest?.messageId ? `${workspaceId}:${focusTaskRequest.id}:${focusTaskRequest.messageId}:${focusTaskRequest.cardId}` : null;
   if (focusKey && focusedRequest.current?.key !== focusKey) focusedRequest.current = { key: focusKey, epoch: scroll.navigationEpoch, done: false };
@@ -251,7 +256,7 @@ export function BotMessageList({
       ) : null}
       <div className="bot-thread-origin" ref={scroll.originRef} />
       {rows.length === 0 ? emptyContent : null}
-      {rows.length === 0 ? (
+      {!rows.length && slots?.tail.length ? <QuietRail {...rail} segments={slots.tail} /> : rows.length === 0 ? (
         <div className={`bot-thread-empty${ready ? '' : ' is-reading'}`} role="status" aria-busy={!ready || undefined}>
           <BotAvatar avatar={avatar} label={label} workspaceId={workspaceId} mood={avatarMood}
             executorKind={executorKind} runtimeManifestId={runtimeManifestId} />
@@ -266,6 +271,7 @@ export function BotMessageList({
           entering={!previousRows.current.keys.has(conversationRowKey(row)) && row.type === 'message'
             && row.message.kind === 'user_input' && (['sending', 'received'].includes(row.message.pending ?? '') || followingNewInput)}
           className={`bot-thread-row${row.type === 'message' && isRetiredRecovery(row.message.cards) && !row.narration?.length ? ' is-recovery-history' : ''}`}>
+        <QuietRail {...rail} segments={slots?.before.get(row)} />
         {conversationRowShowsAuthor(row) ? (
           <div className="bot-message-author"><BotAvatar {...messageAvatarRuntime(row, { executorKind, runtimeManifestId })} avatar={avatar} label={label} workspaceId={workspaceId}
             animate={row.type === 'reply' && replyRowRunning(row)} mood={row.type === 'reply' ? replyRowMood(row, { showToolMood }) : 'idle'} /><span>{label}</span></div>
@@ -382,6 +388,7 @@ export function BotMessageList({
             />;
           })()
         )}
+        {row === rows.at(-1) && <QuietRail {...rail} segments={slots?.tail} />}
         </ConversationRowView>
       ))}
       </HandoffReceiptScope>

@@ -1,10 +1,12 @@
+import { QuietContext } from './QuietEventRow';
+import { QuietInspectorView, useQuietInspector } from './QuietInspectorView';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { MatterSummary } from '@peer-agent/protocol';
 import { MatterWorkList, WorkHistory } from '../matter/MatterWorkList';
 import { matterQuickCancelRequest } from '../matter/collaboration';
 import { MatterLedgerControls } from '../matter/MatterLedgerControls';
-import { useMatterList } from '../matter/matterState';
+import { matterGroups, useMatterList } from '../matter/matterState';
 import { useResourceRead } from '../../ui/resources/useResourceState';
 import { ArchivedWorkActions, ClassicWorkHistory } from './ArchivedWorkActions';
 import { displayShortcut, useDesktopShortcuts } from '../../app/state/desktopShortcuts';
@@ -34,9 +36,10 @@ interface BoardActions {
 }
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
-export function BotWorkPanel({ workspaceId, global = false, suppressed = false, covered = false, viewing = true, workIndex, messages, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
+export function BotWorkPanel({ quietWaits, workspaceId, global = false, suppressed = false, covered = false, viewing = true, workIndex, messages, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
   onOpenDocuments, onOpenAutomations, widePreference, onWidePreference, onRefreshWork, obligationGrants, archiveTotal = 0, focusRequest, onDismissWorkFocus, children, onCloseMatterPane, onRevealWorkPanel, matterDetail, matterDetailFull = false, ...actions }: BoardActions & {
   readonly workspaceId: string;
+  readonly quietWaits?: readonly import('@peer-agent/protocol').LiveWaitItem[];
   readonly suppressed?: boolean;
   readonly covered?: boolean;
   readonly onRevealWorkPanel?: () => void;
@@ -122,7 +125,14 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const current = [...groups.needsYou, ...groups.doing];
   const activeMatters = current.filter(row => row.matterId);
   const otherCurrent = current.filter(row => !row.matterId);
-  const matterPhase = matterDetail ? (matterDetailFull ? 'full' : 'detail') : 'overview';
+  const quiet = useQuietInspector(
+    id => matterGroups.flatMap(group => matters.value?.[group] ?? []).find(m => m.matterId === id),
+    onOpenMatter, id => workIndex.byId.has(id), actions.onOpenTask, onRevealWorkPanel,
+  );
+  const inspect = quiet.target;
+  const waitVersion = inspect?.kind === 'event_wait'
+    ? quietWaits?.find(wait => wait.waitId === inspect.waitId)?.version : undefined;
+  const matterPhase = inspect ? 'detail' : matterDetail ? (matterDetailFull ? 'full' : 'detail') : 'overview';
   const detailOpen = matterPhase !== 'overview';
   const relay = useInlineCanvasRelay();
   const baseOpen = detailOpen || (!suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true));
@@ -168,6 +178,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
   const revealedFocus = useRef(0);
   const focusedToken = useRef(0);
   const close = () => {
+    if (inspect) { quiet.dismiss(); chooseOpen(false); return; }
     if (relay) closeInlineCanvasRelay();
     const navigating = handoff.current;
     handoff.current = false;
@@ -344,7 +355,7 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
         close();
         onCloseMatterPane?.();
       } else if (open) {
-        if (detailOpen) onCloseMatterPane?.();
+        if (detailOpen && !inspect) onCloseMatterPane?.();
         close();
       }
       else { onRevealWorkPanel?.(); explicitFocus.current = true; chooseOpen(true); }
@@ -424,13 +435,16 @@ export function BotWorkPanel({ workspaceId, global = false, suppressed = false, 
       </div>
       {relay ? <InlineCanvasPopout title={relay.title} file={relay.file} html={relay.html} bytes={relay.bytes} zh={zh} onClose={closeInlineCanvasRelay} /> : null}
       <div className="bot-work-panel-view is-detail" hidden={relay ? true : undefined} inert={!detailOpen || relay ? true : undefined} aria-hidden={!detailOpen || relay ? true : undefined}>
-        {matterDetail}
+        {inspect ? <QuietInspectorView key={JSON.stringify([inspect, waitVersion])} workspaceId={workspaceId} target={inspect} i18n={i18n}
+          back={() => { quiet.dismiss(); chooseOpen(true); }} close={close}
+          onMatter={matter => { quiet.dismiss(); onOpenMatter(matter); }}
+          onTask={id => { quiet.dismiss(); actions.onOpenTask(id); }} /> : matterDetail}
       </div>
       </div>
     </aside>;
   return <div ref={layout} className="bot-main-body bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide} data-matter-phase={matterPhase}>
     {(!suppressed || onCloseMatterPane) && (headerTarget ? createPortal(toggle, headerTarget) : <div className="bot-work-panel-local-trigger">{toggle}</div>)}
-    <div className="bot-work-primary">{children}</div>
+    <div className="bot-work-primary"><QuietContext.Provider value={quiet}>{children}</QuietContext.Provider></div>
     {overlayVisible ? <div ref={scrim} className="bot-work-panel-scrim" data-motion-open={open} aria-hidden="true" onClick={open ? close : undefined} /> : null}
     {panelContent}
 

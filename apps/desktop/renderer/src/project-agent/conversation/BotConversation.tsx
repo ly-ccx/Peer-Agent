@@ -409,7 +409,7 @@ function BotConversationContent({
     <GlobalConciergeContext.Provider value={globalConciergeValue}>
     {projectMaterialsTarget && createPortal(<BotProjectMaterials workspaceId={workspaceId} index={workIndex}
       rows={conversation.rows} messages={conversation.messages} i18n={i18n} onOpenTask={onLocateSession} />, projectMaterialsTarget)}
-    <BotWorkPanel suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
+    <BotWorkPanel quietWaits={conversation.quietFeed?.activeWaits} suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
       headerTarget={workPanelTarget} i18n={i18n}
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}
@@ -503,6 +503,7 @@ function BotConversationContent({
           executorKind={channel.executorKind}
           runtimeManifestId={channel.runtimeManifestId}
           receiptScope={conversation.receiptScope}
+          quietFeed={conversation.detached ? undefined : conversation.quietFeed}
           rows={conversation.viewRows}
           followRequestId={conversation.followRequestId}
           onReload={conversation.reload}

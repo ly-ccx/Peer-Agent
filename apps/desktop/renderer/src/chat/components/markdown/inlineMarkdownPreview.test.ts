@@ -1,3 +1,5 @@
+import { parseInlineEntityHref } from '@peer-agent/protocol';
+import type { EntityLinks } from './EntityLinkContext';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -12,8 +14,12 @@ import * as links from './inlineMarkdownLinks.ts';
 import * as stabilizer from '../../state/streamingTailStabilizer.ts';
 import * as richMediaPolicy from './richMediaPolicy.ts';
 
+const EntityLinkContext = React.createContext<EntityLinks | null>(null);
+
 function loadModule(overrides: Record<string, unknown> = {}, globals: Record<string, unknown> = {}) {
   const modules: Record<string, unknown> = {
+    '@peer-agent/protocol': { parseInlineEntityHref },
+    './EntityLinkContext': { EntityLinkContext },
     react: React, 'react/jsx-runtime': jsx,
     '../../../clientApi': { clientApi: {} },
     '../thread/ImageLightbox': { ImageLightbox: () => null },
@@ -301,4 +307,26 @@ test('GFM external autolinks render via MarkdownExternalLink while preserving ex
     'http://127.0.0.1:18472/explicit.html',
     'https://example.com/self',
   ]);
+});
+
+test('Bot entity links dispatch only the four protocol references and stay inert without context', () => {
+  const clicks: Array<() => void> = [];
+  const trigger = {} as HTMLElement;
+  const calls: string[] = [];
+  const inline = load({ 'react/jsx-runtime': { ...jsx, jsx(type: React.ElementType, props: any, key: string) {
+    if (type === 'button') clicks.push(() => props.onClick({ currentTarget: trigger }));
+    return jsx.jsx(type, props, key);
+  } } });
+  const source = ['matter:504', 'mail:m', 'session:s', 'wait:w', 'javascript:evil', 'sidecar://x', 'data:x', 'matter:../x', 'file:///x']
+    .map(dest => '[label](' + dest + ')').join(' ');
+  const nodes = inline(source, 'entities');
+  const plain = renderToStaticMarkup(React.createElement(React.Fragment, null, nodes));
+  assert.doesNotMatch(plain, /<button|<a /);
+  const html = renderToStaticMarkup(React.createElement(EntityLinkContext.Provider, {
+    value: { onOpenEntity(ref, element) { assert.equal(element, trigger); calls.push(ref.kind + ':' + ref.id); } },
+  }, nodes));
+  assert.equal(html.match(/data-entity-kind=/g)?.length, 4);
+  assert.doesNotMatch(html, /<a |role="link"/);
+  clicks.forEach(click => click());
+  assert.deepEqual(calls, ['matter:504', 'mail:m', 'session:s', 'wait:w']);
 });

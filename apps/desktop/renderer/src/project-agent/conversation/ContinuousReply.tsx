@@ -1,3 +1,4 @@
+import { ReplyEntities } from './QuietEventRow';
 import { GlobalConciergeTurn } from './GlobalConciergeTurn';
 import { ReplyResourceContext } from './ReplyResourceContext';
 import { referencesForReplyParagraph } from '../state/botResourceReference';
@@ -104,7 +105,7 @@ export function ContinuousReply({ actionsReady, workspaceId, reply, referenceIds
       {index === 0 ? <ReplyAnchors ids={referenceIds} anchors={anchors} i18n={i18n} onJump={onJump} /> : null}
       <div className="bot-reply-text" ref={isAgentReply && index === cleanParagraphs.length - 1 ? body : undefined}>
         <ReplyResourceContext references={referencesForReplyParagraph(paragraph.id, reply.messages, reply.activity)}>
-          <MarkdownMessage content={paragraph.text} openSlot={paragraph.id === liveParagraph?.id ? liveSlot : null} />
+          <ReplyEntities><MarkdownMessage content={paragraph.text} openSlot={paragraph.id === liveParagraph?.id ? liveSlot : null} /></ReplyEntities>
         </ReplyResourceContext>
       </div>
     </div>)}

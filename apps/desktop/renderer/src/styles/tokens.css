@@ -83,6 +83,11 @@
  *  Peer Frost 主色：冷玻璃 + 石墨 + 冰湖青
  * ───────────────────────────────────────────────────────────── */
 :root {
+  --quiet-link: #1d4ed8;
+  --quiet-wait: #b45309;
+  --quiet-focus: rgba(24,24,27,.42);
+  --quiet-ink: var(--gate-primary);
+  --quiet-secondary: var(--gate-secondary);
   --handoff-paper: #FFFFFF;
   --handoff-amber: #B4690E;
   --handoff-warning: #AC630C;
@@ -546,6 +551,9 @@
  *  红线：dark 不是 invert，独立调色，冰面/纸/凹槽三层关系单独验证
  * ───────────────────────────────────────────────────────────── */
 [data-theme="dark"] {
+  --quiet-link: #7ab3ff;
+  --quiet-wait: #f59e0b;
+  --quiet-focus: rgba(244,244,245,.48);
   --handoff-paper: #1D1F21;
   --handoff-amber: #D99B4E;
   --handoff-warning: #D99B4E;
