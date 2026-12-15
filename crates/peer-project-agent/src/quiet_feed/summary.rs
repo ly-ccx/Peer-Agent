@@ -161,3 +161,34 @@ pub(super) fn read_summary(turn: &Value) -> Option<QuietTurnSummary> {
     s.trigger_kind = "coordination".into();
     Some(s)
 }
+
+// Mail runs in a child conversation. Publish only the redacted presentation
+// fields to its owning timeline, never its inputs, rounds, trace or retry metadata.
+pub(crate) fn publish_bus_summary(
+    store: &peer_store::ConversationStore,
+    parent: &str,
+    turn: &Value,
+    at: &str,
+) {
+    if !turn["quietSummary"].is_object() {
+        return;
+    }
+    // Legacy trace readers fall back to turnId even without traceRef. Keep the
+    // parent record in its own ID space so it cannot hydrate the child trace.
+    let id = format!("quiet-{}", turn["turnId"].as_str().expect("runner turn ID"));
+    let mut row = json!({
+        "id":id, "turnId":id, "role":"assistant",
+        "kind":"agent_turn", "turnKind":"wake", "createdAt":at, "content":"",
+        "quietSummary":turn["quietSummary"]
+    });
+    if let Some(id) = turn["causalMailId"].as_str() {
+        row["causalMailId"] = json!(id);
+    }
+    // A presentation failure must not re-execute a committed mail delivery.
+    if store
+        .append_message_idempotent(parent, &row, at, None)
+        .is_err()
+    {
+        eprintln!("BACKGROUND_WRITE_FAILED store=conversation phase=quiet_bus_summary");
+    }
+}

@@ -357,8 +357,21 @@ pub fn handle_bot_read_quiet_item_detail(
     params: Value,
 ) -> Result<Value, RpcError> {
     let ws = params["workspaceId"].as_str().unwrap_or_default();
-    let detail = serde_json::from_value(params["target"].clone())
-        .ok()
+    use peer_protocol::quiet_feed::{QuietInspectTarget, QuietItemDetail};
+    // A mail: link can name a delivery alone. The scoped single-ID lookup
+    // accepts either ID, so also check the returned delivery for this spelling.
+    let raw = &params["target"];
+    let delivery_only = (raw["kind"] == "cross_bot_mail" && raw.get("messageId").is_none())
+        .then(|| raw["deliveryId"].as_str())
+        .flatten();
+    let target = match delivery_only {
+        Some(id) => Some(QuietInspectTarget::CrossBotMail {
+            message_id: id.to_owned(),
+            delivery_id: None,
+        }),
+        None => serde_json::from_value(raw.clone()).ok(),
+    };
+    let detail = target
         .and_then(|target| {
             peer_project_agent::quiet_feed::read_quiet_item_detail(
                 &ctx.config.data_home,
@@ -367,6 +380,12 @@ pub fn handle_bot_read_quiet_item_detail(
                 &target,
             )
             .ok()
+        })
+        .filter(|detail| {
+            delivery_only.is_none_or(|id| {
+                matches!(detail,
+            QuietItemDetail::CrossBotMail { delivery_id, .. } if delivery_id == id)
+            })
         });
     Ok(match detail {
         Some(value) => json!({"ok":true,"detail":value}),

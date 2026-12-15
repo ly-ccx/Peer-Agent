@@ -17,7 +17,7 @@ pub use redaction::redact_quiet_preview;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-pub(crate) use summary::{attach_summary, summarize};
+pub(crate) use summary::{attach_summary, publish_bus_summary, summarize};
 
 const MAX_ITEMS_PER_SOURCE: usize = 128;
 const MAX_QUIET_ITEMS_PER_PAGE: usize = 256;
