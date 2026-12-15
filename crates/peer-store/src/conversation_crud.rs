@@ -531,7 +531,7 @@ fn read_jsonl_byte_window(
         return Ok((Vec::new(), None, false));
     };
     let size = identity.size;
-    let mut end = match before_byte {
+    let end = match before_byte {
         Some(0) => return Ok((Vec::new(), None, false)),
         Some(before) => before.min(size),
         None => size,
@@ -547,31 +547,24 @@ fn read_jsonl_byte_window(
     let mut read_older = |position: &mut u64,
                           pieces: &mut Vec<Vec<u8>>,
                           newlines: &mut usize|
-     -> Result<bool, StoreError> {
-        if *position == 0 {
-            return Ok(false);
-        }
+     -> Result<(), StoreError> {
         let read_size = (CHUNK_BYTES as u64).min(*position) as usize;
         let start = *position - read_size as u64;
         file.seek(SeekFrom::Start(start))
             .map_err(|_| StoreError::ReadFailed)?;
         let mut buf = vec![0u8; read_size];
-        let count = file.read(&mut buf).map_err(|_| StoreError::ReadFailed)?;
-        if count == 0 {
-            *position = start;
-            return Ok(false);
-        }
-        buf.truncate(count);
+        // A logical read can stop at a seal. Fill the entire range before
+        // advancing backwards, or the next segment's bytes would be skipped.
+        file.read_exact(&mut buf)
+            .map_err(|_| StoreError::ReadFailed)?;
         *newlines += buf.iter().filter(|&&b| b == b'\n').count();
         pieces.push(buf);
         *position = start;
-        Ok(true)
+        Ok(())
     };
 
     while position > 0 && newlines < limit {
-        if !read_older(&mut position, &mut pieces, &mut newlines)? {
-            break;
-        }
+        read_older(&mut position, &mut pieces, &mut newlines)?;
     }
 
     let join_pieces = |pieces: &[Vec<u8>]| -> Vec<u8> {
@@ -591,9 +584,7 @@ fn read_jsonl_byte_window(
     while line_count < limit && position > 0 {
         let before_newlines = newlines;
         while position > 0 && newlines == before_newlines {
-            if !read_older(&mut position, &mut pieces, &mut newlines)? {
-                break;
-            }
+            read_older(&mut position, &mut pieces, &mut newlines)?;
         }
         combined = join_pieces(&pieces);
         line_count = extract_newest_lines(&combined, position, limit).len();
@@ -628,7 +619,6 @@ fn read_jsonl_byte_window(
     } else {
         None
     };
-    let _ = &mut end;
     Ok((messages, cursor, has_more))
 }
 
