@@ -134,6 +134,17 @@ pub(super) fn review_projection(
     doc: &Value,
     run: &Value,
 ) -> Result<Value> {
+    project_review(home, tx, doc, run, true)
+}
+
+// List reads use the reconciled document and indexed wake, never fold a thread.
+pub(super) fn project_review(
+    home: &Path,
+    tx: &MatterRead<'_>,
+    doc: &Value,
+    run: &Value,
+    read_reply: bool,
+) -> Result<Value> {
     if doc["status"] == "delivered" {
         return Ok(json!({"phase":Phase::Delivered}));
     }
@@ -221,7 +232,7 @@ pub(super) fn review_projection(
     }
     // The committed row is authoritative across both historical settled wake
     // receipts and a crash after committing the reply but before settling the wake.
-    if let (Some(reply), _) = super::finalization::receipt(home, id, &wake_id, run)? {
+    if read_reply && let (Some(reply), _) = super::finalization::receipt(home, id, &wake_id, run)? {
         return Ok(json!({
             "phase":Phase::AwaitingConfirmation,"candidate":candidate,
             "replyMessageId":reply["id"],"verification":run["candidateVerifierOutcome"],
@@ -240,7 +251,11 @@ impl MatterService {
     ) -> Result<ReviewWakeGuard> {
         let mut guard = ReviewWakeGuard(Vec::new());
         for event in events.iter_mut().filter(|event| {
-            event["matterOutboxId"].is_number() && event["payload"]["status"] == "result_ready"
+            event["matterOutboxId"].is_number()
+                && matches!(
+                    event["payload"]["status"].as_str(),
+                    Some("result_ready" | "verification_failed")
+                )
         }) {
             let id = event["targetConversationId"].as_str().ok_or_else(invalid)?;
             let wake = event["eventId"].as_str().ok_or_else(invalid)?;
@@ -257,6 +272,10 @@ impl MatterService {
                 continue;
             }
             guard.0.push(key);
+            // Failed verification can have a live follow-up, but is never an acceptance candidate.
+            if event["payload"]["status"] == "verification_failed" {
+                continue;
+            }
             let candidate_facts = self.store.write(scope, |tx| -> Result<Value> {
                 let mut doc = tx.get(id)?;
                 let Some(run) = tx.runs(id, 0, 1, false)?.into_iter().next() else {
@@ -672,6 +691,23 @@ mod tests {
                 })
                 .unwrap();
         }
+        service.reconcile_activity(scope, id).unwrap();
+        let feed = crate::quiet_feed::project_quiet_feed(
+            crate::quiet_feed::QuietFeedProjector {
+                data_home: home.path(),
+                host: &host,
+                workspace_id: scope,
+            },
+            &peer_store::QuietWindow {
+                first: Some(at.into()),
+                ..Default::default()
+            },
+            true,
+        );
+        let milestones:Vec<_>=feed.items.iter().filter(|item|matches!(&item.payload,
+            peer_protocol::quiet_feed::QuietTimelinePayload::WorkerDelivery{review_phase:Some(phase),reply_message_id:Some(reply),..}
+            if phase=="awaiting_confirmation" && reply=="review-reply")).collect();
+        assert_eq!(milestones.len(), 1, "{feed:?}");
         let intent = service
             .outbox(scope)
             .unwrap()

@@ -8,7 +8,7 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { isActivelyVerifying, isAwaitingBotReport, isStalledRunningStatusLabel, isTaskStatusSpinning, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
 export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> & {
-  readonly focusDecision?: boolean;
+  readonly focusDecision?: boolean; replyTarget?: { id: string };
   readonly dossier?: 'report' | 'spec' | 'diff' | 'timeline';
   readonly diffPath?: string;
 };

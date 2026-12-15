@@ -1,3 +1,4 @@
+import { MainMatterContext } from '../matter/MainChatReview';
 import {
   generateAvatar,
   type QuietTimelineItem,
@@ -89,6 +90,21 @@ export function QuietIcon({ item, size = 16 }: { item: QuietTimelineItem; size?:
 }
 export function QuietEventRow({ item }: { item: QuietTimelineItem }) {
   const { state, open } = useContext(QuietContext)!;
+  const main = useContext(MainMatterContext);
+  const p = item.payload;
+  if (p.kind === 'worker_delivery' && p.reviewPhase && p.matterId && p.matterNumber &&
+      item.inspectTarget.kind === 'matter' && item.inspectTarget.matterId === p.matterId) {
+    const matter = { matterId: p.matterId, number: p.matterNumber, title: p.targetTitle };
+    const result = p.reviewPhase === 'awaiting_confirmation' ? '待你确认结案'
+      : p.reviewPhase === 'revision_requested' ? '已退回修改' : '已结案';
+    return <button type="button" className="review-done-row" onClick={event => main
+      ? main.open({ ...matter, dossier: 'timeline', replyTarget: p.replyMessageId ? { id: p.replyMessageId } : undefined })
+      : open(item.inspectTarget, event.currentTarget, item.id)}>
+      <PeerIcon name="check" size={14} />
+      <span><strong>#{matter.number} {matter.title} 已验收完成</strong> · {result}</span>
+      <span className="review-link">查看回复 <PeerIcon name="chevronRight" size={12} /></span>
+    </button>;
+  }
   const [title, note] = quietText(item);
   return (
     <button

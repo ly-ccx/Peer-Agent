@@ -137,6 +137,13 @@
   --chrome-sunken: #E4E4E8;
   --chrome-hover: #E6E6EA;
   --chrome-active: #DCDCE1;
+  --review-secondary: #545b67;
+  --review-receipt: #f5f6f8;
+  --review-warm: #b4690e;
+  --review-wash: rgba(180, 105, 14, .055);
+  --review-complete: #15803d;
+  --review-pill: #fceae5;
+  --review-pill-text: #9f351b;
   --chrome-hairline: rgba(0, 0, 0, 0.085);
   --chrome-hairline-strong: rgba(0, 0, 0, 0.18);
   --chrome-scrollbar-thumb: rgba(126, 130, 140, 0.26);
@@ -605,6 +612,13 @@
   --chrome-sunken: #101012;
   --chrome-hover: rgba(255, 255, 255, 0.06);
   --chrome-active: rgba(255, 255, 255, 0.11);
+  --review-secondary: #b4bac6;
+  --review-receipt: #22262e;
+  --review-warm: #eab308;
+  --review-wash: rgba(234, 179, 8, .08);
+  --review-complete: #34d399;
+  --review-pill: rgba(235, 118, 86, .20);
+  --review-pill-text: #f8a993;
   --chrome-hairline: rgba(255, 255, 255, 0.085);
   --chrome-hairline-strong: rgba(255, 255, 255, 0.18);
   --chrome-scrollbar-thumb: rgba(255, 255, 255, 0.16);

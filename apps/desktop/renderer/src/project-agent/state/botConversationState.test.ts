@@ -581,3 +581,15 @@ test('a timeout or restore timeout alone survives failure fact normalization', (
     });
   }
 });
+
+test('candidate receipts keep their exact run, brief and result identities for reconciliation', () => {
+  const identity = { runId: 'run-1', followUpEpoch: 0, briefRevision: 3, resultRevision: '2026-12-15T05:00:00Z' };
+  const message = normalizeBotMessage({ id: 'receipt', kind: 'system_card', role: 'assistant', cards: [
+    { cardId: 'card', kind: 'matter_candidate_review', matterId: 'm56', title: '交付', number: 56,
+      disposition: 'review_failed', ...identity },
+  ] });
+  const receipt = message?.cards[0]?.matterCandidateReview;
+  assert.ok(receipt);
+  const { runId, followUpEpoch, briefRevision, resultRevision } = receipt;
+  assert.deepEqual({ runId, followUpEpoch, briefRevision, resultRevision }, identity);
+});

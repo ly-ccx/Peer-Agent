@@ -97,6 +97,17 @@ export function groupQuietTimeline({
   const out: QuietTimelineSegment[] = [];
   let cursor = 0;
   function flush(end: number, isTail = false) {
+    // A review reply is a navigation destination even between two busy digests.
+    for (let i = cursor; i < end; i++) {
+      const item = items[i]!;
+      if (item.payload.kind !== 'worker_delivery' || !item.payload.reviewPhase) continue;
+      digest(i, false);
+      out.push({ type: 'quiet_single', id: item.id, item });
+      cursor = i + 1;
+    }
+    digest(end, isTail);
+  }
+  function digest(end: number, isTail: boolean) {
     const mail = items[cursor],
       turn = items[cursor + 1];
     if (

@@ -2268,7 +2268,15 @@ mod fair_delivery_tests {
             usize::from(a.join().unwrap()) + usize::from(b.join().unwrap())
         });
         assert_eq!(claimed, 1);
-        let due = service.wake_events_at(scope, i64::MAX).unwrap();
+        let summary = || service.list(scope, &ListPage::default()).unwrap()["active"][0].clone();
+        assert_eq!(summary()["finalizationState"]["kind"], "queued");
+        assert_eq!(summary()["candidateReview"]["phase"], "awaiting_review");
+        let mut due = service.wake_events_at(scope, i64::MAX).unwrap();
+        let guard = service
+            .begin_candidate_review(host.supervisor(), scope, &mut due)
+            .unwrap();
+        assert_eq!(summary()["candidateReview"]["phase"], "reviewing");
+        drop(guard);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0]["payload"]["wakeRetry"]["manualRetryCount"], 1);
         assert_eq!(

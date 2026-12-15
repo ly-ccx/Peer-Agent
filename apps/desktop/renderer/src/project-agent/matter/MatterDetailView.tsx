@@ -84,9 +84,9 @@ function useReviewClock(running: boolean): number {
   return now;
 }
 
-export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence, askCancelRef, replyTarget }: {
+export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRequest, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence, askCancelRef, replyTarget }: {
   replyTarget?: { id: string };
-  workspaceId: string; matterId: string; focusDecision?: boolean;
+  workspaceId: string; matterId: string; focusDecision?: boolean; focusRequest?: object;
   dossier?: DossierTab; diffPath?: string;
   read: MatterDetailRead; hidden: boolean;
   workIndex: BotWorkIndex; i18n: I18nRuntime; isZh: boolean; botName?: string;
@@ -137,6 +137,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const host = botName || (isZh ? '主机器人' : 'Bot');
   const decisionCard = useRef<HTMLDivElement>(null);
   const focusedRequest = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => { focusedRequest.current = undefined; }, [focusRequest, matterId, focusDecision]);
   useLayoutEffect(() => {
     const gate = matter?.openGate;
     if (!hidden && focusDecision && gate && focusedRequest.current !== gate.gateId) {
@@ -152,7 +153,15 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
       decisionCard.current?.scrollIntoView({ block: 'nearest' });
       decisionCard.current?.focus({ preventScroll: true });
     }
-  }, [hidden, focusDecision, decision, matter?.openGate]);
+    if (!hidden && focusDecision && !gate && !decision) {
+      const action = scroll.current?.querySelector<HTMLButtonElement>('[data-matter-action]');
+      if (action && focusedRequest.current !== action.dataset.matterAction) {
+        focusedRequest.current = action.dataset.matterAction;
+        action.scrollIntoView({ block: 'nearest' });
+        action.focus({ preventScroll: true });
+      }
+    }
+  }, [hidden, focusDecision, focusRequest, decision, matter, detail?.runs]);
 
   useLayoutEffect(() => {
     if (hidden || !focusRestore.current || !scroll.current) return;
@@ -363,7 +372,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
             criteriaDefaultOpen
             action={botReview ? <span className="matter-ledger-review-actions">
               {awaitingConfirmation ? <button type="button" className="matter-ledger-cancel" disabled={busy}
-                onClick={() => void confirm()}>{i18n.t('projectAgent.matterReview.confirm')}</button> : null}
+                data-matter-action="confirm" onClick={() => void confirm()}>{i18n.t('projectAgent.matterReview.confirm')}</button> : null}
               <button type="button" className="matter-ledger-cancel" aria-expanded={revisionOpen} disabled={busy}
                 onClick={() => setRevisionOpen(open => !open)}>{i18n.t('projectAgent.matterDetail.addRevision')}</button>
             </span>

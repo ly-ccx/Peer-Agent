@@ -41,6 +41,8 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
   const refresh = useRef<ReturnType<typeof createConversationRefresh> | null>(null);
   useEffect(() => {
     let live = true;
+    const reviewIds = new Set<string>();
+    const turns = new Map<string, string>();
     const reader = createConversationRefresh(async () => {
       setLoading(true);
       const ticket = slot?.begin('matter');
@@ -53,7 +55,12 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
         const counts = { ...pages.current };
         await Promise.all(matterGroups.map(async group => {
           const key = `${group}Cursor` as const;
-          for (let index = 0; index < (counts[group] ?? 0) && list[key] && live; index++) {
+          // Load all live decisions and reviews, bounded by this snapshot's active count.
+          // Archive pages remain explicitly requested.
+          const additional = group === 'active' || group === 'needsYou'
+            ? Math.max(0, Math.ceil(first.activeCount / 100) - 1) : 0;
+          const budget = Math.max(additional, counts[group] ?? 0);
+          for (let index = 0; index < budget && list[key] && live; index++) {
             const next = await read({ [key]: list[key] });
             if (!next.ok) throw Error(next.code);
             list[group] = [...list[group], ...next[group]];
@@ -61,6 +68,11 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
           }
         }));
         if (!live) return;
+        reviewIds.clear();
+        for (const m of [...list.active, ...list.needsYou]) {
+          if (m.finalizationState || m.candidateReview) reviewIds.add(m.matterId);
+        }
+        for (const id of turns.keys()) if (!reviewIds.has(id)) turns.delete(id);
         before.current();
         setSnapshot({ value: normalizeMatterList(list), error: null });
       } catch (error) {
@@ -73,6 +85,17 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
       }
     }, { delayMs: 25 });
     refresh.current = reader;
+    // The live wake guard can change without a document revision. Refresh only
+    // on turn boundaries for Matter threads in this workspace, never on deltas.
+    const offActivity = clientApi.onProjectAgentActivity?.(event => {
+      const id = event.conversationId;
+      if (!id || event.workspaceId !== workspaceId || !reviewIds.has(id)) return;
+      const terminal = ['done', 'error', 'stopped', 'disposed'].includes(event.phase);
+      if (!terminal && turns.get(id) === event.turnId) return;
+      if (terminal) turns.delete(id);
+      else turns.set(id, event.turnId);
+      void reader.request();
+    });
     const offMatter = clientApi.onProjectMatterChanged?.(event => {
       if (event.workspaceId === workspaceId) void reader.request();
     });
@@ -80,7 +103,7 @@ export function useMatterList(workspaceId: string, beforeCommit: () => void) {
       if (!event.workspaceIds?.length || event.workspaceIds.includes(workspaceId)) void reader.request();
     });
     void reader.start();
-    return () => { live = false; reader.stop(); offMatter?.(); offBot?.(); };
+    return () => { live = false; reader.stop(); offMatter?.(); offBot?.(); offActivity?.(); };
   }, [workspaceId, slot]);
   const reload = useCallback(() => refresh.current?.request(), []);
   const loadMore = (groups: readonly MatterGroup[]) => {

@@ -18,7 +18,7 @@ const payloadFields: Shape<QuietTimelinePayload> = {
   silent_turn: { kind: true, turnId: true, turnKind: true, summary: true, causalMailId: true },
   worker_handoff: { ...worker, kind: true, instructionPreview: true, action: true },
   worker_status: { ...worker, kind: true, statusText: true, phase: true },
-  worker_delivery: { ...worker, kind: true, outcome: true, summary: true, prNumber: true },
+  worker_delivery: { ...worker, kind: true, outcome: true, summary: true, prNumber: true, reviewPhase: true, replyMessageId: true },
   event_wait_settled: { kind: true, waitId: true, provider: true, waitKind: true, title: true,
     finalStatus: true, outcomeSummary: true, matterId: true, externalUrl: true },
   coordination_event: { kind: true, eventKind: true, actor: true, title: true, detail: true, matterId: true },

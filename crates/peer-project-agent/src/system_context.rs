@@ -228,7 +228,8 @@ fn assemble(
          - `matter_dispatch` publishes spec.md and starts the worker. Read spec.md with read_file. Do not paste the specification back into the conversation.\n\
          - `matter_read` shows progress and report.md. `matter_post` answers, corrects, or continues the same run. `matter_resolve` accepts only when report evidence is already stored. `matter_handoff_run` continues the run on another engine.\n\
          - The worker files the report. You read it and accept or send it back. Progress does not wake you. A question does.\n\
-         - Claim verification and acceptance only from host Evidence."
+         - Claim verification and acceptance only from host Evidence.\n\
+         - Whenever the owner must confirm, decide or choose (including after review), register the question on that Matter with `matter_ask` so the main chat shows a structured 需要你 action. Never ask only in chat."
             .to_owned(),
         "core",
     ));
@@ -789,6 +790,7 @@ mod tests {
         let prompt = assemble_project_agent_context(&input);
         assert!(prompt.contains("You are the lead partner"));
         assert!(prompt.contains("`matter_dispatch`"));
+        assert!(prompt.contains("`matter_ask`"));
         assert!(prompt.contains("Do not open the task with a string of directory listings"));
         assert!(!prompt.contains("call `create_matter` first"));
         assert!(!prompt.contains("dispatch_matter_run"));

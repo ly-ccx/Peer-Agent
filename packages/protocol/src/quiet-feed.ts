@@ -44,7 +44,7 @@ export type QuietTimelinePayload =
   | { kind: 'silent_turn'; turnId: string; turnKind: string; summary: QuietTurnSummary; causalMailId?: string; }
   | { kind: 'worker_handoff'; matterId?: string; matterNumber?: number; sessionId?: string; executor: QuietActorRef; targetTitle: string; instructionPreview: string; action: string; }
   | { kind: 'worker_status'; matterId?: string; matterNumber?: number; sessionId?: string; executor: QuietActorRef; targetTitle: string; statusText: string; phase: string; }
-  | { kind: 'worker_delivery'; matterId?: string; matterNumber?: number; sessionId?: string; executor: QuietActorRef; targetTitle: string; outcome: string; summary: string; prNumber?: number; }
+  | { kind: 'worker_delivery'; matterId?: string; matterNumber?: number; sessionId?: string; executor: QuietActorRef; targetTitle: string; outcome: string; summary: string; prNumber?: number; reviewPhase?: 'awaiting_confirmation' | 'revision_requested' | 'accepted'; replyMessageId?: string; }
   | { kind: 'event_wait_settled'; waitId: string; provider: QuietActorRef; waitKind: string; title: string; finalStatus: string; outcomeSummary?: string; matterId?: string; externalUrl?: string; }
   | { kind: 'coordination_event'; eventKind: string; actor: QuietActorRef; title: string; detail?: string; matterId?: string; };
 export interface QuietTimelineItem {

@@ -156,7 +156,9 @@
           "targetTitle": "Review",
           "outcome": "succeeded",
           "summary": "PR #1",
-          "prNumber": 1
+          "prNumber": 1,
+          "reviewPhase": "awaiting_confirmation",
+          "replyMessageId": "reply-1"
         },
         "inspectTarget": {
           "kind": "matter",

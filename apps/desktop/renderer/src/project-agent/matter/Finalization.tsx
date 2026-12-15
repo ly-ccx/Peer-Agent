@@ -113,7 +113,7 @@ export function Finalization({ run, workspaceId, matterId, zh, refresh, onReply,
       {state?.kind === 'completed' && onReply && <button type="button" onClick={() => onReply(state.replyMessageId)}>
         {zh ? '查看收尾回复' : 'View follow-up reply'}
       </button>}
-      {wake?.canRetry && <button type="button" disabled={notifying || rerunQueued || disabled} onClick={() => void retry()}>
+      {wake?.canRetry && <button type="button" disabled={notifying || rerunQueued || disabled} data-matter-action="retry" onClick={() => void retry()}>
         {notifying ? (zh ? '正在通知主机器人…' : 'Notifying bot…') : (zh ? '重试收尾（保留现有报告）' : 'Retry follow-up')}
       </button>}
       {path && <button type="button" className="report-link" disabled={reading} aria-expanded={Boolean(report)} onClick={() => void openReport()}>
