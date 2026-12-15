@@ -730,3 +730,85 @@ mod disk_pressure {
         assert!(open(home).is_ok());
     }
 }
+
+fn cold_history(home: &Path, count: usize, seals: usize) -> Vec<Value> {
+    fixture(home, 1, count, 0);
+    let path = home.join("conversations/c0.jsonl");
+    let rows: Vec<_> = (0..count)
+        .map(|i| json!({"id":format!("m{i}"),"role":"user","content":format!("message {i}")}))
+        .collect();
+    let encode = |rows: &[Value]| {
+        rows.iter()
+            .flat_map(|row| log::encode_record(row).unwrap())
+            .collect::<Vec<_>>()
+    };
+    fs::write(&path, encode(&rows[..count.min(2000)])).unwrap();
+    for segment in 1..=seals {
+        let start = segment * 2000;
+        crate::segments::append(
+            &path,
+            start as u64,
+            &files::identity(&path).unwrap(),
+            &encode(&rows[start..count.min(start + 2000)]),
+            None,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        crate::segments::layout(&path)
+            .unwrap()
+            .map_or(0, |l| l.seals.len()),
+        seals
+    );
+    rows
+}
+
+fn check_cold_pages(home: &Path, expected: &[Value]) {
+    assert!(!home.join(DB).exists());
+    let store = ConversationStore::new(home);
+    let mut cursor = None;
+    let mut end = expected.len();
+    while end > 0 {
+        let start = end.saturating_sub(50);
+        let now = Instant::now();
+        let page = store
+            .read_public_conversation_window("c0", Some(50), cursor.as_deref(), false)
+            .unwrap()
+            .unwrap();
+        let rows = page["window"].as_array().unwrap();
+        if end == expected.len() {
+            eprintln!("cold first page {end}: {:?}", now.elapsed());
+            assert_eq!(rows.last().unwrap()["id"], expected[end - 1]["id"]);
+        }
+        assert_eq!(page["meta"]["messageCount"], expected.len());
+        assert_eq!(rows, &expected[start..end]);
+        assert_eq!(page["hasMore"], start != 0);
+        cursor = page["cursor"].as_str().map(str::to_owned);
+        assert_eq!(cursor.is_some(), start != 0);
+        end = start;
+    }
+}
+
+#[test]
+fn cold_pages_include_active_suffix_before_and_after_append() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let mut rows = cold_history(home, 2056, 1);
+    check_cold_pages(home, &rows);
+    let at = "2026-12-14T18:41:00Z";
+    let next = json!({"id":"m2056","role":"user","content":"new","at":at});
+    ConversationStore::new(home)
+        .append_message_idempotent("c0", &next, at, None)
+        .unwrap();
+    rows.push(next);
+    check_cold_pages(home, &rows);
+}
+
+#[test]
+fn cold_pages_cover_legacy_empty_active_and_multiple_seals() {
+    for (count, seals) in [(2000, 0), (2000, 1), (2001, 1), (4056, 2)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let rows = cold_history(tmp.path(), count, seals);
+        check_cold_pages(tmp.path(), &rows);
+    }
+}
