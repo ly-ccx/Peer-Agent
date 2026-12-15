@@ -19,7 +19,7 @@ mod activity;
 pub(crate) mod cancel_cleanup_tests;
 mod candidate_review;
 pub(crate) mod decision_gate;
-mod finalization;
+pub(crate) mod finalization;
 mod ledger;
 pub mod orphan;
 pub use ledger::CloseInput;

@@ -1371,6 +1371,27 @@ impl BotDirectory {
         profile
     }
 
+    /// Workspace-wide activity belongs only to the root and the current owned direct tail.
+    pub fn quiet_feed_allowed(&self, profile: &BotProfile, requested: Option<&str>) -> bool {
+        let Some(root) = profile.agent_conversation_id.as_deref() else {
+            return false;
+        };
+        let id = requested.unwrap_or(root);
+        profile.is_active()
+            && (id == root
+                || (profile.active_conversation_id.as_deref() == Some(id)
+                    && self.resolve_summary_conversation(profile).as_deref() == Some(id)))
+            && self
+                .conversations
+                .read_metadata(id)
+                .ok()
+                .and_then(|r| r.metadata)
+                .is_some_and(|meta| {
+                    crate::runtime_binding::direct_conversation_owned(profile, id, &meta)
+                        && (id == root || meta["directConversationRoot"] == root)
+                })
+    }
+
     fn resolve_summary_conversation(&self, profile: &BotProfile) -> Option<String> {
         crate::runtime_binding::resolve_active_direct_conversation_id(profile, |id| {
             self.conversations

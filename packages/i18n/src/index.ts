@@ -3375,7 +3375,7 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.chat.work.reported': '已汇报，待确认',
     'projectAgent.chat.work.awaitingReportCount': '待汇报 {count}',
     'projectAgent.chat.work.verifyingCount': '正在核对 {count} 项结果',
-    'projectAgent.chat.work.verificationFailed': '结果未通过检查',
+    'projectAgent.chat.work.verificationFailed': '核对未通过',
     'projectAgent.chat.work.resultReady': '结果待确认',
     'projectAgent.chat.work.handoff': '由 {name} 在主对话中跟进，需要你决定时会说明。',
     'projectAgent.chat.work.verifyingHint': '正在核对执行结果，结束后会在对话中告诉你。',

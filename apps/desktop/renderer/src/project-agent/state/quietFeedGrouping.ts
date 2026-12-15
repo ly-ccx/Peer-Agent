@@ -83,6 +83,23 @@ export type QuietTimelineSegment =
   | { type: 'quiet_live_waits'; id: string; waits: LiveWaitItem[] }
   | { type: 'visible'; row: Row };
 
+/** A late committed reply upgrades only its original, host-bound notification. */
+export function withVerificationReplies(rows: readonly Row[], items: readonly Item[]): readonly Row[] {
+  const replies = new Map(items.flatMap(({ payload: p }) => p.kind === 'worker_delivery' && p.verificationReceiptId
+    && p.replyMessageId && p.outcome === 'failed' ? [[p.verificationReceiptId, p] as const] : []));
+  if (!replies.size) return rows;
+  return rows.map(row => {
+    if (row.type !== 'message' || row.message.kind !== 'system_card') return row;
+    const card = row.message.cards[0];
+    const receipt = card?.matterVerification;
+    const reply = card && replies.get(card.cardId);
+    if (!receipt || receipt.replyMessageId || !reply || receipt.sessionId !== reply.sessionId || receipt.matterId !== reply.matterId) return row;
+    return { ...row, message: { ...row.message, cards: [{ ...card, matterVerification: {
+      ...receipt, replyMessageId: reply.replyMessageId, summary: reply.summary,
+    } }] } };
+  });
+}
+
 export function groupQuietTimeline({
   rows,
   quietItems,
@@ -92,7 +109,10 @@ export function groupQuietTimeline({
   quietItems: readonly Item[];
   activeWaits: readonly LiveWaitItem[];
 }): readonly QuietTimelineSegment[] {
-  const items = mergeQuietFeedPages([], quietItems);
+  const receipts = new Set(rows.flatMap(row => row.type === 'message' && row.message.kind === 'system_card'
+    ? row.message.cards.flatMap(({ matterVerification: r }) => r?.replyMessageId ? [JSON.stringify([r.matterId, r.sessionId, r.replyMessageId])] : []) : []));
+  const items = mergeQuietFeedPages([], quietItems).filter(({ payload: p }) => p.kind !== 'worker_delivery'
+    || !p.replyMessageId || !receipts.has(JSON.stringify([p.matterId, p.sessionId, p.replyMessageId])));
   const waits = activeWaits.filter((w) => w.status === 'armed');
   const out: QuietTimelineSegment[] = [];
   let cursor = 0;
@@ -100,7 +120,7 @@ export function groupQuietTimeline({
     // A review reply is a navigation destination even between two busy digests.
     for (let i = cursor; i < end; i++) {
       const item = items[i]!;
-      if (item.payload.kind !== 'worker_delivery' || !item.payload.reviewPhase) continue;
+      if (item.payload.kind !== 'worker_delivery' || (!item.payload.reviewPhase && !item.payload.replyMessageId)) continue;
       digest(i, false);
       out.push({ type: 'quiet_single', id: item.id, item });
       cursor = i + 1;

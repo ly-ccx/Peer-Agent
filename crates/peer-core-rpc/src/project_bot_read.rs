@@ -266,11 +266,11 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         && params["view"] == "interactions"
         && process_for.is_none()
         && params["matterId"].is_null()
-        && conversation_id.is_none_or(|id| {
-            host.profiles()
-                .read(workspace_id)
-                .is_some_and(|p| p.agent_conversation_id.as_deref() == Some(id))
-        });
+        && params["detached"] != true
+        && host
+            .profiles()
+            .read(workspace_id)
+            .is_some_and(|p| host.directory().quiet_feed_allowed(&p, conversation_id));
     let opts = ReadConversationOptions {
         include_quiet_feed,
         conversation_id: conversation_id.map(str::to_owned),
@@ -781,6 +781,48 @@ mod quiet_tests {
         };
         assert_eq!(detail(&ws.workspace_id)["ok"], true);
         assert_eq!(detail(&denied.workspace_id)["code"], "NOT_FOUND");
+        params["quietFeedVersion"] = Value::Null;
+        params["detached"] = json!(true);
+        assert!(read(&params).get("quietFeedStatus").is_none());
+        params["detached"] = json!(false);
+        for id in ["historical", "handoff-active"] {
+            host.conversations()
+                .create_direct_conversation(
+                    &peer_store::NewProjectConversation {
+                        id: Some(id),
+                        title: "Direct",
+                        workspace_id: &ws.workspace_id,
+                        workspace_path: None,
+                        role: "project_agent",
+                        mode: "project_agent",
+                        parent_conversation_id: None,
+                        created_at: at,
+                    },
+                    &conv,
+                    &peer_protocol::runtime_harness::RuntimeBinding::default(),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut active = host.profiles().read(&ws.workspace_id).unwrap();
+        active.active_conversation_id = Some("handoff-active".into());
+        host.profiles().save(active).unwrap();
+        for id in [
+            "historical",
+            &host
+                .profiles()
+                .read(&denied.workspace_id)
+                .unwrap()
+                .agent_conversation_id
+                .unwrap(),
+        ] {
+            params["conversationId"] = json!(id);
+            assert!(read(&params).get("quietFeedStatus").is_none());
+        }
+        for target in [json!("handoff-active"), json!(conv), Value::Null] {
+            params["conversationId"] = target;
+            assert_eq!(read(&params)["quietFeedStatus"], "full", "{params}");
+        }
         params["conversationId"] = Value::Null;
         params["matterId"] = json!("other");
         assert!(read(&params).get("quietFeedStatus").is_none());

@@ -559,6 +559,12 @@ impl MatterService {
             }
             if autonomous && !stale {
                 payload["retryBaseline"] = self.retry_baseline(tx, id, run_id.as_deref())?;
+                if let Some(session) = run_id.as_deref()
+                    && let Some(prior) = tx.run_by_identity(id, session, None)?
+                    && let Some(receipt) = tx.answered_gate_for_run(id, &prior)?
+                {
+                    payload["decisionReceipt"] = receipt;
+                }
             }
             let (artifact_path, artifact_sha) = self.spill_detail(tx, id, operation, args)?;
             let event = tx.append_matter_event(

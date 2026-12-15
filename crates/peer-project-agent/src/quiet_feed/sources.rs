@@ -227,6 +227,7 @@ impl Worker {
                     pr_number: pr.or_else(|| pr_number(body)),
                     review_phase: None,
                     reply_message_id: None,
+                    verification_receipt_id: None,
                 },
             ),
             "status_changed" | "session_progress" | "run_started" | "running" | "waiting_input"
@@ -380,7 +381,29 @@ impl QuietFeedProjector<'_> {
     pub(super) fn collect_matter_and_session_items(&self, w: TimeWindow) -> Rows {
         let events = MatterStore::new(self.data_home)
             .read::<_, MatterStoreError>(self.workspace_id, |db| match db {
-                Some(db) => db.quiet_activities(&iso(w.start), &iso(w.end), 129),
+                Some(db) => {
+                    let mut events = db.quiet_activities(&iso(w.start), &iso(w.end), 129)?;
+                    let mut replies = std::collections::HashMap::new();
+                    for (doc, a) in &mut events {
+                        if a.kind == "matter_thread_message" && a.actor_kind == "main_bot" {
+                            let reply = replies
+                                .entry(text(doc, "matterId").to_owned())
+                                .or_insert_with(|| {
+                                    crate::matter::finalization::verification_reply(
+                                        self.data_home,
+                                        db,
+                                        doc,
+                                    )
+                                });
+                            if let Some(reply) = reply
+                                && reply["replyMessageId"] == a.payload["messageId"]
+                            {
+                                a.payload["verificationReply"] = reply.clone();
+                            }
+                        }
+                    }
+                    Ok(events)
+                }
                 None => Ok(vec![]),
             })
             .map_err(|_| ())?;
@@ -436,7 +459,29 @@ impl QuietFeedProjector<'_> {
                 executor: executor(p),
                 target_title: clean(text(&doc, "title"), 120),
             };
-            let (rank, payload) = if a.kind == "matter_thread_message"
+            let (rank, payload) = if let Some(reply) = p
+                .get("verificationReply")
+                .filter(|_| a.kind == "matter_thread_message" && a.actor_kind == "main_bot")
+            {
+                (
+                    rank::WORKER_DELIVERY,
+                    Payload::WorkerDelivery {
+                        matter_id: worker.matter_id,
+                        matter_number: worker.matter_number,
+                        session_id: reply["sessionId"].as_str().map(str::to_owned),
+                        executor: worker.executor,
+                        target_title: worker.target_title,
+                        outcome: "failed".into(),
+                        summary: clean(text(reply, "summary"), 200),
+                        pr_number: None,
+                        review_phase: None,
+                        verification_receipt_id: reply["verificationReceiptId"]
+                            .as_str()
+                            .map(str::to_owned),
+                        reply_message_id: reply["replyMessageId"].as_str().map(str::to_owned),
+                    },
+                )
+            } else if a.kind == "matter_thread_message"
                 && a.actor_kind == "main_bot"
                 && let Some((phase, reply)) = review_milestone(&doc, &p["messageId"])
             {
@@ -453,6 +498,7 @@ impl QuietFeedProjector<'_> {
                         pr_number: None,
                         review_phase: Some(phase.into()),
                         reply_message_id: Some(reply.into()),
+                        verification_receipt_id: None,
                     },
                 )
             } else {

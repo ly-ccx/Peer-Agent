@@ -600,6 +600,22 @@ fn decide_follow_up(
     make("bot", "unknown_facts")
 }
 
+pub(crate) fn plan_verification_failed(plan: &Value) -> bool {
+    let origin = &plan["delegationOrigin"];
+    let accepted = plan["resultAcceptance"]["acceptedAt"]
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty());
+    let verifying = origin["phase"].as_str() == Some("verifying");
+    !accepted
+        && !verifying
+        && (matches!(
+            origin["independentVerifier"].as_str(),
+            Some("failed" | "infra_unavailable" | "blocked")
+        ) || plan["verificationV2"]["deterministic_gate"]["state"] == "blocked"
+            || plan["verificationReport"]["error"].is_string()
+            || plan["verificationReport"]["passed"].as_bool() == Some(false))
+}
+
 /// Canonical lifecycle + followUp projection matching `packages/protocol/src/task-overview.ts#decideLifecycle`.
 pub fn decide_lifecycle(
     plan: &Value,
@@ -750,9 +766,7 @@ pub fn decide_lifecycle(
         takeover_phase.as_deref() == Some("stopping"),
         runner_status == Some("budget_exhausted") && !live_execution,
     );
-    let verification_failed = !verification_active
-        && (opt_str(&origin["independentVerifier"]) == Some("failed")
-            || plan["verificationReport"]["passed"].as_bool() == Some(false));
+    let verification_failed = !verification_active && plan_verification_failed(plan);
     let follow_up = decide_follow_up(
         status,
         pres.needs_you_reason,
@@ -4039,5 +4053,52 @@ mod tests {
         assert!(
             project_completion_review_for_plan(&plain_dod_plan, &p_dod_detail["report"]).is_some()
         );
+    }
+}
+
+#[test]
+fn blocked_null_report_and_legacy_failure_share_the_same_follow_up() {
+    for status in [
+        "blocked",
+        "failed",
+        "infra_unavailable",
+        "report_error",
+        "report_failed",
+        "deterministic",
+    ] {
+        let mut plan = json!({"status":"completed","runner":{"status":"completed"},"delegationOrigin":{"phase":"completed","independentVerifier":status}});
+        match status {
+            "report_error" => plan["verificationReport"] = json!({"error":"timeout"}),
+            "report_failed" => plan["verificationReport"] = json!({"passed":false}),
+            "deterministic" => {
+                plan["verificationV2"] =
+                    json!({"deterministic_gate":{"state":"blocked","codes":["no_code_changes"]}})
+            }
+            _ => {}
+        }
+        assert!(plan_verification_failed(&plan));
+        assert_eq!(
+            decide_lifecycle(&plan, false, false, None, None)
+                .follow_up
+                .reason,
+            "verification_failed"
+        );
+        assert_ne!(
+            decide_lifecycle(&plan, true, false, None, None)
+                .follow_up
+                .reason,
+            "verification_failed"
+        );
+        assert_ne!(
+            decide_lifecycle(&plan, false, true, None, None)
+                .follow_up
+                .reason,
+            "verification_failed"
+        );
+        plan["delegationOrigin"]["phase"] = json!("verifying");
+        assert!(!plan_verification_failed(&plan));
+        plan["delegationOrigin"]["phase"] = json!("completed");
+        plan["resultAcceptance"] = json!({"acceptedAt":"2026-12-15T12:00:00Z"});
+        assert!(!plan_verification_failed(&plan));
     }
 }

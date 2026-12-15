@@ -11,10 +11,10 @@ export function workerStatus(
 ): { readonly text: string; readonly tone: WorkerTone } {
   const isZh = Boolean(i18n.locale?.startsWith('zh'));
   const { status, followUp } = task;
-  if (task.blockedReason) return { text: coordinationWaitLabel(i18n, task.blockedReason), tone: 'waiting' };
   if (isVerificationFailed(task)) {
     return { text: i18n.t('projectAgent.chat.work.verificationFailed'), tone: 'danger' };
   }
+  if (task.blockedReason) return { text: coordinationWaitLabel(i18n, task.blockedReason), tone: 'waiting' };
   if (isActivelyVerifying(task)) {
     return { text: i18n.t('projectAgent.chat.sessionState.verifying'), tone: 'active' };
   }

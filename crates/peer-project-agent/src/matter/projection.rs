@@ -75,7 +75,7 @@ impl Cursor {
     }
 }
 
-fn run_plan_snapshot(home: &Path, scope: &str, run: &Value) -> Option<Value> {
+pub(super) fn run_plan_snapshot(home: &Path, scope: &str, run: &Value) -> Option<Value> {
     if let Some(plan_id) = run["planId"].as_str().filter(|id| !id.is_empty())
         && let Ok(Some(plan)) = peer_store::GoalStore::new(home).read_plan_snapshot(plan_id)
     {

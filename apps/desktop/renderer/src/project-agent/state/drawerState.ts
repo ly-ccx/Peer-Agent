@@ -272,6 +272,11 @@ export function isActivelyVerifying(session: TaskStatusFacts): boolean {
   return !isVerificationFailed(session) && (session.verificationActive ?? session.status === 'verifying');
 }
 
+export function matchesVerificationReceipt(session: DrawerSession, receipt: import('@peer-agent/protocol').MatterVerificationReceipt) {
+  return session.matterId === receipt.matterId && session.sessionId === receipt.sessionId
+    && (session.followUpEpoch ?? 0) === receipt.followUpEpoch && session.resultRevision === receipt.resultRevision;
+}
+
 export function hasCompletedReport(session: DrawerSession, run?: MatterRun): boolean {
   return run?.finalizationState?.kind === 'completed'
     && run.sessionId === session.sessionId

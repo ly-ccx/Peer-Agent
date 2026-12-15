@@ -328,7 +328,7 @@ test('task status distinguishes live verification, pending reports, failures and
     [{ status: 'verifying' }, '正在核对结果'],
     [{ status: 'result_ready', verificationActive: true, followUp: awaitingReport }, '正在核对结果'],
     [{ status: 'result_ready', followUp: awaitingReport }, '等待主机器人汇报结果'],
-    [{ status: 'result_ready', followUp: { ...awaitingReport, reason: 'verification_failed' } }, '结果未通过检查'],
+    [{ status: 'result_ready', followUp: { ...awaitingReport, reason: 'verification_failed' } }, '核对未通过'],
     [{ status: 'waiting_user', statusLabel: '等待你', followUp: { ...awaitingReport, owner: 'user', reason: 'human_request' } }, '等待你'],
     [{ status: 'accepted', statusLabel: '已完成' }, '已完成'],
     [{ status: 'cancelled', statusLabel: '已取消' }, '已取消'],

@@ -11,6 +11,7 @@ mod delivery_reply;
 mod failure_receipt;
 #[cfg(test)]
 mod idle_tests;
+mod verification;
 
 impl MatterError {
     pub(crate) fn project_error(self) -> ProjectError {
@@ -432,7 +433,8 @@ impl MatterService {
             .read(scope, |read| match read {
                 Some(read) => Ok(!read.pending_handoffs()?.is_empty()
                     || !read.waiting_for("timer", &at)?.is_empty()
-                    || read.has_unclassified_candidate_review()?),
+                    || read.has_unclassified_candidate_review()?
+                    || !read.verification_notifications(now_ms, 1)?.is_empty()),
                 None => Ok(false),
             })
             .unwrap_or(false)
@@ -461,7 +463,8 @@ impl MatterService {
             .read(scope, |read| match read {
                 Some(read) => Ok(!read.pending_handoffs()?.is_empty()
                     || !read.waiting_for("timer", &at)?.is_empty()
-                    || read.has_unclassified_candidate_review()?),
+                    || read.has_unclassified_candidate_review()?
+                    || !read.verification_notifications(now_ms, 1)?.is_empty()),
                 None => Ok(false),
             })
             .unwrap_or(false)
@@ -589,6 +592,7 @@ impl MatterService {
         let mut runs_changed = self.reclaim_expired_runs(supervisor, scope)? > 0;
         self.reconcile_active_activity(supervisor, scope, None)?;
         let initial = changed.len();
+        self.publish_verification_notices(scope, &mut changed)?;
         let mut dirty = HashSet::new();
         runs_changed |= self.reconcile_candidate_reviews(supervisor, scope, &mut changed)?;
         let intents = self.outbox(scope)?;
@@ -1158,6 +1162,7 @@ impl MatterService {
                             "sessionId":summary.session_id, "followUpEpoch":epoch,
                             "status":summary.status,
                             "wakeKind": wake_kind,
+                            "originConversationId":origin["parentConversationId"],
                             "resultRevision":run["resultRevision"],
                             "briefRevision":run["briefRevision"],
                             "acceptance":run["acceptance"],

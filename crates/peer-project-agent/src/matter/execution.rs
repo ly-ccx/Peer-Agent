@@ -1101,20 +1101,7 @@ fn hex_cache_basename(stem: &str) -> bool {
     (32..=64).contains(&stem.len()) && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub(super) fn plan_verification_failed(plan: &Value) -> bool {
-    let origin = &plan["delegationOrigin"];
-    let accepted = plan["resultAcceptance"]["acceptedAt"]
-        .as_str()
-        .is_some_and(|value| !value.trim().is_empty());
-    let verifying = origin["phase"].as_str() == Some("verifying");
-    !accepted
-        && !verifying
-        && (matches!(
-            origin["independentVerifier"].as_str(),
-            Some("failed" | "infra_unavailable" | "blocked")
-        ) || plan["verificationReport"]["error"].is_string()
-            || plan["verificationReport"]["passed"].as_bool() == Some(false))
-}
+pub(super) use crate::session_projection::plan_verification_failed;
 
 pub(super) const UNKNOWN_BLOCK_REASON: &str = "RUN_BLOCKED_REASON_UNAVAILABLE";
 

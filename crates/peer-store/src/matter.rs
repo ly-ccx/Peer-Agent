@@ -27,6 +27,7 @@ const MATTER_CLOCK_INDEX: &str = "CREATE INDEX IF NOT EXISTS matter_active_clock
 pub mod control_ops;
 pub mod decision_gates;
 pub mod event_waits;
+mod verification;
 pub mod worktree_fences;
 
 type Migration = Option<(u32, &'static str)>;
@@ -1050,7 +1051,7 @@ impl MatterRead<'_> {
                AND json_extract(o.payload_json, '$.sessionId')=?3
                AND json_extract(o.payload_json, '$.followUpEpoch')=?4
                AND json_extract(o.payload_json, '$.resultRevision')=?5
-               AND json_extract(o.payload_json, '$.status')='result_ready'
+               AND json_extract(o.payload_json, '$.status') IN ('result_ready','verification_failed')
              ORDER BY o.id DESC LIMIT 1",
                 params![self.scope, matter, session, epoch, revision],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

@@ -2,7 +2,7 @@ import { WORK_SESSION_STATUSES, type WorkSessionStatus } from '@peer-agent/proto
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotChatMessage } from './botConversationState';
 import type { BotConversationViewRow } from './botReplyContinuity';
-import { formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isVerificationFailed, type DrawerSession } from './drawerState.ts';
+import { matchesVerificationReceipt, formatDrawerSessionStatus, isActivelyVerifying, isAwaitingBotReport, isVerificationFailed, type DrawerSession } from './drawerState.ts';
 
 export interface BotWorkIndex {
   readonly byId: ReadonlyMap<string, DrawerSession>;
@@ -20,7 +20,7 @@ export function indexBotWork(sessions: readonly DrawerSession[], available: bool
   }
   return { byId, byAnchor, available };
 }
-export interface BotWorkRow { readonly id: string; readonly session?: DrawerSession; readonly status: WorkSessionStatus | null }
+export interface BotWorkRow { readonly verificationReceipt?: import('@peer-agent/protocol').MatterVerificationReceipt; readonly id: string; readonly session?: DrawerSession; readonly status: WorkSessionStatus | null }
 /** Public task references retain the host state recorded with the reply, even after later task changes. */
 export function replyTaskReferences(messages: readonly Pick<BotChatMessage, 'kind' | 'sources' | 'meta'>[], index: BotWorkIndex): BotWorkRow[] {
   const references = new Map<string, BotWorkRow>();
@@ -91,6 +91,8 @@ export function liveReplyTaskReferences(
 /** Keep each task in its first reply carrier in the loaded thread, including while that task resumes. */
 export function threadTaskReferences(rows: readonly BotConversationViewRow[], index: BotWorkIndex): ReadonlyMap<BotConversationViewRow, readonly BotWorkRow[]> {
   const byRow = new Map<BotConversationViewRow, BotWorkRow[]>();
+  const receipts = rows.flatMap(row => row.type === 'message' && row.message.kind === 'system_card'
+    ? row.message.cards.flatMap(card => card.matterVerification ?? []) : []);
   const claimed = new Set<string>();
   for (const row of rows) {
     const candidates = row.type === 'reply' ? liveReplyTaskReferences(row, index)
@@ -98,7 +100,11 @@ export function threadTaskReferences(rows: readonly BotConversationViewRow[], in
     const unclaimed = candidates.filter(task => !claimed.has(task.id));
     if (unclaimed.length === 0) continue;
     for (const task of unclaimed) claimed.add(task.id);
-    byRow.set(row, unclaimed);
+    byRow.set(row, unclaimed.map(task => {
+      const session = task.session;
+      const receipt = session && isAwaitingBotReport(session) && receipts.find(r => matchesVerificationReceipt(session, r));
+      return receipt ? { ...task, verificationReceipt: receipt } : task;
+    }));
   }
   return byRow;
 }

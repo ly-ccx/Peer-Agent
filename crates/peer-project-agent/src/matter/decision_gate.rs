@@ -430,6 +430,13 @@ fn apply_gate(
         body: body.clone(),
         payload: json!({"gateId":gate}),
     };
+    let run_ref = tx.runs(id, 0, 1, false)?.first().map(|r| {
+        json!({
+            "sessionId": r["sessionId"], "followUpEpoch": r["followUpEpoch"],
+            "resultRevision": r["resultRevision"]
+        })
+    });
+    activity.payload["priorRun"] = json!(run_ref);
     tx.activity(id, &mut activity)?;
     if ask {
         tx.enqueue(
@@ -440,6 +447,7 @@ fn apply_gate(
         )?;
     } else {
         let wake = json!({"wakeKind":"decision_gate_answered","gateId":gate,
+            "answeredAt":activity.created_at,"priorRun":run_ref,
             "receiptId":activity.activity_id,"summary":body});
         tx.enqueue(id, &activity.activity_id, "wake_matter_thread", &wake)?;
     }

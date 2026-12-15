@@ -2,6 +2,21 @@
 use super::*;
 use peer_store::ConversationStore;
 
+pub(super) fn conclusion(text: &str) -> String {
+    let first = candidate_review::safe_excerpt(text);
+    let last = candidate_review::safe_excerpt(
+        text.lines()
+            .rev()
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or_default(),
+    );
+    if first.is_empty() || last.is_empty() || first.contains(&last) {
+        first
+    } else {
+        format!("{first}\n{last}")
+    }
+}
+
 fn same_candidate(doc: &Value, run: &Value) -> bool {
     let c = &doc["candidateReview"]["candidate"];
     c["runId"] == run["sessionId"]
@@ -348,4 +363,40 @@ impl MatterService {
             Ok(None)
         })
     }
+}
+
+/// Only link a committed reply from the current terminal wake. The activity
+/// itself is a reference and cannot assert that verification succeeded.
+pub(crate) fn verification_reply(home: &Path, read: &MatterRead<'_>, doc: &Value) -> Option<Value> {
+    let id = matter_id(doc).ok()?;
+    let run = read.runs(id, 0, 1, false).ok()?.into_iter().next()?;
+    if run["hostStatus"] != "verification_failed" {
+        return None;
+    }
+    let (_, _, wake) = read
+        .candidate_wake(
+            id,
+            run["sessionId"].as_str()?,
+            run["followUpEpoch"].as_u64()?,
+            run["resultRevision"].as_str()?,
+        )
+        .ok()??;
+    let notice = &wake["verificationNotice"];
+    let source = notice["originConversationId"]
+        .as_str()
+        .or_else(|| wake["originConversationId"].as_str())?;
+    let route = MatterService::verification_route(home, doc["workspaceId"].as_str()?, id, source)
+        .ok()??;
+    let mut result = projection(read, doc, &run, home, None, true).ok()??;
+    if result["kind"] != "completed" {
+        return None;
+    }
+    if notice["state"] == "sent"
+        && route
+            .iter()
+            .any(|key| notice["targetConversationId"] == *key)
+    {
+        result["verificationReceiptId"] = wake["verificationNotice"]["cardId"].clone();
+    }
+    Some(result)
 }
