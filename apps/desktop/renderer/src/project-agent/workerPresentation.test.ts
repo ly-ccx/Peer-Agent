@@ -117,6 +117,7 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
   '../drawer/ConversationScene': { ConversationSceneDrawer: () => null },
   '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
   '../matter/Finalization': loadComponent('./matter/Finalization.tsx', {
+    '../../chat/state/conversationStore': await import('../chat/state/conversationStore.ts'),
     '@peer-agent/protocol': protocol,
     '../../app/state/visibleClock': await import('../app/state/visibleClock.ts'),
     '../../clientApi': { clientApi: {} },

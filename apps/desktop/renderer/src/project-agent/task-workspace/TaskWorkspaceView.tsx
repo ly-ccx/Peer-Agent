@@ -618,7 +618,7 @@ function TaskWorkspace({
           )}
         </div>
 
-        {running && session.workerPhase ? <WorkerProgress value={session.workerPhase} zh={isZh} /> : null}
+        {running && session.workerPhase ? <WorkerProgress conversationId={session.conversationId} value={session.workerPhase} zh={isZh} /> : null}
         {matterId && matterRun ? <Finalization
           key={JSON.stringify([matterId, matterRun.sessionId, matterRun.followUpEpoch, matterRun.resultRevision])}
           workspaceId={workspaceId} matterId={matterId} run={matterRun} zh={isZh} refresh={onRefreshMatter} onReply={onReply}

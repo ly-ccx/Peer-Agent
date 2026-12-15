@@ -87,68 +87,40 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
     hasMore: false,
     loading: false,
   });
-  const appliedRevisionRef = useRef<string | null | undefined>(undefined);
+
 
   const [findOpen, setFindOpen] = useState(false);
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [imagePreview, setImagePreview] = useState<ChatAttachment | null>(null);
 
-  // Initial load and stream reattach on conversationId change
   useEffect(() => {
-    appliedRevisionRef.current = undefined;
     shouldAutoScrollRef.current = true;
-    const existing = conversationStore.getSnapshot(conversationId);
-    if (existing.loadStatus !== 'ready' || existing.messages.length === 0) {
-      convActions.beginLoad();
-    } else {
-      convActions.beginStreamReattach();
-    }
-    let cancelled = false;
-    void (async () => {
-      try {
-        const result = await loadConversationMessages(conversationId);
-        if (cancelled) return;
-        historyPageRef.current = {
-          conversationId,
-          cursor: result.cursor,
-          hasMore: result.hasMore,
-          loading: false,
-        };
-        const live = conversationStore.getSnapshot(conversationId).messages;
-        convActions.commitLoad({
-          messages: live.length > result.messages.length ? live : result.messages,
-          tokenUsage: result.tokenUsage,
-          contextAccounting: result.contextAccounting,
-        });
-      } catch {
-        if (!cancelled) convActions.commitLoad({});
-      }
-    })();
-    return () => { cancelled = true; };
+    if (conversationStore.getSnapshot(conversationId).loadStatus === 'idle') convActions.beginLoad();
   }, [conversationId, convActions]);
 
-  // Reload when parent notifies a newer conversationRevision while not streaming
   useEffect(() => {
-    if (!conversationId || !conversationRevision || isStreaming) return;
-    if (appliedRevisionRef.current === conversationRevision) return;
+    if (!externalStreaming || !isActive) return;
+    void conversationStore.reattachWorker(conversationId, () => clientApi.chatStreamReattach({ conversationId }));
+  }, [conversationId, externalStreaming, isActive]);
+
+  // While streaming, ignore the workspace polling tick. A new stream loads
+  // its prompt once, and settlement replaces the preview with committed history.
+  const historyKey = isStreaming ? convState.streamId : conversationRevision;
+  useEffect(() => {
     let cancelled = false;
-    void loadConversationMessages(conversationId).then((result) => {
+    void loadConversationMessages(conversationId).then(result => {
       if (cancelled) return;
       historyPageRef.current = {
-        conversationId,
-        cursor: result.cursor,
-        hasMore: result.hasMore,
-        loading: false,
+        conversationId, cursor: result.cursor, hasMore: result.hasMore, loading: false,
       };
-      appliedRevisionRef.current = conversationRevision;
       convActions.commitLoad({
-        messages: result.messages,
+        messages: conversationStore.readOnlyMessages(conversationId, result.messages),
         tokenUsage: result.tokenUsage,
         contextAccounting: result.contextAccounting,
       });
-    }).catch(() => {});
+    }).catch(() => { if (!cancelled) convActions.commitLoad({}); });
     return () => { cancelled = true; };
-  }, [conversationId, conversationRevision, isStreaming, convActions]);
+  }, [conversationId, historyKey, isStreaming, convActions]);
 
   // Cmd/Ctrl+F find shortcut when active
   useEffect(() => {
@@ -194,7 +166,7 @@ export const ReadOnlyConversationView = memo(function ReadOnlyConversationView({
     const hasOverflow = el.scrollHeight - el.clientHeight > 4;
     const nearBottom = !hasOverflow || (el.scrollHeight - el.scrollTop - el.clientHeight) <= 48;
     setIsAtBottom((prev) => (prev === nearBottom ? prev : nearBottom));
-  }, [messages.length, isStreaming, externalStreaming]);
+  }, [messages, isStreaming, externalStreaming]);
 
   const loadOlderPage = useCallback(() => {
     const page = historyPageRef.current;

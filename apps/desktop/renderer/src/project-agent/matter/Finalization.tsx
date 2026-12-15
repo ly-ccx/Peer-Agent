@@ -1,11 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { conversationStore } from '../../chat/state/conversationStore';
 import { worktreeGateReason, type MatterRun, type WorkSession } from '@peer-agent/protocol';
 import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import { clientApi } from '../../clientApi';
 import { readMatterArtifact } from './collaboration';
 import '../styles/finalization.css';
 
-export function WorkerProgress({ value, zh }: { value: NonNullable<WorkSession['workerPhase']>; zh: boolean }) {
+export function WorkerProgress({ value, zh, conversationId }: { conversationId?: string | null; value: NonNullable<WorkSession['workerPhase']>; zh: boolean }) {
+  const subscribe = useCallback((notify: () => void) =>
+    conversationId ? conversationStore.subscribe(conversationId, notify) : () => {}, [conversationId]);
+  const read = () => !!conversationId && conversationStore.displaysWorkerPhase(conversationId, value.phase);
+  if (useSyncExternalStore(subscribe, read, read)) return null;
   const label = value.phase === 'waiting_headers' ? (zh ? '等待模型响应…' : 'Waiting for model…')
     : value.phase === 'retrying_backoff' ? (zh ? `${value.timeout ? '模型响应超时' : '模型请求中断'}，正在第 ${value.attempt - 1} 次重试…` : `Retrying model request (${value.attempt - 1})…`)
       : value.phase === 'executing_tool' ? (zh ? '正在执行工具…' : 'Running tool…')

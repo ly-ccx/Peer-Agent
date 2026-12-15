@@ -29,6 +29,7 @@ struct StreamEntry {
     terminal_status: Option<String>,
     interrupted: bool,
     ended_at: Option<Instant>,
+    revision: u64,
     accumulated_text: String,
     accumulated_thinking: String,
     segments: Vec<Value>,
@@ -130,6 +131,7 @@ impl ClassicStreamRegistry {
                 terminal_status: None,
                 interrupted: false,
                 ended_at: None,
+                revision: 0,
                 accumulated_text: String::new(),
                 accumulated_thinking: String::new(),
                 segments: Vec::new(),
@@ -143,6 +145,33 @@ impl ClassicStreamRegistry {
         Ok(())
     }
 
+    pub(crate) fn revision(&self, id: &str) -> Option<u64> {
+        Some(self.inner.lock().ok()?.streams.get(id)?.revision)
+    }
+
+    // The latest tool boundary belongs to an earlier, committed model step.
+    pub(crate) fn reset_preview(&self, id: &str) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(entry) = inner.streams.get_mut(id)
+            && entry.running
+        {
+            entry.revision += 1;
+            while entry
+                .segments
+                .last()
+                .is_some_and(|seg| seg["type"] != "tool-call")
+            {
+                let seg = entry.segments.pop().unwrap();
+                let target = if seg["type"] == "thinking" {
+                    &mut entry.accumulated_thinking
+                } else {
+                    &mut entry.accumulated_text
+                };
+                target.truncate(target.len() - seg["content"].as_str().unwrap_or_default().len());
+            }
+        }
+    }
+
     pub fn append_text_delta(&self, stream_id: &str, delta: &str) {
         if delta.is_empty() {
             return;
@@ -151,6 +180,7 @@ impl ClassicStreamRegistry {
             && let Some(entry) = inner.streams.get_mut(stream_id)
             && entry.running
         {
+            entry.revision += 1;
             entry.accumulated_text.push_str(delta);
             if let Some(last) = entry.segments.last_mut()
                 && last["type"] == "text"
@@ -173,6 +203,7 @@ impl ClassicStreamRegistry {
             && let Some(entry) = inner.streams.get_mut(stream_id)
             && entry.running
         {
+            entry.revision += 1;
             entry.accumulated_thinking.push_str(delta);
             if let Some(last) = entry.segments.last_mut()
                 && last["type"] == "thinking"
@@ -200,6 +231,7 @@ impl ClassicStreamRegistry {
         if let Ok(mut inner) = self.inner.lock()
             && let Some(entry) = inner.streams.get_mut(stream_id)
         {
+            entry.revision += 1;
             entry
                 .tool_started_at
                 .insert(tool_call_id.to_owned(), started_at_ms);
@@ -227,6 +259,7 @@ impl ClassicStreamRegistry {
         if let Ok(mut inner) = self.inner.lock()
             && let Some(entry) = inner.streams.get_mut(stream_id)
         {
+            entry.revision += 1;
             started_at_ms = entry.tool_started_at.get(tool_call_id).copied();
             if let Some(start) = started_at_ms {
                 duration_ms = Some((ended_at_ms - start).max(0));
@@ -436,6 +469,7 @@ impl ClassicStreamRegistry {
             "conversationId": entry.conversation_id,
             "assistantMessageId": entry.assistant_message_id,
             "startedAt": entry.started_at_ms,
+            "streamRevision": entry.revision,
             "accumulatedText": entry.accumulated_text,
             "accumulatedThinking": entry.accumulated_thinking,
             "segments": entry.segments,
