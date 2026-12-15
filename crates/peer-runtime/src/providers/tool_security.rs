@@ -73,9 +73,9 @@ pub(super) fn check_target(
             .trim(),
     );
     if let Some(root) = matter {
-        if capability == "local.file.read"
+        if matches!(capability, "local.file.read" | "local.image.read")
             && raw.is_absolute()
-            && super::file::mounted_read(root, raw).is_some()
+            && super::file::mounted_read(root, raw, capability).is_some()
         {
             return Ok(());
         }

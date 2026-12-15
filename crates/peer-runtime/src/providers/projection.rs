@@ -127,28 +127,6 @@ impl RuntimeProjection {
         Ok(self)
     }
 
-    // Bind compatibility names only after the provider and role checks. The
-    // same manifest, provider index and capability drive both spellings.
-    pub(crate) fn add_worker_aliases(&mut self) -> Result<(), HostError> {
-        for (canonical, alias) in [("list_files", "list_dir"), ("bash", "run_command")] {
-            let Some(tool) = self.lookup(canonical) else {
-                continue;
-            };
-            if self.lookup(alias).is_some() {
-                return Err(HostError("projection_alias_conflict"));
-            }
-            let mut manifest = tool.manifest.clone();
-            manifest["name"] = json!(alias);
-            self.tools.push(ProjectedTool {
-                alias: alias.into(),
-                capability: tool.capability.clone(),
-                provider: tool.provider,
-                manifest,
-            });
-        }
-        self.refresh_id()
-    }
-
     fn refresh_id(&mut self) -> Result<(), HostError> {
         self.id = peer_protocol::javascript_json_digest(&json!(
             self.tools.iter().map(|t| &t.manifest).collect::<Vec<_>>()

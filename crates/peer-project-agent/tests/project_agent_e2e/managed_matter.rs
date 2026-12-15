@@ -280,17 +280,21 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
     }
     let mut script: Vec<ScriptHandler> = vec![];
     if read_only {
+        let image = if child {
+            let path = spec.with_file_name("managed.png");
+            fs::copy(workspace.join("shot.png"), &path).unwrap();
+            path
+        } else {
+            "shot.png".into()
+        };
         for (i, (tool, args)) in [
             ("read_file", json!({"path":"spec.md"})),
             ("read_file", json!({"path":spec})),
             ("read_file", json!({"path":"lib.rs"})),
-            (
-                "run_command",
-                json!({"command":"git status --short | head"}),
-            ),
+            ("bash", json!({"command":"git status --short | head"})),
             ("bash", json!({"command":"touch probe.txt"})),
-            ("run_command", json!({"command":"echo x>probe.txt"})),
-            ("read_image", json!({"path":"shot.png"})),
+            ("bash", json!({"command":"echo x>probe.txt"})),
+            ("read_image", json!({"path":image})),
         ]
         .into_iter()
         .enumerate()
@@ -324,8 +328,6 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
     for name in [
         "read_file",
         "list_files",
-        "list_dir",
-        "run_command",
         "search_files",
         "batch_search",
         "read_image",
@@ -340,6 +342,7 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
     ] {
         assert!(names.contains(&name), "{name} missing in {names:?}");
     }
+    assert!(!names.contains(&"list_dir") && !names.contains(&"run_command"));
     for name in ["write_file", "edit_file", "mcp__docs__publish"] {
         assert_eq!(names.contains(&name), !read_only, "{name} {names:?}");
     }

@@ -217,7 +217,7 @@ pub(super) fn slice_lines(content: &str, args: &Value) -> Result<Value, HostErro
 
 // Both conversation turns and plan episodes enter here before preparation.
 // Mounts apply to a single read, never to a directory scan or a write.
-pub(super) fn mounted_read(root: &Path, raw: &Path) -> Option<PathBuf> {
+pub(super) fn mounted_read(root: &Path, raw: &Path, capability: &str) -> Option<PathBuf> {
     if raw
         .components()
         .any(|c| c == std::path::Component::ParentDir)
@@ -237,13 +237,24 @@ pub(super) fn mounted_read(root: &Path, raw: &Path) -> Option<PathBuf> {
     let relative = path.strip_prefix(root).ok()?;
     let name = relative.to_str()?.replace('\\', "/");
     let parts = name.split('/').collect::<Vec<_>>();
-    let published = match parts.as_slice() {
-        ["spec.md" | "report.md" | "diff.json" | "run-brief.md"] => true,
-        ["context" | "spec", file] => file.ends_with(".md"),
-        ["runs", _, file] => {
-            matches!(*file, "report.md" | "run-brief.md" | "diff.json")
-                || (file.starts_with("report.v") && file.ends_with(".md"))
-        }
+    let published = match capability {
+        "local.image.read" => matches!(
+            relative
+                .extension()?
+                .to_str()?
+                .to_ascii_lowercase()
+                .as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp"
+        ),
+        "local.file.read" => match parts.as_slice() {
+            ["spec.md" | "report.md" | "diff.json" | "run-brief.md"] => true,
+            ["context" | "spec", file] => file.ends_with(".md"),
+            ["runs", _, file] => {
+                matches!(*file, "report.md" | "run-brief.md" | "diff.json")
+                    || (file.starts_with("report.v") && file.ends_with(".md"))
+            }
+            _ => false,
+        },
         _ => false,
     };
     (published
@@ -351,10 +362,11 @@ impl CapabilityProvider for FileProvider {
                 Err(error) => return Err(error.into()),
             }
         };
-        let mounted = operation == Operation::Read
+        let mounted = matches!(operation, Operation::Read | Operation::Image)
             && self.matter_root.as_deref().is_some_and(|root| {
                 path.starts_with(root)
-                    && mounted_read(root, Path::new(raw_path.trim())).as_ref() == Some(&path)
+                    && mounted_read(root, Path::new(raw_path.trim()), capability).as_ref()
+                        == Some(&path)
             });
         if !mounted
             && (self
@@ -789,7 +801,7 @@ fn resolve_matter_read(
             {
                 return Ok(path);
             }
-            if let Some(path) = mounted_read(matter, raw) {
+            if let Some(path) = mounted_read(matter, raw, "local.file.read") {
                 return Ok(path);
             }
             return Err(HostError("file_unavailable"));
@@ -807,6 +819,32 @@ fn resolve_matter_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_matter_images_are_scoped_to_the_bound_root_and_image_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let root = home.join("bound");
+        std::fs::create_dir(&root).unwrap();
+        let image = root.join("shot.png");
+        let other = home.join("other.png");
+        let spec = root.join("spec.md");
+        for path in [&image, &other, &spec] {
+            std::fs::write(path, []).unwrap();
+        }
+        let read_image = |path: &Path| mounted_read(&root, path, "local.image.read");
+        assert_eq!(read_image(&image).as_ref(), Some(&image));
+        assert!(mounted_read(&root, &image, "local.file.read").is_none());
+        assert!(read_image(&spec).is_none());
+        assert!(read_image(&other).is_none());
+        assert!(read_image(&root.join("../bound/shot.png")).is_none());
+        #[cfg(unix)]
+        {
+            let link = root.join("link.png");
+            std::os::unix::fs::symlink(&image, &link).unwrap();
+            assert!(read_image(&link).is_none());
+        }
+    }
+
     #[test]
     fn native_file_limits_match_the_registered_contract() {
         let data: Value = serde_json::from_str(include_str!(

@@ -174,10 +174,7 @@ pub(crate) fn expand_requested_capabilities(raw: &str) -> Vec<&'static str> {
             vec!["local.web.search", "local.web.fetch"]
         }
         "local.interactive.publish" | "publish_interactive_result" => {
-            vec![
-                INTERACTIVE_PUBLISH_CAPABILITY,
-                INTERACTIVE_INSPECT_CAPABILITY,
-            ]
+            vec![INTERACTIVE_PUBLISH_CAPABILITY]
         }
         "local.interactive.inspect" | "inspect_interactive_result" => {
             vec![INTERACTIVE_INSPECT_CAPABILITY]
@@ -237,13 +234,13 @@ pub fn resolve_work_session_profile_with_interactive(
                 .filter_map(Value::as_str)
                 .flat_map(expand_requested_capabilities)
                 .collect();
-            for cap in [
-                INTERACTIVE_PUBLISH_CAPABILITY,
-                INTERACTIVE_INSPECT_CAPABILITY,
-            ] {
-                if requested.contains(cap) {
-                    allowlist.push(cap.to_owned());
-                }
+            let publish = requested.contains(INTERACTIVE_PUBLISH_CAPABILITY);
+            if publish {
+                allowlist.push(INTERACTIVE_PUBLISH_CAPABILITY.to_owned());
+            }
+            // ADR 118 §9.1: publishers must be able to inspect their receipt.
+            if publish || requested.contains(INTERACTIVE_INSPECT_CAPABILITY) {
+                allowlist.push(INTERACTIVE_INSPECT_CAPABILITY.to_owned());
             }
         }
     } else if interactive_enabled && matches!(agent_kind, "verifier" | "visual_verifier") {
@@ -1198,6 +1195,22 @@ mod tests {
                 .code,
             "access_policy_unavailable"
         );
+    }
+
+    #[test]
+    fn interactive_publish_includes_receipt_inspection_only_when_enabled() {
+        let plan =
+            json!({"delegationOrigin":{"requiredCapabilities":[INTERACTIVE_PUBLISH_CAPABILITY]}});
+        for enabled in [true, false] {
+            let profile =
+                resolve_work_session_profile_with_interactive(&plan, "worker", enabled).unwrap();
+            for cap in [
+                INTERACTIVE_PUBLISH_CAPABILITY,
+                INTERACTIVE_INSPECT_CAPABILITY,
+            ] {
+                assert_eq!(profile.allowlist.iter().any(|id| id == cap), enabled);
+            }
+        }
     }
 
     #[test]

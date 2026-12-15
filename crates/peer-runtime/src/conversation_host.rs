@@ -1402,6 +1402,9 @@ impl NativeConversationRuntime {
         for extra in extra_providers.drain(..) {
             providers.register(extra);
         }
+        if delegated {
+            providers.add_image_reader();
+        }
         if delegated
             && let Some(root) = self
                 .delegated_contract
@@ -1413,7 +1416,6 @@ impl NativeConversationRuntime {
         }
         let mut delegated_allowlist = None;
         if delegated {
-            providers.add_image_reader();
             let mut allowlist = options
                 .allowlist
                 .ok_or(HostError("delegated_allowlist_required"))?
@@ -1442,13 +1444,10 @@ impl NativeConversationRuntime {
             }
             delegated_allowlist = Some(allowlist);
         }
-        let mut projection = providers.project_for_mode(
+        let projection = providers.project_for_mode(
             options.mode,
             delegated_allowlist.as_deref().or(options.allowlist),
         )?;
-        if surface == ExecutionSurface::DelegatedWork {
-            projection.add_worker_aliases()?;
-        }
         let pipeline = if selected.is_some() {
             ContextPipeline::open_bound(&self.home, &conversation, options.provider_id, model)?
         } else {
