@@ -1013,6 +1013,19 @@ pub(crate) struct RpcConversationOutput {
     pub(crate) streams: ClassicStreamRegistry,
 }
 
+impl RpcConversationOutput {
+    async fn notify_stream(&self, method: &str, mut payload: Value) -> std::io::Result<()> {
+        payload["conversationId"] = json!(self.conversation_id);
+        if let Some(id) = payload["streamId"]
+            .as_str()
+            .filter(|id| id.starts_with("worker-"))
+        {
+            payload["streamRevision"] = json!(self.streams.revision(id));
+        }
+        self.peer.notify(method, payload).await
+    }
+}
+
 impl ConversationOutput for RpcConversationOutput {
     fn publish<'a>(
         &'a mut self,
@@ -1030,8 +1043,7 @@ impl ConversationOutput for RpcConversationOutput {
                     self.streams
                         .append_thinking_delta(&stream_id, content, "reasoning");
                     let _ = self
-                        .peer
-                        .notify(
+                        .notify_stream(
                             "chat:stream:thinking",
                             json!({
                                 "streamId": stream_id,
@@ -1044,8 +1056,7 @@ impl ConversationOutput for RpcConversationOutput {
                 ConversationEvent::AssistantDelta(content) => {
                     self.streams.append_text_delta(&stream_id, content);
                     let _ = self
-                        .peer
-                        .notify(
+                        .notify_stream(
                             "chat:stream:delta",
                             json!({
                                 "streamId": stream_id,
@@ -1063,8 +1074,7 @@ impl ConversationOutput for RpcConversationOutput {
                         .streams
                         .record_tool_prepared(&stream_id, call_id, tool, tool, arguments);
                     let _ = self
-                        .peer
-                        .notify(
+                        .notify_stream(
                             "chat:stream:tool-call",
                             json!({
                                 "streamId": stream_id,
@@ -1084,8 +1094,7 @@ impl ConversationOutput for RpcConversationOutput {
                 } => {
                     self.streams.clear_permission_waiter(&stream_id, call_id);
                     let _ = self
-                        .peer
-                        .notify(
+                        .notify_stream(
                             "chat:stream:permission-settled",
                             json!({
                                 "streamId": stream_id,
@@ -1120,7 +1129,7 @@ impl ConversationOutput for RpcConversationOutput {
                     if let Some(ev) = evidence_ref {
                         payload["evidenceRefs"] = json!([ev]);
                     }
-                    let _ = self.peer.notify("chat:stream:tool-result", payload).await;
+                    let _ = self.notify_stream("chat:stream:tool-result", payload).await;
 
                     if let Some(capability_id) = result["capabilityId"].as_str()
                         && matches!(
@@ -1164,8 +1173,7 @@ impl ConversationOutput for RpcConversationOutput {
                     let usage_json = format_usage_snapshot(snapshot);
                     self.streams.record_usage(&stream_id, usage_json.clone());
                     let _ = self
-                        .peer
-                        .notify(
+                        .notify_stream(
                             "chat:stream:usage",
                             json!({
                                 "streamId": stream_id,
@@ -1207,4 +1215,123 @@ fn format_tool_result_for_stream(result: &Value) -> String {
         "{truncated}… [truncated at {MAX_STREAM_TOOL_RESULT_CHARS} chars at {}ms]",
         now_epoch_ms()
     )
+}
+
+/// Delegated runs own their stream lifecycle. Started only supplies a conversation
+/// identity, so each continuation receives a fresh presentation stream.
+pub(crate) struct WorkerConversationOutput {
+    rpc: RpcConversationOutput,
+    cancel: CancellationToken,
+}
+
+impl WorkerConversationOutput {
+    pub(crate) fn new(
+        peer: RpcPeer,
+        streams: ClassicStreamRegistry,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            rpc: RpcConversationOutput {
+                peer,
+                streams,
+                stream_id: StreamIdRef::Fixed(String::new()),
+                conversation_id: String::new(),
+            },
+            cancel,
+        }
+    }
+
+    async fn active_changed(&self, id: &str) {
+        let mut snapshot = self.rpc.streams.list_active();
+        snapshot["streamId"] = json!(id);
+        snapshot["conversationId"] = json!(self.rpc.conversation_id);
+        let _ = self
+            .rpc
+            .peer
+            .notify("chat:stream:active-changed", snapshot)
+            .await;
+    }
+
+    pub(crate) async fn finish(&mut self, error: Option<&str>) {
+        let id = self.rpc.stream_id.current();
+        if id.is_empty() {
+            return;
+        }
+        let status = if self.cancel.is_cancelled() || error == Some("CANCELLED") {
+            "aborted"
+        } else if error.is_some() {
+            "error"
+        } else {
+            "done"
+        };
+        self.rpc
+            .streams
+            .finish_stream(&id, status, status != "done", None, None);
+        self.rpc.stream_id = StreamIdRef::Fixed(String::new());
+        let _ = self
+            .rpc
+            .notify_stream(
+                &format!("chat:stream:{status}"),
+                json!({"streamId":id,"error":error}),
+            )
+            .await;
+        self.active_changed(&id).await;
+    }
+}
+
+impl Drop for WorkerConversationOutput {
+    fn drop(&mut self) {
+        let id = self.rpc.stream_id.current();
+        if !id.is_empty() {
+            self.rpc
+                .streams
+                .finish_stream(&id, "aborted", true, None, None);
+        }
+    }
+}
+
+impl ConversationOutput for WorkerConversationOutput {
+    fn publish<'a>(
+        &'a mut self,
+        event: ConversationEvent<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), peer_runtime::capability::CapabilityError>> + 'a>>
+    {
+        Box::pin(async move {
+            if let ConversationEvent::Started { conversation_id } = event {
+                self.finish(None).await;
+                let id = format!("worker-{}", uuid::Uuid::new_v4());
+                self.rpc
+                    .streams
+                    .register_stream(&id, conversation_id, &id, self.cancel.clone())
+                    .map_err(peer_runtime::capability::CapabilityError)?;
+                self.rpc.stream_id = StreamIdRef::Fixed(id.clone());
+                self.rpc.conversation_id = conversation_id.to_owned();
+                self.active_changed(&id).await;
+                return Ok(());
+            }
+            self.rpc.publish(event).await
+        })
+    }
+
+    fn model_retry<'a>(
+        &'a mut self,
+        _notice: peer_runtime::model::ModelRetryNotice,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, peer_runtime::capability::CapabilityError>> + 'a>>
+    {
+        Box::pin(async move {
+            let id = self.rpc.stream_id.current();
+            if id.is_empty() {
+                return Ok(false);
+            }
+            self.rpc.streams.reset_preview(&id);
+            let _ = self
+                .rpc
+                .notify_stream(
+                    "chat:stream:delta",
+                    json!({"streamId":id,"content":"","resetPreview":true}),
+                )
+                .await;
+            Ok(true)
+        })
+    }
 }

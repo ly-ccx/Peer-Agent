@@ -866,11 +866,13 @@ impl CoreEngine {
             active_background: Arc::clone(&active_background),
             background_done: Arc::clone(&background_done),
         };
+        let streams = ClassicStreamRegistry::new();
         let project_host = Arc::new(
             ProjectHostRuntime::new(
                 config.data_home.clone(),
                 &config.version,
                 shared_peer,
+                streams.clone(),
                 spawner,
                 config.model_loader.clone(),
                 daemon_meta.is_some(),
@@ -911,7 +913,7 @@ impl CoreEngine {
             draining: AtomicBool::new(false),
             access,
             runtime,
-            streams: ClassicStreamRegistry::new(),
+            streams,
             goals: ClassicGoalRegistry::new(),
             project_host,
             routine_wake,
@@ -2289,5 +2291,145 @@ mod shutdown_tests {
         );
         assert_eq!(stopped.identity, active.identity);
         assert!(stopped.permits_new_run(), "{stopped:?}");
+    }
+}
+
+#[cfg(test)]
+mod worker_stream_tests {
+    use super::*;
+    use crate::classic::WorkerConversationOutput;
+    use peer_runtime::conversation_host::{ConversationEvent::*, ConversationOutput};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[tokio::test]
+    async fn delegated_stream_routes_retries_and_settles_in_isolation() {
+        let hub = Arc::new(PeerHub::new());
+        let (writer, reader) = tokio::io::duplex(32768);
+        let writer = FrameWriterHandle::spawn(writer);
+        let id = hub.register_client(writer.writer());
+        hub.clients
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .initialized = true;
+        let cancel = CancellationToken::new();
+        let peer = RpcPeer::new(hub, None, CancellationToken::new(), Duration::from_secs(3));
+        let mut frames = BufReader::new(reader).lines();
+        let streams = ClassicStreamRegistry::new();
+        streams
+            .register_stream("main", "bot", "message", CancellationToken::new())
+            .unwrap();
+        let mut output = WorkerConversationOutput::new(peer, streams.clone(), cancel.clone());
+        let started = || Started {
+            conversation_id: "child",
+        };
+        output.publish(started()).await.unwrap();
+        let snapshot = || streams.reattach(None, Some("child"));
+        let sid = snapshot()["streamId"].clone();
+        output.publish(ThinkingDelta("旧")).await.unwrap();
+        output.publish(AssistantDelta("残文")).await.unwrap();
+        assert!(
+            output
+                .model_retry(peer_runtime::model::ModelRetryNotice {
+                    attempt: 2,
+                    max_attempts: 3,
+                    delay_ms: 100,
+                    error_category: "timeout",
+                    provider_code: None,
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(snapshot()["segments"], json!([]));
+        assert_eq!(snapshot()["accumulatedText"], "");
+        assert_eq!(snapshot()["accumulatedThinking"], "");
+        output.publish(ThinkingDelta("分析")).await.unwrap();
+        output.publish(AssistantDelta("一")).await.unwrap();
+        output.publish(AssistantDelta("二")).await.unwrap();
+        output
+            .publish(ToolPrepared {
+                call_id: "c",
+                tool: "read",
+                arguments: &json!({}),
+            })
+            .await
+            .unwrap();
+        output
+            .publish(PermissionSettled {
+                call_id: "c",
+                granted: true,
+                reason: "allowed",
+            })
+            .await
+            .unwrap();
+        output
+            .publish(ToolSettled {
+                call_id: "c",
+                result: &json!({"status":"success"}),
+                evidence_ref: None,
+            })
+            .await
+            .unwrap();
+        output.publish(AssistantDelta("三")).await.unwrap();
+        let live = snapshot();
+        assert_eq!(live["accumulatedText"], "一二三");
+        assert_eq!(live["accumulatedThinking"], "分析");
+        assert_eq!(live["segments"][2]["toolCallId"], "c");
+        assert!(live["segments"][2]["result"].is_string());
+        assert_eq!(
+            streams.list_active()["conversationIds"],
+            json!(["bot", "child"])
+        );
+        output.finish(None).await;
+        for (i, kind) in [
+            "active-changed",
+            "thinking",
+            "delta",
+            "delta",
+            "thinking",
+            "delta",
+            "delta",
+            "tool-call",
+            "permission-settled",
+            "tool-result",
+            "delta",
+            "done",
+            "active-changed",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let line = tokio::time::timeout(Duration::from_secs(2), frames.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(frame["method"], format!("chat:stream:{kind}"));
+            assert_eq!(frame["params"]["conversationId"], "child");
+            assert_eq!(frame["params"]["streamId"], sid);
+            if i == 3 {
+                assert_eq!(frame["params"]["resetPreview"], true);
+            }
+            if i == 10 {
+                assert_eq!(frame["params"]["streamRevision"], live["streamRevision"]);
+            }
+        }
+        assert_eq!(snapshot()["terminalStatus"], "done");
+        output.publish(started()).await.unwrap();
+        let previous = snapshot();
+        output.publish(started()).await.unwrap();
+        assert_eq!(
+            streams.reattach(previous["streamId"].as_str(), None)["terminalStatus"],
+            "done"
+        );
+        output.finish(Some("failed")).await;
+        assert_eq!(snapshot()["terminalStatus"], "error");
+        output.publish(started()).await.unwrap();
+        cancel.cancel();
+        output.finish(None).await;
+        assert_eq!(snapshot()["terminalStatus"], "aborted");
+        assert_eq!(streams.list_active()["conversationIds"], json!(["bot"]));
     }
 }

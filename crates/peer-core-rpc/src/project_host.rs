@@ -386,6 +386,7 @@ pub struct ProjectHostRuntime {
     host: Arc<NativeProjectHost>,
     webhook_sources: Vec<peer_runtime::credentials::WebhookSource>,
     peer: RpcPeer,
+    streams: crate::classic_streams::ClassicStreamRegistry,
     spawner: LocalBackgroundSpawner,
     model_loader: Option<ModelLoader>,
     enabled: AtomicBool,
@@ -425,6 +426,7 @@ impl ProjectHostRuntime {
         data_home: PathBuf,
         app_version: &str,
         peer: RpcPeer,
+        streams: crate::classic_streams::ClassicStreamRegistry,
         spawner: LocalBackgroundSpawner,
         model_loader: Option<ModelLoader>,
         daemon: bool,
@@ -474,6 +476,7 @@ impl ProjectHostRuntime {
             data_home,
             host,
             peer,
+            streams,
             spawner,
             model_loader,
             enabled: AtomicBool::new(false),
@@ -2367,16 +2370,32 @@ impl ProjectHostRuntime {
                     shutdown: cancel.clone(),
                 };
                 let result = if let Some(worker_model) = worker_model {
-                    Box::pin(self.host.run_promoted_session(
+                    let mut output = crate::classic::WorkerConversationOutput::new(
+                        self.peer.clone(),
+                        self.streams.clone(),
+                        cancel.clone(),
+                    );
+                    let result = Box::pin(self.host.run_promoted_session_with_output(
                         workspace_id,
                         session_id,
                         &worker_model,
                         verifier_model.as_ref(),
                         &mut permission,
+                        Some(&mut output),
                         peer_project_agent::DEFAULT_WORKER_MAX_TURNS,
                         cancel,
                     ))
-                    .await
+                    .await;
+                    let error = match &result {
+                        Err(err) => Some(err.code),
+                        Ok(out) if out.status == "cancelled" => Some("CANCELLED"),
+                        Ok(out) if out.status == "failed" => {
+                            Some(out.stop["error"].as_str().unwrap_or("worker_failed"))
+                        }
+                        _ => None,
+                    };
+                    output.finish(error).await;
+                    result
                 } else {
                     let mut permission = DirectApprovalPermissionInput {
                         data_home: self.data_home.clone(),

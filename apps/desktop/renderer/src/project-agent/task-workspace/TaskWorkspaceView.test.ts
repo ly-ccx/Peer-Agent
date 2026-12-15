@@ -6,6 +6,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 import type { WorkSessionFailure } from '@peer-agent/protocol';
+import { conversationStore } from '../../chat/state/conversationStore.ts';
 import { createI18n } from '@peer-agent/i18n';
 import { hasCompletedReport, readDrawerSession } from '../state/drawerState.ts';
 import { frozenTaskModel } from './frozenTaskModel.ts';
@@ -68,6 +69,7 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   './TaskBranchLineage': lineage,
   './TaskWorkingPlanStrip': { TaskWorkingPlanStrip },
   '../matter/Finalization': loadComponent('../matter/Finalization.tsx', {
+    '../../chat/state/conversationStore': { conversationStore },
     react, 'react/jsx-runtime': jsx, '../../clientApi': { clientApi: {} },
     '@peer-agent/protocol': await import('@peer-agent/protocol'),
     '../../app/state/visibleClock': await import('../../app/state/visibleClock.ts'),
@@ -487,6 +489,24 @@ test('only live activity on the matching Matter thread marks its parent active',
   assert.equal(active, null);
   cleanup();
   assert.ok(unsubscribed);
+});
+
+test('worker progress yields only to visible output in the selected child conversation', () => {
+  const workerPhase = { phase: 'streaming', chars: 9379, elapsedMs: 83000 };
+  const markup = () => render(1, undefined, 'zh-CN', undefined, undefined, { workerPhase });
+  const live = {
+    streamId: 'worker-stream', isStreaming: true,
+    messages: [{ id: 'worker-stream', role: 'assistant' as const, content: '报告' }],
+  };
+  try {
+    conversationStore.setState('other', live);
+    assert.match(markup(), /9,379 字/);
+    conversationStore.setState('worker', live);
+    assert.doesNotMatch(markup(), /worker-progress|9,379 字/);
+  } finally {
+    conversationStore.reset('worker');
+    conversationStore.reset('other');
+  }
 });
 
 test('worker progress expires with the running session and partial blockers remain local', () => {

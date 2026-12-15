@@ -16,10 +16,7 @@
 //   - 不可变快照：每次写产生新的桶对象引用，未变动的会话桶引用保持不变 → 其订阅者不
 //     重渲染。getSnapshot 对未知会话返回同一冻结的 EMPTY 单例，避免 useSyncExternalStore
 //     因「每次返回新对象」而误判变化进入死循环。
-//   - streamId → conversationId 路由 registry：流事件 payload 只带 streamId、不带
-//     conversationId（见 useChatStreamSubscription）。但 renderer 在 streamId 诞生的每个
-//     点（发送 / 压缩 / reattach）都同时握有 conversationId，于是在那三处登记映射，事件
-//     抵达时用 streamId 反查目标桶。无需改动跨进程协议。
+//   - 主聊发送时登记路由，后台 Worker 通过增量自带的 conversationId 或重连快照登记。
 //   - 发送/账本真值仍在主进程：本 store 只持有 renderer 表达层的运行态投影，不引入新的
 //     执行真值。
 
@@ -58,6 +55,7 @@ export function restorePendingPermissionCalls(
   return next ?? existing;
 }
 
+import type { StreamReattachResult } from '../../preload/contracts/bootstrapPreloadApi';
 import type { ChatMode, EffortLevel } from './preferences';
 import { getStreamProfiler } from './streamProfiler.ts';
 import { IDLE_COMPACTION_STATE } from './types.ts';
@@ -493,10 +491,125 @@ export class ConversationStore {
   /** 丢弃某会话桶（会话删除时清理内存）。 */
   reset(conversationId: string | null): void {
     const bucketId = resolveConversationBucketId(conversationId);
+    this.attaching.delete(bucketId);
+    const streamId = this.buckets.get(bucketId)?.streamId;
+    if (streamId?.startsWith('worker-')) this.clearStream(streamId);
     if (this.buckets.delete(bucketId)) this.notify(bucketId);
   }
 
   // —— streamId → conversationId 路由 ——
+
+  // A window may join between two chunks. Hold only the events that race the
+  // initial snapshot, then replay revisions beyond its atomic registry cursor.
+  private readonly attaching = new Map<string, Array<() => void>>();
+  private readonly workerRevision = new Map<string, number>();
+
+  async reattachWorker(cid: string, read: () => Promise<StreamReattachResult>): Promise<void> {
+    if (this.attaching.has(cid)) return;
+    const pending: Array<() => void> = [];
+    this.attaching.set(cid, pending);
+    try {
+      const snapshot = await read();
+      if (this.attaching.get(cid) !== pending || !snapshot
+        || snapshot.conversationId !== cid || !snapshot.streamId.startsWith('worker-')) return;
+      const current = this.getSnapshot(cid);
+      if (!snapshot.isStreaming) {
+        if (current.streamId === snapshot.streamId) {
+          this.clearStream(snapshot.streamId);
+          this.setState(cid, { isStreaming: false, streamId: null, activeUsage: null, turnStartedAt: null, toolProgress: null });
+        }
+        return;
+      }
+      if (current.isStreaming) return;
+      const { streamId, accumulatedText, accumulatedThinking } = snapshot;
+      const segments: NonNullable<ChatMsg['segments']> = snapshot.segments?.map(segment => ({ ...segment })) ?? [];
+      if (!segments.length) {
+        if (accumulatedThinking) segments.push({ type: 'thinking', content: accumulatedThinking });
+        if (accumulatedText) segments.push({ type: 'text', content: accumulatedText });
+      }
+      this.workerRevision.set(streamId, (snapshot as { streamRevision?: number }).streamRevision ?? 0);
+      this.routeStream(streamId, cid);
+      this.commitLoad(cid, {
+        streamId, isStreaming: true, turnStartedAt: snapshot.startedAt ?? Date.now(),
+        messages: [...current.messages.filter(m => m.id !== streamId),
+          { id: streamId, role: 'assistant', content: accumulatedText, segments }],
+      });
+    } catch {
+      // A disconnected host still allows disk history and subsequent live events.
+    } finally {
+      if (this.attaching.get(cid) === pending) this.flushWorkerAttach(cid);
+    }
+  }
+
+  flushWorkerAttach(cid: string): void {
+    const pending = this.attaching.get(cid);
+    this.attaching.delete(cid);
+    pending?.forEach(apply => apply());
+  }
+
+  routeWorkerEvent(
+    event: { streamId: string; conversationId?: string; streamRevision?: number },
+    apply: () => void,
+    read: (cid: string) => Promise<StreamReattachResult>,
+  ): void {
+    const { streamId, conversationId: cid, streamRevision: revision } = event;
+    if (!cid || !streamId.startsWith('worker-')) return apply();
+    const state = this.getSnapshot(cid);
+    if (!state.isStreaming && (revision ?? 0) > 1 && !this.attaching.has(cid)) {
+      void this.reattachWorker(cid, () => read(cid));
+    }
+    const deliver = () => {
+      const current = this.getSnapshot(cid);
+      if (current.isStreaming && current.streamId !== streamId) return;
+      if (revision != null && revision <= (this.workerRevision.get(streamId) ?? 0)) return;
+      if (revision != null) this.workerRevision.set(streamId, revision);
+      if (!current.isStreaming) {
+        this.routeStream(streamId, cid);
+        this.commitLoad(cid, {
+          streamId, isStreaming: true, turnStartedAt: Date.now(), streamError: null,
+          messages: [...current.messages.filter(m => m.id !== streamId),
+            { id: streamId, role: 'assistant', content: '', segments: [] }],
+        });
+      }
+      apply();
+    };
+    const pending = this.attaching.get(cid);
+    if (pending && !state.isStreaming) pending.push(deliver);
+    else deliver();
+  }
+
+  /** The worker appends its prompt before Started. Disk may already contain
+   * earlier tool steps in that turn, which are also in the live segments. */
+  readOnlyMessages(cid: string, history: ChatMsg[]): readonly ChatMsg[] {
+    const state = this.getSnapshot(cid);
+    const tail = state.messages.at(-1);
+    if (!state.isStreaming || !state.streamId?.startsWith('worker-') || tail?.id !== state.streamId) return history;
+    const last = history.at(-1);
+    const overlaps = last?.role === 'assistant' && (
+      last.id === tail.id || (last.content && tail.content.includes(last.content))
+      || last.segments?.some(saved => saved.type === 'tool-call' && saved.toolCallId
+        && tail.segments?.some(live => live.type === 'tool-call' && live.toolCallId === saved.toolCallId))
+    );
+    return [...(overlaps ? history.slice(0, -1) : history), tail];
+  }
+
+  displaysWorkerPhase(cid: string, phase: string): boolean {
+    const state = this.getSnapshot(cid);
+    const tail = state.messages.at(-1);
+    if (!state.isStreaming || !tail || tail.id !== state.streamId) return false;
+    if (phase === 'executing_tool') return !!tail.segments?.some(s => s.type === 'tool-call' && s.result == null);
+    return phase === 'streaming' && (!!tail.content || !!tail.segments?.some(s => s.type === 'thinking' && s.content));
+  }
+
+  resetWorkerPreview(cid: string, streamId: string): void {
+    const { messages } = this.getSnapshot(cid);
+    const last = messages.at(-1);
+    if (last?.id !== streamId) return;
+    const segments = [...(last.segments ?? [])];
+    while (segments.length && segments.at(-1)?.type !== 'tool-call') segments.pop();
+    const content = segments.map(seg => seg.type === 'text' ? seg.content : '').join('');
+    this.setState(cid, { messages: [...messages.slice(0, -1), { ...last, segments, content }] });
+  }
 
   /** 登记 streamId 归属的会话（发送 / 压缩 / reattach 时调用）。 */
   routeStream(streamId: string, conversationId: string): void {
@@ -526,6 +639,7 @@ export class ConversationStore {
   clearStream(streamId: string): void {
     if (!streamId) return;
     this.streamRoutes.delete(streamId);
+    this.workerRevision.delete(streamId);
   }
 
   /**
