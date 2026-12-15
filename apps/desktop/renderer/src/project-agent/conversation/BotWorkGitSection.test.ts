@@ -104,7 +104,9 @@ test('multiple repositories use the compact disclosure and refresh independently
 
 test('work panel has two direct workbench entrances and opens history inline on demand', () => {
   const { BotWorkPanel } = load<typeof import('./BotWorkPanel')>('./BotWorkPanel.tsx', {
-    react: { useId: () => 'panel', useLayoutEffect: noop, useEffect: noop, useMemo: (read: () => unknown) => read(),
+    './QuietEventRow': { QuietContext: { Provider: 'provider' } },
+    './QuietInspectorView': { QuietInspectorView: 'inspector', useQuietInspector: () => ({}) },
+    react: { useContext: () => null, useId: () => 'panel', useLayoutEffect: noop, useEffect: noop, useMemo: (read: () => unknown) => read(),
       useRef: (value: unknown) => ({ current: value }), useState: (value: unknown) => [typeof value === 'function' ? value() : value, noop] },
     'react-dom': { createPortal: (node: unknown) => node }, '../state/useBotSwitchView': { useBotSwitchSlot: () => null },
     '../matter/MatterPrimitives': { MatterBadge: 'badge' }, '../matter/MatterWorkList': { MatterWorkList: () => null, WorkHistory: 'archive' },
