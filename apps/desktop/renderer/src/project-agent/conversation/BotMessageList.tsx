@@ -329,8 +329,12 @@ export function BotMessageList({
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterRunFailure ? (
           <MatterFailureReceipt receipt={row.message.cards[0].matterRunFailure} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.kind === 'decision_gate' ? (
-          mainMatters?.byId.get(String(row.message.cards[0].actions?.[0]?.payload?.matterId))?.openGate ? null : <ChatGate workspaceId={workspaceId} payload={row.message.cards[0].actions?.find(a => a.id === 'open_matter')?.payload}
-            i18n={i18n} enabled={actionsReady} onOpen={onOpenMatter} />
+          (() => {
+            const gatePayload = row.message.cards[0].actions?.find(a => a.id === 'open_matter')?.payload;
+            if (mainMatters?.byId.get(String(gatePayload?.matterId))?.openGate?.gateId === gatePayload?.gateId) return null;
+            return <ChatGate workspaceId={workspaceId} payload={gatePayload}
+              i18n={i18n} enabled={actionsReady} onOpen={onOpenMatter} />;
+          })()
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterCandidateReview ? (
           <MatterCandidateReviewCard matter={mainMatters?.byId.get(row.message.cards[0].matterCandidateReview.matterId)} receipt={row.message.cards[0].matterCandidateReview} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterDelivery && onOpenMatter ? (

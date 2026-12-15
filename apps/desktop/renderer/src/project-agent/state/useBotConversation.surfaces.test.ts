@@ -492,9 +492,15 @@ test('active handoff subscribes and starts each generation without an inherited 
     assert.equal(reads.at(-1)?.quietFeedVersion, id);
     harness.unmount();
   }
-  harness.mount('ws-1', true, false, 'handoff-a', 'root', 'handoff-b');
-  await harness.flush();
-  assert.equal(reads.at(-1)?.includeQuietFeed, undefined);
-  assert.equal(harness.current().quietFeed, undefined);
-  harness.unmount();
+  for (const archived of ['handoff-a', 'root']) {
+    harness.mount('ws-1', true, false, archived, 'root', 'handoff-b');
+    await harness.flush();
+    assert.equal(reads.at(-1)?.includeQuietFeed, undefined);
+    assert.equal(harness.current().quietFeed, undefined);
+    const before = reads.length;
+    harness.emitBus();
+    await harness.advance(150);
+    assert.equal(reads.length, before, 'archived conversations must not subscribe to bus updates');
+    harness.unmount();
+  }
 });

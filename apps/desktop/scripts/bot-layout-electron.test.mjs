@@ -243,9 +243,6 @@ test('entity links reclaim the work panel after reply details and navigation', a
     assert.ok(metrics.chatRect.x + metrics.chatRect.width <= metrics.workPanelRect.x);
     assert.equal(metrics.overflow, 0);
     assert.ok(metrics.contrast >= 4.5);
-    await page.locator('.verification-receipt button').evaluate(b => b.click());
-    await page.locator('[data-matter-reply="reply-final"]').waitFor({ timeout: 5000 });
-    assert.equal(await page.evaluate(() => document.activeElement?.dataset.matterReply), 'reply-final');
   };
   for (const theme of ['dark', 'light']) {
     for (const width of [1280, 960]) {

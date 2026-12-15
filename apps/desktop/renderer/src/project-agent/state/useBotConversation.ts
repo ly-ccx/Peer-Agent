@@ -128,7 +128,7 @@ export function useBotConversation(
   mainConversationId?: string,
   activeDirectId?: string,
 ) {
-  const isActiveMainChat = !conversationId || conversationId === mainConversationId || conversationId === activeDirectId;
+  const isActiveMainChat = !conversationId || conversationId === (activeDirectId || mainConversationId);
   const slot = useBotSwitchSlot(workspaceId);
   const generation = slot?.generation();
   const viewingRef = useRef(viewing);
