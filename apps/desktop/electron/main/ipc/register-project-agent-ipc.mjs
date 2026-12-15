@@ -28,6 +28,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
     writeInputDraft: assertFunction(projectAgent?.writeInputDraft, 'projectAgent.writeInputDraft'),
     matter: assertFunction(projectAgent?.matter, 'projectAgent.matter'),
     readConversation: assertFunction(projectAgent?.readConversation, 'projectAgent.readConversation'),
+    readQuietItemDetail: assertFunction(projectAgent?.readQuietItemDetail, 'projectAgent.readQuietItemDetail'),
     readInputImage: assertFunction(projectAgent?.readInputImage, 'projectAgent.readInputImage'),
     stopResponse: assertFunction(projectAgent?.stopResponse, 'projectAgent.stopResponse'),
     readEvidence: assertFunction(projectAgent?.readEvidence, 'projectAgent.readEvidence'),
@@ -106,6 +107,7 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:write-input-draft', (_event, payload) => ports.writeInputDraft(payload));
       ipc.handle('project-agent:matter', (_event, payload) => ports.matter(payload));
       ipc.handle('project-agent:read-conversation', (_event, payload) => ports.readConversation(payload));
+      ipc.handle('project-agent:read-quiet-item-detail', (_event, payload) => ports.readQuietItemDetail(payload));
       ipc.handle('project-agent:read-input-image', (_event, payload) => ports.readInputImage(payload));
       ipc.handle('project-agent:stop-response', (_event, payload) => ports.stopResponse(payload));
       ipc.handle('project-agent:read-evidence', (_event, payload) => ports.readEvidence(payload));

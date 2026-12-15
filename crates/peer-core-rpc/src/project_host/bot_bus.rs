@@ -191,6 +191,10 @@ impl ProjectHostRuntime {
                                 allow_quiet: true,
                                 page_output: None,
                                 group_origin: None,
+                                bus_delivery_ids: batch
+                                    .iter()
+                                    .map(|e| e.delivery_id.clone())
+                                    .collect(),
                                 bus_origin: Some((origin, first.delivery_id.clone())),
                                 capability_ceiling: Some(
                                     ceiling.into_iter().map(Into::into).collect(),

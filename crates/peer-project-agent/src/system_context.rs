@@ -233,6 +233,13 @@ fn assemble(
         "core",
     ));
     sections.push(section(
+        "project-agent.quiet-orchestration-discipline",
+        "L5_TOOL_RULES",
+        33,
+        "Keep background orchestration quiet. Output exactly NO_REPLY for courtesy or release acknowledgements between Bots, automatic dispatch or steering of running Workers, intermediate PRs or receipts in an unfinished pipeline, and arming an event_wait while awaiting its result. Always give a visible plain-language reply for direct user questions, milestone or final delivery summaries, needs-you decisions or authorization, unrecoverable blockers after retries, and watched terminal outcomes the user cares about. These visible cases take priority. When mentioning a real Matter or Wait already in context prefer [简洁标题](matter:<matterId>) or [守望标题](wait:<waitId>). Never invent IDs.".into(),
+        "core",
+    ));
+    sections.push(section(
         "project-agent.parent-coordination",
         "L5_TOOL_RULES",
         32,
@@ -696,6 +703,11 @@ mod tests {
     #[test]
     fn context_enforces_human_voice_anti_jargon_and_selected_style() {
         let natural = assemble_project_agent_context(&sample_input("natural"));
+        assert!(
+            natural.contains("matter:<matterId>")
+                && natural.contains("wait:<waitId>")
+                && natural.contains("Output exactly NO_REPLY")
+        );
         assert!(natural.contains("Human Communication & Dual-Channel Discipline"));
         assert!(natural.contains("workerOutput"));
         assert!(natural.contains("INTERNAL HOST LEDGER"));

@@ -319,6 +319,7 @@ const INVOKE_CHANNELS = Object.freeze([
   'project-agent:mark-read',
   'project-agent:read-avatar',
   'project-agent:read-conversation',
+  'project-agent:read-quiet-item-detail',
   'project-agent:matter',
   'project-agent:read-input-image',
   'project-agent:read-evidence',

@@ -210,6 +210,7 @@ pub fn default_familiarize_offer() -> FamiliarizeOffer {
 
 #[derive(Debug, Clone)]
 pub struct InteractionPage {
+    quiet: peer_store::QuietWindow,
     pub messages: Vec<Value>,
     pub next_cursor: Option<String>,
     pub source_version: String,
@@ -220,6 +221,7 @@ pub struct InteractionPage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadConversationOptions {
+    pub include_quiet_feed: bool,
     pub conversation_id: Option<String>,
     pub limit: Option<usize>,
     pub before: Option<String>,
@@ -1899,6 +1901,7 @@ impl BotDirectory {
                 None => InteractionChange::Window,
             };
             InteractionPage {
+                quiet: Default::default(),
                 messages: Vec::new(),
                 next_cursor: None,
                 window_source_version: source_version.clone(),
@@ -1911,15 +1914,19 @@ impl BotDirectory {
             snapshot.check()?;
             return Ok(empty());
         };
-        let window = reader.window(peer_store::InteractionQuery {
-            limit: cap,
-            before,
-            scope_key: &query,
-            source_version: opts.source_version.as_deref(),
-            delta_cursor: opts.delta_cursor.as_deref(),
-            accept_fragments: opts.accept_fragments,
-            verify_on_miss,
-        })?;
+        let mut quiet = peer_store::QuietWindow::default();
+        let window = reader.window_with_quiet(
+            peer_store::InteractionQuery {
+                limit: cap,
+                before,
+                scope_key: &query,
+                source_version: opts.source_version.as_deref(),
+                delta_cursor: opts.delta_cursor.as_deref(),
+                accept_fragments: opts.accept_fragments,
+                verify_on_miss,
+            },
+            opts.include_quiet_feed.then_some(&mut quiet),
+        )?;
         snapshot.check()?;
         let selected = window.messages;
         let turns = window.turns;
@@ -1988,6 +1995,7 @@ impl BotDirectory {
             None
         };
         Ok(InteractionPage {
+            quiet,
             messages: page,
             next_cursor,
             source_version: reader.source_revision().to_owned(),
@@ -2397,6 +2405,14 @@ impl BotDirectory {
     /// Canonical readConversation entry point serving default paginated view, `view: "cards"`,
     /// `view: "interactions"` (coordination-isolated), and `processFor` trace drilldown.
     pub fn read_conversation(&self, workspace_id: &str, opts: &ReadConversationOptions) -> Value {
+        self.read_conversation_with_turns(workspace_id, opts, &mut Default::default())
+    }
+    pub fn read_conversation_with_turns(
+        &self,
+        workspace_id: &str,
+        opts: &ReadConversationOptions,
+        quiet: &mut peer_store::QuietWindow,
+    ) -> Value {
         let before = opts.before.as_deref().filter(|s| !s.is_empty());
 
         if opts.process_for.is_none() && opts.view.as_deref() == Some("interactions") {
@@ -2423,6 +2439,7 @@ impl BotDirectory {
                 deadline,
             ) {
                 Ok(page) => {
+                    *quiet = page.quiet;
                     use peer_store::InteractionChange;
                     match page.change {
                         InteractionChange::Unchanged => json!({

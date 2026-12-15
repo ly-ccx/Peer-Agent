@@ -577,6 +577,7 @@ extern crate self as peer_project_agent;
 #[cfg(test)]
 static STORAGE_BENCHMARK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub mod quiet_feed;
 #[cfg(test)]
 #[path = "../tests/support/project_agent_model.rs"]
 mod test_model;

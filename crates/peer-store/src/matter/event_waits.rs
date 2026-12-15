@@ -91,6 +91,30 @@ impl MatterRead<'_> {
             .next()?
             .ok_or(MatterStoreError::NotFound)?)
     }
+    pub fn armed_waits(&self, limit: usize) -> MatterStoreResult<Vec<EventWait>> {
+        self.waits(
+            None,
+            Some("armed"),
+            None,
+            0,
+            limit.min(i64::MAX as usize) as i64,
+        )
+    }
+    pub fn settled_waits_in_window(
+        &self,
+        start: &str,
+        end: &str,
+        limit: usize,
+    ) -> MatterStoreResult<Vec<EventWait>> {
+        self.require_waits()?;
+        let mut q=self.db.prepare("SELECT * FROM event_waits WHERE scope=?1 AND status!='armed' AND updated_at>=?2 AND updated_at<?3 ORDER BY updated_at DESC,rowid DESC LIMIT ?4")?;
+        let mut rows = q.query(params![self.scope, start, end, limit])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(row(r)?)
+        }
+        Ok(out)
+    }
     pub fn waits(
         &self,
         matter: Option<&str>,
@@ -421,4 +445,47 @@ mod tests {
             })
             .unwrap();
     }
+}
+#[test]
+fn quiet_wait_windows_are_scoped_half_open_and_limited() {
+    let home = tempfile::tempdir().unwrap();
+    let store = MatterStore::new(home.path());
+    store
+        .write::<_, MatterStoreError>("bot", |tx| {
+            let mut w = EventWait {
+                wait_id: "one".into(),
+                bot_id: "bot".into(),
+                matter_id: None,
+                conversation_id: Some("chat".into()),
+                kind: "webhook".into(),
+                once: true,
+                filter_json: json!({}),
+                source_id: "src".into(),
+                cursor: json!({}),
+                deadline_at: None,
+                deadline_ms: None,
+                status: "armed".into(),
+                outcome_json: None,
+                created_at: "a".into(),
+                updated_at: "b".into(),
+                version: 1,
+            };
+            tx.arm_wait(&w)?;
+            w.status = "fired".into();
+            w.version = 2;
+            tx.finish_wait(&w)?;
+            w.wait_id = "two".into();
+            tx.arm_wait(&w)?;
+            assert_eq!(tx.armed_waits(1)?[0].wait_id, "two");
+            assert_eq!(tx.settled_waits_in_window("b", "c", 1)?[0].wait_id, "one");
+            assert!(tx.settled_waits_in_window("a", "b", 1)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read::<_, MatterStoreError>("other", |db| {
+            assert!(db.unwrap().armed_waits(1)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
 }

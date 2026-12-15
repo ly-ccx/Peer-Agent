@@ -34,6 +34,19 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
                 "diagnosticTiming": { "startedAt": row["meta"]["diagnosticTiming"]["startedAt"] }
             }
         });
+        for key in ["quietSummary", "causalMailId"] {
+            if let Some(value) = row.get(key) {
+                turn[key] = value.clone();
+            }
+        }
+        for key in ["replyCommittedId", "wakeEventIds", "busDeliveryIds", "matterWakeEventIds"] {
+            if let Some(value) = row["meta"].get(key) {
+                turn["meta"][key] = value.clone();
+            }
+        }
+        for key in ["durationMs", "outcome"] {
+            turn["meta"]["diagnosticTiming"][key] = row["meta"]["diagnosticTiming"][key].clone();
+        }
         if let Ok(summary) = serde_json::from_value::<peer_protocol::reply_trace::ReplyTraceSummary>(
             row["meta"]["traceSummary"].clone(),
         ) {

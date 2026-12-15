@@ -566,6 +566,12 @@ export function createProjectAgentApplicationService({
     return dataUrl ? { ok: true, dataUrl } : { ok: false, code: 'NOT_FOUND' };
   }
 
+  function readQuietItemDetail(payload = {}) {
+    if (!open()) return disabled();
+    if (!coreAvailable()) return unavailable();
+    return classicCoreBridge.projectBotReadQuietItemDetail(payload);
+  }
+
   function readConversation(payload = {}) {
     if (!open()) return disabled();
     if (!coreAvailable()) return unavailable();
@@ -1009,6 +1015,7 @@ export function createProjectAgentApplicationService({
     readInputDraft: payload => draftRequest(payload, 'read'),
     writeInputDraft: payload => draftRequest(payload, 'write'),
     readConversation,
+    readQuietItemDetail,
     matter,
     readInputImage,
     stopResponse,
