@@ -366,7 +366,7 @@ fn make_test_loader(endpoint: String) -> ModelLoader {
             )
             .map_err(|e| peer_core_rpc::RpcError::internal_error(e.code))?;
             Ok(ResolvedTurnModel {
-                provider_id: "mock-openai".into(),
+                provider_id: model.provider_id().to_owned(),
                 effort: effort.unwrap_or_else(|| "default".into()),
                 model,
             })
