@@ -19,6 +19,9 @@ pub(super) struct ChatStream {
     pub(super) thought: String,
 }
 impl ChatStream {
+    pub(super) fn tool_bytes(&self) -> usize {
+        self.calls.values().map(|v| v.args.len()).sum()
+    }
     pub(super) fn has_tool_intent(&self) -> bool {
         !self.calls.is_empty()
     }

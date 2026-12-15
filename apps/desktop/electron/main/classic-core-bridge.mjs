@@ -1431,7 +1431,7 @@ export function createClassicCoreBridge({
       case 'read_artifact': case 'events': case 'request_revision':
       case 'ask_gate': case 'answer_gate': case 'answer_decision': case 'reopen': case 'cancel': case 'claim_session': case 'export_markdown':
       case 'resolve_deliverable': case 'set_waiting': case 'link_external':
-      case 'close_preview': case 'close': case 'force_close':
+      case 'close_preview': case 'close': case 'force_close': case 'retry_finalization':
       case 'handoff_runtime_preview': case 'handoff_runtime':
         return requireClient().request(`project.matter.${method}`, { version: 1, ...params });
       default:

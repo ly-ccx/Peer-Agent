@@ -2082,6 +2082,12 @@ fn project_session_value(
         session.insert("runtimeIdentity".into(), identity.clone());
     }
     session.insert("status".into(), json!(lc.status));
+    if lc.status == "running"
+        && let Ok(live) = LIVE_PHASES.lock()
+        && let Some(phase) = live.get(&phase_key(workspace_id, session_id, origin))
+    {
+        session.insert("workerPhase".into(), phase.clone());
+    }
     session.insert("actionRight".into(), json!(lc.action_right));
     session.insert("nextAction".into(), json!(lc.next_action));
     session.insert("statusLabel".into(), json!(lc.status_label));
@@ -2782,6 +2788,36 @@ pub fn get_session_projected(
     }
 
     Some(session)
+}
+
+// Ephemeral snapshots only. No message, log or plan revision is written.
+type LiveKey = (String, String, String);
+static LIVE_PHASES: std::sync::LazyLock<std::sync::Mutex<HashMap<LiveKey, Value>>> =
+    std::sync::LazyLock::new(Default::default);
+fn phase_key(ws: &str, sid: &str, origin: &Value) -> LiveKey {
+    (
+        ws.into(),
+        sid.into(),
+        origin["executionGeneration"].to_string(),
+    )
+}
+pub struct WorkerPhase(LiveKey);
+impl WorkerPhase {
+    pub fn new(ws: &str, sid: &str, plan: &Value) -> Self {
+        Self(phase_key(ws, sid, &plan["delegationOrigin"]))
+    }
+    pub fn publish(&self, phase: peer_runtime::model::RequestPhase) {
+        if let Ok(mut live) = LIVE_PHASES.lock() {
+            live.insert(self.0.clone(), json!(phase));
+        }
+    }
+}
+impl Drop for WorkerPhase {
+    fn drop(&mut self) {
+        if let Ok(mut live) = LIVE_PHASES.lock() {
+            live.remove(&self.0);
+        }
+    }
 }
 
 #[cfg(test)]

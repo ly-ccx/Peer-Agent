@@ -184,7 +184,7 @@ pub(super) fn review_projection(
             .as_str()
             .filter(|code| super::validate_key(code).is_ok())
             .map_or(Value::Null, |code| json!(code));
-        return Ok(review);
+        // An already committed reply below takes precedence over exhaustion.
     }
     // The committed row is authoritative across both historical settled wake
     // receipts and a crash after committing the reply but before settling the wake.

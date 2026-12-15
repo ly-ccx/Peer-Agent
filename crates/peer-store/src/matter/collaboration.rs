@@ -651,6 +651,7 @@ impl MatterStore {
         outbox_ids: &[i64],
         now_ms: i64,
         reason: &str,
+        turn_id: Option<&str>,
     ) -> MatterStoreResult<usize> {
         if outbox_ids.is_empty() {
             return Ok(0);
@@ -681,7 +682,17 @@ impl MatterStore {
                     .map(|delay| now_ms.saturating_add(*delay));
                 let next_attempts = attempts.saturating_add(1);
                 let exhausted = next_attempt_ms.is_none();
+                let mut history = payload["wakeRetry"]["history"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                history.push(json!({
+                    "turnId":turn_id, "error":reason,
+                    "attemptMs":now_ms, "nextAttemptMs":next_attempt_ms,
+                }));
                 payload["wakeRetry"] = json!({
+                    "history":history,
+                    "manualRetryCount":payload["wakeRetry"]["manualRetryCount"].as_u64().unwrap_or(0),
                     "attempts": next_attempts,
                     "nextAttemptMs": next_attempt_ms,
                     "exhausted": exhausted,
@@ -1100,4 +1111,51 @@ fn posix_relative(path: &str) -> bool {
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+impl MatterRead<'_> {
+    pub fn exhausted_threads(&self) -> MatterStoreResult<Vec<String>> {
+        let mut q = self.db.prepare(
+            "SELECT DISTINCT o.matter_id FROM matter_outbox o JOIN matters m USING(matter_id)
+             WHERE m.scope=? AND o.kind='wake_matter_thread' AND o.state='unknown'
+               AND json_extract(o.payload_json,'$.wakeRetry.exhausted')=1",
+        )?;
+        Ok(q.query_map([self.scope], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn terminal_wake_id(&self, matter: &str, activity: &str) -> MatterStoreResult<i64> {
+        Ok(self.db.query_row(
+            "SELECT o.id FROM matter_outbox o JOIN matters m USING(matter_id)
+             WHERE m.scope=? AND o.matter_id=? AND o.activity_id=? AND o.kind='wake_matter_thread'",
+            params![self.scope, matter, activity],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+impl MatterWrite<'_> {
+    /// The caller checks the latest run and reply receipts in this same immediate
+    /// transaction. A previous manual request cannot consume a later exhaustion.
+    pub fn retry_terminal_wake(
+        &self,
+        matter: &str,
+        id: i64,
+        manual: u64,
+        at: i64,
+    ) -> MatterStoreResult<bool> {
+        let changed = self.db.execute(
+            "UPDATE matter_outbox SET state='pending',payload_json=json_set(payload_json,
+               '$.wakeRetry.history',coalesce(json_extract(payload_json,'$.wakeRetry.history'),
+                   json_array(json_extract(payload_json,'$.wakeRetry'))),
+               '$.wakeRetry.manualRetryCount',?1+1,'$.wakeRetry.exhausted',json('false'),
+               '$.wakeRetry.attempts',0,'$.wakeRetry.status','pending','$.wakeRetry.nextAttemptMs',?2)
+             WHERE id=?3 AND matter_id=?4 AND kind='wake_matter_thread' AND state='unknown'
+               AND json_extract(payload_json,'$.wakeRetry.exhausted')=1
+               AND coalesce(json_extract(payload_json,'$.wakeRetry.manualRetryCount'),0)=?1
+               AND EXISTS(SELECT 1 FROM matters WHERE scope=?5 AND matter_id=?4)",
+            params![manual,at,id,matter,self.scope],
+        )?;
+        Ok(changed == 1)
+    }
 }

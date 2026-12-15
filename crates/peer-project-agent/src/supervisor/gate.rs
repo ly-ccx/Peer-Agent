@@ -115,11 +115,9 @@ impl SessionSupervisor {
         {
             None
         } else {
-            let snapshot = crate::worktree::candidate_gate_head(binding);
-            if snapshot.is_none() {
-                codes.push("invalid_or_dirty_commit".into())
-            }
-            snapshot
+            crate::worktree::candidate_gate_head(binding)
+                .map_err(|code| codes.push(code.into()))
+                .ok()
         };
         let mut evidence = Vec::new();
         for criterion in p["criterionResults"]
@@ -226,6 +224,26 @@ fn envelopes_and_host_failures() {
         verdict(&json!({"passed":false,"failedCriteria":["test"],"summary":"missing"})),
         SemanticVerification::Rejected { .. }
     ));
+}
+
+#[test]
+fn index_only_and_empty_commits_are_not_candidates() {
+    use crate::supervisor::isolation_tests::{Fixture, commit, git, init, tree};
+    use crate::worktree::candidate_gate_head;
+    let f = Fixture::new();
+    init(f.workspace.path());
+    let (_, plan) = f.spawn("auto", None, None);
+    let binding = &plan["deliveryBinding"];
+    let path = tree(binding);
+    std::fs::write(path.join("file"), "edit").unwrap();
+    git(path, &["add", "file"]);
+    assert!(candidate_gate_head(binding).is_ok());
+    std::fs::write(path.join("file"), "initial").unwrap();
+    assert_eq!(candidate_gate_head(binding), Err("dirty_worktree"));
+    git(path, &["restore", "--staged", "file"]);
+    assert_eq!(candidate_gate_head(binding), Err("no_code_changes"));
+    commit(path, "empty");
+    assert_eq!(candidate_gate_head(binding), Err("invalid_or_dirty_commit"));
 }
 
 #[test]
@@ -344,8 +362,14 @@ async fn blocked_candidates_never_send_verifier_http() {
         assert!(!sup.admit_review(&mut copy), "{case}");
         let code = if matches!(case, "stub" | "missing") {
             "invalid_report"
+        } else if case == "no_commit" {
+            assert_eq!(
+                crate::worktree::candidate_gate_head(&json!({})),
+                Err("invalid_worktree_binding")
+            );
+            "no_code_changes"
         } else {
-            "invalid_or_dirty_commit"
+            "dirty_worktree"
         };
         assert_eq!(
             copy["verificationV2"]["deterministic_gate"]["codes"][0], code,

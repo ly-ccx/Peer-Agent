@@ -1263,6 +1263,7 @@ export function BotListShell({
                     : <TaskWorkspaceView
                       key={`${opened.workspaceId}:${activeTaskSessionId}:${currentRun?.followUpEpoch ?? ''}`}
                       matterRun={currentRun}
+                      onRefreshMatter={() => void matterRead.reload()}
                       matterId={matterTarget?.matterId}
                       workspaceId={opened.workspaceId}
                       workspacePath={modelControls.path ?? ''}

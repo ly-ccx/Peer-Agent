@@ -28,6 +28,15 @@ pub(super) struct Anthropic {
     pub done: bool,
 }
 impl Anthropic {
+    pub(super) fn tool_bytes(&self) -> usize {
+        self.blocks
+            .values()
+            .map(|b| match b {
+                Block::Tool { args, .. } => args.len(),
+                _ => 0,
+            })
+            .sum()
+    }
     pub(super) fn has_tool_intent(&self) -> bool {
         self.blocks
             .values()

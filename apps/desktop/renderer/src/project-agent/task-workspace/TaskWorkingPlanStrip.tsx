@@ -91,7 +91,7 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
   let status: PlanStatus = 'pending';
   if (executionState === 'failed' || executionState === 'stopped' || executionState === 'blocked') {
     status = executionState;
-  } else if (current && executionState === 'running') {
+  } else if ((current || blocked > 0) && executionState === 'running') {
     status = 'in_progress';
   } else if (blocked > 0) {
     status = 'blocked';
@@ -106,8 +106,9 @@ export function TaskWorkingPlanStrip({ workingPlan, isZh, executionState }: {
     : { pending: 'Pending', in_progress: 'In progress', completed: 'Completed', blocked: 'Blocked', stopped: 'Stopped', failed: 'Failed', inactive: 'Inactive' };
   const planLabel = isZh ? '执行计划' : 'Working plan';
   const waiting = executionState === 'waiting_parent_agent' && !blocked && !workingPlan.steps.some(step => step.status === 'blocked');
-  const label = waiting ? createI18n(isZh ? 'zh-CN' : 'en-US').t('projectAgent.plan.waitingBot') : statuses[status];
-  const preview = waiting ? `${label} ·` : status === 'in_progress' ? current?.title : statuses[status];
+  const partial = executionState === 'running' && blocked > 0;
+  const label = partial ? (isZh ? `进行中（${blocked} 步受阻）` : `In progress (${blocked} blocked)`) : waiting ? createI18n(isZh ? 'zh-CN' : 'en-US').t('projectAgent.plan.waitingBot') : statuses[status];
+  const preview = partial ? `${planLabel} · ${label}` : waiting ? `${label} ·` : status === 'in_progress' ? current?.title : statuses[status];
   const progressLabel = isZh ? `已完成 ${completed} 项，共 ${total} 项` : `${completed} of ${total} steps completed`;
   const progressRatio = total > 0 ? Math.max(0, Math.min(1, completed / total)) : 0;
 

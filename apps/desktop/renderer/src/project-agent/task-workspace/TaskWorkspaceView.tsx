@@ -20,6 +20,7 @@ import { CoordinationDecision } from '../coordination/CoordinationDecision';
 import { createMatterOperationIds } from '../matter/matterState';
 import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
+import { Finalization, WorkerProgress } from '../matter/Finalization';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
 import { frozenTaskModel, type FrozenTaskModel } from './frozenTaskModel';
 import { taskFailure } from './taskFailureReason';
@@ -37,6 +38,7 @@ interface PendingTaskApproval {
 
 export interface TaskWorkspaceViewProps {
   readonly matterRun?: MatterRun;
+  readonly onRefreshMatter?: () => void;
   readonly matterId?: string;
   readonly workspaceId: string;
   readonly workspacePath: string;
@@ -212,6 +214,7 @@ export function TaskWorkspaceView(props: TaskWorkspaceViewProps) {
 
 function TaskWorkspace({
   matterRun,
+  onRefreshMatter,
   matterId,
   workspaceId,
   workspacePath,
@@ -613,6 +616,11 @@ function TaskWorkspace({
           )}
         </div>
 
+        {running && session.workerPhase ? <WorkerProgress value={session.workerPhase} zh={isZh} /> : null}
+        {matterId && matterRun ? <Finalization
+          key={JSON.stringify([matterId, matterRun.sessionId, matterRun.followUpEpoch, matterRun.resultRevision])}
+          workspaceId={workspaceId} matterId={matterId} run={matterRun} zh={isZh} refresh={onRefreshMatter}
+        /> : null}
         {/* Bottom Docked Task Touch Bar + Follow-up Composer */}
         <div className="bot-composer-shell">
           <div className="bot-composer-unit bot-task-composer-unit">

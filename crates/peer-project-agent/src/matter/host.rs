@@ -1327,6 +1327,16 @@ impl MatterService {
         now_ms: i64,
         reason: &str,
     ) -> Result<usize> {
+        self.record_turn_failure(scope, events, now_ms, reason, None)
+    }
+    pub(crate) fn record_turn_failure(
+        &self,
+        scope: &str,
+        events: &[Value],
+        now_ms: i64,
+        reason: &str,
+        turn: Option<&str>,
+    ) -> Result<usize> {
         let ids: Vec<i64> = events
             .iter()
             .filter_map(|event| event["matterOutboxId"].as_i64())
@@ -1336,7 +1346,7 @@ impl MatterService {
         }
         Ok(self
             .store
-            .record_wake_outbox_failure(scope, &ids, now_ms, reason)?)
+            .record_wake_outbox_failure(scope, &ids, now_ms, reason, turn)?)
     }
 
     pub(crate) fn reconcile_wake_receipts(
@@ -2126,8 +2136,16 @@ mod fair_delivery_tests {
                     matter,
                     "act-wake-1",
                     "wake_matter_thread",
-                    &json!({"sessionId":"sess-1","wakeKind":"session_ended"}),
+                    &json!({"sessionId":"sess-1","wakeKind":"session_ended","followUpEpoch":0,"resultRevision":"rev","status":"result_ready"}),
                 )?;
+                tx.link_run(matter, "sess-1", 0, &json!({
+                    "sessionId":"sess-1","role":"worker","executionMode":"write","state":"settled",
+                    "hostStatus":"verification_failed","followUpEpoch":0,"resultRevision":"rev",
+                    "briefRevision":tx.get(matter)?["briefRevision"],"updatedAt":at,
+                    "verificationV2":{"delivery_validity":"valid","deterministic_gate":{
+                        "state":"blocked","codes":["no_code_changes"]
+                    }}
+                }))?;
                 Ok(())
             })
             .unwrap();
@@ -2198,6 +2216,48 @@ mod fair_delivery_tests {
         assert_eq!(intent.payload["wakeRetry"]["attempts"], 3);
         assert_eq!(intent.payload["wakeRetry"]["exhausted"], true);
         assert_eq!(intent.payload["wakeRetry"]["status"], "exhausted");
+        let service = MatterService::new(home.path());
+        let detail = service.get(scope, matter, &Default::default()).unwrap();
+        let wake = &detail["runs"][0]["exhaustedWake"];
+        assert_eq!(wake["canRetry"], true, "{detail}");
+        let mut stale = wake.clone();
+        stale["followUpEpoch"] = json!(1);
+        assert!(
+            service
+                .retry_finalization(scope, matter, &stale)
+                .unwrap()
+                .replay
+        );
+        let claimed = std::thread::scope(|threads| {
+            let claim = || {
+                !service
+                    .retry_finalization(scope, matter, wake)
+                    .unwrap()
+                    .replay
+            };
+            let a = threads.spawn(claim);
+            let b = threads.spawn(claim);
+            usize::from(a.join().unwrap()) + usize::from(b.join().unwrap())
+        });
+        assert_eq!(claimed, 1);
+        let due = service.wake_events_at(scope, i64::MAX).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0]["payload"]["wakeRetry"]["manualRetryCount"], 1);
+        assert_eq!(
+            due[0]["payload"]["wakeRetry"]["history"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        service.settle_wakes(scope, &due).unwrap();
+        assert!(
+            service
+                .retry_finalization(scope, matter, wake)
+                .unwrap()
+                .replay
+        );
+        assert!(service.wake_events_at(scope, i64::MAX).unwrap().is_empty());
     }
 
     #[test]

@@ -86,6 +86,15 @@ fn run_plan_snapshot(home: &Path, scope: &str, run: &Value) -> Option<Value> {
 }
 
 fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
+    if run["git"]["clean"] == true
+        && run["git"]["filesChanged"] == 0
+        && run["git"]["baseSha"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+        && run["git"]["baseSha"] == run["git"]["headSha"]
+    {
+        replace_legacy_code(run);
+    }
     if run["failureCode"] == "matter_delivery_persist_failed"
         && run["deliveryReasonCode"].is_null()
         && let Some(plan) = run_plan_snapshot(home, scope, run)
@@ -128,6 +137,7 @@ fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
             .unwrap_or_default()
             == run["followUpEpoch"].as_u64().unwrap_or_default()
     {
+        normalize_legacy_gate(run, &plan);
         if execution::plan_verification_failed(&plan) {
             run["hostStatus"] = json!("verification_failed");
         }
@@ -518,6 +528,11 @@ impl MatterService {
             };
             for run in &mut runs {
                 project_run_host_status(&self.home, scope, run);
+            }
+            if offset == 0
+                && let Some(run) = runs.first_mut()
+            {
+                self.project_finalization(read, &doc, run)?;
             }
             if !activity::protected_history(&doc) {
                 for item in &mut activities {
@@ -1168,4 +1183,42 @@ impl MatterService {
             }),
         })
     }
+}
+
+fn normalize_legacy_gate(run: &mut Value, plan: &Value) {
+    let git = &plan["matterResultGit"];
+    let base = git
+        .get("baseSha")
+        .unwrap_or(&plan["deliveryBinding"]["baselineCommit"]);
+    if git["clean"] == true
+        && base.as_str().is_some_and(|s| !s.is_empty())
+        && git["commit"] == *base
+        && plan["delegationOrigin"]["diffSummary"]["filesChanged"] == 0
+    {
+        replace_legacy_code(run);
+    }
+}
+fn replace_legacy_code(run: &mut Value) {
+    if let Some(codes) = run
+        .get_mut("verificationV2")
+        .and_then(|v| v.pointer_mut("/deterministic_gate/codes"))
+        .and_then(Value::as_array_mut)
+    {
+        for code in codes {
+            if *code == "invalid_or_dirty_commit" {
+                *code = json!("no_code_changes")
+            }
+        }
+    }
+}
+
+#[test]
+fn clean_legacy_gate_remains_blocked() {
+    let mut run = json!({"verificationV2":{"deterministic_gate":{"state":"blocked","codes":["invalid_or_dirty_commit"]}}});
+    let plan = json!({"matterResultGit":{"clean":true,"commit":"abc"},"deliveryBinding":{"baselineCommit":"abc"},"delegationOrigin":{"diffSummary":{"filesChanged":0}}});
+    normalize_legacy_gate(&mut run, &plan);
+    assert_eq!(
+        run["verificationV2"]["deterministic_gate"],
+        json!({"state":"blocked","codes":["no_code_changes"]})
+    );
 }

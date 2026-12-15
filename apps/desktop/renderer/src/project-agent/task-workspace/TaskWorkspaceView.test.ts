@@ -67,6 +67,11 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   '../matter/matterState': { createMatterOperationIds: () => ({}) },
   './TaskBranchLineage': lineage,
   './TaskWorkingPlanStrip': { TaskWorkingPlanStrip },
+  '../matter/Finalization': loadComponent('../matter/Finalization.tsx', {
+    react, 'react/jsx-runtime': jsx, '../../clientApi': { clientApi: {} },
+    '@peer-agent/protocol': await import('@peer-agent/protocol'),
+    './collaboration': {}, '../styles/finalization.css': {},
+  }),
   './frozenTaskModel': { frozenTaskModel },
   './taskFailureReason': await import('./taskFailureReason.ts'),
   '../styles/bot-task-workspace.css': {}, '../styles/bot-touchbar.css': {},
@@ -92,10 +97,11 @@ function render(epoch = 1, worker?: Record<string, string>, locale = 'en-US', de
     matterRun?: Record<string, unknown>;
     matterId?: string;
     workspacePath?: string;
+    workerPhase?: object;
   }) {
   const session = readDrawerSession({
     sessionId: 'task', conversationId: 'worker', followUpEpoch: epoch,
-    status: extra?.status ?? (failure ? 'failed' : 'running'), workingPlan: plan, deliveryBinding,
+    status: extra?.status ?? (failure ? 'failed' : 'running'), workingPlan: plan, deliveryBinding, workerPhase: extra?.workerPhase,
     ...(extra?.followUp ? { followUp: extra.followUp } : {}),
     ...(extra?.coordinationDecision ? { coordinationDecision: extra.coordinationDecision } : {}),
     origin: { modelSelection: { worker } }, report: { taskBrief: extra?.taskBrief ?? 'Verify the release', failure },
@@ -480,4 +486,40 @@ test('only live activity on the matching Matter thread marks its parent active',
   assert.equal(active, null);
   cleanup();
   assert.ok(unsubscribed);
+});
+
+test('worker progress expires with the running session and partial blockers remain local', () => {
+  const workerPhase = { phase: 'streaming', chars: 1840, elapsedMs: 24000 };
+  assert.match(render(1, undefined, 'zh-CN', undefined, undefined, { workerPhase }), /正在生成回复与报告….*1,840 字 · 24s/s);
+  assert.doesNotMatch(render(1, undefined, 'zh-CN', undefined, undefined, { workerPhase, status: 'completed' }), /worker-progress/);
+  const strip = renderToStaticMarkup(createElement(TaskWorkingPlanStrip, {
+    workingPlan: { ...plan, total: 4, completed: 3, blocked: 1, steps: [{ title: 'Check', status: 'blocked' }] },
+    isZh: true, executionState: 'running',
+  }));
+  assert.match(strip, /执行计划 · 进行中（1 步受阻）/);
+  assert.match(strip, /3\/4/);
+});
+
+test('saved report and exhausted finalization are visible before a bot reply', () => {
+  const markup = render(1, undefined, 'zh-CN', undefined, undefined, {
+    status: 'completed', matterId: 'm', matterRun: {
+      reportPath: 'runs/task/report.md', hostStatus: 'verification_failed',
+      verificationV2: { deterministic_gate: { state: 'blocked', codes: ['no_code_changes'] } },
+      exhaustedWake: { canRetry: true, attempts: 3, lastErrorCode: 'model_timeout' },
+    },
+  });
+  assert.match(markup, /未产生代码提交.*验收唤醒异常.*重试收尾.*完整报告/s);
+  assert.doesNotMatch(markup, /no_code_changes|model_timeout|verification_failed/);
+});
+
+test('tool-only streaming shows elapsed time and a normal delivered report has no recovery bar', () => {
+  const tool = render(1, undefined, 'zh-CN', undefined, undefined, {
+    workerPhase: { phase: 'streaming', chars: 0, elapsedMs: 24800 },
+  });
+  assert.match(tool, /已耗时 24s/);
+  assert.doesNotMatch(tool, /已接收 0 字/);
+  const delivered = render(1, undefined, 'zh-CN', undefined, undefined, {
+    status: 'completed', matterId: 'm', matterRun: { reportPath: 'runs/task/report.md', hostStatus: 'accepted' },
+  });
+  assert.doesNotMatch(delivered, /matter-finalization/);
 });

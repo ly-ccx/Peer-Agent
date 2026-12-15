@@ -193,7 +193,13 @@ export interface WorkSessionConversationMeta extends SessionQueueFacts {
   readonly obligationDisposition?: 'indexed' | 'suspended' | 'current';
 }
 
+export type WorkerPhase =
+  | { phase: 'waiting_headers' | 'executing_tool' | 'settling' }
+  | { phase: 'retrying_backoff'; attempt: number; delayMs: number; timeout: boolean }
+  | { phase: 'streaming'; chars: number; elapsedMs: number };
+
 export interface WorkSession extends SessionQueueFacts {
+  readonly workerPhase?: WorkerPhase;
   readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
   readonly executionOwnership?: ExecutionOwnership;

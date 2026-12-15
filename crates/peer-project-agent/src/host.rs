@@ -2573,16 +2573,17 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let timed_trial = self.begin_timed_failure_trial(&hold_key);
-        let wake_selection = match self
-            .resolve_conversation_runtime_selection(workspace_id, matter_id)
-        {
-            Ok(selection) => selection,
-            Err(err) => {
-                let _ = matter_service.record_wake_failure(workspace_id, &events, now_ms, err.code);
-                self.pump_matter(workspace_id, &parent_id);
-                return Err(err);
-            }
-        };
+        let wake_selection =
+            match self.resolve_conversation_runtime_selection(workspace_id, matter_id) {
+                Ok(selection) => selection,
+                Err(err) => {
+                    matter_service
+                        .record_wake_failure(workspace_id, &events, now_ms, err.code)
+                        .map_err(|error| error.project_error())?;
+                    self.pump_matter(workspace_id, &parent_id);
+                    return Err(err);
+                }
+            };
         let candidate_review = matter_service
             .begin_candidate_review(&self.supervisor, workspace_id, &mut events)
             .map_err(|err| err.project_error())?;
@@ -2625,12 +2626,14 @@ impl NativeProjectHost {
             Ok(outcome) => outcome,
             Err(error) => {
                 if !wake_cancel.is_cancelled() {
-                    let _ = matter_service.record_wake_failure(
-                        workspace_id,
-                        &events,
-                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                        error.code,
-                    );
+                    matter_service
+                        .record_wake_failure(
+                            workspace_id,
+                            &events,
+                            parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                            error.code,
+                        )
+                        .map_err(|error| error.project_error())?;
                     self.pump_matter(workspace_id, &parent_id);
                 }
                 return Err(error);
@@ -2727,12 +2730,15 @@ impl NativeProjectHost {
                 TurnEndKind::CircuitOpen => "circuit_open",
                 _ => "wake_not_observed",
             };
-            let _ = matter_service.record_wake_failure(
-                workspace_id,
-                events,
-                parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                reason,
-            );
+            matter_service
+                .record_turn_failure(
+                    workspace_id,
+                    events,
+                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                    reason,
+                    Some(&outcome.turn_id),
+                )
+                .map_err(|error| error.project_error())?;
         }
         self.pump_matter(workspace_id, parent_id);
         if should_settle && let TurnEndKind::ReplyCommitted { message_id } = &outcome.end {
@@ -3109,30 +3115,31 @@ impl NativeProjectHost {
             return Ok(None);
         }
         let timed_trial = self.begin_timed_failure_trial(&hold_key);
-        let wake_selection = match self
-            .resolve_conversation_runtime_selection(workspace_id, conv_id)
-        {
-            Ok(selection) => selection,
-            Err(err) => {
-                self.supervisor.settle_coordination_wakes(
-                    workspace_id,
-                    conv_id,
-                    &events,
-                    false,
-                    false,
-                )?;
-                if self.holds_lease_generation(workspace_id, &epoch) {
-                    self.supervisor.retry_coordination_wakes(
+        let wake_selection =
+            match self.resolve_conversation_runtime_selection(workspace_id, conv_id) {
+                Ok(selection) => selection,
+                Err(err) => {
+                    self.supervisor.settle_coordination_wakes(
                         workspace_id,
                         conv_id,
                         &events,
-                        Some(err.code),
+                        false,
+                        false,
                     )?;
+                    if self.holds_lease_generation(workspace_id, &epoch) {
+                        self.supervisor.retry_coordination_wakes(
+                            workspace_id,
+                            conv_id,
+                            &events,
+                            Some(err.code),
+                        )?;
+                    }
+                    matter_service
+                        .record_wake_failure(workspace_id, &events, now_ms, err.code)
+                        .map_err(|error| error.project_error())?;
+                    return Err(err);
                 }
-                let _ = matter_service.record_wake_failure(workspace_id, &events, now_ms, err.code);
-                return Err(err);
-            }
-        };
+            };
         let candidate_review = matter_service
             .begin_candidate_review(&self.supervisor, workspace_id, &mut events)
             .map_err(|err| err.project_error())?;
@@ -3187,12 +3194,14 @@ impl NativeProjectHost {
                         &events,
                         Some(error.code),
                     )?;
-                    let _ = matter_service.record_wake_failure(
-                        workspace_id,
-                        &events,
-                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                        error.code,
-                    );
+                    matter_service
+                        .record_wake_failure(
+                            workspace_id,
+                            &events,
+                            parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                            error.code,
+                        )
+                        .map_err(|error| error.project_error())?;
                 }
                 return Err(error);
             }
@@ -5562,6 +5571,21 @@ impl NativeProjectHost {
         Ok(projected)
     }
 
+    /// Release only the target Matter thread after the durable claim succeeds.
+    pub fn retry_finalization(
+        &self,
+        scope: &str,
+        id: &str,
+        request: &Value,
+    ) -> Result<peer_store::matter::MatterCommit, crate::matter::MatterError> {
+        let commit = MatterService::new(&self.data_home).retry_finalization(scope, id, request)?;
+        if !commit.replay {
+            self.runner
+                .reset_circuit_breaker_for_thread(scope, Some(id));
+            self.clear_failure_hold(&format!("{scope}/matter/{id}"));
+        }
+        Ok(commit)
+    }
     /// Retry a stopped/failed Bot turn by clearing its circuit breaker and
     /// requeuing its inputs or marking its existing durable wake batch.
     pub fn retry_turn(&self, workspace_id: &str, turn_id: &str) -> Result<Value, ProjectError> {
@@ -5575,6 +5599,15 @@ impl NativeProjectHost {
             return Err(ProjectError::code("INVALID_INPUT"));
         }
         self.require_held_or_acquire_lease(workspace_id)?;
+        if let Some((id, wake)) = MatterService::new(&self.data_home)
+            .failed_card(workspace_id, trimmed)
+            .map_err(|e| e.project_error())?
+        {
+            return self
+                .retry_finalization(workspace_id, &id, &wake)
+                .map(|c| c.receipt)
+                .map_err(|e| e.project_error());
+        }
         if let Some(conv_id) = profile.agent_conversation_id.as_deref()
             && self
                 .inbox

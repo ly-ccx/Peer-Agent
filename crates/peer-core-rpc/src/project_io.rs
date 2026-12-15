@@ -322,6 +322,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         "project.matter.close" => (Write, |ctx, params| {
             project_matter::handle(ctx, "close", params)
         }),
+        "project.matter.retry_finalization" => (Write, |ctx, params| {
+            project_matter::handle(ctx, "retry_finalization", params)
+        }),
         "project.matter.force_close" => (Write, |ctx, params| {
             project_matter::handle(ctx, "force_close", params)
         }),

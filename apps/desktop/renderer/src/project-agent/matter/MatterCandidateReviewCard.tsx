@@ -26,7 +26,7 @@ export function MatterCandidateReviewCard({ receipt, i18n, onOpen }: {
       </button> : null}
     </header>
     {facts.length ? <p className="matter-candidate-receipt-facts">{facts.join(' · ')}</p> : null}
-    {receipt.leadSummary || receipt.reasonCode ? <p className="matter-candidate-receipt-excerpt">{receipt.leadSummary || receipt.reasonCode}</p> : null}
+    {receipt.leadSummary || receipt.reasonCode ? <p className="matter-candidate-receipt-excerpt">{receipt.leadSummary || i18n.t('projectAgent.matterReview.failed')}</p> : null}
     {receipt.decisionOptions?.length ? <p className="matter-candidate-receipt-facts">{receipt.decisionOptions.join(' · ')}</p> : null}
     {receipt.mainTreeDirty ? <p className="matter-candidate-receipt-facts">{i18n.t('projectAgent.matterReview.dirtyAtDispatch')}</p> : null}
     {disposition !== 'review_failed' ? <p className="matter-candidate-receipt-hint">{i18n.t('projectAgent.matterReview.receiptHint')}</p> : null}

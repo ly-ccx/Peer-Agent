@@ -2621,3 +2621,272 @@ async fn same_matter_preemption_avoids_hot_spin_and_wakes_workspace_on_early_ret
     stop_server.cancel();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn worker_abort_preserves_checkout_and_fences_replacement() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let tree = tempfile::tempdir().unwrap();
+    let sentinel = tree.path().join("pending");
+    std::fs::write(&sentinel, "unknown effects").unwrap();
+    let loader: ModelLoader =
+        Arc::new(|_, _, _, _, _| Box::pin(async { panic!("injected isolated worker panic") }));
+    let engine = start_engine(home.path(), Some(loader));
+    let rt = &engine.project_host;
+    let (entry, p) = rt
+        .host
+        .bind_workspace(project.path(), Some("Abort Bot"))
+        .unwrap();
+    let ws = &entry.workspace_id;
+    rt.host.ensure_lease(ws).unwrap();
+    let sup = rt.host.supervisor();
+    let mut plan = json!({
+        "planId":"plan-crash","title":"Worker","status":"running",
+        "createdAt":"2026-12-10T03:00:00.000Z","updatedAt":"2026-12-10T03:00:00.000Z",
+        "tasks":[],"runner":{"status":"running"},"deliveryBinding":{"worktreePath":tree.path()},
+        "delegationOrigin":{
+            "workspaceId":ws,"sessionId":"crash","parentConversationId":p.agent_conversation_id,
+            "phase":"running","followUpEpoch":0,"executionGeneration":"one",
+            "modelSelection":{"worker":{
+                "modelProviderId":"worker-entry","providerId":"worker-channel",
+                "family":"openai","modelId":"test-model","reasoningEffort":"high"
+            }}
+        }
+    });
+    sup.save_plan_json(&plan).unwrap();
+    rt.spawn_worker_session(ws, "crash");
+    timeout(DEADLINE, async {
+        while rt.active_workers.lock().unwrap().contains_key("crash") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let failed = sup.read_plan("plan-crash").unwrap();
+    assert_eq!(
+        failed["failure"]["code"], "worker_runtime_aborted",
+        "{failed}"
+    );
+    assert_eq!(failed["runner"]["status"], "failed");
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(sentinel).unwrap(),
+        "unknown effects"
+    );
+    let old = plan.clone();
+    plan["delegationOrigin"]["executionGeneration"] = json!("two");
+    sup.save_plan_json(&plan).unwrap();
+    assert!(
+        sup.fail_worker_episode(
+            &old,
+            &peer_project_agent::ProjectError::code("worker_runtime_aborted"),
+            true
+        )
+        .is_err()
+    );
+    assert_eq!(sup.read_plan("plan-crash").unwrap()["status"], "running");
+}
+
+#[tokio::test]
+async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
+    use peer_project_agent::matter::MatterService;
+    use peer_store::matter::{MatterArtifactRecord, MatterStore, MatterStoreResult};
+    use sha2::{Digest, Sha256};
+    for (status, reason) in [
+        ("verification_failed", "model_timeout"),
+        ("result_ready", "model_transport_failed"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let engine = start_engine(home.path(), Some(mock_loopback_loader(endpoint)));
+        let rt = &engine.project_host;
+        let (entry, profile) = rt
+            .host
+            .bind_workspace(project.path(), Some("Review Bot"))
+            .unwrap();
+        let ws = &entry.workspace_id;
+        rt.host.ensure_lease(ws).unwrap();
+        rt.set_recovery_ready(ws);
+        let id = seed_awaiting_review_matter(
+            home.path(),
+            ws,
+            "create-retry",
+            "Review",
+            "sess-retry",
+            "act-retry",
+        );
+        let service = MatterService::new(home.path());
+        let store = MatterStore::new(home.path());
+        let files = peer_store::MatterFiles::new(home.path());
+        let saved = files
+            .write_run_report(&id, "sess-retry", 1, "# Investigation\nReport")
+            .unwrap();
+        let checkout = project.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let sentinel = checkout.join("baseline");
+        std::fs::write(&sentinel, b"unchanged").unwrap();
+        let outbox = store
+            .write(ws, |tx| -> MatterStoreResult<i64> {
+                let mut run = tx.run(&id, "sess-retry", 0)?;
+                run["hostStatus"] = json!(status);
+                run["deliveryBinding"] = json!({"worktreePath":checkout});
+                if status == "verification_failed" {
+                    run["verificationV2"] = json!({
+                        "delivery_validity":"valid",
+                        "deterministic_gate":{"state":"blocked","codes":["no_code_changes"]}
+                    });
+                }
+                tx.link_run(&id, "sess-retry", 0, &run)?;
+                tx.register_matter_artifact(MatterArtifactRecord {
+                    matter_id: id.clone(),
+                    run_id: "sess-retry".into(),
+                    kind: "report".into(),
+                    version: 1,
+                    relative_path: saved.relative_path.clone(),
+                    sha256: saved.sha256.clone(),
+                    bytes: saved.bytes as i64,
+                    created_at: "2026-12-13T11:00:00.000Z".into(),
+                })?;
+                tx.terminal_wake_id(&id, "act-retry")
+            })
+            .unwrap();
+        for ms in [0, 15000, 75000] {
+            store
+                .record_wake_outbox_failure(ws, &[outbox], ms, reason, Some("turn-retry"))
+                .unwrap();
+        }
+        let detail = service.get(ws, &id, &Default::default()).unwrap();
+        let run = &detail["runs"][0];
+        assert_eq!(run["reportPath"], saved.relative_path);
+        let wake = &run["exhaustedWake"];
+        assert_eq!(wake["lastErrorCode"], reason, "{detail}");
+        let mut request = wake.clone();
+        request["workspaceId"] = json!(ws);
+        request["matterId"] = json!(id);
+        request["operationId"] = json!("manual-retry");
+        let (method, params) = if status == "verification_failed" {
+            ("project.matter.retry_finalization", request)
+        } else {
+            let at = "2026-12-13T11:00:00.000Z";
+            rt.host
+                .conversations()
+                .create_project_conversation(
+                    &peer_store::NewProjectConversation {
+                        id: Some(&id),
+                        title: "Matter thread",
+                        workspace_id: ws,
+                        workspace_path: None,
+                        role: "matter_thread",
+                        parent_conversation_id: profile.agent_conversation_id.as_deref(),
+                        mode: "project_agent",
+                        created_at: at,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            rt.host.conversations().append_message_idempotent(&id,&json!({
+                "id":"turn-card","role":"assistant","kind":"system_card","turnId":"turn-retry",
+                "turnKind":"wake","card":"agent_unavailable","actions":["retry"],
+                "content":reason,"createdAt":at
+            }),at,None).unwrap();
+            (
+                "project.bot.retry",
+                json!({"workspaceId":ws,"turnId":"turn-retry"}),
+            )
+        };
+        // No heartbeat or manual dispatch. Both wire routes must notify and pump.
+        let (client, server) = tokio::io::duplex(16384);
+        let (read, write) = tokio::io::split(server);
+        let connection = tokio::spawn(serve_connection(engine.clone(), read, write));
+        let mut client = BufReader::new(client);
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"core.initialize",
+            "params":{"protocolVersion":PROTOCOL_VERSION,"client":{"name":"test","version":"1.0.0"}}});
+        client
+            .write_all(format!("{init}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        timeout(DEADLINE, client.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["result"]["protocolVersion"],
+            PROTOCOL_VERSION
+        );
+        let rpc = json!({"jsonrpc":"2.0","id":2,"method":method,"params":params});
+        client
+            .write_all(format!("{rpc}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = client.lines();
+        timeout(Duration::from_secs(8), async {
+            let (mut claimed, mut bot, mut matter) = (false, false, false);
+            while !(claimed && bot && matter) {
+                let msg: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                if msg["id"] == 2 {
+                    assert_eq!(msg["result"]["claimed"], true, "{msg}");
+                    claimed = true;
+                }
+                bot |= msg["method"] == "project.bot.changed"
+                    && msg["params"]["workspaceIds"] == json!([ws]);
+                matter |=
+                    msg["method"] == "project.matter.changed" && msg["params"]["matterId"] == id;
+            }
+        })
+        .await
+        .expect("claim must publish workspace and matter changes immediately");
+        assert!(rt.host.retry_finalization(ws, &id, wake).unwrap().replay);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _body = read_http_request_body(&mut stream).await;
+            write_sse_reply(&mut stream, "Final review complete.").await;
+        });
+
+        timeout(Duration::from_secs(12), server)
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(12), async {
+            while rt.host.is_candidate_review_active(ws, &id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        connection.abort();
+        let rows = rt
+            .host
+            .conversations()
+            .read_committed(&id, None, 1024 * 1024)
+            .unwrap()
+            .history
+            .messages;
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row["kind"] == "agent_reply")
+                .count(),
+            1,
+            "{rows:?}"
+        );
+        assert_eq!(rt.dispatch_candidate_reviews(ws), 0);
+        assert!(rt.host.retry_finalization(ws, &id, wake).unwrap().replay);
+        let report = files
+            .read_artifact_slice(&id, &saved.relative_path, 0, saved.bytes)
+            .unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(report.bytes)), saved.sha256);
+        assert_eq!(std::fs::read_dir(checkout).unwrap().count(), 1);
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"unchanged");
+        assert_eq!(
+            service.get(ws, &id, &Default::default()).unwrap()["runs"][0]["hostStatus"],
+            status
+        );
+    }
+}

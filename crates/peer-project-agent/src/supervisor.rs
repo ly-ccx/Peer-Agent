@@ -2513,7 +2513,8 @@ impl SessionSupervisor {
         let token = format!("{status}:e{epoch}:{revision}");
         let mut payload = json!({
             "planId": plan["planId"], "status": status, "followUpEpoch": epoch,
-            "initiatedBy": initiated_by, "sameCauseCount": 0, "stopAutoRetry": false,
+            "initiatedBy": initiated_by, "sameCauseCount": 0,
+            "stopAutoRetry": origin["runtimeOutcome"] == "unknown",
         });
         if matches!(status, "failed" | "interrupted")
             && let Some(mut facts) = crate::watchdog::watch_facts_from_plan(plan)
@@ -2541,7 +2542,8 @@ impl SessionSupervisor {
                 }
             }
             payload["sameCauseCount"] = json!(same.count);
-            payload["stopAutoRetry"] = json!(same.stop_auto_retry);
+            payload["stopAutoRetry"] =
+                json!(same.stop_auto_retry || code == "worker_runtime_aborted");
             let mut log = facts.failure_log;
             log.push(json!({
                 "taskId": same.task_key, "cause": same.cause, "causeClass": same.cause_class,
@@ -3360,6 +3362,9 @@ impl SessionSupervisor {
         plan["status"] = json!("failed");
         plan["updatedAt"] = json!(at);
         plan["delegationOrigin"]["phase"] = json!("failed");
+        if failure.code == "worker_runtime_aborted" {
+            plan["delegationOrigin"]["runtimeOutcome"] = json!("unknown");
+        }
         plan["delegationOrigin"]["error"] = json!(failure.code);
         plan["delegationOrigin"]["errorDetail"] = json!(failure.detail);
         plan["failure"] = json!({
@@ -3405,7 +3410,8 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("WORKTREE_FENCED"));
         }
-        if current["followUpEpoch"] != expected["followUpEpoch"]
+        if current["sessionId"] != expected["sessionId"]
+            || current["followUpEpoch"] != expected["followUpEpoch"]
             || current["executionGeneration"] != expected["executionGeneration"]
         {
             return Err(ProjectError::code("session_state_changed"));
@@ -4624,6 +4630,7 @@ impl SessionSupervisor {
                     }
                 }
             } else {
+                peer_runtime::model::notify_phase(peer_runtime::model::RequestPhase::Settling);
                 crate::matter::record_worker_delivery(
                     &self.data_home,
                     &mut updated,

@@ -286,6 +286,7 @@ mod tests {
                         "wake_matter_thread",
                         &json!({
                             "sessionId": session,
+                            "wakeKind":"session_ended",
                             "status": "result_ready",
                             "followUpEpoch": 0,
                             "resultRevision": at,
@@ -381,6 +382,73 @@ mod tests {
                 .read_execution_history(conversation_id)
                 .map(|s| s.history.messages)
                 .unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn finalization_cards_and_stale_requests_respect_the_original_result() {
+        let f = Fixture::new();
+        let at = "2026-12-13T11:00:00.000Z";
+        for case in ["card", "cancelled", "superseded", "late", "accepted"] {
+            let (id, _, events) = f.seed_candidate(case, case, at);
+            for ms in [0, 15000, 75000] {
+                f.service
+                    .record_turn_failure(&f.scope, &events, ms, "model_timeout", Some(case))
+                    .unwrap();
+            }
+            let detail = f.service.get(&f.scope, &id, &Default::default()).unwrap();
+            let wake = &detail["runs"][0]["exhaustedWake"];
+            assert_eq!(wake["canRetry"], true, "{detail}");
+            match case {
+                "card" => {
+                    f.host.conversations().append_message_idempotent(&id,&json!({
+                        "id":"turn-card","role":"assistant","kind":"system_card","turnId":case,
+                        "turnKind":"wake","card":"agent_unavailable","actions":["retry"],
+                        "content":"model_timeout","createdAt":at
+                    }),at,None).unwrap();
+                    assert_eq!(f.host.retry_turn(&f.scope, case).unwrap()["claimed"], true);
+                }
+                "late" => {
+                    f.host.conversations().append_message_idempotent(&id,&json!({
+                        "id":"reply-late","role":"assistant","kind":"agent_reply","content":"done",
+                        "meta":{"matterWakeEventIds":[events[0]["eventId"]]},"createdAt":at
+                    }),at,None).unwrap();
+                }
+                "cancelled" => {
+                    f.service
+                        .cancel(
+                            &f.scope,
+                            "cancel-op",
+                            &id,
+                            current_versions(&detail["matter"]),
+                            "stop",
+                        )
+                        .unwrap();
+                }
+                _ => f
+                    .service
+                    .store
+                    .write(&f.scope, |tx| -> Result<()> {
+                        let mut run = tx.run(&id, case, 0)?;
+                        if case == "accepted" {
+                            run["acceptance"] = json!({"acceptedAt":at});
+                            tx.link_run(&id, case, 0, &run)?;
+                        } else {
+                            run["followUpEpoch"] = json!(1);
+                            run["resultRevision"] = json!("new-version");
+                            tx.link_run(&id, case, 1, &run)?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap(),
+            }
+            assert!(
+                f.service
+                    .retry_finalization(&f.scope, &id, wake)
+                    .unwrap()
+                    .replay,
+                "{case}"
+            );
         }
     }
 

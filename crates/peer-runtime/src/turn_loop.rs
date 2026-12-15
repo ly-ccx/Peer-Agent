@@ -210,6 +210,7 @@ pub(crate) async fn run(
                 input_rejection: None,
             });
         }
+        crate::model::notify_phase(crate::model::RequestPhase::ExecutingTool);
         let mut ids = Vec::with_capacity(turn.calls.len());
         let mut observations = Vec::new();
         input_rejection = None;

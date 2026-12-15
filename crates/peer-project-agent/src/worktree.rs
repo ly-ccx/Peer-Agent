@@ -620,102 +620,124 @@ fn checkout_fingerprint<'a>(
 
 /// Capture L1 identity without rendering the binary patch. The independent
 /// review and merge paths still require the full registered checkout snapshot.
-pub(crate) fn candidate_gate_head(binding: &Value) -> Option<String> {
-    let tree = Path::new(binding["worktreePath"].as_str()?);
-    let root = Path::new(binding["targetWorkspacePath"].as_str()?);
-    let common = Path::new(binding["repoCommonDir"].as_str()?);
-    let base = binding["baselineCommit"].as_str()?;
-    if !valid_oid(base)
-        || root.canonicalize().ok()?.as_path() != root
-        || tree == root
-        || tree.canonicalize().ok()?.as_path() != tree
-        || binding["executionRoot"] != binding["worktreePath"]
-        || binding["repoRoot"] != binding["targetWorkspacePath"]
-        || git2::Repository::open(root)
-            .ok()?
-            .commondir()
-            .canonicalize()
-            .ok()?
-            != common
-    {
-        return None;
-    }
-    let status = local_checkout_git(
-        tree,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--no-renames",
-            "--branch",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-    )
-    .ok()?;
-    let mut lines = status.split_terminator('\0');
-    let head = lines.next()?.strip_prefix("# branch.oid ")?;
-    if !valid_oid(head)
-        || lines.next()?.strip_prefix("# branch.head ")? != binding["branch"].as_str()?
-        || lines.clone().any(|line| line.starts_with("u "))
-    {
-        return None;
-    }
-    // Keep both git subprocesses for filter discovery and porcelain status.
-    // Read the immutable objects in-process, with no checkout or network fetch.
-    let repo = git2::Repository::open(tree).ok()?;
-    let oid = git2::Oid::from_str(head).ok()?;
-    let ancestor = git2::Oid::from_str(base).ok()?;
-    if repo.workdir()?.canonicalize().ok()? != tree
-        || repo.commondir().canonicalize().ok()? != common
-        || repo.path().canonicalize().ok()?.parent()? != common.join("worktrees")
-        || repo.head().ok()?.target()? != oid
-        || repo.head_detached().ok()?
-        || repo.state() != git2::RepositoryState::Clean
-        || [
-            "MERGE_HEAD",
-            "REBASE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-        ]
-        .iter()
-        .any(|name| repo.path().join(name).try_exists().unwrap_or(true))
-    {
-        return None;
-    }
-    let dirty = lines.clone().any(|line| !line.starts_with("# "));
-    if oid == ancestor {
-        // A staged change can be undone in the checkout, leaving only an
-        // index delta. Require a real change relative to HEAD in that case.
-        if !dirty
-            || (!lines.clone().any(|line| line.starts_with("? "))
-                && local_checkout_git(
-                    tree,
-                    &[
-                        "diff",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--name-only",
-                        "-z",
-                        "HEAD",
-                        "--",
-                    ],
-                )
+pub(crate) fn candidate_gate_head(binding: &Value) -> Result<String, &'static str> {
+    use peer_protocol::verification::worktree_gate::*;
+    let invalid = INVALID_BINDING;
+    let (tree, repo, oid, ancestor, status) = (|| {
+        let tree = Path::new(binding["worktreePath"].as_str()?);
+        let root = Path::new(binding["targetWorkspacePath"].as_str()?);
+        let common = Path::new(binding["repoCommonDir"].as_str()?);
+        let base = binding["baselineCommit"].as_str()?;
+        if !valid_oid(base)
+            || root.canonicalize().ok()?.as_path() != root
+            || tree == root
+            || tree.canonicalize().ok()?.as_path() != tree
+            || binding["executionRoot"] != binding["worktreePath"]
+            || binding["repoRoot"] != binding["targetWorkspacePath"]
+            || git2::Repository::open(root)
                 .ok()?
-                .is_empty())
+                .commondir()
+                .canonicalize()
+                .ok()?
+                != common
         {
             return None;
         }
-        return checkout_fingerprint(tree, &status, lines);
-    }
-    if dirty
-        || !repo.graph_descendant_of(oid, ancestor).ok()?
-        || repo.find_commit(oid).ok()?.tree_id() == repo.find_commit(ancestor).ok()?.tree_id()
+        let status = local_checkout_git(
+            tree,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--no-renames",
+                "--branch",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )
+        .ok()?;
+        let mut lines = status.split_terminator('\0');
+        let head = lines.next()?.strip_prefix("# branch.oid ")?;
+        if !valid_oid(head)
+            || lines.next()?.strip_prefix("# branch.head ")? != binding["branch"].as_str()?
+        {
+            return None;
+        }
+        // Keep both git subprocesses for filter discovery and porcelain status.
+        // Read the immutable objects in-process, with no checkout or network fetch.
+        let repo = git2::Repository::open(tree).ok()?;
+        let oid = git2::Oid::from_str(head).ok()?;
+        let ancestor = git2::Oid::from_str(base).ok()?;
+        if repo.workdir()?.canonicalize().ok()? != tree
+            || repo.commondir().canonicalize().ok()? != common
+            || repo.path().canonicalize().ok()?.parent()? != common.join("worktrees")
+            || repo.head().ok()?.target()? != oid
+            || repo.head_detached().ok()?
+            || repo.state() != git2::RepositoryState::Clean
+            || [
+                "MERGE_HEAD",
+                "REBASE_HEAD",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+            ]
+            .iter()
+            .any(|name| repo.path().join(name).try_exists().unwrap_or(true))
+        {
+            return None;
+        }
+        Some((tree, repo, oid, ancestor, status))
+    })()
+    .ok_or(invalid)?;
+    let failure = INVALID_COMMIT;
+    if oid != ancestor
+        && !repo
+            .graph_descendant_of(oid, ancestor)
+            .map_err(|_| invalid)?
     {
-        return None;
+        return Err(invalid);
     }
-    Some(head.into())
+    let lines = status
+        .split_terminator('\0')
+        .filter(|line| !line.starts_with("# "));
+    let dirty = lines.clone().next().is_some();
+    if lines.clone().any(|line| line.starts_with("u ")) {
+        return Err(DIRTY_WORKTREE);
+    }
+    if oid == ancestor {
+        if !dirty {
+            return Err(NO_CODE_CHANGES);
+        }
+        // A staged edit may have been undone in the checkout.
+        if !lines.clone().any(|line| line.starts_with("? "))
+            && local_checkout_git(
+                tree,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-only",
+                    "-z",
+                    "HEAD",
+                    "--",
+                ],
+            )
+            .map_err(|_| invalid)?
+            .is_empty()
+        {
+            return Err(DIRTY_WORKTREE);
+        }
+        return checkout_fingerprint(tree, &status, lines).ok_or(DIRTY_WORKTREE);
+    }
+    if dirty {
+        return Err(DIRTY_WORKTREE);
+    }
+    if repo.find_commit(oid).map_err(|_| failure)?.tree_id()
+        == repo.find_commit(ancestor).map_err(|_| failure)?.tree_id()
+    {
+        return Err(failure);
+    }
+    Ok(oid.to_string())
 }
 
 pub(crate) fn verify_binding(binding: &Value) -> bool {
