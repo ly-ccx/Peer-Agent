@@ -57,6 +57,8 @@ impl From<rusqlite::Error> for RuleError {
 
 type Result<T> = std::result::Result<T, RuleError>;
 
+pub const TASK_COMMIT_CAPABILITY: &str = "local.git.commit_task";
+
 pub fn persistent_capability(capability: &str) -> bool {
     matches!(
         capability,
@@ -301,6 +303,12 @@ pub fn observe_target(
                 eligible,
             )
         }
+        TASK_COMMIT_CAPABILITY => (
+            VaultScopeConstraint::RepoIdentity {
+                repository: repo(root, root).ok()?,
+            },
+            false,
+        ),
         "local.git.query" => {
             let read = read?;
             let normalized = repo(root, read).ok();
@@ -365,7 +373,8 @@ pub fn normalize_draft(
     {
         return Err(RuleError::NotPersistent);
     }
-    if !persistent_capability(&draft.capability)
+    if draft.capability != TASK_COMMIT_CAPABILITY
+        && !persistent_capability(&draft.capability)
         && BrowserCapability::from_id(&draft.capability).is_none()
     {
         return Err(RuleError::Scope);
@@ -405,7 +414,7 @@ pub fn normalize_draft(
         }
         VaultScopeConstraint::RepoIdentity { repository }
         | VaultScopeConstraint::StructuredCommand { repository, .. } => {
-            if draft.capability != "local.git.query" {
+            if draft.capability != "local.git.query" && draft.capability != TASK_COMMIT_CAPABILITY {
                 return Err(RuleError::Scope);
             }
             let root = owner_root.ok_or(RuleError::Scope)?;
@@ -422,7 +431,8 @@ pub fn normalize_draft(
                 argument_prefix,
                 ..
             } = &draft.scope_constraint
-                && (command != "git_query"
+                && (draft.capability != "local.git.query"
+                    || command != "git_query"
                     || !matches!(argument_prefix.as_slice(), [operation] if git_operation(operation)))
             {
                 return Err(RuleError::Scope);

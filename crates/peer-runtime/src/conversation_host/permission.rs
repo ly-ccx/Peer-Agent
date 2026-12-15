@@ -3,6 +3,7 @@ use super::goal_intake::GoalIntake;
 use super::*;
 use crate::{
     capability::{ProviderPermission, ShellRisk},
+    hook_policy::HookDecision,
     read_scope::{ReadScopeObservation, ResolvedReadScope},
 };
 use peer_protocol::vault::{VaultRuleDecision, VaultScopeConstraint};
@@ -120,10 +121,61 @@ fn workspace_revision_preauthorized(
         )
 }
 
-fn explicit_review_required(operation: &PermissionCall<'_>, workspace_revision: bool) -> bool {
-    operation.requires_process_approval
+const TASK_COMMIT_REASON: &str = "local_access_level_full_task_commit_unboxed";
+
+#[derive(Clone, Copy)]
+struct CommitContext {
+    managed_write: bool,
+    remote: bool,
+    reissue: bool,
+    background: bool,
+    explorer: bool,
+}
+
+fn task_commit_preauthorized(
+    level: LocalAccessLevel,
+    permission: ProviderPermission,
+    operation: &PermissionCall<'_>,
+    context: CommitContext,
+    hook: HookDecision,
+    vault: Option<VaultRuleDecision>,
+) -> bool {
+    level == LocalAccessLevel::FullLocal
+        && permission == ProviderPermission::FileWrite
+        && operation.capability == peer_store::vault_rules::TASK_COMMIT_CAPABILITY
+        && operation.requires_process_approval
+        && !operation.requires_once_approval
+        && !operation.requires_scoped_approval
+        && operation.destructive_review.is_none()
+        && context.managed_write
+        && !context.remote
+        && !context.reissue
+        && !context.background
+        && !context.explorer
+        && hook == HookDecision::Allow
+        && vault.is_none()
+}
+
+fn explicit_review_required(
+    operation: &PermissionCall<'_>,
+    workspace_revision: bool,
+    task_commit: bool,
+) -> bool {
+    (operation.requires_process_approval && !task_commit)
         || operation.requires_once_approval
         || (operation.requires_scoped_approval && !workspace_revision)
+}
+
+fn session_eligible(
+    operation: &PermissionCall<'_>,
+    force_approval: bool,
+    hook: HookDecision,
+    vault: Option<VaultRuleDecision>,
+) -> bool {
+    !operation.requires_process_approval
+        && !force_approval
+        && hook == HookDecision::Allow
+        && vault != Some(VaultRuleDecision::AskFirst)
 }
 
 fn admission_reason(
@@ -400,10 +452,9 @@ impl Host<'_> {
         permission: ProviderPermission,
         risk: Option<ShellRisk>,
         read_path: Option<(PathBuf, &'static str)>,
-        hook: (crate::hook_policy::HookDecision, Option<HostError>),
+        hook: (HookDecision, Option<HostError>),
         goal_intake: GoalIntake,
     ) -> Result<ToolGrant, HostError> {
-        use crate::hook_policy::HookDecision;
         let PermissionCall {
             call,
             capability,
@@ -542,7 +593,36 @@ impl Host<'_> {
             self.direct_reissue.is_some(),
         );
         let destructive = operation.destructive_review.is_some();
-        let force_approval = explicit_review_required(&operation, workspace_revision)
+        let task_commit = task_commit_preauthorized(
+            level,
+            permission,
+            &operation,
+            CommitContext {
+                managed_write: self.managed_worker()
+                    && self
+                        .delegated_contract
+                        .as_ref()
+                        .is_some_and(|contract| !contract.read_only)
+                    && self
+                        .providers
+                        .write_scope()
+                        .is_some_and(|scope| scope.task_repository.is_some())
+                    && vault_binding.is_some()
+                    && operation.resource_scopes.iter().any(|scope| {
+                        matches!(
+                            scope,
+                            peer_protocol::ExecutionResourceScope::GitCommonDir { .. }
+                        )
+                    }),
+                remote: self.direct_remote,
+                reissue: self.direct_reissue.is_some(),
+                background: self.direct_background,
+                explorer: self.worker.is_some(),
+            },
+            hook,
+            vault_decision,
+        );
+        let force_approval = explicit_review_required(&operation, workspace_revision, task_commit)
             || destructive
                 && (level != LocalAccessLevel::FullLocal
                     || self.direct_remote
@@ -634,6 +714,8 @@ impl Host<'_> {
                 call,
             )?;
             (true, "vault_rule_allowed", None, false)
+        } else if task_commit && permitted {
+            (true, TASK_COMMIT_REASON, None, false)
         } else if let Some((true, auto_reason)) = automation
             && !force_approval
             && (hook == HookDecision::Allow || permission != ProviderPermission::Shell)
@@ -657,11 +739,9 @@ impl Host<'_> {
         } else {
             let session_key = (self.surface != ExecutionSurface::DirectTurn
                 && self.worker.is_none()
-                && !force_approval
-                && vault_decision != Some(VaultRuleDecision::AskFirst)
-                && hook == HookDecision::Allow)
-                .then(|| self.session_op_key(revision, capability, args))
-                .transpose()?;
+                && session_eligible(&operation, force_approval, hook, vault_decision))
+            .then(|| self.session_op_key(revision, capability, args))
+            .transpose()?;
             if let Some(key) = session_key.as_deref()
                 && self.access.has_session_approval(revision, key)?
             {
@@ -1509,7 +1589,7 @@ mod tests {
                 false,
                 false,
             ));
-            assert!(!explicit_review_required(&scoped, true));
+            assert!(!explicit_review_required(&scoped, true, false));
         }
         assert_eq!(
             admission_reason(
@@ -1539,7 +1619,7 @@ mod tests {
                 false,
                 false,
             ));
-            assert!(explicit_review_required(&scoped, false));
+            assert!(explicit_review_required(&scoped, false, false));
         }
         assert_eq!(
             admission_reason(
@@ -1575,7 +1655,7 @@ mod tests {
                 false,
                 false,
             ));
-            assert!(explicit_review_required(operation, false));
+            assert!(explicit_review_required(operation, false, false));
         }
         assert!(!workspace_revision_preauthorized(
             LocalAccessLevel::FullLocal,
@@ -1593,7 +1673,115 @@ mod tests {
             false,
             false,
         ));
-        assert!(explicit_review_required(&scoped, false));
+        assert!(explicit_review_required(&scoped, false, false));
+    }
+
+    #[test]
+    fn only_bound_local_task_commits_may_skip_process_review() {
+        use LocalAccessLevel::*;
+        let args = Value::Null;
+        let commit = PermissionCall {
+            capability: "local.git.commit_task",
+            ..revision(&args, false, false, true)
+        };
+        let local = CommitContext {
+            managed_write: true,
+            remote: false,
+            reissue: false,
+            background: false,
+            explorer: false,
+        };
+        let check =
+            |level, context, operation: &PermissionCall<'_>, hook, vault, expected: bool| {
+                let admitted = task_commit_preauthorized(
+                    level,
+                    ProviderPermission::FileWrite,
+                    operation,
+                    context,
+                    hook,
+                    vault,
+                );
+                assert_eq!(admitted, expected);
+                let review = explicit_review_required(operation, false, admitted);
+                assert_eq!(review, !expected);
+                assert!(!session_eligible(operation, review, hook, vault));
+            };
+        check(FullLocal, local, &commit, HookDecision::Allow, None, true);
+        assert_eq!(approval_duration(true, TASK_COMMIT_REASON), "once");
+        for level in [AskBeforeLocal, SessionLocal, RestrictedLocal] {
+            check(level, local, &commit, HookDecision::Allow, None, false);
+        }
+        for context in [
+            CommitContext {
+                managed_write: false,
+                ..local
+            },
+            CommitContext {
+                remote: true,
+                ..local
+            },
+            CommitContext {
+                reissue: true,
+                ..local
+            },
+            CommitContext {
+                background: true,
+                ..local
+            },
+            CommitContext {
+                explorer: true,
+                ..local
+            },
+        ] {
+            check(
+                FullLocal,
+                context,
+                &commit,
+                HookDecision::Allow,
+                None,
+                false,
+            );
+        }
+        for operation in [
+            PermissionCall {
+                capability: "local.other",
+                ..commit
+            },
+            PermissionCall {
+                requires_once_approval: true,
+                ..commit
+            },
+            PermissionCall {
+                requires_scoped_approval: true,
+                ..commit
+            },
+            PermissionCall {
+                destructive_review: Some("review"),
+                ..commit
+            },
+        ] {
+            check(
+                FullLocal,
+                local,
+                &operation,
+                HookDecision::Allow,
+                None,
+                false,
+            );
+        }
+        for hook in [HookDecision::Ask, HookDecision::Deny] {
+            check(FullLocal, local, &commit, hook, None, false);
+        }
+        for rule in [VaultRuleDecision::AskFirst, VaultRuleDecision::Deny] {
+            check(
+                FullLocal,
+                local,
+                &commit,
+                HookDecision::Allow,
+                Some(rule),
+                false,
+            );
+        }
     }
 
     #[test]
@@ -1616,7 +1804,7 @@ mod tests {
         }
         let args = Value::Null;
         let process = revision(&args, false, false, true);
-        assert!(explicit_review_required(&process, false));
+        assert!(explicit_review_required(&process, false, false));
         assert_eq!(
             admission_reason(
                 ProviderPermission::Shell,

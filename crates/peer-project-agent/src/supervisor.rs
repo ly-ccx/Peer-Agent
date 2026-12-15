@@ -4214,6 +4214,11 @@ impl SessionSupervisor {
                 let binding = plan["deliveryBinding"].clone();
                 let generation = plan["delegationOrigin"]["executionGeneration"].clone();
                 runtime = runtime.with_verified_delivery_scope(Path::new(root), &plan_id)?;
+                if binding["executionIsolation"] == "worktree"
+                    && let Some(repository) = binding["repoRoot"].as_str()
+                {
+                    runtime = runtime.with_task_repository(Path::new(repository))?;
+                }
                 if let Some(origin) = plan["originWorkspacePath"].as_str() {
                     runtime = runtime.with_verified_read_root(Path::new(origin));
                 }

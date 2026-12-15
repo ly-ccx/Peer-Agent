@@ -3017,3 +3017,146 @@ fn merge_to_base_branch_conflict_preserves_conflict_files_across_projection() {
     assert_eq!(landed_fact.handoff["stoppedReason"], "already_landed");
     assert!(landed_fact.handoff["conflictFiles"].is_null());
 }
+
+#[tokio::test]
+async fn bound_task_commit_obeys_full_local_and_repository_vault_rules() {
+    use peer_protocol::vault::*;
+    use peer_store::vault_rules::TASK_COMMIT_CAPABILITY;
+    for (level, rule) in [
+        (LocalAccessLevel::FullLocal, None),
+        (LocalAccessLevel::AskBeforeLocal, None),
+        (LocalAccessLevel::SessionLocal, None),
+        (
+            LocalAccessLevel::FullLocal,
+            Some(VaultRuleDecision::AskFirst),
+        ),
+        (LocalAccessLevel::FullLocal, Some(VaultRuleDecision::Deny)),
+    ] {
+        let f = Fixture::new();
+        let repo = f.workspace.path().canonicalize().unwrap();
+        let base = init(&repo);
+        let supervisor = f.host.supervisor();
+        crate::verifier::delegated_access(&supervisor.data_home, &f.scope).unwrap();
+        let store = PolicyStore::new(&supervisor.data_home);
+        let initial = store.read_existing(&f.scope).unwrap();
+        store
+            .update_existing(&f.scope, initial.revision, level, &now_iso())
+            .unwrap();
+        if let Some(decision) = rule {
+            let upsert = |decision| {
+                store.upsert_vault_rule(
+                    UpsertVaultRule {
+                        operation_id: format!("task-commit-{decision:?}"),
+                        expected_revision: None,
+                        rule: VaultRuleDraft {
+                            id: None,
+                            bot_scope: VaultBotScope::Bot {
+                                bot_id: f.scope.clone(),
+                            },
+                            capability: TASK_COMMIT_CAPABILITY.into(),
+                            scope_constraint: VaultScopeConstraint::RepoIdentity {
+                                repository: VaultRepoIdentity {
+                                    path: repo.to_str().unwrap().into(),
+                                    repository_key: String::new(),
+                                },
+                            },
+                            decision,
+                        },
+                    },
+                    Some(&repo),
+                    &now_iso(),
+                )
+            };
+            assert!(upsert(VaultRuleDecision::AllowAlways).is_err());
+            upsert(decision).unwrap();
+        }
+        let (summary, plan) = f.spawn("auto", None, None);
+        let worktree = tree(&plan["deliveryBinding"]);
+        fs::write(worktree.join("file"), "worker").unwrap();
+        fs::write(worktree.join("other"), "unselected").unwrap();
+        supervisor.promote_queued(&f.scope, true).unwrap();
+        let server = start_mock_server(vec![
+            Box::new(|_| {
+                sse_tool_call(
+                    "commit",
+                    "commit_task_changes",
+                    &json!({"paths":["file"],"message":"task"}),
+                )
+            }),
+            Box::new(|_| sse_text("Commit attempt finished.")),
+        ]);
+        let mut prompts = CaptureApproval::default();
+        let run = f
+            .host
+            .run_promoted_session(
+                &f.scope,
+                &summary.session_id,
+                &mock_model(&server.endpoint),
+                None,
+                &mut prompts,
+                6,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.status, "completed", "{:?}", run.stop);
+        let automatic = level == LocalAccessLevel::FullLocal && rule.is_none();
+        let denied = rule == Some(VaultRuleDecision::Deny);
+        let prompted = !automatic && !denied;
+        let rows = ApprovalStore::new(&supervisor.data_home)
+            .list(None, None)
+            .unwrap();
+        assert_eq!(
+            prompts.0.len(),
+            usize::from(prompted),
+            "{level:?} {rule:?} {:?}",
+            prompts.0
+        );
+        assert_eq!(rows.len(), usize::from(prompted));
+        if prompted {
+            let prompt = &prompts.0[0];
+            assert_eq!(prompt["approval"]["state"], "open");
+            assert_eq!(prompt["capabilityId"], TASK_COMMIT_CAPABILITY);
+            assert_eq!(prompt["reasonCode"], "approval_required_no_os_sandbox");
+            assert_eq!(prompt["allowedDecisions"], json!(["allow_once", "deny"]));
+        }
+        let plan = supervisor.read_plan(&summary.plan_id).unwrap();
+        let cid = plan["delegationOrigin"]["workerConversationId"]
+            .as_str()
+            .unwrap();
+        let messages = crate::read_full_conversation_messages(f.host.conversations(), cid).unwrap();
+        let grant = messages
+            .iter()
+            .flat_map(|m| m["permissionGrants"].as_array().into_iter().flatten())
+            .find(|g| g["capabilityId"] == TASK_COMMIT_CAPABILITY)
+            .unwrap();
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+        let head = git(worktree, &["rev-parse", "HEAD"]);
+        if denied {
+            assert_eq!(head, base);
+            assert_eq!(grant["reason"], "vault_rule_denied");
+            continue;
+        }
+        assert_eq!(grant["duration"], "once");
+        assert_eq!(
+            grant["reason"],
+            if automatic {
+                "local_access_level_full_task_commit_unboxed"
+            } else {
+                "approved_once_in_tui"
+            }
+        );
+        assert_ne!(head, base);
+        assert_eq!(
+            git(worktree, &["diff", "--name-only", &base, &head]),
+            "file"
+        );
+        let result = messages
+            .iter()
+            .flat_map(|m| m["segments"].as_array().into_iter().flatten())
+            .find(|s| s["tool"] == "commit_task_changes")
+            .unwrap();
+        assert_eq!(result["result"]["output"]["status"], "committed");
+        assert_eq!(result["result"]["output"]["commitSha"], head);
+    }
+}

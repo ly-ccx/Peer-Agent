@@ -14,7 +14,7 @@ use peer_runtime::{
 };
 use std::path::Component;
 
-pub(crate) const TASK_COMMIT_CAPABILITY: &str = "local.git.commit_task";
+pub(crate) use peer_store::vault_rules::TASK_COMMIT_CAPABILITY;
 
 #[derive(Clone)]
 pub(crate) struct TaskCommitProvider {

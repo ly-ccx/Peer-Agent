@@ -567,6 +567,16 @@ impl NativeConversationRuntime {
         Ok(self)
     }
 
+    /// Only the supervisor provisioning the bound worktree commit provider sets this.
+    pub fn with_task_repository(mut self, repository: &Path) -> Result<Self, HostError> {
+        let scope = self
+            .delegated_write_scope
+            .as_mut()
+            .ok_or(HostError("write_scope_changed"))?;
+        scope.task_repository = Some(repository.to_owned());
+        Ok(self)
+    }
+
     /// Read-only access to the origin project. Writes remain on the execution root.
     pub fn with_verified_read_root(mut self, path: &Path) -> Self {
         if let Some(scope) = self.delegated_write_scope.as_mut() {
