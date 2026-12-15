@@ -53,7 +53,7 @@ test('主聊天顶栏依次渲染能力、工作现场、工作区与机器人�
   assert.ok(header.includes("aria-label={`${opened.profile.displayName} · ${i18n.t('projectAgent.list.profile')}`}"));
   assert.doesNotMatch(header, /data-profile-drawer|toggleTaskDrawer/);
   assert.match(shell, /case 'toggleDrawer':[\s\S]*querySelector<HTMLButtonElement>\('\.bot-work-panel-toggle'\)[\s\S]*toggle.click\(\)/);
-  assert.match(shell, /focusDecision: target\.focusDecision/);
+  assert.match(shell, /onOpenMatter=\{matter => showChatMatter\(opened\.workspaceId, matter\)\}/);
   assert.equal(header.match(/ref=\{setWorkPanelTarget\}/g)?.length, 1, 'task and main headers retain the same portal slot');
   assert.equal(header.match(/<BotResourceButton\b/g)?.length, 1, 'task and main headers share one workspace toggle slot');
 });
@@ -104,10 +104,13 @@ test('机器人设置入口统一通过 openBotSettingsDrawer 清理 split 并�
   // settingsOpen accounts for !split so mounted state and toggle semantics stay aligned.
   assert.match(shell, /const settingsOpen = currentDrawerMemory\.open && !inspect && !split\b/);
 
+  const split = readFileSync(new URL('./useMatterSplit.ts', import.meta.url), 'utf8');
+  assert.match(split, /const resetSplit = useCallback\(\(\) => \{\s*setStandalone\(null\);\s*setFull\(false\);\s*setSplitRun\(false\);/);
+  assert.match(split, /const dismissSplit = useCallback\(\(\) => \{\s*resetSplit\(\);\s*setNav\(dismissWorkMatter\);/);
   // Unified helper clears inspect/split/splitRun, reveals primary surface, and updates trigger ref.
   assert.match(
     shell,
-    /function openBotSettingsDrawer\([\s\S]*?if \(trigger\) drawerTriggerRef\.current = trigger;[\s\S]*?setInspect\(null\);[\s\S]*?setSplit\(null\);[\s\S]*?setSplitRun\(false\);[\s\S]*?revealPrimary\?\.\(\);[\s\S]*?setDrawerMemory\(\(current\) => openDrawer\(current, tab\)\);/,
+    /function openBotSettingsDrawer\([\s\S]*?if \(trigger\) drawerTriggerRef\.current = trigger;[\s\S]*?setInspect\(null\);[\s\S]*?dismissSplit\(\);[\s\S]*?revealPrimary\?\.\(\);[\s\S]*?setDrawerMemory\(\(current\) => openDrawer\(current, tab\)\);/,
   );
 
   // Shared by left identity trigger, right settings icon button, and capabilities popover jump.

@@ -57,7 +57,7 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
   readonly onOpenMatter: (matter: import('../state/botNavigationState').MatterTarget) => void;
   readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
   readonly onOpenAutomations: (trigger: HTMLButtonElement, automationId?: string) => void;
-  readonly widePreference?: boolean;
+  readonly widePreference?: boolean | 'docked';
   readonly onWidePreference?: (open: boolean) => void;
   readonly onRefreshWork: () => Promise<void>;
   readonly obligationGrants: readonly ObligationGrantView[];
@@ -111,12 +111,15 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
   const trigger = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const explicitFocus = useRef(false);
-  const [wide, setWide] = useState(() => {
+  const [roomy, setWide] = useState(() => {
     const geometry = switchSlot?.read('layout')?.value;
     return Boolean(geometry && typeof window !== 'undefined' && geometry.windowWidth === window.innerWidth && geometry.wide);
   });
   const [choices, setChoices] = useState<{ wide?: boolean; compact?: boolean }>({});
   const [paintedMode, setPaintedMode] = useState<'wide' | 'compact' | null>(null);
+  // Matter navigation keeps chat interactive even below the overview breakpoint.
+  const matterDocked = !!matterDetail || (widePreference === 'docked' && !covered && !suppressed);
+  const wide = roomy || matterDocked;
   const prevWideRef = useRef(wide);
   const prevPaintedModeRef = useRef<'wide' | 'compact' | null>(null);
   const staysOpenWhenNarrowRef = useRef(false);
@@ -141,7 +144,7 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
   const matterPhase = inspect ? 'detail' : matterDetail ? (matterDetailFull ? 'full' : 'detail') : 'overview';
   const detailOpen = matterPhase !== 'overview';
   const relay = useInlineCanvasRelay();
-  const baseOpen = detailOpen || (!suppressed && !covered && (wide ? widePreference ?? choices.wide ?? false : choices.compact === true));
+  const baseOpen = detailOpen || (!suppressed && !covered && (wide ? Boolean(widePreference ?? choices.wide) : choices.compact === true));
   const open = baseOpen || (!suppressed && relay !== null);
   staysOpenWhenNarrowRef.current = detailOpen || (!suppressed && relay !== null);
   const layoutSnap = !open && (
@@ -356,7 +359,7 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
     }}><PeerIcon name="listPanel" size={16} />{badgeCount > 0 ? <span className="bot-work-panel-badge" data-work-badge aria-hidden="true">{workPanelBadgeText(badgeCount)}</span> : null}</button>;
   const panelContent = <aside ref={panel} id={id} inert={!open} aria-hidden={!open}
       data-motion-open={open} data-matter-phase={matterPhase} data-warm-entry={warmEntry.current || undefined}
-      data-work-panel-wide={wide} data-work-panel-relay={relay ? 'true' : undefined}
+      data-work-panel-wide={wide} data-matter-docked={matterDocked} data-work-panel-relay={relay ? 'true' : undefined}
       data-layout-snap={layoutSnap ? 'true' : undefined} hidden={!open && (!paintedMode || layoutSnap)}
       className="bot-work-panel" aria-label={i18n.t('projectAgent.workPanel.title')} onKeyDown={event => {
         if (wide && event.key === 'Escape' && !event.defaultPrevented && !isImeKey(event.nativeEvent)

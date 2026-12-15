@@ -4,7 +4,7 @@ import { openCraftFixture } from './craft-electron-fixture.mjs';
 
 function installBotLayout() {
   localStorage.setItem('peer.projectAgent.botListWidth', new URLSearchParams(location.search).get('view'));
-  const settings = { appearance: { mode: 'dark', windowMaterial: 'solid' }, projectAgent: { shell: 'bots' } };
+  const settings = { appearance: { mode: new URLSearchParams(location.search).get('theme') || 'dark', windowMaterial: 'solid' }, projectAgent: { shell: 'bots' } };
   const model = { id: 'm', label: 'GPT-5.4', available: true, groupId: 'openai', model: 'gpt-5.4', providerName: 'OpenAI' };
   const provider = { ...model, enabled: true, name: 'OpenAI', apiKeyConfigured: true, authMethod: 'api_key' };
   const profile = {
@@ -15,8 +15,17 @@ function installBotLayout() {
   const item = { workspaceId: 'dev', profile, state: { running: 0, needsYou: 0, unread: 0 }, activeSessions: [], preview: 'Ready', lastActiveAt: new Date().toISOString() };
   const subscribe = () => () => {};
   const unavailable = async () => ({ ok: false, items: [], conversations: [], workspaces: [] });
+  const reclick = location.search.includes('reclick');
+  const createdAt = new Date().toISOString();
+  const active = [58, 59].map(number => ({
+    number, matterId: String(number), title: number === 58 ? '修复后重跑 #57' : '复核交付结果',
+    status: 'in_progress', needsYou: false, revision: 1, briefRevision: 1, lastEffectiveChangeAt: createdAt,
+    doneMeans: [{ id: 'c1', text: '核对任务执行结果', status: 'open' }], runCount: 0,
+    origin: { kind: 'bot_chat' }, latestSeq: 0, deliveryHistory: [],
+  }));
   window.peerAgent = new Proxy({
     initialSettings: settings,
+    updaterGetStatus: async () => ({ currentVersion: '0.1.0-rc.55', status: 'idle' }),
     getBootstrap: async () => ({
       availableLocales: ['zh-CN'], capabilities: [], projects: [], llmProviders: [provider],
       session: { sessionId: 'fixture', status: 'local_ready', accessLevel: 'full_access', locale: 'zh-CN' },
@@ -40,8 +49,12 @@ function installBotLayout() {
     projectAgentListObligationGrants: async () => ({ ok: true, grants: [] }),
     projectAgentListSessions: async () => ({ ok: true, sessions: [] }),
     projectAgentListApprovals: async () => ({ ok: true, directCards: [], approvals: [] }),
+    projectMatter: async ({ method, matterId }) => !reclick ? unavailable() : method === 'list'
+      ? { ok: true, active, activeCount: 2, delivered: [], cancelled: [], needsYou: [] }
+      : { ok: true, matter: active.find(m => m.matterId === matterId), runs: [], activities: [], events: [] },
     projectAgentReadConversation: async () => ({
-      ok: true, messages: [], nextCursor: null, cards: [], pendingInputs: [],
+      ok: true, messages: reclick ? [{ id: 'r', role: 'assistant', kind: 'agent_reply', createdAt,
+        content: '已重新派发 [修复后重跑 #57](matter:58)，完成后将 [复核交付结果](matter:59)。', meta: { modelLabel: 'Peer' } }] : [], nextCursor: null, cards: [], pendingInputs: [],
       threadRuntime: { runtimeState: 'locked', lockedRuntime: { kind: 'peer', instanceId: 'peer-builtin' }, conversationId: 'thread' },
     }),
     llmListProviders: async () => [provider],
@@ -126,5 +139,114 @@ test('BotListShell preserves the reading stage, composer controls and drawer foc
   await page.locator('.bot-main-identity').first().evaluate(b => b.click());
   await page.locator('.bot-drawer-dock.is-open').waitFor();
   assert.ok((await check()).stage >= 460);
+  assert.deepEqual(errors, []);
+});
+
+test('entity links reclaim the work panel after reply details and navigation', async t => {
+  process.env.PEER_ELECTRON_SHOW_WINDOW = '0';
+  process.env.PEER_ELECTRON_TEST_WINDOW = 'hidden';
+  const { app, page, open, capture } = await openCraftFixture(t, "import './renderer/src/main.tsx';", installBotLayout,
+    { width: 1280, height: 840, focusable: false, useContentSize: true });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const click = selector => page.locator(selector).first().click();
+  const link = id => click('.markdown-entity-link[data-entity-id="' + id + '"]');
+  const back = '.matter-ledger-bar nav button';
+  const history = '.bot-util-nav button:nth-child(2)';
+  const forward = '.bot-util-nav button:nth-child(3)';
+  const controls = '.resource-workspace-controls button';
+  const heading = '.resource-detail-heading';
+  const verify = async id => {
+    await page.locator('.matter-ledger-bar nav').filter({ hasText: '#' + id }).waitFor();
+    await page.waitForFunction(() => !document.querySelector('.bot-work-panel').getAnimations().length);
+    const metrics = await page.evaluate(() => {
+      const chat = document.querySelector('.bot-work-primary');
+      const work = document.querySelector('.bot-work-panel');
+      const rect = el => {
+        const { x, y, width, height } = el.getBoundingClientRect();
+        return { x, y, width, height };
+      };
+      // Composite translucent message and header fills before measuring text.
+      const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+      const paint = color => {
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 1, 1);
+        const linear = Array.from(ctx.getImageData(0, 0, 1, 1).data, n => n / 255)
+          .map(c => c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+        return linear[0] * .2126 + linear[1] * .7152 + linear[2] * .0722;
+      };
+      const contrast = node => {
+        const layers = [];
+        for (let el = node; el; el = el.parentElement) layers.unshift(getComputedStyle(el).backgroundColor);
+        let bg = paint('white');
+        for (const layer of layers) bg = paint(layer);
+        const fg = paint(getComputedStyle(node).color);
+        return (Math.max(fg, bg) + .05) / (Math.min(fg, bg) + .05);
+      };
+      return {
+        theme: document.documentElement.dataset.theme, width: innerWidth,
+        chatRect: rect(chat), workPanelRect: rect(work),
+        details: document.querySelectorAll('.resource-detail-heading, .bot-reply-details-slot').length,
+        scrims: document.querySelectorAll('.bot-work-panel-scrim').length,
+        overflow: Math.max(...[document.documentElement, chat, work, work.querySelector('.matter-detail-layer')]
+          .map(el => el.scrollWidth - el.clientWidth)),
+        contrast: Math.min(...[...document.querySelectorAll('.markdown-entity-link,.matter-ledger-bar nav button,.matter-ledger-bar nav span:last-child')].map(contrast)),
+      };
+    });
+    console.log(JSON.stringify(metrics));
+    assert.equal(metrics.details, 0);
+    assert.equal(metrics.scrims, 0);
+    assert.ok(metrics.chatRect.width > 0 && metrics.workPanelRect.width > 0);
+    assert.ok(metrics.chatRect.x + metrics.chatRect.width <= metrics.workPanelRect.x);
+    assert.equal(metrics.overflow, 0);
+    assert.ok(metrics.contrast >= 4.5);
+  };
+  for (const theme of ['dark', 'light']) {
+    for (const width of [1280, 960]) {
+      await app.evaluate(({ BrowserWindow }, w) => BrowserWindow.getAllWindows()[0].setContentSize(w, 840), width);
+      await open('reclick', theme);
+      await page.getByText('peer-dev', { exact: true }).first().evaluate(b => b.click());
+      await page.waitForFunction(theme => document.documentElement.dataset.theme === theme, theme);
+      await link(58);
+      await click(back);
+      await link(58);
+      await verify(58);
+      await click('.matter-ledger-tools [aria-label="关闭面板"]');
+      await page.locator('.bot-work-panel[aria-hidden="true"]').waitFor({ state: 'hidden' });
+      await click('.bot-message-action-details');
+      await page.locator('.bot-reply-details[data-reply-id="r"]').waitFor();
+      await click(controls + ':first-child');
+      await page.locator(controls + '[aria-pressed="true"]').waitFor();
+      await click(controls + ':last-child');
+      await page.locator(heading).waitFor({ state: 'detached' });
+      await link(58);
+      for (const id of [58, 59, 58]) {
+        await click(back);
+        await page.locator('.bot-work-panel[data-matter-phase="overview"][aria-hidden="false"]').waitFor();
+        await link(id);
+        await verify(id);
+      }
+      await capture('item-517-reclick-fix-' + theme + (width === 960 ? '-narrow' : '') + '.png');
+      await click(history);
+      await page.locator(back).waitFor({ state: 'detached' });
+      await click(forward);
+      await verify(58);
+      await click(history);
+      await link(58);
+      await verify(58);
+      await click(history);
+      await link(59);
+      await verify(59);
+      await click('.matter-ledger-tools [aria-label="关闭面板"]');
+      await link(58);
+      await verify(58);
+      await click('.bot-message-action-details');
+      await page.locator('.bot-reply-details[data-reply-id="r"]').waitFor();
+      await link(59);
+      await verify(59);
+    }
+  }
+  assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(w => w.isVisible())), false);
   assert.deepEqual(errors, []);
 });

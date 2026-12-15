@@ -14,6 +14,7 @@ export type MatterTarget = Pick<MatterSummary, 'matterId' | 'number' | 'title'> 
 };
 
 export type ShellView =
+  | { readonly kind: 'workMatter'; readonly workspaceId: string; readonly matter: MatterTarget }
   | { readonly kind: 'bot'; readonly workspaceId: string }
   | { readonly kind: 'matter'; readonly workspaceId: string; readonly matter: MatterTarget }
   | { readonly kind: 'task'; readonly workspaceId: string; readonly sessionId: string;
@@ -73,6 +74,7 @@ export function currentNavigationView(state: NavigationState): ShellView | null 
 export function viewsEqual(a: ShellView | null, b: ShellView | null): boolean {
   if (!a || !b) return a === b;
   if (a.kind !== b.kind || a.workspaceId !== b.workspaceId) return false;
+  if (a.kind === 'workMatter' && b.kind === 'workMatter') return a.matter.matterId === b.matter.matterId;
   if (a.kind === 'matter' && b.kind === 'matter') return a.matter.matterId === b.matter.matterId;
   if (a.kind === 'task' && b.kind === 'task') {
     return a.sessionId === b.sessionId
@@ -96,7 +98,7 @@ export function navigateTo(state: NavigationState, next: ShellView): NavigationS
   if (viewsEqual(current, next)) {
     // Preserve updated Matter sub-view fields (dossier, diffPath, focusDecision)
     // in place without pushing a duplicate stack entry.
-    if (current && current.kind === 'matter' && next.kind === 'matter' && current.matter !== next.matter) {
+    if (current && (current.kind === 'matter' || current.kind === 'workMatter') && next.kind === current.kind && current.matter !== next.matter) {
       const stack = state.stack.map((entry, idx) => (idx === state.index ? next : entry));
       return { ...state, stack, expandedBots };
     }
@@ -111,6 +113,16 @@ export function navigateTo(state: NavigationState, next: ShellView): NavigationS
     index: trimmed.length - 1,
     expandedBots,
   };
+}
+
+// A local breadcrumb/close returns to chat even after following multiple matters.
+// Global back/forward still traverses each distinct selection.
+export function dismissWorkMatter(state: NavigationState): NavigationState {
+  const view = currentNavigationView(state);
+  if (view?.kind !== 'workMatter') return state;
+  const previous = state.stack[state.index - 1];
+  return previous?.kind === 'bot' && previous.workspaceId === view.workspaceId
+    ? navigateBack(state) : navigateTo(state, { kind: 'bot', workspaceId: view.workspaceId });
 }
 
 export function navigateBack(state: NavigationState): NavigationState {

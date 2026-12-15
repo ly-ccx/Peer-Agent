@@ -32,7 +32,7 @@ const payloads=[mail,turn,hand('派发前端实现','接入主会话静默时间
 if(settled)payloads.push({...wait,kind:'event_wait_settled',finalStatus:'fired',outcomeSummary:'全部检查通过'})
 const items=payloads.map((payload,n)=>({id:'i'+n,payload,sortKey:{occurredAtMs:Date.parse(at(n+1)),sourceRank:20,sourceSeq:n,stableId:'i'+n},inspectTarget:n<2?payload:n===12?{kind:'event_wait',waitId:'w'}:{kind:'matter',matterId:'504'}}))
 const details={silent_turn:turn,cross_bot_mail:mail,matter,event_wait:{...wait,kind:'event_wait'},work_session:{kind:'work_session',title:'交互复核',status:'completed',sessionId:'s',summary:'已完成'}}
-Object.assign(clientApi,{onProjectAgentChanged:()=>noop,projectBotReadQuietItemDetail:async({target})=>{
+Object.assign(clientApi,{onProjectAgentChanged:()=>noop,onProjectAgentActivity:()=>noop,projectBotReadQuietItemDetail:async({target})=>{
  if(window.failNext){const code=window.failNext;window.failNext=null;return {ok:false,code}}
  return {ok:true,detail:details[target.kind]}
 },projectMatter:async()=>({ok:true,active:[],delivered:[],cancelled:[],needsYou:[]})})

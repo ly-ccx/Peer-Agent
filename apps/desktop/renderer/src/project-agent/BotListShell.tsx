@@ -9,7 +9,8 @@ import { GroupEditor } from './workspace/GroupEditor';
 import { GroupThread } from './workspace/GroupThread';
 import { OpenVault } from './workspace/VaultApproval';
 import { MatterSplit } from './workspace/MatterSplit';
-import type { PageMatterRef, GroupChatView, LlmProviderConfigView } from '@peer-agent/protocol';
+import { useMatterSplit } from './state/useMatterSplit';
+import type { GroupChatView, LlmProviderConfigView } from '@peer-agent/protocol';
 import './styles/persistent-workspace.css';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -222,26 +223,17 @@ export function BotListShell({
   const [originMessage, setOriginMessage] = useState<string>();
   const [groupEditor, setGroupEditor] = useState<GroupChatView | 'new' | null>(null);
   const [conversationRequest, setConversationRequest] = useState<{ workspaceId: string; conversationId: string; token: number } | null>(null);
-  const splitTrigger = useRef<HTMLElement | null>(null);
-  const [split, setSplit] = useState<(PageMatterRef & { focusDecision?: boolean; replyTarget?: { id: string }; dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string }) | null>(null);
-  const [full, setFull] = useState(false);
-  const [splitRun, setSplitRun] = useState(false);
+  const [nav, setNav] = useState<NavigationState>(() => initialNavigationState(list.openedId));
+  const activeNavView = currentNavigationView(nav);
+  const { split, full, setFull, splitRun, setSplitRun, showMatter, showChatMatter, resetSplit, dismissSplit,
+    returnToSplit, closeMatter } = useMatterSplit(nav, setNav);
   const group = directory.chats.data?.find(g => g.meta.id === groupId);
-  const showMatter = (target: PageMatterRef & { focusDecision?: boolean; replyTarget?: { id: string }; dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string }) => {
-    splitTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setSplit(target); setFull(false); setSplitRun(false);
+  const selectGroup = (id: string) => { onClosePage(); setGroupId(id); setUtility(null); dismissSplit(); setOriginMessage(undefined); };
+  const [wideWorkPanelPreference, setWideWorkPanelPreference] = useState<boolean | 'docked'>();
+  const closeMatterPanel = () => {
+    setWideWorkPanelPreference(false);
+    closeMatter();
   };
-  const closeMatter = () => {
-    setSplit(null);
-    const trigger = splitTrigger.current;
-    requestAnimationFrame(() => {
-      if (document.activeElement === document.body && trigger?.isConnected && !trigger.closest('[inert], [hidden]')) {
-        trigger.focus({ preventScroll: true });
-      }
-    });
-  };
-  const selectGroup = (id: string) => { onClosePage(); setGroupId(id); setUtility(null); setSplit(null); setSplitRun(false); setOriginMessage(undefined); };
-  const [wideWorkPanelPreference, setWideWorkPanelPreference] = useState<boolean>();
   const [workPanelTarget, setWorkPanelTarget] = useState<HTMLSpanElement | null>(null);
   const pendingWatch = useRef<{workspaceId: string; objectiveId: string} | undefined>(undefined);
   const pendingDrawer = useRef<{ workspaceId: string; tab: 'general' | 'brain' } | undefined>(undefined);
@@ -254,7 +246,6 @@ export function BotListShell({
   const [taskContext, setTaskContext] = useState<TaskConversationContext | null>(null);
   const [taskRequest, setTaskRequest] = useState<(TaskConversationRequest & { readonly viewIdentity: string }) | null>(null);
   const [citeRequest, setCiteRequest] = useState<(CiteTaskRequest & { readonly workspaceId: string; readonly viewIdentity?: string }) | null>(null);
-  const [nav, setNav] = useState<NavigationState>(() => initialNavigationState(list.openedId));
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
   const inspectorOpen = inspectorTab !== null;
   const closeInspector = useCallback(() => setInspectorTab(null), []);
@@ -289,6 +280,27 @@ export function BotListShell({
   const [busTimelineReveal, setBusTimelineReveal] = useState(0);
   const botNames = useMemo(() => new Map(list.catalog.map(bot => [bot.workspaceId, bot.profile.displayName])), [list.catalog]);
   const [drawerMemory, setDrawerMemory] = useState<DrawerMemory>({ open: false, tab: 'general', sessionId: null });
+  // A split unmounts the drawer portal. Release both the resource heading and
+  // the inspection that would otherwise republish it when the drawer remounts.
+  useLayoutEffect(() => {
+    if (!split) return;
+    actions?.close();
+    actions?.clearDetail();
+    revealPrimary?.();
+    setInspect(null);
+    setDrawerMemory(closeDrawer);
+    closeInspector();
+  }, [split, actions, revealPrimary, closeInspector]);
+  const wasShowingDetail = useRef(resourceDetailsVisible);
+  useLayoutEffect(() => {
+    const closed = wasShowingDetail.current && !resourceDetailsVisible && !resourceOpenRef.current;
+    wasShowingDetail.current = resourceDetailsVisible;
+    if (closed && inspect) {
+      setInspect(null);
+      setDrawerMemory(closeDrawer);
+      actions?.clearDetail();
+    }
+  }, [resourceDetailsVisible, inspect, actions]);
   const drawerEntered = useRef(false);
   const replayDrawerEntrance = drawerMemory.open && !drawerEntered.current;
   useEffect(() => { drawerEntered.current = drawerMemory.open; }, [drawerMemory.open]);
@@ -326,8 +338,7 @@ export function BotListShell({
     drawerTriggerRef.current = trigger;
     setInspect(null);
     revealPrimary?.();
-    setSplit(null);
-    setSplitRun(false);
+    dismissSplit();
     setDrawerMemory(current => ({ ...openDrawer(current, 'timeline'), sessionId: null }));
     setBusTimelineReveal(current => current + 1);
   }
@@ -347,8 +358,7 @@ export function BotListShell({
       return;
     }
     setInspect(null);
-    setSplit(null);
-    setSplitRun(false);
+    dismissSplit();
     revealPrimary?.();
     setDrawerMemory((current) => openDrawer(current, tab));
   }
@@ -376,7 +386,6 @@ export function BotListShell({
     }
   }, [actions]);
 
-  const activeNavView = currentNavigationView(nav);
   const activeTaskSessionId = activeNavView?.kind === 'task' && activeNavView.workspaceId === opened?.workspaceId
     ? activeNavView.sessionId
     : null;
@@ -391,7 +400,7 @@ export function BotListShell({
   const currentRun = selectedRun ? matterRead.value?.runs.find(run => matterRunKey(run) === matterRunKey(selectedRun)) ?? selectedRun : undefined;
 
   const openBotView = useCallback((workspaceId: string) => {
-    setUtility(null); setGroupId(null); setSplit(null); setSplitRun(false);
+    setUtility(null); setGroupId(null); dismissSplit();
     if (workspaceId !== opened?.workspaceId) {
       const conversationId = list.catalog.find(item => item.workspaceId === workspaceId)?.profile.agentConversationId;
       const view = botSwitchViewCache.lookup({ workspaceId, conversationId });
@@ -400,13 +409,8 @@ export function BotListShell({
     closeInspector();
     list.openBot(workspaceId);
     setNav((current) => navigateTo(current, { kind: 'bot', workspaceId }));
-  }, [list, closeInspector, opened?.workspaceId, publishResourceOwner]);
+  }, [list, closeInspector, opened?.workspaceId, publishResourceOwner, dismissSplit]);
 
-  const returnToSplit = () => {
-    setSplitRun(false);
-    if (!split) return;
-    setNav(current => navigateTo(current, { kind: 'bot', workspaceId: split.workspaceId }));
-  };
   const openMatterView = (workspaceId: string, matter: MatterTarget) => {
     revealPrimary?.();
     setInspect(null);
@@ -431,6 +435,7 @@ export function BotListShell({
   }, [list, revealPrimary, closeInspector]);
 
   const goBack = useCallback(() => {
+    resetSplit();
     setNav((current) => {
       if (!canGoBack(current)) return current;
       const next = navigateBack(current);
@@ -446,9 +451,10 @@ export function BotListShell({
       closeInspector();
       return next;
     });
-  }, [list, closeInspector]);
+  }, [list, closeInspector, resetSplit]);
 
   const goForward = useCallback(() => {
+    resetSplit();
     setNav((current) => {
       if (!canGoForward(current)) return current;
       const next = navigateForward(current);
@@ -457,7 +463,7 @@ export function BotListShell({
       closeInspector();
       return next;
     });
-  }, [list, closeInspector]);
+  }, [list, closeInspector, resetSplit]);
 
   // Keep NavigationState synchronized when list.openedId changes externally (e.g. startup or creation)
   useEffect(() => {
@@ -1160,12 +1166,9 @@ export function BotListShell({
                   onRefreshWork={work.reload}
                   suppressWorkPanel={!!split && !matterHosted}
                   matterDetail={matterHosted && split ? <MatterSplit embedded target={split} full={full} hidden={false} onBack={() => {
-                    setSplit(null);
-                    requestAnimationFrame(() => {
-                      const toggle = document.querySelector<HTMLButtonElement>('.bot-main-head .bot-work-panel-toggle');
-                      if (toggle?.getAttribute('aria-expanded') === 'false') toggle.click();
-                    });
-                  }} botName={opened.profile.displayName} onFull={() => setFull(!full)} onClose={closeMatter} i18n={i18n}
+                    dismissSplit();
+                    setWideWorkPanelPreference('docked');
+                  }} botName={opened.profile.displayName} onFull={() => setFull(!full)} onClose={closeMatterPanel} i18n={i18n}
                     work={work.index} onOrigin={(messageId, groupId) => {
                       if (groupId) { selectGroup(groupId); setOriginMessage(messageId); return; }
                       openBotView(split.workspaceId);
@@ -1173,16 +1176,16 @@ export function BotListShell({
                         notificationRequestId: notificationFocus?.requestId ?? null });
                     }} onRun={(matter, run) => { setSplitRun(true); openTaskView(split.workspaceId, run.sessionId, { matter, run }); }} /> : undefined}
                   matterDetailFull={matterHosted && full}
-                  coverWorkPanel={currentDrawerMemory.open && !inspect}
+                  coverWorkPanel={currentDrawerMemory.open && (!inspect || !!resourceDetailsVisible)}
                   onRevealWorkPanel={() => {
                     if (currentDrawerMemory.open && !inspect) setDrawerMemory(closeDrawer);
                   }}
-                  onCloseMatterPane={split && !splitRun ? closeMatter : undefined}
+                  onCloseMatterPane={split && !splitRun ? closeMatterPanel : undefined}
                   workPanelTarget={workPanelTarget}
                   projectMaterialsTarget={projectMaterialsTarget}
                   newConversationTarget={newConversationTarget}
                   selectedMatterId={split?.matterId ?? matterTarget?.matterId ?? null}
-                  onOpenMatter={target => showMatter({ workspaceId: opened.workspaceId, matterId: target.matterId, focusDecision: target.focusDecision, replyTarget: target.replyTarget, dossier: target.dossier, diffPath: target.diffPath })}
+                  onOpenMatter={matter => showChatMatter(opened.workspaceId, matter)}
                   matterPane={matterTarget ? <MatterDetailView key={matterTarget.matterId} workspaceId={opened.workspaceId}
                     replyTarget={replyTarget?.matterId === matterTarget.matterId ? replyTarget : undefined} matterId={matterTarget.matterId} focusDecision={activeMatter?.focusDecision} read={matterRead} hidden={Boolean(currentRun)} workIndex={work.index}
                     i18n={i18n} isZh={isZh} botName={opened.profile.displayName} onEvidence={openMatterEvidence}
@@ -1210,7 +1213,7 @@ export function BotListShell({
                   onOpenWorkSession={(sessionId) => openTaskView(opened.workspaceId, sessionId)}
                   onTaskConversation={openTaskConversation}
                   onOpenDocuments={trigger => openDirectory('pages', trigger)}
-                  onOpenPage={pageId => { setSplit(null); setFull(false); openDirectory('pages', undefined, undefined, pageId); }}
+                  onOpenPage={pageId => { dismissSplit(); openDirectory('pages', undefined, undefined, pageId); }}
                   onOpenAutomations={(trigger, automationId) => openDirectory('routines', trigger, automationId)}
                   wideWorkPanelPreference={wideWorkPanelPreference}
                   onWideWorkPanelPreference={setWideWorkPanelPreference}
@@ -1251,6 +1254,7 @@ export function BotListShell({
                   onCloseReplyThread={onCloseReplyThread}
                   onReplyThreadCount={setReplyThreadCount}
                   onInspect={(next) => {
+                    if (split) dismissSplit();
                     const trigger = document.activeElement;
                     if (trigger instanceof HTMLButtonElement && !trigger.closest('.bot-drawer-body')) drawerTriggerRef.current = trigger;
                     setInspect(next);
@@ -1266,8 +1270,7 @@ export function BotListShell({
                       matterRun={currentRun}
                       onReply={matterTarget ? id => {
                         setReplyTarget({ matterId: matterTarget.matterId, id });
-                        setSplit(null);
-                        setSplitRun(false);
+                        dismissSplit();
                         openMatterView(opened.workspaceId, matterTarget);
                       } : undefined}
                       onRefreshMatter={() => void matterRead.reload()}
@@ -1421,7 +1424,7 @@ export function BotListShell({
       </section>
       {split && !pageOverride && !matterHosted && <MatterSplit key={split.workspaceId+':'+split.matterId} target={split} full={full} hidden={splitRun} onBack={() => {
           if (visibleUtility || group) openBotView(split.workspaceId);
-          else setSplit(null);
+          else dismissSplit();
           requestAnimationFrame(() => {
             const toggle = document.querySelector<HTMLButtonElement>('.bot-main-head .bot-work-panel-toggle');
             if (toggle?.getAttribute('aria-expanded') === 'false') toggle.click();
