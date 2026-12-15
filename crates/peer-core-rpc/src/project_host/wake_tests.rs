@@ -2692,9 +2692,12 @@ async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
     use peer_project_agent::matter::MatterService;
     use peer_store::matter::{MatterArtifactRecord, MatterStore, MatterStoreResult};
     use sha2::{Digest, Sha256};
-    for (status, reason) in [
-        ("verification_failed", "model_timeout"),
-        ("result_ready", "model_transport_failed"),
+    for (status, reason, scenario) in [
+        ("verification_failed", "model_timeout", "verification"),
+        ("result_ready", "model_transport_failed", "card"),
+        ("result_ready", "model_transport_failed", "failed"),
+        ("result_ready", "model_transport_failed", "swallowed"),
+        ("result_ready", "model_transport_failed", "queued"),
     ] {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -2760,8 +2763,22 @@ async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
                 .record_wake_outbox_failure(ws, &[outbox], ms, reason, Some("turn-retry"))
                 .unwrap();
         }
+        store.write(ws,|tx|->MatterStoreResult<()>{
+            if scenario=="swallowed"{
+                assert!(tx.retry_terminal_wake(&id,outbox,0,80000)?);
+                assert!(tx.set_intent_state(outbox,"pending","settled")?);
+            }
+            if status=="result_ready"{
+                let mut doc=tx.get(&id)?;
+                let versions=peer_store::matter::MatterVersions{revision:doc["revision"].as_u64().unwrap(),brief_revision:Some(1)};
+                doc["candidateReview"]=json!({"phase":"review_failed","candidate":{"matterId":id,"runId":"sess-retry","followUpEpoch":0,"resultRevision":"2026-12-13T11:00:00.000Z","briefRevision":1}});
+                tx.replace(&id,versions,&doc)?;
+            }
+            Ok(())
+        }).unwrap();
         let detail = service.get(ws, &id, &Default::default()).unwrap();
         let run = &detail["runs"][0];
+        assert_eq!(run["finalizationState"]["kind"], "exhausted");
         assert_eq!(run["reportPath"], saved.relative_path);
         let wake = &run["exhaustedWake"];
         assert_eq!(wake["lastErrorCode"], reason, "{detail}");
@@ -2769,7 +2786,18 @@ async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
         request["workspaceId"] = json!(ws);
         request["matterId"] = json!(id);
         request["operationId"] = json!("manual-retry");
-        let (method, params) = if status == "verification_failed" {
+        if scenario == "queued" {
+            submit_matter_user_input(rt, ws, &id, "pending-rerun", "Another input");
+            let conflict = rt.host.retry_finalization(ws, &id, wake).unwrap();
+            assert_eq!(conflict.receipt["claimed"], false);
+            assert_eq!(conflict.receipt["conflict"], "pending_thread_input");
+            assert_eq!(
+                service.get(ws, &id, &Default::default()).unwrap()["runs"][0]["exhaustedWake"],
+                *wake
+            );
+            continue;
+        }
+        let (method, params) = if scenario != "card" {
             ("project.matter.retry_finalization", request)
         } else {
             let at = "2026-12-13T11:00:00.000Z";
@@ -2843,6 +2871,15 @@ async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
         })
         .await
         .expect("claim must publish workspace and matter changes immediately");
+        let updated = service.get(ws, &id, &Default::default()).unwrap();
+        assert_ne!(
+            updated["matter"]["candidateReview"]["phase"],
+            "review_failed"
+        );
+        assert!(matches!(
+            updated["runs"][0]["finalizationState"]["kind"].as_str(),
+            Some("queued" | "running")
+        ));
         assert!(rt.host.retry_finalization(ws, &id, wake).unwrap().replay);
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -2878,6 +2915,19 @@ async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
         );
         assert_eq!(rt.dispatch_candidate_reviews(ws), 0);
         assert!(rt.host.retry_finalization(ws, &id, wake).unwrap().replay);
+        let final_detail = service.get(ws, &id, &Default::default()).unwrap();
+        let done = &final_detail["runs"][0]["finalizationState"];
+        assert_eq!(done["kind"], "completed", "{final_detail}");
+        assert_eq!(
+            done["manualRetries"],
+            if scenario == "swallowed" { 2 } else { 1 }
+        );
+        assert_eq!(
+            done["replyMessageId"],
+            rows.iter()
+                .find(|row| row["kind"] == "agent_reply")
+                .unwrap()["id"]
+        );
         let report = files
             .read_artifact_slice(&id, &saved.relative_path, 0, saved.bytes)
             .unwrap();

@@ -59,7 +59,7 @@ export function MatterDossier({
   hideRevision = false,
   activities = [],
   runs = [],
-  messages,
+  messages, replyTarget,
   onRun,
   onEvidence,
   onQuote,
@@ -79,6 +79,7 @@ export function MatterDossier({
   hideRevision?: boolean;
   activities?: readonly MatterActivity[];
   runs?: readonly MatterRun[];
+  replyTarget?: { id: string };
   messages?: ReadonlyMap<string, TimelineMessageHint>;
   onRun?: (run: MatterRun) => void;
   onEvidence?: OpenMatterEvidence;
@@ -149,6 +150,23 @@ export function MatterDossier({
   const diffCount = matter.diffSummary?.filesChanged ?? 0;
   const hasSpec = Boolean(matter.specArtifact?.relativePath);
 
+  const dossierRoot = useRef<HTMLElement>(null);
+  const focusedReply = useRef<typeof replyTarget>(undefined);
+  const requestedPage = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (!replyTarget || focusedReply.current === replyTarget) return;
+    if (hasDossier && tab !== 'timeline') { setTab('timeline'); return; }
+    const item = dossierRoot.current?.querySelector<HTMLElement>(`[data-matter-reply="${CSS.escape(replyTarget.id)}"]`);
+    if (item) {
+      focusedReply.current = replyTarget;
+      item.focus({ preventScroll: true });
+      item.scrollIntoView({ block: 'center' });
+    } else if (hasMoreActivities && requestedPage.current !== activities.length) {
+      requestedPage.current = activities.length;
+      onLoadMoreActivities?.();
+    }
+  }, [replyTarget, tab, hasDossier, timelineItems, hasMoreActivities, activities.length, onLoadMoreActivities]);
+
   function handleOpenArtifact(path: string) {
     const opened = openTimelineArtifact(path);
     setTab(opened.tab);
@@ -157,7 +175,7 @@ export function MatterDossier({
   }
 
   if (!hasDossier) {
-    return <section className="matter-frost-card matter-dossier matter-dossier-legacy" aria-label={isZh ? '动态' : 'Activity'}>
+    return <section ref={dossierRoot} className="matter-frost-card matter-dossier matter-dossier-legacy" aria-label={isZh ? '动态' : 'Activity'}>
       <div className="matter-dossier-legacy-head">
         <h3>{isZh ? '动态' : 'Activity'}</h3>
         <span className="matter-fold-summary">{timelineItems.length}</span>
@@ -182,7 +200,7 @@ export function MatterDossier({
     </section>;
   }
 
-  return <section className="matter-frost-card matter-dossier" aria-label={isZh ? '交付材料' : 'Delivery'}>
+  return <section ref={dossierRoot} className="matter-frost-card matter-dossier" aria-label={isZh ? '交付材料' : 'Delivery'}>
     <div className="matter-dossier-tabs" role="tablist" aria-label={isZh ? '任务材料' : 'Matter materials'}>
       <button type="button" role="tab" aria-selected={tab === 'report'} data-dossier-tab="report"
         onClick={() => { setTab('report'); setReportPath(undefined); }}>
@@ -470,7 +488,7 @@ function TimelinePane({
           const settledRun = entry.kind === 'run_settled' ? settledTraceRun(run, target) : undefined;
           const foldNote = foldedStatusUpdatesLabel(entry.foldedCount, isZh);
 
-          return <li key={entry.id} data-tone={entry.tone} data-matter-seq={entry.activity?.seq ?? entry.seq}>
+          return <li key={entry.id} tabIndex={-1} data-matter-reply={typeof payload.messageId === 'string' ? payload.messageId : undefined} data-tone={entry.tone} data-matter-seq={entry.activity?.seq ?? entry.seq}>
             <div className="matter-tl-head">
               <span className="matter-tl-heading">
                 <span className="matter-tl-title">{entry.title}</span>

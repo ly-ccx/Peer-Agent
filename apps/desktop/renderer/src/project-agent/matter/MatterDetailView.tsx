@@ -84,7 +84,8 @@ function useReviewClock(running: boolean): number {
   return now;
 }
 
-export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence, askCancelRef }: {
+export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier, diffPath, read, hidden, workIndex, i18n, isZh, botName, onOrigin, onRun, onEvidence, askCancelRef, replyTarget }: {
+  replyTarget?: { id: string };
   workspaceId: string; matterId: string; focusDecision?: boolean;
   dossier?: DossierTab; diffPath?: string;
   read: MatterDetailRead; hidden: boolean;
@@ -110,6 +111,26 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const lifecycle = useRef(createMatterOperationIds());
   const confirmation = useRef(createMatterOperationIds());
   const submitLock = useRef(false);
+  const [reply, setReply] = useState<{ id: string }>();
+  useEffect(() => { if (replyTarget) setReply(replyTarget); }, [replyTarget]);
+  const [retryBusy, setRetryBusy] = useState(false);
+  const rerunOperation = useRef(createMatterOperationIds());
+  const [queued, setQueued] = useState<string>();
+  const receivedRun = useRef<string | undefined>(undefined);
+  const run = detail?.runs[0];
+  const activeRunId = matter && 'activeRunId' in matter ? matter.activeRunId : null;
+  const generation = JSON.stringify([workspaceId, matterId, matter?.status, activeRunId, run?.sessionId, run?.followUpEpoch, run?.state]);
+  const rerunQueued = queued === generation || read.messages.some(message => message.pending)
+    || read.pendingInputs?.some(item => item.threadTarget.kind === 'matter' && item.threadTarget.matterId === matterId);
+  const finalizing = retryBusy || run?.finalizationState?.kind === 'queued' || run?.finalizationState?.kind === 'running';
+  const recoverable = run?.finalizationState?.kind === 'exhausted' || !!run?.exhaustedWake;
+  useEffect(() => {
+    if (queued && queued !== generation) {
+      receivedRun.current = undefined;
+      setQueued(undefined);
+      rerunOperation.current.clear();
+    }
+  }, [generation, queued]);
   const decision = matter?.needsYouDecision?.answerReceiptId ? null : matter?.needsYouDecision;
   const decisionRows = matterLedgerDecisions(detail?.activities ?? [], matter?.needsYouDecision);
   const activeMode = mode === 'decision' && !decision ? 'message' : mode;
@@ -248,15 +269,22 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
     finally { submitLock.current = false; setBusy(false); }
   }
   async function rerun() {
-    if (!matter || submitLock.current) return;
+    if (!matter || submitLock.current || rerunQueued || receivedRun.current === generation || finalizing) return;
     submitLock.current = true;
     setBusy(true);
+    setError('');
+    const inputId = rerunOperation.current.for(generation);
     try {
-      await clientApi.projectAgentSubmitInput({
-        workspaceId, matterId, inputId: crypto.randomUUID(), surface: 'desktop',
+      const result = await clientApi.projectAgentSubmitInput({
+        workspaceId, matterId, inputId, surface: 'desktop',
         text: i18n.t('projectAgent.matterDetail.runAgainPrompt'),
       });
-    } finally { submitLock.current = false; setBusy(false); }
+      if (!projectInputWasReceived(result, workspaceId, inputId)) throw Error();
+      receivedRun.current = generation;
+      setQueued(generation);
+      void read.reload();
+    } catch { setError('RERUN_FAILED'); }
+    finally { submitLock.current = false; setBusy(false); }
   }
   async function confirm() {
     if (!matter || !awaitingConfirmation || submitLock.current) return;
@@ -282,7 +310,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
     finally { submitLock.current = false; setBusy(false); }
   }
   const refresh = () => { setError(''); void read.reload(); };
-  const copy = error || read.error;
+  const copy = error === 'RERUN_FAILED' ? null : error || read.error;
   const deliveryCandidate = matter?.delivery?.review?.candidate;
   const deliveryTask = deliveryCandidate && 'sessionId' in deliveryCandidate
     ? matterEvidenceTask((detail?.runs ?? []).find(run =>
@@ -347,8 +375,11 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
                 onClick={() => setChange('reopen')}>{i18n.t('projectAgent.matterDetail.reopen')}</button> : null}
             createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt}
             notice={<>
+              {run && <Finalization key={JSON.stringify([matterId, run.sessionId, run.followUpEpoch, run.resultRevision])}
+                workspaceId={workspaceId} matterId={matterId} run={run} zh={isZh} refresh={refresh}
+                onReply={id => setReply({ id })} onBusy={setRetryBusy} rerunQueued={rerunQueued} disabled={busy} />}
               {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
-              {showReviewCallout && presented ? <div
+              {showReviewCallout && presented && !(run?.finalizationState && (isReviewFailed || isReviewActive)) ? <div
                 className={`matter-callout-card is-review${isReviewFailed ? ' is-review-failed' : ''}`}
                 data-review-phase={reviewPhase ?? 'awaiting_review'}
                 data-active={isReviewActive ? 'true' : undefined}
@@ -405,8 +436,13 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
                   <div className="matter-callout-copy">
                     <strong className="matter-callout-title"><PeerIcon name="warning" size={14} /><span>{failureCopy.title}</span></strong>
                     <span className="matter-callout-desc">{failureCopy.reason}</span>
+                    {recoverable && <span>{isZh ? '重新执行会开启新一轮执行，替代现有结果。' : 'Running again replaces this result.'}</span>}
                   </div>
-                  <button type="button" className="matter-role-go" disabled={busy} onClick={() => void rerun()}>{i18n.t(latestRun ? 'projectAgent.matterFailure.runAgain' : 'projectAgent.matterFailure.startRun')}</button>
+                  <button type="button" className={recoverable ? 'matter-ledger-cancel' : 'matter-role-go'}
+                    disabled={busy || rerunQueued || finalizing} onClick={() => void rerun()}>
+                    {rerunQueued ? (isZh ? '已排队，等待启动…' : 'Queued, waiting to start…')
+                      : i18n.t(latestRun ? 'projectAgent.matterFailure.runAgain' : 'projectAgent.matterFailure.startRun')}
+                  </button>
                 </div>
                 {latestRun ? <button type="button" className="matter-callout-sublink" onClick={() => onRun(latestRun)}>
                   <span>{calloutRunLabel(latestRun, detail.runs.length, false, i18n)}</span>
@@ -449,6 +485,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
                 {read.pendingInputsErrorCode && <p role="status">{i18n.t('projectAgent.delivery.queueUnavailable')}</p>}
               </section>
               <MatterDossier
+                replyTarget={hidden ? undefined : reply}
                 workspaceId={workspaceId}
                 matter={matter}
                 isZh={isZh}
@@ -471,7 +508,6 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
               />
             </>}
           />
-          {detail.runs[0] ? <Finalization key={JSON.stringify([matterId, detail.runs[0].sessionId, detail.runs[0].followUpEpoch, detail.runs[0].resultRevision])} workspaceId={workspaceId} matterId={matterId} run={detail.runs[0]} zh={isZh} refresh={refresh} /> : null}
           <div className="matter-frost-card">
             <details className="matter-fold matter-card-fold matter-ledger-links">
               <summary>
@@ -529,7 +565,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
           </button>
         </div>
       </div>
-      {error ? <p className="matter-error" role="alert">{isZh ? '输入已保留，可以刷新后重试' : 'Draft kept. Refresh and retry.'}</p> : null}
+      {error ? <p className="matter-error" role="alert">{error === 'RERUN_FAILED' ? (isZh ? '未能提交重新执行，请重试。' : 'Could not queue the run. Try again.') : isZh ? '输入已保留，可以刷新后重试' : 'Draft kept. Refresh and retry.'}</p> : null}
     </form> : null}
   </main>;
 }

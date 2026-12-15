@@ -1313,3 +1313,73 @@ fn ambiguous_upgrade_leaves_old_lease_meta_and_plan_untouched() {
         )
     );
 }
+
+#[test]
+fn thread_handoff_uses_direct_tail() {
+    let f = Fixture::new();
+    let turn = LiveDispatch {
+        scope: &f.scope,
+        workspace: f.workspace.path(),
+        conversation_id: &f.matter,
+        anchors: &[],
+        holds_lease: true,
+    };
+    let handoff = || {
+        f.service.handoff_supervised(
+            f.supervisor(),
+            &turn,
+            &json!({"matterId":f.matter,"operationId":"from-thread","brief":"Continue the work."}),
+        )
+    };
+    let tail = crate::supervisor::parent_coordination::fixture_direct_tail(
+        f.home.path(),
+        &f.scope,
+        &f.parent,
+    );
+    let next = handoff().unwrap();
+    let plan = f.plan(next["runId"].as_str().unwrap());
+    crate::supervisor::parent_coordination::assert_matter_target(&plan, &f.matter);
+    assert_eq!(plan["delegationOrigin"]["parentConversationId"], tail);
+    assert_eq!(
+        plan["delegationOrigin"]["matterThreadConversationId"],
+        f.matter
+    );
+}
+
+#[test]
+fn thread_handoff_refuses_invalid_parent_before_stopping() {
+    let f = Fixture::new();
+    let plan = f.plan(&f.run);
+    let doc = f.document();
+    let report = peer_store::MatterFiles::new(f.home.path())
+        .write_run_report(&f.matter, &f.run, 1, "Original report")
+        .unwrap();
+    ConversationStore::new(f.home.path())
+        .fixture_edit_metadata(&f.parent, |row| row["workspaceId"] = json!("foreign"))
+        .unwrap();
+    let turn = LiveDispatch {
+        scope: &f.scope,
+        workspace: f.workspace.path(),
+        conversation_id: &f.matter,
+        anchors: &[],
+        holds_lease: true,
+    };
+    let result = f.service.handoff_supervised(
+        f.supervisor(),
+        &turn,
+        &json!({"matterId":f.matter,"operationId":"invalid-parent","brief":"Continue the work."}),
+    );
+    assert!(
+        matches!(result,Err(MatterError::RuntimeRejected(e)) if e.code=="coordination_binding_invalid")
+    );
+    assert_eq!(f.document(), doc);
+    assert_eq!(f.plan(&f.run), plan);
+    assert_eq!(f.supervisor().list_workspace_plans(&f.scope).len(), 1);
+    assert_eq!(
+        peer_store::MatterFiles::new(f.home.path())
+            .read_artifact_slice(&f.matter, &report.relative_path, 0, report.bytes)
+            .unwrap()
+            .bytes,
+        b"Original report"
+    );
+}

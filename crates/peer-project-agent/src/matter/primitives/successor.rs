@@ -275,6 +275,9 @@ impl MatterService {
             return Err(MatterError::Rejected("LEASE_REQUIRED"));
         }
         let _guard = self.successor_guard(turn.scope, id)?;
+        let coordination_parent = supervisor
+            .matter_parent(turn.scope, id, turn.conversation_id)
+            .map_err(MatterError::RuntimeRejected)?;
         let operation = required_text(args, "operationId")?;
         validate_key(operation)?;
         let brief = required_text(args, "brief")?;
@@ -588,7 +591,7 @@ impl MatterService {
                     crate::SpawnSessionRequest {
                         workspace_id: turn.scope.to_owned(),
                         workspace_path: turn.workspace.to_owned(),
-                        parent_conversation_id: turn.conversation_id.to_owned(),
+                        parent_conversation_id: coordination_parent,
                         anchor_message_ids: if turn.anchors.is_empty() {
                             vec![operation.to_owned()]
                         } else {

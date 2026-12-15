@@ -2588,14 +2588,49 @@ impl SessionSupervisor {
         self.spawn_session_impl(req, None, None, None, None, handoff)
     }
 
+    pub(crate) fn matter_parent(
+        &self,
+        scope: &str,
+        target: &str,
+        invoking: &str,
+    ) -> Result<String, ProjectError> {
+        if target != invoking {
+            return Ok(invoking.to_owned());
+        }
+        let invalid = || ProjectError::code("coordination_binding_invalid");
+        let profile = self
+            .profiles
+            .read(scope)
+            .filter(|p| p.is_active())
+            .ok_or_else(invalid)?;
+        let store = peer_store::ConversationStore::new(&self.data_home);
+        let parent =
+            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
+                store.read_metadata(id).ok()?.metadata
+            })
+            .ok_or_else(invalid)?;
+        if parent == target
+            || !crate::runtime_binding::authorized_main_conversation(&store, &profile, &parent)
+                .map_err(|_| invalid())?
+        {
+            return Err(invalid());
+        }
+        Ok(parent)
+    }
+
     pub(crate) fn spawn_matter_session(
         &self,
-        req: SpawnSessionRequest,
+        mut req: SpawnSessionRequest,
         binding: crate::matter::RunBinding,
         require_independent_verifier: bool,
         handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         let _transition = self.transition_lock()?;
+        req.parent_conversation_id = self.matter_parent(
+            &req.workspace_id,
+            &binding.matter_id,
+            &req.parent_conversation_id,
+        )?;
         peer_store::matter::MatterStore::new(&self.data_home)
             .read(&req.workspace_id, |r| {
                 crate::orchestration::workbench::guard_matter(

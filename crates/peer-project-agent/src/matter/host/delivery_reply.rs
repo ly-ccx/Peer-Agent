@@ -386,6 +386,94 @@ mod tests {
     }
 
     #[test]
+    fn swallowed_retry_is_fenced_by_decisions_replies_and_successors() {
+        let f = Fixture::new();
+        let at = "2026-12-13T11:00:00.000Z";
+        for case in [
+            "revision_requested",
+            "accepted",
+            "awaiting_confirmation",
+            "reply",
+            "superseded",
+            "quiet",
+            "fallback",
+            "old",
+            "empty",
+        ] {
+            let (id, _, events) = f.seed_candidate(case, case, at);
+            for ms in [0, 15000, 75000] {
+                f.service
+                    .record_turn_failure(&f.scope, &events, ms, "model_timeout", Some(case))
+                    .unwrap();
+            }
+            let mut request = f.service.get(&f.scope, &id, &Default::default()).unwrap()["runs"][0]
+                ["exhaustedWake"]
+                .clone();
+            let outbox = request["outboxId"].as_i64().unwrap();
+            request["manualRetries"] = json!(1);
+            f.service.store.write(&f.scope, |tx| -> Result<()> {
+                assert!(tx.retry_terminal_wake(&id, outbox, 0, 80000)?);
+                assert!(tx.set_intent_state(outbox, "pending", "settled")?);
+                let mut doc = tx.get(&id)?;
+                let versions = current_versions(&doc);
+                doc["candidateReview"]["phase"] = json!(match case {
+                    "revision_requested" | "accepted" | "awaiting_confirmation" => case,
+                    _ => "review_failed"
+                });
+                if case == "superseded" {
+                    doc["activeRunId"] = json!("new");
+                    tx.link_run(&id, "new", 0, &json!({
+                        "sessionId":"new","role":"worker","executionMode":"write","followUpEpoch":0,
+                        "state":"settled","hostStatus":"failed","failureCode":"coordination_binding_invalid","briefRevision":1
+                    }))?;
+                }
+                tx.replace(&id, versions, &doc)?;
+                Ok(())
+            }).unwrap();
+            if matches!(case, "reply" | "quiet" | "fallback" | "old" | "empty") {
+                let time = if case == "old" {
+                    "2026-12-01T00:00:00.000Z"
+                } else {
+                    at
+                };
+                f.host.conversations().append_message_idempotent(&id,&json!({
+                    "id":if case=="fallback"{"reply-wake-fallback-test"}else{"reply-test"},
+                    "kind":"agent_reply","role":"assistant","turnId":"prior","createdAt":time,
+                    "content":match case{"quiet"=>"NO_REPLY","empty"=>"",_=>"A reply"},
+                    "meta":{"matterWakeEventIds":[events[0]["eventId"]]}
+                }),time,None).unwrap();
+            }
+            let detail = f.service.get(&f.scope, &id, &Default::default()).unwrap();
+            let state = &detail["runs"][0]["finalizationState"];
+            assert_eq!(
+                state["kind"] == "completed",
+                case == "reply",
+                "{case}: {state}"
+            );
+            if case == "superseded" {
+                assert_eq!(state["kind"], "superseded");
+                assert_eq!(state["bySessionId"], "new");
+            }
+            if matches!(
+                case,
+                "reply"
+                    | "superseded"
+                    | "revision_requested"
+                    | "accepted"
+                    | "awaiting_confirmation"
+            ) {
+                assert!(
+                    f.service
+                        .retry_finalization(&f.scope, &id, &request)
+                        .unwrap()
+                        .replay,
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn finalization_cards_and_stale_requests_respect_the_original_result() {
         let f = Fixture::new();
         let at = "2026-12-13T11:00:00.000Z";

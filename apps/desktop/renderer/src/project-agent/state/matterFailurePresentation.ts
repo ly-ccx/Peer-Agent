@@ -80,6 +80,10 @@ export function matterFailureCopy(
   const deliveryCode = safeCode(fact?.deliveryReasonCode);
   const checkoutCode = safeCode(fact?.failureReasonCode);
   const reasonCode = deliveryCode ?? checkoutCode ?? code;
+  if (reasonCode === 'coordination_binding_invalid') {
+    const reason = i18n.t('projectAgent.matterFailure.coordination_binding_invalid');
+    return { title: i18n.t(title), reason, plainReason: reason };
+  }
   const displayedCode = deliveryCode ?? code ?? checkoutCode;
   const key = reasonCode && Object.hasOwn(matterFailureReasonKeys, reasonCode)
     ? matterFailureReasonKeys[reasonCode as keyof typeof matterFailureReasonKeys]

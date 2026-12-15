@@ -70,6 +70,43 @@ fn binding(plan: &Value, worker: Option<&str>) -> Result<Binding, ProjectError> 
     Ok(binding)
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_direct_tail(
+    home: &std::path::Path,
+    scope: &str,
+    parent: &str,
+) -> &'static str {
+    let store = peer_store::ConversationStore::new(home);
+    let tail = "handoff-live-tail";
+    store
+        .create_direct_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(tail),
+                title: "New direct",
+                workspace_id: scope,
+                workspace_path: None,
+                role: "project_agent",
+                mode: "project_agent",
+                parent_conversation_id: None,
+                created_at: "2026-12-14T00:00:00.000Z",
+            },
+            parent,
+            &peer_protocol::runtime_harness::RuntimeBinding::default(),
+            None,
+        )
+        .unwrap();
+    store
+        .fixture_edit_metadata(parent, |row| row["handoffDestinationId"] = json!(tail))
+        .unwrap();
+    tail
+}
+
+#[cfg(test)]
+pub(crate) fn assert_matter_target(plan: &Value, target: &str) {
+    let bound = binding(plan, Some("fixture-worker")).unwrap();
+    assert_eq!(bound.target_conversation(), Some(target));
+}
+
 fn stopped(plan: &Value) -> bool {
     let origin = &plan["delegationOrigin"];
     origin["cancellation"].is_object()

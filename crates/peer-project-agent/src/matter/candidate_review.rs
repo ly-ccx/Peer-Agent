@@ -51,7 +51,7 @@ fn identity(doc: &Value, run: &Value) -> Option<Value> {
     }))
 }
 
-fn safe_excerpt(text: &str) -> String {
+pub(super) fn safe_excerpt(text: &str) -> String {
     let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let excerpt = lines
         .filter(|line| {
@@ -84,6 +84,33 @@ fn safe_excerpt(text: &str) -> String {
 
 fn wake_key(home: &Path, matter: &str, wake: &str) -> ActiveReviewKey {
     (home.to_path_buf(), matter.to_owned(), wake.to_owned())
+}
+
+pub(super) fn active(home: &Path, matter: &str, wake: &str) -> bool {
+    ACTIVE_REVIEWS
+        .lock()
+        .is_ok_and(|a| a.contains_key(&wake_key(home, matter, wake)))
+}
+
+pub(super) fn real_reply(row: &Value, revision: &str) -> bool {
+    row["kind"] == "agent_reply"
+        && row["role"] == "assistant"
+        && row["fallback"] != true
+        && row["id"].as_str().is_some_and(|id| {
+            !id.is_empty()
+                && !id.starts_with("reply-wake-fallback")
+                && !id.starts_with("wake-fallback-")
+        })
+        && row["content"].as_str().is_some_and(|s| {
+            !crate::quiet_reply::parse_quiet_reply(s)
+                .leading_text
+                .trim()
+                .is_empty()
+        })
+        && row["createdAt"]
+            .as_str()
+            .and_then(crate::parse_iso_ms)
+            .is_some_and(|at| crate::parse_iso_ms(revision).is_some_and(|result| at >= result))
 }
 
 fn phase(review: &Value, value: Phase) -> bool {
@@ -154,19 +181,22 @@ pub(super) fn review_projection(
         return Ok(review);
     }
     if saved["candidate"] == candidate
-        && [
-            Phase::AwaitingConfirmation,
-            Phase::RevisionRequested,
-            Phase::ReviewFailed,
-        ]
-        .into_iter()
-        .any(|value| phase(saved, value))
+        && (saved["phase"] == "accepted"
+            || [Phase::AwaitingConfirmation, Phase::RevisionRequested]
+                .into_iter()
+                .any(|value| phase(saved, value)))
     {
         return Ok(saved.clone());
     }
     let wake = tx.candidate_wake(id, session, epoch, revision)?;
     let Some((activity, state, payload)) = wake else {
-        return Ok(review);
+        return Ok(
+            if saved["candidate"] == candidate && phase(saved, Phase::ReviewFailed) {
+                saved.clone()
+            } else {
+                review
+            },
+        );
     };
     let wake_id = format!("matter-wake-{activity}");
     if let Ok(active) = ACTIVE_REVIEWS.lock()
@@ -178,6 +208,9 @@ pub(super) fn review_projection(
         }
         return Ok(review);
     }
+    if state != "pending" && saved["candidate"] == candidate && phase(saved, Phase::ReviewFailed) {
+        review = saved.clone();
+    }
     if state == "unknown" && payload["wakeRetry"]["exhausted"] == true {
         review["phase"] = json!(Phase::ReviewFailed);
         review["reasonCode"] = payload["wakeRetry"]["lastError"]
@@ -188,47 +221,14 @@ pub(super) fn review_projection(
     }
     // The committed row is authoritative across both historical settled wake
     // receipts and a crash after committing the reply but before settling the wake.
-    let history = ConversationStore::new(home).fold_committed(
-        id,
-        || (None, None::<(String, Value)>),
-        |(reply, prior), row, _| {
-            let received = row["meta"]["matterWakeEventIds"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(&wake_id)));
-            if row["kind"] == "agent_reply"
-                && row["role"] == "assistant"
-                && row["fallback"] != true
-                && row["id"].is_string()
-            {
-                let confirmation = json!({
-                    "phase":Phase::AwaitingConfirmation,"candidate":candidate,
-                    "replyMessageId":row["id"],"verification":run["candidateVerifierOutcome"],
-                    "leadSummary":safe_excerpt(row["content"].as_str().unwrap_or_default()),
-                });
-                if received {
-                    *reply = Some(confirmation);
-                } else if let Some(turn) = row["turnId"].as_str() {
-                    *prior = Some((turn.to_owned(), confirmation));
-                }
-            } else if received
-                && row["kind"] == "agent_turn"
-                && prior
-                    .as_ref()
-                    .is_some_and(|(turn, _)| row["turnId"] == *turn)
-            {
-                *reply = prior.take().map(|(_, confirmation)| confirmation);
-            }
-            Ok(())
-        },
-    );
-    let ((reply, _), _) = match history {
-        Ok(history) => history,
-        // The supervisor can publish the candidate before the wake creates its
-        // Matter thread. This absence supplies no receipt and leaves the wake pending.
-        Err(peer_store::StoreError::NotFound) => return Ok(review),
-        Err(_) => return Err(MatterStoreError::Unavailable.into()),
-    };
-    Ok(reply.unwrap_or(review))
+    if let (Some(reply), _) = super::finalization::receipt(home, id, &wake_id, run)? {
+        return Ok(json!({
+            "phase":Phase::AwaitingConfirmation,"candidate":candidate,
+            "replyMessageId":reply["id"],"verification":run["candidateVerifierOutcome"],
+            "leadSummary":safe_excerpt(reply["content"].as_str().unwrap_or_default()),
+        }));
+    }
+    Ok(review)
 }
 
 impl MatterService {
