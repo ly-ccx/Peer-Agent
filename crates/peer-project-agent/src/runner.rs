@@ -8156,6 +8156,7 @@ mod circuit_whitelist_tests {
 
         // Contrast: genuine provider transport/5xx errors via record_model_turn_failure DO trip it
         let provider_err = ModelError {
+            transport_kind: None,
             code: "model_http_error",
             observation: None,
             context_overflow_status: None,

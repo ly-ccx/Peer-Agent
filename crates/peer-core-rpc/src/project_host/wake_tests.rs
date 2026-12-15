@@ -2688,6 +2688,107 @@ async fn worker_abort_preserves_checkout_and_fences_replacement() {
 }
 
 #[tokio::test]
+async fn outbox_failure_after_terminal_turn_publishes_without_activity() {
+    use peer_project_agent::matter::MatterService;
+    use peer_store::matter::MatterStore;
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let engine = start_engine(home.path(), None);
+    let rt = &engine.project_host;
+    let (entry, profile) = rt
+        .host
+        .bind_workspace(project.path(), Some("Review Bot"))
+        .unwrap();
+    let ws = &entry.workspace_id;
+    rt.host.ensure_lease(ws).unwrap();
+    let id = seed_awaiting_review_matter(home.path(), ws, "op", "Review", "session", "activity");
+    let store = MatterStore::new(home.path());
+    let service = MatterService::new(home.path());
+    let outbox = store
+        .read(ws, |read| read.unwrap().terminal_wake_id(&id, "activity"))
+        .unwrap();
+    for ms in [0, 15000] {
+        store
+            .record_wake_outbox_failure(ws, &[outbox], ms, "model_transport_failed", None)
+            .unwrap();
+    }
+    let at = "2026-12-13T11:00:00.000Z";
+    rt.host
+        .conversations()
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(&id),
+                title: "Matter thread",
+                workspace_id: ws,
+                workspace_path: None,
+                role: "matter_thread",
+                parent_conversation_id: profile.agent_conversation_id.as_deref(),
+                mode: "project_agent",
+                created_at: at,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+    rt.host.conversations().append_message_idempotent(&id,&json!({
+        "id":"terminal","kind":"agent_turn","role":"assistant","turnId":"turn","createdAt":at,
+        "meta":{"matterWakeEventIds":["matter-wake-activity"]}
+    }),at,None).unwrap();
+    let before = service.get(ws, &id, &Default::default()).unwrap();
+    let queued = &before["runs"][0]["finalizationState"];
+    assert_eq!(queued["kind"], "queued");
+    assert_eq!(queued["lastErrorCode"], "model_transport_failed");
+    // Install just the production listener. No heartbeat or background dispatch.
+    rt.install_matter_listener();
+    let (client, server) = tokio::io::duplex(16384);
+    let (read, write) = tokio::io::split(server);
+    let connection = tokio::spawn(serve_connection(engine.clone(), read, write));
+    let mut client = BufReader::new(client);
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"core.initialize",
+            "params":{"protocolVersion":PROTOCOL_VERSION,"client":{"name":"test","version":"1.0.0"}}});
+    client
+        .write_all(format!("{init}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    timeout(DEADLINE, client.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["result"]["protocolVersion"],
+        PROTOCOL_VERSION
+    );
+
+    assert_eq!(
+        rt.host
+            .record_candidate_review_failure(ws, &id, "model_transport_failed")
+            .unwrap(),
+        1
+    );
+    let mut lines = client.lines();
+    timeout(Duration::from_secs(5), async {
+        let (mut bot, mut matter) = (false, false);
+        while !(bot && matter) {
+            let msg: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            bot |= msg["method"] == "project.bot.changed"
+                && msg["params"]["workspaceIds"] == json!([ws]);
+            if msg["method"] == "project.matter.changed" && msg["params"]["matterId"] == id {
+                matter = true;
+                let after = service.get(ws, &id, &Default::default()).unwrap();
+                assert_eq!(after["activities"], before["activities"]);
+                assert_eq!(after["runs"][0]["finalizationState"]["kind"], "exhausted");
+            }
+        }
+    })
+    .await
+    .unwrap();
+    connection.abort();
+}
+
+#[tokio::test]
 async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
     use peer_project_agent::matter::MatterService;
     use peer_store::matter::{MatterArtifactRecord, MatterStore, MatterStoreResult};

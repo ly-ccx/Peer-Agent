@@ -86,10 +86,11 @@ fn wake_key(home: &Path, matter: &str, wake: &str) -> ActiveReviewKey {
     (home.to_path_buf(), matter.to_owned(), wake.to_owned())
 }
 
-pub(super) fn active(home: &Path, matter: &str, wake: &str) -> bool {
+pub(super) fn active_started_at(home: &Path, matter: &str, wake: &str) -> Option<String> {
     ACTIVE_REVIEWS
         .lock()
-        .is_ok_and(|a| a.contains_key(&wake_key(home, matter, wake)))
+        .ok()
+        .and_then(|a| a.get(&wake_key(home, matter, wake)).cloned())
 }
 
 pub(super) fn real_reply(row: &Value, revision: &str) -> bool {
@@ -953,6 +954,7 @@ mod tests {
                     "wake_matter_thread",
                     &json!({
                         "sessionId": "run-timing",
+                        "wakeKind": "session_ended",
                         "status": "result_ready",
                         "followUpEpoch": 0,
                         "resultRevision": at,
@@ -979,6 +981,9 @@ mod tests {
             "startedAt must be valid ISO timestamp, got {started_at}"
         );
 
+        let progress = &during["runs"][0]["finalizationState"];
+        assert_eq!(progress["kind"], "running");
+        assert_eq!(progress["startedAt"], started_at);
         drop(guard);
 
         let after = service.get(scope, id, &DetailPage::default()).unwrap();

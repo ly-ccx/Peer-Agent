@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BotInputDeliveryRead, MatterActivity, MatterCandidateReview, MatterDetail, MatterGroup, MatterList, MatterListPage, MatterRun, MatterSummary, ProjectAgentActivity } from '@peer-agent/protocol';
+import { finalizationRefresh } from './finalizationRefresh';
 import { clientApi } from '../../clientApi';
 import { activityFromConversationSnapshot, isActivityRunning, mergeBotActivity } from '../state/botActivityState';
 import { createConversationRefresh } from '../state/conversationRefresh';
@@ -206,13 +207,17 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
       onRetry: () => refreshNow(),
     });
     transientRetry.current = transient;
+    // Reads are serialized. Discard an in-flight page set if its facts were invalidated.
+    let generation = 0;
     const reader = createConversationRefresh(async () => {
+      const version = generation;
+      const stale = () => !live || version !== generation;
       try {
         // Re-project the visible window on invalidation so revoked bodies cannot survive in the renderer.
         const count = runPages.current;
         const result = await clientApi.projectMatter({ method: 'get', workspaceId, matterId, page: {} });
         if (!result.ok) throw Error(result.code);
-        if (!live) return;
+        if (stale()) return;
         const runs = [...result.runs];
         let nextRunOffset = result.nextRunOffset;
         for (let page = 0; page < count && nextRunOffset !== null && live; page++) {
@@ -221,7 +226,7 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
           runs.push(...next.runs);
           nextRunOffset = next.nextRunOffset;
         }
-        if (!live) return;
+        if (stale()) return;
         let activities = result.activityPage?.items ?? result.activities;
         let before = result.activityPage?.nextCursor;
         for (let page = 0; page < activityPages.current && before && live; page++) {
@@ -230,9 +235,10 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
           activities = mergeActivities(older.activityPage.items, activities);
           before = older.activityPage.nextCursor;
         }
-        if (!live) return;
+        if (stale()) return;
         current = { ...result, runs: [...new Map(runs.map(run => [matterRunKey(run), run])).values()], nextRunOffset,
           activities, nextActivitySeq: before ? activities[0]?.seq ?? null : null };
+        recovery.update(current.runs[0]?.finalizationState);
         const value = current;
         setSnapshot(old => ({
           ...(old.matterId === matterId ? old : {}),
@@ -244,9 +250,9 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
           activity: old.matterId === matterId ? old.activity : null,
         }));
       } catch (error) {
-        if (!live) return;
+        if (stale()) return;
         const code = error instanceof Error ? error.message : 'MATTER_UNAVAILABLE';
-        if (['NOT_FOUND', 'MEMORY_ERASURE_PENDING', 'MEMORY_REFERENCE_UNAVAILABLE', 'UNSUPPORTED_SCHEMA', 'INVALID_CURSOR', 'MATTER_READ_REVOKED'].includes(code)) current = null;
+        if (['NOT_FOUND', 'MEMORY_ERASURE_PENDING', 'MEMORY_REFERENCE_UNAVAILABLE', 'UNSUPPORTED_SCHEMA', 'INVALID_CURSOR', 'MATTER_READ_REVOKED'].includes(code)) { current = null; recovery.update(); }
         setSnapshot(old => ({
           ...(current && old.matterId === matterId ? old : {}),
           matterId,
@@ -261,7 +267,7 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
       try {
         const readRevision = pushRevision;
         const thread = await clientApi.projectAgentReadConversation({ workspaceId, matterId, limit: 30 });
-        if (!live) return;
+        if (stale()) return;
         if (thread.code === 'MATTER_HISTORY_WITHHELD') {
           historyWithheld = true;
           transient.reset();
@@ -329,17 +335,20 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
           threadError: thread.ok ? null : thread.code ?? 'MATTER_UNAVAILABLE',
         }));
       } catch {
-        if (live) setSnapshot(old => ({ ...old, threadError: 'MATTER_UNAVAILABLE' }));
+        if (!stale()) setSnapshot(old => ({ ...old, threadError: 'MATTER_UNAVAILABLE' }));
       }
     }, { delayMs: 20 });
+    const recovery = finalizationRefresh(() => { void reader.request(); }, document);
     refresh.current = reader;
     refreshNow = () => { void reader.start(); };
     const offMatter = clientApi.onProjectMatterChanged?.(event => {
-      if (event.workspaceId === workspaceId && event.matterId === matterId) void reader.request();
+      if (event.workspaceId === workspaceId && event.matterId === matterId) { generation++; void reader.request(); }
     });
     const offBot = clientApi.onProjectAgentChanged?.(event => {
       if (event.workspaceIds?.length && !event.workspaceIds.includes(workspaceId)) return;
       if (event.memoryPolicyChanged) {
+        generation++;
+        recovery.update();
         current = null;
         setSnapshot({ matterId, value: null, messages: [], activity: null, error: null, threadError: null });
       }
@@ -366,7 +375,7 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
       }
     });
     void reader.request();
-    return () => { live = false; refresh.current = null; transient.stop(); reader.stop(); offMatter?.(); offBot?.(); offThread?.(); offActivity?.(); };
+    return () => { live = false; recovery.stop(); refresh.current = null; transient.stop(); reader.stop(); offMatter?.(); offBot?.(); offThread?.(); offActivity?.(); };
   }, [workspaceId, matterId]);
   const reload = useCallback(() => {
     transientRetry.current?.reset();

@@ -1328,6 +1328,7 @@ impl MatterService {
         reason: &str,
     ) -> Result<usize> {
         self.record_turn_failure(scope, events, now_ms, reason, None)
+            .map(|rows| rows.len())
     }
     pub(crate) fn record_turn_failure(
         &self,
@@ -1336,13 +1337,13 @@ impl MatterService {
         now_ms: i64,
         reason: &str,
         turn: Option<&str>,
-    ) -> Result<usize> {
+    ) -> Result<Vec<(String, u64)>> {
         let ids: Vec<i64> = events
             .iter()
             .filter_map(|event| event["matterOutboxId"].as_i64())
             .collect();
         if ids.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         Ok(self
             .store

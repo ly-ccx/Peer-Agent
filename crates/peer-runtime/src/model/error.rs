@@ -21,6 +21,68 @@ pub enum ModelFailurePhase {
     Terminal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Timeout,
+    Connect,
+    Eof,
+    Reset,
+    Tls,
+    Http2,
+    Body,
+    Other,
+}
+
+impl TransportKind {
+    fn classify(error: &reqwest::Error) -> Self {
+        if error.is_timeout() {
+            return Self::Timeout;
+        }
+        if request_error_matches(error, |e| e.is::<rustls::Error>()) {
+            return Self::Tls;
+        }
+        if request_error_matches(error, |e| {
+            e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+        }) {
+            return Self::Reset;
+        }
+        if request_error_matches(error, |e| {
+            e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+                || e.downcast_ref::<hyper::Error>()
+                    .is_some_and(hyper::Error::is_incomplete_message)
+        }) {
+            return Self::Eof;
+        }
+        if request_error_matches(error, |e| {
+            e.downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_parse_version_h2)
+        }) {
+            return Self::Http2;
+        }
+        if error.is_connect() {
+            Self::Connect
+        } else if error.is_body() || error.is_decode() {
+            Self::Body
+        } else {
+            Self::Other
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Connect => "connect",
+            Self::Eof => "eof",
+            Self::Reset => "reset",
+            Self::Tls => "tls",
+            Self::Http2 => "http2",
+            Self::Body => "body",
+            Self::Other => "other",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelError {
     pub code: &'static str,
@@ -29,6 +91,7 @@ pub struct ModelError {
     pub http_status: Option<u16>,
     pub sse_event_kind: Option<&'static str>,
     pub provider_code: Option<&'static str>,
+    pub transport_kind: Option<TransportKind>,
     pub failure_phase: Option<ModelFailurePhase>,
     pub retry_after_ms: Option<u64>,
     pub attempts_used: u32,
@@ -134,6 +197,7 @@ impl ModelError {
             http_status: None,
             sse_event_kind: None,
             provider_code: None,
+            transport_kind: None,
             failure_phase: None,
             retry_after_ms: None,
             attempts_used: 0,
@@ -175,7 +239,11 @@ impl ModelError {
         } else {
             "model_transport_failed"
         };
-        Self::new(code).at(phase)
+        let mut failure = Self::new(code).at(phase);
+        if !error.is_builder() {
+            failure.transport_kind = Some(TransportKind::classify(&error));
+        }
+        failure
     }
 
     pub(super) fn provider_event(kind: &'static str, value: &Value) -> Self {
@@ -431,6 +499,9 @@ impl ModelError {
         if let Some(phase) = self.failure_phase {
             fields.push(format!("failure_phase={phase:?}"));
         }
+        if let Some(kind) = self.transport_kind {
+            fields.push(format!("transport_kind={}", kind.label()));
+        }
         if let Some(status) = self.http_status {
             fields.push(format!("http_status={status}"));
         }
@@ -576,6 +647,48 @@ fn request_error_matches(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn transport_kind_is_allowlisted_and_discards_request_data() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/private?key=secret",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 2048];
+            let _ = stream.read(&mut buf).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for expected in [TransportKind::Eof, TransportKind::Connect] {
+            let err = client
+                .get(&url)
+                .bearer_auth("secret")
+                .header("x-private", "token")
+                .send()
+                .await
+                .unwrap_err();
+            let failure = ModelError::request_failed(err);
+            assert_eq!(failure.code, "model_transport_failed");
+            assert_eq!(failure.transport_kind, Some(expected));
+            let detail = failure.format_diagnostic().unwrap();
+            assert!(detail.contains(&format!("transport_kind={}", expected.label())));
+            for forbidden in [
+                "http",
+                "127.0.0.1",
+                "private",
+                "secret",
+                "token",
+                "Bearer",
+                "Authorization",
+            ] {
+                assert!(!detail.contains(forbidden));
+            }
+        }
+        server.await.unwrap();
+    }
 
     #[test]
     fn model_error_stays_small_enough_for_result_returns() {

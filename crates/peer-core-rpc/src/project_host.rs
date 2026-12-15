@@ -1027,6 +1027,20 @@ impl ProjectHostRuntime {
         })
     }
 
+    fn install_matter_listener(self: &Arc<Self>) {
+        let rt_matter = Arc::downgrade(self);
+        self.host.set_matter_changed_listener(Some(Arc::new(
+            move |workspace, matter, revision| {
+                if let Some(runtime) = rt_matter.upgrade() {
+                    runtime.emit_matter_changed(workspace, matter, revision);
+                    runtime.emit_changed(vec![workspace.to_owned()]);
+                    runtime.emit_conversation_changed(workspace, Some(matter));
+                    runtime.emit_conversation_changed(workspace, None);
+                }
+            },
+        )));
+    }
+
     fn start_loops(self: &Arc<Self>, cancel: CancellationToken) {
         crate::control::start_domains(self, &cancel);
         let (forwarder, rx) = activity::Forwarder::new();
@@ -1047,16 +1061,7 @@ impl ProjectHostRuntime {
                 }
             },
         )));
-        let rt_matter = Arc::downgrade(self);
-        self.host.set_matter_changed_listener(Some(Arc::new(
-            move |workspace, matter, revision| {
-                if let Some(runtime) = rt_matter.upgrade() {
-                    runtime.emit_matter_changed(workspace, matter, revision);
-                    runtime.emit_conversation_changed(workspace, Some(matter));
-                    runtime.emit_conversation_changed(workspace, None);
-                }
-            },
-        )));
+        self.install_matter_listener();
         // Heartbeat / yield monitor + periodic maintenance loop
         let rt_hb = Arc::clone(self);
         let cancel_hb = cancel;

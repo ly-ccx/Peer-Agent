@@ -307,7 +307,7 @@ export type FinalizationIdentity = { sessionId: string; followUpEpoch: number; r
 type ExhaustedWake = FinalizationIdentity & { attempts: number; lastErrorCode: string; lastAttemptAt: number; canRetry: boolean };
 export type FinalizationState = FinalizationIdentity & (
   | ({ kind: 'exhausted' } & ExhaustedWake)
-  | { kind: 'queued' | 'running'; attempts: number; nextAttemptAt: number | null }
+  | { kind: 'queued' | 'running'; attempts: number; nextAttemptAt: number | null; lastErrorCode?: string; startedAt?: string }
   | { kind: 'completed'; replyMessageId: string; summary: string; completedAt: string }
   | { kind: 'superseded'; bySessionId: string; latestHostStatus: string; latestFailureCode: string | null }
 );

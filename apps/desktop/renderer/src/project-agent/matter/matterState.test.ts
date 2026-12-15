@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import type { Matter, MatterActivity, MatterDetail, MatterList, MatterSummary, ProjectAgentActivity } from '@peer-agent/protocol';
+import { finalizationRefresh } from './finalizationRefresh.ts';
 import * as botActivityState from '../state/botActivityState.ts';
 import { createConversationRefresh } from '../state/conversationRefresh.ts';
 import * as conversationTransient from '../state/conversationTransient.ts';
@@ -86,6 +87,7 @@ function sampleMatterDetail(matterId: string): MatterDetail {
 }
 
 function mountMatterDetailHarness(options: {
+  readonly readDetail?: () => Promise<Record<string, unknown>>;
   readonly readConversation: (params: Record<string, unknown>) => Promise<Record<string, unknown>>;
 }) {
   const states: unknown[] = [];
@@ -97,14 +99,18 @@ function mountMatterDetailHarness(options: {
   let activityListener: ((event: ProjectAgentActivity) => void) | null = null;
   const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
+  let changed: (() => void) | undefined;
   const clientApi = {
-    projectMatter: async ({ matterId }: { matterId: string }) => ({
+    projectMatter: options.readDetail ?? (async ({ matterId }: { matterId: string }) => ({
       ok: true,
       version: 1,
       ...sampleMatterDetail(matterId),
-    }),
+    })),
     projectAgentReadConversation: options.readConversation,
-    onProjectMatterChanged: () => () => {},
+    onProjectMatterChanged(listener: (event: { workspaceId: string; matterId: string }) => void) {
+      changed = () => listener({ workspaceId: 'ws-1', matterId: 'matter-1' });
+      return () => { changed = undefined; };
+    },
     onProjectAgentChanged: () => () => {},
     onProjectAgentConversationChanged: () => () => {},
     onProjectAgentActivity: (listener: (event: ProjectAgentActivity) => void) => {
@@ -118,6 +124,7 @@ function mountMatterDetailHarness(options: {
   const exports = {} as typeof import('./matterState');
   runInNewContext(compiledMatterState, {
     exports,
+    document: Object.assign(new EventTarget(), { hidden: false }),
     setTimeout(fn: () => void, ms: number) {
       const handle = setTimeout(() => {
         pendingTimers.delete(handle);
@@ -131,6 +138,7 @@ function mountMatterDetailHarness(options: {
       clearTimeout(handle);
     },
     require(id: string) {
+      if (id === './finalizationRefresh') return { finalizationRefresh };
       if (id === 'react') {
         return {
           useState(initial: unknown) {
@@ -181,7 +189,7 @@ function mountMatterDetailHarness(options: {
     for (const timer of pendingTimers) clearTimeout(timer);
     pendingTimers.clear();
   };
-  return { render, emitActivity, unmount };
+  return { render, emitActivity, unmount, invalidate: () => changed?.() };
 }
 
 function row(matterId: string, number: number, status: MatterSummary['status'], needsYou = false): MatterSummary {
@@ -360,4 +368,41 @@ test('useMatterDetail filters live activity by workspaceId + matterId, guards st
   } finally {
     harness.unmount();
   }
+});
+
+test('detail drops a read invalidated mid-flight and performs a single queued catch-up', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  let reads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const harness = mountMatterDetailHarness({
+    readConversation: async () => ({ ok: true, messages: [] }),
+    readDetail: async () => {
+      if (++reads === 1) await gate;
+      const finalizationState = reads < 3 ? { kind: 'queued', nextAttemptAt: 16000 } : { kind: 'exhausted' };
+      return { ok: true, ...sampleMatterDetail('matter-1'), runs: [{ sessionId: 's', followUpEpoch: 0, finalizationState }] };
+    },
+  });
+  const render = () => harness.render('ws-1', 'matter-1').value?.runs[0]?.finalizationState?.kind;
+  try {
+    render();
+    t.mock.timers.tick(20);
+    await setImmediate();
+    harness.invalidate();
+    release();
+    await setImmediate();
+    assert.equal(render(), undefined);
+    t.mock.timers.tick(20);
+    await setImmediate();
+    assert.equal(render(), 'queued');
+    t.mock.timers.tick(16460);
+    await setImmediate();
+    assert.equal(reads, 2);
+    t.mock.timers.tick(20);
+    await setImmediate();
+    assert.equal(render(), 'exhausted');
+    t.mock.timers.tick(60000);
+    await setImmediate();
+    assert.equal(reads, 3);
+  } finally { harness.unmount(); }
 });
