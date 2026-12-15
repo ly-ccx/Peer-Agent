@@ -1437,6 +1437,66 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_wake_keeps_legacy_error_and_fences_old_manual_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MatterStore::new(dir.path());
+        create(&store, "matter", "op").unwrap();
+        let id = store
+            .write("scope", |tx| -> MatterStoreResult<i64> {
+                tx.activity(
+                    "matter",
+                    &mut Activity {
+                        activity_id: "event".into(),
+                        seq: 0,
+                        kind: "run_settled".into(),
+                        actor_kind: "host".into(),
+                        body: String::new(),
+                        payload: json!({}),
+                        operation_id: "result".into(),
+                        created_at: "2026-12-10T02:00:00.000Z".into(),
+                    },
+                )?;
+                tx.enqueue(
+                    "matter",
+                    "event",
+                    "wake_matter_thread",
+                    &json!({
+                        "wakeRetry":{"exhausted":true,"attempts":3,"lastError":"model_timeout"}
+                    }),
+                )?;
+                let id = tx.terminal_wake_id("matter", "event")?;
+                tx.set_intent_state(id, "pending", "unknown")?;
+                Ok(id)
+            })
+            .unwrap();
+        let retry = |scope, manual| {
+            store
+                .write(scope, |tx| tx.retry_terminal_wake("matter", id, manual, 1))
+                .unwrap()
+        };
+        assert!(!retry("other", 0));
+        assert!(retry("scope", 0));
+        for at in [1, 15001, 75001] {
+            store
+                .record_wake_outbox_failure(
+                    "scope",
+                    &[id],
+                    at,
+                    "model_transport_failed",
+                    Some("turn"),
+                )
+                .unwrap();
+        }
+        assert!(!retry("scope", 0));
+        assert!(retry("scope", 1));
+        let rows = store.read("scope", |read| read.unwrap().outbox(1)).unwrap();
+        let retry = &rows[0].payload["wakeRetry"];
+        assert_eq!(retry["manualRetryCount"], 2);
+        assert_eq!(retry["history"][0]["lastError"], "model_timeout");
+        assert_eq!(retry["history"][3]["turnId"], "turn");
+    }
+
+    #[test]
     fn wal_observation_preserves_integrity_and_version() {
         let dir = tempfile::tempdir().unwrap();
         let store = MatterStore::new(dir.path());

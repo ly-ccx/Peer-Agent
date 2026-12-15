@@ -115,11 +115,9 @@ impl SessionSupervisor {
         {
             None
         } else {
-            let snapshot = crate::worktree::candidate_gate_head(binding);
-            if snapshot.is_none() {
-                codes.push("invalid_or_dirty_commit".into())
-            }
-            snapshot
+            crate::worktree::candidate_gate_head(binding)
+                .map_err(|code| codes.push(code.into()))
+                .ok()
         };
         let mut evidence = Vec::new();
         for criterion in p["criterionResults"]
@@ -244,11 +242,13 @@ fn small_candidate_l1() {
     for i in 0..10 {
         std::fs::write(path.join(format!("file-{i}")), "test").unwrap()
     }
-    assert!(sup.admit_review(&mut plan));
-    let before = plan["verificationV2"]["revision"].clone();
+    assert!(!sup.admit_review(&mut plan));
+    assert_eq!(
+        plan["verificationV2"]["deterministic_gate"]["codes"][0],
+        "dirty_worktree"
+    );
     std::fs::write(path.join("file-0"), "edit").unwrap();
-    assert!(sup.admit_review(&mut plan));
-    assert_ne!(plan["verificationV2"]["revision"], before);
+    assert!(!sup.admit_review(&mut plan));
     #[cfg(unix)]
     {
         let link = path.join("alias");
@@ -344,8 +344,14 @@ async fn blocked_candidates_never_send_verifier_http() {
         assert!(!sup.admit_review(&mut copy), "{case}");
         let code = if matches!(case, "stub" | "missing") {
             "invalid_report"
+        } else if case == "no_commit" {
+            assert_eq!(
+                crate::worktree::candidate_gate_head(&json!({})),
+                Err("invalid_worktree_binding")
+            );
+            "no_code_changes"
         } else {
-            "invalid_or_dirty_commit"
+            "dirty_worktree"
         };
         assert_eq!(
             copy["verificationV2"]["deterministic_gate"]["codes"][0], code,

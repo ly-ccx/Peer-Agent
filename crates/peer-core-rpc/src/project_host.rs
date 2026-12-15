@@ -2120,11 +2120,26 @@ impl ProjectHostRuntime {
                 let worker_ws = ws.clone();
                 let worker_sid = sid.clone();
                 let worker_cancel = cancel.clone();
-                let joined = tokio::task::spawn_local(async move {
-                    worker
-                        .run_worker_task(&worker_ws, &worker_sid, &worker_cancel)
-                        .await;
-                })
+                let expected = rt.host.supervisor().find_plan_by_session(&ws, &sid);
+                let lease = rt.host.lease_epoch(&ws);
+                let live = peer_project_agent::session_projection::WorkerPhase::new(
+                    &ws,
+                    &sid,
+                    expected.as_ref().unwrap_or(&Value::Null),
+                );
+                let notify = Arc::clone(&rt);
+                let target = ws.clone();
+                let joined = tokio::task::spawn_local(peer_runtime::model::REQUEST_PHASE.scope(
+                    Box::new(move |phase| {
+                        live.publish(phase);
+                        notify.emit_changed(vec![target.clone()]);
+                    }),
+                    async move {
+                        worker
+                            .run_worker_task(&worker_ws, &worker_sid, &worker_cancel)
+                            .await;
+                    },
+                ))
                 .await;
                 if joined.is_ok() && !cancel.is_cancelled() {
                     rt.host.settle_worker_matter(&ws);
@@ -2132,6 +2147,23 @@ impl ProjectHostRuntime {
                 }
                 if let Err(error) = joined {
                     stderr_line(format_args!("project worker task {sid} exited: {error}"));
+                    if let Some(plan) = expected
+                        && plan["delegationOrigin"]["executionGeneration"].is_string()
+                    {
+                        match rt.host.supervisor().fail_worker_episode(
+                            &plan,
+                            &peer_project_agent::ProjectError::code("worker_runtime_aborted"),
+                            lease
+                                .as_deref()
+                                .is_some_and(|l| rt.host.holds_lease_generation(&ws, l)),
+                        ) {
+                            Ok(true) => rt.host.settle_worker_matter(&ws),
+                            Ok(false) => {}
+                            Err(err) => {
+                                stderr_line(format_args!("worker settlement {sid}: {}", err.code))
+                            }
+                        }
+                    }
                 }
                 if let Ok(mut active) = rt.active_workers.lock() {
                     active.remove(&sid);

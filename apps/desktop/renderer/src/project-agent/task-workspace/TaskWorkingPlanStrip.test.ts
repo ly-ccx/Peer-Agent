@@ -66,7 +66,7 @@ test('native disclosure replaces the pill with the plan and an accessible header
   assert.equal(toggle.props['aria-controls'], region.props.id);
   assert.equal(toggle.props.inert, false);
   assert.equal(region.props.inert, true);
-  assert.match(JSON.stringify(toggle), /Verify the output/);
+  assert.match(JSON.stringify(toggle), /In progress .*1 blocked/);
 
   toggle.props.onClick();
   const expanded = render();
@@ -84,7 +84,7 @@ test('native disclosure replaces the pill with the plan and an accessible header
   );
   const head = directDetailChildren[0];
   const headLabel = nodes(head, 'span').find(node => node.props.className === 'bot-working-plan-head-label');
-  assert.equal(Array.from(headLabel.props.children).join(''), 'Working plan · In progress');
+  assert.equal(Array.from(headLabel.props.children).join(''), 'Working plan · In progress (1 blocked)');
   const meterWrap = head.props.children.at(-1);
   assert.equal(meterWrap.props.className, 'bot-working-plan-meter-wrap');
   assert.equal(meterWrap.props.children.at(-1), close);
@@ -117,7 +117,7 @@ test('mini progress meter lives inside the header and switches to danger state w
   const head = nodes(runningZh, 'div').find(node => node.props.className === 'bot-working-plan-head');
   assert.ok(head);
   const headLabel = nodes(head, 'span').find(node => node.props.className === 'bot-working-plan-head-label');
-  assert.equal(Array.from(headLabel.props.children).join(''), '执行计划 · 进行中');
+  assert.equal(Array.from(headLabel.props.children).join(''), '执行计划 · 进行中（1 步受阻）');
   const runningTrack = nodes(head, 'div').find(node => node.props.role === 'progressbar');
   assert.ok(runningTrack);
   assert.equal(runningTrack.props['aria-label'], '执行计划');
@@ -148,7 +148,7 @@ test('mini progress meter lives inside the header and switches to danger state w
   };
   const blockedByStep = render({ workingPlan: blockedPlan, executionState: 'running' });
   const blockedFill = nodes(blockedByStep, 'div').find(node => node.props.className === 'bot-working-plan-fill');
-  assert.equal(blockedFill.props['data-status'], 'blocked');
+  assert.equal(blockedFill.props['data-status'], 'in_progress');
 
   const css = readFileSync(new URL('../styles/task-working-plan-strip.css', import.meta.url), 'utf8');
   assert.match(css, /\.bot-working-plan-head\s*\{[^}]*border-bottom:\s*1px solid var\(--chrome-hairline\)/);

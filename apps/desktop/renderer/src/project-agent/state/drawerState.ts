@@ -43,7 +43,19 @@ export interface DrawerStore {
   set(key: string, value: string): void;
 }
 
+type WorkerPhase = import('@peer-agent/protocol').WorkSession['workerPhase'];
+function readPhase(value: unknown): WorkerPhase {
+  const row = value as WorkerPhase;
+  if (!row) return;
+  switch (row.phase) {
+    case 'waiting_headers': case 'executing_tool': case 'settling': return { phase: row.phase };
+    case 'streaming': return Number.isSafeInteger(row.chars) && row.chars >= 0 && Number.isFinite(row.elapsedMs) && row.elapsedMs >= 0 ? row : undefined;
+    case 'retrying_backoff': return Number.isSafeInteger(row.attempt) && row.attempt >= 2 && Number.isFinite(row.delayMs) && typeof row.timeout === 'boolean' ? row : undefined;
+  }
+}
+
 export interface DrawerSession {
+  readonly workerPhase?: WorkerPhase;
   readonly runtimeIdentity?: import('./frozenRuntime.ts').RuntimeBadgeIdentity;
   readonly deliveryBinding?: WorkSessionDeliveryBinding;
   readonly followUpEpoch?: number;
@@ -289,7 +301,9 @@ export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18
   if (session.blockedReason && session.coordinationWakeFailure && !parentActive) {
     const { code, retryAtMs } = session.coordinationWakeFailure;
     const key = retryAtMs === null ? 'projectAgent.coordination.wakeFailed' : 'projectAgent.coordination.wakeRetry';
-    return coordinationText(i18n, key).replace('{code}', code);
+    const reason = code === 'model_timeout' ? i18n.t('projectAgent.matterFailure.model_timeout')
+      : code === 'model_transport_failed' ? i18n.t('projectAgent.matterFailure.model_transport_failed') : code;
+    return coordinationText(i18n, key).replace('{code}', reason);
   }
   if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason, parentActive);
   if (isActivelyVerifying(session)) return i18n.t('projectAgent.chat.activity.verification');
@@ -394,6 +408,7 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     ...(runtimeIdentity ? { runtimeIdentity } : {}),
     ...(record.matterId === null || typeof record.matterId === 'string' ? { matterId: record.matterId } : {}),
     ...(workingPlan ? { workingPlan } : {}),
+    workerPhase: record.status === 'running' ? readPhase(record.workerPhase) : undefined,
     ...(deliveryBinding ? { deliveryBinding } : {}),
     ...(typeof epoch === 'number' && Number.isSafeInteger(epoch) && epoch >= 0 ? { followUpEpoch: epoch } : {}),
     ...(readString(origin.parentSessionId) ? { parentSessionId: readString(origin.parentSessionId) } : {}),

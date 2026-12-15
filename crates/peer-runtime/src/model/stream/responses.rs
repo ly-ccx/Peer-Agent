@@ -16,6 +16,9 @@ pub(super) struct Responses {
     pub done: bool,
 }
 impl Responses {
+    pub(super) fn tool_bytes(&self) -> usize {
+        self.items.values().map(|v| v.args.len()).sum()
+    }
     pub(super) fn has_tool_intent(&self) -> bool {
         !self.items.is_empty()
     }

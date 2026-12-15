@@ -400,6 +400,7 @@ fn dispatch(
                 versions(&params)?,
                 string(&params, "reason")?,
             ),
+            "retry_finalization" if !control => host.retry_finalization(workspace, id()?, &params),
             "cancel" => service.cancel(
                 workspace,
                 operation,

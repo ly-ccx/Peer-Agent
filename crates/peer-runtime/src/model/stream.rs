@@ -105,6 +105,17 @@ impl Stream {
             },
         }
     }
+    pub fn tool_bytes(&self) -> usize {
+        match self {
+            Self::Chat(stream) => stream.tool_bytes(),
+            Self::Other(stream) => match &stream.decoder {
+                Decoder::Anthropic(decoder) => decoder.tool_bytes(),
+                Decoder::Responses(decoder) => decoder.tool_bytes(),
+                Decoder::Gemini(decoder) => decoder.tool_bytes(),
+            },
+        }
+    }
+
     pub fn has_tool_intent(&self) -> bool {
         match self {
             Self::Chat(stream) => stream.has_tool_intent(),

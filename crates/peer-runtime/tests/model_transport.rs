@@ -630,7 +630,7 @@ async fn retry_deadline_does_not_abort_model_stream_after_http_200() {
 }
 
 #[tokio::test]
-async fn retry_deadline_times_out_model_headers_without_the_full_request_deadline() {
+async fn admitted_headers_keep_the_full_request_deadline() {
     let (url, closed, thread, _request) = server(None);
     let model = NativeModel::new(
         ModelConfig {
@@ -641,7 +641,7 @@ async fn retry_deadline_times_out_model_headers_without_the_full_request_deadlin
             generation: GenerationOptions::default(),
         },
         None,
-        Duration::from_secs(3),
+        Duration::from_millis(600),
     )
     .unwrap();
     let started = std::time::Instant::now();
@@ -658,10 +658,10 @@ async fn retry_deadline_times_out_model_headers_without_the_full_request_deadlin
     assert_eq!(error.code, "model_timeout");
     assert_eq!(error.failure_phase, Some(ModelFailurePhase::Headers));
     assert!(
-        elapsed < Duration::from_secs(1),
-        "header wait must stop at the replay budget, elapsed {elapsed:?}"
+        elapsed >= Duration::from_millis(550),
+        "header wait must retain its configured budget, elapsed {elapsed:?}"
     );
-    tokio::time::timeout(Duration::from_secs(3), closed)
+    tokio::time::timeout(Duration::from_millis(600), closed)
         .await
         .unwrap()
         .unwrap()
@@ -701,4 +701,135 @@ async fn expired_retry_deadline_fails_model_before_connect() {
         "expired replay budget must fail before connect, elapsed {:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn heartbeats_and_stalled_publish_have_distinct_finite_budgets() {
+    for blocked in [false, true] {
+        let chunks = if blocked {
+            vec![(Duration::ZERO, chat_frame("partial", None))]
+        } else {
+            vec![(Duration::from_millis(50), ": heartbeat\n\n".into()); 32]
+        };
+        let (url, _done, thread) = streaming_server(chunks, true);
+        let model = NativeModel::new(
+            ModelConfig {
+                endpoint: url,
+                model: "model".into(),
+                provider: "openai".into(),
+                wire: Wire::Chat,
+                generation: GenerationOptions::default(),
+            },
+            None,
+            Duration::from_millis(1100),
+        )
+        .unwrap();
+        let result = model
+            .prepare_request(
+                "context",
+                &json!({"messages":[{"role":"user","content":"wait"}]}),
+                &json!([]),
+                &LiveHistory::default(),
+            )
+            .unwrap()
+            .send_with_deltas(&CancellationToken::new(), None, async |_| {
+                std::future::pending().await
+            })
+            .await;
+        let error = result.err().unwrap();
+        assert_eq!(error.code, "model_timeout");
+        assert_eq!(
+            error.failure_phase,
+            Some(if blocked {
+                ModelFailurePhase::Publish
+            } else {
+                ModelFailurePhase::NoProgress
+            })
+        );
+        thread.join().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_headers_then_108_seconds_of_live_deltas_survive_replay_window() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Instant, advance};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let model = NativeModel::new(
+        ModelConfig {
+            endpoint,
+            model: "model".into(),
+            provider: "openai".into(),
+            wire: Wire::Chat,
+            generation: GenerationOptions::default(),
+        },
+        None,
+        Duration::from_secs(45),
+    )
+    .unwrap();
+    let now = Instant::now();
+    let received = tokio::sync::Notify::new();
+    let client = async {
+        model
+            .prepare_request(
+                "context",
+                &json!({"messages":[{"role":"user","content":"long reply"}]}),
+                &json!([]),
+                &LiveHistory::default(),
+            )
+            .unwrap()
+            .send_with_deltas(
+                &CancellationToken::new(),
+                Some(now + Duration::from_secs(2)),
+                async |delta| {
+                    if matches!(delta, ModelDelta::Text(_)) {
+                        received.notify_one();
+                    }
+                    Ok(())
+                },
+            )
+            .await
+    };
+    let provider = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.set_nodelay(true).unwrap();
+        let mut request = vec![];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+        }
+        advance(Duration::from_secs(35)).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        for _ in 0..9 {
+            socket
+                .write_all(chat_frame("文", None).as_bytes())
+                .await
+                .unwrap();
+            received.notified().await;
+            advance(Duration::from_secs(12)).await;
+        }
+        socket
+            .write_all(format!("{}data: [DONE]\n\n", chat_frame("完", Some("stop"))).as_bytes())
+            .await
+            .unwrap();
+    };
+    // Prevent Tokio from jumping to the next timer while loopback I/O is pending.
+    let keep_clock_manual = async {
+        let start = std::time::Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "mock provider stalled"
+            );
+            tokio::task::yield_now().await;
+        }
+    };
+    let result = tokio::select! {r=async{tokio::join!(client,provider)}=>r.0,_=keep_clock_manual=>unreachable!()};
+    assert_eq!(result.unwrap().content, "文文文文文文文文文完");
+    assert!(now.elapsed() >= Duration::from_secs(143));
 }

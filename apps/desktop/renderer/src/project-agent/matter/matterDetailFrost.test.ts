@@ -515,7 +515,7 @@ test('MatterDetailView renders live pulse, elapsed timer, and live action for ac
   assert.doesNotMatch(failedHtml, /is-review-failed[^>]*data-active="true"/);
   assert.match(failedHtml, /data-peer-icon="warning"/);
   assert.match(failedHtml, /未能自动唤醒 peer-dev 进行验收/);
-  assert.match(failedHtml, /WAKE_RETRY_EXHAUSTED/);
+  assert.doesNotMatch(failedHtml, /WAKE_RETRY_EXHAUSTED/);
   assert.match(failedHtml, /class="matter-ledger-status"[^>]*data-review-phase="review_failed"/);
   assert.doesNotMatch(failedHtml, /class="matter-ledger-status"[^>]*data-active="true"/);
 });

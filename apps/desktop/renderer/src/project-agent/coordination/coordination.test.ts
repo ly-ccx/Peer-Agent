@@ -53,8 +53,8 @@ test('only the open coordination card moves the session to needs you and live pr
   assert.equal(formatDrawerSessionStatus(question, createI18n('zh-CN')), '协作助手已提问，等待主机器人回复');
   assert.equal(formatDrawerSessionStatus(question, createI18n('en-US'), undefined, true), "Main Bot is handling the sub-agent's question");
   const retry = readDrawerSession({ ...question, coordinationWakeFailure: { code: 'model_timeout', retryAtMs: 15000 } })!;
-  assert.match(formatDrawerSessionStatus(retry, createI18n('zh-CN')), /model_timeout.*自动重试/);
+  assert.match(formatDrawerSessionStatus(retry, createI18n('zh-CN')), /超时.*自动重试/);
   const failed = readDrawerSession({ ...handoff, coordinationWakeFailure: { code: 'model_timeout', retryAtMs: null } })!;
-  assert.match(formatDrawerSessionStatus(failed, createI18n('zh-CN')), /model_timeout.*检查模型/);
+  assert.match(formatDrawerSessionStatus(failed, createI18n('zh-CN')), /超时.*检查模型/);
   assert.equal(formatDrawerSessionStatus(handoff, createI18n('zh-CN')), '已收到你的决定，主机器人正在安排继续处理。');
 });

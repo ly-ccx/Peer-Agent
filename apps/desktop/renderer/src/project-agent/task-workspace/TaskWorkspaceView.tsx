@@ -20,6 +20,7 @@ import { CoordinationDecision } from '../coordination/CoordinationDecision';
 import { createMatterOperationIds } from '../matter/matterState';
 import { TaskBranchLineage } from './TaskBranchLineage';
 import { TaskEvidenceInspector, type InspectorTab } from './TaskEvidenceInspector';
+import { Finalization, WorkerProgress } from '../matter/Finalization';
 import { TaskWorkingPlanStrip } from './TaskWorkingPlanStrip';
 import { frozenTaskModel, type FrozenTaskModel } from './frozenTaskModel';
 import { taskFailure } from './taskFailureReason';
@@ -613,6 +614,8 @@ function TaskWorkspace({
           )}
         </div>
 
+        {running && session.workerPhase ? <WorkerProgress value={session.workerPhase} zh={isZh} /> : null}
+        {matterId && matterRun ? <Finalization workspaceId={workspaceId} matterId={matterId} run={matterRun} zh={isZh} /> : null}
         {/* Bottom Docked Task Touch Bar + Follow-up Composer */}
         <div className="bot-composer-shell">
           <div className="bot-composer-unit bot-task-composer-unit">

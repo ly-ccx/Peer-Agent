@@ -221,7 +221,7 @@ export type MatterDecision = MatterDecisionDraft & {
   answerReceiptId?: string;
   backfeedState?: string;
 };
-export type MatterGit = { repo: string | null; baseBranch: string | null; baseSha: string | null; taskBranch: string | null; isolation: string | null };
+export type MatterGit = { clean?: boolean; headSha?: string; filesChanged?: number; repo: string | null; baseBranch: string | null; baseSha: string | null; taskBranch: string | null; isolation: string | null };
 export type MatterArtifact = { kind?: string; ref?: string; path?: string; title?: string; label?: string };
 export type MatterDelivery = {
   summary: string;
@@ -287,7 +287,21 @@ export type VerificationV2 = {
   semantic_verification: SemanticVerification | null;
 };
 
+export const WORKTREE_GATE_CODES = ['invalid_or_dirty_commit', 'no_code_changes', 'dirty_worktree', 'invalid_worktree_binding'] as const;
+export type WorktreeGateCode = typeof WORKTREE_GATE_CODES[number];
+
+/** Display-only interpretation of pre-split evidence. Never changes the gate verdict. */
+export function worktreeGateReason(code: string, git?: MatterGit | null): WorktreeGateCode | undefined {
+  if (code === 'invalid_or_dirty_commit' && git?.clean === true && git.baseSha && git.baseSha === git.headSha && git.filesChanged === 0) {
+    return 'no_code_changes';
+  }
+  return WORKTREE_GATE_CODES.find(known => known === code);
+}
+
+export type FinalizationIdentity = { sessionId: string; followUpEpoch: number; resultRevision: string; outboxId: number; manualRetries: number };
 export type MatterRun = MatterRunFailure & {
+  reportPath?: string;
+  exhaustedWake?: FinalizationIdentity & { attempts: number; lastErrorCode: string; lastAttemptAt: number; canRetry: boolean };
   verificationV2?: VerificationV2;
   deliveryValidity?: string;
   legacyVerification?: SemanticVerification;
@@ -376,6 +390,7 @@ interface MatterRequests {
   close_preview: Scope & Target;
   handoff_runtime_preview: Scope & Target & { targetRuntime: import('./project.ts').WorkerRuntimeSpec };
   close: Write & Target & CAS & { summary?: string } & ({ force?: false } | { force: true; forceReason: string });
+  retry_finalization: Write & Target & FinalizationIdentity;
   force_close: Write & Target & CAS & { forceReason: string };
   handoff_runtime: Scope & Target & {
     targetRuntime: import('./project.ts').WorkerRuntimeSpec;
@@ -398,6 +413,7 @@ type ReadResults = {
   get: MatterDetail;
   export_markdown: Target & { markdown: string };
   resolve_deliverable: { deliverable: MatterDeliverable; path?: string; text?: string; dataUrl?: string; url?: string };
+  retry_finalization: Target & { claimed: boolean; revision: number };
   read_artifact: MatterArtifactRead;
   events: MatterEventsRead;
   request_revision: MatterRevisionReceipt;

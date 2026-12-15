@@ -37,7 +37,7 @@ function LiveExecutionDuration(props: Props & { title?: string }) {
 
 export function TaskExecutionDuration(props: Props) {
   const { surface, timing, i18n } = props;
-  const title = surface === 'header' ? taskExecutionTitle(timing, i18n) : undefined;
+  const title = surface === 'header' ? [i18n.locale.startsWith('zh') ? '累计用时（含等待时间）' : 'Elapsed time including waits', taskExecutionTitle(timing, i18n)].filter(Boolean).join('\n') : undefined;
   return isExecutionTicking(timing)
     ? <LiveExecutionDuration key={timing.startedAt} {...props} title={title} />
     : <DurationLabel {...props} now={0} title={title} />;

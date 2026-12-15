@@ -11,6 +11,9 @@ pub(super) struct Gemini {
     pub done: bool,
 }
 impl Gemini {
+    pub(super) fn tool_bytes(&self) -> usize {
+        self.calls.len()
+    }
     pub(super) fn has_tool_intent(&self) -> bool {
         !self.calls.is_empty()
     }

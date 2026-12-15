@@ -1,3 +1,10 @@
+/// Stable wire codes. Other gate reasons continue to round-trip in DeterministicGate.
+pub mod worktree_gate {
+    pub const NO_CODE_CHANGES: &str = "no_code_changes";
+    pub const DIRTY_WORKTREE: &str = "dirty_worktree";
+    pub const INVALID_BINDING: &str = "invalid_worktree_binding";
+    pub const INVALID_COMMIT: &str = "invalid_or_dirty_commit";
+}
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionStatus {
@@ -76,4 +83,19 @@ fn required_nullable_verdict() {
         .unwrap()
         .remove("semantic_verification");
     assert!(serde_json::from_value::<VerificationV2>(wire).is_err());
+}
+
+#[test]
+fn blocked_worktree_gate_roundtrips_legacy_and_current_codes() {
+    use worktree_gate::*;
+    for code in [
+        NO_CODE_CHANGES,
+        DIRTY_WORKTREE,
+        INVALID_BINDING,
+        INVALID_COMMIT,
+    ] {
+        let wire = serde_json::json!({"state":"blocked","codes":[code]});
+        let gate: DeterministicGate = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(gate).unwrap(), wire);
+    }
 }

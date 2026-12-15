@@ -544,7 +544,9 @@ impl PreparedRequest<'_> {
         mut publish: impl std::ops::AsyncFnMut(ModelDelta<'_>) -> Result<(), ModelError>,
         observed: impl FnOnce(i64, u64, bool),
     ) -> Result<ModelTurn, ModelError> {
-        use ModelFailurePhase::{Connect, FirstByte, Headers, MidStream, Terminal};
+        use ModelFailurePhase::{
+            Connect, FirstByte, Headers, MidStream, NoProgress, Publish, Terminal,
+        };
 
         let measurement = std::sync::OnceLock::new();
         let admit = || {
@@ -598,10 +600,11 @@ impl PreparedRequest<'_> {
                         }
                     }
                 };
-                // Replay budget covers connecting and receiving headers only.
+                // The replay window controls admission only. Each admitted send gets its own budget.
                 // It must not stay armed after a 2xx stream has started.
                 let budget = phase_budget(model.deadline, retry_deadline)
                     .map_err(|error| error.at(phase))?;
+                notify_phase(RequestPhase::WaitingHeaders);
                 let mut response = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(ModelError::new("CANCELLED")),
@@ -628,8 +631,9 @@ impl PreparedRequest<'_> {
                 if response.status().is_success() {
                     break response;
                 }
-                let budget = phase_budget(model.deadline, retry_deadline)
-                    .map_err(|error| error.at(phase))?;
+                // Preserve the admitted response's HTTP diagnosis even when a
+                // subsequent replay can no longer be scheduled.
+                let budget = model.deadline;
                 let read_error = async {
                     let mut body = Vec::new();
                     while let Some(chunk) = response_chunk(&mut response, model.deadline).await? {
@@ -672,35 +676,77 @@ impl PreparedRequest<'_> {
             if !sse_content_type_allowed(response.headers()) {
                 return Err(ModelError::new("model_content_type_invalid").at(Headers));
             }
-            // A validated 2xx event stream is paced by cancellation and the
-            // per-chunk idle deadline. The 60s replay window stops here, so a
-            // healthy long generation is not cut off mid-thought.
+            // Heartbeats reset the transport idle timer only. Text, reasoning
+            // and tool arguments renew the independent progress budget.
             let decoder = stream.as_mut().expect("one request decoder");
             let mut shown = 0;
             let mut shown_thinking = 0;
             let mut reported_tool_intent = false;
             let mut shown_reply = String::new();
-            while let Some(chunk) = response_chunk(&mut response, model.deadline).await? {
+            let start = tokio::time::Instant::now();
+            let mut last = start;
+            let mut emitted = None;
+            let mut chars = 0usize;
+            let mut progress = 0usize;
+            while let Some(chunk) = tokio::time::timeout_at(
+                last + model.deadline,
+                response_chunk(&mut response, model.deadline),
+            )
+            .await
+            .map_err(|_| ModelError::new("model_timeout").at(NoProgress))??
+            {
                 phase = MidStream;
                 decoder.push(&chunk)?;
+                let next = decoder.preview_text().len()
+                    + decoder.preview_thinking().len()
+                    + usize::from(decoder.has_tool_intent())
+                    + decoder.tool_bytes();
+                if next > progress {
+                    progress = next;
+                    last = tokio::time::Instant::now();
+                    chars += decoder.preview_text()[shown..].chars().count()
+                        + decoder.preview_thinking()[shown_thinking..].chars().count();
+                    if emitted.is_none_or(|t| last.duration_since(t) >= Duration::from_millis(600))
+                    {
+                        notify_phase(RequestPhase::Streaming {
+                            chars,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                        });
+                        emitted = Some(last);
+                    }
+                }
                 if !reported_tool_intent && decoder.has_tool_intent() {
-                    publish(ModelDelta::ToolIntent).await?;
+                    tokio::time::timeout(model.deadline, publish(ModelDelta::ToolIntent))
+                        .await
+                        .map_err(|_| ModelError::new("model_timeout").at(Publish))??;
                     reported_tool_intent = true;
                 }
                 let thinking = decoder.preview_thinking();
                 if thinking.len() > shown_thinking {
-                    publish(ModelDelta::Thinking(&thinking[shown_thinking..])).await?;
+                    tokio::time::timeout(
+                        model.deadline,
+                        publish(ModelDelta::Thinking(&thinking[shown_thinking..])),
+                    )
+                    .await
+                    .map_err(|_| ModelError::new("model_timeout").at(Publish))??;
                     shown_thinking = thinking.len();
                 }
                 let text = decoder.preview_text();
                 if text.len() > shown {
-                    publish(ModelDelta::Text(&text[shown..])).await?;
+                    tokio::time::timeout(model.deadline, publish(ModelDelta::Text(&text[shown..])))
+                        .await
+                        .map_err(|_| ModelError::new("model_timeout").at(Publish))??;
                     shown = text.len();
                 }
                 if reported_tool_intent {
                     let reply = decoder.reply_draft().unwrap_or_default();
                     if reply != shown_reply {
-                        publish(ModelDelta::ReplyDraft(&reply)).await?;
+                        tokio::time::timeout(
+                            model.deadline,
+                            publish(ModelDelta::ReplyDraft(&reply)),
+                        )
+                        .await
+                        .map_err(|_| ModelError::new("model_timeout").at(Publish))??;
                         shown_reply = reply;
                     }
                 }
@@ -792,7 +838,7 @@ impl PreparedRequest<'_> {
             })
     }
 }
-/// Remaining time for connect, response headers, or a non-2xx error body.
+/// Per-attempt budget for an admitted send.
 /// An already elapsed replay deadline fails immediately instead of starting I/O.
 fn phase_budget(
     deadline: Duration,
@@ -805,7 +851,7 @@ fn phase_budget(
     if now >= limit {
         return Err(ModelError::new("model_timeout"));
     }
-    Ok(deadline.min(limit.saturating_duration_since(now)))
+    Ok(deadline)
 }
 
 async fn response_chunk(
@@ -927,4 +973,32 @@ mod tests {
             );
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(
+    tag = "phase",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RequestPhase {
+    WaitingHeaders,
+    RetryingBackoff {
+        attempt: u32,
+        delay_ms: u64,
+        timeout: bool,
+    },
+    Streaming {
+        chars: usize,
+        elapsed_ms: u64,
+    },
+    ExecutingTool,
+    Settling,
+}
+tokio::task_local! {
+    /// Installed only by the isolated worker for its own execution lifetime.
+    pub static REQUEST_PHASE: Box<dyn Fn(RequestPhase) + Send + Sync>;
+}
+pub fn notify_phase(phase: RequestPhase) {
+    let _ = REQUEST_PHASE.try_with(|notify| notify(phase));
 }

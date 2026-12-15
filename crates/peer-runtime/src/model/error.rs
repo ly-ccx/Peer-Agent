@@ -16,6 +16,8 @@ pub enum ModelFailurePhase {
     Headers,
     FirstByte,
     MidStream,
+    NoProgress,
+    Publish,
     Terminal,
 }
 

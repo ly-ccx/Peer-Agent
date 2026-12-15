@@ -7,6 +7,7 @@ import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
+import { Finalization } from './Finalization';
 import { clientApi } from '../../clientApi';
 import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import { useCompositionGuard } from '../../app/hooks/useCompositionGuard';
@@ -324,6 +325,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
           <button className="matter-ghost" type="button" onClick={refresh}>{i18n.t('projectAgent.matterDetail.refresh')}</button>
         </div> : null}
         {detail && matter ? <>
+          {detail.runs[0] ? <Finalization key={JSON.stringify([matterId, detail.runs[0].sessionId, detail.runs[0].followUpEpoch, detail.runs[0].resultRevision])} workspaceId={workspaceId} matterId={matterId} run={detail.runs[0]} zh={isZh} refresh={refresh} /> : null}
           <MatterCover
             matter={matter}
             runs={detail.runs}
@@ -381,8 +383,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
                     : !reviewPhase || reviewPhase === 'awaiting_review' ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.waitHint', { host })}</span>
                     : null}
                   {matter.candidateReview?.leadSummary ? <span className="matter-callout-desc">{matter.candidateReview.leadSummary}</span> : null}
-                  {isReviewFailed && matter.candidateReview?.reasonCode
-                    ? <span className="matter-callout-desc matter-review-reason">{i18n.t('projectAgent.matterReview.failedReason', { code: matter.candidateReview.reasonCode })}</span> : null}
+                  {isReviewFailed && !detail.runs[0]?.exhaustedWake && matter.candidateReview?.reasonCode
+                    ? <span className="matter-callout-desc matter-review-reason">{i18n.t('projectAgent.matterReview.failedReason', { code: isZh ? '请检查模型连接后重试' : 'Check the model connection' })}</span> : null}
                 </div>
               </div> : null}
               {ownerWait ? <div className="matter-callout-card is-owner">
