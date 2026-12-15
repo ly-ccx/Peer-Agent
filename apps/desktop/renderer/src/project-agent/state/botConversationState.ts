@@ -860,6 +860,9 @@ export function readBotCards(value: unknown): BotChatCard[] {
       && typeof record.number === 'number' && Number.isSafeInteger(record.number) && record.number > 0
       && (disposition === 'awaiting_confirmation' || disposition === 'needs_owner_decision' || disposition === 'review_failed')
       ? { matterId, number: record.number, title: readString(record.title).slice(0, 240), disposition,
+          runId: readString(record.runId), resultRevision: readString(record.resultRevision),
+          followUpEpoch: typeof record.followUpEpoch === 'number' ? record.followUpEpoch : undefined,
+          briefRevision: typeof record.briefRevision === 'number' ? record.briefRevision : undefined,
           verification: readString(record.verification),
           changedFileCount: typeof record.changedFileCount === 'number' ? record.changedFileCount : undefined,
           reportBytes: typeof record.reportBytes === 'number' ? record.reportBytes : undefined,

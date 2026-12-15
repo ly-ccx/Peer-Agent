@@ -259,10 +259,18 @@ fn row_summary(
     let mut lifecycle_run = None;
     let mut projected_doc = None;
     let mut candidate_review = Value::Null;
+    let mut finalization = None;
     if let Some(read) = read
         && (matches!(
             latest_host_status.as_deref(),
-            Some("result_ready" | "accepted" | "verifying" | "blocked" | "cancelled")
+            Some(
+                "verification_failed"
+                    | "result_ready"
+                    | "accepted"
+                    | "verifying"
+                    | "blocked"
+                    | "cancelled"
+            )
         ) || (run_count > 0 && latest_host_status.is_none())
             || worker_wait_run(doc).is_some()
             || doc["status"] == "delivered")
@@ -277,12 +285,27 @@ fn row_summary(
                 latest_host_status = Some(status.to_owned());
             }
         }
-        candidate_review = super::candidate_review::review_projection(
+        candidate_review = super::candidate_review::project_review(
             home,
             read,
             &candidate_document(doc),
             &latest_run,
+            false,
         )?;
+        finalization = super::finalization::projection(read, doc, &latest_run, home, None, false)?;
+        if let Some(wake) = &finalization {
+            let phase = match wake["kind"].as_str() {
+                Some("running") => "reviewing",
+                Some("queued") => "awaiting_review",
+                _ => "review_failed",
+            };
+            if candidate_review.is_null() || candidate_review["phase"] == "review_failed" {
+                candidate_review = json!({"phase":phase,"candidate":{"runId":wake["sessionId"],"followUpEpoch":wake["followUpEpoch"],"resultRevision":wake["resultRevision"],"briefRevision":doc["briefRevision"]}});
+            }
+        }
+        if doc["status"] == "delivered" && doc["candidateReview"]["candidate"].is_object() {
+            candidate_review["candidate"] = doc["candidateReview"]["candidate"].clone();
+        }
         if superseded_worker_wait(doc, Some(&latest_run)) {
             let projected = projected_doc.insert(doc.clone());
             set_state(projected, Status::InProgress, None)?;
@@ -320,6 +343,13 @@ fn row_summary(
     });
     if let Some(waiting) = waiting_on {
         summary["waitingOn"] = json!(waiting);
+    }
+    if unresolved_decision(doc) {
+        summary["decisionQuestion"] = doc["needsYouDecision"]["question"].clone();
+    }
+    if let Some(wake) = finalization {
+        summary["finalizationState"] =
+            json!({"kind":wake["kind"],"canRetry":wake["canRetry"]==true});
     }
     if candidate_review.is_object() {
         summary["candidateReview"] = candidate_review;

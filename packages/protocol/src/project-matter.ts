@@ -86,8 +86,10 @@ export type MatterDeliverable = {
 };
 export type MatterActions = Readonly<Record<'send' | 'comment' | 'answer' | 'export' | 'cancel' | 'reopen', boolean>>;
 export type MatterReviewPhase = 'submitting' | 'verifying' | 'awaiting_review' | 'reviewing'
-  | 'awaiting_confirmation' | 'needs_owner_decision' | 'revision_requested' | 'delivered' | 'review_failed';
+  | 'awaiting_confirmation' | 'needs_owner_decision' | 'revision_requested' | 'delivered' | 'review_failed' | 'accepted';
+type CandidateIdentity = { runId: string; followUpEpoch: number; resultRevision: string; briefRevision: number };
 export type MatterCandidateReview = {
+  candidate?: CandidateIdentity;
   phase: MatterReviewPhase;
   startedAt?: string | null;
   verification?: string | null;
@@ -96,7 +98,7 @@ export type MatterCandidateReview = {
   replyMessageId?: string;
   activitySeq?: number | null;
 };
-export type MatterCandidateReviewReceipt = {
+export type MatterCandidateReviewReceipt = Partial<CandidateIdentity> & {
   matterId: string;
   number: number;
   title: string;
@@ -111,6 +113,9 @@ export type MatterCandidateReviewReceipt = {
 };
 
 export type MatterSummary = {
+  updatedAt?: string;
+  decisionQuestion?: string;
+  finalizationState?: { kind: 'running' | 'queued' | 'exhausted'; canRetry: boolean };
   waitLinks?: readonly MatterWaitLink[];
   openGate?: DecisionGate;
   lastGate?: DecisionGate;

@@ -61,15 +61,16 @@ fn retryable(
     home: &Path,
     card: Option<&str>,
 ) -> Result<Option<Value>> {
-    Ok(projection(read, doc, run, home, card)?.filter(|v| v["kind"] == "exhausted"))
+    Ok(projection(read, doc, run, home, card, true)?.filter(|v| v["kind"] == "exhausted"))
 }
 
-fn projection(
+pub(super) fn projection(
     read: &MatterRead<'_>,
     doc: &Value,
     run: &Value,
     home: &Path,
     card: Option<&str>,
+    read_reply: bool,
 ) -> Result<Option<Value>> {
     let id = matter_id(doc)?;
     let (Some(session), Some(epoch), Some(revision)) = (
@@ -110,7 +111,11 @@ fn projection(
         "outboxId":read.terminal_wake_id(id,&activity)?, "sessionId":session,
         "followUpEpoch":epoch, "resultRevision":revision, "manualRetries":manual
     });
-    let (reply, turn) = receipt(home, id, &wake, run)?;
+    let (reply, turn) = if read_reply {
+        receipt(home, id, &wake, run)?
+    } else {
+        (None, false)
+    };
     if let Some(reply) = reply {
         result["kind"] = json!("completed");
         result["summary"] = json!(candidate_review::safe_excerpt(
@@ -209,7 +214,7 @@ impl MatterService {
         if !activity::protected_history(doc) {
             return Ok(());
         }
-        if let Some(wake) = projection(read, doc, run, &self.home, None)? {
+        if let Some(wake) = projection(read, doc, run, &self.home, None, true)? {
             if wake["kind"] == "exhausted" {
                 let mut legacy = wake.clone();
                 legacy.as_object_mut().ok_or_else(invalid)?.remove("kind");

@@ -1,5 +1,6 @@
 import { TaskCancellationProvider } from '../state/TaskCancellation';
-import { useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { ActiveMatterContext } from '../matter/MainChatReview';
+import { useContext, useCallback, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Overlay } from '../../app/components/Overlay';
 import { clientApi } from '../../clientApi';
 import { EvidenceView } from '../drawer/EvidenceView';
@@ -32,7 +33,7 @@ export function MatterSplit({
   i18n,
   botName,
 }: {
-  target: PageMatterRef & { focusDecision?: boolean; dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string };
+  target: PageMatterRef & { focusDecision?: boolean; replyTarget?: { id: string }; dossier?: 'report' | 'spec' | 'diff' | 'timeline'; diffPath?: string };
   full: boolean;
   hidden: boolean;
   embedded?: boolean;
@@ -47,8 +48,13 @@ export function MatterSplit({
 }) {
   const back = useRef<HTMLButtonElement>(null);
   const evidenceTrigger = useRef<HTMLElement | null>(null);
-  useLayoutEffect(() => { if (!target.focusDecision) back.current?.focus({ preventScroll: true }); }, [target.matterId, target.focusDecision]);
+  useLayoutEffect(() => { if (!target.focusDecision && !target.replyTarget) back.current?.focus({ preventScroll: true }); }, [target.matterId, target.focusDecision]);
   const read = useMatterDetail(target.workspaceId, target.matterId);
+  const publish = useContext(ActiveMatterContext);
+  useLayoutEffect(() => {
+    publish?.(read.value);
+    return () => publish?.(null);
+  }, [publish, read.value]);
   const [evidence, setEvidence] = useState<{
     evidenceRef: string; turnId?: string; matterId: string; task?: { sessionId: string; planId: string; followUpEpoch: number };
   } | null>(null);
@@ -114,6 +120,7 @@ export function MatterSplit({
   };
   const pane = <MatterDetailView
     {...target}
+    focusRequest={target}
     read={read}
     hidden={hidden || !!activeEvidence}
     botName={botName}

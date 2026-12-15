@@ -1,3 +1,4 @@
+import { MainChatReviewStrip, NeedsYouActionStrip } from '../matter/MainChatReview';
 import { BotProjectMaterials } from './BotProjectMaterials';
 import { displayShortcut, useDesktopShortcutHandler, useDesktopShortcuts } from '../../app/state/desktopShortcuts';
 import { interactionLayers } from '../../app/components/interactionLayers';
@@ -409,7 +410,7 @@ function BotConversationContent({
     <GlobalConciergeContext.Provider value={globalConciergeValue}>
     {projectMaterialsTarget && createPortal(<BotProjectMaterials workspaceId={workspaceId} index={workIndex}
       rows={conversation.rows} messages={conversation.messages} i18n={i18n} onOpenTask={onLocateSession} />, projectMaterialsTarget)}
-    <BotWorkPanel quietWaits={conversation.quietFeed?.activeWaits} suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
+    <BotWorkPanel mainChat={!activeConversationId} quietWaits={conversation.quietFeed?.activeWaits} suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
       headerTarget={workPanelTarget} i18n={i18n}
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}
@@ -431,6 +432,7 @@ function BotConversationContent({
     <div ref={thread} className="bot-convo" hidden={Boolean(taskWorkspace || matterPane)} style={{
       '--bot-message-accent': avatar.kind === 'generated' ? resolveCatTheme(avatar.color).accent : generateAvatar(workspaceId).color,
     } as CSSProperties}>
+      <MainChatReviewStrip />
       {global && viewing && !taskWorkspace && !matterPane && newConversationTarget ? createPortal(
       <button type="button" className="bot-profile is-icon"
         title={`${i18n.t('globalBot.conversation.new')} (${displayShortcut(bindings.newConversation.accelerator)})`} aria-label={i18n.t('globalBot.conversation.new')}
@@ -583,6 +585,7 @@ function BotConversationContent({
       {conversation.stopError ? <p className="bot-thread-error" role="alert">{i18n.t('projectAgent.chat.stopFailed')}</p> : null}
       <ObligationGrantList grants={obligations.grants} error={obligations.error} writer={obligations.writer} submittingId={obligations.submittingId}
         i18n={i18n} onConfirm={obligations.confirm} onReject={obligations.reject} onRetry={obligations.retry} />
+      <NeedsYouActionStrip />
       <BotConversationComposer key={`composer:${workspaceId}`} workspaceId={workspaceId}
         conversation={conversation} profile={profile} waitingForModel={waitingForModel} modelControls={modelControls} label={label} i18n={i18n} taskRequest={taskRequest}
         citeRequest={citeRequest} onOpenTask={onLocateSession} onOpenRuntimes={onOpenRuntimes}

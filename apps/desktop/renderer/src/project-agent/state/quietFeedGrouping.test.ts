@@ -153,3 +153,12 @@ test('icon recency, deduplication, ordering, burst boundary and unknown duration
     ['Handled quietly', 'Worked for <1s', 'Worked for <1s', 'Worked for 25s', 'Worked for 1m 1s'],
   );
 });
+
+test('review milestones remain visible between collapsed digests without displacing live waits', () => {
+  const review = item(3, { kind: 'worker_delivery', matterId: 'm', matterNumber: 56, targetTitle: '交付',
+    outcome: 'succeeded', summary: '确认', executor: actor, reviewPhase: 'awaiting_confirmation', replyMessageId: 'reply' });
+  const segments = group([item(1), item(2), review, item(4), item(5)], [wait]);
+  assert.deepEqual(segments.map(segment => segment.type), ['quiet_digest', 'quiet_single', 'quiet_digest']);
+  assert.equal(segments[1]?.type === 'quiet_single' && segments[1].item.id, '3');
+  assert.equal(segments[2]?.type === 'quiet_digest' && segments[2].activeWaits[0], wait);
+});

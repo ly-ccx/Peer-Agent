@@ -648,6 +648,7 @@ test('MatterSplit uses single-layer breadcrumb back nav, Frost evidence pane, hi
 
   const hookReact = {
     ...React,
+    useContext: () => null,
     useState<T>(initial: T | (() => T)) {
       const idx = stateIndex++;
       if (!(idx in states)) states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
@@ -677,6 +678,7 @@ test('MatterSplit uses single-layer breadcrumb back nav, Frost evidence pane, hi
     exports: splitExports,
     require(id: string) {
       if (id === 'react') return hookReact;
+      if (id === '../matter/MainChatReview') return { ActiveMatterContext: {} };
       if (id === 'react/jsx-runtime') return jsx;
       if (id === '../state/TaskCancellation') return { TaskCancellationProvider: ({ children }: { children: React.ReactNode }) => children };
       if (id === '../../app/components/Overlay') return { Overlay: () => null };

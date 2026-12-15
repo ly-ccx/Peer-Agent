@@ -131,6 +131,10 @@ pub enum QuietTimelinePayload {
         summary: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         pr_number: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review_phase: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_message_id: Option<String>,
     },
     EventWaitSettled {
         wait_id: String,

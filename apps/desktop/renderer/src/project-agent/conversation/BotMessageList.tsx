@@ -1,3 +1,4 @@
+import { MainMatterContext } from '../matter/MainChatReview';
 import { QuietRail, quietSlots } from './QuietOrchestrationDigest';
 import { HandoffReceiptScope } from './HandoffReceiptScope';
 import { conversationRuntimeKind, conversationRuntimeManifestId } from '../state/frozenRuntime';
@@ -5,7 +6,7 @@ import { executorKindFromRuntime, FrozenExecutorBadge } from '../ExecutorIcon';
 import { BOT_CONTEXT_BOUNDARY_KIND, type InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { BotAvatar as BotAvatarModel } from '@peer-agent/protocol';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { TaskConversationRequest } from '../state/taskConversationState';
 import {
   formatConversationSeparator,
@@ -161,6 +162,7 @@ export function BotMessageList({
   const previousRows = useRef({ keys: rowKeys, followRequestId });
   const followingNewInput = previousRows.current.followRequestId !== followRequestId;
   useLayoutEffect(() => { previousRows.current = { keys: rowKeys, followRequestId }; }, [rowKeys, followRequestId]);
+  const mainMatters = useContext(MainMatterContext);
   const scroll = useConversationWindow(rows, highlightedId, highlightRequestId, followRequestId, { identity: readingIdentity, historyRevision, ready, hasOlder, locateMessage, rememberReading, canRememberReading, detached, onFollowLatest, onLoadNewer, preserveMessageId: expandedReplyId ?? expandedReplyThreadId });
   const slots = useMemo(() => quietFeed && quietSlots({ rows, quietItems: quietFeed.items, activeWaits: quietFeed.activeWaits }), [rows, quietFeed]);
   const rail = { avatar, label, workspaceId, i18n, beforeProcessToggle: scroll.holdPosition };
@@ -322,10 +324,10 @@ export function BotMessageList({
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterRunFailure ? (
           <MatterFailureReceipt receipt={row.message.cards[0].matterRunFailure} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.kind === 'decision_gate' ? (
-          <ChatGate workspaceId={workspaceId} payload={row.message.cards[0].actions?.find(a => a.id === 'open_matter')?.payload}
+          mainMatters ? null : <ChatGate workspaceId={workspaceId} payload={row.message.cards[0].actions?.find(a => a.id === 'open_matter')?.payload}
             i18n={i18n} enabled={actionsReady} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterCandidateReview ? (
-          <MatterCandidateReviewCard receipt={row.message.cards[0].matterCandidateReview} i18n={i18n} onOpen={onOpenMatter} />
+          <MatterCandidateReviewCard matter={mainMatters?.byId.get(row.message.cards[0].matterCandidateReview.matterId)} receipt={row.message.cards[0].matterCandidateReview} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterDelivery && onOpenMatter ? (
           <MatterDeliveryCard workspaceId={workspaceId} anchor={row.message.cards[0].matterDelivery}
             i18n={i18n} onOpen={onOpenMatter} onEvidence={onOpenMatterEvidence} />

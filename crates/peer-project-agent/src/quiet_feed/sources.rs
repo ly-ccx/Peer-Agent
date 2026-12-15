@@ -225,6 +225,8 @@ impl Worker {
                     .into(),
                     summary: clean(body, 200),
                     pr_number: pr.or_else(|| pr_number(body)),
+                    review_phase: None,
+                    reply_message_id: None,
                 },
             ),
             "status_changed" | "session_progress" | "run_started" | "running" | "waiting_input"
@@ -253,6 +255,28 @@ impl Worker {
         }
     }
 }
+// Join only the admitted assistant activity to its host-validated review receipt.
+// Keep the activity identity and timestamp so later dispositions replace the row.
+fn review_milestone<'a>(doc: &'a Value, message: &Value) -> Option<(&'static str, &'a str)> {
+    let review = &doc["candidateReview"];
+    let reply = review["replyMessageId"].as_str()?;
+    if reply.trim().is_empty()
+        || message != reply
+        || doc["status"] == "cancelled"
+        || doc["cancelSettling"] == true
+        || doc["historyWithheld"] == true
+    {
+        return None;
+    }
+    let phase = match review["phase"].as_str()? {
+        "awaiting_confirmation" => "awaiting_confirmation",
+        "revision_requested" => "revision_requested",
+        "accepted" | "delivered" => "accepted",
+        _ => return None,
+    };
+    Some((phase, reply))
+}
+
 impl QuietFeedProjector<'_> {
     pub(super) fn collect_bus_items(&self, w: TimeWindow) -> Rows {
         let Some(db) = BotBusStore::open_reader(self.data_home).map_err(|_| ())? else {
@@ -412,7 +436,28 @@ impl QuietFeedProjector<'_> {
                 executor: executor(p),
                 target_title: clean(text(&doc, "title"), 120),
             };
-            let (rank, payload) = worker.payload(kind, body, p["prNumber"].as_u64());
+            let (rank, payload) = if a.kind == "matter_thread_message"
+                && a.actor_kind == "main_bot"
+                && let Some((phase, reply)) = review_milestone(&doc, &p["messageId"])
+            {
+                (
+                    rank::WORKER_DELIVERY,
+                    Payload::WorkerDelivery {
+                        matter_id: worker.matter_id,
+                        matter_number: worker.matter_number,
+                        session_id: None,
+                        executor: worker.executor,
+                        target_title: worker.target_title,
+                        outcome: "succeeded".into(),
+                        summary: clean(text(&doc["candidateReview"], "leadSummary"), 200),
+                        pr_number: None,
+                        review_phase: Some(phase.into()),
+                        reply_message_id: Some(reply.into()),
+                    },
+                )
+            } else {
+                worker.payload(kind, body, p["prNumber"].as_u64())
+            };
             out.push(item(
                 format!("activity:{}", a.activity_id),
                 ms(&a.created_at).ok_or(())?,
@@ -516,4 +561,22 @@ impl QuietFeedProjector<'_> {
         }
         Ok(out)
     }
+}
+
+#[test]
+fn milestones_require_the_exact_committed_reply() {
+    let mut doc = serde_json::json!({"candidateReview":{"phase":"awaiting_confirmation","replyMessageId":"a"}});
+    let reply = Value::from("a");
+    assert_eq!(
+        review_milestone(&doc, &reply),
+        Some(("awaiting_confirmation", "a"))
+    );
+    assert!(review_milestone(&doc, &Value::from("b")).is_none());
+    for phase in ["review_failed", "reviewing", "awaiting_review"] {
+        doc["candidateReview"]["phase"] = phase.into();
+        assert!(review_milestone(&doc, &reply).is_none());
+    }
+    doc["candidateReview"]["phase"] = "accepted".into();
+    doc["status"] = "cancelled".into();
+    assert!(review_milestone(&doc, &reply).is_none());
 }

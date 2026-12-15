@@ -1213,6 +1213,15 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
   background: var(--paper-raised);
   color: var(--graphite-base);
 }
+.matter-candidate-receipt:is([data-disposition="reviewing"], [data-disposition="awaiting_review"], [data-disposition="awaiting_confirmation"], [data-disposition="accepted"], [data-disposition="delivered"]) {
+  border: 0;
+  border-radius: var(--ui-radius-row);
+  padding: 11px 14px;
+  background: var(--review-receipt);
+}
+.matter-candidate-receipt:is([data-disposition="awaiting_confirmation"], [data-disposition="accepted"], [data-disposition="delivered"]) .matter-candidate-receipt-dot {
+  background: var(--review-complete);
+}
 .matter-candidate-receipt > header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .matter-candidate-receipt strong {
   min-width: 0;

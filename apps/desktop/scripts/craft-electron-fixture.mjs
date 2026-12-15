@@ -46,7 +46,7 @@ export async function openCraftFixture(t, fixture, installFixtureApi, { width = 
   await writeFile(launcher, `const {app,BrowserWindow}=require('electron');
     const createWindow=require(${JSON.stringify(electronTestWindowPath)}).setupElectronFixtureWindows(app,BrowserWindow);
     app.setPath('userData',${JSON.stringify(path.join(output, 'profile'))});
-    app.whenReady().then(() => createWindow({ width: ${width}, height: ${height}, focusable: ${focusable}, useContentSize: ${useContentSize}, webPreferences: { sandbox: true, contextIsolation: true } })
+    app.whenReady().then(() => createWindow({ width: ${width}, height: ${height}, focusable: ${focusable}, skipTaskbar: !${focusable}, useContentSize: ${useContentSize}, webPreferences: { sandbox: true, contextIsolation: true } })
       .loadFile(${JSON.stringify(path.join(output, 'index.html'))}));`);
   app = await launchElectronTest({ args: [launcher], env: { ...process.env, ...env }, executablePath: require('electron') });
   const page = await app.firstWindow();
