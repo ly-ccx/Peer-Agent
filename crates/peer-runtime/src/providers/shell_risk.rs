@@ -158,6 +158,9 @@ fn classify_inner(s: &str, depth: usize) -> Result<u8, &'static str> {
         .try_fold(0, |a, b| b.map(|b| a.max(b)))
 }
 pub(super) fn classify(s: &str) -> Result<HostShellRisk, &'static str> {
+    if diagnostic(s) {
+        return Ok(HostShellRisk::LocalRead);
+    }
     Ok(match classify_inner(s, 0)? {
         0 => return Err("empty_command"),
         1 => HostShellRisk::LocalRead,
@@ -168,9 +171,245 @@ pub(super) fn classify(s: &str) -> Result<HostShellRisk, &'static str> {
     })
 }
 
+// The ordinary classifier estimates risk for approval. Delegated read-only
+// execution additionally needs positive recognition of every pipeline stage.
+// Accept literal arguments only, without wrappers, expansions or redirection.
+pub(crate) fn diagnostic(command: &str) -> bool {
+    if command.contains([
+        '\n', '\r', '>', '<', '&', '`', '$', '\\', '!', '#', '{', '}',
+    ]) {
+        return false;
+    }
+    command.split('|').all(|stage| {
+        let stage = stage.trim_matches([' ', '\t']);
+        if let Some(rest) = stage.strip_prefix("sqlite3 -readonly ") {
+            return sqlite_select(rest);
+        }
+        if stage.contains([';', '(', ')']) {
+            return false;
+        }
+        let mut tokens = stage.split([' ', '\t']).filter(|t| !t.is_empty());
+        let Some(program) = tokens.next() else {
+            return false;
+        };
+        let mut args = Vec::new();
+        for token in tokens {
+            // Pathname expansion could inject options from checkout filenames.
+            if unquote(token).is_none() && token.contains(['*', '?', '[']) {
+                return false;
+            }
+            let word = unquote(token).unwrap_or(token);
+            if word.contains(['\'', '"']) {
+                return false;
+            }
+            args.push(word);
+        }
+        match program {
+            "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "which" | "stat" | "grep" | "echo"
+            | "whoami" => true,
+            "file" => args.iter().all(|arg| {
+                !arg.starts_with('-')
+                    || matches!(*arg, "-b" | "-i" | "--mime" | "--mime-type" | "--")
+            }),
+            "rg" => args
+                .iter()
+                .all(|arg| !arg.starts_with("--pre") && !arg.starts_with("--hostname-bin")),
+            "find" => args.iter().all(|arg| {
+                !arg.starts_with('-')
+                    || matches!(
+                        *arg,
+                        "-name"
+                            | "-iname"
+                            | "-type"
+                            | "-path"
+                            | "-ipath"
+                            | "-maxdepth"
+                            | "-mindepth"
+                            | "-print"
+                            | "-print0"
+                            | "-size"
+                            | "-mtime"
+                            | "-newer"
+                            | "-empty"
+                            | "-not"
+                            | "-o"
+                            | "-a"
+                            | "-prune"
+                    )
+            }),
+            "git" => {
+                let Some((sub, options)) = args.split_first() else {
+                    return false;
+                };
+                matches!(
+                    *sub,
+                    "log" | "show" | "status" | "diff" | "rev-parse" | "merge-base" | "version"
+                ) && options.iter().all(|arg| {
+                    !arg.starts_with('-')
+                        || matches!(
+                            *arg,
+                            "--" | "-s"
+                                | "-b"
+                                | "-p"
+                                | "-n"
+                                | "-1"
+                                | "--short"
+                                | "--stat"
+                                | "--oneline"
+                                | "--name-only"
+                                | "--name-status"
+                                | "--cached"
+                                | "--staged"
+                                | "--porcelain"
+                                | "--branch"
+                                | "--all"
+                                | "--graph"
+                                | "--show-toplevel"
+                                | "--abbrev-ref"
+                                | "--verify"
+                                | "--is-ancestor"
+                                | "--no-ext-diff"
+                                | "--no-textconv"
+                                | "--no-patch"
+                                | "--no-color"
+                        )
+                        || arg
+                            .strip_prefix("-n")
+                            .or_else(|| arg.strip_prefix("--max-count="))
+                            .is_some_and(|v| v.parse::<u32>().is_ok())
+                })
+            }
+            _ => false,
+        }
+    })
+}
+
+// Suppress optional Git writes and repository-configured helpers. Never read
+// startup commands from the user SQLite shell profile.
+pub(super) fn diagnostic_script(command: &str) -> String {
+    command
+        .split('|')
+        .map(diagnostic_stage)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn diagnostic_stage(stage: &str) -> String {
+    let stage = stage.trim_matches([' ', '\t']);
+    if let Some(args) = stage
+        .strip_prefix("git")
+        .filter(|s| s.starts_with([' ', '\t']))
+    {
+        let args = args.trim_start_matches([' ', '\t']);
+        let (sub, options) = args.split_at(args.find([' ', '\t']).unwrap_or(args.len()));
+        let flags = if matches!(sub, "log" | "diff" | "show") {
+            " --no-ext-diff --no-textconv"
+        } else {
+            ""
+        };
+        format!(
+            "git --no-optional-locks --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c maintenance.auto=false -c submodule.recurse=false {sub}{flags}{options}"
+        )
+    } else if let Some(args) = stage.strip_prefix("sqlite3 ") {
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        format!("sqlite3 -init {null} {args}")
+    } else {
+        stage.to_owned()
+    }
+}
+
+fn unquote(token: &str) -> Option<&str> {
+    for q in ['\'', '"'] {
+        if let Some(inner) = token.strip_prefix(q).and_then(|s| s.strip_suffix(q)) {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+fn sqlite_select(rest: &str) -> bool {
+    let Some((db, sql)) = rest.trim().split_once(' ') else {
+        return false;
+    };
+    let Some(sql) = unquote(sql.trim()) else {
+        return false;
+    };
+    let sql = sql.trim().strip_suffix(';').unwrap_or(sql);
+    !db.starts_with('-')
+        && db
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        && sql
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("select"))
+        && sql
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_., *=()".contains(&b))
+        && sql.split('(').skip(1).count() <= 1
+        && sql.split_once('(').is_none_or(|(prefix, _)| {
+            prefix
+                .split_whitespace()
+                .last()
+                .is_some_and(|s| s.eq_ignore_ascii_case("count"))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delegated_diagnostics_require_literal_read_only_stages() {
+        for cmd in [
+            "git log --oneline | head -n 5",
+            "git merge-base a b",
+            "git diff --stat",
+            "git status",
+            "git rev-parse HEAD",
+            "git show HEAD",
+            "ls",
+            "cat x | grep a | wc -l",
+            "tail x",
+            "rg -n key src",
+            "find . -name '*.rs'",
+            "pwd",
+            "which rg",
+            "file x",
+            "stat x",
+            "sqlite3 -readonly db 'SELECT count(*) FROM events;'",
+        ] {
+            assert!(
+                diagnostic(cmd) && classify(cmd) == Ok(HostShellRisk::LocalRead),
+                "{cmd}"
+            );
+        }
+        for cmd in [
+            "touch x",
+            "echo a>x",
+            "echo x >>out",
+            "ls | tee out",
+            "rm x",
+            "mv x y",
+            "sed -i s/a/b/ f",
+            "find . -delete",
+            "find . -exec touch x +",
+            "git tag x",
+            "git diff *",
+            "find . *",
+            "git diff --output=x",
+            "git log --ext-diff",
+            "rg --pre=touch x",
+            "ls & touch x",
+            "cat $(touch x)",
+            "ls\ntouch x",
+            "./ls",
+            "sqlite3 -readonly db 'SELECT writefile(x,y)'",
+            "sqlite3 -readonly db 'SELECT 1; DELETE FROM t'",
+            "sqlite3 -readonly db '.shell ls'",
+        ] {
+            assert!(!diagnostic(cmd), "{cmd}");
+        }
+    }
     #[test]
     fn actual_source_shell_policy_is_not_weakened() {
         let f: serde_json::Value = serde_json::from_str(include_str!(

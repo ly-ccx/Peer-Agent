@@ -1973,7 +1973,14 @@ impl MatterService {
             ),
             None => None,
         };
-        let fingerprint = json!({
+        let required: Vec<String> = match args.get("requiredCapabilities") {
+            None => Vec::new(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| invalid())?,
+        };
+        if required.len() > 24 {
+            return Err(invalid());
+        }
+        let mut fingerprint = json!({
             "parallel_split":args["parallel_split"],"subgoalId":args["subgoalId"],"title": request.title,
             "goal": request.goal,
             "constraints": request.constraints,
@@ -1987,6 +1994,9 @@ impl MatterService {
             "isolation": args["isolation"].as_str().unwrap_or("auto"),
             "runtimeSpec": args.get("runtimeSpec").cloned().unwrap_or(Value::Null),
         });
+        if !required.is_empty() {
+            fingerprint["requiredCapabilities"] = json!(required);
+        }
         if let Some(mut receipt) = self.replay(turn.scope, request.operation_id, &fingerprint)? {
             let plan = receipt["runId"]
                 .as_str()
@@ -2000,6 +2010,9 @@ impl MatterService {
             }
             return Ok(receipt);
         }
+        supervisor
+            .check_delegation_capabilities(read_only, &required)
+            .map_err(MatterError::RuntimeRejected)?;
         let worktree_target = supervisor
             .admit_matter_dispatch(
                 (turn.scope, turn.workspace),
@@ -2010,15 +2023,9 @@ impl MatterService {
             )
             .map_err(MatterError::RuntimeRejected)?;
         let expects_worktree = worktree_target.is_some();
-        let contract = build_contract(
-            None,
-            ContractRequest::Dispatch(ExecutionContract::root(
-                read_only,
-                isolation,
-                request.operation_id,
-            )?),
-            turn.holds_lease,
-        )?;
+        let mut root = ExecutionContract::root(read_only, isolation, request.operation_id)?;
+        root.capability_ceiling.extend(required.iter().cloned());
+        let contract = build_contract(None, ContractRequest::Dispatch(root), turn.holds_lease)?;
         let key = crate::sha256_json(&json!([
             turn_id,
             turn.anchors.first(),
@@ -2111,7 +2118,7 @@ impl MatterService {
                     .to_owned(),
                     read_only: execution_mode != "write",
                     resource_tags: Vec::new(),
-                    required_capabilities: Vec::new(),
+                    required_capabilities: required,
                     success_criteria: criteria,
                     priority: "normal".to_owned(),
                     depends_on: Vec::new(),

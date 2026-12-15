@@ -31,6 +31,7 @@ mod scoped;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session;
 pub(super) struct ShellProvider {
+    diagnostics_only: bool,
     background: bool,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     foreground: Option<foreground::ForegroundShell>,
@@ -38,7 +39,8 @@ pub(super) struct ShellProvider {
 impl ShellProvider {
     pub(super) fn new(mode: ShellHostMode) -> Self {
         Self {
-            background: matches!(mode, ShellHostMode::Conversation | ShellHostMode::Work),
+            diagnostics_only: matches!(mode, ShellHostMode::ReadOnlyConversation),
+            background: !matches!(mode, ShellHostMode::OneShot),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             foreground: (!matches!(mode, ShellHostMode::OneShot))
                 .then(foreground::ForegroundShell::new),
@@ -61,7 +63,9 @@ struct ShellEffect {
 }
 impl CapabilityProvider for ShellProvider {
     fn manifests(&self) -> Vec<(String, Value)> {
-        let description = if self.background {
+        let description = if self.diagnostics_only {
+            "Run local read-only diagnostics, including git status/log/diff, file searches, and sqlite3 -readonly SELECT. Use literal arguments and simple read-only pipelines. Writes and redirections are denied."
+        } else if self.background {
             "Run a bounded foreground or background shell command with governed approval. Use shell_stop with the returned task ID to stop a background command."
         } else {
             "Run a bounded foreground shell command in the active workspace with governed approval."
@@ -138,6 +142,11 @@ impl CapabilityProvider for ShellProvider {
             .map(|scope| scoped::ScopedCommand::prepare(scope, &command, cwd_input, background))
             .transpose()?;
         let risk = shell_risk::classify(&command).map_err(HostError)?;
+        let command = if self.diagnostics_only && shell_risk::diagnostic(&command) {
+            shell_risk::diagnostic_script(&command)
+        } else {
+            command
+        };
         if scoped
             .as_ref()
             .is_some_and(|spec| spec.echo().is_none() && !spec.governed())

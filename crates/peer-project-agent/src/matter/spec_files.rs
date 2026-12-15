@@ -60,7 +60,7 @@ pub(super) fn absolute_artifact(
         .ok()
 }
 
-const DELIVERY_SENTENCE: &str = "Before you finish, call matter_submit with the full report when that tool is projected. Otherwise put the complete delivery in your final message. The host stores that text as report.md. An empty report does not complete the task.\n";
+const DELIVERY_SENTENCE: &str = "Put your complete delivery report in your final message. The host automatically stores it as report.md. No separate submission tool is needed. An empty report does not complete the task.\n";
 
 pub(super) fn specification_brief(
     instruction: &str,

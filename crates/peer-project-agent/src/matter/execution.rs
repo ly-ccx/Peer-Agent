@@ -553,8 +553,6 @@ impl MatterService {
                 .as_deref()
                 .is_some_and(|isolation| !matches!(isolation, "auto" | "none" | "worktree"))
             || (request.base_ref.is_some() && request.execution_mode != ExecutionMode::Write)
-            || (request.target_repo.is_some()
-                && request.execution_mode == ExecutionMode::ReadOnlyResearch)
             || (request.review_commit.is_some()
                 && request.execution_mode != ExecutionMode::ReadOnlyReview)
         {
@@ -740,11 +738,6 @@ impl MatterService {
             }
         } else {
             let read_only = request.execution_mode != ExecutionMode::Write;
-            let capabilities = if request.execution_mode == ExecutionMode::ReadOnlyResearch {
-                vec!["local.web.search".to_owned(), "local.web.fetch".to_owned()]
-            } else {
-                request.required_capabilities.clone()
-            };
             supervisor.spawn_matter_session(
                 crate::SpawnSessionRequest {
                     workspace_id: op.scope.to_owned(),
@@ -773,7 +766,7 @@ impl MatterService {
                     .to_owned(),
                     read_only,
                     resource_tags: request.resource_tags.clone(),
-                    required_capabilities: capabilities,
+                    required_capabilities: request.required_capabilities.clone(),
                     success_criteria: criteria,
                     priority: "normal".to_owned(),
                     depends_on: vec![],

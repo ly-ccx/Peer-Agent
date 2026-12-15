@@ -18,14 +18,19 @@ const READ_BYTES: usize = 2_000_000;
 const WRITE_BYTES: usize = 128 * 1024;
 const SNAPSHOT_ENTRIES: usize = 128;
 type Snapshots = Arc<Mutex<HashMap<PathBuf, String>>>;
+/// Only the last successful image is held in memory for this execution.
+/// Pixels never enter Tool Result, Evidence or saved conversation history.
+pub(crate) type ImageSlot = Arc<Mutex<Option<(String, String)>>>;
 #[derive(Default)]
 pub(super) struct FileProvider {
+    images: Option<ImageSlot>,
     snapshots: Snapshots,
     matter_root: Option<PathBuf>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Read,
+    Image,
     List,
     Search,
     Write,
@@ -37,6 +42,7 @@ impl Operation {
     }
 }
 struct FileEffect {
+    images: Option<ImageSlot>,
     args: Value,
     path: PathBuf,
     workspace: PathBuf,
@@ -211,7 +217,7 @@ pub(super) fn slice_lines(content: &str, args: &Value) -> Result<Value, HostErro
 
 // Both conversation turns and plan episodes enter here before preparation.
 // Mounts apply to a single read, never to a directory scan or a write.
-pub(super) fn mounted_read(root: &Path, raw: &Path) -> Option<PathBuf> {
+pub(super) fn mounted_read(root: &Path, raw: &Path, capability: &str) -> Option<PathBuf> {
     if raw
         .components()
         .any(|c| c == std::path::Component::ParentDir)
@@ -231,13 +237,24 @@ pub(super) fn mounted_read(root: &Path, raw: &Path) -> Option<PathBuf> {
     let relative = path.strip_prefix(root).ok()?;
     let name = relative.to_str()?.replace('\\', "/");
     let parts = name.split('/').collect::<Vec<_>>();
-    let published = match parts.as_slice() {
-        ["spec.md" | "report.md" | "diff.json" | "run-brief.md"] => true,
-        ["context" | "spec", file] => file.ends_with(".md"),
-        ["runs", _, file] => {
-            matches!(*file, "report.md" | "run-brief.md" | "diff.json")
-                || (file.starts_with("report.v") && file.ends_with(".md"))
-        }
+    let published = match capability {
+        "local.image.read" => matches!(
+            relative
+                .extension()?
+                .to_str()?
+                .to_ascii_lowercase()
+                .as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp"
+        ),
+        "local.file.read" => match parts.as_slice() {
+            ["spec.md" | "report.md" | "diff.json" | "run-brief.md"] => true,
+            ["context" | "spec", file] => file.ends_with(".md"),
+            ["runs", _, file] => {
+                matches!(*file, "report.md" | "run-brief.md" | "diff.json")
+                    || (file.starts_with("report.v") && file.ends_with(".md"))
+            }
+            _ => false,
+        },
         _ => false,
     };
     (published
@@ -247,12 +264,26 @@ pub(super) fn mounted_read(root: &Path, raw: &Path) -> Option<PathBuf> {
     .then_some(path)
 }
 
+impl FileProvider {
+    pub(super) fn images(slot: ImageSlot) -> Self {
+        Self {
+            images: Some(slot),
+            ..Self::default()
+        }
+    }
+}
 impl CapabilityProvider for FileProvider {
     fn mount_matter_reads(&mut self, root: &Path) {
         self.matter_root = Some(root.to_path_buf());
     }
 
     fn manifests(&self) -> Vec<(String, Value)> {
+        if self.images.is_some() {
+            return vec![(
+                "read_image".into(),
+                json!({"capabilityId":"local.image.read","displayName":"Read image","description":"View a local PNG, JPEG, GIF or WebP image up to 2 MB. Request one image per turn.","riskLevel":"L1_local_read","modeScopes":["chat"],"inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}),
+            )];
+        }
         file_manifests()
             .as_array()
             .unwrap()
@@ -291,6 +322,7 @@ impl CapabilityProvider for FileProvider {
     ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         let operation = match capability {
             "local.file.read" => Operation::Read,
+            "local.image.read" if self.images.is_some() => Operation::Image,
             "local.file.list" => Operation::List,
             "local.file.search" => Operation::Search,
             "local.file.edit" => Operation::Edit,
@@ -301,7 +333,7 @@ impl CapabilityProvider for FileProvider {
             &args,
             match operation {
                 Operation::Read => &["path", "start_line", "end_line"],
-                Operation::List => &["path"],
+                Operation::Image | Operation::List => &["path"],
                 Operation::Search => &["path", "query", "case_sensitive", "max_results"],
                 Operation::Edit => &["path", "old_string", "new_string", "replace_all"],
                 Operation::Write => &["path", "content", "allow_overwrite"],
@@ -330,10 +362,11 @@ impl CapabilityProvider for FileProvider {
                 Err(error) => return Err(error.into()),
             }
         };
-        let mounted = operation == Operation::Read
+        let mounted = matches!(operation, Operation::Read | Operation::Image)
             && self.matter_root.as_deref().is_some_and(|root| {
                 path.starts_with(root)
-                    && mounted_read(root, Path::new(raw_path.trim())).as_ref() == Some(&path)
+                    && mounted_read(root, Path::new(raw_path.trim()), capability).as_ref()
+                        == Some(&path)
             });
         if !mounted
             && (self
@@ -393,13 +426,14 @@ impl CapabilityProvider for FileProvider {
                     return Err(HostError("invalid_line_range").into());
                 }
             }
-            Operation::List => {}
+            Operation::Image | Operation::List => {}
         }
         let target = operation
             .write()
             .then(|| target::Target::inspect(&path))
             .transpose()?;
         Ok(Box::new(FileEffect {
+            images: self.images.clone(),
             args,
             path,
             // Match the canonicalized target's namespace as well (macOS /var
@@ -438,6 +472,7 @@ impl FileEffect {
         &self,
         run: &RunGuard,
         materialization: &mut Option<peer_store::ResourceIdentity>,
+        call: &str,
     ) -> Result<Value, HostError> {
         run.check()?;
         #[cfg(feature = "test-fixtures")]
@@ -454,6 +489,22 @@ impl FileEffect {
             run.check()?;
         }
         match self.operation {
+            Operation::Image => {
+                use base64::Engine;
+                let bytes = read_handle_bytes(&mut run.open_read(&self.path)?, READ_BYTES)?;
+                let mime = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+                    .into_iter()
+                    .find(|mime| crate::harness::matches_image_magic(mime, &bytes))
+                    .ok_or(HostError("unsupported_image_format"))?;
+                let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                run.check()?;
+                let slot = self.images.as_ref().ok_or(HostError("image_unavailable"))?;
+                *slot.lock().map_err(|_| HostError("image_unavailable"))? =
+                    Some((call.to_owned(), format!("data:{mime};base64,{data}")));
+                return Ok(
+                    json!({"path":scan::display(&self.workspace,&self.path),"mimeType":mime,"bytes":bytes.len(),"contentHash":format!("{:x}",Sha256::digest(&bytes))}),
+                );
+            }
             Operation::List => return scan::list(&self.path, &self.workspace, run),
             Operation::Search => return scan::search(&self.path, &self.workspace, &self.args, run),
             Operation::Read => {
@@ -482,7 +533,10 @@ impl PreparedEffect for FileEffect {
     }
 
     fn read_scope(&self) -> Result<Option<&Path>, HostError> {
-        Ok((self.operation == Operation::Search).then_some(self.path.as_path()))
+        Ok(
+            (matches!(self.operation, Operation::Search | Operation::Image))
+                .then_some(self.path.as_path()),
+        )
     }
 
     fn confined_read_scope(&self) -> Result<Option<&Path>, HostError> {
@@ -522,7 +576,7 @@ impl PreparedEffect for FileEffect {
     }
     fn start(
         mut self: Box<Self>,
-        _call: ProviderCall,
+        call: ProviderCall,
         cancel: CancellationToken,
     ) -> Result<EffectFuture, HostError> {
         let port = self
@@ -539,12 +593,14 @@ impl PreparedEffect for FileEffect {
         Ok(Box::pin(async move {
             let task = tokio::task::spawn_blocking(move || {
                 let mut materialization = None;
-                let result = self.perform(&run, &mut materialization).and_then(|v| {
-                    if !is_read {
-                        scan::bounded(&v)?;
-                    }
-                    Ok(v)
-                });
+                let result = self
+                    .perform(&run, &mut materialization, call.tool_call_id())
+                    .and_then(|v| {
+                        if !is_read {
+                            scan::bounded(&v)?;
+                        }
+                        Ok(v)
+                    });
                 match result {
                     Ok(output) => EffectOutcome {
                         status: "success",
@@ -745,7 +801,7 @@ fn resolve_matter_read(
             {
                 return Ok(path);
             }
-            if let Some(path) = mounted_read(matter, raw) {
+            if let Some(path) = mounted_read(matter, raw, "local.file.read") {
                 return Ok(path);
             }
             return Err(HostError("file_unavailable"));
@@ -763,6 +819,32 @@ fn resolve_matter_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn managed_matter_images_are_scoped_to_the_bound_root_and_image_reader() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let root = home.join("bound");
+        std::fs::create_dir(&root).unwrap();
+        let image = root.join("shot.png");
+        let other = home.join("other.png");
+        let spec = root.join("spec.md");
+        for path in [&image, &other, &spec] {
+            std::fs::write(path, []).unwrap();
+        }
+        let read_image = |path: &Path| mounted_read(&root, path, "local.image.read");
+        assert_eq!(read_image(&image).as_ref(), Some(&image));
+        assert!(mounted_read(&root, &image, "local.file.read").is_none());
+        assert!(read_image(&spec).is_none());
+        assert!(read_image(&other).is_none());
+        assert!(read_image(&root.join("../bound/shot.png")).is_none());
+        #[cfg(unix)]
+        {
+            let link = root.join("link.png");
+            std::os::unix::fs::symlink(&image, &link).unwrap();
+            assert!(read_image(&link).is_none());
+        }
+    }
+
     #[test]
     fn native_file_limits_match_the_registered_contract() {
         let data: Value = serde_json::from_str(include_str!(
@@ -785,6 +867,7 @@ mod tests {
             args: json!({"path":"created.txt","content":"never written"}),
             path: target.clone(),
             workspace: home.path().into(),
+            images: None,
             operation: Operation::Write,
             snapshots: Default::default(),
             target: Some(target::Target::inspect(&target).unwrap()),
@@ -803,7 +886,7 @@ mod tests {
                 port,
                 runtime,
             };
-            effect.perform(&run, &mut None)
+            effect.perform(&run, &mut None, "test")
         });
         let authority = async move {
             while let Some(request) = receive.recv().await {
@@ -835,6 +918,7 @@ mod tests {
             args: json!({"path":"oversized.txt"}),
             path,
             workspace: home.path().into(),
+            images: None,
             operation: Operation::Read,
             snapshots,
             target: None,
@@ -854,6 +938,7 @@ mod tests {
                     runtime,
                 },
                 &mut None,
+                "test",
             )
         });
         let authority = async move {

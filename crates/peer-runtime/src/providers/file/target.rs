@@ -473,6 +473,7 @@ mod tests {
                 ]
             );
             let effect = FileEffect {
+                images: None,
                 args: json!({"path":"new/deep/out.txt","content":"actual content"}),
                 path: path.clone(),
                 workspace: workspace.clone(),
@@ -497,6 +498,7 @@ mod tests {
                         runtime,
                     },
                     &mut materialization,
+                    "test",
                 );
                 (result, materialization)
             });

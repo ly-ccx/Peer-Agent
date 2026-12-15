@@ -3379,7 +3379,7 @@ async fn run_read_only_worker_and_verifier(home: tempfile::TempDir) {
             .any(|c| c == "local.file.write")
     );
     assert!(
-        !worker_prof
+        worker_prof
             .allowlist
             .iter()
             .any(|c| c == "local.shell.exec")
@@ -3395,7 +3395,9 @@ async fn run_read_only_worker_and_verifier(home: tempfile::TempDir) {
         Box::new(|req| {
             let tools = tool_names_from_request(req);
             assert!(tools.iter().any(|t| t == "read_file"));
-            for forbidden in ["write_file", "edit_file", "bash", "web_fetch"] {
+            assert!(tools.iter().any(|t| t == "bash"));
+            assert!(tools.iter().any(|t| t == "web_fetch"));
+            for forbidden in ["write_file", "edit_file"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "read-only worker must not project {forbidden}"
@@ -10421,7 +10423,7 @@ async fn web_research_readonly_projects_web_fetch_recovers_from_unprojected_tool
         "delegation post_reply must auto-attach spawned session {first_sid} in sources: {first_reply_sources:?}"
     );
 
-    // 2. Worker receives `web_search` and `web_fetch` (without write/shell), deliberately calls an
+    // 2. Worker receives `web_search` and `web_fetch` and diagnostic Shell, deliberately calls an
     //    unprojected tool (`browser_open_panel`), recovers cleanly from the denied tool
     //    result listing available tools, reads `readme.md`, and completes.
     let worker_server = start_mock_server(vec![
@@ -10436,7 +10438,8 @@ async fn web_research_readonly_projects_web_fetch_recovers_from_unprojected_tool
                 "read-only web_research worker must receive web_fetch: {tools:?}"
             );
             assert!(tools.contains(&"read_file".to_string()));
-            for forbidden in ["write_file", "edit_file", "bash", "run_command"] {
+            assert!(tools.iter().any(|t| t == "bash"));
+            for forbidden in ["write_file", "edit_file"] {
                 assert!(
                     !tools.iter().any(|t| t == forbidden),
                     "read-only web_research worker must not receive {forbidden}: {tools:?}"

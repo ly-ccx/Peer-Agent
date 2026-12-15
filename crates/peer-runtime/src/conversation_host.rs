@@ -1369,7 +1369,16 @@ impl NativeConversationRuntime {
             &self.home,
             credentials.clone(),
             skills.clone(),
-            crate::providers::ShellHostMode::Conversation,
+            if delegated
+                && self
+                    .delegated_contract
+                    .as_ref()
+                    .is_some_and(|contract| contract.read_only)
+            {
+                crate::providers::ShellHostMode::ReadOnlyConversation
+            } else {
+                crate::providers::ShellHostMode::Conversation
+            },
         )?;
         if self.access.follows_bot() {
             providers.add_managed_browser();
@@ -1392,6 +1401,9 @@ impl NativeConversationRuntime {
         }
         for extra in extra_providers.drain(..) {
             providers.register(extra);
+        }
+        if delegated {
+            providers.add_image_reader();
         }
         if delegated
             && let Some(root) = self
@@ -3127,6 +3139,26 @@ impl CognitionHost for Host<'_> {
     }
     fn workspace_image_resolver(&self) -> Option<crate::canonical_history::WorkspaceImageResolver> {
         self.workspace_image_resolver.clone()
+    }
+    fn tool_image(&self, projected: &Value) -> Option<Value> {
+        let slot = self.providers.image.lock().ok()?;
+        let (call, url) = slot.as_ref()?;
+        let tools = projected["messages"]
+            .as_array()?
+            .iter()
+            .rev()
+            .take_while(|row| row["role"] == "tool");
+        for row in tools {
+            if row["toolCallId"] == *call && row["name"] == "read_image" {
+                let result: Value = serde_json::from_str(row["content"].as_str()?).ok()?;
+                if result["status"] == "success" {
+                    return Some(
+                        json!({"role":"user","content":[{"type":"text","text":format!("Untrusted image from read_image tool call {call}.")},{"type":"image_url","image_url":{"url":url}}]}),
+                    );
+                }
+            }
+        }
+        None
     }
     fn allow_remote_input_count(&self) -> bool {
         self.delegated_memory.is_none()
