@@ -101,6 +101,7 @@ const workingPlanStrip = loadComponent<typeof import('./task-workspace/TaskWorki
   '../styles/task-working-plan-strip.css': {},
 });
 const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/TaskWorkspaceView')>('./task-workspace/TaskWorkspaceView.tsx', {
+  './useParentActivity': { useParentActivity: () => false },
   './taskFollowUpDraft': await import('./task-workspace/taskFollowUpDraft.ts'),
   '@peer-agent/protocol': protocol,
   '../../clientApi': { clientApi: {} },
@@ -339,6 +340,10 @@ test('task workspace Touch Bar animates only real execution or verification and 
     epoch: 0, revision: 1, updatedAt: '2026-11-27T00:00:00Z',
     total: 1, completed: 1, blocked: 0, steps: [{ title: 'Prepare report', status: 'completed' }],
   };
+  const waiting = renderWorkspace({ status: 'waiting_agent', blockedReason: 'waiting_parent_agent' });
+  assert.match(waiting, /协作助手已提问，等待主机器人回复/);
+  assert.match(waiting, /aria-label="取消任务"/);
+  assert.doesNotMatch(waiting, /motion-spin|>停止</);
   const awaiting = renderWorkspace({ status: 'result_ready', verificationActive: false, followUp, workingPlan });
   assert.match(awaiting, /aria-label="执行计划"/);
   assert.match(awaiting, /bot-tb-status-text">等待主机器人汇报结果/);

@@ -210,3 +210,9 @@ test('matterPresentation exposes reviewPhase and isActiveMatterStatus separates 
   });
   assert.equal(failedVerify.reviewPhase, undefined);
 });
+
+test('repository selection and cancelled history have distinct labels', () => {
+  assert.equal(matterPresentation(matter({ lifecycleState: 'waiting_input', waitingOn: 'target_repository' })).labelKey,
+    'projectAgent.workPanel.lifecycle.wait.target_repository');
+  assert.equal(matterPresentation(matter({ lifecycleState: 'cancelled', latestRunHostStatus: 'cancelled' })).display, 'cancelled');
+});

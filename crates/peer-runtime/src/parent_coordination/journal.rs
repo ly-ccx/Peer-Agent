@@ -127,6 +127,12 @@ pub enum Command {
         group_id: String,
         seq: String,
     },
+    FailWake {
+        id: String,
+        seq: String,
+        attempts: u64,
+        code: String,
+    },
     Observe {
         id: String,
         observed_seq: String,
@@ -569,6 +575,37 @@ impl Transaction {
                 }
                 Ok(wake.clone())
             }
+            Command::FailWake {
+                id,
+                seq,
+                attempts,
+                code,
+            } => {
+                let wake = &mut state["parentCoordination"]["wakes"][id];
+                // A reply may have removed or replaced this wake during the turn.
+                if wake["binding"] != json!(self.binding)
+                    || wake["seq"] != *seq
+                    || wake["observedSeq"] == *seq
+                    || wake["attempts"].as_u64().unwrap_or(0) != *attempts
+                    || wake["dueMs"].as_i64().is_none_or(|due| due > self.now_ms)
+                {
+                    return Ok(Value::Null);
+                }
+                wake["attempts"] = json!(attempts.saturating_add(1));
+                wake["lastError"] = json!(code);
+                wake["dueMs"] = match attempts {
+                    0 => json!(self.now_ms.saturating_add(15_000)),
+                    1 => json!(self.now_ms.saturating_add(60_000)),
+                    _ => Value::Null,
+                };
+                let result = wake.clone();
+                if let Some(request) = result["requestId"].as_str() {
+                    state["agentRequests"][request]["coordinationWakeFailure"] = json!({
+                        "code": code, "retryAtMs":result["dueMs"],
+                    });
+                }
+                Ok(result)
+            }
             Command::Observe {
                 id,
                 observed_seq,
@@ -969,6 +1006,9 @@ impl Transaction {
             input_id,
             request_revision: input.expected_revision,
         };
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("coordinationWakeFailure");
+        }
         row["status"] = json!("answered_by_user");
         row["revision"] = json!(input.expected_revision.checked_add(1).ok_or(STALE)?);
         row["userDecisionReceipt"] = json!(receipt);

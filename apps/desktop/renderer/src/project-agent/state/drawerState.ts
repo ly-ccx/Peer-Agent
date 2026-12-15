@@ -6,7 +6,7 @@ import { WORK_SESSION_STATUSES } from '@peer-agent/protocol';
  * 设置写入由调用方只经已有 IPC 发出。
  */
 
-import type { CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
+import type { CoordinationWakeFailure, CoordinationDecisionCard, ExecutionClaimClosure, ExecutionResourceBlocker, CoordinationSessionFacts, ModelReasoningEffort, SessionVerificationDetail, VerificationProgress, WorkingPlanStepStatus, WorkingPlanStepView, WorkingPlanView, WorkSessionDeliveryBinding, WorkSessionFailure } from '@peer-agent/protocol';
 import { isModelReasoningEffort, normalizeExecutionResourceScope, projectWorkSessionDeliveryBinding } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { coordinationText, coordinationWaitLabel } from '../coordination/coordinationI18n.ts';
@@ -60,6 +60,7 @@ export interface DrawerSession {
   readonly coordination?: CoordinationSessionFacts;
   readonly coordinationDecision?: CoordinationDecisionCard;
   readonly blockedReason?: ParentCoordinationWait;
+  readonly coordinationWakeFailure?: CoordinationWakeFailure;
   readonly withdrawalUnknownCallIds?: readonly string[];
   readonly sessionId: string;
   readonly title: string;
@@ -282,10 +283,15 @@ export function isStalledRunningStatusLabel(status: string, statusLabel?: string
 }
 
 export function formatDrawerSessionStatus(session: DrawerSession, i18n: Pick<I18nRuntime, 't' | 'locale'>,
-  fallback?: string): string {
+  fallback?: string, parentActive = false): string {
   const known = WORK_SESSION_STATUSES.find(status => status === session.status);
   if (session.coordinationDecision) return coordinationText(i18n, 'projectAgent.coordination.needsYou');
-  if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason);
+  if (session.blockedReason && session.coordinationWakeFailure && !parentActive) {
+    const { code, retryAtMs } = session.coordinationWakeFailure;
+    const key = retryAtMs === null ? 'projectAgent.coordination.wakeFailed' : 'projectAgent.coordination.wakeRetry';
+    return coordinationText(i18n, key).replace('{code}', code);
+  }
+  if (session.blockedReason) return coordinationWaitLabel(i18n, session.blockedReason, parentActive);
   if (isActivelyVerifying(session)) return i18n.t('projectAgent.chat.activity.verification');
   if (isVerificationFailed(session)) return i18n.t('projectAgent.chat.work.verificationFailed');
   if (isAwaitingBotReport(session)) return i18n.t('projectAgent.chat.work.awaitingReport');
@@ -399,7 +405,10 @@ export function readDrawerSession(raw: unknown): DrawerSession | null {
     ...(validProgress ? { verificationProgress: progress } : {}),
     ...(readFollowUpProjection(record.followUp) ? { followUp: readFollowUpProjection(record.followUp) } : {}),
     ...(record.status === 'waiting_user' ? { coordinationDecision: readCoordinationDecision(record.coordinationDecision) } : {}),
-    ...(record.status === 'waiting_agent' ? { blockedReason: readParentCoordinationWait(record.blockedReason) } : {}),
+    ...(record.status === 'waiting_agent' ? {
+      blockedReason: readParentCoordinationWait(record.blockedReason),
+      coordinationWakeFailure: readWakeFailure(record.coordinationWakeFailure),
+    } : {}),
     ...(readCoordination(record.coordination) ? {coordination:readCoordination(record.coordination)} : {}),
     ...(withdrawalUnknownCallIds.length ? { withdrawalUnknownCallIds } : {}),
     title: readString(record.title) || sessionId,
@@ -525,6 +534,13 @@ function readFrozenWorkerModel(selection: unknown): Pick<DrawerSession, 'modelLa
     ...(usableProvider ? { modelProviderId: usableProvider } : {}),
     ...(isModelReasoningEffort(modelEffort) ? { modelEffort } : {}),
   };
+}
+
+function readWakeFailure(value: unknown): CoordinationWakeFailure | undefined {
+  if (!value || typeof value !== 'object') return;
+  const { code, retryAtMs } = value as Record<string, unknown>;
+  if (typeof code !== 'string' || !/^[a-zA-Z0-9_.-]{1,100}$/.test(code)) return;
+  if (retryAtMs === null || (typeof retryAtMs === 'number' && Number.isFinite(retryAtMs))) return { code, retryAtMs };
 }
 
 function readStringList(value: unknown): string[] {

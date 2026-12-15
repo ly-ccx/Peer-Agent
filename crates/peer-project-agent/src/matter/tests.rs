@@ -970,6 +970,41 @@ fn record_worker_delivery_registers_report_and_diff_sha256() {
 }
 
 #[test]
+fn list_and_detail_keep_repository_selection_and_cancelled_history() {
+    let home = tempfile::tempdir().unwrap();
+    let service = MatterService::new(home.path());
+    for (scope, run, lifecycle) in [
+        (
+            "blocked",
+            json!({"state":"blocked","hostStatus":"blocked","blockReason":"needs-target"}),
+            "waiting_input",
+        ),
+        ("cancelled", json!({"state":"cancelled"}), "cancelled"),
+    ] {
+        let created = service.create_user(scope, "create", brief()).unwrap();
+        let id = created.receipt["matterId"].as_str().unwrap();
+        let mut run = run;
+        run["sessionId"] = json!("worker");
+        run["role"] = json!("worker");
+        run["executionMode"] = json!("write");
+        run["briefRevision"] = json!(1);
+        run["followUpEpoch"] = json!(0);
+        service
+            .store
+            .write(scope, |tx| tx.link_run(id, "worker", 0, &run))
+            .unwrap();
+        let list = service.list(scope, &ListPage::default()).unwrap();
+        let detail = service.get(scope, id, &DetailPage::default()).unwrap();
+        for row in [&list["active"][0], &detail["matter"]] {
+            assert_eq!(row["lifecycleState"], lifecycle, "{row}");
+            if scope == "blocked" {
+                assert_eq!(row["waitingOn"], "target_repository");
+            }
+        }
+    }
+}
+
+#[test]
 fn blank_cancel_archives_drafts_failed_runs_and_active_work() {
     let home = tempfile::tempdir().unwrap();
     let checkout = tempfile::tempdir().unwrap();

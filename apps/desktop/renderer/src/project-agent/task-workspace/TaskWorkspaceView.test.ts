@@ -45,6 +45,7 @@ const { TaskWorkingPlanStrip } = loadComponent('./TaskWorkingPlanStrip.tsx', {
 });
 const capturedSceneCalls: Record<string, unknown>[] = [];
 const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
+  './useParentActivity': { useParentActivity: () => false },
   './taskFollowUpDraft': await import('./taskFollowUpDraft.ts'),
   react, 'react/jsx-runtime': jsx, '../../ui/icons': icon,
   '../../clientApi': { clientApi: {} },
@@ -441,4 +442,42 @@ test('TaskWorkspaceView passes subtask transcriptContext with leadBotName and lo
     workerLabel: 'Sub-agent',
     taskTitle: 'Release task',
   });
+});
+
+test('waiting for a parent leaves the Worker transcript idle and disables the revision timer', () => {
+  render(1, undefined, 'zh-CN', undefined, undefined, { status: 'waiting_agent' });
+  assert.equal(capturedSceneCalls.at(-1)?.isLive, false);
+  const source = readFileSync(new URL('./TaskWorkspaceView.tsx', import.meta.url), 'utf8');
+  assert.match(source, /if \(!isLiveSession\) return;\s*const timer = window.setInterval/);
+  render();
+  assert.equal(capturedSceneCalls.at(-1)?.isLive, true);
+});
+
+test('only live activity on the matching Matter thread marks its parent active', async () => {
+  let notify!: (event: Record<string, unknown>) => void;
+  let cleanup!: () => void;
+  let active: string | null = null;
+  let unsubscribed = false;
+  const hook = loadComponent('./useParentActivity.ts', {
+    react: {
+      useState: () => [active, (value: string | null) => { active = value; }],
+      useEffect: (run: () => () => void) => { cleanup = run(); },
+    },
+    '../../clientApi': { clientApi: {
+      onProjectAgentActivity: (listener: typeof notify) => { notify = listener; return () => { unsubscribed = true; }; },
+      projectAgentReadConversation: async () => ({ ok: true, activity: null }),
+    } },
+    '../state/botActivityState': await import('../state/botActivityState.ts'),
+  }) as unknown as { useParentActivity: (workspace: string, thread: string) => boolean };
+  assert.equal(hook.useParentActivity('workspace', 'matter'), false);
+  const turn = { workspaceId: 'workspace', conversationId: 'matter', turnId: 'parent', revision: 1, phase: 'thinking' };
+  notify({ ...turn, conversationId: 'main' });
+  assert.equal(active, null);
+  notify(turn);
+  assert.equal(active, 'matter');
+  notify({ ...turn, revision: 2, phase: 'done' });
+  notify(turn);
+  assert.equal(active, null);
+  cleanup();
+  assert.ok(unsubscribed);
 });

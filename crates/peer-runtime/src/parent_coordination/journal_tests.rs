@@ -475,3 +475,49 @@ fn notice_escalation_keeps_only_one_card_and_supports_an_attributed_cancel() {
     );
     assert_eq!(cancel.apply(&mut state), Err("coordination_request_stale"));
 }
+
+#[test]
+fn unanswered_wake_retries_survive_recovery_and_ignore_stale_failures() {
+    let mut state = json!({});
+    let row = question("first", "Which path?", 6, false)
+        .apply(&mut state)
+        .unwrap();
+    let id = row["requestId"].as_str().unwrap();
+    let fail = |attempts, at| {
+        txn(
+            Command::FailWake {
+                id: id.into(),
+                seq: row["seq"].as_str().unwrap().into(),
+                attempts,
+                code: "model_timeout".into(),
+            },
+            at,
+        )
+    };
+    for (attempts, now, due) in [
+        (0, 0, json!(15000)),
+        (1, 15000, json!(75000)),
+        (2, 75000, Value::Null),
+    ] {
+        let wake = fail(attempts, now).apply(&mut state).unwrap();
+        assert_eq!(wake["dueMs"], due);
+        assert_eq!(wake["attempts"], attempts + 1);
+        assert!(fail(attempts, now).apply(&mut state).unwrap().is_null());
+        assert!(
+            fail(attempts + 1, now + 1)
+                .apply(&mut state)
+                .unwrap()
+                .is_null()
+        );
+        txn(
+            Command::RecoverWake {
+                request_id: id.into(),
+                expected_revision: 1,
+            },
+            now + 2,
+        )
+        .apply(&mut state)
+        .unwrap();
+        assert_eq!(state["parentCoordination"]["wakes"][id], wake);
+    }
+}

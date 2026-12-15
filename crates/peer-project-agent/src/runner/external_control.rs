@@ -2534,7 +2534,7 @@ mod tests {
         };
         let detail = read();
         assert_eq!(detail["lifecycleState"], "waiting_input", "{detail}");
-        assert_eq!(detail["waitingOn"], "parent_bot", "{detail}");
+        assert_eq!(detail["waitingOn"], "target_repository", "{detail}");
         let run = &detail["latestRun"];
         assert_eq!(run["state"], "blocked", "{detail}");
         let plan = host
@@ -2788,7 +2788,7 @@ mod tests {
                 assert!(receipt["worktree"].is_null(), "{receipt}");
                 let read = talk("matter_read", json!({"matter_id":receipt["matterId"]})).await;
                 let read = &read["structuredContent"]["output"];
-                assert_eq!(read["waitingOn"], "parent_bot", "{read}");
+                assert_eq!(read["waitingOn"], "target_repository", "{read}");
                 assert_eq!(read["latestRun"]["state"], "blocked", "{read}");
                 assert!(read["latestRun"]["failureCode"].is_string(), "{read}");
                 assert_eq!(

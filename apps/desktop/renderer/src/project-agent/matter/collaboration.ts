@@ -838,3 +838,7 @@ export function foldMatterTimelineMilestones(input: {
   }
   return folded;
 }
+
+export function matterWaitReason(reason: string, zh: boolean): string {
+  return zh && reason === 'Waiting for the linked Worker to resume' ? '等待关联的协作助手恢复执行' : reason;
+}

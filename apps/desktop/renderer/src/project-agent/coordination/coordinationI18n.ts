@@ -3,7 +3,10 @@ import type { ParentCoordinationWait } from './coordinationProjection';
 
 const resources = {
   'en-US': {
-    'projectAgent.coordination.waitingParent': "Main Bot is handling the sub-agent's question",
+    'projectAgent.coordination.wakeRetry': 'Main Bot could not respond ({code}). Retrying shortly.',
+    'projectAgent.coordination.wakeFailed': 'Main Bot could not respond ({code}). Check the model or reply below.',
+    'projectAgent.coordination.waitingParent': 'The sub-agent has asked a question and is waiting for the main Bot',
+    'projectAgent.coordination.parentActive': "Main Bot is handling the sub-agent's question",
     'projectAgent.coordination.handingOff': 'Your decision was received. The main bot is arranging for work to resume.',
     'projectAgent.coordination.needsYou': 'Needs you',
     'projectAgent.coordination.context': 'Context',
@@ -58,7 +61,10 @@ const resources = {
     'projectAgent.coordination.covered_by_native_gate': 'Already covered by an existing decision',
   },
   'zh-CN': {
-    'projectAgent.coordination.waitingParent': '主机器人正在处理协作助手的问题',
+    'projectAgent.coordination.wakeRetry': '主机器人未能回复（{code}），稍后自动重试',
+    'projectAgent.coordination.wakeFailed': '主机器人未能回复（{code}），请检查模型或在下方回复',
+    'projectAgent.coordination.waitingParent': '协作助手已提问，等待主机器人回复',
+    'projectAgent.coordination.parentActive': '主机器人正在处理协作助手的问题',
     'projectAgent.coordination.handingOff': '已收到你的决定，主机器人正在安排继续处理。',
     'projectAgent.coordination.needsYou': '待你处理',
     'projectAgent.coordination.context': '背景',
@@ -125,7 +131,7 @@ export function coordinationDisposition(i18n: Pick<I18nRuntime, 'locale'>, value
   return Object.hasOwn(resources['en-US'], key) ? coordinationText(i18n, key as Key) : value;
 }
 
-export function coordinationWaitLabel(i18n: Pick<I18nRuntime, 'locale'>, reason: ParentCoordinationWait) {
+export function coordinationWaitLabel(i18n: Pick<I18nRuntime, 'locale'>, reason: ParentCoordinationWait, parentActive = false) {
   return coordinationText(i18n, reason === 'waiting_parent_agent'
-    ? 'projectAgent.coordination.waitingParent' : 'projectAgent.coordination.handingOff');
+    ? parentActive ? 'projectAgent.coordination.parentActive' : 'projectAgent.coordination.waitingParent' : 'projectAgent.coordination.handingOff');
 }

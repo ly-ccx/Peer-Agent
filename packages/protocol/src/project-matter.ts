@@ -9,7 +9,7 @@ export type MatterLifecycleState =
   | 'in_review'
   | 'done'
   | 'cancelled';
-export type MatterWaitingOn = 'parent_bot' | 'owner' | 'external';
+export type MatterWaitingOn = 'target_repository' | 'parent_bot' | 'owner' | 'external';
 export type MatterArtifactPointer = {
   kind: string;
   relativePath: string;

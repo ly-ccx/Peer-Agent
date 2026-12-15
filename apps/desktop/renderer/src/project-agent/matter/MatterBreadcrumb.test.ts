@@ -29,6 +29,7 @@ const executorMod = loadModule<typeof import('../ExecutorIcon')>('../ExecutorIco
 });
 const primitives = loadModule<typeof import('./MatterPrimitives')>('./MatterPrimitives.tsx', {
   '@peer-agent/protocol': protocol,
+  './collaboration': await import('./collaboration.ts'),
   'react/jsx-runtime': jsx,
   '../../chat/state/preferences': preferences,
   '../runtimeBrandCatalog': runtimeBrandCatalog,
@@ -186,4 +187,10 @@ test('falls back to run.engine for ExecutorIcon and run.model/effort for the mod
       runId: 'r1', turnId: 't1', attemptId: 'a1',
     },
   }), 'gpt-5.4 · Extra high');
+});
+
+test('the Matter subline localizes a linked Worker wait without rewriting custom reasons', () => {
+  const row = { waitReason: 'Waiting for the linked Worker to resume' } as Parameters<typeof primitives.matterSubline>[0];
+  assert.equal(primitives.matterSubline(row, true), '等待关联的协作助手恢复执行');
+  assert.equal(primitives.matterSubline({ ...row, waitReason: '构建完成' }, true), '等 构建完成');
 });

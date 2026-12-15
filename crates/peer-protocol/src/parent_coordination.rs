@@ -90,6 +90,7 @@ pub enum CoordinationEscalationReason {
     ScopeOrGateChange,
     PriorityConflict,
     CoordinationLoopGuard,
+    CoordinationWakeFailed,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

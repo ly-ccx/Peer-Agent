@@ -37,6 +37,7 @@ test('explicit embedded task scene keeps the child conversation and has no neste
   assert.equal(find(tree, 'drawer'), undefined); assert.equal(find(tree, 'workbench'), undefined);
   assert.equal(find(tree, 'readonly-chat').props.conversationId, 'child');
   assert.equal(find(tree, 'readonly-chat').props.isActive, false);
+  assert.equal(find(tree, 'readonly-chat').props.externalStreaming, false);
   assert.equal(find(tree, 'readonly-chat').props.showHeader, true);
   assert.deepEqual(find(tree, 'document-preview').props.task, task);
 

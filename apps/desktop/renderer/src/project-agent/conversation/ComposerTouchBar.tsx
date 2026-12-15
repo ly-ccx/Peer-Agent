@@ -7,6 +7,7 @@ import { canCancelTask } from '../state/botWorkState';
 
 export interface TaskWorkspaceTouchBarProps {
   readonly kind: 'task';
+  readonly parentActive?: boolean;
   readonly session: DrawerSession;
   readonly hasPendingApproval: boolean;
   readonly verifyBusy?: boolean;
@@ -28,7 +29,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
   const verifyFailed = isVerificationFailed(session);
   const awaitingReport = isAwaitingBotReport(session);
   const cancelable = !ended && (canCancelTask(session.status, session.cancelable) || session.status === 'stopping');
-  const statusText = formatDrawerSessionStatus(session, i18n);
+  const statusText = formatDrawerSessionStatus(session, i18n, undefined, props.parentActive);
   const verifyAttempts = session.verification?.reviewAttempts.length ?? 0;
   const canReverify = verifyFailed && verifyAttempts < 3;
   const reverifyExhausted = verifyFailed && verifyAttempts >= 3;
@@ -43,7 +44,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
   const spinning = !ended && tone === 'azure' && isTaskStatusSpinning(session);
   const cancelLabel = awaitingReport
     ? i18n.t(props.cancelBusy ? 'projectAgent.task.withdrawing' : 'projectAgent.task.withdraw')
-    : i18n.t(props.cancelBusy ? 'projectAgent.task.stopping' : 'chat.thread.stop');
+    : i18n.t(props.cancelBusy ? 'projectAgent.task.stopping' : session.status === 'waiting_agent' ? 'projectAgent.task.cancel' : 'chat.thread.stop');
   const withdrawTitle = awaitingReport ? i18n.t('projectAgent.task.withdrawTitle') : undefined;
 
   return (
@@ -111,7 +112,7 @@ export const ComposerTouchBar = memo(function ComposerTouchBar(props: ComposerTo
           <>
             {cancelable && props.onCancel ? (
               <button key="cancel-task" type="button" className="bot-tb-chip" disabled={props.cancelBusy} onClick={props.onCancel}
-                title={withdrawTitle} aria-label={withdrawTitle}>
+                title={withdrawTitle} aria-label={withdrawTitle ?? cancelLabel}>
                 <PeerIcon name={awaitingReport ? 'close' : 'stop'} size={12} />
                 <span>{cancelLabel}</span>
               </button>

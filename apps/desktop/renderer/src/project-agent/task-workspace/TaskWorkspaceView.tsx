@@ -1,3 +1,4 @@
+import { useParentActivity } from './useParentActivity';
 import { useTaskFollowUpDraft } from './taskFollowUpDraft';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEventHandler } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -247,10 +248,9 @@ function TaskWorkspace({
   const [liveTick, setLiveTick] = useState(0);
   const cancellation = useTaskCancellation();
 
-  const isLiveSession = Boolean(
-    session?.conversationId
-    && (isTaskStatusSpinning(session) || session.status === 'waiting_agent'),
-  );
+  const isLiveSession = Boolean(session?.conversationId && session.status === 'running');
+  const parentId = session?.blockedReason === 'waiting_parent_agent' ? matterId ?? profile.agentConversationId : null;
+  const parentActive = useParentActivity(workspaceId, parentId);
 
   useEffect(() => {
     setLiveTick(0);
@@ -421,7 +421,7 @@ function TaskWorkspace({
     );
   }
 
-  const statusLabel = formatDrawerSessionStatus(session, i18n);
+  const statusLabel = formatDrawerSessionStatus(session, i18n, undefined, parentActive);
   const followUp = session.followUp;
   const ended = followUp ? !followUp.inCurrentList : ['accepted', 'cancelled', 'superseded', 'paused'].includes(session.status);
   const tone = pendingApproval || followUp?.owner === 'user'
@@ -623,6 +623,7 @@ function TaskWorkspace({
             <div className="bot-task-composer-frame">
               {!showInlinePlan ? <ComposerTouchBar
                 kind="task"
+                parentActive={parentActive}
                 session={session}
                 hasPendingApproval={Boolean(pendingApproval)}
                 verifyBusy={verifyBusy || verifyUnknown}
