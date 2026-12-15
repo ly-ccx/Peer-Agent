@@ -5578,7 +5578,17 @@ impl NativeProjectHost {
         id: &str,
         request: &Value,
     ) -> Result<peer_store::matter::MatterCommit, crate::matter::MatterError> {
-        let commit = MatterService::new(&self.data_home).retry_finalization(scope, id, request)?;
+        let target = crate::matter::ConversationThreadTarget::Matter(id.to_owned());
+        let commit = self
+            .inputs
+            .with_thread_snapshot(scope, &target, |queue| {
+                let service = MatterService::new(&self.data_home);
+                if queue.pending_for(&target).next().is_some() {
+                    return Ok(service.pending_input_conflict(scope, id));
+                }
+                Ok(service.retry_finalization(scope, id, request))
+            })
+            .map_err(crate::matter::MatterError::RuntimeRejected)??;
         if !commit.replay {
             self.runner
                 .reset_circuit_breaker_for_thread(scope, Some(id));

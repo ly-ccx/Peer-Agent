@@ -542,6 +542,9 @@ impl MatterService {
         registered_spec: Option<String>,
     ) -> Result<MatterCommit> {
         spec_files::validate_artifact_text(&request.instruction, "instruction")?;
+        let coordination_parent = supervisor
+            .matter_parent(op.scope, id, &state.conversation_id)
+            .map_err(MatterError::RuntimeRejected)?;
         if request.session_id.is_some() != request.expected_epoch.is_some()
             || crate::bot_bus::validate_tags(&request.resource_tags).is_err()
             || request.required_capabilities.len() > 24
@@ -746,7 +749,7 @@ impl MatterService {
                 crate::SpawnSessionRequest {
                     workspace_id: op.scope.to_owned(),
                     workspace_path: state.workspace_path.clone(),
-                    parent_conversation_id: state.conversation_id.to_owned(),
+                    parent_conversation_id: coordination_parent,
                     anchor_message_ids: anchors,
                     input_id: state.current_input_id.clone(),
                     surface: supervisor.surface_str().to_owned(),
@@ -2148,7 +2151,7 @@ fn adr160_worker_start_only_accepts_the_existing_registered_specification() {
     let repo = home.path().join("repo");
     crate::supervisor::isolation_tests::init(&repo);
     let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-    let (entry, _) = host.bind_workspace(&repo, Some("Worktree")).unwrap();
+    let (entry, profile) = host.bind_workspace(&repo, Some("Worktree")).unwrap();
     let scope = &entry.workspace_id;
     let service = MatterService::new(home.path());
     let opened = service
@@ -2200,11 +2203,27 @@ fn adr160_worker_start_only_accepts_the_existing_registered_specification() {
         .unwrap();
     assert_eq!(revised["specRef"], "spec/v2.md");
     assert!(start(id, 2, "spec/v1.md").is_err());
+    let root = profile.agent_conversation_id.as_deref().unwrap();
+    assert_eq!(
+        host.supervisor().matter_parent(scope, id, id).unwrap(),
+        root
+    );
+    let tail =
+        crate::supervisor::parent_coordination::fixture_direct_tail(home.path(), scope, root);
     let run = start(id, 2, "spec/v2.md").unwrap();
     let spec = super::spec_files::WorkerSpecification::load(home.path(), scope, id, 2).unwrap();
     assert!(spec.inline_prompt(home.path()).unwrap().ends_with(body));
     assert_eq!(run["matterId"], id);
     assert!(run["run"]["sessionId"].is_string());
+    let plan = host
+        .supervisor()
+        .find_plan_by_session(scope, run["run"]["sessionId"].as_str().unwrap())
+        .unwrap();
+    let origin = &plan["delegationOrigin"];
+    assert_eq!(origin["matterThreadConversationId"], id);
+    assert_ne!(origin["parentConversationId"], id);
+    assert_eq!(origin["parentConversationId"], tail);
+    crate::supervisor::parent_coordination::assert_matter_target(&plan, id);
     assert_eq!(host.supervisor().list_workspace_plans(scope).len(), 1);
     assert!(start(id, 1, "spec/v1.md").is_err());
     assert_eq!(host.supervisor().list_workspace_plans(scope).len(), 1);

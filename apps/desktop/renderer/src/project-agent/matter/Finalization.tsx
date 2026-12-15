@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { worktreeGateReason, type MatterRun, type WorkSession } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
 import { readMatterArtifact } from './collaboration';
@@ -37,23 +37,29 @@ function verificationReason(run: MatterRun, zh: boolean) {
   return (zh ? '核验未通过：' : 'Verification blocked. ') + (reasons[code] ?? (zh ? '请检查验收条件和证据。' : 'Check criteria and evidence.'));
 }
 
-export function Finalization({ run, workspaceId, matterId, zh, refresh }: {
+export function Finalization({ run, workspaceId, matterId, zh, refresh, onReply, onBusy, rerunQueued, disabled }: {
+  onReply?: (id: string) => void; onBusy?: (busy: boolean) => void; rerunQueued?: boolean; disabled?: boolean;
   run: MatterRun; workspaceId: string; matterId: string; zh: boolean; refresh?: () => void;
 }) {
-  const wake = run.exhaustedWake;
+  const state = run.finalizationState;
+  const wake = state?.kind === 'exhausted' ? state : state ? undefined : run.exhaustedWake;
   const [submitting, setSubmitting] = useState(false);
   const [claimed, setClaimed] = useState<number>();
   const notifying = submitting || (claimed !== undefined && claimed === wake?.manualRetries);
+  useEffect(() => {
+    onBusy?.(notifying);
+    return () => onBusy?.(false);
+  }, [notifying, onBusy]);
   const [reading, setReading] = useState(false);
   const [report, setReport] = useState('');
   const [error, setError] = useState('');
   const reason = verificationReason(run, zh);
   const valid = run.verificationV2?.delivery_validity === 'valid' || run.deliveryValidity === 'valid';
   const path = run.reportPath || (valid && run.sessionId ? `runs/${run.sessionId}/report.md` : undefined);
-  if (!wake && !reason) return null;
+  if (!state && !wake && !reason) return null;
 
   async function retry() {
-    if (!wake?.canRetry || submitting) return;
+    if (!wake?.canRetry || notifying || rerunQueued || disabled) return;
     setSubmitting(true);
     setError('');
     const { sessionId, followUpEpoch, resultRevision, outboxId, manualRetries } = wake;
@@ -62,6 +68,7 @@ export function Finalization({ run, workspaceId, matterId, zh, refresh }: {
         sessionId, followUpEpoch, resultRevision, outboxId, manualRetries });
       if (!result.ok) throw Error();
       if (result.claimed) setClaimed(manualRetries);
+      else if (result.conflict === 'pending_thread_input') setError(zh ? '当前任务书已有排队中的重新执行请求，请等待新执行启动' : 'A task input is queued. Wait for it to start.');
       else setError(zh ? '任务状态已更新，请刷新查看。' : 'Task changed. Refresh to check its status.');
       refresh?.();
     } catch {
@@ -91,10 +98,23 @@ export function Finalization({ run, workspaceId, matterId, zh, refresh }: {
       : zh ? '主机器人未能完成收尾' : 'Bot follow-up failed';
   return <section className="matter-finalization">
     {reason && <div>{reason}</div>}
-    {wake && <div><strong>{zh ? '验收唤醒异常' : 'Follow-up interrupted'}</strong> · {failure}{zh ? `（已尝试 ${wake.attempts} 次）` : ` (${wake.attempts} attempts)`}</div>}
+    <div role="status" aria-live="polite">
+      {(state?.kind === 'queued' || (notifying && !submitting)) && <strong>{zh ? '已排队，等待主机器人收尾…' : 'Queued for bot follow-up…'}
+        {state?.kind === 'queued' && state.attempts > 0 && (zh ? '（等待自动重试）' : ' (waiting for retry)')}</strong>}
+      {state?.kind === 'running' && <strong><span className="matter-review-pulse" aria-hidden="true" /> {zh ? '主机器人正在收尾中…' : 'Bot follow-up in progress…'}</strong>}
+      {state?.kind === 'completed' && <><strong>{zh ? '主机器人已完成收尾' : 'Bot follow-up complete'}</strong><div>{state.summary}</div></>}
+      {state?.kind === 'superseded' && <strong>{zh ? '已有新执行接替' : 'Replaced by a new run'}
+        {state.latestFailureCode === 'coordination_binding_invalid' ? (zh ? ' · 最新执行异常：任务协调会话绑定异常' : ' · Invalid coordination conversation')
+          : state.latestHostStatus === 'failed' ? (zh ? ' · 最新执行失败' : ' · Latest run failed') : null}</strong>}
+    </div>
+    {wake && !notifying && <div><strong>{zh ? '验收唤醒异常' : 'Follow-up interrupted'}</strong> · {failure}{wake.attempts > 0 && (zh ? `（已尝试 ${wake.attempts} 次）` : ` (${wake.attempts} attempts)`)}</div>}
+    {wake && rerunQueued && !error && <div role="status">{zh ? '当前任务书已有排队中的重新执行请求，请等待新执行启动' : 'A task input is queued. Wait for it to start.'}</div>}
     <div className="matter-finalization-actions">
-      {wake?.canRetry && <button type="button" disabled={notifying} onClick={() => void retry()}>
-        {notifying ? (zh ? '正在通知主机器人…' : 'Notifying bot…') : (zh ? '重试收尾' : 'Retry follow-up')}
+      {state?.kind === 'completed' && onReply && <button type="button" onClick={() => onReply(state.replyMessageId)}>
+        {zh ? '查看收尾回复' : 'View follow-up reply'}
+      </button>}
+      {wake?.canRetry && <button type="button" disabled={notifying || rerunQueued || disabled} onClick={() => void retry()}>
+        {notifying ? (zh ? '正在通知主机器人…' : 'Notifying bot…') : (zh ? '重试收尾（保留现有报告）' : 'Retry follow-up')}
       </button>}
       {path && <button type="button" className="report-link" disabled={reading} aria-expanded={Boolean(report)} onClick={() => void openReport()}>
         {zh ? '完整报告（report.md）' : 'Full report (report.md)'}

@@ -1114,6 +1114,27 @@ fn posix_relative(path: &str) -> bool {
 }
 
 impl MatterRead<'_> {
+    pub fn replaced_retry(&self, matter: &str) -> MatterStoreResult<Option<Value>> {
+        Ok(self.db.query_row(
+            "SELECT o.id,o.activity_id,o.payload_json
+             FROM matter_outbox o JOIN matters m USING(matter_id)
+             WHERE m.scope=? AND o.matter_id=? AND o.kind='wake_matter_thread' AND o.state='settled'
+               AND json_extract(o.payload_json,'$.wakeKind')='session_ended'
+               AND (json_extract(o.payload_json,'$.settlementReason')='superseded'
+                 OR (json_extract(o.payload_json,'$.wakeRetry.manualRetryCount')>0
+                     AND json_extract(o.payload_json,'$.wakeRetry.attempts')=0
+                     AND json_extract(o.payload_json,'$.wakeRetry.status')='pending'))
+             ORDER BY o.id DESC LIMIT 1",
+            params![self.scope,matter],|r|{
+                let payload:Value=serde_json::from_str(&r.get::<_,String>(2)?).map_err(|e|rusqlite::Error::FromSqlConversionFailure(2,rusqlite::types::Type::Text,Box::new(e)))?;
+                Ok(json!({
+                    "outboxId":r.get::<_,i64>(0)?, "eventId":format!("matter-wake-{}",r.get::<_,String>(1)?),
+                    "sessionId":payload["sessionId"], "followUpEpoch":payload["followUpEpoch"],
+                    "resultRevision":payload["resultRevision"],"manualRetries":payload["wakeRetry"]["manualRetryCount"].as_u64().unwrap_or_default()
+                }))
+            }).optional()?)
+    }
+
     pub fn exhausted_threads(&self) -> MatterStoreResult<Vec<String>> {
         let mut q = self.db.prepare(
             "SELECT DISTINCT o.matter_id FROM matter_outbox o JOIN matters m USING(matter_id)
@@ -1135,6 +1156,36 @@ impl MatterRead<'_> {
 }
 
 impl MatterWrite<'_> {
+    pub fn settle_superseded_wake(&self, id: i64) -> MatterStoreResult<()> {
+        self.db.execute(
+            "UPDATE matter_outbox SET state='settled',payload_json=json_set(payload_json,'$.settlementReason','superseded')
+             WHERE id=? AND kind='wake_matter_thread' AND state='pending' AND EXISTS(
+                SELECT 1 FROM matters m WHERE m.scope=? AND m.matter_id=matter_outbox.matter_id)",
+            params![id,self.scope],
+        )?;
+        Ok(())
+    }
+
+    pub fn archive_failed_review(
+        &self,
+        matter: &str,
+        id: i64,
+        review: &Value,
+    ) -> MatterStoreResult<()> {
+        if self.db.execute(
+            "UPDATE matter_outbox SET payload_json=json_insert(
+                json_insert(payload_json,'$.wakeRetry.failedReviews',json_array()),
+                '$.wakeRetry.failedReviews[#]',json(?))
+             WHERE id=? AND matter_id=? AND EXISTS(
+                SELECT 1 FROM matters m WHERE m.scope=? AND m.matter_id=matter_outbox.matter_id)",
+            params![review.to_string(), id, matter, self.scope],
+        )? != 1
+        {
+            return Err(MatterStoreError::Unavailable);
+        }
+        Ok(())
+    }
+
     /// The caller checks the latest run and reply receipts in this same immediate
     /// transaction. A previous manual request cannot consume a later exhaustion.
     pub fn retry_terminal_wake(
@@ -1150,8 +1201,17 @@ impl MatterWrite<'_> {
                    json_array(json_extract(payload_json,'$.wakeRetry'))),
                '$.wakeRetry.manualRetryCount',?1+1,'$.wakeRetry.exhausted',json('false'),
                '$.wakeRetry.attempts',0,'$.wakeRetry.status','pending','$.wakeRetry.nextAttemptMs',?2)
-             WHERE id=?3 AND matter_id=?4 AND kind='wake_matter_thread' AND state='unknown'
-               AND json_extract(payload_json,'$.wakeRetry.exhausted')=1
+             WHERE id=?3 AND matter_id=?4 AND kind='wake_matter_thread' AND (
+                 (state='unknown' AND json_extract(payload_json,'$.wakeRetry.exhausted')=1)
+                 OR (state='settled' AND ?1>=1 AND json_extract(payload_json,'$.wakeKind')='session_ended'
+                     AND json_extract(payload_json,'$.wakeRetry.attempts')=0
+                     AND json_extract(payload_json,'$.wakeRetry.status')='pending'
+                     AND EXISTS(SELECT 1 FROM matters m WHERE m.matter_id=?4 AND m.scope=?5
+                       AND json_extract(m.document,'$.activeRunId')=json_extract(payload_json,'$.sessionId')
+                       AND json_extract(m.document,'$.candidateReview.phase')='review_failed'
+                       AND json_extract(m.document,'$.candidateReview.candidate.runId')=json_extract(payload_json,'$.sessionId')
+                       AND json_extract(m.document,'$.candidateReview.candidate.followUpEpoch')=json_extract(payload_json,'$.followUpEpoch')
+                       AND json_extract(m.document,'$.candidateReview.candidate.resultRevision')=json_extract(payload_json,'$.resultRevision'))))
                AND coalesce(json_extract(payload_json,'$.wakeRetry.manualRetryCount'),0)=?1
                AND EXISTS(SELECT 1 FROM matters WHERE scope=?5 AND matter_id=?4)",
             params![manual,at,id,matter,self.scope],

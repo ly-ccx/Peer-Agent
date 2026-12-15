@@ -38,6 +38,7 @@ interface PendingTaskApproval {
 
 export interface TaskWorkspaceViewProps {
   readonly matterRun?: MatterRun;
+  readonly onReply?: (id: string) => void;
   readonly onRefreshMatter?: () => void;
   readonly matterId?: string;
   readonly workspaceId: string;
@@ -214,7 +215,7 @@ export function TaskWorkspaceView(props: TaskWorkspaceViewProps) {
 
 function TaskWorkspace({
   matterRun,
-  onRefreshMatter,
+  onRefreshMatter, onReply,
   matterId,
   workspaceId,
   workspacePath,
@@ -619,7 +620,7 @@ function TaskWorkspace({
         {running && session.workerPhase ? <WorkerProgress value={session.workerPhase} zh={isZh} /> : null}
         {matterId && matterRun ? <Finalization
           key={JSON.stringify([matterId, matterRun.sessionId, matterRun.followUpEpoch, matterRun.resultRevision])}
-          workspaceId={workspaceId} matterId={matterId} run={matterRun} zh={isZh} refresh={onRefreshMatter}
+          workspaceId={workspaceId} matterId={matterId} run={matterRun} zh={isZh} refresh={onRefreshMatter} onReply={onReply}
         /> : null}
         {/* Bottom Docked Task Touch Bar + Follow-up Composer */}
         <div className="bot-composer-shell">

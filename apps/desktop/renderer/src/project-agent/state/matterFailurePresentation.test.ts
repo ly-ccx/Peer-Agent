@@ -98,3 +98,9 @@ test('conversation receipts explain blockers without exposing diagnostic codes',
     }
   }
 });
+
+test('coordination failure explains the binding without exposing the internal code', () => {
+  const copy = matterFailureCopy(createI18n('zh-CN'), { failureCode: 'coordination_binding_invalid' });
+  assert.equal(copy.reason, '任务协调会话绑定异常。');
+  assert.equal(copy.displayedCode, undefined);
+});

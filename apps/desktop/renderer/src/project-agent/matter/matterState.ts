@@ -328,13 +328,17 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
         void reader.request();
       }
     });
+    let activeWake: string | undefined;
     const offActivity = clientApi.onProjectAgentActivity?.(event => {
       if (!live || historyWithheld || !shouldAcceptBotActivity(event, workspaceId, matterId)) return;
       pushRevision += 1;
       setSnapshot(old => old.matterId === matterId
         ? { ...old, activity: mergeBotActivity(old.activity, event, workspaceId) }
         : { matterId, value: null, messages: [], activity: mergeBotActivity(null, event, workspaceId), error: null, threadError: null });
-      if (['awaiting_permission', 'done', 'error', 'stopped', 'disposed'].includes(event.phase)) {
+      // Read the host's live guard once per turn, never infer a running wake from a text delta.
+      const starting = current?.runs[0]?.finalizationState?.kind === 'queued' && activeWake !== event.turnId;
+      if (starting) activeWake = event.turnId;
+      if (starting || ['awaiting_permission', 'done', 'error', 'stopped', 'disposed'].includes(event.phase)) {
         void reader.request();
       }
     });

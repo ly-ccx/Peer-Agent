@@ -13,9 +13,17 @@ import type { Matter, MatterActivity } from '@peer-agent/protocol';
 const require = createRequire(import.meta.url);
 const rendererSrc = resolve(import.meta.dirname, '../..');
 const cache = new Map<string, unknown>();
+let buttonObserver: ((props: Record<string, unknown>) => void) | undefined;
+let submitInput: ((request: Record<string, unknown>) => unknown) | undefined;
+function observeButton(create: typeof jsx.jsx): typeof jsx.jsx {
+  return (type, props, key) => {
+    if (type === 'button') buttonObserver?.(props as Record<string, unknown>);
+    return create(type, props, key);
+  };
+}
 const stubs: Record<string, unknown> = {
   react: React,
-  'react/jsx-runtime': jsx,
+  'react/jsx-runtime': { ...jsx, jsx: observeButton(jsx.jsx), jsxs: observeButton(jsx.jsxs) },
   'react-dom': { createPortal: (node: unknown) => node },
 };
 
@@ -32,6 +40,7 @@ function stub(id: string): unknown | undefined {
   if (id.endsWith('/clientApi') || id.endsWith('/clientApi.ts')) {
     return {
       clientApi: {
+        projectAgentSubmitInput: (request: Record<string, unknown>) => submitInput?.(request),
         projectMatter: async () => ({ ok: true, version: 1, matterId: 'm-1', latestSeq: 0, events: [] }),
       },
     };
@@ -814,4 +823,54 @@ test('MatterSplit uses single-layer breadcrumb back nav, Frost evidence pane, hi
   assert.match(css, /\.matter-evidence-pane\s*\{[\s\S]*flex:\s*1;[\s\S]*min-height:\s*0;[\s\S]*overflow:\s*auto;[\s\S]*background:\s*var\(--paper-sheet\);/);
   assert.match(css, /\.matter-evidence-body\s*\{[\s\S]*padding:\s*var\(--space-4\)\s+var\(--space-4\)\s+var\(--space-5\);/);
   assert.match(css, /\.matter-detail-layer\[data-evidence-open="true"\]\s*>\s*\.matter-detail,\s*\.ws-matter\[data-evidence-open="true"\]\s*>\s*\.matter-detail\s*\{\s*display:\s*none;\s*\}/);
+});
+
+test('Finalization keeps progress and report visible and calls back with the committed reply', () => {
+  const { Finalization } = load(join(rendererSrc, 'project-agent/matter/Finalization.tsx')) as {
+    Finalization: React.ComponentType<Record<string, unknown>>;
+  };
+  let opened = '';
+  let click: (() => void) | undefined;
+  buttonObserver = props => { if (props.children === '查看收尾回复') click = props.onClick as () => void; };
+  try {
+    for (const [kind, label] of Object.entries({
+      exhausted: '重试收尾（保留现有报告）', queued: '已排队，等待主机器人收尾…',
+      running: '主机器人正在收尾中…', completed: '主机器人已完成收尾', superseded: '任务协调会话绑定异常',
+    })) {
+      const finalizationState = { kind, canRetry: true, attempts: 3, manualRetries: 1, replyMessageId: 'reply-179',
+        summary: '已核验', latestFailureCode: 'coordination_binding_invalid' };
+      const html = renderToStaticMarkup(React.createElement(Finalization, {
+        zh: true, run: { reportPath: 'report.md', finalizationState }, onReply: (id: string) => { opened = id; },
+      }));
+      assert.ok(html.includes(label) && html.includes('完整报告（report.md）'), html);
+      assert.equal(html.includes('查看收尾回复'), kind === 'completed');
+      assert.doesNotMatch(html, /coordination_binding_invalid/);
+    }
+    click?.();
+    assert.equal(opened, 'reply-179');
+  } finally { buttonObserver = undefined; }
+});
+
+test('MatterDetailView retains the rerun lock after input acknowledgement', async () => {
+  const { MatterDetailView } = load(join(rendererSrc, 'project-agent/matter/MatterDetailView.tsx')) as {
+    MatterDetailView: React.ComponentType<Record<string, unknown>>;
+  };
+  const ids: unknown[] = [];
+  let click: (() => void) | undefined;
+  buttonObserver = props => { if (props.children === '重新执行') click = props.onClick as () => void; };
+  submitInput = request => { ids.push(request.inputId); return { ok: true, input: request }; };
+  try {
+    renderToStaticMarkup(React.createElement(MatterDetailView, {
+      workspaceId: 'ws', matterId: baseMatter.matterId, isZh: true, i18n: require('@peer-agent/i18n').createI18n('zh-CN'),
+      workIndex: { byId: new Map(), groups: [] }, read: { reload: async () => {}, messages: [], value: {
+        matter: { ...baseMatter, latestRunHostStatus: 'failed' }, activities: [], runs: [{
+          sessionId: 'old', followUpEpoch: 0, state: 'settled', hostStatus: 'failed', role: 'worker',
+        }], nextRunOffset: null, nextActivitySeq: null,
+      } },
+    }));
+    assert.ok(click);
+    for (let i = 0; i < 4; i++) { click(); await Promise.resolve(); }
+    assert.equal(ids.length, 1);
+    assert.equal(typeof ids[0], 'string');
+  } finally { buttonObserver = undefined; submitInput = undefined; }
 });

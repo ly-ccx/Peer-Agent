@@ -299,9 +299,17 @@ export function worktreeGateReason(code: string, git?: MatterGit | null): Worktr
 }
 
 export type FinalizationIdentity = { sessionId: string; followUpEpoch: number; resultRevision: string; outboxId: number; manualRetries: number };
+type ExhaustedWake = FinalizationIdentity & { attempts: number; lastErrorCode: string; lastAttemptAt: number; canRetry: boolean };
+export type FinalizationState = FinalizationIdentity & (
+  | ({ kind: 'exhausted' } & ExhaustedWake)
+  | { kind: 'queued' | 'running'; attempts: number; nextAttemptAt: number | null }
+  | { kind: 'completed'; replyMessageId: string; summary: string; completedAt: string }
+  | { kind: 'superseded'; bySessionId: string; latestHostStatus: string; latestFailureCode: string | null }
+);
 export type MatterRun = MatterRunFailure & {
   reportPath?: string;
-  exhaustedWake?: FinalizationIdentity & { attempts: number; lastErrorCode: string; lastAttemptAt: number; canRetry: boolean };
+  exhaustedWake?: ExhaustedWake;
+  finalizationState?: FinalizationState;
   verificationV2?: VerificationV2;
   deliveryValidity?: string;
   legacyVerification?: SemanticVerification;
@@ -413,7 +421,7 @@ type ReadResults = {
   get: MatterDetail;
   export_markdown: Target & { markdown: string };
   resolve_deliverable: { deliverable: MatterDeliverable; path?: string; text?: string; dataUrl?: string; url?: string };
-  retry_finalization: Target & { claimed: boolean; revision: number };
+  retry_finalization: Target & { claimed: boolean; revision: number; conflict?: 'pending_thread_input' };
   read_artifact: MatterArtifactRead;
   events: MatterEventsRead;
   request_revision: MatterRevisionReceipt;

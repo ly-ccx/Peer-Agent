@@ -386,6 +386,7 @@ export function BotListShell({
     : scopedView?.kind === 'task' ? scopedView.matterRun?.matter ?? null : null;
   const selectedRun = scopedView?.kind === 'task' ? scopedView.matterRun?.run : undefined;
   const matterRead = useMatterDetail(opened?.workspaceId ?? null, activeMatter?.matterId ?? null);
+  const [replyTarget, setReplyTarget] = useState<{ matterId: string; id: string }>();
   const matterTarget = matterRead.value?.matter ?? activeMatter;
   const currentRun = selectedRun ? matterRead.value?.runs.find(run => matterRunKey(run) === matterRunKey(selectedRun)) ?? selectedRun : undefined;
 
@@ -1183,7 +1184,7 @@ export function BotListShell({
                   selectedMatterId={split?.matterId ?? matterTarget?.matterId ?? null}
                   onOpenMatter={target => showMatter({ workspaceId: opened.workspaceId, matterId: target.matterId, focusDecision: target.focusDecision, dossier: target.dossier, diffPath: target.diffPath })}
                   matterPane={matterTarget ? <MatterDetailView key={matterTarget.matterId} workspaceId={opened.workspaceId}
-                    matterId={matterTarget.matterId} focusDecision={activeMatter?.focusDecision} read={matterRead} hidden={Boolean(currentRun)} workIndex={work.index}
+                    replyTarget={replyTarget?.matterId === matterTarget.matterId ? replyTarget : undefined} matterId={matterTarget.matterId} focusDecision={activeMatter?.focusDecision} read={matterRead} hidden={Boolean(currentRun)} workIndex={work.index}
                     i18n={i18n} isZh={isZh} botName={opened.profile.displayName} onEvidence={openMatterEvidence}
                     onOrigin={(messageId, groupId) => {
                       if (groupId) { selectGroup(groupId); setOriginMessage(messageId); return; }
@@ -1263,6 +1264,12 @@ export function BotListShell({
                     : <TaskWorkspaceView
                       key={`${opened.workspaceId}:${activeTaskSessionId}:${currentRun?.followUpEpoch ?? ''}`}
                       matterRun={currentRun}
+                      onReply={matterTarget ? id => {
+                        setReplyTarget({ matterId: matterTarget.matterId, id });
+                        setSplit(null);
+                        setSplitRun(false);
+                        openMatterView(opened.workspaceId, matterTarget);
+                      } : undefined}
                       onRefreshMatter={() => void matterRead.reload()}
                       matterId={matterTarget?.matterId}
                       workspaceId={opened.workspaceId}

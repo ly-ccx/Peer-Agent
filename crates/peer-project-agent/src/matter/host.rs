@@ -1390,6 +1390,7 @@ impl MatterService {
                 observed.insert(key.to_owned());
             }
         }
+        let mut superseded = HashSet::new();
         if events.iter().any(is_candidate_review_wake) {
             self.read(scope, |read| {
                 let read = read.ok_or(MatterStoreError::NotFound)?;
@@ -1405,20 +1406,45 @@ impl MatterService {
                             continue;
                         };
                         let payload = &event["payload"];
-                        let current = payload["sessionId"] == run["sessionId"]
+                        let current = doc["activeRunId"]
+                            .as_str()
+                            .is_none_or(|active| run["sessionId"] == active)
+                            && payload["sessionId"] == run["sessionId"]
                             && payload["followUpEpoch"] == run["followUpEpoch"]
                             && payload["resultRevision"] == run["resultRevision"];
-                        if current && review["phase"] == "awaiting_review" {
-                            // An audit row by itself cannot ACK an unresolved
-                            // review after a quiet or failed model turn.
-                            observed.remove(id);
-                        } else if !current || !review.is_null() && review["phase"] != "reviewing" {
+                        if !current {
+                            superseded.insert(id.to_owned());
                             observed.insert(id.to_owned());
+                        } else if !is_doc_active(&doc)
+                            || !run["acceptance"].is_null()
+                            || matches!(
+                                review["phase"].as_str(),
+                                Some(
+                                    "awaiting_confirmation"
+                                        | "revision_requested"
+                                        | "accepted"
+                                        | "needs_owner_decision"
+                                )
+                            )
+                            || super::finalization::has_reply(&self.home, target, id, &run)?
+                        {
+                            observed.insert(id.to_owned());
+                        } else {
+                            // A quiet turn or stale failure cannot acknowledge a new claim.
+                            observed.remove(id);
                         }
                     }
                 }
                 Ok(())
             })?;
+        }
+        for event in events.iter_mut() {
+            if event["eventId"]
+                .as_str()
+                .is_some_and(|id| superseded.contains(id))
+            {
+                event["settlementReason"] = json!("superseded");
+            }
         }
         let completed: Vec<_> = events
             .iter()
@@ -1441,16 +1467,18 @@ impl MatterService {
     }
 
     pub(crate) fn settle_wakes(&self, scope: &str, events: &[Value]) -> Result<()> {
-        let ids: Vec<_> = events
-            .iter()
-            .filter_map(|event| event["matterOutboxId"].as_i64())
-            .collect();
-        if ids.is_empty() {
+        if events.is_empty() {
             return Ok(());
         }
         self.store.write(scope, |tx| -> Result<()> {
-            for id in ids {
-                tx.set_intent_state(id, "pending", "settled")?;
+            for event in events {
+                if let Some(id) = event["matterOutboxId"].as_i64() {
+                    if event["settlementReason"] == "superseded" {
+                        tx.settle_superseded_wake(id)?;
+                    } else {
+                        tx.set_intent_state(id, "pending", "settled")?;
+                    }
+                }
             }
             Ok(())
         })

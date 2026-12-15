@@ -59,3 +59,15 @@
   overflow: auto;
   font: inherit;
 }
+.matter-finalization .matter-review-pulse {
+  display: inline-block;
+  vertical-align: middle;
+  margin-inline-end: var(--space-1);
+}
+.matter-finalization button:disabled {
+  cursor: default;
+}
+.matter-timeline-list [data-matter-reply]:focus {
+  outline: 1px solid var(--graphite-base);
+  outline-offset: 2px;
+}
