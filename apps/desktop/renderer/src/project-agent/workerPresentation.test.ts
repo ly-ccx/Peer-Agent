@@ -96,6 +96,7 @@ const composerImports = {
 };
 const { ComposerTouchBar } = loadComponent<typeof import('./conversation/ComposerTouchBar')>('./conversation/ComposerTouchBar.tsx', composerImports);
 const workingPlanStrip = loadComponent<typeof import('./task-workspace/TaskWorkingPlanStrip')>('./task-workspace/TaskWorkingPlanStrip.tsx', {
+  '@peer-agent/i18n': { createI18n },
   '../../app/hooks/useMotionAllowed': { useMotionAllowed: () => true },
   '../../ui/icons': icons,
   '../styles/task-working-plan-strip.css': {},
@@ -115,7 +116,13 @@ const { TaskWorkspaceView } = loadComponent<typeof import('./task-workspace/Task
   '../conversation/ComposerTouchBar': { ComposerTouchBar },
   '../drawer/ConversationScene': { ConversationSceneDrawer: () => null },
   '../coordination/CoordinationDecision': { CoordinationDecision: () => null },
-  '../matter/MatterPrimitives': { MatterLineage: () => null },
+  '../matter/Finalization': loadComponent('./matter/Finalization.tsx', {
+    '@peer-agent/protocol': protocol,
+    '../../app/state/visibleClock': await import('../app/state/visibleClock.ts'),
+    '../../clientApi': { clientApi: {} },
+    './collaboration': {},
+    '../styles/finalization.css': {},
+  }),
   '../matter/matterState': { createMatterOperationIds: () => ({}) },
   './TaskBranchLineage': { TaskBranchLineage: () => null },
   './TaskEvidenceInspector': { TaskEvidenceInspector: () => null },
@@ -340,7 +347,8 @@ test('task workspace Touch Bar animates only real execution or verification and 
     epoch: 0, revision: 1, updatedAt: '2026-11-27T00:00:00Z',
     total: 1, completed: 1, blocked: 0, steps: [{ title: 'Prepare report', status: 'completed' }],
   };
-  const waiting = renderWorkspace({ status: 'waiting_agent', blockedReason: 'waiting_parent_agent' });
+  const waiting = renderWorkspace({ status: 'waiting_agent', blockedReason: 'waiting_parent_agent', workingPlan });
+  assert.match(waiting, /等待主 Bot ·/);
   assert.match(waiting, /协作助手已提问，等待主机器人回复/);
   assert.match(waiting, /aria-label="取消任务"/);
   assert.doesNotMatch(waiting, /motion-spin|>停止</);
@@ -366,6 +374,9 @@ test('task workspace Touch Bar animates only real execution or verification and 
   assert.match(failed, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">结果未通过检查/);
   assert.match(failed, /重新核验/);
   assert.doesNotMatch(failed, /motion-spin|待汇报/);
+
+  const streaming = renderWorkspace({ status: 'running', workerPhase: { phase: 'streaming', chars: 1200, elapsedMs: 3200 } });
+  assert.match(streaming, /role="status">正在生成回复与报告…<span>已接收 1,200 字 · 3s<\/span>/);
 
   const silentRunningZh = renderWorkspace({
     status: 'running',
