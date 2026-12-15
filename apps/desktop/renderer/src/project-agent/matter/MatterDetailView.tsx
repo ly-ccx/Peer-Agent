@@ -234,7 +234,9 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
   const reviewPhase = presented?.reviewPhase;
   const isReviewActive = isActiveReviewPhase(reviewPhase);
   const isReviewFailed = reviewPhase === 'review_failed';
-  const showReviewCallout = Boolean(presented && (botReview || (presented.display === 'running' && isReviewActive)));
+  const hasFinalizationNotice = run?.finalizationState && run.finalizationState.kind !== 'superseded'
+    && (isReviewFailed || isReviewActive || !reviewPhase || reviewPhase === 'awaiting_review');
+  const showReviewCallout = Boolean(!hasFinalizationNotice && presented && (botReview || (presented.display === 'running' && isReviewActive)));
   const awaitingConfirmation = reviewPhase === 'awaiting_confirmation';
   const ownerWait = presented?.display === 'attention' && (!matter?.openGate || awaitingConfirmation);
   const delivered = presented?.display === 'delivered';
@@ -379,7 +381,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
                 workspaceId={workspaceId} matterId={matterId} run={run} zh={isZh} refresh={refresh}
                 onReply={id => setReply({ id })} onBusy={setRetryBusy} rerunQueued={rerunQueued} disabled={busy} />}
               {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
-              {showReviewCallout && presented && !(run?.finalizationState && (isReviewFailed || isReviewActive)) ? <div
+              {showReviewCallout && presented ? <div
                 className={`matter-callout-card is-review${isReviewFailed ? ' is-review-failed' : ''}`}
                 data-review-phase={reviewPhase ?? 'awaiting_review'}
                 data-active={isReviewActive ? 'true' : undefined}

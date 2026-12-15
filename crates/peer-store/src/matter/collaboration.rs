@@ -652,27 +652,27 @@ impl MatterStore {
         now_ms: i64,
         reason: &str,
         turn_id: Option<&str>,
-    ) -> MatterStoreResult<usize> {
+    ) -> MatterStoreResult<Vec<(String, u64)>> {
         if outbox_ids.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         self.write(scope, |tx| {
-            let mut updated = 0usize;
+            let mut updated = Vec::new();
             for &id in outbox_ids {
-                let payload_json: Option<String> = tx
+                let row: Option<(String, String, u64)> = tx
                     .read
                     .db
                     .query_row(
-                        "SELECT o.payload_json
+                        "SELECT o.payload_json, o.matter_id, m.revision
                          FROM matter_outbox o
                          JOIN matters m USING (matter_id)
                          WHERE m.scope=?1 AND o.id=?2
                            AND o.kind='wake_matter_thread' AND o.state='pending'",
                         params![scope, id],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()?;
-                let Some(payload_json) = payload_json else {
+                let Some((payload_json, matter, revision)) = row else {
                     continue;
                 };
                 let mut payload: Value = serde_json::from_str(&payload_json)?;
@@ -690,23 +690,27 @@ impl MatterStore {
                     "turnId":turn_id, "error":reason,
                     "attemptMs":now_ms, "nextAttemptMs":next_attempt_ms,
                 }));
-                payload["wakeRetry"] = json!({
-                    "history":history,
-                    "manualRetryCount":payload["wakeRetry"]["manualRetryCount"].as_u64().unwrap_or(0),
-                    "attempts": next_attempts,
-                    "nextAttemptMs": next_attempt_ms,
-                    "exhausted": exhausted,
-                    "status": if exhausted { "exhausted" } else { "backoff" },
-                    "lastError": reason,
-                    "lastAttemptMs": now_ms,
-                });
+                let retry = &mut payload["wakeRetry"];
+                if !retry.is_object() {
+                    *retry = json!({});
+                }
+                retry["history"] = json!(history);
+                retry["manualRetryCount"] = json!(retry["manualRetryCount"].as_u64().unwrap_or(0));
+                retry["attempts"] = json!(next_attempts);
+                retry["nextAttemptMs"] = json!(next_attempt_ms);
+                retry["exhausted"] = json!(exhausted);
+                retry["status"] = json!(if exhausted { "exhausted" } else { "backoff" });
+                retry["lastError"] = json!(reason);
+                retry["lastAttemptMs"] = json!(now_ms);
                 let next_state = if exhausted { "unknown" } else { "pending" };
                 let changed = tx.read.db.execute(
                     "UPDATE matter_outbox SET state=?1, payload_json=?2
                      WHERE id=?3 AND state='pending'",
                     params![next_state, serde_json::to_string(&payload)?, id],
                 )?;
-                updated += changed;
+                if changed > 0 {
+                    updated.push((matter, revision));
+                }
             }
             Ok(updated)
         })

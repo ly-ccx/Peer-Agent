@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { worktreeGateReason, type MatterRun, type WorkSession } from '@peer-agent/protocol';
+import { subscribeVisibleClock } from '../../app/state/visibleClock';
 import { clientApi } from '../../clientApi';
 import { readMatterArtifact } from './collaboration';
 import '../styles/finalization.css';
@@ -35,6 +36,36 @@ function verificationReason(run: MatterRun, zh: boolean) {
   };
   const code = worktreeGateReason(gate.codes[0], run.git) ?? gate.codes[0];
   return (zh ? '核验未通过：' : 'Verification blocked. ') + (reasons[code] ?? (zh ? '请检查验收条件和证据。' : 'Check criteria and evidence.'));
+}
+
+function FollowUpProgress({ state, zh }: {
+  state: Extract<NonNullable<MatterRun['finalizationState']>, { kind: 'queued' | 'running' }>;
+  zh: boolean;
+}) {
+  const running = state.kind === 'running';
+  const at = running ? Date.parse(state.startedAt ?? '') : state.nextAttemptAt;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!at || !Number.isFinite(at)) return;
+    return subscribeVisibleClock(time => {
+      setNow(time);
+      if (!running && time >= at) return null;
+      return 1000 - ((time - at) % 1000 + 1000) % 1000;
+    });
+  }, [at, running]);
+  if (running) {
+    const elapsed = at && now >= at ? Math.floor((now - at) / 1000) : null;
+    return <strong><span className="matter-review-pulse" aria-hidden="true" /> {zh ? '主机器人正在收尾中…' : 'Bot follow-up in progress…'}
+      {elapsed !== null && (zh ? ` · 已用 ${elapsed}s` : ` · ${elapsed}s elapsed`)}</strong>;
+  }
+  if (!state.attempts) return <strong>{zh ? '已排队，等待主机器人收尾…' : 'Queued for bot follow-up…'}</strong>;
+  const seconds = at && at > now ? Math.ceil((at - now) / 1000) : 0;
+  const countdown = seconds ? (zh ? `，${seconds} 秒后重试` : `, retry in ${seconds}s`) : '';
+  const reason = state.lastErrorCode === 'model_timeout' ? (zh ? '上次响应超时' : 'Previous response timed out')
+    : state.lastErrorCode === 'model_transport_failed' ? (zh ? '上次连接中断' : 'Previous connection interrupted')
+      : zh ? '上次收尾未完成' : 'Previous follow-up failed';
+  return <strong>{zh ? `已排队，等待自动重试（第 ${state.attempts}/3 次失败${countdown}）`
+    : `Queued for retry (attempt ${state.attempts}/3 failed${countdown})`} · {reason}</strong>;
 }
 
 export function Finalization({ run, workspaceId, matterId, zh, refresh, onReply, onBusy, rerunQueued, disabled }: {
@@ -99,9 +130,8 @@ export function Finalization({ run, workspaceId, matterId, zh, refresh, onReply,
   return <section className="matter-finalization">
     {reason && <div>{reason}</div>}
     <div role="status" aria-live="polite">
-      {(state?.kind === 'queued' || (notifying && !submitting)) && <strong>{zh ? '已排队，等待主机器人收尾…' : 'Queued for bot follow-up…'}
-        {state?.kind === 'queued' && state.attempts > 0 && (zh ? '（等待自动重试）' : ' (waiting for retry)')}</strong>}
-      {state?.kind === 'running' && <strong><span className="matter-review-pulse" aria-hidden="true" /> {zh ? '主机器人正在收尾中…' : 'Bot follow-up in progress…'}</strong>}
+      {state?.kind === 'queued' || state?.kind === 'running' ? <FollowUpProgress state={state} zh={zh} />
+        : notifying && !submitting && <strong>{zh ? '已排队，等待主机器人收尾…' : 'Queued for bot follow-up…'}</strong>}
       {state?.kind === 'completed' && <><strong>{zh ? '主机器人已完成收尾' : 'Bot follow-up complete'}</strong><div>{state.summary}</div></>}
       {state?.kind === 'superseded' && <strong>{zh ? '已有新执行接替' : 'Replaced by a new run'}
         {state.latestFailureCode === 'coordination_binding_invalid' ? (zh ? ' · 最新执行异常：任务协调会话绑定异常' : ' · Invalid coordination conversation')

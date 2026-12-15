@@ -70,6 +70,7 @@ const { TaskWorkspaceView } = loadComponent('./TaskWorkspaceView.tsx', {
   '../matter/Finalization': loadComponent('../matter/Finalization.tsx', {
     react, 'react/jsx-runtime': jsx, '../../clientApi': { clientApi: {} },
     '@peer-agent/protocol': await import('@peer-agent/protocol'),
+    '../../app/state/visibleClock': await import('../../app/state/visibleClock.ts'),
     './collaboration': {}, '../styles/finalization.css': {},
   }),
   './frozenTaskModel': { frozenTaskModel },

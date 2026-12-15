@@ -730,20 +730,43 @@ impl NativeProjectHost {
     }
 
     fn publish_matter_changes(&self, workspace: &str, receipts: &[Value]) {
+        self.notify_matters(
+            workspace,
+            receipts.iter().filter_map(|receipt| {
+                Some((receipt["matterId"].as_str()?, receipt["revision"].as_u64()?))
+            }),
+        );
+    }
+
+    fn notify_matters<'a>(&self, workspace: &str, changes: impl Iterator<Item = (&'a str, u64)>) {
         let listener = self
             .matter_changed_listener
             .lock()
             .ok()
             .and_then(|slot| slot.clone());
         if let Some(listener) = listener {
-            for receipt in receipts {
-                if let (Some(id), Some(revision)) =
-                    (receipt["matterId"].as_str(), receipt["revision"].as_u64())
-                {
-                    listener(workspace, id, revision);
-                }
+            for (id, revision) in changes {
+                listener(workspace, id, revision);
             }
         }
+    }
+
+    // Backoff and exhaustion commit without an activity or a pump receipt.
+    fn record_matter_failure(
+        &self,
+        workspace: &str,
+        events: &[Value],
+        now_ms: i64,
+        reason: &str,
+        turn: Option<&str>,
+    ) -> crate::matter::Result<usize> {
+        let mut rows = MatterService::new(&self.data_home)
+            .record_turn_failure(workspace, events, now_ms, reason, turn)?;
+        let count = rows.len();
+        rows.sort_unstable();
+        rows.dedup();
+        self.notify_matters(workspace, rows.iter().map(|(id, rev)| (id.as_str(), *rev)));
+        Ok(count)
     }
 
     fn pump_matter(&self, workspace: &str, main: &str) {
@@ -1920,8 +1943,8 @@ impl NativeProjectHost {
             })
             .take(4)
             .collect();
-        let updated = matter_service
-            .record_wake_failure(workspace_id, &events, now_ms, reason)
+        let updated = self
+            .record_matter_failure(workspace_id, &events, now_ms, reason, None)
             .map_err(|err| err.project_error())?;
         if let Some(parent_id) = self
             .profiles
@@ -2577,8 +2600,7 @@ impl NativeProjectHost {
             match self.resolve_conversation_runtime_selection(workspace_id, matter_id) {
                 Ok(selection) => selection,
                 Err(err) => {
-                    matter_service
-                        .record_wake_failure(workspace_id, &events, now_ms, err.code)
+                    self.record_matter_failure(workspace_id, &events, now_ms, err.code, None)
                         .map_err(|error| error.project_error())?;
                     self.pump_matter(workspace_id, &parent_id);
                     return Err(err);
@@ -2626,14 +2648,14 @@ impl NativeProjectHost {
             Ok(outcome) => outcome,
             Err(error) => {
                 if !wake_cancel.is_cancelled() {
-                    matter_service
-                        .record_wake_failure(
-                            workspace_id,
-                            &events,
-                            parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                            error.code,
-                        )
-                        .map_err(|error| error.project_error())?;
+                    self.record_matter_failure(
+                        workspace_id,
+                        &events,
+                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                        error.code,
+                        None,
+                    )
+                    .map_err(|error| error.project_error())?;
                     self.pump_matter(workspace_id, &parent_id);
                 }
                 return Err(error);
@@ -2712,14 +2734,14 @@ impl NativeProjectHost {
                     .filter(|event| unresolved.contains(&event["eventId"]))
                     .cloned()
                     .collect();
-                matter_service
-                    .record_wake_failure(
-                        workspace_id,
-                        &missing,
-                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                        "review_disposition_missing",
-                    )
-                    .map_err(|error| error.project_error())?;
+                self.record_matter_failure(
+                    workspace_id,
+                    &missing,
+                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                    "review_disposition_missing",
+                    None,
+                )
+                .map_err(|error| error.project_error())?;
             }
             matter_service
                 .settle_wakes(workspace_id, &delivered)
@@ -2730,15 +2752,14 @@ impl NativeProjectHost {
                 TurnEndKind::CircuitOpen => "circuit_open",
                 _ => "wake_not_observed",
             };
-            matter_service
-                .record_turn_failure(
-                    workspace_id,
-                    events,
-                    parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                    reason,
-                    Some(&outcome.turn_id),
-                )
-                .map_err(|error| error.project_error())?;
+            self.record_matter_failure(
+                workspace_id,
+                events,
+                parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                reason,
+                Some(&outcome.turn_id),
+            )
+            .map_err(|error| error.project_error())?;
         }
         self.pump_matter(workspace_id, parent_id);
         if should_settle && let TurnEndKind::ReplyCommitted { message_id } = &outcome.end {
@@ -3134,8 +3155,7 @@ impl NativeProjectHost {
                             Some(err.code),
                         )?;
                     }
-                    matter_service
-                        .record_wake_failure(workspace_id, &events, now_ms, err.code)
+                    self.record_matter_failure(workspace_id, &events, now_ms, err.code, None)
                         .map_err(|error| error.project_error())?;
                     return Err(err);
                 }
@@ -3194,14 +3214,14 @@ impl NativeProjectHost {
                         &events,
                         Some(error.code),
                     )?;
-                    matter_service
-                        .record_wake_failure(
-                            workspace_id,
-                            &events,
-                            parse_iso_ms(&now_iso()).unwrap_or(now_ms),
-                            error.code,
-                        )
-                        .map_err(|error| error.project_error())?;
+                    self.record_matter_failure(
+                        workspace_id,
+                        &events,
+                        parse_iso_ms(&now_iso()).unwrap_or(now_ms),
+                        error.code,
+                        None,
+                    )
+                    .map_err(|error| error.project_error())?;
                 }
                 return Err(error);
             }

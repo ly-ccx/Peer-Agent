@@ -129,7 +129,13 @@ fn projection(
         return Ok(None);
     }
     if state == "pending" {
-        result["kind"] = json!(if candidate_review::active(home, id, &wake) {
+        if retry["lastError"].is_string() {
+            result["lastErrorCode"] = retry["lastError"].clone();
+        }
+        result["kind"] = json!(if let Some(start) =
+            candidate_review::active_started_at(home, id, &wake)
+        {
+            result["startedAt"] = json!(start);
             "running"
         } else {
             "queued"

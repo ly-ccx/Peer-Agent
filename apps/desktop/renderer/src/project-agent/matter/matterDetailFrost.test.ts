@@ -504,11 +504,33 @@ test('MatterDetailView renders live pulse, elapsed timer, and live action for ac
       },
       runs: [{ sessionId: 'r4', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready', updatedAt: ago(50) }],
     });
+    assert.equal(waitingHtml.match(/class="matter-callout-card is-review"/g)?.length, 1);
     assert.match(waitingHtml, new RegExp(`class="matter-callout-card is-review"[^>]*data-review-phase="${waitingPhase}"`));
     assert.doesNotMatch(waitingHtml, /class="matter-callout-card is-review"[^>]*data-active="true"/);
     assert.match(waitingHtml, /data-peer-icon="clock"/);
     assert.doesNotMatch(waitingHtml, /matter-review-pulse|matter-review-elapsed|matter-review-live/);
     assert.doesNotMatch(waitingHtml, /class="matter-ledger-status"[^>]*data-active="true"/);
+  }
+
+  for (const [kind, attempts, expected] of [
+    ['queued', 0, /已排队，等待主机器人收尾/],
+    ['queued', 1, /第 1\/3 次失败，1[45] 秒后重试.*上次连接中断/],
+    ['queued', 2, /第 2\/3 次失败，1[45] 秒后重试.*上次响应超时/],
+    ['running', 1, /主机器人正在收尾中… · 已用 4[23]s/],
+    ['exhausted', 3, /验收唤醒异常/],
+    ['completed', 1, /主机器人已完成收尾/],
+  ] as const) {
+    for (const phase of ['awaiting_review', undefined] as const) {
+      const html = renderMatter({
+        matter: { lifecycleState: 'in_review', candidateReview: phase ? { phase } : undefined },
+        runs: [{ sessionId: 'r4', followUpEpoch: 0, role: 'worker', state: 'settled', hostStatus: 'result_ready',
+          finalizationState: { kind, attempts, startedAt: ago(42), nextAttemptAt: Date.now() + 15000,
+            lastErrorCode: attempts === 2 ? 'model_timeout' : 'model_transport_failed' } }],
+      });
+      assert.match(html, expected);
+      assert.equal(html.match(/class="matter-finalization"/g)?.length, 1);
+      assert.doesNotMatch(html, /matter-callout-card is-review|候选已交付，等待|model_transport_failed|model_timeout/);
+    }
   }
 
   // 5. Failed review uses danger callout styling, warning icon, guidance text, and reasonCode.
@@ -837,7 +859,7 @@ test('Finalization keeps progress and report visible and calls back with the com
       exhausted: '重试收尾（保留现有报告）', queued: '已排队，等待主机器人收尾…',
       running: '主机器人正在收尾中…', completed: '主机器人已完成收尾', superseded: '任务协调会话绑定异常',
     })) {
-      const finalizationState = { kind, canRetry: true, attempts: 3, manualRetries: 1, replyMessageId: 'reply-179',
+      const finalizationState = { kind, canRetry: true, attempts: kind === 'queued' ? 0 : 3, manualRetries: 1, replyMessageId: 'reply-179',
         summary: '已核验', latestFailureCode: 'coordination_binding_invalid' };
       const html = renderToStaticMarkup(React.createElement(Finalization, {
         zh: true, run: { reportPath: 'report.md', finalizationState }, onReply: (id: string) => { opened = id; },

@@ -1476,6 +1476,12 @@ mod tests {
         };
         assert!(!retry("other", 0));
         assert!(retry("scope", 0));
+        let review = json!({"phase":"review_failed","reasonCode":"model_timeout"});
+        store
+            .write("scope", |tx| {
+                tx.archive_failed_review("matter", id, &review)
+            })
+            .unwrap();
         for at in [1, 15001, 75001] {
             store
                 .record_wake_outbox_failure(
@@ -1493,7 +1499,15 @@ mod tests {
         let retry = &rows[0].payload["wakeRetry"];
         assert_eq!(retry["manualRetryCount"], 2);
         assert_eq!(retry["history"][0]["lastError"], "model_timeout");
-        assert_eq!(retry["history"][3]["turnId"], "turn");
+        assert_eq!(retry["failedReviews"], json!([review]));
+        assert_eq!(retry["history"].as_array().unwrap().len(), 4);
+        for (entry, at) in retry["history"].as_array().unwrap()[1..]
+            .iter()
+            .zip([1, 15001, 75001])
+        {
+            assert_eq!(entry["attemptMs"], at);
+            assert_eq!(entry["turnId"], "turn");
+        }
     }
 
     #[test]
