@@ -215,6 +215,23 @@ pub struct MatterResultVersion {
     pub result_revision: String,
 }
 
+/// Host fact, independent of acceptance. Only committed finalizations carry a reply.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatterVerificationReceipt {
+    pub matter_id: String,
+    pub number: u64,
+    pub title: String,
+    #[serde(flatten)]
+    pub result: MatterResultVersion,
+    pub brief_revision: u64,
+    pub no_code_changes: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MatterNonRunCandidate {

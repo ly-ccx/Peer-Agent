@@ -165,7 +165,7 @@ test('sidebar renders one semantic status dot and exposes the full worker status
     { status: 'needs_user', tone: 'warn', label: '待你确认' },
     { status: 'result_ready', owner: 'user', reason: 'awaiting_human_gate', tone: 'warn', label: '待你确认' },
     { status: 'failed', tone: 'danger', label: '执行失败' },
-    { status: 'result_ready', owner: 'bot', reason: 'verification_failed', tone: 'danger', label: '结果未通过检查' },
+    { status: 'result_ready', owner: 'bot', reason: 'verification_failed', tone: 'danger', label: '核对未通过' },
     { status: 'result_ready', owner: 'bot', reason: 'awaiting_acceptance_technical', tone: 'waiting', label: '等待主机器人汇报结果' },
     { status: 'result_ready', tone: 'waiting' },
     { status: 'queued', tone: 'queued' },
@@ -238,7 +238,7 @@ test('inline workers prefer live status, keep the recorded fallback and retain u
   });
   const rows = replyTaskReferences(messages, indexBotWork([live], true));
   const markup = renderToStaticMarkup(createElement(ReplyTaskReferences, { rows, i18n, onOpen() {} }));
-  assert.match(markup, /data-session-id="review" data-tone="danger" title="复核变更 · 结果未通过检查"/);
+  assert.match(markup, /data-session-id="review" data-tone="danger" title="复核变更 · 核对未通过"/);
   assert.match(markup, /data-session-id="finished" data-tone="good" title="[^"]*已完成"/);
   assert.match(markup, /data-session-id="legacy" data-tone="muted"/);
   assert.equal((markup.match(/data-executor-kind="peer"/g) ?? []).length, 3);
@@ -385,7 +385,7 @@ test('task workspace Touch Bar animates only real execution or verification and 
   assert.doesNotMatch(verifying, /撤回任务/);
 
   const failed = renderWorkspace({ status: 'result_ready', followUp: { ...followUp, reason: 'verification_failed' } });
-  assert.match(failed, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">结果未通过检查/);
+  assert.match(failed, /data-tone="danger"[^>]*><svg data-icon="warning"><\/svg><\/span><span class="bot-tb-status-text">核对未通过/);
   assert.match(failed, /重新核验/);
   assert.doesNotMatch(failed, /motion-spin|待汇报/);
 
@@ -719,4 +719,22 @@ test('sidebar-subtasks CSS reserves >= 14px leading track, animates only active 
   assert.ok(reducedMotion, 'Expected @media (prefers-reduced-motion: reduce) rule in sidebar-subtasks.css');
   assert.match(reducedMotion[1]!, /\.bot-subtask-glyph[\s\S]*?animation:\s*none/);
   assert.match(reducedMotion[1]!, /\.bot-subtask-glyph::after[\s\S]*?animation:\s*none/);
+});
+
+test('verification receipt overrides legacy waiting only for the same result', async () => {
+  const { threadTaskReferences } = await import('./state/botWorkState.ts');
+  const live = readDrawerSession({ sessionId: 'review', status: 'result_ready', title: '核对交付',
+    followUp: { owner: 'bot', inCurrentList: true, reason: 'awaiting_acceptance_technical' } })!;
+  const index = indexBotWork([{ ...live, matterId: 'm', followUpEpoch: 1, resultRevision: 'new' }], true);
+  const message = normalizeBotMessage({ id: 'a', kind: 'agent_reply', role: 'assistant', sources: ['review'] })!;
+  const row = { type: 'message' as const, message };
+  for (const [epoch, revision, expected] of [[1, 'new', '核对未通过'], [0, 'new', '等待主机器人汇报结果'], [1, 'old', '等待主机器人汇报结果']] as const) {
+    const notice = normalizeBotMessage({ id: 'n', kind: 'system_card', role: 'assistant', cards: [{
+      cardId: 'n', kind: 'matter_verification', number: 58, matterId: 'm', sessionId: 'review',
+      followUpEpoch: epoch, resultRevision: revision, briefRevision: 1,
+    }] })!;
+    const refs = threadTaskReferences([row, { type: 'message', message: notice }], index);
+    const html = renderToStaticMarkup(createElement(ReplyTaskReferences, { rows: refs.get(row)!, i18n: createI18n('zh-CN'), onOpen() {} }));
+    assert.ok(html.includes(expected), html);
+  }
 });

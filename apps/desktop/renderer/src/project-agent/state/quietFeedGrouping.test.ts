@@ -162,3 +162,16 @@ test('review milestones remain visible between collapsed digests without displac
   assert.equal(segments[1]?.type === 'quiet_single' && segments[1].item.id, '3');
   assert.equal(segments[2]?.type === 'quiet_digest' && segments[2].activeWaits[0], wait);
 });
+
+test('a late verified reply enriches only its matching host card and retains progress', async () => {
+  const { withVerificationReplies } = await import('./quietFeedGrouping.ts');
+  const row = { type: 'message', message: { kind: 'system_card', createdAt: new Date(5).toISOString(),
+    cards: [{ cardId: 'notice', matterVerification: { sessionId: 's', matterId: 'm' } }] } } as unknown as BotConversationViewRow;
+  const reply = item(4, { kind: 'worker_delivery', sessionId: 's', matterId: 'm', outcome: 'failed',
+    executor: actor, targetTitle: 'Review', summary: 'Check reports', replyMessageId: 'reply', verificationReceiptId: 'notice' });
+  const rows = withVerificationReplies([row], [reply]);
+  assert.notEqual(rows[0], row);
+  assert.deepEqual(group([item(1), reply], [], [...rows]).map(s => s.type), ['quiet_single', 'visible']);
+  assert.equal(withVerificationReplies([row], [{ ...reply, payload: { ...reply.payload, verificationReceiptId: 'old' } as QuietTimelinePayload }])[0], row);
+  assert.equal(group([reply], [], [row]).length, 2);
+});

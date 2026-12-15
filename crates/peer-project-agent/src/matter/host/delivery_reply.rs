@@ -1050,4 +1050,229 @@ mod tests {
         assert_eq!(bridged.len(), 1);
         assert_eq!(bridged[0]["content"], "执行失败，请检查工作区权限。");
     }
+    #[test]
+    fn post_decision_handoff_verification_result_is_not_delivery() {
+        use crate::quiet_feed::{QuietFeedProjector, project_quiet_feed};
+        let fx = Fixture::new();
+        let scope = &fx.scope;
+        let tail = "handoff-active";
+        fx.host
+            .conversations()
+            .create_direct_conversation(
+                &NewProjectConversation {
+                    id: Some(tail),
+                    title: "Active",
+                    workspace_id: scope,
+                    workspace_path: None,
+                    role: "project_agent",
+                    mode: "project_agent",
+                    parent_conversation_id: None,
+                    created_at: &now(),
+                },
+                &fx.main,
+                &RuntimeBinding::default(),
+                None,
+            )
+            .unwrap();
+        let mut profile = fx.host.profiles().read(scope).unwrap();
+        profile.active_conversation_id = Some(tail.into());
+        fx.host.profiles().save(profile).unwrap();
+        let service = &fx.service;
+        let (id, _, events) = fx.seed_candidate("review", "session", "2026-12-14T04:00:00.000Z");
+        let rev = service
+            .store
+            .write(scope, |tx| -> Result<_> {
+                let mut doc = tx.get(&id)?;
+                doc["candidateReview"] = Value::Null;
+                tx.replace(&id, current_versions(&doc), &doc)?;
+                let mut run = tx.run(&id, "session", 0)?;
+                run["hostStatus"] = json!("verification_failed");
+                tx.link_run(&id, "session", 0, &run)?;
+                Ok(doc["revision"].clone())
+            })
+            .unwrap();
+        let gate=service.gate_command("project.matter.ask_gate",&json!({
+            "version":1,"workspaceId":scope,"operationId":"ask","matterId":id,"revision":rev,
+            "contextMd":"Which version?","questions":[{"questionId":"q","prompt":"Version?",
+            "options":[{"id":"app","label":"Peer","recommended":true},{"id":"code","label":"Code"}]}]
+        }),Some("turn-ask")).unwrap()["gate"].clone();
+        service.settle_wakes(scope, &events).unwrap();
+        let pump = |s: &MatterService| s.pump(fx.host.supervisor(), scope, tail).unwrap();
+        pump(service);
+        assert_eq!(fx.messages(tail).len(), 1);
+        assert_eq!(fx.messages(tail)[0]["card"], "decision_gate");
+        service.owner_gate("project.matter.answer_gate",&json!({
+            "version":1,"workspaceId":scope,"operationId":"decide","matterId":id,
+            "gateId":gate["gateId"],"expectedVersion":gate["version"],"expectedMatterVersion":gate["expectedMatterVersion"],
+            "answers":[{"questionId":"q","optionId":"app"}]
+        })).unwrap();
+        let answers = service.wake_events(scope).unwrap();
+        assert_eq!(answers[0]["payload"]["priorRun"]["followUpEpoch"], 0);
+        service.matter_post(scope,&json!({"matterId":id,"operationId":"revise","kind":"revision_request","body":"Review original revisions"}),"parent_bot").unwrap();
+        service.settle_wakes(scope, &answers).unwrap();
+        let at = now();
+        let events = service
+            .read(scope, |r| Ok(r.unwrap().list_matter_events(&id, 0, 50)?))
+            .unwrap();
+        let request = events
+            .iter()
+            .find(|e| e.kind == "revision_request")
+            .unwrap();
+        let body: Value = serde_json::from_str(&request.payload_json).unwrap();
+        assert_eq!(
+            body["decisionReceipt"]["receiptId"],
+            answers[0]["payload"]["receiptId"]
+        );
+        let plan = json!({
+            "planId":"review-two","title":"Review","createdAt":at,"updatedAt":at,
+            "status":"completed","runner":{"status":"completed"},"tasks":[],
+            "delegationOrigin":{"workspaceId":scope,"matterId":id,"matterBriefRevision":1,
+                "matterExecutionMode":"write","sessionId":"session","followUpEpoch":1,
+                "phase":"completed","parentConversationId":tail,"independentVerifier":"blocked"},
+            "verificationReport":null,
+            "verificationV2":{"deterministic_gate":{"state":"blocked","codes":["no_code_changes"]}}
+        });
+        let running = json!({"role":"worker","executionMode":"write","sessionId":"session",
+            "followUpEpoch":1,"briefRevision":1,"state":"running","hostStatus":"running","planId":"review-two"});
+        service
+            .store
+            .write(scope, |tx| -> Result<()> {
+                tx.link_run(&id, "session", 1, &running)?;
+                Ok(())
+            })
+            .unwrap();
+        fx.host.supervisor().save_plan_json(&plan).unwrap();
+        pump(service);
+        let lifecycle =
+            crate::session_projection::decide_lifecycle(&plan, false, false, None, None);
+        assert_eq!(lifecycle.follow_up.reason, "verification_failed");
+        let wake = service.wake_events(scope).unwrap();
+        assert_eq!(wake.len(), 1, "{wake:?}");
+        assert_eq!(wake[0]["payload"]["status"], "result_ready");
+        assert_eq!(wake[0]["payload"]["failureStage"], "verification");
+        let reply_at = now();
+        fx.host.conversations().append_message_idempotent(&id,&json!({"id":"reply-second","turnId":"turn-second","kind":"agent_reply","role":"assistant","content":"Two reports are invalid.\n\nReview the originals.","createdAt":reply_at,"meta":{"matterWakeEventIds":[wake[0]["eventId"]]}}),&reply_at,None).unwrap();
+        service.settle_wakes(scope, &wake).unwrap();
+        pump(service);
+        let restarted = MatterService::new(fx._home.path());
+        pump(&restarted);
+        pump(&restarted);
+        let rows = fx.messages(tail);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(fx.messages(&fx.main).is_empty());
+        let card = &rows[1]["cards"][0];
+        assert_eq!(card["kind"], "matter_verification");
+        assert_eq!(card["replyMessageId"], "reply-second");
+        assert_eq!(card["noCodeChanges"], true);
+        assert!(
+            card["summary"]
+                .as_str()
+                .unwrap()
+                .contains("Review the originals")
+        );
+        let detail = restarted.get(scope, &id, &DetailPage::default()).unwrap();
+        assert_ne!(detail["matter"]["status"], "delivered");
+        assert_eq!(detail["runs"][0]["hostStatus"], "verification_failed");
+        assert_eq!(detail["runs"][0]["finalizationState"]["kind"], "completed");
+        let feed = project_quiet_feed(
+            QuietFeedProjector {
+                data_home: fx._home.path(),
+                host: &fx.host,
+                workspace_id: scope,
+            },
+            &Default::default(),
+            true,
+        );
+        let items = json!(feed.items);
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["payload"]["replyMessageId"] == "reply-second"
+                    && i["payload"]["verificationReceiptId"] == card["cardId"]),
+            "{items}"
+        );
+    }
+
+    #[test]
+    fn legacy_verification_silent_crash_replay_late_reply_and_foreign_origin() {
+        for foreign in [false, true] {
+            let fx = Fixture::new();
+            let home = fx._home.path();
+            let scope = &fx.scope;
+            let other = tempfile::tempdir().unwrap();
+            let (_, bot) = fx.host.bind_workspace(other.path(), Some("Other")).unwrap();
+            let other_main = bot.agent_conversation_id.unwrap();
+            let origin = if foreign { &other_main } else { &fx.main };
+            let (id, _, events) =
+                fx.seed_candidate("legacy", "session", "2026-12-14T04:00:00.000Z");
+            let plans = home.join("goal-plans");
+            std::fs::create_dir_all(&plans).unwrap();
+            std::fs::write(plans.join("legacy.json"), json!({
+                "planId":"legacy","delegationOrigin":{"workspaceId":scope,"sessionId":"session",
+                "followUpEpoch":0,"matterId":id,"matterBriefRevision":1,"parentConversationId":origin}
+            }).to_string()).unwrap();
+            let service = &fx.service;
+            service
+                .store
+                .write(scope, |tx| -> Result<()> {
+                    let mut doc = tx.get(&id)?;
+                    doc["candidateReview"] = Value::Null;
+                    tx.replace(&id, current_versions(&doc), &doc)?;
+                    let mut run = tx.run(&id, "session", 0)?;
+                    run["hostStatus"] = json!("verification_failed");
+                    run["planId"] = json!("legacy");
+                    tx.link_run(&id, "session", 0, &run)?;
+                    Ok(())
+                })
+                .unwrap();
+            let append = |key: &str, content: &str| {
+                let at = now();
+                let row = json!({"id":key,"turnId":key,"kind":"agent_reply","role":"assistant",
+                    "content":content,"createdAt":at,"meta":{"matterWakeEventIds":[events[0]["eventId"]]}});
+                fx.host
+                    .conversations()
+                    .append_message_idempotent(&id, &row, &at, None)
+                    .unwrap();
+            };
+            append("reply-quiet", "NO_REPLY");
+            service.settle_wakes(scope, &events).unwrap();
+            let intent = service
+                .read(scope, |r| {
+                    Ok(r.unwrap().verification_notifications(0, 1)?)
+                })
+                .unwrap()
+                .remove(0);
+            // Deliberately lose the acknowledgement after appending the card.
+            let change = service
+                .publish_verification(scope, &intent, &mut Value::Null)
+                .unwrap();
+            assert_eq!(change.is_some(), !foreign);
+            let restarted = MatterService::new(home);
+            restarted
+                .publish_verification_notices(scope, &mut vec![])
+                .unwrap();
+            assert!(fx.messages(&other_main).is_empty());
+            let rows = fx.messages(&fx.main);
+            if foreign {
+                assert!(rows.is_empty());
+                continue;
+            }
+            assert_eq!(rows.len(), 1);
+            let card = &rows[0]["cards"][0];
+            assert!(card["summary"].is_null() && card["replyMessageId"].is_null());
+            append("reply-late", "Review the original commits.");
+            let link = restarted
+                .read(scope, |r| {
+                    let r = r.unwrap();
+                    Ok(finalization::verification_reply(home, r, &r.get(&id)?))
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(link["verificationReceiptId"], card["cardId"]);
+            assert_eq!(link["replyMessageId"], "reply-late", "{link}");
+            assert_eq!(fx.messages(&fx.main).len(), 1);
+        }
+    }
 }

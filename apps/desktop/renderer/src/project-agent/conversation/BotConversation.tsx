@@ -208,7 +208,7 @@ function BotConversationContent({
   readonly onOpenThread: (id: string, focus?: boolean) => void;
 }) {
   const global = isGlobalBotProfile(profile);
-  const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId, profile.agentConversationId);
+  const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId, profile.agentConversationId, profile.activeConversationId);
   const entries = useBotRuntimeEntries();
   const session = conversation.recovery.session;
   const runtimeOverride = useSyncExternalStore(
@@ -410,7 +410,7 @@ function BotConversationContent({
     <GlobalConciergeContext.Provider value={globalConciergeValue}>
     {projectMaterialsTarget && createPortal(<BotProjectMaterials workspaceId={workspaceId} index={workIndex}
       rows={conversation.rows} messages={conversation.messages} i18n={i18n} onOpenTask={onLocateSession} />, projectMaterialsTarget)}
-    <BotWorkPanel mainChat={!activeConversationId} quietWaits={conversation.quietFeed?.activeWaits} suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
+    <BotWorkPanel mainChat={!activeConversationId || activeConversationId === profile.activeConversationId} quietWaits={conversation.quietFeed?.activeWaits} suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
       headerTarget={workPanelTarget} i18n={i18n}
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}

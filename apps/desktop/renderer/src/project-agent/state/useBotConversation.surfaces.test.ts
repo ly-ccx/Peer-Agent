@@ -204,13 +204,13 @@ function loadHookHarness(options: HarnessOptions) {
   }
 
   const exports = load(path.join(root, 'useBotConversation.ts')) as {
-    useBotConversation: (ws: string, viewing?: boolean, global?: boolean, convId?: string, mainConvId?: string) => Record<string, any>;
+    useBotConversation: (ws: string, viewing?: boolean, global?: boolean, convId?: string, mainConvId?: string, activeId?: string) => Record<string, any>;
     shouldAcceptBotActivity: (event: { workspaceId: string; conversationId?: string }, ws: string, effectiveId?: string) => boolean;
     applyOptimisticThreadRuntime: (prev: DirectConversationRuntime | undefined, binding: RuntimeBinding, convId?: string) => DirectConversationRuntime;
   };
 
   let mounted = false;
-  let hookArgs: [string, boolean?, boolean?, string?, string?] = ['ws-1', true, false, undefined, 'conv-main'];
+  let hookArgs: [string, boolean?, boolean?, string?, string?, string?] = ['ws-1', true, false, undefined, 'conv-main'];
   let rendering = false;
   const render = () => {
     if (rendering) return;
@@ -241,7 +241,7 @@ function loadHookHarness(options: HarnessOptions) {
 
   return {
     exports,
-    mount: (...args: [string, boolean?, boolean?, string?, string?]) => {
+    mount: (...args: [string, boolean?, boolean?, string?, string?, string?]) => {
       hookArgs = args;
       mounted = false;
       states = [];
@@ -472,4 +472,35 @@ test('main quiet feed coalesces bus notices, retains unchanged identity and excl
   assert.equal(reads.at(-1)?.includeQuietFeed, undefined);
   assert.equal(harness.current().quietFeed, undefined);
   harness.unmount();
+});
+
+test('active handoff subscribes and starts each generation without an inherited feed version', async () => {
+  const reads: Record<string, unknown>[] = [];
+  const harness = loadHookHarness({ read: async p => {
+    if (p.view === 'cards') return { ok: true, cards: [] };
+    reads.push(p);
+    return { ok: true, messages: [], quietFeedStatus: 'full',
+      quietFeed: { items: [], activeWaits: [], feedVersion: p.conversationId } };
+  } });
+  for (const id of ['handoff-a', 'handoff-b']) {
+    harness.mount('ws-1', true, false, id, 'root', id);
+    await harness.flush();
+    assert.equal(reads.at(-1)?.includeQuietFeed, true);
+    assert.equal(reads.at(-1)?.quietFeedVersion, undefined);
+    harness.emitBus();
+    await harness.advance(150);
+    assert.equal(reads.at(-1)?.quietFeedVersion, id);
+    harness.unmount();
+  }
+  for (const archived of ['handoff-a', 'root']) {
+    harness.mount('ws-1', true, false, archived, 'root', 'handoff-b');
+    await harness.flush();
+    assert.equal(reads.at(-1)?.includeQuietFeed, undefined);
+    assert.equal(harness.current().quietFeed, undefined);
+    const before = reads.length;
+    harness.emitBus();
+    await harness.advance(150);
+    assert.equal(reads.length, before, 'archived conversations must not subscribe to bus updates');
+    harness.unmount();
+  }
 });

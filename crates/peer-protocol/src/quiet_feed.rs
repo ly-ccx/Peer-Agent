@@ -135,6 +135,8 @@ pub enum QuietTimelinePayload {
         review_phase: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reply_message_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        verification_receipt_id: Option<String>,
     },
     EventWaitSettled {
         wait_id: String,

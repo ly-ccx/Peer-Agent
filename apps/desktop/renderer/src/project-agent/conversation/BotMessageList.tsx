@@ -19,6 +19,8 @@ import { BotAvatar } from '../BotAvatar';
 import type { BotAvatarMood } from '../state/botAvatarState';
 import { MatterFailureReceipt } from '../matter/MatterFailureReceipt';
 import { MatterDeliveryCard } from '../matter/MatterDeliveryCard';
+import { withVerificationReplies } from '../state/quietFeedGrouping';
+import { VerificationReceipt } from '../matter/VerificationReceipt';
 import { ChatGate } from '../matter/DecisionGateCard';
 import { MatterCandidateReviewCard } from '../matter/MatterCandidateReviewCard';
 import type { MatterTarget } from '../state/botNavigationState';
@@ -71,7 +73,7 @@ export function BotMessageList({
   avatarMood,
   executorKind = 'peer',
   runtimeManifestId = null,
-  rows,
+  rows: sourceRows,
   ready, locateMessage,
   hasOlder = false,
   olderError = false,
@@ -151,6 +153,7 @@ export function BotMessageList({
   /** First item in the scroller. It moves with the thread instead of pinning above it. */
   readonly leading?: ReactNode;
 }) {
+  const rows = useMemo(() => withVerificationReplies(sourceRows, quietFeed?.items ?? []), [sourceRows, quietFeed]);
   const activeReplyActivity = useMemo(
     () => rows.find(row => row.type === 'reply' && isActivityRunning(row.activity ?? null)),
     [rows],
@@ -321,11 +324,17 @@ export function BotMessageList({
           </article>
         ) : row.message.kind === 'agent_activity' ? (
           row.message.agentActivity ? <AgentActivityRow messageId={row.message.id} activity={row.message.agentActivity} workIndex={workIndex} i18n={i18n} onOpen={onLocateSession} /> : null
+        ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterVerification ? (
+          <VerificationReceipt label={label} receipt={row.message.cards[0].matterVerification} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterRunFailure ? (
           <MatterFailureReceipt receipt={row.message.cards[0].matterRunFailure} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.kind === 'decision_gate' ? (
-          mainMatters ? null : <ChatGate workspaceId={workspaceId} payload={row.message.cards[0].actions?.find(a => a.id === 'open_matter')?.payload}
-            i18n={i18n} enabled={actionsReady} onOpen={onOpenMatter} />
+          (() => {
+            const gatePayload = row.message.cards[0].actions?.find(a => a.id === 'open_matter')?.payload;
+            if (mainMatters?.byId.get(String(gatePayload?.matterId))?.openGate?.gateId === gatePayload?.gateId) return null;
+            return <ChatGate workspaceId={workspaceId} payload={gatePayload}
+              i18n={i18n} enabled={actionsReady} onOpen={onOpenMatter} />;
+          })()
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterCandidateReview ? (
           <MatterCandidateReviewCard matter={mainMatters?.byId.get(row.message.cards[0].matterCandidateReview.matterId)} receipt={row.message.cards[0].matterCandidateReview} i18n={i18n} onOpen={onOpenMatter} />
         ) : row.message.kind === 'system_card' && row.message.cards[0]?.matterDelivery && onOpenMatter ? (

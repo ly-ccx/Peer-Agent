@@ -126,7 +126,9 @@ export function useBotConversation(
   global = false,
   conversationId?: string,
   mainConversationId?: string,
+  activeDirectId?: string,
 ) {
+  const isActiveMainChat = !conversationId || conversationId === (activeDirectId || mainConversationId);
   const slot = useBotSwitchSlot(workspaceId);
   const generation = slot?.generation();
   const viewingRef = useRef(viewing);
@@ -194,6 +196,7 @@ export function useBotConversation(
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState(false);
   const followRequestId = 0;
+  const quietEnabled = isActiveMainChat && !detached;
   const [quiet, setQuiet] = useState<{ identity: string; page: QuietFeedPage }>();
   const pagerRef = useRef<ReturnType<typeof createConversationPager> | null>(null);
   const generationRef = useRef(0);
@@ -227,6 +230,10 @@ export function useBotConversation(
     let offeredWindow: ReturnType<ReturnType<typeof createConversationPager>['windowFor']>;
     let previousTip: string | undefined;
     let initializedRead = false;
+    // Keep the pager and its reading position across detach/resume.
+    let quietEnabled = isActiveMainChat && !(warm.timeline?.anchor && !warm.timeline.joinLatest);
+    let syncSubscriptions = () => {};
+    setQuiet(undefined);
     let feed: QuietFeedPage | undefined;
     let publishedFeed: QuietFeedPage | undefined;
     let latestFeed: QuietFeedPage | undefined;
@@ -237,9 +244,9 @@ export function useBotConversation(
         const revision = activityEventRef.current;
         const delivery = !params.before ? slot?.begin('delivery') : undefined;
         const result = await clientApi.projectAgentReadConversation({ workspaceId, conversationId, ...params, presentationOnly: true, view: 'interactions',
-          ...(!conversationId && { includeQuietFeed: true, ...(!params.before && feed?.feedVersion && { quietFeedVersion: feed.feedVersion }) }),
+          ...(quietEnabled && { includeQuietFeed: true, ...(!params.before && feed?.feedVersion && { quietFeedVersion: feed.feedVersion }) }),
         });
-        if (!conversationId && active() && result.ok && !result.availability) {
+        if (quietEnabled && active() && result.ok && !result.availability) {
           if (!params.before && result.quietFeedStatus === 'full') latestFeed = result.quietFeed;
           feed = updateQuietFeed(result.status === 'refresh' && result.quietFeed ? undefined : feed, result, Boolean(params.before));
         }
@@ -299,6 +306,12 @@ export function useBotConversation(
       },
       publish: snapshot => {
         if (!active()) return;
+        if (quietEnabled !== (isActiveMainChat && !snapshot.detached)) {
+          quietEnabled = isActiveMainChat && !snapshot.detached;
+          feed = latestFeed = undefined;
+          syncSubscriptions();
+          if (quietEnabled) queueMicrotask(() => { if (active()) refreshRef.current?.(); });
+        }
         // Publish only once the pager has joined any intervening pages.
         if (publishedFeed !== feed) {
           publishedFeed = feed;
@@ -428,7 +441,7 @@ export function useBotConversation(
         setStatus(isBotDisplayInvalidation(code) ? 'error' : statusAfterRefreshFailure);
       }
       if (active()) void cardRefresh.request();
-    }, { delayMs: conversationId ? 80 : 150 });
+    }, { delayMs: isActiveMainChat ? 150 : 80 });
     refreshNow = () => { void refresh.start(); };
     const onChange = (event: { workspaceIds?: readonly string[] }) => {
       const ids = event?.workspaceIds ?? [];
@@ -443,8 +456,15 @@ export function useBotConversation(
       heldQueueCode = undefined;
       void refresh.start();
     };
-    const offBus = !conversationId ? clientApi.botBus?.onChange(() => onChange({})) : undefined;
-    const offMatter = !conversationId ? clientApi.onProjectMatterChanged?.(event => onChange({ workspaceIds: [event.workspaceId] })) : undefined;
+    let offBus: (() => void) | undefined;
+    let offMatter: (() => void) | undefined;
+    syncSubscriptions = () => {
+      offBus?.();
+      offMatter?.();
+      offBus = quietEnabled ? clientApi.botBus?.onChange(() => onChange({})) : undefined;
+      offMatter = quietEnabled ? clientApi.onProjectMatterChanged?.(event => onChange({ workspaceIds: [event.workspaceId] })) : undefined;
+    };
+    syncSubscriptions();
     const offMessages = clientApi.onProjectAgentConversationChanged(onChange);
     const offFacts = clientApi.onProjectAgentChanged(onChange);
     const immediateActivity = new Set(['awaiting_permission', 'settling', 'done', 'error', 'stopped', 'disposed']);
@@ -483,7 +503,7 @@ export function useBotConversation(
       offFacts?.();
       offActivity?.();
     };
-  }, [dropEchoed, workspaceId, conversationId, slot, generation, readingIdentity, warm.timeline]);
+  }, [dropEchoed, workspaceId, conversationId, slot, generation, readingIdentity, warm.timeline, isActiveMainChat, activeDirectId]);
 
   const loadNewer = useCallback(async () => {
     const pager = pagerRef.current;
@@ -667,7 +687,7 @@ export function useBotConversation(
     runtimeRecovery, recoveryAttention, cardsError, refreshError, catchUpRequired, inputDelivery,
     messages: shown,
     rows,
-    quietFeed: !conversationId && quiet?.identity === readingIdentity ? quiet.page : undefined,
+    quietFeed: quietEnabled && quiet?.identity === readingIdentity ? quiet.page : undefined,
     viewRows: recoveryConversationRows(viewRows, runtimeRecovery),
     generating: !runtimeRecovery && isActivityRunning(activity),
     activeModelSelection: isActivityRunning(activity) ? activity?.modelSelection : undefined,

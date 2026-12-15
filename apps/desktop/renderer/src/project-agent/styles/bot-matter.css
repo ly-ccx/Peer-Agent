@@ -1315,3 +1315,24 @@ button.matter-evidence:hover, .matter-run-tile:hover, .matter-run-chip:hover, .m
 @media (prefers-reduced-motion: reduce) {
   .matter-verification .matter-text-button { transition: none; }
 }
+
+.verification-receipt {
+  max-width: min(100%, 640px);
+  color: var(--graphite-base);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+.verification-receipt > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.verification-receipt > p {
+  margin: 0 0 var(--space-2);
+  color: var(--graphite-secondary);
+  font-size: 13px;
+}

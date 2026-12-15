@@ -61,6 +61,7 @@ export interface BotChatCard {
   readonly allowedDecisions?: readonly (import('@peer-agent/protocol').BotApprovalDecision | import('@peer-agent/protocol').WorkerApprovalDecision)[];
   readonly ruleScope?: string;
   readonly ruleBlockedReason?: string;
+  readonly matterVerification?: import('@peer-agent/protocol').MatterVerificationReceipt;
   readonly matterRunFailure?: import('@peer-agent/protocol').MatterRunFailureReceipt;
   readonly matterCandidateReview?: import('@peer-agent/protocol').MatterCandidateReviewReceipt;
   readonly matterDelivery?: { readonly matterId: string; readonly activityId: string };
@@ -881,6 +882,16 @@ export function readBotCards(value: unknown): BotChatCard[] {
       ...(typeof record.persistentRuleBlockedReason === 'string' ? { ruleBlockedReason: record.persistentRuleBlockedReason } : {}),
       ...(typeof record.approvalReview === 'string' && record.approvalReview.length <= 32_768 ? { approvalReview: record.approvalReview } : {}),
       content: readString(record.content),
+      ...(record.kind === 'matter_verification' && /^[a-z0-9_-]{1,128}$/i.test(matterId)
+        && typeof record.number === 'number' && Number.isSafeInteger(record.number) && record.number > 0
+        && typeof record.followUpEpoch === 'number' && Number.isSafeInteger(record.followUpEpoch) && record.followUpEpoch >= 0
+        && typeof record.briefRevision === 'number' && Number.isSafeInteger(record.briefRevision) && record.briefRevision > 0
+        && readString(record.sessionId) && readString(record.resultRevision) ? { matterVerification: {
+          matterId, number: record.number, title: readString(record.title).slice(0, 240), sessionId: readString(record.sessionId),
+          followUpEpoch: record.followUpEpoch, briefRevision: record.briefRevision, resultRevision: readString(record.resultRevision),
+          noCodeChanges: record.noCodeChanges === true, replyMessageId: readString(record.replyMessageId) || undefined,
+          summary: readString(record.summary).slice(0, 500),
+        } } : {}),
       ...(matterRunFailure ? { matterRunFailure } : {}),
       ...(matterCandidateReview ? { matterCandidateReview } : {}),
       ...(record.kind === 'matter_delivery' && readString(record.matterId) && readString(record.activityId)

@@ -272,6 +272,13 @@ export type MatterRunFailure = {
   readonly failureSummary?: string;
   readonly failureDetail?: string;
 };
+/** A persisted host notification. Only a committed thread reply supplies the optional conclusion. */
+export type MatterVerificationReceipt = {
+  matterId: string; number: number; title: string;
+  sessionId: string; followUpEpoch: number; resultRevision: string; briefRevision: number;
+  noCodeChanges: boolean; replyMessageId?: string; summary?: string;
+};
+
 export type MatterRunFailureReceipt = MatterRunFailure & {
   readonly matterId: string;
   readonly number: number;

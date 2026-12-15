@@ -49,6 +49,7 @@ export function DecisionGateCard({ gate, surface, draft, busy, conflict, error, 
     <div className="decision-gate-header">
       <span className="decision-gate-dot" aria-hidden="true" />
       <span className="decision-gate-label" aria-live="polite">{t(`projectAgent.gate.${status}`)}
+        {status === 'answered' && Number.isFinite(Date.parse(gate.updatedAt)) && <time dateTime={gate.updatedAt}> · {new Date(gate.updatedAt).toLocaleTimeString(i18n.locale, { hour: '2-digit', minute: '2-digit', hour12: false })}</time>}
         {status === 'answered' && summary ? ' · ' + summary : null}</span>
       {status === 'open' && multi && <span className="decision-gate-progress">
         {t('projectAgent.gate.progress', { count, total: questions.length })}</span>}
