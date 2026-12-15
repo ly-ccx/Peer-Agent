@@ -904,3 +904,33 @@ test('MatterDetailView retains the rerun lock after input acknowledgement', asyn
     assert.equal(typeof ids[0], 'string');
   } finally { buttonObserver = undefined; submitInput = undefined; }
 });
+
+test('Matter question names the same responder in the cover and wait banner', () => {
+  const { MatterDetailView } = load(join(rendererSrc, 'project-agent/matter/MatterDetailView.tsx')) as {
+    MatterDetailView: React.ComponentType<Record<string, unknown>>;
+  };
+  const { createI18n } = require('@peer-agent/i18n');
+  const render = (locale: string, waitingOn?: string) => renderToStaticMarkup(React.createElement(MatterDetailView, {
+    workspaceId: 'ws-1', matterId: baseMatter.matterId, botName: 'Bot', hidden: false,
+    isZh: locale === 'zh-CN', i18n: createI18n(locale),
+    workIndex: { byId: new Map(), groups: [], total: 0, running: 0, attention: 0 },
+    read: {
+      value: {
+        matter: {
+          ...baseMatter, status: 'waiting', lifecycleState: 'waiting_input', waitingOn,
+          waiting: { reason: 'Waiting for the linked Worker to resume', source: { kind: 'worker_coordination', ref: 'run-58' } },
+        },
+        activities: [], runs: [], nextActivitySeq: null, nextRunOffset: null,
+      },
+      messages: [], threadError: null, error: null,
+    },
+  }));
+  const zh = render('zh-CN', 'parent_bot');
+  assert.match(zh, /matter-lifecycle-hint">等待主 Bot 回复/);
+  assert.match(zh, /等待中<\/strong><p>协作助手已提问，等待主 Bot 回复/);
+  assert.doesNotMatch(zh, /等待关联的协作助手恢复执行/);
+  assert.match(render('en-US', 'parent_bot'), /Worker asked a question and is waiting for the main Bot to reply/);
+  for (const waiting of [undefined, 'external']) {
+    assert.match(render('zh-CN', waiting), /等待关联的协作助手恢复执行/);
+  }
+});

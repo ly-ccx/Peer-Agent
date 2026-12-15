@@ -13321,6 +13321,13 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
             None,
         )
         .unwrap();
+    seed_active_run(
+        home.path(),
+        &workspace,
+        thread,
+        &session.session_id,
+        &session.plan_id,
+    );
     let mut plan = host.supervisor().read_plan(&session.plan_id).unwrap();
     plan["delegationOrigin"]["matterId"] = json!(thread);
     plan["delegationOrigin"]["matterThreadConversationId"] = json!(thread);

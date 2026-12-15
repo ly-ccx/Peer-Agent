@@ -239,6 +239,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
   const latestDecision = decisionRows.at(-1)?.[0];
   const actions = matter?.actions;
   const presented = matter ? matterPresentation({ ...matter, runs: detail?.runs ?? [] }) : null;
+  const parentWait = presented?.hintKey === 'projectAgent.workPanel.lifecycle.wait.parent_bot'
+    ? i18n.t('projectAgent.workPanel.lifecycle.workerQuestion') : undefined;
   const botReview = presented?.display === 'review';
   const reviewPhase = presented?.reviewPhase;
   const isReviewActive = isActiveReviewPhase(reviewPhase);
@@ -486,7 +488,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                   className="matter-text-button" aria-expanded={showEarlierDecisions} onClick={() => setShowEarlierDecisions(value => !value)}>
                   {showEarlierDecisions ? (isZh ? '收起较早的决定' : 'Hide earlier decisions') : (isZh ? '查看较早的决定' : 'Show earlier decisions')}
                 </button>}
-                <MatterStateDetails workspaceId={workspaceId} matter={matter} runs={detail.runs} i18n={i18n} error={error}
+                <MatterStateDetails parentWait={parentWait} workspaceId={workspaceId} matter={matter} runs={detail.runs} i18n={i18n} error={error}
                   omitCurrentDelivery={delivered}
                   onEvidence={onEvidence} onRecovery={() => { setMode('message'); textarea.current?.focus({ preventScroll: true }); }} />
                 {!hidden && <DirectToolApprovalCards workspaceId={workspaceId} conversationId={matterId} i18n={i18n} />}
@@ -529,7 +531,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                 <span className="matter-fold-summary">{runFoldSummary(detail.runs, matter, isZh)}</span>
               </summary>
               <div className="matter-card-fold-body">
-                <MatterLedgerControls key={matterId} workspaceId={workspaceId} matter={matter} runs={detail.runs}
+                <MatterLedgerControls parentWait={parentWait} key={matterId} workspaceId={workspaceId} matter={matter} runs={detail.runs}
                   zh={isZh} onRefresh={() => void read.reload()} />
                 <MatterObjects reload={read.reload} activityRefs={detail.activities.flatMap(references)} workspaceId={workspaceId} matter={matter} runs={detail.runs} workIndex={workIndex}
                   onRun={run => {
@@ -709,9 +711,9 @@ function MatterStatusConfirm({ kind, number, live, isZh, busy, onConfirm, onDism
   </div>;
 }
 
-function MatterStateDetails({ workspaceId, matter, runs, i18n, error, omitCurrentDelivery, onEvidence }: {
+function MatterStateDetails({ parentWait, workspaceId, matter, runs, i18n, error, omitCurrentDelivery, onEvidence }: {
   workspaceId: string; matter: Matter; runs: readonly MatterRun[]; i18n: I18nRuntime; error: string;
-  omitCurrentDelivery?: boolean;
+  parentWait?: string; omitCurrentDelivery?: boolean;
   onEvidence: OpenMatterEvidence; onRecovery: () => void;
 }) {
   const zh = i18n.locale.startsWith('zh');
@@ -731,7 +733,7 @@ function MatterStateDetails({ workspaceId, matter, runs, i18n, error, omitCurren
   ].filter(Boolean);
   return <>
     {matter.waiting && status !== 'attention' && matter.waiting.source.ref !== matter.needsYouDecision?.requestId && <div className="matter-ledger-banner" data-tone="wait">
-      <strong>{zh ? '等待中' : 'Waiting'}</strong><p>{matterWaitReason(matter.waiting.reason, zh)}</p>
+      <strong>{zh ? '等待中' : 'Waiting'}</strong><p>{parentWait ?? matterWaitReason(matter.waiting.reason, zh)}</p>
     </div>}
     {status !== 'delivered' && reasons.length > 0 && <div className="matter-ledger-banner" data-tone="warning" role="status">
       <strong>{zh ? '结项前待核对' : 'Before closing'}</strong>

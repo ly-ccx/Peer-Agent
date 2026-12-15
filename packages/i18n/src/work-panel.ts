@@ -358,6 +358,7 @@ export const workPanelZh = {
   'projectAgent.workPanel.lifecycle.cancelled': '已取消',
   'projectAgent.workPanel.lifecycle.wait.owner': '等你拍板',
   'projectAgent.workPanel.lifecycle.wait.parent_bot': '等待主 Bot 回复',
+  'projectAgent.workPanel.lifecycle.workerQuestion': '协作助手已提问，等待主 Bot 回复',
   'projectAgent.workPanel.lifecycle.wait.target_repository': '待选目标仓库',
   'projectAgent.workPanel.lifecycle.wait.external': '等待外部引擎',
 } as const;
@@ -723,6 +724,7 @@ export const workPanelEn: Record<WorkPanelTranslationKey, string> = {
   'projectAgent.workPanel.lifecycle.cancelled': 'Cancelled',
   'projectAgent.workPanel.lifecycle.wait.owner': 'Waiting for your decision',
   'projectAgent.workPanel.lifecycle.wait.parent_bot': 'Waiting for the main Bot',
+  'projectAgent.workPanel.lifecycle.workerQuestion': 'Worker asked a question and is waiting for the main Bot to reply',
   'projectAgent.workPanel.lifecycle.wait.target_repository': 'Select target repository',
   'projectAgent.workPanel.lifecycle.wait.external': 'Waiting for the external engine',
 };

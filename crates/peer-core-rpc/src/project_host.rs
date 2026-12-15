@@ -1536,7 +1536,8 @@ impl ProjectHostRuntime {
         if !self.is_enabled() || loop_cancel.is_cancelled() {
             return false;
         }
-        // A wake queued while the current turn was running can outlive its failure.
+        // Prepare durable question targets before idle admission and settle wakes
+        // that outlived a failed turn, even on a cold start with no inbox input.
         if let Some(parent) = conv_id.as_deref()
             && {
                 let host = self.host.clone();
@@ -1545,7 +1546,15 @@ impl ProjectHostRuntime {
                 let cancel = loop_cancel.clone();
                 tokio::task::spawn_blocking(move || {
                     !cancel.is_cancelled()
-                        && host.settle_held_coordination(&ws, &parent).unwrap_or(false)
+                        && host
+                            .settle_held_coordination(&ws, &parent)
+                            .unwrap_or_else(|error| {
+                                stderr_line(format_args!(
+                                    "coordination wake preparation: {}",
+                                    error.code
+                                ));
+                                false
+                            })
                 })
                 .await
                 .unwrap_or(false)

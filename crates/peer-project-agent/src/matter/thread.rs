@@ -1,9 +1,58 @@
 use super::*;
 use crate::{ProjectError, read_full_conversation_messages};
+use peer_runtime::parent_coordination::journal::Binding;
 use peer_store::{ConversationStore, NewProjectConversation, StoreError};
 use std::collections::HashMap;
 
+fn current_worker(read: &MatterRead<'_>, id: &str, bound: &Binding) -> Result<bool> {
+    let doc = read.get(id)?;
+    if !is_doc_active(&doc)
+        || doc["status"] == "done"
+        || doc["pendingHandoff"]["phase"] == "stopping_old"
+        || doc["activeRunId"] != bound.session_id
+    {
+        return Ok(false);
+    }
+    let run = read.run(id, &bound.session_id, bound.follow_up_epoch)?;
+    Ok(matches!(
+        run["state"].as_str(),
+        Some("queued" | "running" | "waiting")
+    ) && run["role"] == "worker"
+        && run["endedAt"].is_null()
+        && run["workspaceId"] == bound.workspace_id
+        && (run["workerConversationId"].is_null()
+            || run["workerConversationId"] == bound.worker_conversation_id)
+        && run["planId"] == bound.plan_id
+        && run["sessionId"] == bound.session_id
+        && run["followUpEpoch"] == bound.follow_up_epoch)
+}
+
 impl MatterService {
+    pub(crate) fn current_coordination_worker(&self, id: &str, bound: &Binding) -> bool {
+        self.read(&bound.workspace_id, |read| {
+            current_worker(read.ok_or(MatterStoreError::NotFound)?, id, bound)
+        })
+        .unwrap_or(false)
+    }
+
+    // Serialize the last membership check and creation against Matter cancellation
+    // and replacement. No model or journal operation runs under the writer lock.
+    pub(crate) fn ensure_coordination_thread(
+        &self,
+        id: &str,
+        bound: &Binding,
+        parent: &str,
+    ) -> Result<bool> {
+        self.store.write(&bound.workspace_id, |tx| -> Result<bool> {
+            if !current_worker(tx, id, bound)? {
+                return Ok(false);
+            }
+            self.ensure_thread(&bound.workspace_id, id, parent)
+                .map_err(|err| MatterError::Rejected(err.code))?;
+            Ok(true)
+        })
+    }
+
     pub(super) fn verified_origin(&self, scope: &str, chat: &str, source: &str) -> Option<String> {
         let conversations = ConversationStore::new(&self.home);
         let meta = conversations.read_metadata(chat).ok()?.metadata?;

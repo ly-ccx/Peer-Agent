@@ -277,6 +277,16 @@ pub(crate) fn spawn_autonomy_fixture(
     parent_id: &str,
     workspace_path: &std::path::Path,
 ) -> peer_project_agent::WorkSessionSummary {
+    spawn_readme_session(host, workspace_id, parent_id, workspace_path, false)
+}
+
+pub(crate) fn spawn_readme_session(
+    host: &NativeProjectHost,
+    workspace_id: &str,
+    parent_id: &str,
+    workspace_path: &std::path::Path,
+    worktree: bool,
+) -> peer_project_agent::WorkSessionSummary {
     host.submit_user_input(
         workspace_id,
         "auto-input",
@@ -301,8 +311,8 @@ pub(crate) fn spawn_autonomy_fixture(
                 surface: "desktop".into(),
                 title: "Check the readme".into(),
                 brief: "Check whether readme.md exists.".into(),
-                kind: "research".into(),
-                read_only: true,
+                kind: if worktree { "code" } else { "research" }.into(),
+                read_only: !worktree,
                 resource_tags: Vec::new(),
                 required_capabilities: vec!["local.file.read".into()],
                 success_criteria: vec![SpawnCriterion {
@@ -317,7 +327,7 @@ pub(crate) fn spawn_autonomy_fixture(
                 depends_on: vec![],
                 supersedes: None,
                 objective_id: None,
-                isolation: "auto".into(),
+                isolation: if worktree { "worktree" } else { "auto" }.into(),
                 target_repo: None,
                 base_ref: None,
                 runtime_spec: None,
@@ -341,4 +351,27 @@ pub(crate) fn spawn_readme_for_natural_reply() -> String {
             "successCriteria": [{"kind": "file-exists", "path": "README.md", "description": "README exists"}]
         }),
     )
+}
+
+pub(crate) fn seed_active_run(
+    home: &std::path::Path,
+    scope: &str,
+    thread: &str,
+    session: &str,
+    plan: &str,
+) {
+    use peer_store::matter::{MatterStore, MatterStoreResult, MatterVersions};
+    MatterStore::new(home).write(scope, |tx| -> MatterStoreResult<()> {
+        let mut doc = tx.get(thread)?;
+        let versions = MatterVersions { revision: doc["revision"].as_u64().unwrap(), brief_revision: Some(1) };
+        doc["activeRunId"] = json!(session);
+        doc["status"] = json!("waiting");
+        doc["waiting"] = json!({"reason":"Waiting for the linked Worker to resume","source":{"kind":"worker_coordination","ref":session}});
+        tx.replace(thread, versions, &doc)?;
+        tx.link_run(thread, session, 0, &json!({
+            "workspaceId":scope,"sessionId":session,"planId":plan,"state":"waiting",
+            "hostStatus":"waiting_agent","followUpEpoch":0,"role":"worker","briefRevision":1,"executionMode":"write","git":{"isolation":"worktree"}
+        }))?;
+        Ok(())
+    }).unwrap();
 }
