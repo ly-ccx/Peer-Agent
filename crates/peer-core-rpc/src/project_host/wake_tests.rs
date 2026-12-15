@@ -2705,12 +2705,13 @@ async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
         );
         let engine = start_engine(home.path(), Some(mock_loopback_loader(endpoint)));
         let rt = &engine.project_host;
-        let (entry, _) = rt
+        let (entry, profile) = rt
             .host
             .bind_workspace(project.path(), Some("Review Bot"))
             .unwrap();
         let ws = &entry.workspace_id;
         rt.host.ensure_lease(ws).unwrap();
+        rt.set_recovery_ready(ws);
         let id = seed_awaiting_review_matter(
             home.path(),
             ws,
@@ -2756,7 +2757,7 @@ async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
             .unwrap();
         for ms in [0, 15000, 75000] {
             store
-                .record_wake_outbox_failure(ws, &[outbox], ms, reason, None)
+                .record_wake_outbox_failure(ws, &[outbox], ms, reason, Some("turn-retry"))
                 .unwrap();
         }
         let detail = service.get(ws, &id, &Default::default()).unwrap();
@@ -2768,20 +2769,87 @@ async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
         request["workspaceId"] = json!(ws);
         request["matterId"] = json!(id);
         request["operationId"] = json!("manual-retry");
-        let result = crate::request_local_project_matter(
-            &rt.host,
-            "project.matter.retry_finalization",
-            request,
+        let (method, params) = if status == "verification_failed" {
+            ("project.matter.retry_finalization", request)
+        } else {
+            let at = "2026-12-13T11:00:00.000Z";
+            rt.host
+                .conversations()
+                .create_project_conversation(
+                    &peer_store::NewProjectConversation {
+                        id: Some(&id),
+                        title: "Matter thread",
+                        workspace_id: ws,
+                        workspace_path: None,
+                        role: "matter_thread",
+                        parent_conversation_id: profile.agent_conversation_id.as_deref(),
+                        mode: "project_agent",
+                        created_at: at,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            rt.host.conversations().append_message_idempotent(&id,&json!({
+                "id":"turn-card","role":"assistant","kind":"system_card","turnId":"turn-retry",
+                "turnKind":"wake","card":"agent_unavailable","actions":["retry"],
+                "content":reason,"createdAt":at
+            }),at,None).unwrap();
+            (
+                "project.bot.retry",
+                json!({"workspaceId":ws,"turnId":"turn-retry"}),
+            )
+        };
+        // No heartbeat or manual dispatch. Both wire routes must notify and pump.
+        let (client, server) = tokio::io::duplex(16384);
+        let (read, write) = tokio::io::split(server);
+        let connection = tokio::spawn(serve_connection(engine.clone(), read, write));
+        let mut client = BufReader::new(client);
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"core.initialize",
+            "params":{"protocolVersion":PROTOCOL_VERSION,"client":{"name":"test","version":"1.0.0"}}});
+        client
+            .write_all(format!("{init}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        timeout(DEADLINE, client.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap()["result"]["protocolVersion"],
+            PROTOCOL_VERSION
         );
-        assert_eq!(result["claimed"], true, "{result}");
+        let rpc = json!({"jsonrpc":"2.0","id":2,"method":method,"params":params});
+        client
+            .write_all(format!("{rpc}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = client.lines();
+        timeout(Duration::from_secs(8), async {
+            let (mut claimed, mut bot, mut matter) = (false, false, false);
+            while !(claimed && bot && matter) {
+                let msg: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                if msg["id"] == 2 {
+                    assert_eq!(msg["result"]["claimed"], true, "{msg}");
+                    claimed = true;
+                }
+                bot |= msg["method"] == "project.bot.changed"
+                    && msg["params"]["workspaceIds"] == json!([ws]);
+                matter |=
+                    msg["method"] == "project.matter.changed" && msg["params"]["matterId"] == id;
+            }
+        })
+        .await
+        .expect("claim must publish workspace and matter changes immediately");
         assert!(rt.host.retry_finalization(ws, &id, wake).unwrap().replay);
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _body = read_http_request_body(&mut stream).await;
             write_sse_reply(&mut stream, "Final review complete.").await;
         });
-        assert_eq!(rt.dispatch_candidate_reviews(ws), 1);
-        assert_eq!(rt.dispatch_candidate_reviews(ws), 0);
+
         timeout(Duration::from_secs(12), server)
             .await
             .unwrap()
@@ -2793,6 +2861,7 @@ async fn exhausted_finalization_reuses_original_result_and_delivers_once() {
         })
         .await
         .unwrap();
+        connection.abort();
         let rows = rt
             .host
             .conversations()

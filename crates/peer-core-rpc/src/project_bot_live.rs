@@ -2247,6 +2247,14 @@ pub async fn handle_retry(ctx: &ServerContext, params: Value) -> Result<Value, R
     ctx.project_host.finish_retry(workspace_id, turn_id);
     match result {
         Ok(res) => {
+            if let Some(claimed) = res["claimed"].as_bool() {
+                if claimed {
+                    ctx.project_host.finalization_claimed(workspace_id, &res);
+                    ctx.project_host
+                        .emit_conversation_changed(workspace_id, res["matterId"].as_str());
+                }
+                return Ok(res);
+            }
             if res["ok"] == true {
                 if ctx.project_host.is_enabled() {
                     ctx.project_host.resume_workspace(workspace_id);

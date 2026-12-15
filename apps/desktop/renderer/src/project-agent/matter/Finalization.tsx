@@ -10,9 +10,12 @@ export function WorkerProgress({ value, zh }: { value: NonNullable<WorkSession['
       : value.phase === 'executing_tool' ? (zh ? '正在执行工具…' : 'Running tool…')
         : value.phase === 'settling' ? (zh ? '正在写入报告并核验…' : 'Saving and verifying report…')
           : zh ? '正在生成回复与报告…' : 'Generating reply and report…';
+  const progress = value.phase === 'streaming' && (value.chars > 0
+    ? `${zh ? '已接收 ' : ''}${value.chars.toLocaleString('en-US')}${zh ? ' 字' : ' characters'} · `
+    : zh ? '已耗时 ' : 'Elapsed ');
   return <div className="worker-progress" role="status">
     {label}
-    {value.phase === 'streaming' && <span>{zh ? '已接收 ' : ''}{value.chars.toLocaleString('en-US')}{zh ? ' 字' : ' characters'} · {Math.floor(value.elapsedMs / 1000)}s</span>}
+    {value.phase === 'streaming' && <span>{progress}{Math.floor(value.elapsedMs / 1000)}s</span>}
   </div>;
 }
 
@@ -47,7 +50,7 @@ export function Finalization({ run, workspaceId, matterId, zh, refresh }: {
   const reason = verificationReason(run, zh);
   const valid = run.verificationV2?.delivery_validity === 'valid' || run.deliveryValidity === 'valid';
   const path = run.reportPath || (valid && run.sessionId ? `runs/${run.sessionId}/report.md` : undefined);
-  if (!wake && !path && !reason) return null;
+  if (!wake && !reason) return null;
 
   async function retry() {
     if (!wake?.canRetry || submitting) return;
@@ -75,8 +78,9 @@ export function Finalization({ run, workspaceId, matterId, zh, refresh }: {
       const file = await readMatterArtifact((offset, maxBytes) => clientApi.projectMatter({
         method: 'read_artifact', workspaceId, matterId, relativePath: path, offset, maxBytes,
       }), Number.MAX_SAFE_INTEGER);
-      if (file.truncated || !file.text) throw Error();
-      setReport(file.text);
+      if (!file.text) throw Error();
+      const notice = zh ? '（报告内容较长，仅展示前段）' : '(Showing the first part of this long report.)';
+      setReport(file.truncated ? `${file.text}\n\n${notice}` : file.text);
     } catch {
       setError(zh ? '暂时无法读取报告，请重试。' : 'Could not read the report. Try again.');
     } finally { setReading(false); }

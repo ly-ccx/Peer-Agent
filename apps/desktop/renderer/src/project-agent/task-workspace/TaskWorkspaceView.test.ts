@@ -511,3 +511,15 @@ test('saved report and exhausted finalization are visible before a bot reply', (
   assert.match(markup, /未产生代码提交.*验收唤醒异常.*重试收尾.*完整报告/s);
   assert.doesNotMatch(markup, /no_code_changes|model_timeout|verification_failed/);
 });
+
+test('tool-only streaming shows elapsed time and a normal delivered report has no recovery bar', () => {
+  const tool = render(1, undefined, 'zh-CN', undefined, undefined, {
+    workerPhase: { phase: 'streaming', chars: 0, elapsedMs: 24800 },
+  });
+  assert.match(tool, /已耗时 24s/);
+  assert.doesNotMatch(tool, /已接收 0 字/);
+  const delivered = render(1, undefined, 'zh-CN', undefined, undefined, {
+    status: 'completed', matterId: 'm', matterRun: { reportPath: 'runs/task/report.md', hostStatus: 'accepted' },
+  });
+  assert.doesNotMatch(delivered, /matter-finalization/);
+});

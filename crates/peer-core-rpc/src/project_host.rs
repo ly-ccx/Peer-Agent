@@ -789,6 +789,16 @@ impl ProjectHostRuntime {
         });
     }
 
+    pub(crate) fn finalization_claimed(self: &Arc<Self>, workspace: &str, receipt: &Value) {
+        self.emit_matter_changed(
+            workspace,
+            receipt["matterId"].as_str().unwrap_or_default(),
+            receipt["revision"].as_u64().unwrap_or_default(),
+        );
+        self.emit_changed(vec![workspace.to_owned()]);
+        self.resume_workspace(workspace);
+    }
+
     pub fn emit_matter_changed(&self, workspace: &str, matter: &str, revision: u64) {
         let _ = self.orphan_changes.send(OrphanSignal::Changed(
             workspace.to_owned(),

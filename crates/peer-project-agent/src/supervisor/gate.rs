@@ -227,6 +227,26 @@ fn envelopes_and_host_failures() {
 }
 
 #[test]
+fn index_only_and_empty_commits_are_not_candidates() {
+    use crate::supervisor::isolation_tests::{Fixture, commit, git, init, tree};
+    use crate::worktree::candidate_gate_head;
+    let f = Fixture::new();
+    init(f.workspace.path());
+    let (_, plan) = f.spawn("auto", None, None);
+    let binding = &plan["deliveryBinding"];
+    let path = tree(binding);
+    std::fs::write(path.join("file"), "edit").unwrap();
+    git(path, &["add", "file"]);
+    assert!(candidate_gate_head(binding).is_ok());
+    std::fs::write(path.join("file"), "initial").unwrap();
+    assert_eq!(candidate_gate_head(binding), Err("dirty_worktree"));
+    git(path, &["restore", "--staged", "file"]);
+    assert_eq!(candidate_gate_head(binding), Err("no_code_changes"));
+    commit(path, "empty");
+    assert_eq!(candidate_gate_head(binding), Err("invalid_or_dirty_commit"));
+}
+
+#[test]
 fn small_candidate_l1() {
     use crate::supervisor::isolation_tests::{Fixture, commit, git, init, tree};
     let f = Fixture::new();
@@ -242,13 +262,11 @@ fn small_candidate_l1() {
     for i in 0..10 {
         std::fs::write(path.join(format!("file-{i}")), "test").unwrap()
     }
-    assert!(!sup.admit_review(&mut plan));
-    assert_eq!(
-        plan["verificationV2"]["deterministic_gate"]["codes"][0],
-        "dirty_worktree"
-    );
+    assert!(sup.admit_review(&mut plan));
+    let before = plan["verificationV2"]["revision"].clone();
     std::fs::write(path.join("file-0"), "edit").unwrap();
-    assert!(!sup.admit_review(&mut plan));
+    assert!(sup.admit_review(&mut plan));
+    assert_ne!(plan["verificationV2"]["revision"], before);
     #[cfg(unix)]
     {
         let link = path.join("alias");

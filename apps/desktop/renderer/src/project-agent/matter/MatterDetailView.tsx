@@ -325,7 +325,6 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
           <button className="matter-ghost" type="button" onClick={refresh}>{i18n.t('projectAgent.matterDetail.refresh')}</button>
         </div> : null}
         {detail && matter ? <>
-          {detail.runs[0] ? <Finalization key={JSON.stringify([matterId, detail.runs[0].sessionId, detail.runs[0].followUpEpoch, detail.runs[0].resultRevision])} workspaceId={workspaceId} matterId={matterId} run={detail.runs[0]} zh={isZh} refresh={refresh} /> : null}
           <MatterCover
             matter={matter}
             runs={detail.runs}
@@ -472,6 +471,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, dossier
               />
             </>}
           />
+          {detail.runs[0] ? <Finalization key={JSON.stringify([matterId, detail.runs[0].sessionId, detail.runs[0].followUpEpoch, detail.runs[0].resultRevision])} workspaceId={workspaceId} matterId={matterId} run={detail.runs[0]} zh={isZh} refresh={refresh} /> : null}
           <div className="matter-frost-card">
             <details className="matter-fold matter-card-fold matter-ledger-links">
               <summary>

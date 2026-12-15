@@ -121,6 +121,9 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
         params,
         |workspace| ensure_lease_for_mutation(ctx, workspace),
         |workspace, receipt| {
+            if method == "retry_finalization" {
+                return ctx.project_host.finalization_claimed(workspace, receipt);
+            }
             ctx.project_host.emit_matter_changed(
                 workspace,
                 receipt["matterId"].as_str().unwrap_or_default(),
