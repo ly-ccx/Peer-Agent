@@ -7,9 +7,7 @@ import { createPortal } from 'react-dom';
 import type { MatterDetail } from '@peer-agent/protocol';
 import { MatterWorkList, WorkHistory } from '../matter/MatterWorkList';
 import { matterQuickCancelRequest } from '../matter/collaboration';
-import { MatterLedgerControls } from '../matter/MatterLedgerControls';
 import { matterGroups, useMatterList } from '../matter/matterState';
-import { useResourceRead } from '../../ui/resources/useResourceState';
 import { ArchivedWorkActions, ClassicWorkHistory } from './ArchivedWorkActions';
 import { displayShortcut, useDesktopShortcuts } from '../../app/state/desktopShortcuts';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -167,18 +165,6 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
     setChoices(current => ({ ...current, [wide ? 'wide' : 'compact']: true }));
   };
   const zh = i18n.locale.startsWith('zh');
-  const waitingMatter = matters.value?.active.find(row => row.status === 'waiting')
-    ?? matters.value?.needsYou.find(row => row.status === 'waiting');
-  const ledgerId = waitingMatter?.matterId;
-  const ledger = useResourceRead(JSON.stringify([workspaceId, ledgerId]), async () => {
-    const result = await clientApi.projectMatter({ method: 'get', workspaceId, matterId: ledgerId!, page: { activityLimit: 1, runLimit: 100 } });
-    if (!result.ok) throw Error(result.code);
-    return result;
-  }, open && !!ledgerId);
-  useEffect(() => {
-    if (open && ledgerId && ledger.snapshot().loaded) void ledger.reload();
-  }, [open, ledgerId, waitingMatter?.revision, ledger.reload, ledger.snapshot]);
-  const refreshLedger = () => { void ledger.reload(); void matters.reload(); };
   const overlayVisible = !wide && (open || paintedMode === 'compact');
   // A compact row hands the panel back when the task closes. An explicit dismiss does not.
   const handoff = useRef(false);
@@ -384,10 +370,6 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
           <h2>{i18n.t('projectAgent.workPanel.title')}</h2>
         </div>
         <div className="bot-work-panel-head-actions">
-          {waitingMatter && <span className="matter-thin-status">
-            <span className="bot-work-status-dot" data-status="attention" aria-hidden="true" />
-            {zh ? '等待外部确认' : 'Awaiting external confirmation'}
-          </span>}
           <button type="button" className="bot-work-panel-history" onClick={openHistory}>
             <PeerIcon name="historyLog" size={13.5} />{i18n.t('projectAgent.workPanel.history')}
           </button>
@@ -399,10 +381,6 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
         {matters.error ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')} retry={() => void matters.reload()} i18n={i18n} /> : null}
         {!workIndex.available && !waiting ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')}
           retry={() => void onRefreshWork()} i18n={i18n} /> : null}
-        {ledger.value?.matter && <MatterLedgerControls key={ledgerId} workspaceId={workspaceId} zh={zh}
-          matter={ledger.value.matter} runs={ledger.value.runs} moreRuns={ledger.value.nextRunOffset !== null}
-          onRefresh={refreshLedger} showTitle />}
-        {ledger.error && <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')} retry={refreshLedger} i18n={i18n} />}
         <MatterWorkList matters={activeMatters} count={matters.value?.activeCount ?? activeMatters.length} current={otherCurrent} loading={archiveLoading} available={!!matters.value}
           active={open} selectedId={selectedId} unread={unread} i18n={i18n} more={activeMore} onOpen={openRow}
           onQuickCancel={async row => {

@@ -69,6 +69,9 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
   const stamp = relative && absoluteTime ? new Date(row.timestamp).toLocaleTimeString(i18n.locale,
     { hour: '2-digit', minute: '2-digit' }) : relative;
   const title = isMatter ? `#${row.matterNumber} ${row.title}` : row.title || status;
+  const context = [title, isMatter ? matterStatus : detail, matterHint].filter(Boolean);
+  const rowLabel = [...context, signal, stamp].filter(Boolean).join(' · ');
+  const tooltip = (row.session && !context.includes(detail) ? [...context, detail] : context).join('\n');
   const quickCancel = isMatter && onQuickCancel && row.target.kind === 'matter' && canQuickCancelMatter(row.target.matter);
   const body = <>
     {isMatter ? <CraftedObjectIcon kind="matter" size={17} /> : <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
@@ -77,26 +80,24 @@ export function BotWorkSessionRow({ row, now, selected, unread, absoluteTime = f
     </svg>}
     <span className="bot-work-panel-row-title"><FrozenExecutorBadge identity={row.session?.runtimeIdentity} /><span className="bot-work-panel-row-title-text">{title}</span></span>
     {isMatter ? <span className="bot-work-matter-status"><span className="bot-work-status-dot" data-status={dotStatus} data-lifecycle={presented?.lifecycle} data-review-phase={presented?.reviewPhase} data-active={dotActive ? 'true' : undefined} aria-hidden="true" />
-      {matterStatus}{matterHint ? <span className="matter-lifecycle-hint">{matterHint}</span> : null}<PeerIcon className="bot-work-matter-chevron" name="chevronRight" size={12} /></span>
+      {matterHint || matterStatus}<PeerIcon className="bot-work-matter-chevron" name="chevronRight" size={12} /></span>
       : row.status === 'attention' ? <span className="bot-work-panel-pending">{status}</span>
       : signal ? <span className="bot-work-panel-row-dot" title={signal} aria-hidden="true" /> : null}
     {!isMatter && relative ? <time dateTime={row.timestamp} title={new Date(row.timestamp).toLocaleString(i18n.locale)}>{stamp}</time> : null}
   </>;
   if (quickCancel && row.matterNumber !== undefined) {
-    const matterLabel = [title, matterStatus, matterHint, signal, stamp].filter(Boolean).join(' · ');
     return <div className="bot-work-panel-row bot-work-matter-row"
       data-matter-row={row.matterId} data-status={row.status} aria-current={selected ? 'true' : undefined}>
       <button type="button" className="bot-work-panel-row-main" data-work-row={row.id} data-session-id={row.sessionId}
-        aria-label={matterLabel} title={[title, detail, matterHint].filter(Boolean).join('\n')}
+        aria-label={rowLabel} title={tooltip}
         onClick={() => onOpen(row)}>{body}</button>
       <MatterQuickClose number={row.matterNumber} isZh={Boolean(i18n.locale?.startsWith('zh'))} onCancel={() => onQuickCancel(row)} />
     </div>;
   }
-  const rowLabel = [title, isMatter ? matterStatus : detail, matterHint, signal, stamp].filter(Boolean).join(' · ');
   return <button type="button" className="bot-work-panel-row"
     data-work-row={row.id} data-matter-row={row.matterId} data-session-id={row.sessionId}
     data-status={row.status} aria-current={selected ? 'true' : undefined}
-    aria-label={rowLabel} title={[title, detail, matterHint].filter(Boolean).join('\n')}
+    aria-label={rowLabel} title={tooltip}
     onClick={() => onOpen(row)}>{body}</button>;
 }
 

@@ -38,13 +38,12 @@ function blockerText(blocker: MatterClosingBlocker, zh: boolean) {
 
 type ClosePreview = Extract<MatterResult<'close_preview'>, { ok: true }>;
 
-export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh, showTitle, moreRuns }: {
+export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh, moreRuns }: {
   workspaceId: string;
   matter: Matter;
   runs: readonly MatterRun[];
   zh: boolean;
   onRefresh: () => void;
-  showTitle?: boolean;
   moreRuns?: boolean;
 }) {
   const { matterId } = matter;
@@ -141,12 +140,10 @@ export function MatterLedgerControls({ workspaceId, matter, runs, zh, onRefresh,
   }
 
   return <section className="matter-thin-ledger" aria-label={zh ? '执行与结案' : 'Execution and closure'}>
-    {showTitle && <h3>{matter.title}</h3>}
     {wait && <p className="matter-thin-wait">{zh ? '阻塞项' : 'Blocker'} · {matterWaitReason(wait, zh)}</p>}
     <dl className="matter-thin-kv">
-      <div><dt>{zh ? '执行引擎' : 'Engine'}</dt><dd>
-        {engineName}{branch && <> · <code>{branch}</code></>}
-      </dd></div>
+      <div><dt>{zh ? '执行引擎' : 'Engine'}</dt><dd>{engineName}</dd></div>
+      {branch && <div><dt>{zh ? '任务分支' : 'Task branch'}</dt><dd><code title={branch}>{branch}</code></dd></div>}
       <div><dt>{zh ? '外链追踪' : 'External links'}</dt><dd className="matter-thin-links">
         {matter.externalLinks?.map(link => {
           const url = externalUrl(link.url);
