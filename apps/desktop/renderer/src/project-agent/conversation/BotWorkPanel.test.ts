@@ -91,6 +91,8 @@ function mountBotWorkPanel(initialWidth: number, initialProps: { readonly widePr
       }
     },
     require(id: string) {
+      if (id === "./QuietEventRow") return { QuietContext: { Provider: "provider" } };
+      if (id === "./QuietInspectorView") return { useQuietInspector: () => ({}) };
       if (id === 'react/jsx-runtime') return jsxRuntime;
       if (id === 'react') {
         return {

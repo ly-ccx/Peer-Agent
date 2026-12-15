@@ -9,6 +9,7 @@ import type { DirectConversationRuntime, ProjectAgentActivity, RuntimeBinding } 
 
 const root = path.dirname(new URL(import.meta.url).pathname);
 const real = new Set([
+  'quietFeedGrouping.ts',
   'conversationPager.ts',
   'conversationRefresh.ts',
   'conversationTransient.ts',
@@ -38,7 +39,9 @@ function loadHookHarness(options: HarnessOptions) {
   };
   let latestReturn: Record<string, any> | null = null;
 
+  let busChange: (() => void) | undefined;
   const clientApi = {
+    botBus: { onChange(listener: () => void) { busChange = listener; return () => { busChange = undefined; }; } },
     projectAgentReadConversation: options.read,
     projectAgentSetConversationRuntime: options.setRuntime ?? (async () => ({ ok: true })),
     projectAgentMarkRead: async () => {},
@@ -246,6 +249,7 @@ function loadHookHarness(options: HarnessOptions) {
       mergedActivities = [];
       render();
     },
+    emitBus: () => busChange?.(),
     current: () => latestReturn!,
     emitActivity: (event: ProjectAgentActivity) => activityListener?.(event),
     mergedActivities: () => mergedActivities,
@@ -440,4 +444,32 @@ test('deliveryBlockerMessageKey and historyContinueErrorKey map all codes to nat
     assert.doesNotMatch(zh.t(expected), /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/, code);
     assert.doesNotMatch(en.t(expected), /\b[A-Z]{2,}(?:_[A-Z0-9]+)+\b/, code);
   }
+});
+
+test('main quiet feed coalesces bus notices, retains unchanged identity and excludes sibling reads', async () => {
+  const reads: Record<string, unknown>[] = [];
+  const harness = loadHookHarness({ read: async params => {
+    if (params.view === 'cards') return { ok: true, cards: [] };
+    reads.push(params);
+    return { ok: true, messages: [], quietFeedStatus: reads.length === 1 ? 'full' : 'unchanged',
+      quietFeed: { items: [], activeWaits: [], feedVersion: 'v1' } };
+  } });
+  harness.mount('ws-1');
+  await harness.flush();
+  const first = harness.current().quietFeed;
+  assert.equal(first.feedVersion, 'v1');
+  assert.equal(reads[0]?.includeQuietFeed, true);
+  harness.emitBus();
+  harness.emitBus();
+  await harness.advance(149);
+  assert.equal(reads.length, 1);
+  await harness.advance(1);
+  assert.equal(reads[1]?.quietFeedVersion, 'v1');
+  assert.equal(harness.current().quietFeed, first);
+  harness.unmount();
+  harness.mount('ws-2', true, false, 'sibling');
+  await harness.flush();
+  assert.equal(reads.at(-1)?.includeQuietFeed, undefined);
+  assert.equal(harness.current().quietFeed, undefined);
+  harness.unmount();
 });

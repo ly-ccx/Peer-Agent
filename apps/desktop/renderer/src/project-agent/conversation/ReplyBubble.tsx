@@ -1,3 +1,4 @@
+import { ReplyEntities } from './QuietEventRow';
 import { ReplyResourceContext } from './ReplyResourceContext';
 import { parseQuietReply, type InputDraftTaskRef } from '@peer-agent/protocol';
 import type { I18nRuntime } from '@peer-agent/i18n';
@@ -89,7 +90,7 @@ export const ReplyBubble = memo(function ReplyBubble({
       <div className="bot-reply-body">
         <ReplyAnchors ids={referenceIds} anchors={anchors} i18n={i18n} onJump={onJump} />
         <div ref={bodyRef} className="bot-reply-text">
-          <ReplyResourceContext references={message.resourceReferences} messageId={message.id}><MarkdownMessage content={displayContent} /></ReplyResourceContext>
+          <ReplyResourceContext references={message.resourceReferences} messageId={message.id}><ReplyEntities><MarkdownMessage content={displayContent} /></ReplyEntities></ReplyResourceContext>
         </div>
       </div>
       {message.kind === 'agent_reply' ? <PageArtifactCards artifacts={message.meta?.pageArtifacts ?? []} i18n={i18n} onOpen={onOpenPage} /> : null}

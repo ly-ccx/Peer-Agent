@@ -7,6 +7,7 @@ import ts from 'typescript';
 
 const root = path.dirname(new URL(import.meta.url).pathname);
 const real = new Set([
+  'quietFeedGrouping.ts',
   'conversationPager.ts',
   'conversationRefresh.ts',
   'conversationTransient.ts',

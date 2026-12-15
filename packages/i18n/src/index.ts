@@ -367,6 +367,54 @@ export type TranslationKey =
   | 'projectAgent.list.columnResize'
   | 'projectAgent.list.backToBots'
   | 'projectAgent.list.close'
+  | 'projectAgent.quiet.handled'
+  | 'projectAgent.quiet.worked'
+  | 'projectAgent.quiet.commands'
+  | 'projectAgent.quiet.checks'
+  | 'projectAgent.quiet.updates'
+  | 'projectAgent.quiet.middle'
+  | 'projectAgent.quiet.waitFailed'
+  | 'projectAgent.quiet.waiting'
+  | 'projectAgent.quiet.until'
+  | 'projectAgent.quiet.back'
+  | 'projectAgent.quiet.close'
+  | 'projectAgent.quiet.missing'
+  | 'projectAgent.quiet.failed'
+  | 'projectAgent.quiet.github'
+  | 'projectAgent.quiet.created'
+  | 'projectAgent.quiet.deadline'
+  | 'projectAgent.quiet.triggerMail'
+  | 'projectAgent.quiet.triggerReport'
+  | 'projectAgent.quiet.triggerWait'
+  | 'projectAgent.quiet.triggerRoutine'
+  | 'projectAgent.quiet.triggerCoordination'
+  | 'projectAgent.quiet.triggerUser'
+  | 'projectAgent.quiet.waitType'
+  | 'projectAgent.quiet.workflow'
+  | 'projectAgent.quiet.pullRequest'
+  | 'projectAgent.quiet.timer'
+  | 'projectAgent.quiet.webhook'
+  | 'projectAgent.quiet.process'
+  | 'projectAgent.quiet.received'
+  | 'projectAgent.quiet.confirmed'
+  | 'projectAgent.quiet.pendingMail'
+  | 'projectAgent.quiet.complete'
+  | 'projectAgent.quiet.failure'
+  | 'projectAgent.quiet.pending'
+  | 'projectAgent.quiet.inProgress'
+  | 'projectAgent.quiet.waitingTask'
+  | 'projectAgent.quiet.delivered'
+  | 'projectAgent.quiet.unknown'
+  | 'projectAgent.quiet.activity'
+  | 'projectAgent.quiet.trigger'
+  | 'projectAgent.quiet.tools'
+  | 'projectAgent.quiet.task'
+  | 'projectAgent.quiet.trace'
+  | 'projectAgent.quiet.correlation'
+  | 'projectAgent.quiet.status'
+  | 'projectAgent.quiet.fired'
+  | 'projectAgent.quiet.expired'
+  | 'projectAgent.quiet.cancelled'
   | 'projectAgent.chat.empty'
   | 'projectAgent.chat.loading'
   | 'projectAgent.chat.loadFailed'
@@ -2820,6 +2868,54 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.columnResize': '调整列表宽度',
     'projectAgent.list.backToBots': '返回机器人',
     'projectAgent.list.close': '关闭',
+    'projectAgent.quiet.handled': '已静默处理',
+    'projectAgent.quiet.worked': '工作了 {time}',
+    'projectAgent.quiet.commands': '已运行 {count} 条命令',
+    'projectAgent.quiet.checks': '已完成 {count} 项检查',
+    'projectAgent.quiet.updates': '{count} 条更新',
+    'projectAgent.quiet.middle': '展开中间 {count} 条记录',
+    'projectAgent.quiet.waitFailed': '守望失败',
+    'projectAgent.quiet.waiting': '等待中',
+    'projectAgent.quiet.until': '截至 {time}',
+    'projectAgent.quiet.back': '返回工作现场',
+    'projectAgent.quiet.close': '关闭',
+    'projectAgent.quiet.missing': '该记录不存在或已归档',
+    'projectAgent.quiet.failed': '读取失败',
+    'projectAgent.quiet.github': '在 GitHub 查看',
+    'projectAgent.quiet.created': '创建于',
+    'projectAgent.quiet.deadline': '截止时间',
+    'projectAgent.quiet.triggerMail': '跨 Bot 协同来信',
+    'projectAgent.quiet.triggerReport': '协作助手回执',
+    'projectAgent.quiet.triggerWait': '外部守望触发',
+    'projectAgent.quiet.triggerRoutine': '定时例行任务',
+    'projectAgent.quiet.triggerCoordination': '后台协调唤醒',
+    'projectAgent.quiet.triggerUser': '用户对话',
+    'projectAgent.quiet.waitType': '守望类型',
+    'projectAgent.quiet.workflow': 'GitHub Actions 工作流',
+    'projectAgent.quiet.pullRequest': 'GitHub Pull Request',
+    'projectAgent.quiet.timer': '一次性定时提醒',
+    'projectAgent.quiet.webhook': 'Webhook 事件',
+    'projectAgent.quiet.process': '进程退出监听',
+    'projectAgent.quiet.received': '已送达',
+    'projectAgent.quiet.confirmed': '已确认',
+    'projectAgent.quiet.pendingMail': '待投递',
+    'projectAgent.quiet.complete': '已完成',
+    'projectAgent.quiet.failure': '失败',
+    'projectAgent.quiet.pending': '待处理',
+    'projectAgent.quiet.inProgress': '进行中',
+    'projectAgent.quiet.waitingTask': '等待中',
+    'projectAgent.quiet.delivered': '已交付',
+    'projectAgent.quiet.unknown': '暂无信息',
+    'projectAgent.quiet.activity': '执行情况',
+    'projectAgent.quiet.trigger': '触发来源',
+    'projectAgent.quiet.tools': '工具调用 {count} 次',
+    'projectAgent.quiet.task': '打开任务',
+    'projectAgent.quiet.trace': '追踪引用',
+    'projectAgent.quiet.correlation': '关联号',
+    'projectAgent.quiet.status': '状态',
+    'projectAgent.quiet.fired': '已触发',
+    'projectAgent.quiet.expired': '已过期',
+    'projectAgent.quiet.cancelled': '已取消',
     'projectAgent.chat.empty': '还没有对话。说一句，机器人会接着做。',
     'projectAgent.chat.loading': '正在读取对话',
     'projectAgent.chat.loadFailed': '对话没有加载出来',
@@ -4984,6 +5080,54 @@ const resources: Record<LocaleCode, Record<TranslationKey, string>> = {
     'projectAgent.list.columnResize': 'Resize the bot list',
     'projectAgent.list.backToBots': 'Back to bots',
     'projectAgent.list.close': 'Close',
+    'projectAgent.quiet.handled': 'Handled quietly',
+    'projectAgent.quiet.worked': 'Worked for {time}',
+    'projectAgent.quiet.commands': 'Ran {count} commands',
+    'projectAgent.quiet.checks': 'Completed {count} checks',
+    'projectAgent.quiet.updates': '{count} updates',
+    'projectAgent.quiet.middle': 'Show {count} more records',
+    'projectAgent.quiet.waitFailed': 'Wait failed',
+    'projectAgent.quiet.waiting': 'Waiting',
+    'projectAgent.quiet.until': 'Until {time}',
+    'projectAgent.quiet.back': 'Back to work',
+    'projectAgent.quiet.close': 'Close',
+    'projectAgent.quiet.missing': 'Record unavailable or archived',
+    'projectAgent.quiet.failed': 'Unable to load record',
+    'projectAgent.quiet.github': 'View on GitHub',
+    'projectAgent.quiet.created': 'Created',
+    'projectAgent.quiet.deadline': 'Deadline',
+    'projectAgent.quiet.triggerMail': 'Message from another Bot',
+    'projectAgent.quiet.triggerReport': 'Assistant report',
+    'projectAgent.quiet.triggerWait': 'External event',
+    'projectAgent.quiet.triggerRoutine': 'Scheduled routine',
+    'projectAgent.quiet.triggerCoordination': 'Background coordination',
+    'projectAgent.quiet.triggerUser': 'User conversation',
+    'projectAgent.quiet.waitType': 'Wait type',
+    'projectAgent.quiet.workflow': 'GitHub Actions workflow',
+    'projectAgent.quiet.pullRequest': 'GitHub pull request',
+    'projectAgent.quiet.timer': 'One-time reminder',
+    'projectAgent.quiet.webhook': 'Webhook event',
+    'projectAgent.quiet.process': 'Process exit',
+    'projectAgent.quiet.received': 'Delivered',
+    'projectAgent.quiet.confirmed': 'Acknowledged',
+    'projectAgent.quiet.pendingMail': 'Pending delivery',
+    'projectAgent.quiet.complete': 'Completed',
+    'projectAgent.quiet.failure': 'Failed',
+    'projectAgent.quiet.pending': 'Pending',
+    'projectAgent.quiet.inProgress': 'In progress',
+    'projectAgent.quiet.waitingTask': 'Waiting',
+    'projectAgent.quiet.delivered': 'Delivered',
+    'projectAgent.quiet.unknown': 'Unavailable',
+    'projectAgent.quiet.activity': 'Activity',
+    'projectAgent.quiet.trigger': 'Trigger',
+    'projectAgent.quiet.tools': 'Tool calls · {count}',
+    'projectAgent.quiet.task': 'Open task',
+    'projectAgent.quiet.trace': 'Trace',
+    'projectAgent.quiet.correlation': 'Correlation',
+    'projectAgent.quiet.status': 'Status',
+    'projectAgent.quiet.fired': 'Triggered',
+    'projectAgent.quiet.expired': 'Expired',
+    'projectAgent.quiet.cancelled': 'Cancelled',
     'projectAgent.chat.empty': 'No messages yet. Say something and the bot will continue.',
     'projectAgent.chat.loading': 'Reading the conversation',
     'projectAgent.chat.loadFailed': 'The conversation did not load',
