@@ -1,4 +1,7 @@
 export const workPanelZh = {
+  'projectAgent.plan.waitingBot': '等待主 Bot',
+  'projectAgent.timeline.history': '历史执行',
+  'projectAgent.timeline.cleaned': '历史工作树已清理',
   'projectAgent.gate.open': '需要你拍板',
   'projectAgent.gate.view': '查看任务书',
   'projectAgent.gate.recommended': '推荐',
@@ -360,6 +363,9 @@ export const workPanelZh = {
 
 export type WorkPanelTranslationKey = keyof typeof workPanelZh;
 export const workPanelEn: Record<WorkPanelTranslationKey, string> = {
+  'projectAgent.plan.waitingBot': 'Waiting on Bot',
+  'projectAgent.timeline.history': 'Historical run',
+  'projectAgent.timeline.cleaned': 'Historical worktree cleaned',
   'projectAgent.gate.open': 'Needs your decision',
   'projectAgent.gate.view': 'View Matter',
   'projectAgent.gate.recommended': 'Recommended',

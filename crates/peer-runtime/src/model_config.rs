@@ -120,11 +120,14 @@ pub struct ResolvedNativeModel {
 pub fn resolve_model(config: &Value, selected: &Value) -> Result<ResolvedNativeModel, ModelError> {
     resolve_with_context(config, selected, None)
 }
-fn resolve_with_context(
-    config: &Value,
-    selected: &Value,
-    context: Option<&crate::model_catalog::ContextSelection>,
-) -> Result<ResolvedNativeModel, ModelError> {
+struct ModelEntry<'a> {
+    model: &'a Value,
+    channel: &'a Value,
+    group: &'a str,
+    family: String,
+}
+
+fn exact_entry<'a>(config: &'a Value, selected: &Value) -> Result<ModelEntry<'a>, ModelError> {
     if config["version"] != 2 {
         return Err(ModelError::new("native_legacy_model_config_unsupported"));
     }
@@ -165,6 +168,52 @@ fn resolve_with_context(
         .or_else(|| field("provider"))
         .map(str::to_lowercase)
         .unwrap_or_else(|| group.to_owned());
+    Ok(ModelEntry {
+        model: m,
+        channel: c,
+        group,
+        family,
+    })
+}
+
+/// Older admissions named the model entry and model but omitted channel metadata.
+/// Never overwrite a recorded identity. load_model validates it again at use time.
+pub fn complete_frozen_selection(home: &Path, selected: &mut Value) -> Result<(), ModelError> {
+    if selected["providerId"].is_null() || selected["family"].is_null() {
+        let config = read(&home.join("llm-providers.json"))?;
+        let ModelEntry {
+            model,
+            channel,
+            group,
+            family,
+        } = exact_entry(&config, selected)?;
+        if model["enabled"] == false
+            || channel["enabled"] == false
+            || selected["modelId"] != model["model"]
+        {
+            return Err(ModelError::new("model_selection_unavailable"));
+        }
+        if selected["providerId"].is_null() {
+            selected["providerId"] = group.into();
+        }
+        if selected["family"].is_null() {
+            selected["family"] = family.into();
+        }
+    }
+    Ok(())
+}
+
+fn resolve_with_context(
+    config: &Value,
+    selected: &Value,
+    context: Option<&crate::model_catalog::ContextSelection>,
+) -> Result<ResolvedNativeModel, ModelError> {
+    let ModelEntry {
+        model: m,
+        channel: c,
+        group,
+        family,
+    } = exact_entry(config, selected)?;
     if m["enabled"] == false
         || c["enabled"] == false
         || selected["modelId"] != m["model"]

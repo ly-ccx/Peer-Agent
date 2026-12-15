@@ -290,30 +290,62 @@ pub(crate) fn resolve_active_direct_conversation_id(
         }
         current = Some(id.to_owned());
     }
-    let mut current = current?;
-    let mut visited = HashSet::from([current.clone()]);
-    for _ in 0..ACTIVE_DIRECT_HANDOFF_LIMIT {
-        let Some(meta) = read_metadata(&current) else {
-            break;
-        };
-        let Some(next) = meta["handoffDestinationId"]
-            .as_str()
-            .filter(|id| crate::is_valid_workspace_id(id))
-        else {
-            break;
-        };
-        if !visited.insert(next.to_owned()) {
+    walk_direct_chain(profile, current?, |id| Ok(read_metadata(id)), None)
+        .ok()
+        .flatten()
+}
+
+/// A stored active pointer alone cannot authorize a delegated session.
+pub(crate) fn authorized_main_conversation(
+    conversations: &peer_store::ConversationStore,
+    profile: &BotProfile,
+    candidate: &str,
+) -> Result<bool, ProjectError> {
+    let Some(root) = profile.agent_conversation_id.as_deref() else {
+        return Ok(false);
+    };
+    if candidate == root {
+        return Ok(true);
+    }
+    if !crate::is_valid_workspace_id(candidate) {
+        return Ok(false);
+    }
+    Ok(walk_direct_chain(
+        profile,
+        root.to_owned(),
+        |id| Ok(conversations.read_metadata(id)?.metadata),
+        Some(candidate),
+    )?
+    .as_deref()
+        == Some(candidate))
+}
+
+fn walk_direct_chain(
+    profile: &BotProfile,
+    mut current: String,
+    mut read: impl FnMut(&str) -> Result<Option<Value>, ProjectError>,
+    target: Option<&str>,
+) -> Result<Option<String>, ProjectError> {
+    let mut visited = HashSet::new();
+    let mut last = None;
+    for _ in 0..=ACTIVE_DIRECT_HANDOFF_LIMIT {
+        if !crate::is_valid_workspace_id(&current) || !visited.insert(current.clone()) {
             break;
         }
-        let Some(next_meta) = read_metadata(next) else {
-            break;
-        };
-        if !owned(next, &next_meta) {
+        let Some(meta) = read(&current)? else { break };
+        if !direct_conversation_owned(profile, &current, &meta) {
             break;
         }
+        last = Some(current);
+        if last.as_deref() == target {
+            break;
+        }
+        let Some(next) = meta["handoffDestinationId"].as_str() else {
+            break;
+        };
         current = next.to_owned();
     }
-    Some(current)
+    Ok(last)
 }
 
 /// Fill the projected active id when the resolved thread is not the root, or
