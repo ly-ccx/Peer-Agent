@@ -15,9 +15,19 @@ pub struct BotBusWindowEvent {
     pub seq: u64,
 }
 const MAIL: &str =
-    "SELECT m.issuer,d.recipient,m.id,d.id,d.envelope,m.correlation,d.state,m.created,d.rowid,m.packet
- FROM bus_messages m JOIN bus_deliveries d ON d.message=m.id
- WHERE (m.issuer=?1 OR d.recipient=?1) AND m.issuer<>d.recipient";
+    "SELECT m.issuer,d.recipient,m.id,d.id,d.envelope,m.correlation,d.state,m.created,d.rowid AS d_rowid,m.packet
+     FROM bus_messages m JOIN bus_deliveries d ON d.message=m.id";
+
+fn mail_window_sql() -> String {
+    // Excluding self-mail makes the two indexed branches disjoint.
+    format!(
+        "{MAIL} WHERE m.issuer=?1 AND m.created>=?2 AND m.created<?3 AND m.issuer<>d.recipient
+         UNION ALL
+         {MAIL} WHERE d.recipient=?1 AND m.created>=?2 AND m.created<?3 AND m.issuer<>d.recipient
+         ORDER BY created DESC, d_rowid DESC LIMIT ?4"
+    )
+}
+
 fn event(r: &rusqlite::Row<'_>, bot: &str) -> rusqlite::Result<BotBusWindowEvent> {
     let issuer: String = r.get(0)?;
     let outbound = issuer == bot;
@@ -92,7 +102,7 @@ impl BotBusStore {
             .connection
             .lock()
             .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
-        let mut q=db.prepare(&format!("{MAIL} AND m.created>=?2 AND m.created<?3 ORDER BY m.created DESC,d.rowid DESC LIMIT ?4"))?;
+        let mut q = db.prepare(&mail_window_sql())?;
         Ok(
             q.query_map(params![bot, start, end, limit], |r| event(r, bot))?
                 .collect::<rusqlite::Result<_>>()?,
@@ -110,7 +120,12 @@ impl BotBusStore {
             .map_err(|_| "BUS_STORAGE_UNAVAILABLE")?;
         Ok(db
             .query_row(
-                &format!("{MAIL} AND m.id=?2 AND (?3 IS NULL OR d.id=?3) ORDER BY d.id LIMIT 1"),
+                &format!(
+                    "{MAIL} WHERE (m.issuer=?1 OR d.recipient=?1) AND m.issuer<>d.recipient
+                     AND ((?3 IS NULL AND (m.id=?2 OR d.id=?2))
+                       OR (?3 IS NOT NULL AND m.id=?2 AND d.id=?3))
+                     ORDER BY d.id LIMIT 1"
+                ),
                 params![bot, id, delivery],
                 |r| event(r, bot),
             )
@@ -150,8 +165,25 @@ fn scoped_index_and_window() {
         plan.contains("SEARCH") && plan.contains("audit_bot_at"),
         "{plan}"
     );
-    db.execute_batch("INSERT INTO bus_messages VALUES('m','a','k','c',1,x'00',NULL);
- INSERT INTO bus_deliveries VALUES('d','m','b',NULL,'c','completed',0,1,1,2,NULL,1,1,x'7b7d',NULL,NULL);").unwrap();
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", mail_window_sql()))
+        .unwrap()
+        .query_map(params!["a", 1, 2, 3], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    for (table, index) in [("m", "message_bot_at"), ("d", "delivery_recipient")] {
+        assert!(
+            plan.iter()
+                .any(|line| line.starts_with(&format!("SEARCH {table} ")) && line.contains(index)),
+            "{plan:?}"
+        );
+    }
+    assert!(
+        !plan.iter().any(|line| line.starts_with("SCAN ")),
+        "{plan:?}"
+    );
+    insert_mail(&db);
     drop(db);
     assert_eq!(
         store.list_bot_window_events("a", 1, 2, 1).unwrap()[0].direction,
@@ -168,4 +200,47 @@ fn scoped_index_and_window() {
             .is_empty()
     );
     assert!(store.bot_mail_detail("c", "m", None).unwrap().is_none());
+}
+
+#[cfg(test)]
+fn insert_mail(db: &Connection) {
+    db.execute_batch("INSERT INTO bus_messages VALUES('m','a','k','c',1,x'00',NULL);
+ INSERT INTO bus_deliveries VALUES('d','m','b',NULL,'c','completed',0,1,1,2,NULL,1,1,x'7b7d',NULL,NULL);").unwrap();
+}
+
+#[test]
+fn mail_detail_accepts_delivery_id_only_for_participants() {
+    let home = tempfile::tempdir().unwrap();
+    let store = BotBusStore::open(home.path()).unwrap();
+    insert_mail(&store.connection.lock().unwrap());
+    for bot in ["a", "b"] {
+        let mail = store.bot_mail_detail(bot, "d", None).unwrap().unwrap();
+        assert_eq!(mail.message_id, "m");
+        assert_eq!(mail.delivery_id, "d");
+        assert!(
+            store
+                .bot_mail_detail(bot, "m", Some("d"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .bot_mail_detail(bot, "d", Some("d"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .bot_mail_detail(bot, "m", Some("other"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(store.bot_mail_detail("c", "d", None).unwrap().is_none());
+    assert!(
+        store
+            .bot_mail_detail("c", "m", Some("d"))
+            .unwrap()
+            .is_none()
+    );
 }
