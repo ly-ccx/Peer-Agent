@@ -99,6 +99,8 @@ def user_prompt(text):
     if isinstance(text, str) and text.startswith("You are this project's lead."):
         _note, separator, prompt = text.partition("\n\n")
         if separator:
+            if prompt.startswith("[Previous conversation context") and "ALPHA42 continue" not in prompt:
+                return prompt.partition("[/Previous conversation context]\n\n")[2]
             return prompt
     return text
 
@@ -129,12 +131,15 @@ for line in sys.stdin:
         assert params["sandbox"] in ("read-only", "workspace-write")
         sandbox = params["sandbox"]
         trace = Path.cwd() / "fixture-thread-requests"
-        saved_id = trace.read_text().splitlines()[0].split()[-1] if trace.exists() else None
+        saved_id = trace.read_text().splitlines()[-1].split()[-1] if trace.exists() else None
         if method == "thread/resume":
             assert saved_id == params["threadId"]
             thread = params["threadId"]
         else:
-            assert not saved_id
+            if saved_id:
+                # The test explicitly changed permissions. Never resume the prior thread.
+                assert Path("fixture-policy-reset").exists()
+                Path("fixture-policy-reset").unlink()
             thread = str(uuid.uuid4())
         if not worker:
             with trace.open("a") as trace_file:
@@ -176,6 +181,13 @@ for line in sys.stdin:
                 "params": {**identity, "itemId": command["id"], "command": command["command"], "cwd": command["cwd"],
                     "availableDecisions": ["accept", "acceptForSession", "decline", "cancel"],
                     "proposedExecpolicyAmendment": ["/usr/bin/printf"]}})
+            if prompt == "fixture approval disconnect":
+                import time
+                for _ in range(1000):
+                    if Path("fixture-drop-transport").exists():
+                        os._exit(1)
+                    time.sleep(.01)
+                raise AssertionError("permission prompt never appeared")
             holding = command
         elif prompt.startswith("fixture file"):
             assert sandbox == ("read-only" if prompt.endswith("readonly") else "workspace-write")

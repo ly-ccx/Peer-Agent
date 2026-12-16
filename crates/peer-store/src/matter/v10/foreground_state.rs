@@ -245,7 +245,7 @@ impl Session {
                         .find(|n| n.tool_call_id == p.tool_call_id);
                     if next.is_none() {
                         if db.prepare("SELECT 1 FROM external_protocol_approvals WHERE attempt_id=? AND phase='open'")?.exists([&self.attempt])? {return Err(Error::Fenced)}
-                        db.execute("UPDATE external_protocol_approvals SET phase='closed' WHERE attempt_id=? AND turn_id=? AND 'acp-'||request_digest=? AND phase IN ('approved','denied')",params![self.attempt,self.turn,p.tool_call_id])?;
+                        db.execute("UPDATE external_protocol_approvals SET phase='closed' WHERE attempt_id=? AND turn_id=? AND protocol||'-'||substr(request_digest,length(protocol)+2)=? AND phase IN ('approved','denied')",params![self.attempt,self.turn,p.tool_call_id])?;
                         if db.prepare("SELECT 1 FROM secondary_read_approvals WHERE attempt_id=? AND phase='open'")?.exists([&self.attempt])? {return Err(Error::Fenced)}
                         db.execute("UPDATE secondary_read_approvals SET phase='closed' WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND dispatch_id=? AND phase IN ('approved','denied')",params![self.attempt,self.turn,p.tool_call_id,p.dispatch_id])?;
                         db.execute("UPDATE foreground_approvals SET phase='closed',version=version+1 WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND phase IN ('resumed','dispatched')",params![self.attempt,self.turn,p.tool_call_id])?;

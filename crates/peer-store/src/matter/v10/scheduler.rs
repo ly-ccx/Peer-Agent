@@ -217,7 +217,7 @@ impl MatterKernelV10 {
             WHERE attempt_id=(SELECT attempt_id FROM turn_attempts JOIN logical_conversations
             USING(logical_conversation_id) WHERE workspace_id=?4 AND logical_conversation_id=?5 AND
             state IN ('queued','suspended') AND created_at<=?3 AND NOT EXISTS(
-              SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=?5 AND busy.state IN ('preparing','running'))
+              SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=?5 AND (busy.state IN ('preparing','running') OR (busy.attempt_kind='foreground' AND busy.state='effect_unknown')))
             ORDER BY created_at,(SELECT seq FROM timeline_outbox WHERE deterministic_message_id=turn_attempts.input_ref),attempt_id LIMIT 1) AND state IN ('queued','suspended') AND (?6 IS NULL OR attempt_id=?6)
             RETURNING attempt_id,input_id,input_ref,lease_generation,version",
                     params![f.owner, until, f.now, f.workspace, l,expected],
@@ -344,7 +344,7 @@ impl MatterKernelV10 {
                 Input,
                 "turn_attempts",
                 "input_due",
-                "x.state IN ('queued','suspended') AND NOT EXISTS(SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=x.logical_conversation_id AND busy.state IN ('preparing','running'))",
+                "x.state IN ('queued','suspended') AND NOT EXISTS(SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=x.logical_conversation_id AND (busy.state IN ('preparing','running') OR (busy.attempt_kind='foreground' AND busy.state='effect_unknown')))",
                 "x.created_at",
                 input,
                 "x.logical_conversation_id",
@@ -490,8 +490,11 @@ impl MatterKernelV10 {
             } else {
                 format!("AND {due} IS NOT NULL")
             };
+            let effect_guard=if matches!(kind, Mail | Gate) {
+                "AND NOT EXISTS(SELECT 1 FROM turn_attempts a WHERE a.logical_conversation_id=l.logical_conversation_id AND a.attempt_kind='foreground' AND a.state='effect_unknown')"
+            }else{""};
             let sql = format!("SELECT {due},{w},{b},{key} FROM {table} x INDEXED BY {index} {join} JOIN workspace_writer s ON
-            s.workspace_id={w} WHERE {condition} {deadline} AND s.mode='active' AND (?2 IS NULL OR (s.owner=?2 AND s.lease_until>?3)) {extra} AND
+            s.workspace_id={w} WHERE {condition} {deadline} AND s.mode='active' AND (?2 IS NULL OR (s.owner=?2 AND s.lease_until>?3)) {extra} {effect_guard} AND
             json_array({w},{b}) NOT IN (SELECT value FROM json_each(?1)) ORDER BY {due} LIMIT 1");
             let skip = match kind {
                 Input => foreground.as_str(),
@@ -551,6 +554,7 @@ impl MatterKernelV10 {
                 WHERE run_id=?3 AND epoch=?4 AND seq=?5 AND matter_id=?6 AND state='pending' AND next_due_at<=?7
                 AND EXISTS(SELECT 1 FROM authorized_run_slots r JOIN matters m USING(scope,matter_id)
                   WHERE r.scope=?8 AND r.run_id=?3 AND r.epoch=?4 AND m.owner_bot_id=?9 AND m.status!='cancelled'
+                  AND NOT EXISTS(SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=m.logical_conversation_id AND busy.attempt_kind='foreground' AND busy.state='effect_unknown')
                   AND ((worker_mailbox.kind='question' AND r.state='waiting') OR (worker_mailbox.kind='settled' AND r.state='settled')))
                 AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=?6 AND b.kind IN ('question','settled') AND b.state='leased')
                 AND NOT EXISTS(SELECT 1 FROM gate_continuation c WHERE c.matter_id=?6 AND c.state='leased') RETURNING kind",params![f.owner,until,run,epoch,seq,matter,f.now,f.workspace,bot],|r|r.get(0)).optional()?.ok_or(Error::Conflict)?;

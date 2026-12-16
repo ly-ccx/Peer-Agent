@@ -81,6 +81,7 @@ impl MatterKernelV10 {
         let receipt=self.write_tx(op,"claim_gate",None,(bot,gate,until),|db|{
             let row:Option<(String,String,i64)>=db.query_row("SELECT c.matter_id,c.run_id,c.gate_version FROM gate_continuation c JOIN matters m USING(matter_id)
                 WHERE m.scope=? AND m.owner_bot_id=? AND c.gate_id=? AND c.state='pending' AND c.next_due_at<=?
+                AND NOT EXISTS(SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=m.logical_conversation_id AND busy.attempt_kind='foreground' AND busy.state='effect_unknown')
                 AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=c.matter_id AND b.kind IN ('question','settled') AND b.state='leased')
                 AND NOT EXISTS(SELECT 1 FROM gate_continuation b WHERE b.matter_id=c.matter_id AND b.state='leased')",
                 params![f.workspace,bot,gate,f.now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;

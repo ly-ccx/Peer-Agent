@@ -1453,12 +1453,12 @@ pub async fn handle_request_claim_closure(
     }
 
     let svc = host.obligation_service();
+    let Ok(parent_conv_id) = host.logical_main(&profile) else {
+        return Ok(ok_fail("obligation_unavailable"));
+    };
     if let Some(claim_id) = claim_id {
-        let Some(parent) = profile.agent_conversation_id.as_deref() else {
-            return Ok(ok_fail("obligation_unavailable"));
-        };
         let requested = match svc
-            .request_legacy_claim_closure(workspace_id, parent, claim_id)
+            .request_legacy_claim_closure(workspace_id, &parent_conv_id, claim_id)
             .await
         {
             Ok(value) => value,
@@ -1516,20 +1516,6 @@ pub async fn handle_request_claim_closure(
     if allowed.contains(&"acknowledge_unknown") {
         actions.push(json!("acknowledge_unknown"));
     }
-    let parent_conv_id = item["parentConversationId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            host.profiles()
-                .read(workspace_id)
-                .and_then(|p| p.agent_conversation_id)
-        })
-        .unwrap_or_default();
-    if parent_conv_id.is_empty() {
-        return Ok(ok_fail("obligation_unavailable"));
-    }
-
     let requested = match svc
         .request_authorization(
             workspace_id,

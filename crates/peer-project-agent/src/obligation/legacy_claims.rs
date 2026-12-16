@@ -151,7 +151,11 @@ impl ExecutionObligationService<'_> {
                 .list_workspace_plans(workspace_id)
                 .into_iter()
                 .filter(|plan| {
-                    plan["delegationOrigin"]["parentConversationId"] == parent_conversation_id
+                    self.matches_principal(
+                        workspace_id,
+                        parent_conversation_id,
+                        plan["delegationOrigin"]["parentConversationId"].as_str(),
+                    )
                 })
                 .filter_map(|plan| Some((plan["planId"].as_str()?.to_owned(), plan)))
                 .collect();
@@ -164,7 +168,11 @@ impl ExecutionObligationService<'_> {
                 let plan = if let Some(plan) = listed.get(plan_id).or_else(|| loaded.get(plan_id)) {
                     plan.clone()
                 } else if let Ok(plan) = self.supervisor.read_plan(plan_id) {
-                    if plan["delegationOrigin"]["parentConversationId"] != parent_conversation_id {
+                    if !self.matches_principal(
+                        workspace_id,
+                        parent_conversation_id,
+                        plan["delegationOrigin"]["parentConversationId"].as_str(),
+                    ) {
                         continue;
                     }
                     loaded.insert(plan_id.to_owned(), plan.clone());

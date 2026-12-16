@@ -14,6 +14,23 @@ pub struct ForegroundSubmission<'a> {
     pub now: i64,
 }
 impl MatterKernelV10 {
+    /// Only an ordinary input at the head of this registered timeline may
+    /// use the legacy delivery-only retry. Task receipts need their own action.
+    pub fn blocked_input_delivery(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+    ) -> Result<Option<(String, i64)>> {
+        Ok(self.db.query_row("SELECT t.deterministic_message_id,t.version FROM timeline_outbox t
+            JOIN logical_conversations c ON c.logical_conversation_id=t.target_logical_conversation_id
+            JOIN input_admissions i ON i.logical_conversation_id=c.logical_conversation_id AND i.input_ref=t.deterministic_message_id
+            WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND t.state='dead_letter'
+            AND t.entity_kind='input' AND t.purpose='input' AND t.payload_json->>'matterId' IS NULL
+            AND t.seq=(SELECT seq FROM timeline_outbox WHERE target_logical_conversation_id=?3 AND state!='acked' ORDER BY seq LIMIT 1)",
+            params![w,bot,l],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+    }
+
     pub fn foreground_answer(
         &self,
         workspace: &str,
@@ -280,5 +297,51 @@ impl MatterKernelV10 {
             WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.attempt_kind='foreground'
             AND a.state IN ('queued','preparing','running','parked','suspended') AND t.entity_kind='input' AND (t.payload_json->>'matterId') IS ?",
             params![w,bot,l,matter],|r|r.get(0))?)
+    }
+}
+
+impl MatterKernelV10 {
+    /// A transient configuration lock precedes dispatch. Keep the immutable
+    /// admission in its original queue position and anchor a single notice.
+    pub fn configuration_hold(
+        &mut self,
+        f: Fence,
+        bot: &str,
+        l: &str,
+        attempt: &str,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        f.check(&tx)?;
+        let anchor:String=tx.query_row("SELECT a.input_ref FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
+            JOIN input_admissions i USING(logical_conversation_id,input_id)
+            WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.attempt_id=? AND a.state IN ('queued','suspended') AND a.attempt_kind='foreground' AND i.binding_json->>'$.binding.kind'='peer'",
+            params![f.workspace,bot,l,attempt],|r|r.get(0))?;
+        let id = deterministic_message_id(
+            f.workspace,
+            bot,
+            l,
+            "attempt",
+            attempt,
+            "configuration_hold",
+        );
+        if !tx
+            .prepare("SELECT 1 FROM timeline_outbox WHERE deterministic_message_id=?")?
+            .exists([&id])?
+        {
+            let at = crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?;
+            v10_timeline::enqueue(
+                &tx,
+                f,
+                l,
+                "attempt",
+                attempt,
+                "configuration_hold",
+                &json!({"createdAt":at,"replyTo":[anchor]}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }

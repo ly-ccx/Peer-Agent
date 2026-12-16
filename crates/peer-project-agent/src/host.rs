@@ -970,13 +970,25 @@ impl NativeProjectHost {
             let changed = fg.head.next_seq > fg.head.first_seq;
             let head = if changed {
                 let key = format!("reset:{}:{}", fg.logical, fg.head.revision);
-                fg.rotate(self, workspace, &key, &key, None).map_err(|e| {
+                let head = fg.rotate(self, workspace, &key, &key, None).map_err(|e| {
                     if e.code == "HANDOFF_SOURCE_CHANGED" {
                         ProjectError::code("BOT_TURN_IN_FLIGHT")
                     } else {
                         e
                     }
-                })?
+                })?;
+                // Ordinary resets can run before the host loop starts.
+                let fence = fg.fence(self, workspace)?;
+                while let Some(id) = fg
+                    .kernel
+                    .commit_next_timeline_item(fence, conversation)
+                    .map_err(foreground::error)?
+                {
+                    if Some(&id) == head.boundary_id.as_ref() {
+                        break;
+                    }
+                }
+                head
             } else {
                 fg.head
             };
@@ -4270,16 +4282,38 @@ impl NativeProjectHost {
         workspace_id: &str,
         thread: &ConversationThreadTarget,
     ) -> Result<(), ProjectError> {
-        let parent = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .and_then(|profile| profile.agent_conversation_id)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        let target = thread.conversation(&parent);
         if !thread.is_main() {
             return Err(ProjectError::code("UPGRADE_REQUIRED"));
         }
+        let profile = self
+            .profiles
+            .read(workspace_id)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        let mut fg = foreground::Foreground::open(self, &profile)?;
+        if let Some((id, version)) = fg
+            .kernel
+            .blocked_input_delivery(workspace_id, &fg.bot, &fg.logical)
+            .map_err(foreground::error)?
+        {
+            if !self.holds_lease(workspace_id) {
+                return Err(ProjectError::code("LEASE_REQUIRED"));
+            }
+            let fence = fg.fence(self, workspace_id)?;
+            fg.kernel
+                .verify_all_segments(fence, &fg.logical)
+                .map_err(|_| ProjectError::code("BACKGROUND_HISTORY_CORRUPT"))?;
+            let key = format!("retry-input-delivery:{id}:{version}");
+            fg.kernel
+                .replay_dead_letter(
+                    peer_store::matter::v10::Operation { fence, key: &key },
+                    &id,
+                    version,
+                )
+                .map_err(foreground::error)?;
+        }
+        let parent = fg.logical;
+        let target = parent.as_str();
         // Retry schedules work through the existing lease gate. It cannot take over.
         let key = Self::thread_hold_key(workspace_id, &parent, target);
         self.clear_failure_hold(&key);

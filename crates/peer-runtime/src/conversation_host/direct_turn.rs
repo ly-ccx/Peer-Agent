@@ -82,6 +82,7 @@ impl DirectProjectionGuard {
 /// Keep this executor across tool calls in the same project turn. Finish it
 /// when the runner leaves the turn so background handles can drain and settle.
 pub struct DirectTurnToolExecutor<'a> {
+    pub(crate) logical: bool,
     host: Host<'a>,
 }
 
@@ -430,6 +431,7 @@ impl NativeConversationRuntime {
         publication.advance_execution(&mut expected)?;
         let owned = attempt.cancellation();
         Ok(DirectTurnToolExecutor {
+            logical: self.foreground.is_some(),
             host: Host {
                 home: self.home.clone(),
                 store,

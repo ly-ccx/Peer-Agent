@@ -171,13 +171,13 @@ impl LogicalTurn {
             })
             .map_err(|_| "runtime_attempt_effect_unknown")
     }
-    pub(super) fn acp_permission(
+    pub(super) fn external_permission(
         &self,
         row: &Value,
         decision: Option<bool>,
     ) -> Result<(), ProjectError> {
         self.kernel()?
-            .acp_permission(self.token(), row, decision, || self.account().is_ok())
+            .external_permission(self.token(), row, decision, || self.account().is_ok())
             .map_err(|_| denied())
     }
     pub(super) fn secondary_read(

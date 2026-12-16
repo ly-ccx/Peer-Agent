@@ -345,11 +345,7 @@ async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input(
 
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    std::fs::write(
-        home.path().join("llm-providers.json"),
-        json!({"version": 2, "channels": [], "models": []}).to_string(),
-    )
-    .unwrap();
+    catalog(home.path(), "loopback");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
@@ -371,7 +367,7 @@ async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input(
                     Duration::from_secs(3),
                 )
                 .unwrap(),
-                provider_id: "loopback".into(),
+                provider_id: "mock-provider".into(),
                 effort: "default".into(),
             })
         })
@@ -383,11 +379,13 @@ async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input(
         .bind_workspace(project.path(), Some("Hold"))
         .unwrap();
     let workspace = &project.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    let conversation = runtime.host.logical_main(&profile).unwrap();
+    register_scoped(runtime, workspace);
     let lock = peer_store::ModelConfigStore::new(home.path())
         .begin(Duration::ZERO, None)
         .unwrap();
     submit(runtime, workspace, "input-under-lock");
+    schedule(&engine, &[workspace]);
 
     // Run ten real heartbeat passes. Only advance the wall clock across
     // backoff deadlines, with the original lock held by this live PID.
@@ -405,12 +403,12 @@ async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input(
     let read_history = || {
         runtime
             .host
-            .conversations()
-            .read_committed(&conversation, None, 1024 * 1024)
+            .directory()
+            .read_interactions(workspace, 100, None)
             .unwrap()
-            .history
             .messages
     };
+    assert_eq!(attempt(home.path(), "input-under-lock").0, "queued");
     let blocked = read_history();
     assert_eq!(
         blocked
@@ -468,15 +466,24 @@ async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input(
     runtime.heartbeat_and_check_takeovers().await;
     wait_for_pump_exit(runtime, workspace).await;
     let listener = timeout(DEADLINE, serve).await.unwrap().unwrap();
+    wait_terminal(home.path(), "input-under-lock").await;
     assert!(!runtime.host.inputs().has_pending(workspace));
-    assert_eq!(
-        runtime
-            .host
-            .find_reply_for_input(workspace, "input-under-lock")
-            .unwrap()
-            .unwrap()["content"],
-        "Recovered"
-    );
+    // The attempt can close before the timeline writer acknowledges its reply.
+    let reply = timeout(DEADLINE, async {
+        loop {
+            if let Some(reply) = runtime
+                .host
+                .find_reply_for_input(workspace, "input-under-lock")
+                .unwrap()
+            {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("recovered input must receive its committed reply");
+    assert_eq!(reply["content"], "Recovered");
     runtime.heartbeat_and_check_takeovers().await;
     wait_for_pump_exit(runtime, workspace).await;
     assert!(
@@ -485,7 +492,7 @@ async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input(
             .is_err()
     );
     assert_eq!(
-        read_history()
+        super::logical_fixture::private_records(home.path(), &conversation)
             .iter()
             .filter(|row| row["kind"] == "agent_turn")
             .count(),

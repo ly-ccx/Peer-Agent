@@ -34,9 +34,19 @@ fn ts_rust_parity_interactive_results_cross_read_write_and_cleanup() {
     let conv_id = logical.as_str();
     // Keep the original TS payload, content digest and receipts. Only its
     // owner coordinates are rebound to this isolated live registration.
+    let operation = |w: &str, l: &str| {
+        peer_protocol::interactive_result::interactive_json_digest(
+            &json!([{"workspaceId":w,"conversationId":l},"conv-worker-ts","call-ts-pub-1"]),
+        )
+        .unwrap()
+    };
     let scoped = |raw: &str| {
         raw.replace("ws-parity-1", ws_id)
             .replace("conv-parity-1", conv_id)
+            .replace(
+                &operation("ws-parity-1", "conv-parity-1"),
+                &operation(ws_id, conv_id),
+            )
     };
 
     let store = InteractiveResultStore::new(data_home);

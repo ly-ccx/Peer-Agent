@@ -1342,8 +1342,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
         .bind_workspace(&ws_dir, Some("SessionBot"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.take().unwrap();
-    profile.agent_conversation_id = Some(conv_id.clone());
+    let conv_id = seed_host.logical_main(&profile).unwrap();
     profile.acceptance_policy = Some("confirm".to_owned());
     BotProfileStore::new(&home).save(profile).unwrap();
 
@@ -1362,33 +1361,17 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
         )
         .unwrap();
 
-    // Consume an anchor input for spawning test sessions
-    seed_host
-        .submit_user_input(&ws_id, "seed-inp-1", "Run tasks", None)
-        .unwrap();
-    seed_host
-        .inputs()
-        .consume(&ws_id, &conv_id, seed_host.conversations(), true)
-        .unwrap();
-
-    // Append question card message q-1 for handoff / question closure verification
-    seed_host
-        .conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "q-1",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "Pick an option?",
-                "question": { "prompt": "Pick an option?", "options": ["A", "B"] },
-                "createdAt": "2026-11-22T01:00:00.000Z",
-            }),
-            "2026-11-22T01:00:00.000Z",
-            None,
-        )
-        .unwrap();
-
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
+    let question = logical_fixture::seed_reply(
+        &seed_host,
+        &ws_id,
+        "seed-inp-1",
+        "Run tasks",
+        json!({
+            "role":"assistant","kind":"agent_reply","content":"Pick an option?",
+            "question":{"prompt":"Pick an option?","options":["A","B"]}
+        }),
+    );
     seed_host.ensure_lease(&ws_id).unwrap();
     // Session 1: manual completion review -> confirm -> worker finishes -> result acceptance
     let s1 = seed_host
@@ -1398,7 +1381,11 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("seed-inp-1").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home,
+                    &conv_id,
+                    "seed-inp-1",
+                )],
                 input_id: "seed-inp-1".into(),
                 surface: "desktop".into(),
                 title: "Manual Review Session".into(),
@@ -1467,7 +1454,11 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("seed-inp-1").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home,
+                    &conv_id,
+                    "seed-inp-1",
+                )],
                 input_id: "seed-inp-1".into(),
                 surface: "desktop".into(),
                 title: "Cancel Resume Session".into(),
@@ -1559,7 +1550,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 "workspaceId": ws_id,
                 "inputId": "ans-q1-1",
                 "text": "A",
-                "answerTo": "card:question:reply:q-1",
+                "answerTo": format!("card:question:reply:{question}"),
             }),
         )
         .await;
@@ -1571,7 +1562,7 @@ async fn cancel_resume_confirm_result_and_handoff_answer() {
                 "workspaceId": ws_id,
                 "inputId": "ans-q1-2",
                 "text": "B",
-                "answerTo": "card:question:reply:q-1",
+                "answerTo": format!("card:question:reply:{question}"),
             }),
         )
         .await;
@@ -2310,7 +2301,7 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .unwrap();
     let (entry, prof) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = prof.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&prof).unwrap();
     let policies = PolicyStore::new(&home);
     let at = "2026-11-20T10:00:00.000Z";
     policies
@@ -2318,12 +2309,14 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         .unwrap();
     policies.read_or_register(&ws_id, at).unwrap();
     host.ensure_lease(&ws_id).unwrap();
-    host.submit_user_input(&ws_id, "in-o1", "Run write task", None)
-        .unwrap();
-    host.inputs()
-        .consume(&ws_id, &conv_id, host.conversations(), true)
-        .unwrap();
-
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
+    logical_fixture::seed_reply(
+        &host,
+        &ws_id,
+        "in-o1",
+        "Run write task",
+        json!({"role":"assistant","kind":"agent_reply","content":"Acknowledged"}),
+    );
     let spawned = host
         .supervisor()
         .spawn_session(
@@ -2331,7 +2324,9 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("in-o1").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home, &conv_id, "in-o1",
+                )],
                 input_id: "in-o1".into(),
                 surface: "desktop".into(),
                 title: "Obligation Test".into(),
@@ -2445,8 +2440,53 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
             Box::pin(async { LocalPermissionDecision::Approve })
         }
     }
-    let runtime =
-        NativeConversationRuntime::new(&home, ConversationAccess::for_bot(&home, &ws_id).unwrap());
+    let runtime = |host: &NativeProjectHost, turn_id: &str| {
+        use peer_store::matter::v10::{Fence, ForegroundExecution, ForegroundSession};
+        logical_fixture::claim(host, &ws_id, turn_id, "Write file", turn_id, |mut k, c| {
+            let session = ForegroundSession::new(&home, c).unwrap();
+            let runtime = NativeConversationRuntime::new(
+                &home,
+                ConversationAccess::for_bot(&home, &ws_id).unwrap(),
+            )
+            .with_foreground_session(Some(session.clone()));
+            let (workspace, owner, bot, l, attempt, turn) = (
+                ws_id.clone(),
+                host.host_id().to_owned(),
+                c.bot.to_owned(),
+                c.logical.to_owned(),
+                c.attempt.to_owned(),
+                c.turn.to_owned(),
+            );
+            let (writer, generation, lease_generation) =
+                (c.fence.generation, c.generation, c.lease_generation);
+            (runtime, move || {
+                let fence = Fence {
+                    workspace: &workspace,
+                    owner: &owner,
+                    generation: writer,
+                    now: chrono::Utc::now().timestamp_millis(),
+                };
+                let c = ForegroundExecution {
+                    fence,
+                    bot: &bot,
+                    logical: &l,
+                    attempt: &attempt,
+                    turn: &turn,
+                    generation,
+                    lease_generation,
+                };
+                k.seal_foreground_reply(c,&json!({"role":"assistant","kind":"agent_reply","content":"Operation reviewed"})).unwrap();
+                k.finish_native_reply(
+                    c,
+                    &session,
+                    &json!({"id":turn,"turnId":turn,"kind":"agent_turn"}),
+                    &[],
+                )
+                .unwrap();
+                while k.commit_next_timeline_item(fence, &l).unwrap().is_some() {}
+            })
+        })
+    };
     let allowlist = ["local.file.write".to_owned()];
     let cancel = CancellationToken::new();
     let options = |turn_id| DirectTurnOptions {
@@ -2464,7 +2504,8 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
         native_chat: None,
     };
     let mut actor = ApproveWrite;
-    let mut turn = runtime
+    let (native, mut finish) = runtime(&host, "blocked-write");
+    let mut turn = native
         .begin_direct_turn(options("blocked-write"), &mut actor, None, &cancel)
         .await
         .unwrap();
@@ -2479,6 +2520,7 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
     );
     assert!(!ws_dir.join("verified-write.txt").exists());
     turn.finish().await.unwrap();
+    finish();
 
     host.release_all_leases();
     drop(host);
@@ -2542,13 +2584,17 @@ async fn request_claim_closure_and_decide_obligation_emit_grants() {
     );
 
     client.shutdown(handle).await;
-    let mut turn = runtime
+    let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
+        .unwrap();
+    let (native, mut finish) = runtime(&host, "recovered-write");
+    let mut turn = native
         .begin_direct_turn(options("recovered-write"), &mut actor, None, &cancel)
         .await
         .unwrap();
     let wrote = turn.execute(write()).await.unwrap();
     assert_eq!(wrote.result["status"], "success", "{:?}", wrote.result);
     turn.finish().await.unwrap();
+    finish();
     assert_eq!(
         fs::read_to_string(ws_dir.join("verified-write.txt")).unwrap(),
         "recovered"
@@ -2572,7 +2618,7 @@ async fn legacy_claim_closure_survives_missing_session_index() {
         .bind_workspace(&ws_dir, Some("Legacy Index Bot"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = prof.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&prof).unwrap();
     let policies = PolicyStore::new(&home);
     let at = "2026-11-20T10:00:00.000Z";
     policies
@@ -2580,12 +2626,14 @@ async fn legacy_claim_closure_survives_missing_session_index() {
         .unwrap();
     policies.read_or_register(&ws_id, at).unwrap();
     host.ensure_lease(&ws_id).unwrap();
-    host.submit_user_input(&ws_id, "in-index", "Recover missing index", None)
-        .unwrap();
-    host.inputs()
-        .consume(&ws_id, &conv_id, host.conversations(), true)
-        .unwrap();
-
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
+    logical_fixture::seed_reply(
+        &host,
+        &ws_id,
+        "in-index",
+        "Recover missing index",
+        json!({"role":"assistant","kind":"agent_reply","content":"Acknowledged"}),
+    );
     let spawned = host
         .supervisor()
         .spawn_session(
@@ -2593,7 +2641,9 @@ async fn legacy_claim_closure_survives_missing_session_index() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("in-index").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home, &conv_id, "in-index",
+                )],
                 input_id: "in-index".into(),
                 surface: "desktop".into(),
                 title: "Missing Index Closure".into(),
@@ -2737,8 +2787,13 @@ async fn takeover_host_and_external_yield_handoff() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(lease_path(&home, &ws_id).exists());
-
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lease_path(&home, &ws_id).exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("enabled host must acquire the new Bot");
     // 1. Self already host
     let already = client
         .call("project.bot.takeoverHost", json!({ "workspaceId": ws_id }))
@@ -3134,13 +3189,23 @@ async fn bot_get_reports_path_exists_and_rebind_folder_preserves_bot_and_clears_
         vec![ws_a.to_str().unwrap().to_owned()]
     );
 
-    let conv_meta = peer_store::ConversationStore::new(&home)
-        .read_metadata(&conv_a_id)
+    assert!(
+        !home
+            .join("conversations")
+            .join(format!("{conv_a_id}.jsonl"))
+            .exists()
+    );
+    let registration = BotProfileStore::new(&home)
+        .read(&ws_a_id)
         .unwrap()
-        .metadata
+        .registration_id
         .unwrap();
-    assert_eq!(conv_meta["workspacePath"], ws_next.to_str().unwrap());
-
+    let logical = peer_store::matter::v10::MatterKernelV10::open_live(&home)
+        .unwrap()
+        .logical_for_bot(&ws_a_id, &registration)
+        .unwrap()
+        .unwrap();
+    assert_ne!(logical, conv_a_id);
     let got_after = client
         .call("project.bot.get", json!({ "workspaceId": ws_a_id }))
         .await;
@@ -3398,12 +3463,6 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
         );
     });
     let (mut client, handle) = spawn_live_server(&home, Some(make_test_loader(endpoint))).await;
-    client
-        .call(
-            "project.bot.hostConfigure",
-            json!({"enabled": true, "heartbeatIntervalMs": 5000}),
-        )
-        .await;
     let created = client
         .call(
             "project.bot.create",
@@ -3413,7 +3472,7 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
         )
         .await;
     let ws = created["profile"]["workspaceId"].as_str().unwrap();
-    let parent = created["profile"]["agentConversationId"].as_str().unwrap();
+    let parent = anchor_main(&home, ws);
     policies.read_or_register(ws, &at).unwrap();
     let plan_id = "plan-explicit-verify";
     let sid = "explicit-verify";
@@ -3424,11 +3483,16 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
     let revision = "2026-11-26T00:00:00.000Z";
     // Start with the Worker report already delivered and awaiting acceptance.
     // Maintenance must not send a competing model request for this revision.
-    fixture.conversations().append_message_idempotent(parent, &json!({
-        "id": "reply-explicit-verify-fixture", "role": "assistant", "kind": "agent_reply",
-        "content": "Durable worker report", "createdAt": revision, "sources": [sid],
-        "meta": {"sessionStates": [{"sessionId": sid, "status": "result_ready", "sourceRevision": revision}]}
-    }), revision, None).unwrap();
+    logical_fixture::seed_reply(
+        &fixture,
+        ws,
+        "explicit-verify",
+        "Review this report",
+        json!({
+            "role":"assistant","kind":"agent_reply","content":"Durable worker report","sources":[sid],
+            "meta":{"sessionStates":[{"sessionId":sid,"status":"result_ready","sourceRevision":revision}]}
+        }),
+    );
     fixture.supervisor().save_plan_json(&json!({
         "planId": plan_id, "conversationId": sid, "title": "Explicit verify fixture",
         "targetWorkspacePath": workspace, "status": "completed",
@@ -3440,6 +3504,13 @@ async fn explicit_reverification_withdrawal_cancels_the_live_request_and_notifie
         }
     })).unwrap();
 
+    fixture.release_all_leases();
+    client
+        .call(
+            "project.bot.hostConfigure",
+            json!({"enabled": true, "heartbeatIntervalMs": 5000}),
+        )
+        .await;
     let verify_id = client.next_id;
     client.next_id += 1;
     client
@@ -4497,26 +4568,23 @@ async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() 
         )
         .await;
     let ws = created["profile"]["workspaceId"].as_str().unwrap();
-    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
-    let body = home
+    let bot = BotProfileStore::new(home.path())
+        .read(ws)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let conversation = k.logical_for_bot(ws, &bot).unwrap().unwrap();
+    let dir = home
         .path()
-        .join("conversations")
-        .join(format!("{conversation}.jsonl"));
+        .join("project-runtime")
+        .join(sha256_hex(conversation.as_bytes()));
+    fs::create_dir_all(&dir).unwrap();
+    let body = dir.join("0.jsonl");
     let original = fs::read(&body).unwrap_or_default();
     fs::write(&body, b"corrupt /private/hidden-provider-token\n").unwrap();
     let submitted = client.call("project.bot.submitInput", json!({"workspaceId":ws,"inputId":"write-blocked","text":"private message body","surface":"desktop"})).await;
     assert_eq!(submitted["ok"], true);
-    let card = json!({"id":"card-injected","role":"assistant","kind":"system_card","card":"agent_unavailable","createdAt":peer_project_agent::now_iso()});
-    assert!(
-        peer_store::ConversationStore::new(home.path())
-            .append_message_idempotent(
-                conversation,
-                &card,
-                card["createdAt"].as_str().unwrap(),
-                None
-            )
-            .is_err()
-    );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let status = client
@@ -4545,6 +4613,21 @@ async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() 
             })
             .is_some()
     );
+    let blocked = k
+        .blocked_input_delivery(ws, &bot, &conversation)
+        .unwrap()
+        .unwrap();
+    let refused = client
+        .call(
+            "project.bot.retry",
+            json!({"workspaceId":ws,"delivery":true}),
+        )
+        .await;
+    assert_eq!(refused["code"], "BACKGROUND_HISTORY_CORRUPT", "{refused}");
+    assert_eq!(
+        k.blocked_input_delivery(ws, &bot, &conversation).unwrap(),
+        Some(blocked)
+    );
     fs::write(&body, original).unwrap();
     let response = client
         .call(
@@ -4553,6 +4636,21 @@ async fn canonical_and_error_card_write_failure_remain_visible_in_diagnostics() 
         )
         .await;
     assert_eq!(response["ok"], true);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fs::read_to_string(&body).unwrap().contains("write-blocked") {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&body)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("write-blocked"))
+            .count(),
+        1
+    );
     client.shutdown(handle).await;
 }
 
@@ -5286,7 +5384,7 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
     let busy = contender
         .call("project.bot.newConversation", scope.clone())
         .await;
-    assert_eq!(busy, json!({"ok":false,"code":"BOT_TURN_IN_FLIGHT"}));
+    assert_eq!(busy, json!({"ok":false,"code":"LEASE_REQUIRED"}));
 
     release_first.notify_one();
     let approval = direct_approval_card(&mut client, workspace, conversation).await;
@@ -5301,17 +5399,42 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
     expect_thread_reply(&mut client, scope.clone(), "Original turn completed.").await;
     client.shutdown(handle).await;
 
-    let store = peer_store::ConversationStore::new(home.path());
-    let at = peer_project_agent::now_iso();
-    store.append_message_idempotent(conversation, &json!({
-        "id":"old-compaction","role":"assistant","content":"OLD_COMPACTION_SUMMARY_146","createdAt":at,
-        "_compaction":{"summary":"OLD_COMPACTION_SUMMARY_146"}
-    }), &at, None).unwrap();
-    let body = home
-        .path()
-        .join("conversations")
-        .join(format!("{conversation}.jsonl"));
-    let old_bytes = fs::read(&body).unwrap();
+    let fixture =
+        NativeProjectHost::new_for_surface(home.path(), HostSurface::Desktop, "0.1.0-test", None)
+            .unwrap();
+    let l = fixture
+        .logical_main(&fixture.profiles().read(workspace).unwrap())
+        .unwrap();
+    let turn = uuid::Uuid::new_v4().to_string();
+    logical_fixture::claim(
+        &fixture,
+        workspace,
+        "old-compact",
+        "Previous input",
+        &turn,
+        |mut k, c| {
+            k.record_foreground_execution(c,&json!({"id":"old-compaction","turnId":turn,"kind":"context_compaction","_compaction":{"summary":"OLD_COMPACTION_SUMMARY_146"}}),&[]).unwrap();
+            k.seal_foreground_reply(
+                c,
+                &json!({"role":"assistant","kind":"agent_reply","content":"Confirmed"}),
+            )
+            .unwrap();
+            k.finish_foreground_reply(
+                c,
+                &json!({"id":turn,"turnId":turn,"kind":"agent_turn"}),
+                &[],
+            )
+            .unwrap();
+            while k.commit_next_timeline_item(c.fence, &l).unwrap().is_some() {}
+        },
+    );
+    fixture.release_all_leases();
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let digest = || {
+        db.query_row("SELECT payload_digest FROM timeline_outbox t JOIN input_admissions i ON t.deterministic_message_id=i.input_ref WHERE i.input_id='old-segment'",[],|r|r.get::<_,String>(0)).unwrap()
+    };
+    let original = digest();
     let created = contender
         .call("project.bot.newConversation", scope.clone())
         .await;
@@ -5324,7 +5447,14 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
     assert_eq!(again["created"], false);
     assert_eq!(again["boundaryId"], created["boundaryId"]);
     assert_eq!(again["revision"], created["revision"]);
-    assert!(fs::read(&body).unwrap().starts_with(&old_bytes));
+    assert_eq!(digest(), original);
+    assert!(
+        !home
+            .path()
+            .join("conversations")
+            .join(format!("{l}.jsonl"))
+            .exists()
+    );
     contender.shutdown(contender_handle).await;
 
     let (mut client, handle) =
@@ -5346,13 +5476,11 @@ async fn global_bot_new_conversation_fences_live_approval_and_survives_restart()
             .count(),
         1
     );
-    let transcript = peer_store::TranscriptReader::new(home.path())
-        .read_page(conversation, None, Default::default(), None)
-        .unwrap();
-    assert!(transcript.rows.iter().any(|row| {
-        matches!(row, peer_protocol::TranscriptRow::Message { raw, .. } if raw["id"] == created["boundaryId"])
-    }));
-
+    assert!(
+        messages
+            .iter()
+            .any(|row| row["id"] == created["boundaryId"])
+    );
     client
         .call("project.bot.hostConfigure", json!({"enabled": true}))
         .await;
@@ -5530,7 +5658,7 @@ async fn acp_fixture(case: &str) {
                 .await;
             assert_eq!(busy, json!({"releasedCount":0,"skippedBusyCount":1}));
             if mode == "deny" {
-                probe_acp(
+                external_approval::probe(
                     &db,
                     &home,
                     ws,
@@ -5800,7 +5928,9 @@ async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
                 workspace_id: ws_id.clone(),
                 workspace_path: ws_dir.clone(),
                 parent_conversation_id: conv_id.clone(),
-                anchor_message_ids: vec![input_message_id("in-o1").unwrap()],
+                anchor_message_ids: vec![logical_fixture::admitted_anchor(
+                    &home, &conv_id, "in-o1",
+                )],
                 input_id: "in-o1".into(),
                 surface: "desktop".into(),
                 title: "Obligation Test".into(),
@@ -5863,7 +5993,7 @@ mod handoff_card;
 #[allow(dead_code)]
 mod logical_fixture;
 
-fn anchor(home: &Path, w: &str, input: &str) -> String {
+fn anchor_main(home: &Path, w: &str) -> String {
     let profile = peer_project_agent::BotProfileStore::new(home)
         .read(w)
         .unwrap();
@@ -5872,73 +6002,14 @@ fn anchor(home: &Path, w: &str, input: &str) -> String {
         .logical_for_bot(w, &profile.registration_id.unwrap())
         .unwrap()
         .unwrap();
+    logical
+}
+#[cfg(unix)]
+fn anchor(home: &Path, w: &str, input: &str) -> String {
+    let logical = anchor_main(home, w);
     logical_fixture::admitted_anchor(home, &logical, input)
 }
 
 #[cfg(unix)]
-fn probe_acp(source: &rusqlite::Connection, root: &Path, w: &str, l: &str, id: &str) {
-    use peer_store::matter::{
-        MATTER_DATABASE,
-        v10::{Fence, ForegroundExecution, MatterKernelV10},
-    };
-    for case in [
-        "surrender",
-        "takeover",
-        "scope",
-        "wrong_id",
-        "replay",
-        "revoked",
-    ] {
-        let home = TempDir::new().unwrap();
-        let path = home.path().join(MATTER_DATABASE);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        source
-            .execute("VACUUM INTO ?", [path.to_str().unwrap()])
-            .unwrap();
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let (bot,attempt,generation,lease,turn,owner,writer,until):(String,String,i64,i64,String,String,i64,i64)=db.query_row("SELECT p.bot_id,p.attempt_id,p.generation,p.lease_epoch,p.turn_id,p.host_owner,p.writer_generation,w.lease_until FROM external_protocol_approvals p JOIN workspace_writer w USING(workspace_id) WHERE p.phase='open' AND p.approval_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).unwrap();
-        let mut row = peer_store::ApprovalStore::new(root)
-            .list_project_turn(w, l, &turn)
-            .unwrap()
-            .into_iter()
-            .find(|a| a["approvalId"] == id)
-            .unwrap();
-        let fence = Fence {
-            workspace: w,
-            owner: &owner,
-            generation: writer,
-            now: chrono::Utc::now().timestamp_millis(),
-        };
-        let c = ForegroundExecution {
-            fence,
-            bot: &bot,
-            logical: l,
-            generation,
-            attempt: &attempt,
-            turn: &turn,
-            lease_generation: lease,
-        };
-        let mut k = MatterKernelV10::open_live(home.path()).unwrap();
-        assert!(k.approval_live(w, l, &turn, id, fence.now).unwrap());
-        assert!(!k.foreground_lent(l).unwrap());
-        assert!(k.erase_workspace(fence, false).is_err());
-        match case {
-            "surrender" => k.yield_approvals(fence).unwrap(),
-            "takeover" => {
-                k.acquire_or_renew_workspace_lease(w, "other", Some(writer), until + 1, 1000)
-                    .unwrap();
-            }
-            "scope" => row["approvalScope"] = json!({"path":"elsewhere"}),
-            "wrong_id" => row["approvalId"] = json!("forged"),
-            "replay" => k.acp_permission(c, &row, Some(false), || true).unwrap(),
-            _ => {}
-        }
-        assert!(
-            k.acp_permission(c, &row, Some(true), || case != "revoked")
-                .is_err(),
-            "{case}"
-        );
-        assert!(!k.approval_live(w, l, &turn, id, fence.now).unwrap());
-        assert!(db.prepare("SELECT 1 FROM external_protocol_approvals p JOIN turn_attempts a USING(attempt_id) WHERE p.phase='unknown' AND a.state='effect_unknown' AND a.retryable=0 AND p.approval_id=?").unwrap().exists([id]).unwrap(),"{case}");
-    }
-}
+#[path = "support/external_approval.rs"]
+mod external_approval;

@@ -120,10 +120,15 @@ impl CodexApprovalBridge {
             harness.resolve_direct_ticket(ticket, false).await?;
             return Ok(None);
         }
+        let call_id = if host.logical {
+            harness.approval_identity(ticket, &item)?
+        } else {
+            id.clone()
+        };
         let (mut admission, outcome) = self.stage(item.clone())?;
         let projection = host.projection_guard().map_err(|err| err.0)?;
         let effect = host.execute_with_id(
-            id.clone(),
+            call_id,
             ModelToolCall {
                 name: alias.into(),
                 arguments: item,

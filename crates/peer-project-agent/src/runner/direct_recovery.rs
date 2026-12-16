@@ -42,11 +42,11 @@ pub(super) enum InterruptedTurn {
 }
 
 /// External tools must keep the slot while the protocol request is in flight.
-pub(super) struct AcpPermissionPort {
+pub(super) struct ExternalPermissionPort {
     pub logical: super::logical::LogicalTurn,
     pub port: Box<dyn PermissionInput>,
 }
-impl PermissionInput for AcpPermissionPort {
+impl PermissionInput for ExternalPermissionPort {
     fn decide<'a>(
         &'a mut self,
         prompt: Value,
@@ -55,7 +55,7 @@ impl PermissionInput for AcpPermissionPort {
         Box::pin(async move {
             use LocalPermissionDecision::*;
             let row = prompt["approval"].clone();
-            if cancel.is_cancelled() || self.logical.acp_permission(&row, None).is_err() {
+            if cancel.is_cancelled() || self.logical.external_permission(&row, None).is_err() {
                 return Cancel;
             }
             let decision = self.port.decide(prompt, cancel).await;
@@ -64,7 +64,12 @@ impl PermissionInput for AcpPermissionPort {
                 Deny => false,
                 _ => return Cancel,
             };
-            if cancel.is_cancelled() || self.logical.acp_permission(&row, Some(allowed)).is_err() {
+            if cancel.is_cancelled()
+                || self
+                    .logical
+                    .external_permission(&row, Some(allowed))
+                    .is_err()
+            {
                 return Cancel;
             }
             decision

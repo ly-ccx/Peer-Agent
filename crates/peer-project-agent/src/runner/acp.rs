@@ -301,7 +301,7 @@ impl ProjectAgentRunner {
                 let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
                     .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>, |factory| factory(opts.workspace_id));
                 if let Some(t)=logical.as_ref().filter(|t|!t.input_ref.is_empty()){
-                    port=Box::new(direct_recovery::AcpPermissionPort{logical:t.clone(),port});
+                    port=Box::new(direct_recovery::ExternalPermissionPort{logical:t.clone(),port});
                 }
                 let mut direct = None;
                 let mut seen = std::collections::HashSet::new();

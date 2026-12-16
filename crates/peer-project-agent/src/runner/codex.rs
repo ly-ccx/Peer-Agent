@@ -765,6 +765,9 @@ impl ProjectAgentRunner {
             let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
                 .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>,
                     |factory| factory(opts.workspace_id));
+            if let Some(t)=logical.as_ref().filter(|t|!t.input_ref.is_empty()){
+                port=Box::new(direct_recovery::ExternalPermissionPort{logical:t.clone(),port});
+            }
             let mut direct = None;
             let run = async {
                 let opened = tokio::select! {
@@ -1073,6 +1076,7 @@ impl ProjectAgentRunner {
                 facts
             })
             .filter(|facts| facts.as_object().is_some_and(|fields| !fields.is_empty()));
+        let mut private_diagnostic = None;
         let (phase, end, hold) = match result {
             Ok(()) => {
                 let mut meta = json!({
@@ -1145,6 +1149,9 @@ impl ProjectAgentRunner {
                 if let Some(facts) = &diagnostic {
                     meta["diagnostic"] = facts.clone();
                 }
+                if super::logical::current(opts.conversation_id).is_some() {
+                    private_diagnostic = Some(message.clone());
+                }
                 super::logical::record(
                     &store,
                     opts.conversation_id,
@@ -1184,6 +1191,9 @@ impl ProjectAgentRunner {
             "runtimeResumeDiagnostic": content.resume_diagnostic,
             "runtimeContextUsage": content.context_usage,
         });
+        if let Some(detail) = private_diagnostic {
+            turn_meta["externalFailureDetail"] = json!(detail);
+        }
         if let Some(facts) = diagnostic {
             turn_meta["diagnostic"] = facts;
         }

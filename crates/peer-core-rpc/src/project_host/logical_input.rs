@@ -294,6 +294,31 @@ pub(super) fn claim(
         rt.host.preempt_candidate_review(&item.workspace_id, &m);
         return Err(Error::Conflict);
     }
+    if let Some((id, admission)) =
+        k.queued_foreground(&item.workspace_id, &item.bot_id, &item.key)?
+        && id == head
+        && admission.binding.kind == RuntimeKind::Peer
+    {
+        if matches!(
+            peer_store::ModelConfigStore::new(&rt.data_home)
+                .begin(Duration::ZERO, None)
+                .and_then(|lock| lock.finish()),
+            Err(peer_store::StoreError::LockBusy)
+        ) {
+            k.configuration_hold(f, &item.bot_id, &item.key, &head)?;
+            rt.block_delivery(
+                &item.workspace_id,
+                InputDeliveryStage::Model,
+                "config_lock_busy",
+            );
+            // Hold the scheduler slot, never a model or SQLite lease.
+            return Ok(Box::pin(async move {
+                tokio::select! {_=cancel.cancelled()=>{},_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+                Box::new(|_: &mut db::MatterKernelV10, _| Ok(())) as Commit
+            }));
+        }
+        rt.clear_delivery_blocker(&item.workspace_id, &[InputDeliveryStage::Model]);
+    }
     let a = k
         .claim_queued_attempt(
             db::Operation {

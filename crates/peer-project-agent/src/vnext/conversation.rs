@@ -20,6 +20,9 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
         ("attempt", "answer") => {
             json!({"kind":"agent_reply","role":"assistant","attemptId":p["attemptId"],"replyTo":p["replyTo"],"content":p["text"]})
         }
+        ("attempt", "configuration_hold") => {
+            json!({"kind":"system_card","role":"assistant","card":"agent_unavailable","createdAt":p["createdAt"],"replyTo":p["replyTo"],"meta":{"attemptId":row["entityId"],"errorCode":"config_lock_busy","inputAdmissionHeld":true},"content":"本机模型配置暂被占用，消息已保存。"})
+        }
         ("attempt", "failure") => {
             json!({"kind":"system_card","role":"assistant","card":"agent_unavailable",
             "turnId":row["turnId"],"createdAt":row["failedAt"],"replyTo":[row["inputAnchor"].as_str()?],"meta":{"attemptId":row["entityId"],"errorCode":p["causeCode"],"diagnostic":p},"content":p["userSafeMessage"]})

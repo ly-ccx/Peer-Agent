@@ -73,8 +73,35 @@ impl Dispatcher for LiveDispatcher {
                     {
                         return Err(VNextError::PermissionDenied);
                     }
-                    if k.commit_next_timeline_item(f, &item.key)?.is_some() {
-                        rt.emit_conversation_changed(&workspace, None);
+                    match k.commit_next_timeline_item(f, &item.key) {
+                        Ok(Some(_)) => {
+                            rt.clear_delivery_blocker(&workspace, &[InputDeliveryStage::Commit]);
+                            rt.emit_conversation_changed(&workspace, Some(&item.key));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            if k.blocked_input_delivery(&workspace, &item.bot_id, &item.key)?
+                                .is_some()
+                            {
+                                let code = if matches!(
+                                    e,
+                                    db::Error::DigestConflict | db::Error::Corrupt
+                                ) {
+                                    "BACKGROUND_HISTORY_CORRUPT"
+                                } else {
+                                    "INPUT_COMMIT_FAILED"
+                                };
+                                rt.set_delivery_blocker(
+                                    &workspace,
+                                    InputDeliveryBlocker::new(
+                                        InputDeliveryStage::Commit,
+                                        code,
+                                        Some(1),
+                                    ),
+                                );
+                            }
+                            return Err(e.into());
+                        }
                     }
                 }
                 ReviewExpiry => {

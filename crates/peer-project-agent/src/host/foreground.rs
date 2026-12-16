@@ -144,6 +144,19 @@ impl NativeProjectHost {
             report.continue_user_inputs = self.preempt_candidate_review(w, &m);
             return Ok(());
         }
+        if admission.binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer
+            && matches!(
+                peer_store::ModelConfigStore::new(self.data_home())
+                    .begin(std::time::Duration::ZERO, None)
+                    .and_then(|lock| lock.finish()),
+                Err(peer_store::StoreError::LockBusy)
+            )
+        {
+            fg.kernel
+                .configuration_hold(f, &fg.bot, &fg.logical, &attempt)
+                .map_err(error)?;
+            return Ok(());
+        }
         let mut claim = match fg
             .kernel
             .claim_queued_attempt(
