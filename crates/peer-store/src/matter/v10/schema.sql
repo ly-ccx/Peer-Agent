@@ -1,0 +1,153 @@
+CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL) STRICT;
+CREATE TABLE data_migration_markers(
+ workspace_id TEXT NOT NULL, migration INTEGER NOT NULL, source TEXT NOT NULL,
+ snapshot_id TEXT NOT NULL, cursor_json TEXT NOT NULL CHECK(json_valid(cursor_json)),
+ digest TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('copying','verified','active','quarantined')),
+ revision INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
+ PRIMARY KEY(workspace_id,migration,source)) STRICT;
+CREATE TABLE legacy_map(
+ workspace_id TEXT NOT NULL, kind TEXT NOT NULL, old_key TEXT NOT NULL,
+ new_id TEXT, source_digest TEXT NOT NULL, proof_json TEXT NOT NULL CHECK(json_valid(proof_json)),
+ disposition TEXT NOT NULL CHECK(disposition IN ('mapped','alias','unknown','archive')),
+ PRIMARY KEY(workspace_id,kind,old_key)) STRICT;
+CREATE INDEX legacy_reverse ON legacy_map(workspace_id,new_id,kind);
+CREATE TABLE workspace_writer(
+ workspace_id TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation>0),
+ owner TEXT NOT NULL, lease_until INTEGER NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('paused','active')),
+ projection_seq INTEGER NOT NULL DEFAULT 0) STRICT;
+CREATE TABLE logical_conversations(
+ logical_conversation_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspace_writer,
+ bot_id TEXT NOT NULL, next_seq INTEGER NOT NULL DEFAULT 1 CHECK(next_seq>0),
+ revision INTEGER NOT NULL DEFAULT 1, UNIQUE(workspace_id,bot_id),
+ UNIQUE(workspace_id,bot_id,logical_conversation_id)) STRICT;
+CREATE TABLE conversation_segments(
+ logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations, segment_no INTEGER NOT NULL CHECK(segment_no>=0),
+ segment_id TEXT NOT NULL UNIQUE, legacy_conversation_id TEXT, manifest_ref TEXT NOT NULL,
+ first_seq INTEGER NOT NULL, last_seq INTEGER, digest TEXT, revision INTEGER NOT NULL DEFAULT 1,
+ state TEXT NOT NULL CHECK(state IN ('sealed','active','quarantined')),
+ PRIMARY KEY(logical_conversation_id,segment_no), CHECK(last_seq IS NULL OR last_seq>=first_seq)) STRICT;
+CREATE UNIQUE INDEX one_tail ON conversation_segments(logical_conversation_id) WHERE state='active';
+CREATE INDEX segment_lookup ON conversation_segments(logical_conversation_id,legacy_conversation_id,segment_no);
+CREATE TABLE matters(
+ matter_id TEXT PRIMARY KEY, scope TEXT NOT NULL, owner_bot_id TEXT NOT NULL,
+ logical_conversation_id TEXT NOT NULL, number INTEGER NOT NULL CHECK(number>0),
+ brief_revision INTEGER NOT NULL CHECK(brief_revision>0), brief_json TEXT NOT NULL CHECK(json_valid(brief_json)),
+ status TEXT NOT NULL CHECK(status IN ('pending','in_progress','waiting','delivered','cancelled')),
+ delivery_contract TEXT NOT NULL CHECK(delivery_contract IN ('research_report','conditional_fix','code_patch')),
+ retry_total INTEGER NOT NULL DEFAULT 0 CHECK(retry_total>=0), retry_idle INTEGER NOT NULL DEFAULT 0 CHECK(retry_idle>=0),
+ revision INTEGER NOT NULL DEFAULT 1, changed_at INTEGER NOT NULL,
+ created_at INTEGER NOT NULL, activity_seq INTEGER NOT NULL DEFAULT 0,
+ waiting_json TEXT CHECK(json_valid(waiting_json)), delivery_json TEXT CHECK(json_valid(delivery_json)),
+ cancel_json TEXT CHECK(json_valid(cancel_json)), active_run_id TEXT,
+ CHECK((status='waiting')=(waiting_json IS NOT NULL)),
+ CHECK(status!='delivered' OR delivery_json IS NOT NULL),
+ FOREIGN KEY(matter_id,active_run_id) REFERENCES matter_runs(matter_id,run_id) DEFERRABLE INITIALLY DEFERRED,
+ UNIQUE(scope,number), UNIQUE(scope,matter_id),
+ FOREIGN KEY(scope,owner_bot_id,logical_conversation_id) REFERENCES logical_conversations(workspace_id,bot_id,logical_conversation_id)) STRICT;
+CREATE INDEX matter_lane ON matters(scope,owner_bot_id,status,changed_at DESC,number DESC);
+CREATE TABLE matter_runs(
+ run_id TEXT PRIMARY KEY, scope TEXT NOT NULL, matter_id TEXT NOT NULL, brief_revision INTEGER NOT NULL,
+ session_id TEXT NOT NULL, epoch INTEGER NOT NULL CHECK(epoch>=0), attempt_no INTEGER NOT NULL CHECK(attempt_no>0),
+ execution_mode TEXT NOT NULL CHECK(execution_mode IN ('read_only','write')),
+ isolation TEXT NOT NULL CHECK(isolation IN ('none','worktree')),
+ delivery_contract TEXT NOT NULL CHECK(delivery_contract IN ('research_report','conditional_fix','code_patch')),
+ contract_json TEXT NOT NULL CHECK(json_valid(contract_json)), contract_digest TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('reserved','running','waiting','stopping','settled','effect_unknown')),
+ version INTEGER NOT NULL DEFAULT 1, started_at INTEGER, ended_at INTEGER,
+ UNIQUE(scope,session_id,epoch,attempt_no), UNIQUE(matter_id,run_id), UNIQUE(matter_id,run_id,epoch),
+ UNIQUE(scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no),
+ FOREIGN KEY(scope,matter_id) REFERENCES matters(scope,matter_id),
+ FOREIGN KEY(scope,session_id,matter_id) REFERENCES matter_session_owners(scope,session_id,matter_id)) STRICT;
+CREATE INDEX active_run ON matter_runs(matter_id,state,epoch,attempt_no);
+CREATE TABLE run_resources(
+ run_id TEXT PRIMARY KEY REFERENCES matter_runs, resource_revision INTEGER NOT NULL DEFAULT 1,
+ worktree_cleanup_state TEXT NOT NULL CHECK(worktree_cleanup_state IN ('none','live','claimed','cleaned','blocked','unknown')),
+ receipt_ref TEXT, resource_json TEXT NOT NULL CHECK(json_valid(resource_json))) STRICT;
+CREATE TABLE matter_view_meta(matter_id TEXT PRIMARY KEY REFERENCES matters,
+ title TEXT NOT NULL, read_cursor INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1) STRICT;
+CREATE TABLE matter_results(
+ result_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, matter_id TEXT NOT NULL, brief_revision INTEGER NOT NULL,
+ run_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL, epoch INTEGER NOT NULL, attempt_no INTEGER NOT NULL,
+ evidence_digest TEXT NOT NULL, ended_at INTEGER NOT NULL,
+ execution_outcome TEXT NOT NULL CHECK(execution_outcome IN ('completed','failed','cancelled','interrupted','unknown')),
+ verification_status TEXT NOT NULL CHECK(verification_status IN ('pending','blocked','passed','rejected','infra_unavailable','skipped','unknown')),
+ verification_json TEXT NOT NULL CHECK(json_valid(verification_json)), review_revision INTEGER NOT NULL DEFAULT 1,
+ finalization_status TEXT NOT NULL CHECK(finalization_status IN ('pending','running','completed','no_reply','failed','unknown','superseded')),
+ finalization_reply_message_id TEXT, finalization_summary TEXT,
+ finalization_error_json TEXT CHECK(json_valid(finalization_error_json)),
+ timeline_delivery_status TEXT NOT NULL CHECK(timeline_delivery_status IN ('none','pending','acked','dead_letter','unknown')),
+ timeline_message_id TEXT, needs_user_action_kind TEXT, needs_user_action_json TEXT CHECK(json_valid(needs_user_action_json)),
+ version INTEGER NOT NULL DEFAULT 1,
+ CHECK((needs_user_action_kind IS NULL)=(needs_user_action_json IS NULL)),
+ CHECK(finalization_status!='completed' OR finalization_reply_message_id IS NOT NULL),
+ CHECK(timeline_delivery_status!='acked' OR timeline_message_id IS NOT NULL),
+ FOREIGN KEY(workspace_id,matter_id,brief_revision,run_id,session_id,epoch,attempt_no)
+ REFERENCES matter_runs(scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no)) STRICT;
+CREATE INDEX result_history ON matter_results(workspace_id,matter_id,brief_revision,ended_at DESC,result_id);
+CREATE INDEX action_lane ON matter_results(workspace_id,needs_user_action_kind,matter_id,result_id) WHERE needs_user_action_kind IS NOT NULL;
+CREATE TRIGGER frozen_result BEFORE UPDATE OF result_id,workspace_id,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,evidence_digest,ended_at,execution_outcome ON matter_results
+ BEGIN SELECT RAISE(ABORT,'immutable_result'); END;
+CREATE TRIGGER frozen_run BEFORE UPDATE OF run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,delivery_contract,contract_json,contract_digest ON matter_runs
+ BEGIN SELECT RAISE(ABORT,'immutable_run'); END;
+CREATE TABLE worker_mailbox(
+ matter_id TEXT NOT NULL, run_id TEXT NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL CHECK(seq>0),
+ kind TEXT NOT NULL CHECK(kind IN ('question','answer','notice','escalation','settled')),
+ reply_to_seq INTEGER, idempotency_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','leased','acked','cancelled','unknown','dead_letter')),
+ lease_owner TEXT, lease_until INTEGER, lease_generation INTEGER NOT NULL DEFAULT 0, ack_at INTEGER,
+ next_due_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1,
+ payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), created_at INTEGER NOT NULL,
+ PRIMARY KEY(run_id,epoch,seq), FOREIGN KEY(matter_id,run_id,epoch) REFERENCES matter_runs(matter_id,run_id,epoch),
+ FOREIGN KEY(run_id,epoch,reply_to_seq) REFERENCES worker_mailbox(run_id,epoch,seq),
+ CHECK(reply_to_seq IS NULL OR reply_to_seq<seq), CHECK(kind!='answer' OR reply_to_seq IS NOT NULL),
+ CHECK(state!='leased' OR (lease_owner IS NOT NULL AND lease_until IS NOT NULL)),
+ CHECK(state!='acked' OR ack_at IS NOT NULL)) STRICT;
+CREATE UNIQUE INDEX one_answer ON worker_mailbox(run_id,epoch,reply_to_seq) WHERE kind='answer';
+CREATE UNIQUE INDEX one_settlement ON worker_mailbox(run_id) WHERE kind='settled';
+CREATE INDEX mail_due ON worker_mailbox(state,next_due_at,run_id,epoch,seq);
+CREATE INDEX mail_expiry ON worker_mailbox(state,lease_until,run_id);
+CREATE TABLE turn_attempts(
+ model_turn_id TEXT UNIQUE, attempt_id TEXT PRIMARY KEY, logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
+ input_id TEXT NOT NULL, input_ref TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
+ parent_attempt_id TEXT UNIQUE, superseded_by_attempt_id TEXT UNIQUE,
+ state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','answered','failed','cancelled','effect_unknown')),
+ failure_stage TEXT, failure_cause_code TEXT, diagnostic_json TEXT CHECK(json_valid(diagnostic_json)),
+ user_safe_message TEXT, retryable INTEGER NOT NULL DEFAULT 0 CHECK(retryable IN (0,1)),
+ timeline_message_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+ version INTEGER NOT NULL DEFAULT 1, lease_owner TEXT, lease_until INTEGER, lease_generation INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(logical_conversation_id,input_id,attempt_id),
+ FOREIGN KEY(logical_conversation_id,input_id,parent_attempt_id) REFERENCES turn_attempts(logical_conversation_id,input_id,attempt_id),
+ FOREIGN KEY(logical_conversation_id,input_id,superseded_by_attempt_id) REFERENCES turn_attempts(logical_conversation_id,input_id,attempt_id),
+ CHECK(state!='failed' OR (failure_stage IS NOT NULL AND failure_cause_code IS NOT NULL AND user_safe_message IS NOT NULL)),
+ CHECK(state!='effect_unknown' OR retryable=0)) STRICT;
+CREATE UNIQUE INDEX one_input ON turn_attempts(logical_conversation_id,input_id) WHERE parent_attempt_id IS NULL;
+CREATE INDEX input_due ON turn_attempts(state,created_at,logical_conversation_id,attempt_id);
+CREATE INDEX input_lease ON turn_attempts(state,lease_until,attempt_id);
+CREATE TABLE timeline_outbox(
+ deterministic_message_id TEXT PRIMARY KEY, entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL, purpose TEXT NOT NULL,
+ target_logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations, seq INTEGER NOT NULL,
+ payload_json TEXT NOT NULL CHECK(json_valid(payload_json)), payload_digest TEXT NOT NULL,
+ state TEXT NOT NULL CHECK(state IN ('pending','committed','acked','dead_letter')),
+ attempts INTEGER NOT NULL DEFAULT 0, next_due_at INTEGER NOT NULL, last_error_json TEXT CHECK(json_valid(last_error_json)),
+ lease_owner TEXT, lease_until INTEGER, lease_generation INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1,
+ UNIQUE(entity_kind,entity_id,purpose), UNIQUE(target_logical_conversation_id,seq)) STRICT;
+CREATE INDEX timeline_due ON timeline_outbox(state,next_due_at,target_logical_conversation_id,seq);
+CREATE INDEX timeline_expiry ON timeline_outbox(state,lease_until);
+CREATE TABLE model_breakers(scope TEXT NOT NULL, provider_ref TEXT NOT NULL, cause_code TEXT NOT NULL,
+ generation INTEGER NOT NULL, failures INTEGER NOT NULL, probe_at INTEGER, revision INTEGER NOT NULL,
+ PRIMARY KEY(scope,provider_ref,cause_code,generation)) STRICT;
+CREATE INDEX probe_due ON model_breakers(probe_at) WHERE probe_at IS NOT NULL;
+CREATE VIEW matter_contracts AS SELECT scope,run_id,contract_json AS contract,contract_digest AS digest FROM matter_runs;
+CREATE TABLE message_index(
+ message_id TEXT PRIMARY KEY REFERENCES timeline_outbox,
+ segment_id TEXT NOT NULL REFERENCES conversation_segments(segment_id),
+ payload_digest TEXT NOT NULL, end_offset INTEGER NOT NULL CHECK(end_offset>0),
+ UNIQUE(segment_id,end_offset)) STRICT;
+CREATE TRIGGER immutable_activity BEFORE UPDATE ON matter_activities
+ BEGIN SELECT RAISE(ABORT,'immutable_activity'); END;
+CREATE TABLE review_history(audit_id TEXT PRIMARY KEY,result_id TEXT NOT NULL REFERENCES matter_results,
+ review_revision INTEGER NOT NULL,status TEXT NOT NULL,review_json TEXT NOT NULL CHECK(json_valid(review_json)),UNIQUE(result_id,review_revision)) STRICT;
+CREATE TABLE effect_proofs(attempt_id TEXT PRIMARY KEY REFERENCES turn_attempts,operation_ref TEXT NOT NULL,
+ evidence_ref TEXT NOT NULL,confirmed INTEGER NOT NULL CHECK(confirmed IN (0,1))) STRICT;
+CREATE TABLE owner_retry_resets(event_id TEXT PRIMARY KEY REFERENCES matter_events(event_id),
+ matter_id TEXT NOT NULL REFERENCES matters, revision INTEGER NOT NULL, UNIQUE(matter_id,revision)) STRICT;
