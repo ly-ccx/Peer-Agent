@@ -19,6 +19,7 @@ pub struct InputAdmission {
     pub memory_epoch: Option<u64>,
 }
 pub struct ClaimedInput {
+    pub continuation: bool,
     pub reissue_turn: Option<String>,
     pub admission: InputAdmission,
     pub isolated: bool,
@@ -45,6 +46,8 @@ pub enum Transition<'a> {
     Running(&'a str),
     Answered,
     Failed(&'a FailureV1),
+    Suspend(usize),
+    Stopped(usize),
     Interrupted(&'a FailureV1, usize),
     Cancelled,
     EffectUnknown,
@@ -322,10 +325,12 @@ impl MatterKernelV10 {
                 let to = match next {
                     Transition::Preparing if state == "queued" => "preparing",
                     Transition::Running(turn) if state == "preparing" && !turn.is_empty() => {
-                        if db.prepare("SELECT 1 FROM turn_attempts WHERE attempt_id=? AND model_turn_id IS NOT NULL AND model_turn_id<>?")?.exists(params![attempt,turn])?{return Err(Error::Fenced)}
-                        model = Some(turn);
-                        "running"
+                        if db.prepare("SELECT 1 FROM foreground_slices WHERE attempt_id=? AND turn_id=?")?.exists(params![attempt,turn])? {"effect_unknown"} else if let Some(lease)=db.query_row("SELECT lease_generation FROM turn_attempts WHERE attempt_id=? AND model_turn_id IS NOT NULL AND model_turn_id<>?",params![attempt,turn],|r|r.get::<_,i64>(0)).optional()? {
+                            if matches!(slices::previous(db,attempt,lease),Ok(Some(_))){model=Some(turn);"running"} else {"effect_unknown"}
+                        } else {model=Some(turn);"running"}
                     }
+                    Transition::Suspend(n) if state=="running"=>if slices::close(db,op.fence,&l,attempt,n,false).unwrap_or(false){"suspended"}else{"effect_unknown"},
+                    Transition::Stopped(n) if state=="running"=>if slices::close(db,op.fence,&l,attempt,n,true).unwrap_or(false){"cancelled"}else{"effect_unknown"},
                     Transition::Answered if state == "running" || proof.is_some() => "answered",
                     Transition::Interrupted(_,count) if state!="running" || !foreground_records::can_retry_stream(db,op.fence,&l,attempt,count).unwrap_or(false) => "effect_unknown",
                     Transition::Interrupted(failure,_) | Transition::Failed(failure) => {
@@ -448,6 +453,10 @@ impl MatterKernelV10 {
         }
         let reissue_turn=self.db.query_row("SELECT p.turn_id FROM foreground_approvals p JOIN turn_attempts a USING(attempt_id) WHERE a.attempt_id=? AND p.phase='yielded' AND a.model_turn_id=p.turn_id",[&a.attempt_id],|r|r.get(0)).optional()?;
         Ok(Some(ClaimedInput {
+            continuation: self
+                .db
+                .prepare("SELECT 1 FROM foreground_slices WHERE attempt_id=?")?
+                .exists([&a.attempt_id])?,
             reissue_turn,
             admission,
             isolated: current != generation,

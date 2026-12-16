@@ -457,7 +457,11 @@ pub fn read(
     let mut attempts = vec![];
     for a in &s.attempts {
         let id = &a.attempt_id;
-        let st = state(&a.state)?;
+        // Private execution-slot phases are still one unfinished user turn in V1.
+        let st = match a.state.as_str() {
+            "suspended" | "parked" => AttemptState::Running,
+            other => state(other)?,
+        };
         let mut ids = vec![];
         let replacement = a
             .superseded_by_attempt_id
@@ -498,7 +502,10 @@ pub fn read(
             attempt_id: id.clone(),
             parent_attempt_id: a.parent_attempt_id.clone(),
             superseded_by_attempt_id: a.superseded_by_attempt_id.clone(),
-            replacement_state: replacement.map(|x| x.state.clone()),
+            replacement_state: replacement.map(|x| match x.state.as_str() {
+                "suspended" | "parked" => "running".into(),
+                _ => x.state.clone(),
+            }),
             state: st,
             version: a.version as u64,
             failure: (st == AttemptState::Failed)

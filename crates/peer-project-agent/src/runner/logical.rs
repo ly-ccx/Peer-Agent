@@ -175,6 +175,11 @@ impl LogicalTurn {
         }
         Ok(())
     }
+    pub(super) fn previous_slice(&self) -> Result<Option<Value>, ProjectError> {
+        self.kernel()?
+            .previous_slice(self.token())
+            .map_err(|_| denied())
+    }
     pub(super) fn previous_interruption(&self) -> Result<Option<Value>, ProjectError> {
         self.kernel()?
             .prior_interrupted_turn(self.token())
@@ -537,6 +542,11 @@ impl crate::NativeProjectHost {
             manual_trial: true,
         };
         let running = cancel.child_token();
+        let original = ctx
+            .kernel()?
+            .original_turn(ctx.token())
+            .map_err(|_| denied())?;
+        let _active_input = self.active_input_guard(w, original, t.turn, running.clone())?;
         let runner = LOGICAL.scope(
             ctx.clone(),
             self.runner().run_foreground_user_turn(
@@ -549,6 +559,33 @@ impl crate::NativeProjectHost {
             ),
         );
         let result = self.drive_logical(&ctx, &running, runner).await?;
+        if matches!(result.end, TurnEndKind::Yielded | TurnEndKind::UserStopped) {
+            let stop = matches!(result.end, TurnEndKind::UserStopped);
+            let transition = if stop {
+                db::Transition::Stopped(result.tool_calls)
+            } else {
+                db::Transition::Suspend(result.tool_calls)
+            };
+            let mut k = ctx.kernel()?;
+            let f = ctx.token().fence;
+            k.transition_attempt(
+                db::Operation {
+                    fence: f,
+                    key: &format!("slice-end:{}", t.turn),
+                },
+                &t.claim.attempt_id,
+                t.claim.version,
+                transition,
+            )
+            .map_err(|_| denied())?;
+            if !stop
+                && k.suspended_turn(f, t.logical, &t.claim.attempt_id)
+                    .map_err(|_| denied())?
+                    .is_none()
+            {
+                return Err(denied());
+            }
+        }
         if matches!(result.end, TurnEndKind::ReplyCommitted { .. })
             && ctx.phase.load(Ordering::Acquire) != 2
         {

@@ -138,7 +138,7 @@ impl MatterKernelV10 {
             None if previous_turn.is_none() && delivered.unwrap_or_default() == 0 => 1,
             None => return Err(Error::Fenced),
         };
-        if tx.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND state IN ('queued','preparing','running','parked','effect_unknown')")?.exists([l])?{return Err(Error::Conflict)}
+        if tx.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND state IN ('queued','preparing','running','parked','suspended','effect_unknown')")?.exists([l])?{return Err(Error::Conflict)}
         let attempt = id();
         let turn = id();
         let key = hash(&serde_json::to_vec(&(
@@ -171,7 +171,7 @@ impl MatterKernelV10 {
             .exists([c.attempt])?;
         let mut diagnostic = Value::Null;
         let state=match end {
-            BackgroundEnd::Deferred{tool_count} if !sealed && closed && foreground_state::stopped(&tx,c).unwrap_or(false) && proven_read_only(&tx,c,tool_count,true,true).unwrap_or(false)=>"deferred",
+            BackgroundEnd::Deferred{tool_count} if !sealed && closed && foreground_state::stopped(&tx,c).unwrap_or(false) && proven_read_only(&tx,c,tool_count,true,"yielded").unwrap_or(false)=>"deferred",
             BackgroundEnd::Rejected{tool_count} if !sealed && closed && foreground_state::stopped(&tx,c).unwrap_or(false) && proven_failure(&tx,c,tool_count,true).unwrap_or(false)=>{
                 use peer_protocol::projection::*;
                 let failure=FailureFacts::new(FailureStage::ModelLoad,CauseCode::ModelLoadFailed).bind(FailureSubjectV1::Attempt{attempt_id:c.attempt.into()},None,false,true).map_err(|_|Error::Invalid)?;
@@ -314,15 +314,15 @@ pub(super) fn proven_failure(
     tool_count: usize,
     background: bool,
 ) -> Result<bool> {
-    proven_read_only(tx, c, tool_count, background, false)
+    proven_read_only(tx, c, tool_count, background, "error")
 }
 
-fn proven_read_only(
+pub(super) fn proven_read_only(
     tx: &Connection,
     c: ForegroundExecution,
     tool_count: usize,
     background: bool,
-    deferred: bool,
+    outcome: &str,
 ) -> Result<bool> {
     let (raw,digest):(String,String)=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_id=turn_id",params![c.logical,c.generation,c.attempt,c.turn],|r|Ok((r.get(0)?,r.get(1)?)))?;
     if hash(raw.as_bytes()) != digest {
@@ -331,8 +331,10 @@ fn proven_read_only(
     let m: Value = serde_json::from_str(&raw)?;
     if m["kind"] != "agent_turn"
         || m["turnKind"] != if background { "wake" } else { "user" }
-        || m["meta"]["diagnosticTiming"]["outcome"] != if deferred { "yielded" } else { "error" }
-        || if deferred {
+        || m["meta"]["diagnosticTiming"]["outcome"] != outcome
+        || if outcome == "stopped" {
+            m["turnId"] != c.turn
+        } else if outcome == "yielded" {
             m["turnId"] != c.turn || m["meta"]["yieldCount"].as_u64().unwrap_or(0) == 0
         } else if background {
             m["meta"]["modelRejected"] != true
@@ -347,7 +349,7 @@ fn proven_read_only(
         for call in round["toolCalls"].as_array().into_iter().flatten() {
             if !matches!(
                 call["capabilityId"].as_str(),
-                Some("local.delegation.get_session" | "local.file.read")
+                Some("local.delegation.get_session" | "local.file.read") | Some("local.file.list") if !background && outcome!="error" || call["capabilityId"]!="local.file.list"
             ) || call["evidenceRef"].as_str().is_none_or(str::is_empty)
                 || !matches!(
                     call["effectStatus"].as_str(),

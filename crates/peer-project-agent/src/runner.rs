@@ -662,7 +662,7 @@ impl ProjectAgentRunner {
         }
     }
 
-    fn set_activity_phase(
+    pub(crate) fn set_activity_phase(
         &self,
         workspace_id: &str,
         phase: &str,
@@ -3541,7 +3541,7 @@ impl ProjectAgentRunner {
             .map(|input| input.input_id.as_str())
             .collect();
         // Queue receipts for deferred inputs cannot enter this turn's context.
-        let selected = if let Some(t) = &logical {
+        let mut selected = if let Some(t) = &logical {
             history::logical_history(
                 t,
                 &current_input_anchors,
@@ -3566,6 +3566,13 @@ impl ProjectAgentRunner {
         } else {
             history::TurnHistory::new(opts.user_inputs)
         };
+        if opts.kind == "user"
+            && let Some(t) = &logical
+            && let Some(row) = t.previous_slice()?
+        {
+            selected.yielded_trace = selected.project_yielded_trace(&row);
+            selected.yield_row = Some(row);
+        }
         let quote_scope = selected.quoted_messages.resolve(
             &self.supervisor,
             opts.workspace_id,
@@ -3834,8 +3841,10 @@ impl ProjectAgentRunner {
         {
             t.background_checkpoint(previous)?
         } else {
-            interrupted
+            selected
+                .yield_row
                 .as_ref()
+                .or(interrupted.as_ref())
                 .and_then(|m| serde_json::from_value(m["providerCheckpoint"].clone()).ok())
         };
         let resumed = (|| {
@@ -6537,6 +6546,9 @@ impl ProjectAgentRunner {
                 {
                     agent_turn_msg["providerCheckpoint"] = json!(checkpoint);
                 }
+            }
+            if cooperative_yield && outcome_label == "yielded" {
+                agent_turn_msg["providerCheckpoint"] = json!(provider_checkpoint);
             }
             t.private(&agent_turn_msg)?;
             true

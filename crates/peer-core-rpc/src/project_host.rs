@@ -2511,7 +2511,9 @@ impl ProjectHostRuntime {
         if self.parked_turns.cancel_turn(workspace_id, turn_id) {
             return json!({ "ok": true, "turnId": turn_id, "stopping": true });
         }
-        if self.host.cancel_scoped_turn(workspace_id, turn_id) {
+        if self.host.cancel_scoped_turn(workspace_id, turn_id)
+            || self.host.stop_logical_input(workspace_id, turn_id)
+        {
             return json!({"ok":true,"turnId":turn_id,"stopping":true});
         }
         let matched_turn = self.host.runner().activity_for_turn(workspace_id, turn_id);

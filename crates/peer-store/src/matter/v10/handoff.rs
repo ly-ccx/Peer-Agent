@@ -32,7 +32,7 @@ pub(super) fn inspect(db: &Connection, l: &str, head: &ForegroundHead) -> Result
        THEN 'question_answer' END, o.payload_json,o.payload_digest
       FROM turn_attempts a LEFT JOIN input_admissions i USING(logical_conversation_id,input_id)
       LEFT JOIN timeline_outbox o ON o.target_logical_conversation_id=?1 AND o.deterministic_message_id=a.input_ref AND i.input_ref=a.input_ref
-      WHERE a.logical_conversation_id=?1 AND a.state IN ('queued','preparing','running','parked','effect_unknown')
+      WHERE a.logical_conversation_id=?1 AND a.state IN ('queued','preparing','running','parked','suspended','effect_unknown')
       ORDER BY a.attempt_id")?;
     let mut rows = q.query(params![l, head.generation])?;
     while let Some(r) = rows.next()? {

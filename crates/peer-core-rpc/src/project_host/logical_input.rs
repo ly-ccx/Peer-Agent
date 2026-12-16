@@ -44,7 +44,14 @@ impl Turn {
             .ok_or(Cause::BindingInvalid)?;
         self.rt
             .host
-            .revalidate_input(&self.item.workspace_id, &input.admission)?;
+            .revalidate_input(&self.item.workspace_id, &input.admission)
+            .map_err(|cause| {
+                if input.continuation {
+                    Cause::BindingInvalid
+                } else {
+                    cause
+                }
+            })?;
         Ok(input)
     }
     fn start(&mut self, turn: &str) -> Result<db::ClaimedInput, Cause> {
@@ -149,7 +156,9 @@ impl Turn {
                 .await
                 .map_err(|_| None)?;
             return match result.end {
-                TurnEndKind::ReplyCommitted { .. } => Ok(None),
+                TurnEndKind::ReplyCommitted { .. }
+                | TurnEndKind::Yielded
+                | TurnEndKind::UserStopped => Ok(None),
                 TurnEndKind::Failed { code } if code == "model_stream_incomplete" => {
                     self.interrupted = Some(result.tool_calls);
                     Err(failure(Cause::Unknown))
@@ -216,7 +225,8 @@ impl Turn {
                 k.commit_turn_answer(op, &self.item.bot_id, &self.item.key, &self.a, &text)?;
             }
             Err(Some(f)) => {
-                let retry = f.default_retryable() && f.cause != Cause::ModelMismatch;
+                let retry = f.default_retryable()
+                    && !matches!(f.cause, Cause::ModelMismatch | Cause::BindingInvalid);
                 let failure = f
                     .bind(
                         FailureSubjectV1::Attempt {

@@ -6432,10 +6432,10 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("YieldBot")).unwrap();
     let ws_id = &entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let input_id = "yield-continuation";
     let cancel = CancellationToken::new();
-    let store = peer_store::ConversationStore::new(home.path());
+
     let mut handlers = yield_tool_rounds(ws.path());
     let answer = "Here is the final project answer.";
     handlers.push(Box::new(move |_| sse_text(answer)));
@@ -6458,15 +6458,11 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
             .unwrap()
             .is_none()
     );
-    let mut trace = store
-        .read_committed(&conv_id, None, 1024 * 1024)
-        .unwrap()
-        .history
-        .messages
+    let trace = private_records(home.path(), &conv_id)
         .into_iter()
         .find(|m| m["id"] == first.turn_id)
         .unwrap();
-    hydrate_agent_turn_record(home.path(), ws_id, &mut trace);
+
     let opening = trace["publicUpdates"].to_string();
     assert_eq!(opening.matches(YIELD_OPENING).count(), 1, "{opening}");
     assert!(!opening.contains(YIELD_PRIVATE));
@@ -6489,10 +6485,8 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
         host.find_reply_for_input(ws_id, input_id).unwrap().unwrap()["content"],
         answer
     );
-    let snapshot = store.read_committed(&conv_id, None, 1024 * 1024).unwrap();
-    let mut resumed = snapshot
-        .history
-        .messages
+    let snapshot = private_records(home.path(), &conv_id);
+    let resumed = snapshot
         .into_iter()
         .find(|m| m["id"] == next.turn_id)
         .unwrap();
@@ -6500,7 +6494,7 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
         resumed["meta"]["providerCheckpointResumedFrom"],
         first.turn_id
     );
-    hydrate_agent_turn_record(home.path(), ws_id, &mut resumed);
+
     assert!(!resumed["publicUpdates"].to_string().contains(YIELD_OPENING));
     assert!(!resumed["publicUpdates"].to_string().contains(YIELD_PRIVATE));
 
@@ -6512,13 +6506,8 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
         .unwrap();
     let fresh = fresh.last_turn.unwrap();
     assert!(matches!(fresh.end, TurnEndKind::ReplyCommitted { .. }));
-    let snapshot = store.read_committed(&conv_id, None, 1024 * 1024).unwrap();
-    let fresh_trace = snapshot
-        .history
-        .messages
-        .iter()
-        .find(|m| m["id"] == fresh.turn_id)
-        .unwrap();
+    let snapshot = private_records(home.path(), &conv_id);
+    let fresh_trace = snapshot.iter().find(|m| m["id"] == fresh.turn_id).unwrap();
     assert!(fresh_trace["meta"]["providerCheckpointResumedFrom"].is_null());
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 16);
@@ -6585,6 +6574,51 @@ async fn cancelled_yield_handoff_settles_original_input_without_dispatch() {
         .await
         .unwrap();
     assert_eq!(later.bot_turns_run, 0);
+    assert_eq!(server.requests.lock().unwrap().len(), 14);
+    host.close();
+}
+
+#[tokio::test]
+async fn suspended_foreground_rejects_provider_drift_before_next_request() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
+    let host = NativeProjectHost::new(home.path(), "slice-drift", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(workspace.path(), None).unwrap();
+    let w = &entry.workspace_id;
+    let cancel = CancellationToken::new();
+    let server = start_mock_server(yield_tool_rounds(workspace.path()));
+    let model = mock_model(&server.endpoint);
+    host.submit_user_input(w, "drift", "Inspect directories", None)
+        .unwrap();
+    let tick = host
+        .tick_foreground(w, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(tick.last_turn.unwrap().end, TurnEndKind::Yielded);
+    let path = home.path().join("llm-providers.json");
+    let cfg = fs::read_to_string(&path)
+        .unwrap()
+        .replace("mock-e2e-model", "other-model");
+    fs::write(path, cfg).unwrap();
+    host.tick_foreground(w, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (state, retry, cause): (String, bool, String) = db
+        .query_row(
+            "SELECT state,retryable,failure_cause_code FROM turn_attempts WHERE input_id='drift'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "failed");
+    assert!(!retry);
+    assert_eq!(cause, "BINDING_INVALID");
     assert_eq!(server.requests.lock().unwrap().len(), 14);
     host.close();
 }
@@ -6673,17 +6707,8 @@ async fn adr152_g03_direct_continues_past_three_fairness_slices() {
             .unwrap()["content"],
         "All 43 directories were inspected."
     );
-    let history = host
-        .conversations()
-        .read_committed(
-            &profile.agent_conversation_id.unwrap(),
-            None,
-            8 * 1024 * 1024,
-        )
-        .unwrap();
+    let history = private_records(home.path(), &host.logical_main(&profile).unwrap());
     let turns: Vec<_> = history
-        .history
-        .messages
         .iter()
         .filter(|row| row["kind"] == "agent_turn")
         .collect();
@@ -6706,8 +6731,6 @@ async fn adr152_g03_direct_continues_past_three_fairness_slices() {
     assert_eq!(work["summary"]["totalDurationMs"], end - start);
 
     let observations = history
-        .history
-        .messages
         .iter()
         .filter(|row| row["kind"] == "execution_progress")
         .count();

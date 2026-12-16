@@ -12,6 +12,7 @@ mod bus_quiet;
 pub use background::*;
 mod approvals;
 mod foreground_state;
+mod slices;
 pub use foreground_state::ForegroundSession;
 mod foreground_records;
 pub use foreground_records::*;

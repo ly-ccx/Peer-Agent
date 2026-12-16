@@ -93,7 +93,7 @@ impl TurnHistory {
         }
     }
 
-    fn project_yielded_trace(&self, row: &Value) -> Option<WorkReplyTrace> {
+    pub(super) fn project_yielded_trace(&self, row: &Value) -> Option<WorkReplyTrace> {
         let meta = &row["meta"];
         if let Ok(trace) = serde_json::from_value(meta["workTrace"].clone()) {
             return Some(trace);

@@ -111,7 +111,7 @@ CREATE TABLE turn_attempts(
  attempt_kind TEXT NOT NULL DEFAULT 'foreground' CHECK(attempt_kind IN ('foreground','background')),
  input_id TEXT, input_ref TEXT, idempotency_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
  parent_attempt_id TEXT UNIQUE, superseded_by_attempt_id TEXT UNIQUE,
- state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','parked','answered','failed','cancelled','effect_unknown','deferred')),
+ state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','parked','suspended','answered','failed','cancelled','effect_unknown','deferred')),
  failure_stage TEXT, failure_cause_code TEXT, diagnostic_json TEXT CHECK(json_valid(diagnostic_json)),
  user_safe_message TEXT, retryable INTEGER NOT NULL DEFAULT 0 CHECK(retryable IN (0,1)),
  timeline_message_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -124,6 +124,7 @@ CREATE TABLE turn_attempts(
     OR (attempt_kind='background' AND input_id IS NULL AND input_ref IS NULL AND parent_attempt_id IS NULL
         AND superseded_by_attempt_id IS NULL AND retryable=0 AND state IN ('running','answered','effect_unknown','cancelled','failed','deferred')
         AND (state!='failed' OR (timeline_message_id IS NULL AND diagnostic_json IS NOT NULL AND json_extract(diagnostic_json,'$.retryable') IS 0)))),
+ CHECK(state!='suspended' OR (attempt_kind='foreground' AND timeline_message_id IS NULL AND lease_owner IS NULL AND lease_until IS NULL AND model_turn_id IS NOT NULL AND retryable=0)),
  CHECK(state!='deferred' OR (attempt_kind='background' AND timeline_message_id IS NULL AND diagnostic_json IS NULL AND failure_stage IS NULL AND failure_cause_code IS NULL AND user_safe_message IS NULL AND retryable=0)),
  CHECK(state!='effect_unknown' OR retryable=0)) STRICT;
 CREATE TABLE background_admissions(
@@ -313,37 +314,64 @@ CREATE TABLE foreground_answers(
 CREATE TRIGGER immutable_foreground_answer BEFORE UPDATE ON foreground_answers
  BEGIN SELECT RAISE(ABORT,'immutable_foreground_answer'); END;
 
+-- A model turn remains the permanent parent of its private records even after a slice change.
+CREATE TABLE execution_turns(
+ attempt_id TEXT NOT NULL REFERENCES turn_attempts,
+ turn_id TEXT PRIMARY KEY,
+ UNIQUE(attempt_id,turn_id)
+) STRICT;
+CREATE TRIGGER remember_initial_turn AFTER INSERT ON turn_attempts WHEN NEW.model_turn_id IS NOT NULL
+ BEGIN INSERT INTO execution_turns VALUES(NEW.attempt_id,NEW.model_turn_id); END;
+CREATE TRIGGER remember_next_turn AFTER UPDATE OF model_turn_id ON turn_attempts
+ WHEN NEW.model_turn_id IS NOT NULL AND OLD.model_turn_id IS NOT NEW.model_turn_id
+ BEGIN INSERT INTO execution_turns VALUES(NEW.attempt_id,NEW.model_turn_id); END;
 -- Host-only recovery data. No message index, public cursor or outbox entry.
 CREATE TABLE foreground_execution_records(
  logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
  generation INTEGER NOT NULL CHECK(generation>=0),
  attempt_id TEXT NOT NULL REFERENCES turn_attempts,
- turn_id TEXT NOT NULL REFERENCES turn_attempts(model_turn_id),
+ turn_id TEXT NOT NULL,
  record_id TEXT NOT NULL CHECK(length(record_id)>0),
  digest TEXT NOT NULL CHECK(length(digest)=64),
  record_json TEXT CHECK(record_json IS NULL OR json_valid(record_json)),
  memory_tokens TEXT NOT NULL CHECK(json_valid(memory_tokens) AND json_type(memory_tokens)='array'),
+ FOREIGN KEY(attempt_id,turn_id) REFERENCES execution_turns(attempt_id,turn_id),
  PRIMARY KEY(logical_conversation_id,generation,attempt_id,turn_id,record_id)
 ) STRICT;
 CREATE TABLE foreground_execution_state(
  logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
  generation INTEGER NOT NULL CHECK(generation>=0),
  attempt_no INTEGER NOT NULL CHECK(attempt_no>0),
- attempt_id TEXT NOT NULL UNIQUE REFERENCES turn_attempts,
- turn_id TEXT NOT NULL UNIQUE REFERENCES turn_attempts(model_turn_id),
+ attempt_id TEXT NOT NULL REFERENCES turn_attempts,
+ turn_id TEXT NOT NULL UNIQUE,
  revision INTEGER NOT NULL CHECK(revision>0),
  phase TEXT NOT NULL CHECK(phase IN ('running','closed','unknown')),
  coordination_json TEXT NOT NULL CHECK(json_valid(coordination_json)),
+ UNIQUE(attempt_id,turn_id),
+ FOREIGN KEY(attempt_id,turn_id) REFERENCES execution_turns(attempt_id,turn_id),
  PRIMARY KEY(logical_conversation_id,generation,attempt_no,turn_id)
 ) STRICT;
 
+CREATE TABLE foreground_slices(
+ logical_conversation_id TEXT NOT NULL, input_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+ lease_generation INTEGER NOT NULL CHECK(lease_generation>0),
+ original_turn_id TEXT NOT NULL, turn_id TEXT NOT NULL UNIQUE,
+ checkpoint_digest TEXT NOT NULL CHECK(length(checkpoint_digest)=64),
+ PRIMARY KEY(attempt_id,lease_generation),
+ FOREIGN KEY(logical_conversation_id,input_id,attempt_id) REFERENCES turn_attempts(logical_conversation_id,input_id,attempt_id),
+ FOREIGN KEY(attempt_id,original_turn_id) REFERENCES execution_turns(attempt_id,turn_id),
+ FOREIGN KEY(attempt_id,turn_id) REFERENCES foreground_execution_state(attempt_id,turn_id)
+) STRICT;
+CREATE TRIGGER immutable_slice BEFORE UPDATE ON foreground_slices
+ BEGIN SELECT RAISE(ABORT,'immutable_slice'); END;
 CREATE TABLE foreground_approvals(
- attempt_id TEXT NOT NULL REFERENCES foreground_execution_state(attempt_id),
+ attempt_id TEXT NOT NULL REFERENCES turn_attempts,
  turn_id TEXT NOT NULL REFERENCES foreground_execution_state(turn_id),
  tool_call_id TEXT NOT NULL, approval_id TEXT NOT NULL UNIQUE,
  prepared_revision INTEGER NOT NULL, prepared_digest TEXT NOT NULL CHECK(length(prepared_digest)=64),
  phase TEXT NOT NULL CHECK(phase IN ('parked','resumed','dispatched','closed','yielded','unknown')),
  version INTEGER NOT NULL DEFAULT 1,
+ FOREIGN KEY(attempt_id,turn_id) REFERENCES foreground_execution_state(attempt_id,turn_id),
  PRIMARY KEY(attempt_id,turn_id,tool_call_id)
 ) STRICT;
 CREATE UNIQUE INDEX foreground_active_slot ON turn_attempts(logical_conversation_id)

@@ -26,6 +26,8 @@ impl MaintenanceWriter {
                 Read {
                     table_name: "foreground_approvals"
                         | "foreground_execution_state"
+                        | "foreground_slices"
+                        | "execution_turns"
                         | "foreground_execution_records"
                         | "background_admissions"
                         | "turn_attempts"
@@ -171,16 +173,16 @@ impl MatterKernelV10 {
           EXISTS(SELECT 1 FROM dispatch_preparations WHERE scope=?1 AND state IN ('unknown','blocked')) OR
           EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND state='unknown')  OR EXISTS(SELECT 1
           FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?1
-          AND state IN ('effect_unknown','preparing','running','parked')) OR EXISTS(
+          AND state IN ('effect_unknown','preparing','running','parked','suspended')) OR EXISTS(
           SELECT 1 FROM foreground_approvals p JOIN turn_attempts a USING(attempt_id) JOIN logical_conversations l USING(logical_conversation_id)
           WHERE l.workspace_id=?1 AND p.phase!='closed') OR EXISTS(
           SELECT 1 FROM foreground_execution_state r JOIN logical_conversations l USING(logical_conversation_id)
-          LEFT JOIN turn_attempts a ON a.attempt_id=r.attempt_id AND a.logical_conversation_id=r.logical_conversation_id AND a.model_turn_id=r.turn_id
+          LEFT JOIN turn_attempts a ON a.attempt_id=r.attempt_id AND a.logical_conversation_id=r.logical_conversation_id AND (a.model_turn_id=r.turn_id OR EXISTS(SELECT 1 FROM foreground_slices s WHERE s.attempt_id=a.attempt_id AND s.turn_id=r.turn_id))
           LEFT JOIN input_admissions i ON i.logical_conversation_id=r.logical_conversation_id AND i.input_id=a.input_id
           LEFT JOIN background_admissions b ON b.attempt_id=a.attempt_id AND b.logical_conversation_id=l.logical_conversation_id
           WHERE l.workspace_id=?1 AND (r.phase!='closed' OR coalesce(i.generation,b.generation) IS NOT r.generation OR a.state NOT IN ('answered','failed','cancelled','deferred'))) OR EXISTS(
           SELECT 1 FROM foreground_execution_records r JOIN logical_conversations l USING(logical_conversation_id)
-          LEFT JOIN turn_attempts a ON a.attempt_id=r.attempt_id AND a.logical_conversation_id=r.logical_conversation_id AND a.model_turn_id=r.turn_id
+          LEFT JOIN turn_attempts a ON a.attempt_id=r.attempt_id AND a.logical_conversation_id=r.logical_conversation_id AND (a.model_turn_id=r.turn_id OR EXISTS(SELECT 1 FROM foreground_slices s WHERE s.attempt_id=a.attempt_id AND s.turn_id=r.turn_id))
           LEFT JOIN input_admissions i ON i.logical_conversation_id=r.logical_conversation_id AND i.input_id=a.input_id
           LEFT JOIN background_admissions b ON b.attempt_id=a.attempt_id AND b.logical_conversation_id=l.logical_conversation_id
           WHERE l.workspace_id=?1 AND (coalesce(i.generation,b.generation) IS NOT r.generation OR a.state NOT IN ('answered','failed','cancelled','deferred'))) OR EXISTS(

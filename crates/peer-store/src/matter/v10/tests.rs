@@ -2744,6 +2744,22 @@ fn interrupted_write_or_missing_evidence_keeps_effect_unknown() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn suspended_requires_closed_readonly_slice_and_intact_checkpoint() -> Result<()> {
+    for case in [
+        "slice_write",
+        "slice_no_evidence",
+        "slice_corrupt",
+        "slice_missing",
+        "slice_same_turn",
+        "slice_cancel",
+        "slice_open",
+    ] {
+        exercise_native_closure(case)?;
+    }
+    Ok(())
+}
+
 fn exercise_native_closure(case: &str) -> Result<()> {
     use peer_protocol::{
         ConversationDispatchPhase, ConversationPendingTool, NativeProcessRecorder,
@@ -2815,21 +2831,84 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                 None,
             )
             .map_err(|_| Error::Fenced)?;
-        if matches!(case, "write" | "missing_evidence" | "readonly") {
-            store.stop_conversation_admission(&mut token, at).unwrap();
-            store
-                .finish_conversation_execution(
-                    &mut token,
-                    &peer_protocol::ConversationStopObservation {
-                        owner: recorder,
-                        observed_at: at.into(),
-                        runner_idle: true,
-                        admission_closed: true,
-                        handles_ended: true,
-                    },
-                    at,
-                )
-                .unwrap();
+        if case.starts_with("slice_") || matches!(case, "write" | "missing_evidence" | "readonly") {
+            if case != "slice_open" {
+                store.stop_conversation_admission(&mut token, at).unwrap();
+                store
+                    .finish_conversation_execution(
+                        &mut token,
+                        &peer_protocol::ConversationStopObservation {
+                            owner: recorder,
+                            observed_at: at.into(),
+                            runner_idle: true,
+                            admission_closed: true,
+                            handles_ended: true,
+                        },
+                        at,
+                    )
+                    .unwrap();
+            }
+            if case.starts_with("slice_") {
+                let row = json!({"kind":"agent_turn","id":"turn","turnId":"turn","turnKind":"user","meta":{"yieldCount":1,"diagnosticTiming":{"outcome":"yielded"}},"providerCheckpoint":{"messages":["private"]},"rounds":[{"toolCalls":[{
+                    "toolCallId":"tool","capabilityId":if case=="slice_write"{"local.file.write"}else{"local.file.list"},
+                    "effectStatus":"success","evidenceRef":if case=="slice_no_evidence"{""}else{"proof"}
+                }]}]});
+                k.record_foreground_execution(c, &row, &[])?;
+                k.transition_attempt(op("yield"), &id, claim.version + 1, Transition::Suspend(1))?;
+                if matches!(case, "slice_write" | "slice_no_evidence" | "slice_open") {
+                    assert_eq!(
+                        count(
+                            &k.db,
+                            "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown'"
+                        ),
+                        1,
+                        "{case}"
+                    );
+                    return Ok(());
+                }
+                assert_eq!(
+                    k.handoff_queue("w", "bot", &l)?.blockers,
+                    vec!["active_run"]
+                );
+                assert!(k.erase_workspace(f, false).is_err());
+                if case == "slice_cancel" {
+                    assert_eq!(k.cancel_suspended(f, &l, "turn")?.as_deref(), Some("turn"));
+                    assert!(
+                        k.claim_next_due_input(op("next"), &l, now + 40000)?
+                            .is_none()
+                    );
+                    return Ok(());
+                }
+                if case == "slice_missing" {
+                    k.db.execute("UPDATE foreground_execution_records SET record_json=NULL WHERE record_id='turn'",[])?;
+                }
+                if case == "slice_corrupt" {
+                    k.db.execute("UPDATE foreground_execution_records SET record_json='{}' WHERE record_id='turn'",[])?;
+                }
+                let next = k
+                    .claim_next_due_input(op("next"), &l, now + 40000)?
+                    .unwrap();
+                assert_eq!(next.lease_generation, claim.lease_generation + 1);
+                k.transition_attempt(
+                    op("slice-start"),
+                    &id,
+                    next.version,
+                    Transition::Running(if case == "slice_same_turn" {
+                        "turn"
+                    } else {
+                        "next"
+                    }),
+                )?;
+                assert_eq!(
+                    count(
+                        &k.db,
+                        "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown'"
+                    ),
+                    1,
+                    "{case}"
+                );
+                return Ok(());
+            }
             let row = json!({"kind":"agent_turn","id":"turn","turnId":"turn","turnKind":"user","meta":{"streamInterrupted":true,"diagnosticTiming":{"outcome":"error"}},"rounds":[{"toolCalls":[{
               "toolCallId":"tool","capabilityId":if case=="write"{"local.file.write"}else{"local.file.read"},
               "effectStatus":"success","evidenceRef":if case=="missing_evidence"{""}else{"evidence"}

@@ -302,6 +302,7 @@ pub struct NativeProjectHost {
     runner: ProjectAgentRunner,
     failure_holds: Mutex<HashMap<String, FailureHold>>,
 
+    active_inputs: Mutex<HashMap<String, foreground::ActiveInput>>,
     active_wake_trials: Mutex<HashSet<String>>,
     active_wakes: Mutex<HashMap<String, ActiveWakeEntry>>,
     active_candidate_reviews: Arc<Mutex<HashMap<(String, String), ActiveWakeEntry>>>,
@@ -568,6 +569,7 @@ impl NativeProjectHost {
             runner,
             failure_holds: Mutex::new(HashMap::new()),
 
+            active_inputs: Mutex::default(),
             active_wake_trials: Mutex::new(HashSet::new()),
             active_wakes: Mutex::new(HashMap::new()),
             active_candidate_reviews: Arc::new(Mutex::new(HashMap::new())),

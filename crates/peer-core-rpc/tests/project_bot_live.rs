@@ -973,6 +973,27 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
             .iter()
             .any(|m| m["kind"] == "agent_reply")
     );
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status,original,current,closed):(String,String,String,usize)=db.query_row(
+            "SELECT a.state,s.original_turn_id,a.model_turn_id,(SELECT count(*) FROM foreground_execution_state r WHERE r.attempt_id=a.attempt_id AND r.phase='closed')
+            FROM turn_attempts a JOIN foreground_slices s USING(attempt_id) WHERE a.input_id='rpc-yield'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(original, first_id);
+        assert_eq!(current, resumed_id);
+        if status == "cancelled" {
+            assert_eq!(closed, 2);
+            break;
+        }
+        assert_eq!(status, "running");
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(db);
     client.shutdown(handle).await;
     assert_eq!(req_count.load(Ordering::SeqCst), 15);
     mock.abort();

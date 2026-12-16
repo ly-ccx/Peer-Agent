@@ -99,7 +99,7 @@ impl NativeProjectHost {
         let Some((attempt, admission)) = prepared.head else {
             return Ok(());
         };
-        if cancel.is_cancelled() || !self.holds_lease_generation(w, &prepared.epoch) {
+        if !self.holds_lease_generation(w, &prepared.epoch) {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let profile = self
@@ -109,6 +109,31 @@ impl NativeProjectHost {
             .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
         let mut fg = Foreground::open(self, &profile)?;
         let f = fg.fence(self, w)?;
+        if cancel.is_cancelled() {
+            if let Some(turn_id) = fg
+                .kernel
+                .cancel_suspended(f, &fg.logical, &attempt)
+                .map_err(error)?
+            {
+                self.runner().set_activity_phase(w, "stopped", None, true);
+                report.last_turn = Some(AgentTurnOutcome {
+                    turn_id,
+                    end: TurnEndKind::UserStopped,
+                    spawned_session_ids: vec![],
+                    messaged_session_ids: vec![],
+                    coordination_event_ids: vec![],
+                    matter_changes: vec![],
+                    tool_calls: 0,
+                    evidenced_results: vec![],
+                    question: None,
+                    failure_hold: None,
+                    failure_card_in_thread: false,
+                    delivery_commit_failed: false,
+                    halt_foreground: true,
+                });
+            }
+            return Ok(());
+        }
         if let Some((id, Some(m))) = fg
             .kernel
             .queued_target(w, &fg.bot, &fg.logical)
@@ -173,14 +198,20 @@ impl NativeProjectHost {
                         attempt_id: attempt.clone(),
                     },
                     None,
-                    facts.default_retryable() && reason != CauseCode::ModelMismatch,
+                    facts.default_retryable()
+                        && !matches!(reason, CauseCode::ModelMismatch | CauseCode::BindingInvalid),
                     true,
                 )
                 .map_err(|_| ProjectError::code("ADMISSION_DENIED"))
         };
         let key = uuid::Uuid::new_v4().to_string();
-        report.inputs_consumed = 1;
+        report.inputs_consumed = usize::from(!input.continuation);
         if let Err(cause) = check() {
+            let cause = if input.continuation {
+                CauseCode::BindingInvalid
+            } else {
+                cause
+            };
             fg.kernel
                 .transition_attempt(
                     db::Operation {
@@ -292,7 +323,13 @@ impl NativeProjectHost {
                     key: &uuid::Uuid::new_v4().to_string(),
                 };
                 match &result {
-                    Ok(out) if matches!(out.end, TurnEndKind::ReplyCommitted { .. }) => {}
+                    Ok(out)
+                        if matches!(
+                            out.end,
+                            TurnEndKind::ReplyCommitted { .. }
+                                | TurnEndKind::Yielded
+                                | TurnEndKind::UserStopped
+                        ) => {}
                     _ if let Some(v) = fg
                         .kernel
                         .sealed_attempt_version(fence, &fg.logical, &claim)
@@ -368,5 +405,75 @@ impl NativeProjectHost {
             .map_err(error)?
             .is_some();
         Ok(())
+    }
+}
+
+pub(super) struct ActiveInput {
+    workspace: String,
+    original: String,
+    cancel: CancellationToken,
+}
+pub(crate) struct ActiveInputGuard<'a>(&'a NativeProjectHost, String);
+impl Drop for ActiveInputGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.active_inputs.lock() {
+            active.remove(&self.1);
+        }
+    }
+}
+impl NativeProjectHost {
+    pub(crate) fn active_input_guard(
+        &self,
+        w: &str,
+        original: String,
+        turn: &str,
+        cancel: CancellationToken,
+    ) -> Result<ActiveInputGuard<'_>, ProjectError> {
+        let mut active = self
+            .active_inputs
+            .lock()
+            .map_err(|_| ProjectError::code("foreground_attempt_fenced"))?;
+        if active.contains_key(turn) {
+            return Err(ProjectError::code("foreground_attempt_fenced"));
+        }
+        active.insert(
+            turn.into(),
+            ActiveInput {
+                workspace: w.into(),
+                original,
+                cancel,
+            },
+        );
+        Ok(ActiveInputGuard(self, turn.into()))
+    }
+    pub fn stop_logical_input(&self, w: &str, id: &str) -> bool {
+        if !self.holds_lease(w) {
+            return false;
+        }
+        let suspended = || -> Option<String> {
+            let profile = self.profiles.read(w).filter(BotProfile::is_active)?;
+            let mut fg = Foreground::open(self, &profile).ok()?;
+            let f = fg.fence(self, w).ok()?;
+            fg.kernel.cancel_suspended(f, &fg.logical, id).ok()?
+        };
+        if let Some(turn) = suspended() {
+            if self
+                .runner()
+                .activity_for(w)
+                .is_some_and(|a| a.turn_id == turn)
+            {
+                self.runner().set_activity_phase(w, "stopped", None, true);
+            }
+            return true;
+        }
+        if let Ok(active) = self.active_inputs.lock()
+            && let Some((_, input)) = active.iter().find(|(current, row)| {
+                row.workspace == w && (current.as_str() == id || row.original == id)
+            })
+        {
+            input.cancel.cancel();
+            return true;
+        }
+        false
     }
 }
