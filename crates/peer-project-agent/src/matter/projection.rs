@@ -75,9 +75,11 @@ impl Cursor {
     }
 }
 
-pub(super) fn run_plan_snapshot(home: &Path, scope: &str, run: &Value) -> Option<Value> {
-    let plan =
-        crate::supervisor::checkpoint::worker_projection(home, run["planId"].as_str()?).ok()?;
+pub(super) fn run_plan_snapshot(read: &MatterRead<'_>, scope: &str, run: &Value) -> Option<Value> {
+    let plan = crate::supervisor::checkpoint::project(
+        read.worker_snapshot(run["planId"].as_str()?, run["runId"].as_str()?)
+            .ok()??,
+    );
     let origin = &plan["delegationOrigin"];
     (origin["workspaceId"] == scope
         && origin["matterId"] == run["matterId"]
@@ -87,7 +89,7 @@ pub(super) fn run_plan_snapshot(home: &Path, scope: &str, run: &Value) -> Option
         .then_some(plan)
 }
 
-fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
+fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) {
     if run["git"]["clean"] == true
         && run["git"]["filesChanged"] == 0
         && run["git"]["baseSha"]
@@ -99,7 +101,7 @@ fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
     }
     if run["failureCode"] == "matter_delivery_persist_failed"
         && run["deliveryReasonCode"].is_null()
-        && let Some(plan) = run_plan_snapshot(home, scope, run)
+        && let Some(plan) = run_plan_snapshot(read, scope, run)
         && plan["delegationOrigin"]["followUpEpoch"]
             .as_u64()
             .unwrap_or(0)
@@ -114,7 +116,7 @@ fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
             .as_str()
             .is_none_or(|reason| reason.trim().is_empty())
     {
-        let plan = run_plan_snapshot(home, scope, run);
+        let plan = run_plan_snapshot(read, scope, run);
         let reason = plan.as_ref().and_then(execution::run_block_reason);
         run["blockReason"] = json!(
             reason
@@ -133,7 +135,7 @@ fn project_run_host_status(home: &Path, scope: &str, run: &mut Value) {
     if matches!(
         run["hostStatus"].as_str(),
         Some("result_ready" | "verification_failed")
-    ) && let Some(plan) = run_plan_snapshot(home, scope, run)
+    ) && let Some(plan) = run_plan_snapshot(read, scope, run)
         && plan["delegationOrigin"]["followUpEpoch"]
             .as_u64()
             .unwrap_or_default()
@@ -279,7 +281,7 @@ fn row_summary(
             || latest_run["state"] == "blocked"
             || latest_run["hostStatus"] == "blocked"
         {
-            project_run_host_status(home, scope, &mut latest_run);
+            project_run_host_status(read, scope, &mut latest_run);
             if let Some(status) = latest_run["hostStatus"].as_str() {
                 latest_host_status = Some(status.to_owned());
             }
@@ -417,20 +419,6 @@ fn superseded_worker_wait(doc: &Value, latest: Option<&Value>) -> bool {
         .is_some_and(|(waiting, latest)| waiting != latest)
 }
 
-/// The model catalog uses the bound checkpoint's acceptance set.
-fn acceptance_evidence_refs(home: &Path, scope: &str, run: &Value) -> Vec<String> {
-    run_plan_snapshot(home, scope, run)
-        .map(|p| review::result_evidence(&p))
-        .unwrap_or_else(|| {
-            run["evidenceRefs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-}
-
 impl MatterService {
     pub fn list(&self, scope: &str, page: &ListPage) -> Result<Value> {
         if !is_valid_workspace_id(scope) {
@@ -550,7 +538,7 @@ impl MatterService {
             };
             for run in &mut runs {
                 execution::retain_human_timeline_evidence(run);
-                project_run_host_status(&self.home, scope, run);
+                project_run_host_status(read, scope, run);
             }
             if offset == 0
                 && let Some(run) = runs.first_mut()
@@ -663,7 +651,7 @@ impl MatterService {
                 latest["runId"] = json!(active_id);
             }
         }
-        project_run_host_status(&self.home, scope, &mut run);
+        project_run_host_status(read, scope, &mut run);
         Ok(Some(summarize_run(&run)))
     }
 
@@ -957,10 +945,10 @@ impl MatterService {
             let provenance = peer_store::ToolProvenance::new(&self.home);
             for run in &mut runs {
                 execution::retain_human_timeline_evidence(run);
-                project_run_host_status(&self.home, scope, run);
-                let indexed = run["planId"].as_str()
-                    .and_then(|plan| provenance.list_for_plan(plan, None).ok()).unwrap_or_default();
-                let accepted = acceptance_evidence_refs(&self.home, scope, run);
+                project_run_host_status(read, scope, run);
+                let checkpoint=run_plan_snapshot(read,scope,run);
+                let indexed=checkpoint.as_ref().and_then(|p|provenance.list_for_plan_record(p,None).ok()).unwrap_or_default();
+                let accepted=checkpoint.as_ref().map(review::result_evidence).unwrap_or_default();
                 run["evidenceCatalog"] = json!(indexed.iter()
                     .filter(|row| (row["planId"].is_string() && row["planId"] == run["planId"]
                             || row["planId"].is_null() && run["workerConversationId"].is_string()

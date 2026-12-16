@@ -1,189 +1,52 @@
 use super::{spec_files, *};
-use crate::{SessionSupervisor, WorkSessionReport};
+use crate::SessionSupervisor;
 
-pub(super) struct DeliveryFact {
-    report: WorkSessionReport,
-    plan: Value,
-    artifacts: Vec<Value>,
-}
-
-pub(super) fn verified_delivery(
-    home: &Path,
-    supervisor: &SessionSupervisor,
-    scope: &str,
-    request: &DeliveryRequest,
-) -> Result<Option<DeliveryFact>> {
-    validate_text(&request.summary, MAX_TEXT)?;
-    let (session, epoch) = match (&request.session_id, request.follow_up_epoch) {
-        (Some(session), Some(epoch)) => (session, epoch),
-        (None, None) => return Ok(None),
-        _ => return Err(invalid()),
-    };
-    validate_key(session)?;
-    let unavailable = || MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED");
-    let report = supervisor
-        .read_report(scope, session)
-        .map_err(|_| unavailable())?;
-    let plan = supervisor
-        .find_plan_by_session(scope, session)
-        .ok_or_else(unavailable)?;
-    if plan["delegationOrigin"]["matterId"].is_string() {
-        return Err(MatterError::Rejected("MATTER_REVIEW_REQUIRED"));
-    }
-    if !report.summary.accepted
-        || report.summary.follow_up_epoch.unwrap_or_default() != epoch
-        || plan["updatedAt"] != report.summary.updated_at
-        || report.evidence_refs.is_empty()
-        || report.evidence_refs.len() > 100
-    {
-        return Err(unavailable());
-    }
-    let indexed = peer_store::ToolProvenance::new(home)
-        .list_for_plan_record(&plan, None)
-        .map_err(|_| unavailable())?;
-    let mut seen = HashSet::new();
-    let mut artifacts = Vec::new();
-    for row in indexed.iter().filter(|row| {
-        row["evidenceRef"].as_str().is_some_and(|reference| {
-            report
-                .evidence_refs
-                .iter()
-                .any(|wanted| wanted == reference)
-        })
-    }) {
-        let owner = &row["conversationId"];
-        if row["planId"] != plan["planId"]
-            && ![
-                &plan["conversationId"],
-                &plan["delegationOrigin"]["workerConversationId"],
-                &plan["delegationOrigin"]["verifierConversationId"],
-            ]
-            .contains(&owner)
-        {
-            continue;
-        }
-        for reference in row["artifactRefs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            if crate::memory_secret_reason(reference).is_none() && seen.insert(reference) {
-                artifacts.push(json!({"ref":reference,"evidenceRef":row["evidenceRef"]}));
-                if artifacts.len() == 20 {
-                    break;
-                }
-            }
-        }
-        if artifacts.len() == 20 {
-            break;
-        }
-    }
-    Ok(Some(DeliveryFact {
-        report,
-        plan,
-        artifacts,
-    }))
-}
-
-pub(super) fn authorize_delivery(
+/// Session-based delivery cannot prove which immutable result was reviewed.
+pub(super) fn waived_delivery(
     tx: &MatterRead<'_>,
     doc: &Value,
     request: &DeliveryRequest,
-    fact: Option<DeliveryFact>,
 ) -> Result<Value> {
-    let id = matter_id(doc)?;
-    let done: DoneMeans = parse(doc["doneMeans"].clone())?;
-    let Some(fact) = fact else {
-        let DoneMeans::Items(items) = &done else {
-            return Err(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"));
-        };
-        if items.is_empty()
-            || items.iter().any(|item| {
-                item.status != CriterionStatus::Waived || item.waiver_receipt_ref.is_none()
-            })
-        {
-            return Err(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"));
-        }
-        return Ok(json!({
-            "summary":request.summary,"deliveredAt":now(),"briefRevision":doc["briefRevision"],
-            "targetVersion":doc["briefRevision"],"commit":null,"evidenceRefs":[],"artifacts":[],
-            "waiverReceiptRefs":items.iter().filter_map(|item|item.waiver_receipt_ref.as_deref()).collect::<Vec<_>>(),
-        }));
-    };
-    let epoch = request.follow_up_epoch.ok_or_else(invalid)?;
-    let run = tx.run(
-        id,
-        request.session_id.as_deref().ok_or_else(invalid)?,
-        epoch,
-    )?;
-    if run["state"] != "settled"
-        || run["briefRevision"] != doc["briefRevision"]
-        || doc["reopenedAt"]
-            .as_str()
-            // Older projections stored the lifetime of the plan. The accepted
-            // plan is the authority for the verified epoch, even before refresh.
-            .is_some_and(|at| run_started_at(&fact.plan, epoch).is_none_or(|started| started < at))
+    if request.session_id.is_some()
+        || request.follow_up_epoch.is_some()
+        || request.review_id.is_some()
     {
-        return Err(MatterError::Rejected("DELIVERY_EVIDENCE_STALE"));
+        return Err(MatterError::Rejected("UPGRADE_REQUIRED"));
     }
-    let evidence: HashSet<_> = fact.report.evidence_refs.iter().cloned().collect();
-    let checks: Vec<(&str, &str)> = match &done {
-        DoneMeans::Text(text) => vec![("matter", text)],
-        DoneMeans::Items(items) => items
-            .iter()
-            .filter(|item| item.status != CriterionStatus::Waived)
-            .map(|item| (item.id.as_str(), item.text.as_str()))
-            .collect(),
+    validate_text(&request.summary, MAX_TEXT)?;
+    let DoneMeans::Items(items) = parse(doc["doneMeans"].clone())? else {
+        return Err(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"));
     };
-    for (id, description) in checks {
-        if !fact.plan["successCriteria"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|criterion| criterion["id"] == id && criterion["description"] == description)
-            || (!crate::acceptance::criterion_verified_by_independent_report(
-                &fact.plan, id, &evidence,
-            ) && !fact.plan["modelReviews"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|review| {
-                    review["criterionId"] == id
-                        && review["passed"] == true
-                        && review["evidenceRefs"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .any(|reference| evidence.contains(reference))
-                }))
-        {
-            return Err(MatterError::Rejected("DELIVERY_CRITERION_UNVERIFIED"));
-        }
-    }
-    let receipt = &fact.plan["resultAcceptance"];
-    if !matches!(fact.report.verdict_outcome.as_str(), "verified" | "passed")
-        && fact.report.summary.accepted_by.as_deref() != Some("user")
-    {
+    if items.is_empty() {
         return Err(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"));
     }
-    let artifacts: Vec<_> = fact
-        .artifacts
-        .into_iter()
-        .map(|mut artifact| {
-            artifact["git"] = run["git"].clone();
-            artifact["targetVersion"] = fact.plan["updatedAt"].clone();
-            artifact
-        })
-        .collect();
+    for item in &items {
+        let receipt = item
+            .waiver_receipt_ref
+            .as_deref()
+            .filter(|_| item.status == CriterionStatus::Waived)
+            .ok_or(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"))?;
+        let approval = tx
+            .decision_receipt(matter_id(doc)?, receipt)?
+            .ok_or(MatterError::Rejected("USER_RECEIPT_REQUIRED"))?;
+        if approval["answerOptionId"] != "approve"
+            || approval["targetBriefRevision"]
+                .as_u64()
+                .and_then(|v| v.checked_add(1))
+                != doc["briefRevision"].as_u64()
+            || !approval["approveDoneMeans"].as_array().is_some_and(|a| {
+                a.iter().any(|c| {
+                    c["id"] == item.id && c["text"] == item.text && c["status"] == "waived"
+                })
+            })
+        {
+            return Err(MatterError::Rejected("USER_RECEIPT_REQUIRED"));
+        }
+    }
     Ok(json!({
-        "summary":request.summary, "deliveredAt":now(), "sessionId":request.session_id,
-        "followUpEpoch":request.follow_up_epoch, "briefRevision":doc["briefRevision"],
-        "targetVersion":fact.plan["updatedAt"], "commit":fact.plan["deliveryHandoff"]["commitSha"],
-        "git":run["git"], "evidenceRefs":fact.report.evidence_refs, "artifacts":artifacts,
-        "trust": if matches!(fact.report.verdict_outcome.as_str(), "verified" | "passed") { "verified" } else { "stated" },
-        "acceptance":receipt,
+        "summary":request.summary,"deliveredAt":now(),"briefRevision":doc["briefRevision"],
+        "targetVersion":doc["briefRevision"],"commit":null,"evidenceRefs":[],"artifacts":[],
+        "waiverReceiptRefs":items.iter().filter_map(|item|item.waiver_receipt_ref.as_deref()).collect::<Vec<_>>(),
     }))
 }
 

@@ -229,9 +229,23 @@ impl MatterService {
                     .map_err(|_| stale())?;
                 let plan = live_plan
                     .cloned()
-                    .or_else(|| supervisor.find_plan_by_session(scope, &version.session_id))
+                    .or_else(|| projection::run_plan_snapshot(tx, scope, &run))
                     .ok_or_else(stale)?;
                 let origin = &plan["delegationOrigin"];
+                if run["resultId"] != version.result_revision
+                    || run["runId"] != plan["checkpointRun"]
+                    || run["executionOutcome"] != "completed"
+                    || run["attemptNo"] != origin["attemptNo"]
+                    || !matches!(
+                        run["verificationStatus"].as_str(),
+                        Some("passed" | "skipped")
+                    )
+                    || (run["verificationStatus"] == "skipped"
+                        && !acceptance::independent_verifier_not_required(&plan))
+                    || !tx.current_result(id, &version.result_revision)?
+                {
+                    return Err(stale());
+                }
                 if run["state"] != "settled"
                     || run["briefRevision"] != doc["briefRevision"]
                     || origin["matterId"] != id
@@ -271,7 +285,7 @@ impl MatterService {
                     )?);
                 }
                 Ok(CandidateFacts {
-                    version: json!({"result":version,"git":git_version}),
+                    version: json!({"result":version,"git":git_version,"reviewRevision":plan["reviewRevision"]}),
                     plan: Some(plan),
                     run,
                     rows,
@@ -328,7 +342,7 @@ impl MatterService {
             else {
                 continue;
             };
-            let Some(plan) = supervisor.find_plan_by_session(scope, session) else {
+            let Some(plan) = projection::run_plan_snapshot(tx, scope, &run) else {
                 continue;
             };
             let review = &plan["deliveryBinding"];
@@ -685,14 +699,22 @@ impl MatterService {
         plan_override: Option<&Value>,
     ) -> Result<Value> {
         validate_text(&request.summary, MAX_TEXT)?;
-        if request.session_id.is_some() || request.follow_up_epoch.is_some() {
-            return Err(invalid());
-        }
+
         let review = doc["review"].clone();
         if request.review_id.as_deref() != review["reviewId"].as_str() {
             return Err(stale());
         }
         let (facts, checks) = self.complete_review(supervisor, tx, doc, plan_override)?;
+        if request
+            .session_id
+            .as_ref()
+            .is_some_and(|s| facts.run["sessionId"] != *s)
+            || request
+                .follow_up_epoch
+                .is_some_and(|e| facts.run["followUpEpoch"] != e)
+        {
+            return Err(stale());
+        }
         let plan = facts.plan.as_ref().unwrap_or(&Value::Null);
         if facts.plan.is_some() && !plan["resultAcceptance"]["acceptedAt"].is_string() {
             return Err(MatterError::Rejected("SESSION_ACCEPTANCE_REQUIRED"));

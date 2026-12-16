@@ -388,6 +388,35 @@ impl MatterWrite<'_> {
     }
 }
 
+const WORKER_INVENTORY:&str="
+        SELECT m.scope,m.owner_bot_id,json_object('workspaceId',p.scope,'matterId',p.matter_id,'sessionId',p.session_id,
+        'epoch',p.epoch,'attempt',p.attempt_no,'operation',p.operation_id,'revision',p.brief_revision,
+        'title',m.document->>'title','state',p.state,'runId',p.run_id,'planId',coalesce(c.plan_id,p.plan_id),
+        'version',c.version,'resume',json(coalesce(c.resume_json,p.selection_json)),'progress',json(c.progress_json),
+        'successor',(SELECT s.successor FROM matter_successors s JOIN matter_runs n ON n.scope=s.scope AND n.matter_id=p.matter_id
+         AND n.run_id=s.successor WHERE s.scope=p.scope AND s.previous=p.run_id AND s.phase='activated'),
+        'reviewRevision',t.review_revision,'resultId',t.result_id,'verification',json(t.verification_json),'diagnostic',json(p.diagnostic_json),'run',json(r.document),'binding',json(x.resource_json->'deliveryBinding'),'contract',json(r.contract_json))
+        FROM dispatch_preparations p JOIN matter_documents m USING(scope,matter_id)
+        LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id
+        LEFT JOIN run_documents r ON r.run_id=p.run_id LEFT JOIN run_resources x ON x.run_id=p.run_id LEFT JOIN matter_results t ON t.run_id=p.run_id
+        WHERE (p.state IN ('blocked','cancelled') OR (p.state='committed' AND EXISTS(SELECT 1 FROM worker_plan_heads h WHERE h.run_id=p.run_id))) AND (?1 IS NULL OR coalesce(c.plan_id,p.plan_id)=?1)";
+
+impl MatterRead<'_> {
+    /// Resolve a single bound Worker from the caller's authenticated snapshot.
+    pub fn worker_snapshot(&self, plan: &str, run: &str) -> Stored<Option<Value>> {
+        let mut q = self.db.prepare_cached(&format!(
+            "{WORKER_INVENTORY} AND p.scope=?2 AND p.run_id=?3 AND p.state='committed'"
+        ))?;
+        let raw = q
+            .query_row(params![plan, self.scope, run], |row| {
+                row.get::<_, String>(2)
+            })
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(|_| E::Invalid))
+            .transpose()
+    }
+}
+
 // Selection records never enter the scheduler. The host builds a transient
 // session summary from these fields solely for compatibility and correction.
 impl crate::matter::MatterStore {
@@ -399,18 +428,7 @@ impl crate::matter::MatterStore {
         kernel.admit(None)?;
         let tx = kernel.db.transaction()?;
         crate::matter::erasure::check_pending(&tx)?;
-        let mut q=tx.prepare("
-        SELECT m.scope,m.owner_bot_id,json_object('workspaceId',p.scope,'matterId',p.matter_id,'sessionId',p.session_id,
-        'epoch',p.epoch,'attempt',p.attempt_no,'operation',p.operation_id,'revision',p.brief_revision,
-        'title',m.document->>'title','state',p.state,'runId',p.run_id,'planId',coalesce(c.plan_id,p.plan_id),
-        'version',c.version,'resume',json(coalesce(c.resume_json,p.selection_json)),'progress',json(c.progress_json),
-        'successor',(SELECT s.successor FROM matter_successors s JOIN matter_runs n ON n.scope=s.scope AND n.matter_id=p.matter_id
-         AND n.run_id=s.successor WHERE s.scope=p.scope AND s.previous=p.run_id AND s.phase='activated'),
-        'reviewRevision',t.review_revision,'resultId',t.result_id,'verification',json(t.verification_json),'diagnostic',json(p.diagnostic_json),'run',json(r.document),'binding',json(x.resource_json->'deliveryBinding'),'contract',json(r.contract_json))
-        FROM dispatch_preparations p JOIN matter_documents m USING(scope,matter_id)
-        LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id
-        LEFT JOIN run_documents r ON r.run_id=p.run_id LEFT JOIN run_resources x ON x.run_id=p.run_id LEFT JOIN matter_results t ON t.run_id=p.run_id
-        WHERE (p.state IN ('blocked','cancelled') OR (p.state='committed' AND EXISTS(SELECT 1 FROM worker_plan_heads h WHERE h.run_id=p.run_id))) AND (?1 IS NULL OR coalesce(c.plan_id,p.plan_id)=?1)")?;
+        let mut q = tx.prepare(WORKER_INVENTORY)?;
         let mut records = vec![];
         let mut owners = std::collections::HashMap::new();
         for row in q.query_map([plan], |r| {

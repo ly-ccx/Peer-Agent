@@ -296,6 +296,16 @@ impl MatterWrite<'_> {
 }
 
 impl MatterRead<'_> {
+    pub fn current_result(&self, matter: &str, result: &str) -> Stored<bool> {
+        Ok(self.db.prepare("SELECT 1 FROM matter_results t JOIN authorized_run_slots a USING(run_id)
+        JOIN worker_plan_heads h USING(run_id) JOIN matter_documents m ON m.matter_id=t.matter_id AND m.scope=t.workspace_id
+        WHERE t.workspace_id=? AND t.matter_id=? AND t.result_id=? AND a.state='settled' AND t.brief_revision=m.brief_revision
+        AND ((t.verification_status='passed' AND t.verification_json->>'$.deterministic_gate.state'='passed'
+              AND t.verification_json->>'$.semantic_verification.state'='passed')
+          OR (t.verification_status='skipped' AND (json_type(t.verification_json)='null' OR
+              (t.verification_json->>'$.deterministic_gate.state'='passed' AND t.verification_json->>'$.semantic_verification.state'='skipped'))))
+        AND t.finalization_status NOT IN ('unknown','superseded') AND NOT EXISTS(SELECT 1 FROM review_leases l WHERE l.result_id=t.result_id AND l.state!='completed')")?.exists(params![self.scope,matter,result])?)
+    }
     pub fn is_live_worker_slot(
         &self,
         matter: &str,

@@ -100,7 +100,7 @@ pub(super) fn checkpoint(plan: &Value) -> Result<WorkerCheckpoint, ProjectError>
         progress,
     })
 }
-fn project(row: Value) -> Value {
+pub(crate) fn project(row: Value) -> Value {
     let resume = &row["resume"];
     let run = &row["run"];
     let progress = &row["progress"];
@@ -220,8 +220,7 @@ fn project(row: Value) -> Value {
                 Some("rejected") => Some(false),
                 _ => None,
             };
-            plan["verificationReport"] =
-                json!({"passed":passed,"summary":receipt["summary"],"error":receipt["error"]});
+            plan["verificationReport"] = json!({"passed":passed,"summary":receipt["summary"],"error":receipt["error"],"evidenceRefs":receipt["report"]["evidenceRefs"],"failedCriteria":receipt["report"]["failedCriteria"]});
         }
         plan["verificationV2"] = check;
     }

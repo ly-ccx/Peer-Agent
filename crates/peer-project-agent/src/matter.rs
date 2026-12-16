@@ -911,11 +911,6 @@ impl MatterService {
             .as_ref()
             .map(|_| supervisor.transition_lock_for_matter())
             .transpose()?;
-        let delivery_fact = input
-            .delivery
-            .as_ref()
-            .filter(|request| request.review_id.is_none())
-            .map(|request| execution::verified_delivery(&self.home, supervisor, op.scope, request));
         let commit = self.mutate(
             &op,
             &json!([
@@ -926,6 +921,13 @@ impl MatterService {
                 input
             ]),
             |tx| {
+                // mutate checks the original operation fingerprint before this
+                // point, so a previously committed legacy receipt remains replayable.
+                if input.delivery.as_ref().is_some_and(|d| {
+                    d.review_id.is_none() && (d.session_id.is_some() || d.follow_up_epoch.is_some())
+                }) {
+                    return Err(MatterError::Rejected("UPGRADE_REQUIRED"));
+                }
                 let mut doc = checked(tx, id, versions)?;
                 require_active(&doc)?;
                 if input.status != Some(Status::Delivered) && tx.has_dispatch_intent(id)? {
@@ -1036,9 +1038,7 @@ impl MatterService {
                             let delivery = if request.review_id.is_some() {
                                 self.review_delivery(supervisor, tx, &mut doc, request)?
                             } else {
-                                let fact = delivery_fact
-                                    .ok_or(MatterError::Rejected("DELIVERY_EVIDENCE_REQUIRED"))??;
-                                execution::authorize_delivery(tx, &doc, request, fact)?
+                                execution::waived_delivery(tx, &doc, request)?
                             };
                             last = Some(Self::record_delivery(
                                 &op,

@@ -293,7 +293,7 @@ impl MatterService {
                         result => result?,
                     }
                 } else {
-                    execution::authorize_delivery(tx, &doc, &request, None)?
+                    execution::waived_delivery(tx, &doc, &request)?
                 };
                 let activity = Self::record_delivery(&op, tx, &mut doc, &summary, delivery)?;
                 set_state(&mut doc, Status::Delivered, None)?;

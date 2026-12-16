@@ -259,83 +259,168 @@ fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
 #[test]
 fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
     use peer_store::{
-        HostToolEvidence,
+        matter::v10 as db,
         memory_governance::{CandidateChannel, CandidateState},
     };
-
     let home = tempfile::tempdir().unwrap();
-    let service = MatterService::fixture(home.path(), "matter-candidate");
-    let supervisor = SessionSupervisor::new(home.path(), None);
-    let scope = "matter-candidate";
-    let created = service.create_user(scope, "create", brief()).unwrap();
-    let id = created.receipt["matterId"].as_str().unwrap();
-    service
-        .comment_user(scope, "comment", id, "Unverified working note")
-        .unwrap();
-    assert!(service.outbox(scope).unwrap().is_empty());
-    let at = now();
-    let evidence = (HostToolEvidence {
-        conversation_id: "worker-delivery",
-        plan_id: Some("matter-verified-plan"),
-        stream_id: None,
-        tool_name: "check",
-        capability_id: "local.shell.exec",
-        tool_call_id: "verification",
-        grant: &json!({"toolCallId":"verification","grantId":"grant",
-                    "granted":true,"duration":"once","decidedAt":at}),
-        result: &json!({"toolCallId":"verification","status":"success","completedAt":at,
-                    "outputPreview":{},"evidence":{"toolCallId":"verification",
-                    "evidenceId":"matter-evidence","summary":"Compatibility verified",
-                    "artifactRefs":["artifact:test-report"]}}),
-    })
-    .project(home.path(), None)
-    .unwrap();
-    let evidence_ref = evidence[0]["evidenceRef"].as_str().unwrap();
-    supervisor
-        .save_plan_json(&json!({
-            "planId":"matter-verified-plan","conversationId":"worker-delivery","title":"Verify",
-            "goal":"Check persistence","status":"completed","updatedAt":at,"createdAt":at,
-            "delegationOrigin":{"workspaceId":scope,"sessionId":"run-id","phase":"completed",
-                "independentVerifier":"passed","followUpEpoch":1},
-            "tasks":[{"taskId":"compatibility","status":"completed","evidenceRefs":[evidence_ref]}],
-            "successCriteria":[{"id":"old","kind":"model_review","description":"Old files remain readable"}],
-            "verificationReport":{"passed":true,"evidenceRefs":[evidence_ref]},
-            "criterionResults":[{"criterionId":"old","hostToolProvenance":evidence}],
-            "resultAcceptance":{"acceptedBy":"policy","acceptedAt":at},
-        }))
-        .unwrap();
-    reserve(&service, scope, id, "run-id", 1);
-    let delivery = || {
-        parse(
-            json!({"status":"delivered","delivery":{"summary":"Compatibility verified",
-            "sessionId":"run-id","followUpEpoch":1}}),
-        )
-        .unwrap()
+    let workspace = tempfile::tempdir().unwrap();
+    let host = crate::NativeProjectHost::new(home.path(), "candidate", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
+    let scope = &entry.workspace_id;
+    host.ensure_lease(scope).unwrap();
+    let parent = host.logical_main(&profile).unwrap();
+    let supervisor = host.supervisor();
+    let service = MatterService::new(home.path());
+    let opened=service.dispatch_supervised(supervisor,&LiveDispatch{scope,workspace:workspace.path(),conversation_id:&parent,anchors:&["input".to_owned()],holds_lease:true},&json!({"operationId":"dispatch","title":"Check settings","goal":"Verify the assigned work","doneMeans":"Old files remain readable","deliveryContract":"research_report","specBody":"Confirm persistence across restart.","isolation":"none"})).unwrap();
+    let id = opened["matterId"].as_str().unwrap();
+    let session = opened["runId"].as_str().unwrap();
+    let mut plan = supervisor.find_plan_by_session(scope, session).unwrap();
+    let doc = || service.store.read(scope, |r| r.unwrap().get(id)).unwrap();
+    let version = || current_versions(&doc());
+    let legacy = || {
+        parse(json!({"status":"delivered","delivery":{"summary":"Compatibility verified","sessionId":session,"followUpEpoch":0}})).unwrap()
     };
+    let before = doc();
     assert!(matches!(
-        service.update_user(
-            &supervisor,
-            scope,
-            "deliver",
-            id,
-            versions(2, 1),
-            delivery()
-        ),
-        Err(MatterError::ClosingBlocked(blockers))
-            if matches!(blockers.as_slice(), [MatterClosingBlocker::ActiveRun { session_id, .. }]
-                if session_id == "run-id")
+        service.update_user(supervisor, scope, "old", id, version(), legacy()),
+        Err(MatterError::Rejected("UPGRADE_REQUIRED"))
     ));
-    let result = finish_fixture(&service, scope, id, "run-id", 1, "completed");
-    let apply = || {
-        service.update_user(
-            &supervisor,
+    assert_eq!(doc(), before);
+    // An imported exact receipt remains replayable even though the old
+    // command is no longer executable. A new fingerprint cannot reuse it.
+    let old = version();
+    let receipt = json!({"matterId":id,"status":"delivered","activityId":"old-receipt"});
+    service
+        .store
+        .mutate::<MatterStoreError>(
             scope,
-            "deliver",
-            id,
-            versions(2, 1),
-            delivery(),
+            "imported",
+            &json!([
+                "user",
+                ["update", id, old.revision, old.brief_revision, legacy()]
+            ]),
+            |_| Ok(receipt.clone()),
         )
+        .unwrap();
+    let replay = service
+        .update_user(supervisor, scope, "imported", id, old, legacy())
+        .unwrap();
+    assert!(replay.replay);
+    assert_eq!(replay.receipt, receipt);
+    let mut changed = legacy();
+    changed.delivery.as_mut().unwrap().summary = "Changed".into();
+    assert!(matches!(
+        service.update_user(supervisor, scope, "imported", id, old, changed),
+        Err(MatterError::Store(MatterStoreError::OperationConflict))
+    ));
+    assert_eq!(doc(), before);
+    let at = now();
+    let lease = service
+        .store
+        .acquire_worker_run_lease(scope, id, session, 0, chrono::Utc::now().timestamp_millis())
+        .unwrap();
+    let tool = json!({"id":"evidence","role":"assistant","streamId":"stream","nativeGoalPlanId":plan["planId"],"createdAt":at,
+            "permissionGrants":[{"toolCallId":"verification","grantId":"grant","granted":true,"duration":"once","decidedAt":at}],
+            "segments":[{"type":"tool-call","tool":"check","toolCallId":"verification","result":{"capabilityId":"local.shell.exec","toolCallId":"verification","status":"success","completedAt":at,"outputPreview":{},"evidence":{"toolCallId":"verification","permissionGrantId":"grant","evidenceId":"matter-evidence","summary":"Compatibility verified","artifactRefs":["artifact:test-report"]}}}]});
+    host.conversations()
+        .append_message_idempotent(session, &tool, &at, None)
+        .unwrap();
+    let rows = peer_store::ToolProvenance::new(home.path())
+        .list_for_conversation(session, None)
+        .unwrap();
+    let evidence_ref = rows[0]["evidenceRef"].as_str().unwrap();
+    plan["delegationOrigin"]["workerConversationId"] = json!(session);
+    plan["evidenceRefs"] = json!([evidence_ref]);
+    supervisor.save_plan_json(&plan).unwrap();
+    let mut kernel = db::MatterKernelV10::open_live(home.path()).unwrap();
+    let writer = kernel.workspace_writer_state(scope).unwrap().unwrap();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let op = |key| db::Operation {
+        key,
+        fence: db::Fence {
+            workspace: scope,
+            owner: &writer.owner,
+            generation: writer.generation,
+            now: now_ms,
+        },
     };
+    let r = db::Run {
+        matter: id,
+        run: &lease.run_id,
+        epoch: 0,
+        version: 2,
+    };
+    let result = kernel
+        .settle_run(
+            op("settle"),
+            r,
+            db::Evidence {
+                report_digest: "digest",
+                commit: None,
+                evidence_refs: vec![evidence_ref.to_owned()],
+                outcome: "completed",
+                lease_token: lease.fencing_token,
+            },
+        )
+        .unwrap();
+    let r = db::Run { version: 3, ..r };
+    kernel.record_verification(op("verify"),r,&result,1,"passed",&json!({"revision":"candidate","deterministic_gate":{"state":"passed"},"semantic_verification":{"state":"passed"},"verifierReceipt":{"verifierRunId":"verifier","report":{"evidenceRefs":[evidence_ref]}}})).unwrap();
+    let claim = kernel
+        .claim_finalization(op("claim"), r, &result, 2, now_ms + 10000)
+        .unwrap();
+    let [seq, generation, version_no]: [i64; 3] = serde_json::from_str(&claim).unwrap();
+    kernel
+        .commit_finalization(
+            op("close"),
+            r,
+            &result,
+            3,
+            db::Lease {
+                owner: &writer.owner,
+                seq,
+                generation,
+                version: version_no,
+            },
+            &db::Conclusion {
+                status: "no_reply",
+                summary: None,
+                error: None,
+                action: None,
+            },
+        )
+        .unwrap();
+    service
+        .store
+        .write(scope, |tx| {
+            tx.accept_worker_result(
+                &lease.run_id,
+                &json!({"acceptedBy":"policy","acceptedAt":at,"resultRevision":result}),
+            )
+        })
+        .unwrap();
+    let bot_op = |key| Operation {
+        scope,
+        id: key,
+        actor: Actor::MainBot(id),
+        memory_refs: &[],
+    };
+    let criterion = plan["successCriteria"][0]["id"].clone();
+    service.update(supervisor,bot_op("review"),id,version(),parse(json!({"review":{"candidate":{"sessionId":session,"followUpEpoch":0,"resultRevision":result},"criteria":[{"criterionId":criterion,"status":"met","summary":"Verified","evidenceRefs":[evidence_ref]}]}})).unwrap()).unwrap();
+    let review = doc()["review"]["reviewId"].clone();
+    let delivery = |s: &str, e: u64| {
+        parse(json!({"status":"delivered","delivery":{"summary":"Compatibility verified","reviewId":review,"sessionId":s,"followUpEpoch":e}})).unwrap()
+    };
+    let v = version();
+    let before = doc();
+    for (s, e) in [("spoof", 0), (session, 1)] {
+        assert!(
+            service
+                .update(supervisor, bot_op("spoof"), id, v, delivery(s, e))
+                .is_err()
+        );
+        assert_eq!(before, doc());
+    }
+    let apply = || service.update(supervisor, bot_op("deliver"), id, v, delivery(session, 0));
     let delivered = apply().unwrap();
     assert_eq!(delivered.receipt["status"], "delivered");
     assert!(apply().unwrap().replay);
@@ -352,6 +437,12 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
         generation: state.generation,
         now: chrono::Utc::now().timestamp_millis(),
     };
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let counters = || {
+        db.query_row("SELECT (SELECT count(*) FROM worker_mailbox),(SELECT count(*) FROM turn_attempts),(SELECT count(*) FROM timeline_outbox)",[],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap()
+    };
+    let before_collection = counters();
     let pending = k.pending_memory_deliveries(fence, &bot).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(
@@ -366,6 +457,7 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
             .unwrap(),
         0
     );
+    assert_eq!(before_collection, counters());
     let governance = crate::memory::migration::open_memory_governance(home.path()).unwrap();
     let candidate = governance
         .candidate(
@@ -381,7 +473,7 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
         json!({"sourceKind":"matter_delivery","policyEpoch":crate::memory::policy::effective_memory_policy(home.path(),scope).policy_epoch,"matterId":id,
             "activityId":delivered.receipt["activityId"],"trust":"verified",
             "summary":"Compatibility verified","evidenceRefs":[evidence_ref],
-            "sessionId":"run-id","followUpEpoch":1,"briefRevision":1,"targetVersion":result})
+            "sessionId":session,"followUpEpoch":0,"briefRevision":1,"targetVersion":result})
     );
 
     let pending = crate::memory::MemoryCurator::new(home.path())
@@ -390,46 +482,29 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
         .unwrap();
     assert!(pending.project_only);
     assert_eq!(pending.evidence_refs, vec![evidence_ref]);
+    assert_eq!(pending.evidence_texts.len(), 1);
+    assert!(pending.evidence_texts[evidence_ref].contains("Compatibility verified"));
+
     assert!(
-        pending.evidence_texts.is_empty(),
-        "an index-only reference cannot supply a quotation"
+        service
+            .update(supervisor, bot_op("deliver"), id, v, delivery(session, 1))
+            .is_err()
     );
-
     service
-        .reopen(scope, "reopen", id, versions(3, 1), "Verify again")
+        .reopen(scope, "reopen", id, version(), "Verify again")
         .unwrap();
-    let reopened = service.get(scope, id, &DetailPage::default()).unwrap();
-    let opened_at = reopened["matter"]["reopenedAt"].as_str().unwrap();
-    assert!(matches!(
-        service.update_user(
-            &supervisor,
-            scope,
-            "old-delivery",
-            id,
-            versions(4, 1),
-            delivery()
-        ),
-        Err(MatterError::Rejected("DELIVERY_EVIDENCE_STALE"))
-    ));
-
-    let mut plan = supervisor.find_plan_by_session(scope, "run-id").unwrap();
-    plan["createdAt"] = json!("2026-01-01T00:00:00.000Z");
-    plan["updatedAt"] = json!(now());
-    plan["delegationOrigin"]["followUpEpoch"] = json!(2);
-    plan["delegationOrigin"]["followUpHistory"] = json!([{"epoch":1,"archivedAt":opened_at}]);
-    supervisor.save_plan_json(&plan).unwrap();
-    let mut next = execution::run_fact(&plan, &supervisor.summarize(&plan), "write", 1);
-    assert_eq!(next["startedAt"], opened_at);
-    // An existing projected Run can still hold the plan-lifetime timestamp.
-    next["startedAt"] = plan["createdAt"].clone();
-    service
-        .store
-        .write(scope, |tx| tx.link_run(id, "run-id", 2, &next))
-        .unwrap();
-    let delivered = service.update_user(&supervisor, scope, "new-delivery", id, versions(4, 1),
-        parse(json!({"status":"delivered","delivery":{"summary":"Compatibility checked again", "sessionId":"run-id","followUpEpoch":2}})).unwrap()
-    ).unwrap();
-    assert_eq!(delivered.receipt["status"], "delivered");
+    assert!(
+        service
+            .update(
+                supervisor,
+                bot_op("stale"),
+                id,
+                version(),
+                delivery(session, 0)
+            )
+            .is_err()
+    );
+    assert!(apply().unwrap().replay);
 }
 
 #[test]
@@ -507,9 +582,26 @@ fn legacy_session_is_claimed_explicitly_and_retains_one_owner() {
             .code,
         "HISTORICAL_SESSION_READ_ONLY"
     );
+    let old_request=parse(json!({"status":"delivered","delivery":{"sessionId":"historic-run","followUpEpoch":2,"summary":"Attempt historical delivery"}})).unwrap();
+    assert!(matches!(
+        service.update_user(
+            &supervisor,
+            scope,
+            "reject-historical",
+            id,
+            versions(1, 1),
+            old_request
+        ),
+        Err(MatterError::Rejected("UPGRADE_REQUIRED"))
+    ));
+    assert_eq!(
+        service.get(scope, id, &DetailPage::default()).unwrap()["matter"],
+        read["matter"]
+    );
     let db =
         rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
     for table in [
+        "memory_delivery_candidates",
         "matter_runs",
         "matter_results",
         "worker_mailbox",

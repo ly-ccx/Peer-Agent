@@ -79,9 +79,8 @@ impl MatterService {
                     result_revision: revision.to_owned(),
                 };
                 let candidate = MatterReviewCandidate::Run(version);
-                let live = supervisor
-                    .find_plan_by_session(scope, session_id)
-                    .ok_or_else(stale_candidate)?;
+                let live =
+                    projection::run_plan_snapshot(tx, scope, &run).ok_or_else(stale_candidate)?;
                 if live["delegationOrigin"]["matterId"] != id {
                     return Err(MatterError::Rejected("CROSS_MATTER_FORBIDDEN"));
                 }
