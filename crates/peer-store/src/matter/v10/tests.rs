@@ -1987,3 +1987,90 @@ fn explicit_followup_swaps_only_the_current_checkpoint() -> Result<()> {
     assert_eq!(count(&k.db, "SELECT count(*) FROM worker_plan_heads"), 0);
     Ok(())
 }
+
+#[test]
+fn answer_consumption_and_resume_are_distinct_fenced_facts() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    k.admit(Some("bot")).unwrap();
+    let c = WorkerCheckpoint {
+        plan_id: "p".into(),
+        version: 1,
+        resume: json!({"initialAttemptId":"first","executionGeneration":"g","agentWaitMessageId":"call"}),
+        progress: json!({"phase":"waiting_agent","runner":{"blockedReason":"waiting_parent_agent"}}),
+    };
+    k.db.execute(
+        "INSERT INTO worker_checkpoints VALUES('r','p',1,?,'{}',100)",
+        [c.resume.to_string()],
+    )?;
+    k.db.execute("INSERT INTO worker_plan_heads VALUES('p','r')", [])?;
+    let payload = json!({"checkpointRef":"worker","payload":{"text":"ready?"}});
+    {
+        let tx = k.db.transaction()?;
+        assert!(
+            host_write(&tx)
+                .park_worker_question("r", 2, &c, "call", &payload)
+                .is_err()
+        );
+    }
+    let tx = k.db.transaction()?;
+    host_write(&tx)
+        .park_worker_question("r", 1, &c, "call", &payload)
+        .unwrap();
+    tx.commit()?;
+    let r = Run { version: 2, ..R };
+    k.claim_due_mail(op("lease"), r, 200)?;
+    k.post_answer(op("answer"), r, LEASE, &json!({"answer":"yes"}))?;
+    let filter = DueScheduleFilter {
+        sources: Some(vec![DueKind::WorkerAnswer]),
+        task_turns_only: true,
+        ..Default::default()
+    };
+    let key = k
+        .peek_next_due_work(100, &filter)?
+        .ready_items
+        .remove(0)
+        .key;
+    assert!(
+        k.consume_worker_answer(op("wrong"), "foreign", &key)
+            .is_err()
+    );
+    k.db.execute("UPDATE matter_run_leases SET state='active'", [])?;
+    assert!(k.consume_worker_answer(op("busy"), "bot", &key).is_err());
+    k.db.execute("UPDATE matter_run_leases SET state='released'", [])?;
+    let receipt = k.consume_worker_answer(op("consume"), "bot", &key)?;
+    assert_eq!(
+        k.consume_worker_answer(op("consume"), "bot", &key)?,
+        receipt
+    );
+    assert!(k.consume_worker_answer(op("dup"), "bot", &key).is_err());
+    assert!(k.peek_next_due_work(100, &filter)?.ready_items.is_empty());
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_runs WHERE state='waiting' AND epoch=0 AND attempt_no=1"
+        ),
+        1
+    );
+    let writer = host_write(&k.db);
+    let checkpoint = writer.worker_checkpoint("p").unwrap().unwrap();
+    assert_eq!(checkpoint.resume["followUpPrompt"], "yes");
+    assert_ne!(checkpoint.resume["initialAttemptId"], "first");
+    assert!(writer.admit_answered_worker("m", "r", 1, 104).is_err());
+    writer.admit_answered_worker("m", "r", 0, 104).unwrap();
+    assert!(writer.admit_answered_worker("m", "r", 0, 105).is_err());
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM control_operations WHERE method='resume_worker'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_runs WHERE state='running' AND run_id='r' AND epoch=0 AND attempt_no=1"
+        ),
+        1
+    );
+    Ok(())
+}

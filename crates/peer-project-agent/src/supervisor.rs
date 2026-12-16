@@ -1761,7 +1761,7 @@ impl SessionSupervisor {
 
     pub fn read_plan(&self, plan_id: &str) -> Result<Value, ProjectError> {
         if plan_id.starts_with("plan-matter-") {
-            return self.worker_projection(plan_id);
+            return checkpoint::worker_projection(&self.data_home, plan_id);
         }
         let path = self.plan_file(plan_id);
         let raw = fs::read_to_string(&path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
@@ -2059,7 +2059,7 @@ impl SessionSupervisor {
         lifecycle_only: bool,
     ) -> Result<Arc<Value>, ProjectError> {
         if plan_id.starts_with("plan-matter-") {
-            return self.worker_projection(plan_id).map(Arc::new);
+            return checkpoint::worker_projection(&self.data_home, plan_id).map(Arc::new);
         }
         type PlanEntry = (PathBuf, String, bool, u64, Arc<Value>);
         static CACHE: OnceLock<Mutex<VecDeque<PlanEntry>>> = OnceLock::new();
@@ -4640,7 +4640,13 @@ impl SessionSupervisor {
                 }
                 let question = &outcome.stop["parentQuestion"];
                 if self.parent_coordination.is_some() {
-                    self.commit_worker_question(&mut updated, question)?;
+                    self.commit_worker_question(
+                        &mut updated,
+                        question,
+                        worker_lease
+                            .as_ref()
+                            .and_then(external_worker::WorkerRunLease::token),
+                    )?;
                     return Ok(outcome);
                 }
                 updated["delegationOrigin"]["agentWaitMessageId"] = question["id"].clone();

@@ -13,6 +13,7 @@ mod waits;
 pub(super) use waits::suppress_wait_notices;
 pub use waits::{WaitLedger, WaitTransaction};
 mod bindings;
+mod continuation;
 mod mailbox;
 mod maintenance;
 mod memory;

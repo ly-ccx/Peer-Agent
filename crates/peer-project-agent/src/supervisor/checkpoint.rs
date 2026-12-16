@@ -168,31 +168,52 @@ fn project(row: Value) -> Value {
         "tasks":[{"taskId":"task-1","title":row["title"],"status":progress["taskStatus"],"evidenceRefs":progress["evidenceRefs"]}],
         "preparationAttempt":row["attempt"],"checkpointVersion":row["version"],"checkpointRun":row["runId"]})
 }
+fn worker_store(home: &Path) -> MatterStore {
+    MatterStore::new(home).with_registration(|home, w| {
+        crate::BotProfileStore::new(home)
+            .read(w)
+            .filter(|p| p.is_active() && p.workspace_id == w)
+            .and_then(|p| p.registration_id)
+    })
+}
+pub(super) fn worker_projection(home: &Path, plan: &str) -> Result<Value, ProjectError> {
+    worker_store(home)
+        .worker_inventory(Some(plan))
+        .map_err(|_| invalid())?
+        .into_iter()
+        .next()
+        .map(project)
+        .ok_or_else(|| ProjectError::code("NOT_FOUND"))
+}
 impl SessionSupervisor {
-    fn worker_store(&self) -> MatterStore {
-        MatterStore::new(&self.data_home).with_registration(|home, w| {
-            crate::BotProfileStore::new(home)
-                .read(w)
-                .filter(|p| p.is_active() && p.workspace_id == w)
-                .and_then(|p| p.registration_id)
-        })
-    }
-    pub(super) fn worker_projection(&self, plan: &str) -> Result<Value, ProjectError> {
-        self.worker_store()
-            .worker_inventory(Some(plan))
-            .map_err(|_| invalid())?
-            .into_iter()
-            .next()
-            .map(project)
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))
-    }
     pub(super) fn worker_summaries(&self) -> Vec<WorkSessionSummary> {
-        self.worker_store()
+        worker_store(&self.data_home)
             .worker_inventory(None)
             .unwrap_or_default()
             .into_iter()
             .map(|r| self.summarize(&project(r)))
             .collect()
+    }
+    pub(super) fn park_question(
+        &self,
+        plan: &mut Value,
+        token: i64,
+        call: &str,
+        body: &Value,
+    ) -> Result<(), ProjectError> {
+        plan["delegationOrigin"]["phase"] = json!("waiting_agent");
+        plan["runner"]["status"] = json!("blocked");
+        plan["runner"]["blockedReason"] = json!("waiting_parent_agent");
+        let c = checkpoint(plan)?;
+        let scope = plan["delegationOrigin"]["workspaceId"]
+            .as_str()
+            .ok_or_else(invalid)?;
+        let run = plan["checkpointRun"].as_str().ok_or_else(invalid)?;
+        worker_store(&self.data_home)
+            .write(scope, |tx| {
+                tx.park_worker_question(run, token, &c, call, body)
+            })
+            .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))
     }
     pub(super) fn write_checkpoint(&self, plan: &Value) -> Result<(), ProjectError> {
         let c = checkpoint(plan)?;
@@ -200,7 +221,7 @@ impl SessionSupervisor {
             .as_str()
             .ok_or_else(invalid)?;
         let run = plan["checkpointRun"].as_str().ok_or_else(invalid)?;
-        self.worker_store()
+        worker_store(&self.data_home)
             .write(scope, |tx| tx.checkpoint_worker(run, &c))
             .map_err(|_| invalid())?;
         Ok(())
@@ -258,7 +279,7 @@ impl SessionSupervisor {
                 .ok_or_else(invalid)?;
             plan["goal"] = brief["content"].clone();
         }
-        let store = self.worker_store();
+        let store = worker_store(&self.data_home);
         let token = store
             .write(&scope, |tx| {
                 tx.begin_worker_preparation(DispatchPreparation {

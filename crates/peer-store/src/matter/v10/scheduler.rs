@@ -48,6 +48,7 @@ pub enum DueKind {
     InputExpiry,
     Mail,
     MailExpiry,
+    WorkerAnswer,
     Timeline,
     TimelineExpiry,
     Wait,
@@ -352,6 +353,15 @@ impl MatterKernelV10 {
                 "json_array(x.run_id,x.epoch,x.seq)",
             ),
             (
+                WorkerAnswer,"worker_mailbox","mail_due",
+                "x.kind='answer' AND x.state='pending' AND l.status='waiting' AND l.waiting_json->>'run'=x.run_id
+                 AND EXISTS(SELECT 1 FROM authorized_run_slots r JOIN worker_plan_heads h USING(run_id)
+                   JOIN worker_checkpoints c USING(plan_id,run_id) JOIN matter_run_leases b USING(run_id)
+                   WHERE r.run_id=x.run_id AND r.epoch=x.epoch AND r.state='waiting' AND b.state='released'
+                   AND b.fencing_token=l.waiting_json->>'releasedToken' AND c.version=l.waiting_json->>'checkpointVersion')",
+                "x.next_due_at",task,"json_array(x.run_id,x.epoch,x.seq)",
+            ),
+            (
                 MailExpiry,
                 "worker_mailbox",
                 "mail_expiry",
@@ -415,6 +425,7 @@ impl MatterKernelV10 {
                 "json_array(x.provider_ref,x.cause_code,x.generation)",
             ),
         ] {
+            if kind==WorkerAnswer && !filter.task_turns_only {continue;}
             if filter
                 .sources
                 .as_ref()

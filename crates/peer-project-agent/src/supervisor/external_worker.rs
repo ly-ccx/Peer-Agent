@@ -550,7 +550,7 @@ impl SessionSupervisor {
             .as_ref()
             .map(|identity| transcript().receipt(identity))
             .transpose();
-        let unconfirmed = match receipt {
+        let unconfirmed = match &receipt {
             Ok(Some(Some(row))) => row["phase"] != "terminal" || row["status"] == "effect_unknown",
             Ok(Some(None)) | Err(_) => true,
             Ok(None) => false,
@@ -645,10 +645,22 @@ impl SessionSupervisor {
                     ) {
                         latest["delegationOrigin"]["diffError"] = json!(reason);
                     }
-                    // Release the old epoch before the parent can queue its reply.
+                    // Only the authoritative native terminal may release this
+                    // execution and publish its question to the parent.
+                    if !matches!(receipt,Ok(Some(Some(ref row))) if row["phase"]=="terminal" && row["status"]=="completed")
+                    {
+                        if let Some(held) = &mut lease {
+                            held.retain();
+                        }
+                        return Err(ProjectError::code("OUTCOME_UNKNOWN"));
+                    }
+                    self.park_question(
+                        &mut latest,
+                        lease_token.ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?,
+                        &event,
+                        &Value::Null,
+                    )?;
                     drop(lease);
-                    // matter_post already owns the one wake for this question.
-                    self.write_plan(&latest)?;
                     result.status = "waiting_agent";
                     result.stop["status"] = json!("waiting_agent");
                     result.stop["matterWaitEventId"] = json!(event);

@@ -15,6 +15,7 @@ impl Dispatcher for LiveDispatcher {
             task_turns_only: true,
             sources: Some(vec![
                 Mail,
+                WorkerAnswer,
                 Timeline,
                 TimelineExpiry,
                 MailExpiry,
@@ -68,6 +69,24 @@ impl Dispatcher for LiveDispatcher {
                     if k.commit_next_timeline_item(f, &item.key)?.is_some() {
                         rt.emit_conversation_changed(&workspace, None);
                     }
+                }
+                WorkerAnswer => {
+                    if !rt.host.profiles().read(&workspace).is_some_and(|p| {
+                        p.is_active() && p.registration_id.as_ref() == Some(&item.bot_id)
+                    }) {
+                        return Err(VNextError::PermissionDenied);
+                    }
+                    let key = format!("worker-answer:{}", item.key);
+                    k.consume_worker_answer(
+                        db::Operation {
+                            fence: f,
+                            key: &key,
+                        },
+                        &item.bot_id,
+                        &item.key,
+                    )?;
+                    rt.wake_workspace(&workspace);
+                    rt.emit_changed(vec![workspace]);
                 }
                 MailExpiry | InputExpiry | RunExpiry => {
                     let key = format!("reclaim:{}", uuid::Uuid::new_v4());

@@ -307,6 +307,9 @@ impl MatterStore {
             let run_id=bound.as_ref().and_then(|r|r["runId"].as_str()).unwrap_or(session);
             let existing=load_lease(tx.read.db,run_id)?;
             if let Some(epoch) = worker_epoch {
+                if bound.as_ref().is_some_and(|row|row["state"]=="waiting") {
+                    tx.admit_answered_worker(matter_id,run_id,epoch,now_ms)?;
+                }
                 let updated=tx.read.db.execute("UPDATE matter_runs SET state='running',version=version+(state='reserved'),started_at=coalesce(started_at,?1)
                     WHERE scope=?2 AND matter_id=?3 AND session_id=?4 AND epoch=?5 AND run_id=?6 AND state IN ('reserved','running')
                     AND EXISTS(SELECT 1 FROM authorized_run_slots a WHERE a.matter_id=?3 AND a.run_id=?6 AND a.epoch=?5)",
@@ -723,6 +726,10 @@ impl MatterRead<'_> {
              FROM matter_events e
              WHERE e.matter_id=?1 AND e.blocking=1
                AND e.kind IN ('question','needs_you','revision_request')
+               AND NOT EXISTS (SELECT 1 FROM worker_mailbox q JOIN worker_mailbox a
+                    ON a.run_id=q.run_id AND a.epoch=q.epoch AND a.reply_to_seq=q.seq
+                    WHERE q.matter_id=e.matter_id AND q.kind='question' AND q.payload_json->>'eventId'=e.event_id
+                    AND a.kind='answer' AND a.state='acked')
                AND NOT EXISTS (
                    SELECT 1 FROM matter_events r
                    WHERE r.matter_id=e.matter_id
@@ -762,6 +769,10 @@ impl MatterRead<'_> {
              WHERE e.matter_id=?1 AND e.run_id=?2 AND e.kind='question'
                AND e.author_role='worker' AND e.blocking=1
                AND COALESCE(json_extract(e.payload_json,'$.followUpEpoch'),0)=?3
+               AND NOT EXISTS (SELECT 1 FROM worker_mailbox q JOIN worker_mailbox a
+                    ON a.run_id=q.run_id AND a.epoch=q.epoch AND a.reply_to_seq=q.seq
+                    WHERE q.matter_id=e.matter_id AND q.kind='question' AND q.payload_json->>'eventId'=e.event_id
+                    AND a.kind='answer' AND a.state='acked')
                AND NOT EXISTS (
                    SELECT 1 FROM matter_events r
                    WHERE r.matter_id=e.matter_id

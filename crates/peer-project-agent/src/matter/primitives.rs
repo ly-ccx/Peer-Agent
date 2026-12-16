@@ -692,7 +692,7 @@ impl MatterService {
         if appended {
             self.mirror_event(id, &event);
         }
-        if kind == "question" {
+        if kind == "question" && !event.blocking {
             self.note_parent_attention(
                 scope,
                 id,

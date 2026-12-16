@@ -151,6 +151,13 @@ fn stored_binding(row: &Value) -> Result<Binding, ProjectError> {
 mod mailbox;
 
 impl WorkerCoordination {
+    fn current_plan(&self) -> Option<Value> {
+        if self.binding.matter_id.is_some() {
+            return super::checkpoint::worker_projection(&self.home, &self.binding.plan_id).ok();
+        }
+        serde_json::from_slice(&fs::read(&self.plan_path).ok()?).ok()
+    }
+
     pub(super) fn check_action(&self) -> Result<(), CapabilityError> {
         let _lock = self
             .transitions
@@ -162,9 +169,8 @@ impl WorkerCoordination {
         {
             return Err(CapabilityError("LEASE_REQUIRED"));
         }
-        let plan: Value = fs::read(&self.plan_path)
-            .ok()
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
+        let plan = self
+            .current_plan()
             .ok_or(CapabilityError("coordination_binding_invalid"))?;
         if binding(&plan, None).ok().as_ref() != Some(&self.binding) || stopped(&plan) {
             return Err(CapabilityError("coordination_binding_invalid"));
@@ -198,9 +204,8 @@ impl WorkerCoordination {
             {
                 return Err(ProjectError::code("LEASE_REQUIRED"));
             }
-            let plan: Value = fs::read(&self.plan_path)
-                .ok()
-                .and_then(|raw| serde_json::from_slice(&raw).ok())
+            let plan = self
+                .current_plan()
                 .ok_or_else(|| ProjectError::code("coordination_binding_invalid"))?;
             if binding(&plan, None)? != self.binding || stopped(&plan) {
                 return Err(ProjectError::code("coordination_binding_invalid"));
@@ -451,6 +456,7 @@ impl SessionSupervisor {
         &self,
         plan: &mut Value,
         question: &Value,
+        token: Option<i64>,
     ) -> Result<(), ProjectError> {
         let bound = binding(plan, None)?;
         let checkpoint = self
@@ -462,16 +468,13 @@ impl SessionSupervisor {
             .as_str()
             .ok_or_else(|| ProjectError::code("coordination_binding_invalid"))?;
         if bound.matter_id.is_some() {
-            mailbox::publish(
-                &self.data_home,
-                self.coordination_hub()?,
-                &bound,
+            plan["delegationOrigin"]["agentWaitMessageId"] = json!(call_id);
+            return self.park_question(
                 plan,
+                token.ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?,
                 call_id,
-                true,
                 &json!({"payload":payload,"checkpointRef":checkpoint.identity.stream_id}),
-            )?;
-            return Ok(());
+            );
         }
         let max_rounds = plan["delegationOrigin"]["parentCoordinationMaxRounds"]
             .as_u64()
