@@ -44,7 +44,10 @@ pub(super) fn receipt(
             if row["kind"] == "agent_reply" {
                 *prior = candidate_review::real_reply(
                     &row,
-                    run["resultRevision"].as_str().unwrap_or_default(),
+                    run["resultAt"]
+                        .as_str()
+                        .or_else(|| run["resultRevision"].as_str())
+                        .unwrap_or_default(),
                 )
                 .then_some(row);
                 if received && prior.is_some() {

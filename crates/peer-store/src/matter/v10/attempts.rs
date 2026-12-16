@@ -16,6 +16,13 @@ pub struct Reconciliation<'a> {
     pub evidence_ref: &'a str,
     pub effect_confirmed: bool,
 }
+#[derive(Clone, Copy, Serialize)]
+pub struct TaskInput<'a> {
+    pub bot: &'a str,
+    pub matter: &'a str,
+    pub expected_version: Option<i64>,
+}
+
 impl MatterKernelV10 {
     pub fn enqueue_input(
         &mut self,
@@ -24,9 +31,41 @@ impl MatterKernelV10 {
         input: &str,
         text: &str,
     ) -> Result<String> {
-        self.write_tx(op, "input", None, (l, input, text), |db| {
+        self.enqueue_scoped_input(op, l, input, text, None)
+    }
+
+    pub fn enqueue_scoped_input(
+        &mut self,
+        op: Operation,
+        l: &str,
+        input: &str,
+        text: &str,
+        task: Option<TaskInput<'_>>,
+    ) -> Result<String> {
+        let args = match task {
+            Some(t) => json!([l, input, text, t]),
+            None => json!([l, input, text]),
+        };
+        self.write_tx(op, "input", task.map(|t| t.matter), args, |db| {
             if input.is_empty() || text.trim().is_empty() {
                 return Err(Error::Invalid);
+            }
+            let mut body = json!({"text":text,"input":input});
+            if let Some(task) = task {
+                // Resolve the current brief under the writer lock. Retries return the
+                // original receipt before consulting any later version of the task.
+                let (revision, brief, status): (i64, i64, String) = db.query_row(
+                    "SELECT revision,brief_revision,status FROM matters WHERE scope=? AND owner_bot_id=?
+                     AND logical_conversation_id=? AND matter_id=?",
+                    params![op.fence.workspace,task.bot,l,task.matter],
+                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+                if task.expected_version.is_some_and(|expected| expected!=revision)
+                    || !matches!(status.as_str(),"pending"|"waiting"|"in_progress") {
+                    return Err(Error::Conflict);
+                }
+                body["matterId"] = json!(task.matter);
+                body["matterVersion"] = json!(revision);
+                body["briefRevision"] = json!(brief);
             }
             let attempt = id();
             let entity = hash(json!([l, input]).to_string().as_bytes());
@@ -37,7 +76,7 @@ impl MatterKernelV10 {
                 "input",
                 &entity,
                 "input",
-                &json!({"text":text,"input":input}),
+                &body,
             )?;
             db.execute(
                 "INSERT INTO

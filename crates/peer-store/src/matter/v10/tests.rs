@@ -1084,3 +1084,61 @@ fn v10_settled_authority_is_read_only() -> Result<()> {
     assert!(k.resolve_run_authority("w", "s", 1, 1)?.is_none());
     Ok(())
 }
+
+#[test]
+fn scoped_input_pins_task_in_l_and_rejects_cross_task_replay() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let task = TaskInput {
+        bot: "bot",
+        matter: "m",
+        expected_version: Some(1),
+    };
+    let enqueue = |k: &mut MatterKernelV10, key, target| {
+        k.enqueue_scoped_input(op(key), &l, key, "hello", Some(target))
+    };
+    assert!(matches!(
+        enqueue(
+            &mut k,
+            "stale",
+            TaskInput {
+                expected_version: Some(2),
+                ..task
+            }
+        ),
+        Err(Error::Conflict)
+    ));
+    assert!(
+        enqueue(
+            &mut k,
+            "foreign",
+            TaskInput {
+                bot: "other",
+                ..task
+            }
+        )
+        .is_err()
+    );
+    let attempt = enqueue(&mut k, "op", task)?;
+    k.db.execute("UPDATE matters SET revision=2 WHERE matter_id='m'", [])?;
+    assert_eq!(attempt, enqueue(&mut k, "op", task)?);
+    assert!(matches!(
+        enqueue(
+            &mut k,
+            "op",
+            TaskInput {
+                matter: "other",
+                ..task
+            }
+        ),
+        Err(Error::OperationConflict)
+    ));
+    assert_eq!(count(&k.db, "SELECT count(*) FROM turn_attempts"), 1);
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM timeline_outbox t JOIN turn_attempts a ON t.deterministic_message_id=a.input_ref AND t.target_logical_conversation_id=a.logical_conversation_id WHERE payload_json->>'matterId'='m' AND payload_json->>'briefRevision'=1 AND payload_json->>'matterVersion'=1"
+        ),
+        1
+    );
+    Ok(())
+}

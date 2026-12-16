@@ -5377,42 +5377,6 @@ impl NativeProjectHost {
         self.submit_locked_conversation_input(req, conversation, binding, probe_external)
     }
 
-    pub fn submit_matter_input(
-        &self,
-        req: &SubmitInputRequest<'_>,
-        matter_id: &str,
-    ) -> Result<ProjectInput, ProjectError> {
-        self.submit_matter_input_with_runtime(req, matter_id, None)
-    }
-    pub fn submit_matter_input_with_runtime(
-        &self,
-        req: &SubmitInputRequest<'_>,
-        matter_id: &str,
-        binding: Option<&peer_protocol::runtime_harness::RuntimeBinding>,
-    ) -> Result<ProjectInput, ProjectError> {
-        if req.answer_to.is_some() || req.history_ref.is_some() || req.history_snapshot_id.is_some()
-        {
-            return Err(ProjectError::code("INVALID_INPUT"));
-        }
-        MatterService::new(&self.data_home)
-            .accepts_thread_input(req.workspace_id, matter_id)
-            .map_err(|error| error.project_error())?;
-        self.ensure_matter_thread(req.workspace_id, matter_id)?;
-        let inherited = if binding.is_none() {
-            let selection =
-                self.resolve_conversation_runtime_selection(req.workspace_id, matter_id)?;
-            (selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer)
-                .then_some(selection.binding)
-        } else {
-            None
-        };
-        self.inputs.submit_with_runtime(
-            req,
-            ConversationThreadTarget::Matter(matter_id.to_owned()),
-            binding.or(inherited.as_ref()),
-        )
-    }
-
     pub(crate) fn ensure_matter_thread(
         &self,
         workspace: &str,
@@ -6681,7 +6645,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_matter_question_remains_due_until_the_thread_is_available() {
+    fn legacy_matter_question_never_selects_a_physical_thread() {
         let f = crate::supervisor::parent_coordination::thread_tests::Fixture::new();
         f.ask();
         let host = &f.host;
@@ -6703,11 +6667,18 @@ mod tests {
             host.pending_wake_target(&f.scope, Some(&parent)),
             Some(parent.clone())
         );
-        assert!(host.supervisor().has_due_coordination_wakes(&f.scope, 100));
+        assert!(!host.supervisor().has_due_coordination_wakes(&f.scope, 100));
         drop(busy);
         assert_eq!(
             host.pending_wake_target(&f.scope, Some(&parent)),
-            Some(f.id)
+            Some(parent)
+        );
+        assert!(
+            host.conversations()
+                .read_metadata(&f.id)
+                .unwrap()
+                .metadata
+                .is_none()
         );
     }
 

@@ -46,7 +46,10 @@ impl Fixture {
     }
 
     fn commit(&self, command: Command) -> Value {
-        let mut tx = transaction(binding(&self.plan, None).unwrap(), command);
+        // Seed an old journal row. Production bindings no longer address M.
+        let mut legacy = binding(&self.plan, None).unwrap();
+        legacy.target_conversation_id = Some(self.id.clone());
+        let mut tx = transaction(legacy, command);
         tx.now_ms = 100;
         self.host
             .coordination()
@@ -84,11 +87,11 @@ impl Fixture {
 }
 
 #[test]
-fn missing_thread_retries_local_index_failure_without_consuming_a_question() {
+fn legacy_question_never_repairs_a_thread_or_consumes_the_journal() {
     let f = Fixture::new();
     f.ask();
     assert!(!f.due(99));
-    assert!(f.due(100));
+    assert!(!f.due(100));
     assert!(f.meta().is_none());
     let journal =
         || f.host.coordination().read_state(&f.scope).unwrap()["parentCoordination"].clone();
@@ -100,14 +103,14 @@ fn missing_thread_retries_local_index_failure_without_consuming_a_question() {
     assert!(!f.due(15_099));
     assert!(f.meta().is_none());
     assert_eq!(journal(), original);
-    assert!(f.due(15_100));
+    assert!(!f.due(15_100));
     std::thread::scope(|scope| {
         let first = scope.spawn(|| f.prepare(15_100));
         let second = f.prepare(15_100);
-        assert_eq!(second.len(), 1);
+        assert!(second.is_empty());
         assert_eq!(first.join().unwrap(), second);
     });
-    assert_eq!(f.meta().unwrap()["role"], "matter_thread");
+    assert!(f.meta().is_none());
     assert_eq!(journal(), original);
 }
 
@@ -148,7 +151,8 @@ fn missing_thread_requires_current_authorized_plan_and_matching_target() {
 fn existing_thread_rejects_foreign_role_workspace_and_parent() {
     let f = Fixture::new();
     f.ask();
-    assert_eq!(f.prepare(100).len(), 1);
+    assert!(f.prepare(100).is_empty());
+    f.host.ensure_matter_thread(&f.scope, &f.id).unwrap();
     let original = f.meta().unwrap();
     for (key, value) in [
         ("role", "work_session"),
@@ -180,7 +184,7 @@ fn cancellation_or_answer_after_probe_prevents_creation() {
     ] {
         let f = Fixture::new();
         let question = f.ask();
-        assert!(f.due(100));
+        assert!(!f.due(100));
         match action {
             "answer" => {
                 f.commit(Command::Answer {
@@ -230,22 +234,15 @@ fn cancellation_or_answer_after_probe_prevents_creation() {
 }
 
 #[test]
-fn notice_can_prepare_a_thread_but_an_observed_sequence_cannot() {
+fn notice_never_creates_a_thread_even_before_observation() {
     let f = Fixture::new();
     f.commit(Command::Notice {
         call_id: "note".into(),
         payload: serde_json::from_value(json!({"kind":"progress","summary":"Ready"})).unwrap(),
     });
-    assert!(f.due(100));
-    let events = f.prepare(100);
-    assert_eq!(events[0]["kind"], "worker_notice");
-    assert_eq!(events[0]["targetConversationId"], f.id);
-    f.commit(Command::Observe {
-        id: events[0]["coordinationWakeId"].as_str().unwrap().into(),
-        observed_seq: "1".into(),
-        acknowledge: false,
-    });
     assert!(!f.due(100));
+    assert!(f.prepare(100).is_empty());
+    assert!(f.meta().is_none());
     assert!(!unobserved(&json!({"seq":"39","observedSeq":"40"})));
 }
 
@@ -253,7 +250,7 @@ fn notice_can_prepare_a_thread_but_an_observed_sequence_cannot() {
 fn replacement_run_invalidates_the_original_question() {
     let f = Fixture::new();
     f.ask();
-    assert!(f.due(100));
+    assert!(!f.due(100));
     crate::test_model::seed_active_run(f.home.path(), &f.scope, &f.id, "next-session", "next-plan");
     assert!(!f.due(100));
     assert!(f.prepare(100).is_empty());

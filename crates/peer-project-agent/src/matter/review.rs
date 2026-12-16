@@ -18,9 +18,12 @@ fn unknown_evidence() -> MatterError {
 }
 
 pub(super) fn result_revision(plan: &Value) -> &Value {
-    plan["resultAcceptance"]
-        .get("resultRevision")
-        .unwrap_or(&plan["updatedAt"])
+    plan["resultAcceptance"]["resultRevision"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map_or(&plan["workerResultRevision"], |_| {
+            &plan["resultAcceptance"]["resultRevision"]
+        })
 }
 
 pub(super) struct CandidateFacts {
@@ -881,4 +884,16 @@ fn failed_shell_output_never_verifies_a_candidate() {
     );
     message["segments"][0]["result"]["status"] = json!("failed");
     assert_eq!(positive_result_ref(&indexed, &message), None);
+}
+
+#[test]
+fn maintenance_clock_never_supplies_a_result_revision() {
+    let mut plan = json!({"updatedAt":"2026-12-12T10:30:00Z"});
+    assert!(result_revision(&plan).is_null());
+    plan["workerResultRevision"] = json!("submitted");
+    plan["updatedAt"] = json!("2026-12-12T11:00:00Z");
+    assert_eq!(result_revision(&plan), "submitted");
+    plan["resultAcceptance"] = json!({"resultRevision":"verified-report"});
+    plan["updatedAt"] = json!("2026-12-12T11:30:00Z");
+    assert_eq!(result_revision(&plan), "verified-report");
 }

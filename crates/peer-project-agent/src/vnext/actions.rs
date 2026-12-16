@@ -119,33 +119,7 @@ pub fn execute(
             _ => return Err(Error::PermissionDenied),
         }
     }
-    if !host.holds_lease(w) {
-        host.ensure_lease(w).map_err(|_| Error::Retryable)?;
-        if !host.holds_lease(w) {
-            return Err(Error::StaleEpoch);
-        }
-    }
-    if !host
-        .profiles()
-        .read(w)
-        .is_some_and(|p| p.is_active() && p.registration_id.as_deref() == Some(main.bot))
-    {
-        return Err(Error::PermissionDenied);
-    }
-    let owner = host.host_id();
-    let now = chrono::Utc::now().timestamp_millis();
-    let state = k.workspace_writer_state(w)?.ok_or(Error::SourceMissing)?;
-    if state.generation != snap.generation || (state.owner != owner && state.lease_until > now) {
-        return Err(Error::StaleEpoch);
-    }
-    let writer =
-        k.acquire_or_renew_workspace_lease(w, owner, Some(state.generation), now, 15000)?;
-    let fence = db::Fence {
-        workspace: w,
-        owner,
-        generation: writer.generation,
-        now,
-    };
+    let fence = acquire_fence(host, k, main, Some(snap.generation))?;
     let op = db::Operation {
         key: &q.operation_id,
         fence,
@@ -215,4 +189,43 @@ pub fn execute(
         _ => return Err(Error::PermissionDenied),
     };
     Ok(json!({"status":"committed","receipt":receipt}))
+}
+
+pub(crate) fn acquire_fence<'a>(
+    host: &'a crate::NativeProjectHost,
+    k: &mut db::MatterKernelV10,
+    main: Main<'a>,
+    generation: Option<i64>,
+) -> Result<db::Fence<'a>> {
+    let w = main.workspace;
+    if !host.holds_lease(w) {
+        host.ensure_lease(w).map_err(|_| Error::Retryable)?;
+        if !host.holds_lease(w) {
+            return Err(Error::StaleEpoch);
+        }
+    }
+    if !host
+        .profiles()
+        .read(w)
+        .is_some_and(|p| p.is_active() && p.registration_id.as_deref() == Some(main.bot))
+    {
+        return Err(Error::PermissionDenied);
+    }
+    let owner = host.host_id();
+    let now = chrono::Utc::now().timestamp_millis();
+    let state = k.workspace_writer_state(w)?.ok_or(Error::SourceMissing)?;
+    if generation.is_some_and(|g| g != state.generation)
+        || (state.owner != owner && state.lease_until > now)
+    {
+        return Err(Error::StaleEpoch);
+    }
+    let writer =
+        k.acquire_or_renew_workspace_lease(w, owner, Some(state.generation), now, 15000)?;
+    let fence = db::Fence {
+        workspace: w,
+        owner,
+        generation: writer.generation,
+        now,
+    };
+    Ok(fence)
 }

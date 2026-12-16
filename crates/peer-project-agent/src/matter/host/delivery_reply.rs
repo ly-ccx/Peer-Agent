@@ -1125,6 +1125,7 @@ mod tests {
         );
         let plan = json!({
             "planId":"review-two","title":"Review","createdAt":at,"updatedAt":at,
+            "workerResultRevision":"review-two-verification","workerResultAt":at,
             "status":"completed","runner":{"status":"completed"},"tasks":[],
             "delegationOrigin":{"workspaceId":scope,"matterId":id,"matterBriefRevision":1,
                 "matterExecutionMode":"write","sessionId":"session","followUpEpoch":1,

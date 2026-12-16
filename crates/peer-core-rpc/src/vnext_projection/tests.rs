@@ -345,3 +345,81 @@ async fn read_projection_v1_live_route_and_registration_guard() {
     );
     assert_eq!(handler(&ctx, params).unwrap(), page);
 }
+
+#[tokio::test]
+async fn bound_submit_uses_one_logical_timeline_and_rejects_physical_writes() {
+    use peer_store::matter::v10::{Fence, Operation, Run};
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let engine = crate::CoreEngine::new(
+        crate::CoreServerConfig::new("test", home.path().into()),
+        peer_runtime::CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    let ctx = engine.context_for_client(1);
+    let host = ctx.project_host.host();
+    let (w, p) = host.bind_workspace(repo.path(), Some("Tasks")).unwrap();
+    let w = &w.workspace_id;
+    let bot = p.registration_id.unwrap();
+    let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+    let l = k.register_bot(w, &bot).unwrap();
+    let writer = k
+        .acquire_or_renew_workspace_lease(w, "fixture", Some(1), 1, 100)
+        .unwrap();
+    let fence = Fence {
+        workspace: w,
+        owner: "fixture",
+        generation: writer.generation,
+        now: 2,
+    };
+    for (matter, run, session) in [
+        ("matter-a", "run-a", "session-a"),
+        ("matter-b", "run-b", "session-b"),
+    ] {
+        k.initialize_run(Operation{fence,key:run},&l,Run{matter,run,epoch:0,version:1},session,&json!({"deliveryContract":"code_patch","executionMode":"write","isolation":"worktree"}),10000).unwrap();
+    }
+    let submit = |matter: &str, input: &str, version: i64| {
+        crate::project_bot_live::handle_submit_input(&ctx,json!({"workspaceId":w,"inputId":input,"matterId":matter,"expectedVersion":version,"text":"hello"})).unwrap()
+    };
+    let a = submit("matter-a", "input-a", 1);
+    assert_eq!(a["ok"], true, "{a}");
+    assert_eq!(a["input"]["logicalConversationId"], l);
+    assert_eq!(a, submit("matter-a", "input-a", 1));
+    assert_eq!(
+        submit("matter-b", "input-a", 1)["code"],
+        "INPUT_THREAD_CONFLICT"
+    );
+    assert_eq!(
+        submit("matter-b", "input-b", 2)["code"],
+        "MATTER_VERSION_CONFLICT"
+    );
+    let b = submit("matter-b", "input-b", 1);
+    assert_eq!(b["input"]["logicalConversationId"], l);
+    assert_ne!(a["input"]["attemptId"], b["input"]["attemptId"]);
+    assert_eq!(
+        k.read_bot_projection_snapshot(w, &bot, &l, None, 10)
+            .unwrap()
+            .attempts
+            .len(),
+        2
+    );
+    for matter in ["matter-a", "matter-b"] {
+        let direct=crate::project_bot_live::handle_submit_input(&ctx,json!({"workspaceId":w,"matterId":matter,"conversationId":matter,"inputId":"invalid","text":"blocked"})).unwrap();
+        assert_eq!(direct["code"], "UPGRADE_REQUIRED");
+        let history = crate::project_bot_read::handle_bot_read_conversation(
+            &ctx,
+            json!({"workspaceId":w,"matterId":matter}),
+        )
+        .unwrap();
+        assert_eq!(history["code"], "HistoricalSourceUnavailable");
+        assert!(
+            host.conversations()
+                .read_metadata(matter)
+                .unwrap()
+                .metadata
+                .is_none()
+        );
+    }
+    engine.shutdown_and_drain().await;
+}

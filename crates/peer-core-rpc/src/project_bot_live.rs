@@ -851,6 +851,12 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
     if !is_valid_workspace_id(workspace_id) {
         return Ok(ok_fail("INVALID_INPUT"));
     }
+    if let Some(id) = params["conversationId"].as_str()
+        && (params["matterId"].is_string()
+            || crate::project_bot_read::is_physical_matter(ctx, workspace_id, id))
+    {
+        return Ok(ok_fail("UPGRADE_REQUIRED"));
+    }
     let runtime_override = match params.get("runtimeOverride") {
         None => None,
         Some(value) => {
@@ -1056,16 +1062,35 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         }
         _ => return Ok(ok_fail("INVALID_INPUT")),
     };
-    let input_result = match matter_id {
-        Some(id) => {
-            host.submit_matter_input_with_runtime(&input_request, id, runtime_override.as_ref())
+    if let Some(id) = matter_id {
+        if params["inputId"]
+            .as_str()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            return Ok(ok_fail("INVALID_INPUT_ID"));
         }
-        None => host.submit_conversation_input(
+        let expected = match &params["expectedVersion"] {
+            Value::Null => None,
+            v if v.is_i64() => v.as_i64(),
+            _ => return Ok(ok_fail("INVALID_INPUT")),
+        };
+        return match host.submit_bound_input(
             &input_request,
-            conversation_id,
+            id,
             runtime_override.as_ref(),
-        ),
-    };
+            expected,
+        ) {
+            Ok(input) => {
+                ctx.project_host
+                    .emit_conversation_changed(workspace_id, None);
+                ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+                Ok(json!({"ok":true,"input":input,"delivery":"queued"}))
+            }
+            Err(err) => Ok(ok_fail(err.code)),
+        };
+    }
+    let input_result =
+        host.submit_conversation_input(&input_request, conversation_id, runtime_override.as_ref());
     let input = match input_result {
         Ok(i) => i,
         Err(err) => {

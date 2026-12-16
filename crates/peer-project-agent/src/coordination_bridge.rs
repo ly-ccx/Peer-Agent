@@ -544,15 +544,16 @@ impl CoordinationHub {
     }
 
     pub(crate) fn holds_generation(&self, workspace_id: &str, epoch: &str) -> bool {
-        let Ok(stores) = self.stores.lock() else {
-            return false;
-        };
-        stores.get(workspace_id).is_some_and(|store| {
-            let lease = store.lease();
-            let record = lease.record();
-            epoch == format!("{}:{}:{}", record.host_id, record.pid, record.acquired_at)
-                && lease.holds().unwrap_or(false)
-        })
+        self.lease_owner(workspace_id, epoch).is_some()
+    }
+
+    pub(crate) fn lease_owner(&self, workspace_id: &str, epoch: &str) -> Option<String> {
+        let stores = self.stores.lock().ok()?;
+        let lease = stores.get(workspace_id)?.lease();
+        let record = lease.record();
+        (epoch == format!("{}:{}:{}", record.host_id, record.pid, record.acquired_at)
+            && lease.holds().unwrap_or(false))
+        .then(|| record.host_id.clone())
     }
 
     pub fn lease_epoch(&self, workspace_id: &str) -> Option<String> {

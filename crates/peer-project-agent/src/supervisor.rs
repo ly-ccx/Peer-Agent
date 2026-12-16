@@ -703,7 +703,6 @@ pub struct SessionSupervisor {
     transitions: Arc<Mutex<()>>,
     worker_episodes: Mutex<HashMap<String, worker_fence::Episode>>,
     cleanup_previews: Mutex<worktree::workbench::Previews>,
-    thread_retry_after: Mutex<HashMap<String, i64>>,
     parent_coordination: Option<Arc<crate::CoordinationHub>>,
     verifying_sessions: Mutex<HashMap<String, verification::ActiveVerification>>,
     interactive_bridge: RwLock<Option<Arc<dyn InteractiveContentBridge>>>,
@@ -1624,7 +1623,6 @@ impl SessionSupervisor {
             transitions: Arc::new(Mutex::new(())),
             worker_episodes: Mutex::default(),
             cleanup_previews: Mutex::default(),
-            thread_retry_after: Mutex::default(),
             parent_coordination: None,
             verifying_sessions: Mutex::new(HashMap::new()),
             interactive_bridge: RwLock::new(None),
@@ -3050,8 +3048,6 @@ impl SessionSupervisor {
             origin["parentConversationId"] = json!(dispatch.binding.parent_conversation_id);
             if let Some(matter_id) = &dispatch.binding.matter_id {
                 origin["matterId"] = json!(matter_id);
-                origin["matterThreadConversationId"] =
-                    json!(dispatch.binding.target_conversation_id);
             }
         }
         let snapshot_admission = snapshot.and_then(|(id, epoch)| {
@@ -4887,6 +4883,10 @@ impl SessionSupervisor {
     }
 
     fn complete_worker_plan(plan: &mut Value, refs: HashSet<String>) {
+        if plan["delegationOrigin"]["matterId"].is_string() {
+            plan["workerResultRevision"] = json!(uuid::Uuid::new_v4().to_string());
+            plan["workerResultAt"] = json!(now_iso());
+        }
         plan["status"] = json!("completed");
         plan["updatedAt"] = json!(now_iso());
         plan["delegationOrigin"]["phase"] = json!("completed");
@@ -5153,7 +5153,8 @@ impl SessionSupervisor {
         let mut plan = self.read_plan(plan_id)?;
         if plan == *candidate
             && !plan["resultAcceptance"]["acceptedAt"].is_string()
-            && acceptance["resultRevision"] == plan["updatedAt"]
+            && acceptance["resultRevision"].is_string()
+            && acceptance["resultRevision"] == plan["workerResultRevision"]
         {
             plan["resultAcceptance"] = acceptance.clone();
             plan["delegationOrigin"]["phase"] = json!("accepted");
@@ -5336,7 +5337,7 @@ impl SessionSupervisor {
                 "mode": decision.mode,
             });
             if plan["delegationOrigin"]["matterId"].is_string() {
-                plan["resultAcceptance"]["resultRevision"] = plan["updatedAt"].clone();
+                plan["resultAcceptance"]["resultRevision"] = plan["workerResultRevision"].clone();
             }
             if plan["status"].as_str() == Some("completed") {
                 plan["delegationOrigin"]["phase"] = json!("accepted");

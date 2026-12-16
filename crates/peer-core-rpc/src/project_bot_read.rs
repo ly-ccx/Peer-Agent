@@ -9,8 +9,8 @@
 
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{
-    BotProfile, ListSessionsQuery, ReadConversationOptions, SessionSupervisor,
-    get_session_projected, is_valid_workspace_id, list_persisted_obligation_grants_enriched,
+    ListSessionsQuery, ReadConversationOptions, SessionSupervisor, get_session_projected,
+    is_valid_workspace_id, list_persisted_obligation_grants_enriched,
     list_sessions_with_matter_owners,
 };
 use serde_json::{Value, json};
@@ -124,13 +124,45 @@ fn remove_delivered_pending(page: &mut Value) {
     }
 }
 
-fn attach_matter_activity(
-    page: &mut Value,
-    activity: Option<peer_project_agent::ProjectAgentActivity>,
-    matter_id: &str,
-) {
-    let matched = activity.filter(|act| act.conversation_id == matter_id);
-    page["activity"] = json!(matched);
+pub(crate) fn is_physical_matter(ctx: &ServerContext, workspace: &str, id: &str) -> bool {
+    if !is_valid_workspace_id(id) {
+        return false;
+    }
+    let host = ctx.project_host.host();
+    if host
+        .conversations()
+        .read_metadata(id)
+        .ok()
+        .and_then(|r| r.metadata)
+        .is_some_and(|m| m["role"] == "matter_thread")
+    {
+        return true;
+    }
+    use peer_store::matter::v10::legacy_archive::{
+        ArchiveRecordKind, ArchiveScope, LegacyArchiveReader,
+    };
+    let Some(bot_id) = host
+        .profiles()
+        .read(workspace)
+        .and_then(|p| p.registration_id)
+    else {
+        return false;
+    };
+    LegacyArchiveReader::open_read_only(
+        &ctx.config.data_home.join("project-runtime/legacy_archive"),
+    )
+    .is_ok_and(|reader| {
+        reader
+            .locate_archived_artifact(
+                &ArchiveScope {
+                    workspace_id: workspace.into(),
+                    bot_id,
+                },
+                ArchiveRecordKind::MatterThread,
+                id,
+            )
+            .is_ok()
+    })
 }
 
 pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
@@ -145,58 +177,22 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         }
         _ => return Ok(json!({"ok":false,"code":"INVALID_INPUT"})),
     };
-    if let Some(matter) = params.get("matterId").filter(|value| !value.is_null()) {
-        let Some(id) = matter.as_str() else {
+    if !params["matterId"].is_null() && !params["matterId"].is_string() {
+        return Ok(json!({"ok":false,"code":"INVALID_INPUT"}));
+    }
+    if let Some(id) = params["matterId"]
+        .as_str()
+        .or_else(|| conversation_id.filter(|id| is_physical_matter(ctx, workspace_id, id)))
+    {
+        if !is_valid_workspace_id(workspace_id) || id.is_empty() {
             return Ok(json!({"ok":false,"code":"INVALID_INPUT"}));
-        };
-        if !is_valid_workspace_id(workspace_id)
-            || ctx
-                .project_host
-                .host()
-                .profiles()
-                .read(workspace_id)
-                .filter(BotProfile::is_active)
-                .is_none()
-        {
-            return Ok(json!({"ok":false,"code":"NOT_FOUND"}));
         }
-        let service = peer_project_agent::matter::MatterService::new(&ctx.config.data_home);
         let limit = params["limit"].as_u64().unwrap_or(50).clamp(1, 100) as usize;
-        // Read queue first so a concurrent delivery can also appear in this history page.
-        let before = params["before"].as_str();
-        let thread_target =
-            peer_project_agent::matter::ConversationThreadTarget::Matter(id.to_owned());
-        let pending = before.is_none().then(|| {
-            ctx.project_host
-                .host()
-                .directory()
-                .pending_input_projection(workspace_id, &thread_target)
-        });
-        let mut page = service
-            .thread_history(workspace_id, id, before, limit)
-            .unwrap_or_else(crate::project_matter::error);
-        // A withheld or unauthorized Matter cannot disclose its queued inputs.
-        if page["ok"] == true {
-            if let Some(Value::Object(pending)) = pending {
-                page.as_object_mut().unwrap().extend(pending);
-                page["deliveryBlocker"] = json!(
-                    ctx.project_host
-                        .input_delivery_blocker_for(workspace_id, &thread_target)
-                );
-            }
-            if before.is_none() {
-                attach_matter_activity(
-                    &mut page,
-                    ctx.project_host
-                        .host()
-                        .runner()
-                        .activity_for_conversation(workspace_id, id),
-                    id,
-                );
-            }
-        }
-        remove_delivered_pending(&mut page);
-        return Ok(page);
+        return Ok(
+            peer_project_agent::matter::MatterService::new(&ctx.config.data_home)
+                .thread_history(workspace_id, id, params["before"].as_str(), limit)
+                .unwrap_or_else(crate::project_matter::error),
+        );
     }
     if let Some(fragment) = params.get("fragmentFor").filter(|v| !v.is_null()) {
         let message = fragment
@@ -592,51 +588,8 @@ mod tests {
         engine.shutdown_and_drain().await;
     }
 
-    fn sample_activity(conversation_id: &str) -> ProjectAgentActivity {
-        ProjectAgentActivity {
-            workspace_id: "ws-1".into(),
-            conversation_id: conversation_id.into(),
-            turn_id: "turn-1".into(),
-            work_id: None,
-            revision: 1,
-            started_at: "2026-12-10T00:00:00.000Z".into(),
-            finished_at: None,
-            reply_to: vec!["input-1".into()],
-            phase: "thinking".into(),
-            reply_text: "streaming".into(),
-            segments: Vec::new(),
-            model_spans: Vec::new(),
-            prior_work_trace: None,
-        }
-    }
-
-    #[test]
-    fn attach_matter_activity_includes_only_matching_matter_conversation() {
-        let mut matching_page = json!({ "ok": true, "messages": [] });
-        attach_matter_activity(
-            &mut matching_page,
-            Some(sample_activity("matter-42")),
-            "matter-42",
-        );
-        assert_eq!(matching_page["activity"]["conversationId"], "matter-42");
-        assert_eq!(matching_page["activity"]["phase"], "thinking");
-
-        let mut other_page = json!({ "ok": true, "messages": [] });
-        attach_matter_activity(
-            &mut other_page,
-            Some(sample_activity("main-conv")),
-            "matter-42",
-        );
-        assert_eq!(other_page["activity"], Value::Null);
-
-        let mut empty_page = json!({ "ok": true, "messages": [] });
-        attach_matter_activity(&mut empty_page, None, "matter-42");
-        assert_eq!(empty_page["activity"], Value::Null);
-    }
-
     #[tokio::test]
-    async fn read_matter_conversation_returns_exact_matter_activity_when_other_sessions_are_active()
-    {
+    async fn archive_never_subscribes_to_live_activity_or_creates_missing_threads() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
@@ -647,27 +600,38 @@ mod tests {
         let (workspace, profile) = host.bind_workspace(repo.path(), Some("Bot")).unwrap();
         let ws = workspace.workspace_id;
         let main_conv = profile.agent_conversation_id.unwrap();
-        let service = peer_project_agent::matter::MatterService::new(home.path());
-        let create = |op: &str, title: &str| {
-            service
-                .create_user(
-                    &ws,
-                    op,
-                    serde_json::from_value(json!({
-                        "title": title,
-                        "goal": "Verify concurrent activity lookup",
-                        "doneMeans": "Return exact matter activity",
-                    }))
-                    .unwrap(),
-                )
-                .unwrap()
-                .receipt["matterId"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+        let matter_a = "matter-a".to_owned();
+        let matter_b = "matter-b".to_owned();
+        use peer_store::matter::v10::legacy_archive::{
+            ArchiveEntry, ArchiveRecordKind, ArchiveScope,
         };
-        let matter_a = create("create-a", "Matter A");
-        let matter_b = create("create-b", "Matter B");
+        use sha2::{Digest, Sha256};
+        let dir = home.path().join("project-runtime/legacy_archive");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = br#"{"id":"old","content":"archived reply","kind":"agent_reply"}"#;
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        std::fs::write(dir.join(&digest), bytes).unwrap();
+        let entry = ArchiveEntry {
+            scope: ArchiveScope {
+                workspace_id: ws.clone(),
+                bot_id: profile.registration_id.unwrap(),
+            },
+            kind: ArchiveRecordKind::MatterThread,
+            legacy_key: matter_a.clone(),
+            citation: "old".into(),
+            summary: String::new(),
+            digest: digest.clone(),
+            bytes: bytes.len() as u64,
+            line_boundary: 0,
+            chunks: vec![],
+            generation: 1,
+            authorized: true,
+        };
+        std::fs::write(
+            dir.join("catalog.json"),
+            serde_json::to_vec(&[entry]).unwrap(),
+        )
+        .unwrap();
 
         let mk_activity =
             |conv: &str, turn: &str, phase: &str, started_at: &str| ProjectAgentActivity {
@@ -712,21 +676,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_a["ok"], true, "{read_a}");
-        assert_eq!(read_a["activity"]["conversationId"], matter_a);
-        assert_eq!(read_a["activity"]["turnId"], "turn-review-a");
-        assert_eq!(read_a["activity"]["phase"], "tool");
-        assert_eq!(read_a["activity"]["startedAt"], "2026-12-13T10:00:00.000Z");
-
+        assert_eq!(read_a["messages"][0]["id"], "old");
+        assert!(read_a.get("activity").is_none());
+        assert!(read_a.get("pendingInputs").is_none());
+        assert_eq!(
+            handle_bot_read_conversation(&ctx, json!({"workspaceId":ws,"conversationId":matter_a}))
+                .unwrap(),
+            read_a
+        );
+        assert_eq!(
+            crate::project_bot_live::handle_submit_input(
+                &ctx,
+                json!({"workspaceId":ws,"conversationId":matter_a,"text":"no"})
+            )
+            .unwrap()["code"],
+            "UPGRADE_REQUIRED"
+        );
+        assert_eq!(std::fs::read(dir.join(digest)).unwrap(), bytes);
         let read_b = handle_bot_read_conversation(
             &ctx,
             json!({ "workspaceId": ws, "matterId": matter_b, "limit": 30 }),
         )
         .unwrap();
-        assert_eq!(read_b["ok"], true, "{read_b}");
-        assert_eq!(read_b["activity"]["conversationId"], matter_b);
-        assert_eq!(read_b["activity"]["turnId"], "turn-review-b");
-        assert_eq!(read_b["activity"]["phase"], "responding");
-
+        assert_eq!(read_b["code"], "HistoricalSourceUnavailable");
+        for id in [matter_a, matter_b] {
+            assert!(
+                host.conversations()
+                    .read_metadata(&id)
+                    .unwrap()
+                    .metadata
+                    .is_none()
+            );
+        }
         engine.shutdown_and_drain().await;
     }
 }

@@ -84,6 +84,40 @@ impl Run<'_> {
     }
 }
 impl MatterKernelV10 {
+    /// A Worker may retry the same tool call after the first question moved its
+    /// run to waiting. Compare the immutable mail identity before another CAS.
+    pub fn worker_mail_receipt(
+        &self,
+        op: Operation,
+        run: Run,
+        kind: &str,
+        body: &Value,
+    ) -> Result<Option<String>> {
+        let tx = self.db.unchecked_transaction()?;
+        op.fence.check(&tx)?;
+        run.check(&tx, op.fence.workspace)?;
+        let receipt = tx
+            .query_row(
+                "SELECT seq, matter_id=? AND run_id=? AND epoch=? AND kind=? AND fingerprint=?
+            FROM worker_mailbox WHERE idempotency_key=?",
+                params![
+                    run.matter,
+                    run.run,
+                    run.epoch,
+                    kind,
+                    hash(body.to_string().as_bytes()),
+                    op.scoped()
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        match receipt {
+            Some((seq, true)) => Ok(Some(seq.to_string())),
+            Some((_, false)) => Err(Error::OperationConflict),
+            None => Ok(None),
+        }
+    }
+
     pub fn post_question(
         &mut self,
         op: Operation,

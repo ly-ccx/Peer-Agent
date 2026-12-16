@@ -554,6 +554,8 @@ impl SessionSupervisor {
             origin["errorDetail"] = Value::Null;
             origin["independentVerifier"] = Value::Null;
             plan["resultAcceptance"] = Value::Null;
+            plan["workerResultRevision"] = Value::Null;
+            plan["workerResultAt"] = Value::Null;
             plan["manualConfirmations"] = Value::Null;
             plan["modelReviews"] = Value::Null;
             plan["criterionResults"] = Value::Null;

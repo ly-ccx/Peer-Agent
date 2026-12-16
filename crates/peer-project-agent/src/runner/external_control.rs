@@ -2904,7 +2904,11 @@ mod tests {
             "后续".repeat(960)
         );
         let long_spec = format!("{}🦀", "Specification line.\n".repeat(900));
-        let spec_bytes = format!("# Paged delivery\n\nRead both artifacts.\n\n{long_spec}").len();
+        let expected_spec = format!(
+            "deliveryContract: \"research_report\"\n{}\n\n# Paged delivery\n\nRead both artifacts.\n\n{long_spec}",
+            crate::matter::contract::REPORT_FORMAT
+        );
+        let spec_bytes = expected_spec.len();
         let long = service
             .matter_dispatch(
                 &ws_a.workspace_id,
@@ -3342,7 +3346,7 @@ mod tests {
                 assert_eq!(second["events"][0], all_events[events.len()]);
                 let join = |key: &str| [first[key].as_str().unwrap(), second[key].as_str().unwrap()].concat();
                 assert_eq!(join("reportContent").as_bytes(), long_report.as_bytes());
-                assert_eq!(join("specContent"), format!("# Paged delivery\n\nRead both artifacts.\n\n{long_spec}"));
+                assert_eq!(join("specContent"), expected_spec);
 
                 let offset_read = |report_offset, spec_offset| mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
                     "matter_id":long_id,"include_report":true,"include_spec":true,"limit":1,"report_offset":report_offset,"spec_offset":spec_offset}}));

@@ -328,7 +328,6 @@ pub(crate) struct RunBinding {
 impl RunBinding {
     pub(crate) fn apply(&self, origin: &mut Value) {
         origin["matterId"] = json!(self.matter_id);
-        origin["matterThreadConversationId"] = json!(self.matter_id);
         origin["matterDispatchOperation"] = json!(self.operation_id);
         origin["matterBriefRevision"] = json!(self.brief_revision);
         origin["matterExecutionMode"] = json!(self.execution_mode);
@@ -598,27 +597,11 @@ impl MatterService {
             .read(op.scope)
             .filter(crate::BotProfile::is_active)
             .ok_or(MatterError::Rejected("NOT_FOUND"))?;
-        let parent = profile
+        profile
             .agent_conversation_id
             .as_deref()
             .ok_or(MatterError::Rejected("NOT_FOUND"))?;
-        self.ensure_thread(op.scope, id, parent)
-            .map_err(|_| MatterError::Rejected("MATTER_THREAD_UNAVAILABLE"))?;
-        let mut anchors = state.current_input_anchors.clone();
-        if anchors.is_empty()
-            && state.kind == "wake"
-            && state.conversation_id == id
-            && let Ok(Some(anchor)) = self.read(op.scope, |read| {
-                let doc = checked(read.ok_or(MatterStoreError::NotFound)?, id, versions)?;
-                let source = doc["originMessageId"].as_str().filter(|source| {
-                    doc["originChatId"] == parent
-                        && self.verified_origin(op.scope, parent, source).is_some()
-                });
-                Ok(source.map(str::to_owned))
-            })
-        {
-            anchors.push(anchor);
-        }
+        let anchors = state.current_input_anchors.clone();
         if anchors.is_empty() {
             return Err(MatterError::Rejected("CURRENT_USER_REQUIRED"));
         }
@@ -1321,6 +1304,7 @@ pub(super) fn run_fact(
     }
     if matches!(summary.status.as_str(), "result_ready" | "accepted") {
         run["resultRevision"] = review::result_revision(plan).clone();
+        run["resultAt"] = plan["workerResultAt"].clone();
         run["candidateVerifierOutcome"] = plan["delegationOrigin"]["independentVerifier"].clone();
         run["candidateMainTreeDirty"] = plan["deliveryBinding"]["mainTreeDirty"].clone();
         run["resultClean"] = plan["matterResultGit"]["clean"].clone();
