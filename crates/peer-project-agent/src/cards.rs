@@ -1679,10 +1679,6 @@ fn build_objective_proposal_cards(
     }
 }
 
-pub(crate) fn account_admission_notice(data_home: &Path, code: &str) -> &'static str {
-    admission_notice(CardLanguage::read(data_home), code)
-}
-
 fn admission_notice(language: CardLanguage, code: &str) -> &'static str {
     match code {
         "config_lock_busy" => language.text(

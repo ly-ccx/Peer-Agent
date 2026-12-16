@@ -816,7 +816,41 @@ impl InputQueue {
         }
     }
 
+    fn logical_depth(
+        &self,
+        w: &str,
+    ) -> Result<Option<peer_store::matter::v10::QueueDepth>, ProjectError> {
+        let unavailable = || ProjectError::code("MATTER_STORE_UNAVAILABLE");
+        let home = self.runtime_root.parent().ok_or_else(unavailable)?;
+        let Some(profile) = crate::profile::BotProfileStore::new(home).read_strict(w)? else {
+            return Ok(None);
+        };
+        let bot = profile.registration_id.as_deref().ok_or_else(unavailable)?;
+        let k =
+            peer_store::matter::v10::MatterKernelV10::open_live(home).map_err(|_| unavailable())?;
+        let l = k
+            .logical_for_bot(w, bot)
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        k.foreground_depth(w, bot, &l)
+            .map(Some)
+            .map_err(|_| unavailable())
+    }
     pub fn pending_probe(&self, workspace_id: &str) -> PendingProbe {
+        match self.logical_depth(workspace_id) {
+            Ok(Some(d)) => {
+                return if d.queued + d.executing == 0 {
+                    PendingProbe::Empty
+                } else {
+                    PendingProbe::Pending {
+                        count: d.queued + d.executing,
+                        unread: d.queued,
+                    }
+                };
+            }
+            Err(e) => return PendingProbe::Blocked { code: e.code },
+            Ok(None) => {}
+        }
         let sources = self.probe_sources(workspace_id);
         if self.is_known_empty(workspace_id, sources.as_ref()) {
             return PendingProbe::Empty;
@@ -849,6 +883,7 @@ impl InputQueue {
         self.pending_probe(workspace_id) != PendingProbe::Empty
     }
 
+    #[cfg(test)]
     pub(crate) fn has_runnable(
         &self,
         workspace_id: &str,
@@ -914,37 +949,6 @@ impl InputQueue {
             }
             lock.check_owned()?;
             run()
-        })
-    }
-
-    pub(crate) fn with_thread_snapshot<T>(
-        &self,
-        workspace: &str,
-        _target: &ConversationThreadTarget,
-        read: impl FnOnce(&mut ThreadQueueAccess<'_>) -> Result<T, ProjectError>,
-    ) -> Result<T, ProjectError> {
-        self.with_lock(workspace, |lock| {
-            let mut access = self.queue_access(workspace, lock)?;
-            lock.check_owned()?;
-            read(&mut access)
-        })
-    }
-
-    fn queue_access<'a>(
-        &'a self,
-        workspace: &'a str,
-        lock: &'a DirectoryLock,
-    ) -> Result<ThreadQueueAccess<'a>, ProjectError> {
-        let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace)?;
-        Ok(ThreadQueueAccess {
-            queue: self,
-            workspace,
-            lock,
-            inputs,
-            delivered,
-            executed,
-            completed_input_ids: cursor.completed_input_ids,
-            abandoned_input_ids: cursor.abandoned_input_ids,
         })
     }
 
@@ -1250,6 +1254,7 @@ impl InputQueue {
         self.requeue_for_retry(workspace_id, input_id, holds_lease, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn explicit_retry_turn(
         &self,
         workspace_id: &str,
@@ -1389,6 +1394,14 @@ impl InputQueue {
         if !is_valid_workspace_id(ws) {
             return Err(ProjectError::code("INVALID_WORKSPACE"));
         }
+        if let Some(d) = self.logical_depth(ws)? {
+            return Ok(InputDiagnosticSnapshot {
+                depth: d.queued,
+                execution_depth: d.executing,
+                cursor: d.latest,
+                executed_cursor: d.terminal,
+            });
+        }
         let inputs = self.read_inputs_strict(ws)?;
         let state = self.read_checked_cursor(ws)?;
         let (delivered, executed) = Self::cursor_offsets(&inputs, &state)?;
@@ -1406,129 +1419,6 @@ impl InputQueue {
             cursor: state.input_id,
             executed_cursor: state.executed_input_id,
         })
-    }
-
-    fn settle_handoff_unlocked(
-        &self,
-        workspace: &str,
-        thread: &ConversationThreadTarget,
-        failure_ids: &[String],
-        abandon_unread: bool,
-    ) -> Result<(), ProjectError> {
-        if !failure_ids.is_empty() {
-            let inputs = self.read_inputs_unlocked(workspace)?;
-            let mut cursor = self.read_checked_cursor(workspace)?;
-            Self::cursor_offsets(&inputs, &cursor)?;
-            self.compute_pending_execution(workspace, &inputs, &mut cursor, failure_ids, &[])?;
-        }
-        if abandon_unread {
-            self.abandon_unread_unlocked(workspace, thread)?;
-        }
-        Ok(())
-    }
-
-    fn abandon_unread_unlocked(
-        &self,
-        workspace: &str,
-        thread: &ConversationThreadTarget,
-    ) -> Result<(), ProjectError> {
-        let (inputs, mut cursor, mut delivered, mut executed) =
-            self.delivery_snapshot(workspace)?;
-        let mut abandoned: HashSet<String> = cursor.abandoned_input_ids.iter().cloned().collect();
-        for item in &inputs[delivered..] {
-            if item.thread_target == *thread {
-                abandoned.insert(item.input_id.clone());
-            }
-        }
-        while delivered < inputs.len() && abandoned.contains(&inputs[delivered].input_id) {
-            let id = inputs[delivered].input_id.clone();
-            abandoned.remove(&id);
-            cursor.input_id = Some(id.clone());
-            cursor.consumed_at = Some(now_iso());
-            if executed == delivered {
-                cursor.executed_input_id = Some(id);
-                executed += 1;
-            } else if !cursor.completed_input_ids.iter().any(|item| item == &id) {
-                cursor.completed_input_ids.push(id);
-            }
-            delivered += 1;
-        }
-        cursor.abandoned_input_ids = abandoned
-            .into_iter()
-            .filter(|id| {
-                inputs
-                    .iter()
-                    .position(|row| row.input_id == *id)
-                    .is_some_and(|index| index >= delivered)
-            })
-            .collect();
-        cursor.abandoned_input_ids.sort();
-        cursor.completed_input_ids.sort();
-        cursor.completed_input_ids.dedup();
-        self.write_cursor_state(workspace, &cursor)
-    }
-}
-
-pub(crate) struct ThreadQueueAccess<'a> {
-    queue: &'a InputQueue,
-    workspace: &'a str,
-    lock: &'a DirectoryLock,
-    inputs: Vec<ProjectInput>,
-    delivered: usize,
-    executed: usize,
-    completed_input_ids: Vec<String>,
-    abandoned_input_ids: Vec<String>,
-}
-
-impl ThreadQueueAccess<'_> {
-    pub(crate) fn inputs(&self) -> &[ProjectInput] {
-        &self.inputs
-    }
-
-    pub(crate) fn pending_for<'b>(
-        &'b self,
-        target: &'b ConversationThreadTarget,
-    ) -> impl Iterator<Item = (bool, &'b ProjectInput)> + 'b {
-        self.inputs
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, row)| {
-                if index < self.executed
-                    || row.thread_target != *target
-                    || self
-                        .completed_input_ids
-                        .iter()
-                        .any(|id| id == &row.input_id)
-                    || self
-                        .abandoned_input_ids
-                        .iter()
-                        .any(|id| id == &row.input_id)
-                {
-                    return None;
-                }
-                Some((index < self.delivered, row))
-            })
-    }
-
-    pub(crate) fn settle(
-        &mut self,
-        thread: &ConversationThreadTarget,
-        failure_ids: &[String],
-        abandon_unread: bool,
-    ) -> Result<(), ProjectError> {
-        if failure_ids.is_empty() && !abandon_unread {
-            return Ok(());
-        }
-        self.lock.check_owned()?;
-        self.queue
-            .settle_handoff_unlocked(self.workspace, thread, failure_ids, abandon_unread)?;
-        let refreshed = self.queue.queue_access(self.workspace, self.lock)?;
-        self.inputs = refreshed.inputs;
-        self.delivered = refreshed.delivered;
-        self.executed = refreshed.executed;
-        self.completed_input_ids = refreshed.completed_input_ids;
-        self.abandoned_input_ids = refreshed.abandoned_input_ids;
-        Ok(())
     }
 }
 

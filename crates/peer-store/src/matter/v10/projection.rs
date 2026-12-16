@@ -569,16 +569,20 @@ impl MatterKernelV10 {
         }
         let cursor=before.map(|id|tx.query_row("SELECT seq FROM timeline_outbox WHERE target_logical_conversation_id=? AND deterministic_message_id=? AND (state IN ('committed','acked') OR (entity_kind='input' AND purpose='input' AND state='pending'))",params![l,id],|r|r.get::<_,i64>(0))).transpose()?;
         let mut page = self.timeline_page_inner(w, l, cursor, limit)?;
-        let mut route=tx.prepare("SELECT entity_kind,entity_id,purpose FROM timeline_outbox WHERE target_logical_conversation_id=? AND deterministic_message_id=?")?;
+        let mut route=tx.prepare("SELECT entity_kind,entity_id,purpose,EXISTS(SELECT 1 FROM turn_attempts a WHERE a.logical_conversation_id=t.target_logical_conversation_id AND a.input_ref=t.deterministic_message_id AND a.state IN ('answered','failed')) FROM timeline_outbox t WHERE target_logical_conversation_id=? AND deterministic_message_id=?")?;
         for m in &mut page.messages {
-            let (kind, id, purpose) =
+            let (kind, id, purpose, executed) =
                 route.query_row(params![l, m["id"].as_str().ok_or(Error::Corrupt)?], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
                     ))
                 })?;
+            if kind == "input" {
+                m["executed"] = json!(executed);
+            }
             m["entityKind"] = json!(kind);
             m["entityId"] = json!(id);
             m["purpose"] = json!(purpose);

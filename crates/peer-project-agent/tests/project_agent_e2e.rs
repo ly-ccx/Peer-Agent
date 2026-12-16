@@ -132,6 +132,7 @@ fn extract_session_id_from_wake(req: &Value) -> Option<String> {
 async fn full_bot_delegate_worker_evidence_verify_reply_and_policy_acceptance_loop() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("E2E Bot")).unwrap();
 
@@ -348,6 +349,7 @@ async fn read_only_host_admission_rejects_write_shell_and_connections() {
 async fn dual_host_lease_contention_allows_client_submit_and_reply_observation() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host_a = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let host_b = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host_a.bind_workspace(ws.path(), Some("Alpha")).unwrap();
@@ -366,11 +368,27 @@ async fn dual_host_lease_contention_allows_client_submit_and_reply_observation()
 
     // Host B acts as client: submits input durably, ticks (must NOT execute turns)
     let input_id = "in-dual-1";
-    let anchor = input_message_id(input_id).unwrap();
     host_b
         .submit_user_input(&entry.workspace_id, input_id, "Hello from client", None)
         .unwrap();
 
+    let bot = host_a
+        .profiles()
+        .read(&entry.workspace_id)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let l = k
+        .logical_for_bot(&entry.workspace_id, &bot)
+        .unwrap()
+        .unwrap();
+    let anchor = k
+        .read_bot_projection_snapshot(&entry.workspace_id, &bot, &l, None, 8)
+        .unwrap()
+        .attempts[0]
+        .input_ref
+        .clone();
     let anchor_clone = anchor.clone();
     let server = start_mock_server(vec![Box::new(move |_req| {
         sse_tool_call(
@@ -424,6 +442,7 @@ async fn dual_host_lease_contention_allows_client_submit_and_reply_observation()
 async fn stale_approval_recovery_and_lease_handoff() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host_a = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host_a
         .bind_workspace(ws.path(), Some("RecoverBot"))
@@ -594,6 +613,7 @@ async fn stale_approval_recovery_and_lease_handoff() {
 async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply() {
     let home = tempdir().unwrap();
     let path = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(path.path(), Some("MemoryBot")).unwrap();
     let anchor = input_message_id("missed").unwrap();
@@ -647,6 +667,7 @@ async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply
 async fn memory_and_objective_tools_through_governed_provider_with_chinese_fts_and_evidence() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     // Explicitly test Full projection mode compatibility (including legacy memory_write).
     host.set_tool_projection_mode(ToolProjectionMode::Full);
@@ -762,6 +783,7 @@ async fn tool_preview_projects_real_results_to_activity_and_persisted_rounds() {
         ),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("PreviewBot")).unwrap();
     let input_id = "in-preview";
@@ -885,6 +907,7 @@ async fn multi_round_bot_tool_loop_encodes_valid_wire_tool_calls_for_chat_and_re
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Test repo\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("WireBot")).unwrap();
 
@@ -1117,6 +1140,7 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Retry repo\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("RetryBot")).unwrap();
 
@@ -1218,6 +1242,7 @@ async fn bot_materializes_oversized_tool_results_and_can_read_tool_result() {
     big.push_str("\nUNIQUE_TAIL_MARKER\n");
     fs::write(ws.path().join("BIG.md"), &big).unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("MaterializeBot"))
@@ -1336,6 +1361,7 @@ fn sse_streamed_text_then_tool_call(chunks: &[&str], id: &str, name: &str, args:
 async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_retries() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     host.runner().set_retry_delays_ms(vec![5, 10, 20]);
     let (entry, profile) = host
@@ -1750,6 +1776,7 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
 
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("DraftBot")).unwrap();
     let conv_id = profile.agent_conversation_id.unwrap();
@@ -1907,6 +1934,7 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
 async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     host.runner().set_retry_delays_ms(vec![5, 10]);
     let (entry, profile) = host.bind_workspace(ws.path(), Some("CompactBot")).unwrap();
@@ -2057,6 +2085,7 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
 async fn reply_question_card_lifecycle_and_canonical_card_id_answer() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("QuestionBot")).unwrap();
     let conv_id = profile.agent_conversation_id.unwrap();
@@ -2189,6 +2218,7 @@ fn git_cmd(cwd: &std::path::Path, args: &[&str]) {
 async fn objective_full_lifecycle_and_conversation_search_redacts_secrets() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("ObjBot")).unwrap();
 
@@ -2327,6 +2357,7 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("demo.txt"), "ok\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("RepairBot")).unwrap();
 
@@ -2627,6 +2658,7 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
 async fn digest_surfacing_defers_to_digest_queue_and_flushes_when_due() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("DigestBot")).unwrap();
     host.profiles()
@@ -2709,6 +2741,7 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
     git_cmd(ws.path(), &["add", "README.md"]);
     git_cmd(ws.path(), &["commit", "-m", "initial commit"]);
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, mut profile) = host.bind_workspace(ws.path(), Some("GitBot")).unwrap();
     profile.acceptance_policy = Some("confirm".into());
@@ -2930,6 +2963,7 @@ async fn confirm_session_result_and_worktree_handoff_merge_and_discard() {
 async fn working_context_notes_handoff_and_work_history_redaction_via_coordination_v2() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("ContinuityBot"))
@@ -3902,6 +3936,7 @@ async fn delegated_verifier_unprojected_tool_name_still_ends_the_run() {
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "peer phase 3\n").unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("VerifierBot")).unwrap();
     assert!(matches!(
@@ -4019,6 +4054,7 @@ async fn send_agent_message_and_coordinate_work_query_and_control_through_coordi
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("CoordBot")).unwrap();
 
@@ -4357,6 +4393,7 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
 async fn coordination_v2_state_survives_host_restart_and_lease_handoff() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host_a = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host_a
         .bind_workspace(ws.path(), Some("RestartBot"))
@@ -4668,6 +4705,7 @@ async fn execution_obligation_inspect_authorize_confirm_resolve_and_unknown_outc
         .unwrap();
     assert!(git_init.status.success());
     let cancel = CancellationToken::new();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Obligation Bot"))
@@ -4954,6 +4992,7 @@ async fn seven_phase_project_recovery_barrier_persists_recovery_json_and_re_runs
     let cancel = CancellationToken::new();
     let mut perm = AutoAllowPermission;
 
+    seed_injected_model(home.path());
     let host_a = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, _profile) = host_a
         .bind_workspace(ws.path(), Some("Recovery Bot"))
@@ -5079,6 +5118,7 @@ async fn governed_matter_queue_requires_evidence_quote_and_paraphrase_entailment
     use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
     let home = tempdir().unwrap();
     let path = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (project, _) = host.bind_workspace(path.path(), Some("Curator")).unwrap();
     let ws = &project.workspace_id;
@@ -5133,6 +5173,7 @@ async fn memory_curator_episode_admission_three_episode_preference_and_file_anch
     fs::write(ws.path().join("src/db.rs"), b"pub const POOL: u32 = 16;\n").unwrap();
 
     let cancel = CancellationToken::new();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("Memory Bot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -5342,6 +5383,7 @@ async fn objective_watch_runner_reconciles_deterministic_and_agent_probes_and_pr
     fs::write(ws.path().join("config.toml"), b"port = 8080\n").unwrap();
 
     let cancel = CancellationToken::new();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Objective Bot"))
@@ -5528,6 +5570,7 @@ async fn objective_watch_runner_reconciles_deterministic_and_agent_probes_and_pr
 async fn interactive_result_capture_publish_reconcile_inspect_tool_and_cleanup_tombstone() {
     let data_dir = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(data_dir.path());
     let host = NativeProjectHost::new(data_dir.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("InteractiveBot"))
@@ -5756,6 +5799,7 @@ async fn interactive_result_capture_publish_reconcile_inspect_tool_and_cleanup_t
 async fn user_image_and_text_attachments_flow_through_input_queue_to_multimodal_model_request() {
     let data_dir = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(data_dir.path());
     let host = NativeProjectHost::new(data_dir.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("MediaBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -5905,6 +5949,7 @@ async fn user_image_and_text_attachments_flow_through_input_queue_to_multimodal_
 async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memory_conflicts() {
     let data_dir = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(data_dir.path());
     let host = NativeProjectHost::new(data_dir.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("SearchBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -6267,6 +6312,7 @@ async fn interactive_result_slash_result_lookup_from_task_evidence_refs() {
 async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input_cursor() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("FailSafeBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -6360,6 +6406,7 @@ fn yield_tool_rounds(workspace: &std::path::Path) -> Vec<ScriptHandler> {
 async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_leaking_reasoning() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("YieldBot")).unwrap();
     let ws_id = &entry.workspace_id;
@@ -6473,6 +6520,7 @@ async fn yielded_slice_restores_checkpoint_and_replaces_public_opening_without_l
 async fn cancelled_yield_handoff_settles_original_input_without_dispatch() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("YieldStopBot"))
@@ -6523,6 +6571,7 @@ async fn cancelled_yield_handoff_settles_original_input_without_dispatch() {
 async fn adr152_g03_direct_continues_past_three_fairness_slices() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Long inspection"))
@@ -6653,6 +6702,7 @@ async fn adr152_g03_direct_compacts_more_than_once_and_keeps_current_intent_and_
         json!({"memory":{"enabled":false}}).to_string(),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Compact long inspection"))
@@ -6754,6 +6804,7 @@ async fn adr152_g03_direct_compacts_more_than_once_and_keeps_current_intent_and_
 async fn adr152_g03_direct_warns_then_settles_stall_diagnostic() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("Stall")).unwrap();
     let workspace = &entry.workspace_id;
@@ -6808,6 +6859,7 @@ async fn adr152_g03_direct_warns_then_settles_stall_diagnostic() {
 async fn main_loop_retries_and_rejects_persistent_dsml_protocol_leak() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("LeakGuardBot"))
@@ -6872,6 +6924,7 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Large history test\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("HistoryBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -7038,6 +7091,7 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         assert!(status.success(), "git setup {:?} failed", args);
     }
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("GitBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -7109,6 +7163,7 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
 async fn progressive_skill_pack_projection_preserves_prefix_and_enforces_security_ceiling() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("ProgBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -7266,6 +7321,7 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Ergonomics\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("ErgoBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -7461,6 +7517,7 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
 async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_stay_quiet() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("WakeFailBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -7625,6 +7682,7 @@ async fn worker_exhausting_turn_budget_synthesizes_final_report_and_resolves_mul
     )
     .unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("WrapBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -7747,6 +7805,7 @@ async fn spawn_omitting_criterion_description_wait_keeps_live_activity_and_wake_
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Check\n").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("WaitVisBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
@@ -8785,6 +8844,7 @@ async fn model_invented_manual_criterion_promotes_to_model_review_and_auto_accep
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "clean pr 334\n").unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("AutoBot")).unwrap();
     assert!(matches!(
@@ -8975,6 +9035,7 @@ async fn cancel_session_retires_verification_failed_and_stale_cancelled_autonomo
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "cancel test\n").unwrap();
 
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("CleanupBot")).unwrap();
     assert!(matches!(
@@ -9310,6 +9371,7 @@ async fn worker_inherits_project_memory_only_on_the_wire_and_records_actual_use(
     const PRIVATE: &str = "Private shell workflow background";
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Memory Worker"))
@@ -9402,6 +9464,7 @@ async fn delegated_worker_corrects_oversized_shell_input_inside_the_same_episode
     const MARKER: &str = "rejected-command-ran.txt";
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Shell Diagnostics"))
@@ -9550,6 +9613,7 @@ async fn delegated_worker_corrects_oversized_shell_input_inside_the_same_episode
 async fn delegated_shell_policy_refusal_preserves_terminal_detail_through_parent_reports() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Policy Diagnostics"))
@@ -9645,6 +9709,7 @@ async fn delegated_shell_policy_refusal_preserves_terminal_detail_through_parent
 async fn autonomy_wake_retry_inherits_scope_retires_predecessor_and_promotes_immediately() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("RetryBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -9833,6 +9898,7 @@ async fn autonomy_worker_technical_question_wakes_parent_and_continues_same_conv
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("AnswerBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -9969,6 +10035,7 @@ async fn autonomy_wake_reverification_runs_readonly_role_and_auto_accepts_after_
         .to_string(),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("ReverifyBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -10138,6 +10205,7 @@ async fn autonomy_wake_reverification_runs_readonly_role_and_auto_accepts_after_
 async fn autonomy_resume_only_continues_host_confirmed_technical_interruptions() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("ResumeBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -10338,6 +10406,7 @@ async fn web_research_readonly_projects_web_fetch_recovers_from_unprojected_tool
         .to_string(),
     )
     .unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _profile) = host.bind_workspace(ws.path(), Some("ResearchBot")).unwrap();
     let ws_id = entry.workspace_id;
@@ -10997,6 +11066,7 @@ async fn gemini_main_bot_uses_parameters_json_schema_thinking_level_and_coalesce
 async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_detail() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("BreakerBot")).unwrap();
     let conv_id = profile.agent_conversation_id.unwrap();
@@ -11187,6 +11257,7 @@ async fn wake_envelope_delivers_natural_completion_in_one_model_request() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Demo").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Wake Delivery"))
@@ -11267,6 +11338,7 @@ async fn wake_envelope_delivers_natural_completion_in_one_model_request() {
 async fn supervisor_is_the_only_terminal_publisher_and_recovery_replay_is_idempotent() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("Terminal")).unwrap();
     let ws_id = entry.workspace_id;
@@ -11364,6 +11436,7 @@ async fn bot_followup_reuses_worker_and_publishes_one_terminal_wake_per_epoch() 
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("README.md"), "# Demo").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, _) = host
         .bind_workspace(ws.path(), Some("Follow-up Delivery"))
@@ -11519,6 +11592,7 @@ fn write_8k_png(path: &std::path::Path, mut seed: u32) {
 async fn two_8k_images_reach_main_bot_while_worker_stays_running() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Parallel Media"))
@@ -11730,6 +11804,7 @@ fn progressing_wake_requests(workspace: &std::path::Path) -> Vec<ScriptHandler> 
 async fn adr152_g03_wake_crosses_old_round_and_tool_limits_and_delivers() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Wake Budget"))
@@ -11782,6 +11857,7 @@ async fn adr152_g03_wake_crosses_old_round_and_tool_limits_and_delivers() {
 async fn wake_delivery_invalid_wrap_up_retains_durable_revision_and_backoff() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Wake Backoff"))
@@ -11851,6 +11927,7 @@ async fn wake_delivery_invalid_wrap_up_retains_durable_revision_and_backoff() {
 async fn wake_delivery_revisits_consumed_results_in_quiet_mode_and_skips_withdrawn_work() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, mut profile) = host
         .bind_workspace(workspace.path(), Some("Wake Recovery"))
@@ -11919,6 +11996,7 @@ async fn wake_delivery_revisits_consumed_results_in_quiet_mode_and_skips_withdra
 async fn natural_reply_to_continue_only_cites_result_revision_read_during_that_turn() {
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Cross Anchor"))
@@ -11975,6 +12053,7 @@ async fn natural_reply_to_continue_only_cites_result_revision_read_during_that_t
 async fn adr152_g04_wake_times_out_but_interactive_turn_can_continue() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("Wake deadline"))
@@ -12064,6 +12143,7 @@ async fn working_plan_projects_worker_progress_and_archives_on_in_place_followup
     let home = tempdir().unwrap();
     let workspace = tempdir().unwrap();
     fs::write(workspace.path().join("readme.md"), "# Fixture").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace.path(), Some("Working plan"))
@@ -12277,6 +12357,7 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("NoticeBot")).unwrap();
     let workspace = entry.workspace_id;
@@ -12442,6 +12523,7 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
 async fn adr143_live_permission_gate_covers_the_existing_decision_without_a_second_card() {
     let home = tempdir().unwrap();
     let root = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(2)).unwrap();
     let (entry, profile) = host.bind_workspace(root.path(), Some("GateBot")).unwrap();
     let workspace = entry.workspace_id;
@@ -12562,6 +12644,7 @@ async fn adr143_reopens_all_three_recovery_windows_and_delivers_once() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("DecisionBot")).unwrap();
     let workspace = entry.workspace_id;
@@ -12986,6 +13069,7 @@ async fn assert_adr143_erasure_and_restart(
 async fn adr143_filters_sensitive_arguments_and_escapes_worker_data() {
     let home = tempdir().unwrap();
     let workspace_path = tempdir().unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host
         .bind_workspace(workspace_path.path(), Some("SafeBot"))
@@ -13113,6 +13197,7 @@ async fn adr143_three_questions_with_progress_and_guard_fallback_leave_technical
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (registry, profile) = host.bind_workspace(ws.path(), Some("RoundBot")).unwrap();
     let workspace = registry.workspace_id;
@@ -13274,6 +13359,7 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("readme.md"), "readme").unwrap();
+    seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (registry, profile) = host.bind_workspace(ws.path(), Some("MatterBot")).unwrap();
     let workspace = registry.workspace_id;
@@ -13597,3 +13683,9 @@ mod execution_concurrency;
 
 #[path = "../../peer-store/tests/support/pending.rs"]
 mod pending;
+
+fn seed_injected_model(home: &std::path::Path) {
+    std::fs::write(home.join("llm-providers.json"),serde_json::json!({"version":2,
+    "channels":[{"id":"openai","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],
+    "models":[{"id":"mock-entry","model":"mock-e2e-model","groupId":"openai","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
+}

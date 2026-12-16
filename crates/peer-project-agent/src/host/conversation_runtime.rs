@@ -2,12 +2,9 @@
 use super::foreground::Foreground;
 use super::*;
 use crate::runtime_binding::{direct_conversation_owned, same_runtime_target};
-use peer_protocol::{
-    ConversationDispatchPhase,
-    runtime_harness::{
-        ContextHandoffPack, ConversationHandoffOrigin, LockedConversationRuntime, RuntimeBinding,
-        RuntimeFrozenIdentity, RuntimeKind, resolve_image_input_support,
-    },
+use peer_protocol::runtime_harness::{
+    ContextHandoffPack, ConversationHandoffOrigin, LockedConversationRuntime, RuntimeBinding,
+    RuntimeFrozenIdentity, RuntimeKind, resolve_image_input_support,
 };
 use peer_runtime::{
     context_handoff::{admits_handoff_text, build_context_handoff},
@@ -731,7 +728,6 @@ pub(crate) struct HandoffFacts {
     pub(crate) files: Vec<String>,
     omitted: bool,
     unsettled: HashMap<String, bool>,
-    failed_inputs: HashSet<String>,
 }
 
 // Project public prose before applying the stricter handoff admission rules.
@@ -752,7 +748,6 @@ fn handoff_prose(raw: &str) -> String {
 
 impl HandoffFacts {
     pub(crate) fn observe(&mut self, row: &Value) {
-        self.note_terminal_failure(row);
         let protocol = &row["runtimeProtocol"];
         if let Some(turn) = row["runtimeIdentity"]["attemptId"].as_str() {
             match (protocol["phase"].as_str(), protocol["status"].as_str()) {
@@ -821,36 +816,6 @@ impl HandoffFacts {
         }
     }
 
-    fn note_terminal_failure(&mut self, row: &Value) {
-        let card = row["kind"] == "system_card"
-            && (row["card"] == "agent_unavailable"
-                || row["cards"].as_array().is_some_and(|cards| {
-                    cards.iter().any(|card| card["kind"] == "agent_unavailable")
-                }));
-        let errored = row["kind"] == "agent_turn"
-            && matches!(
-                row["meta"]["diagnosticTiming"]["outcome"].as_str(),
-                Some("error" | "failed")
-            );
-        if !card && !errored {
-            return;
-        }
-        for key in ["replyTo", "userInputs"] {
-            let Some(anchors) = row[key].as_array() else {
-                continue;
-            };
-            for anchor in anchors {
-                let Some(value) = anchor.as_str() else {
-                    continue;
-                };
-                let bare = value.strip_prefix("input-").unwrap_or(value);
-                if !bare.is_empty() {
-                    self.failed_inputs.insert(bare.to_owned());
-                }
-            }
-        }
-    }
-
     fn push_recent(&mut self, speaker: &str, text: &str) {
         if self.recent.len() == 4 {
             self.recent.pop_front();
@@ -870,8 +835,7 @@ struct HandoffSource {
     source_instance_id: String,
     source_kind: Option<RuntimeKind>,
     revision: String,
-    settle_ids: Vec<String>,
-    abandon_unread: bool,
+    queue: db::HandoffQueue,
 }
 
 impl HandoffSource {
@@ -929,70 +893,56 @@ impl NativeProjectHost {
         profile: &BotProfile,
         id: &str,
         meta: &Value,
-        access: &crate::input_queue::ThreadQueueAccess<'_>,
         active: bool,
         discard_queued_inputs: bool,
     ) -> Result<HandoffSource, ProjectError> {
         let foreground = Foreground::open(self, profile)?;
-        let (facts, snapshot) =
-            self.conversations
-                .fold_committed(id, HandoffFacts::default, |facts, row, _| {
-                    facts.observe(&row);
-                    Ok(())
-                })?;
-        let mut blockers = Vec::new();
-        let execution = self.conversations.read_conversation_execution(id)?;
-        if facts.unsettled.values().any(|unknown| *unknown || !active)
-            || execution.as_ref().is_some_and(|run| {
-                run.pending_tools
-                    .iter()
-                    .any(|tool| tool.phase == ConversationDispatchPhase::OutcomeUnknown)
-            })
+        let w = &profile.workspace_id;
+        let queue = foreground
+            .kernel
+            .handoff_queue(w, &foreground.bot, &foreground.logical)
+            .map_err(super::foreground::error)?;
+        if (queue.revision, queue.generation)
+            != (foreground.head.revision, foreground.head.generation)
         {
-            blockers.push("unknown_outcome");
+            return Err(ProjectError::code("HANDOFF_SOURCE_CHANGED"));
         }
-        if active || execution.is_some_and(|run| !run.permits_new_run()) {
-            blockers.push("active_run");
-        }
-        let target = thread_target(profile, id);
-        let mut settle_ids = Vec::new();
-        let mut queued_input = false;
-        for (consumed, row) in access.pending_for(&target) {
-            if consumed && facts.failed_inputs.contains(&row.input_id) {
-                settle_ids.push(row.input_id.clone());
-            } else {
-                queued_input = true;
+        let mut facts = HandoffFacts::default();
+        let page = foreground
+            .kernel
+            .read_conversation_window(w, &foreground.bot, &foreground.logical, None, 100)
+            .map_err(super::foreground::error)?;
+        for item in page.messages {
+            if item["seq"]
+                .as_i64()
+                .is_none_or(|seq| seq < foreground.head.first_seq)
+                || item["payload"].get("matterId").is_some()
+                || (item["entityKind"] == "input" && item["executed"] != true)
+            {
+                continue;
+            }
+            if let Some(row) = crate::vnext::conversation::message(w, item) {
+                facts.observe(&row)
             }
         }
-        if queued_input {
-            blockers.push("queued_input");
+        let mut blockers = queue.blockers.clone();
+        if !facts.unsettled.is_empty() {
+            blockers.push("unknown_outcome")
         }
-        if !meta["handoffDestinationId"].is_null() {
-            blockers.push("already_handed_off");
+        if active {
+            blockers.push("active_run")
         }
-        if self
-            .approvals
-            .list(Some(&profile.workspace_id), None)?
-            .iter()
-            .any(|approval| approval["conversationId"] == id && approval["state"] == "open")
-        {
-            blockers.push("pending_approval");
+        if !queue.discardable.is_empty() && !discard_queued_inputs {
+            blockers.push("queued_input")
         }
-        let abandon_unread = discard_queued_inputs && blockers == ["queued_input"];
-        if abandon_unread {
-            blockers.clear();
-            // Unread rows are abandoned. A consumed row that never reached a
-            // failure card still sits in the execution window and must be
-            // marked finished in the same settlement.
-            for (consumed, row) in access.pending_for(&target) {
-                if consumed && !settle_ids.iter().any(|id| id == &row.input_id) {
-                    settle_ids.push(row.input_id.clone());
-                }
-            }
+        if self.approvals.list(Some(w), None)?.iter().any(|a| {
+            (a["conversationId"] == id || a["conversationId"] == foreground.logical)
+                && a["state"] == "open"
+        }) {
+            blockers.push("pending_approval")
         }
-
         let (source_instance_id, source_kind) =
-            match self.thread_runtime(id, &target, meta, access.inputs())? {
+            match self.thread_runtime(id, &thread_target(profile, id), meta, &[])? {
                 RuntimeState::Locked(lock) => (lock.instance_id, Some(lock.kind)),
                 RuntimeState::Empty => ("empty".into(), None),
             };
@@ -1015,7 +965,7 @@ impl NativeProjectHost {
         let pack = build_context_handoff(drafts.clone()).ok();
         let truncated = facts.omitted || pack.as_ref().is_some_and(|pack| pack != &drafts);
         let revision = crate::sha256_json(&json!([
-            snapshot.source_revision,
+            queue,
             foreground.logical,
             foreground.head.revision,
             pack
@@ -1028,8 +978,7 @@ impl NativeProjectHost {
             truncated,
             source_instance_id,
             source_kind,
-            settle_ids,
-            abandon_unread,
+            queue,
         })
     }
 
@@ -1040,19 +989,8 @@ impl NativeProjectHost {
         let workspace = &request.workspace_id;
         let (profile, id, meta) =
             self.direct_scope(workspace, Some(&request.source_conversation_id))?;
-        let thread = thread_target(&profile, &id);
-        let source = self
-            .inputs
-            .with_thread_snapshot(workspace, &thread, |access| {
-                self.inspect_handoff(
-                    &profile,
-                    &id,
-                    &meta,
-                    access,
-                    self.conversation_busy(&id),
-                    false,
-                )
-            })?;
+        let source =
+            self.inspect_handoff(&profile, &id, &meta, self.conversation_busy(&id), false)?;
         let target = self.handoff_target(&profile, request, &source.source_instance_id);
         let target_admission = match target {
             Ok(target) => json!({"admitted":true,"revision":target.instance.revision}),
@@ -1140,21 +1078,18 @@ impl NativeProjectHost {
         let thread = thread_target(&profile, &id);
         // Slow runtime probes run outside the source's input and turn fences.
         // Commit samples both again once the probed target is ready.
-        let preflight = self
-            .inputs
-            .with_thread_snapshot(workspace, &thread, |access| {
-                let (_, _, meta) = self.direct_scope(workspace, Some(&id))?;
-                let source = self.inspect_handoff(
-                    &profile,
-                    &id,
-                    &meta,
-                    access,
-                    self.conversation_busy(&id),
-                    request.discard_queued_inputs,
-                )?;
-                source.require_settled(revision)?;
-                Ok(source)
-            });
+        let preflight = (|| {
+            let (_, _, meta) = self.direct_scope(workspace, Some(&id))?;
+            let source = self.inspect_handoff(
+                &profile,
+                &id,
+                &meta,
+                self.conversation_busy(&id),
+                request.discard_queued_inputs,
+            )?;
+            source.require_settled(revision)?;
+            Ok(source)
+        })();
         let source = match preflight {
             Ok(source) => source,
             Err(error) => {
@@ -1168,71 +1103,75 @@ impl NativeProjectHost {
         let at = now_iso();
         let path = self.direct_workspace_path(workspace)?;
         let mut locked = target.conversation_lock(&path, at.clone());
-        let committed = self
-            .inputs
-            .with_thread_snapshot(workspace, &thread, |access| {
-                if let Some(receipt) = receipt(&mut fg)? {
-                    return Ok(receipt);
-                }
-                let (profile, _, meta) = self.direct_scope(workspace, Some(&id))?;
-                let admission = self.admit_conversation(
-                    workspace,
-                    &id,
-                    Some(if profile.is_global() && thread.is_main() {
-                        workspace
-                    } else {
-                        &id
-                    }),
-                )?;
-                let mut source = self.inspect_handoff(
-                    &profile,
-                    &id,
-                    &meta,
-                    access,
-                    admission.is_none(),
-                    request.discard_queued_inputs,
-                )?;
-                source.require_settled(revision)?;
-                if source.source_instance_id == locked.instance_id {
-                    return Err(ProjectError::code("HANDOFF_TARGET_SCOPE_MISMATCH"));
-                }
-                let pack = source
-                    .pack
-                    .ok_or_else(|| ProjectError::code("HANDOFF_GOAL_UNAVAILABLE"))?;
-                let title = meta["title"]
-                    .as_str()
-                    .filter(|title| admits_handoff_text(title))
-                    .unwrap_or("Bot conversation");
-                locked.handoff_origin = Some(ConversationHandoffOrigin {
-                    source_conversation_id: id.to_owned(),
-                    source_title: title.to_owned(),
-                    source_instance_id: source.source_instance_id,
-                    source_kind: source.source_kind,
-                    pack_bytes: pack_bytes(&pack),
-                    created_at: at.clone(),
-                });
-                if let Some(lock) = admission
-                    .as_ref()
-                    .and_then(|guard| guard.process_lock.as_ref())
-                {
-                    lock.check_owned()?;
-                }
-                let frozen = db::FrozenRuntime {
-                    locked,
-                    binding: target.exact_binding(),
-                    pack: Some(pack),
-                };
-                let head = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
-                    .with_revision(target.instance.revision, || {
-                        source
-                            .foreground
-                            .rotate(self, workspace, &key, &request_key, Some(&frozen))
-                    })
-                    .map_err(|error| ProjectError::new("HANDOFF_TARGET_CHANGED", error.code))??;
-                access.settle(&thread, &source.settle_ids, source.abandon_unread)?;
-                handoff_receipt(&source.foreground.logical, head)
-            })?;
-        Ok(committed)
+        (|| {
+            if let Some(receipt) = receipt(&mut fg)? {
+                return Ok(receipt);
+            }
+            let (profile, _, meta) = self.direct_scope(workspace, Some(&id))?;
+            let admission = self.admit_conversation(
+                workspace,
+                &id,
+                Some(if profile.is_global() && thread.is_main() {
+                    workspace
+                } else {
+                    &id
+                }),
+            )?;
+            let mut source = self.inspect_handoff(
+                &profile,
+                &id,
+                &meta,
+                admission.is_none(),
+                request.discard_queued_inputs,
+            )?;
+            source.require_settled(revision)?;
+            if source.source_instance_id == locked.instance_id {
+                return Err(ProjectError::code("HANDOFF_TARGET_SCOPE_MISMATCH"));
+            }
+            let pack = source
+                .pack
+                .ok_or_else(|| ProjectError::code("HANDOFF_GOAL_UNAVAILABLE"))?;
+            let title = meta["title"]
+                .as_str()
+                .filter(|title| admits_handoff_text(title))
+                .unwrap_or("Bot conversation");
+            locked.handoff_origin = Some(ConversationHandoffOrigin {
+                source_conversation_id: id.to_owned(),
+                source_title: title.to_owned(),
+                source_instance_id: source.source_instance_id,
+                source_kind: source.source_kind,
+                pack_bytes: pack_bytes(&pack),
+                created_at: at.clone(),
+            });
+            if let Some(lock) = admission
+                .as_ref()
+                .and_then(|guard| guard.process_lock.as_ref())
+            {
+                lock.check_owned()?;
+            }
+            let frozen = db::FrozenRuntime {
+                locked,
+                binding: target.exact_binding(),
+                pack: Some(pack),
+            };
+            let head = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
+                .with_revision(target.instance.revision, || {
+                    let fg = &mut source.foreground;
+                    let fence = fg.fence(self, workspace)?;
+                    fg.kernel
+                        .commit_handoff(
+                            db::Operation { key: &key, fence },
+                            &fg.bot,
+                            &fg.logical,
+                            &request_key,
+                            &frozen,
+                            &source.queue,
+                        )
+                        .map_err(super::foreground::error)
+                })
+                .map_err(|error| ProjectError::new("HANDOFF_TARGET_CHANGED", error.code))??;
+            handoff_receipt(&source.foreground.logical, head)
+        })()
     }
 }
 
@@ -1272,6 +1211,7 @@ mod tests {
         let (_, profile) = host
             .bind_workspace(workspace.path(), Some("Handoff Bot"))
             .unwrap();
+        host.ensure_lease(&profile.workspace_id).unwrap();
         (data, workspace, host, profile)
     }
 
@@ -2400,12 +2340,41 @@ mod tests {
             Some(&RuntimeBinding::default()),
         )
         .unwrap();
-        host.inputs
-            .consume(&workspace, &conversation, &host.conversations, true)
+        let mut fg = Foreground::open(&host, &profile).unwrap();
+        let f = fg.fence(&host, &workspace).unwrap();
+        let (attempt, _) = fg
+            .kernel
+            .queued_foreground(&workspace, &fg.bot, &fg.logical)
+            .unwrap()
             .unwrap();
-        host.inputs
-            .mark_executed(&workspace, &["history".into()], &[], true)
+        let failure =
+            crate::vnext::host::fault(peer_protocol::projection::CauseCode::ModelLoadFailed, ())
+                .bind(
+                    peer_protocol::projection::FailureSubjectV1::Attempt {
+                        attempt_id: attempt.clone(),
+                    },
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap();
+        fg.kernel
+            .transition_attempt(
+                db::Operation {
+                    key: "failed-history",
+                    fence: f,
+                },
+                &attempt,
+                1,
+                db::Transition::Failed(&failure),
+            )
             .unwrap();
+        while fg
+            .kernel
+            .commit_next_timeline_item(f, &fg.logical)
+            .unwrap()
+            .is_some()
+        {}
         host.submit_user_input_with_runtime(
             &input(&workspace, "queued", "This input is still waiting."),
             Some(&RuntimeBinding::default()),
@@ -2539,7 +2508,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn discard_clears_a_consumed_input_that_has_no_failure_card() {
+    fn discard_rejects_claimed_input_and_preserves_queued_sibling() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
         let (data, directory, host, profile) = bind();
@@ -2555,8 +2524,18 @@ mod tests {
             Some(&RuntimeBinding::default()),
         )
         .unwrap();
-        host.inputs
-            .consume(&workspace, &conversation, &host.conversations, true)
+        let mut fg = Foreground::open(&host, &profile).unwrap();
+        let f = fg.fence(&host, &workspace).unwrap();
+        fg.kernel
+            .claim_next_due_input(
+                db::Operation {
+                    key: "claim",
+                    fence: f,
+                },
+                &fg.logical,
+                f.now + 60000,
+            )
+            .unwrap()
             .unwrap();
         host.submit_user_input_with_runtime(
             &input(&workspace, "waiting", "This input has not been sent."),
@@ -2579,7 +2558,11 @@ mod tests {
                 discard_queued_inputs: true,
             })
             .unwrap();
-        assert_eq!(preview["blockers"], json!(["queued_input"]), "{preview}");
+        assert_eq!(
+            preview["blockers"],
+            json!(["active_run", "queued_input"]),
+            "{preview}"
+        );
         let committed = host
             .commit_conversation_handoff(&ConversationHandoffRequest {
                 workspace_id: workspace.clone(),
@@ -2592,11 +2575,11 @@ mod tests {
                 operation_id: Some("clear-held".into()),
                 discard_queued_inputs: true,
             })
-            .unwrap();
-        assert_eq!(committed["ok"], true, "{committed}");
+            .unwrap_err();
+        assert_eq!(committed.code, "HANDOFF_SOURCE_NOT_SETTLED");
         let after = host.inputs.diagnostic_snapshot(&workspace).unwrap();
-        assert_eq!(after.depth, 0, "{after:?}");
-        assert_eq!(after.execution_depth, 0, "{after:?}");
+        assert_eq!(after.depth, before.depth, "{after:?}");
+        assert_eq!(after.execution_depth, before.execution_depth, "{after:?}");
     }
 
     #[cfg(unix)]

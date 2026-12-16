@@ -723,7 +723,7 @@ async fn paused_after_user_failure_admits_background_wakes_and_runtime_switch_cl
             .heartbeat_paused_inputs
             .lock()
             .unwrap()
-            .contains_key(&workspace)
+            .contains(&workspace)
     );
     assert!(runtime.host.failure_hold(&workspace).is_none());
     assert!(

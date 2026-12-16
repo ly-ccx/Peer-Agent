@@ -22,10 +22,15 @@ pub struct ForegroundHead {
     pub runtime: Option<FrozenRuntime>,
     pub created_at: Option<i64>,
 }
-fn head(db: &Connection, w: &str, bot: &str, l: &str) -> Result<ForegroundHead> {
-    let (mut h, raw) = db.query_row(
+pub(super) fn head(db: &Connection, w: &str, bot: &str, l: &str) -> Result<ForegroundHead> {
+    let (mut h, raw,first) = db.query_row(
         "SELECT l.revision,coalesce(b.generation,0),coalesce(b.first_seq,1),
-      b.boundary_id,b.created_at,b.runtime_json,l.next_seq FROM logical_conversations l
+      b.boundary_id,b.created_at,b.runtime_json,l.next_seq,
+      (SELECT i.binding_json FROM input_admissions i JOIN timeline_outbox t ON t.deterministic_message_id=i.input_ref
+       WHERE i.logical_conversation_id=l.logical_conversation_id AND t.target_logical_conversation_id=l.logical_conversation_id
+        AND i.generation=coalesce(b.generation,0) AND i.binding_json IS NOT NULL
+        AND json_type(t.payload_json,'$.matterId') IS NULL ORDER BY t.seq LIMIT 1)
+       FROM logical_conversations l
       LEFT JOIN foreground_boundaries b USING(logical_conversation_id)
       WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=?
       ORDER BY b.generation DESC LIMIT 1",
@@ -41,11 +46,24 @@ fn head(db: &Connection, w: &str, bot: &str, l: &str) -> Result<ForegroundHead> 
                     created_at: r.get(4)?,
                     runtime: None,
                 },
-                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(5)?,r.get::<_, Option<String>>(7)?,
             ))
         },
     )?;
     h.runtime = raw.map(|s| serde_json::from_str(&s)).transpose()?;
+    if h.runtime.is_none()
+        && let Some(raw) = first
+    {
+        let a: InputAdmission = serde_json::from_str(&raw)?;
+        if a.bot != bot || a.generation != h.generation {
+            return Err(Error::Corrupt);
+        }
+        h.runtime = Some(FrozenRuntime {
+            locked: a.locked,
+            binding: a.binding,
+            pack: None,
+        });
+    }
     Ok(h)
 }
 impl MatterKernelV10 {
@@ -84,15 +102,57 @@ impl MatterKernelV10 {
         digest: &str,
         target: Option<&FrozenRuntime>,
     ) -> Result<ForegroundHead> {
+        self.rotate_checked(op, bot, l, expected, digest, target, None)
+    }
+    pub fn commit_handoff(
+        &mut self,
+        op: Operation,
+        bot: &str,
+        l: &str,
+        digest: &str,
+        target: &FrozenRuntime,
+        snapshot: &HandoffQueue,
+    ) -> Result<ForegroundHead> {
+        if target.pack.is_none() {
+            return Err(Error::Invalid);
+        }
+        self.rotate_checked(
+            op,
+            bot,
+            l,
+            snapshot.revision,
+            digest,
+            Some(target),
+            Some(snapshot),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn rotate_checked(
+        &mut self,
+        op: Operation,
+        bot: &str,
+        l: &str,
+        expected: i64,
+        digest: &str,
+        target: Option<&FrozenRuntime>,
+        snapshot: Option<&HandoffQueue>,
+    ) -> Result<ForegroundHead> {
         let w = op.fence.workspace;
         if digest.is_empty() {
             return Err(Error::Invalid);
         }
-        let receipt=self.write_tx(op,"rotate_foreground",None,(bot,l,expected,digest,target),|db|{
+        let receipt=self.write_tx(op,"rotate_foreground",None,(bot,l,expected,digest,target,snapshot),|db|{
             let mut old=head(db,w,bot,l)?;
-            if old.revision!=expected || db.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?
-                AND state IN ('queued','preparing','running','effect_unknown')")?.exists([l])?{
-                return Err(Error::Conflict)
+            if old.revision!=expected {return Err(Error::Conflict)}
+            let current=handoff::inspect(db,l,&old)?;
+            if !current.blockers.is_empty() || match snapshot {
+                Some(s)=>s!=&current,
+                None=>!current.discardable.is_empty(),
+            } {return Err(Error::Conflict)}
+            for (id,version) in &current.discardable {
+                one(db.execute("UPDATE turn_attempts SET state='cancelled',version=version+1,updated_at=?
+                    WHERE logical_conversation_id=? AND attempt_id=? AND version=? AND state='queued'",
+                    params![op.fence.now,l,id,version])?)?;
             }
             let reason=match target{
                 Some(t) if t.pack.is_some()=>"handoff",

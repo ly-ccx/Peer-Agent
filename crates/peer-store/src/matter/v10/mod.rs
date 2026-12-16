@@ -12,6 +12,8 @@ pub use foreground_records::*;
 mod foreground_queue;
 pub use foreground_queue::*;
 mod foreground;
+mod handoff;
+pub use handoff::HandoffQueue;
 mod gates;
 pub use foreground::{ForegroundHead, FrozenRuntime};
 pub use gates::GateLease;

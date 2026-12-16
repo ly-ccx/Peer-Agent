@@ -130,6 +130,14 @@ impl MatterKernelV10 {
                 Err(Error::OperationConflict)
             };
         }
+        if let Some(a) = admission
+            && let Some(current) = foreground::head(&tx, workspace, bot, logical)?.runtime
+            && (current.binding != a.binding
+                || current.locked.account_scope_fingerprint != a.locked.account_scope_fingerprint
+                || current.locked.instance_id != a.locked.instance_id)
+        {
+            return Err(Error::Conflict);
+        }
         let attempt = id();
         let at = crate::lease::stamp(now).map_err(|_| Error::Invalid)?;
         let entity = hash(&serde_json::to_vec(&(logical, input))?);
@@ -156,5 +164,90 @@ impl MatterKernelV10 {
         one(tx.execute("UPDATE workspace_writer SET projection_seq=projection_seq+1 WHERE workspace_id=? AND mode='active'",[workspace])?)?;
         tx.commit()?;
         Ok(attempt)
+    }
+}
+
+impl MatterKernelV10 {
+    pub fn queued_foreground(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+    ) -> Result<Option<(String, InputAdmission)>> {
+        let row=self.db.query_row("SELECT a.attempt_id,i.binding_json FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
+         JOIN input_admissions i USING(logical_conversation_id,input_id)
+         JOIN timeline_outbox o ON o.deterministic_message_id=a.input_ref AND o.target_logical_conversation_id=c.logical_conversation_id
+         WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.state='queued'
+         ORDER BY a.created_at,o.seq,a.attempt_id LIMIT 1",params![w,b,l],|r|Ok((r.get(0)?,r.get::<_,String>(1)?))).optional()?;
+        row.map(|(id, raw)| Ok((id, serde_json::from_str(&raw)?)))
+            .transpose()
+    }
+    pub fn foreground_retry_target(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+        key: &str,
+    ) -> Result<Option<(String, i64)>> {
+        let mut q=self.db.prepare("SELECT a.attempt_id,a.version FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
+         WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND a.state='failed' AND a.retryable=1
+         AND a.superseded_by_attempt_id IS NULL AND ?4 IN (a.model_turn_id,a.input_ref,a.attempt_id,a.input_id)
+         AND NOT EXISTS(SELECT 1 FROM turn_attempts n WHERE n.parent_attempt_id=a.attempt_id) LIMIT 2")?;
+        let mut rows = q.query(params![w, b, l, key])?;
+        let found = rows
+            .next()?
+            .map(|r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?)))
+            .transpose()?;
+        if rows.next()?.is_some() {
+            return Err(Error::Conflict);
+        }
+        Ok(found)
+    }
+    pub fn foreground_answer_message(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+        input: &str,
+    ) -> Result<Option<Value>> {
+        super::super::erasure::check_pending(&self.db).map_err(|_| Error::Fenced)?;
+        let row=self.db.query_row("SELECT t.payload_json,t.payload_digest,t.deterministic_message_id FROM turn_attempts a
+        JOIN logical_conversations c USING(logical_conversation_id)
+        JOIN timeline_outbox t ON t.target_logical_conversation_id=c.logical_conversation_id AND t.deterministic_message_id=a.timeline_message_id AND t.entity_id=a.attempt_id
+        JOIN message_index i ON i.message_id=t.deterministic_message_id AND i.payload_digest=t.payload_digest
+        WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.input_id=? AND a.state='answered'
+        AND t.entity_kind='attempt' AND t.purpose='answer' AND t.state IN ('acked','committed')",
+        params![w,b,l,input],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+        let Some((raw, digest, id)) = row else {
+            return Ok(None);
+        };
+        if hash(raw.as_bytes()) != digest {
+            return Err(Error::DigestConflict);
+        }
+        Ok(Some(
+            json!({"entityKind":"attempt","purpose":"answer","conversation":l,"id":id,"payload":serde_json::from_str::<Value>(&raw)?}),
+        ))
+    }
+}
+
+/// Compatibility diagnostics are a single read snapshot, never an execution cursor.
+#[derive(Default)]
+pub struct QueueDepth {
+    pub queued: usize,
+    pub executing: usize,
+    pub latest: Option<String>,
+    pub terminal: Option<String>,
+}
+impl MatterKernelV10 {
+    pub fn foreground_depth(&self, w: &str, b: &str, l: &str) -> Result<QueueDepth> {
+        self.db.query_row("SELECT
+            count(*) FILTER(WHERE state='queued'),
+            count(*) FILTER(WHERE state IN ('preparing','running')),
+            (SELECT input_id FROM turn_attempts WHERE logical_conversation_id=?3 ORDER BY created_at DESC,attempt_id DESC LIMIT 1),
+            (SELECT input_id FROM turn_attempts WHERE logical_conversation_id=?3 AND state IN ('answered','failed','cancelled') ORDER BY updated_at DESC,attempt_id DESC LIMIT 1)
+            FROM turn_attempts JOIN logical_conversations c USING(logical_conversation_id)
+            WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND state IN ('queued','preparing','running')
+            HAVING EXISTS(SELECT 1 FROM logical_conversations WHERE workspace_id=?1 AND bot_id=?2 AND logical_conversation_id=?3)",
+            params![w,b,l],|r|Ok(QueueDepth{queued:r.get(0)?,executing:r.get(1)?,latest:r.get(2)?,terminal:r.get(3)?})).map_err(Into::into)
     }
 }

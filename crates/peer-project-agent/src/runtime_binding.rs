@@ -691,15 +691,6 @@ pub(crate) enum LockProjection {
     Unavailable { detail: String },
 }
 
-pub(crate) fn unavailable_static(error: &ProjectError) -> &'static str {
-    match error.detail.as_str() {
-        "RUNTIME_INSTANCE_NOT_FOUND" => "RUNTIME_INSTANCE_NOT_FOUND",
-        "RUNTIME_INSTANCE_DISABLED" => "RUNTIME_INSTANCE_DISABLED",
-        "runtime_account_generation_changed" => "runtime_account_generation_changed",
-        _ => error.code,
-    }
-}
-
 fn adoptable_lock_detail(error: &ProjectError) -> bool {
     matches!(
         error.detail.as_str(),

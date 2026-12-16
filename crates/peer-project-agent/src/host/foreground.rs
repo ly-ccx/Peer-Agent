@@ -82,3 +82,196 @@ impl Foreground {
             .map_err(error)
     }
 }
+
+impl NativeProjectHost {
+    /// Standalone host drivers consume a single scheduler claim. An RPC host
+    /// runs its own UnifiedScheduler and only calls the retained-domain tick.
+    pub(super) async fn drive_prepared_input(
+        &self,
+        w: &str,
+        prepared: PreparedInputDelivery,
+        models: (Option<&NativeModel>, Option<&NativeModel>),
+        worker: &Value,
+        cancel: &CancellationToken,
+        report: &mut ForegroundTickReport,
+    ) -> Result<(), ProjectError> {
+        use peer_protocol::projection::{CauseCode, FailureSubjectV1};
+        let Some((attempt, admission)) = prepared.head else {
+            return Ok(());
+        };
+        if cancel.is_cancelled() || !self.holds_lease_generation(w, &prepared.epoch) {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let profile = self
+            .profiles
+            .read(w)
+            .filter(BotProfile::is_active)
+            .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+        let mut fg = Foreground::open(self, &profile)?;
+        let f = fg.fence(self, w)?;
+        let mut claim = match fg
+            .kernel
+            .claim_queued_attempt(
+                db::Operation {
+                    key: &uuid::Uuid::new_v4().to_string(),
+                    fence: f,
+                },
+                &fg.logical,
+                f.now + 120000,
+                Some(&attempt),
+            )
+            .map_err(error)?
+        {
+            Some(a) => a,
+            None => return Ok(()),
+        };
+        let input = fg
+            .kernel
+            .claimed_input(f, &fg.bot, &fg.logical, &claim)
+            .map_err(error)?
+            .ok_or_else(|| ProjectError::code("ADMISSION_DENIED"))?;
+        let check = || {
+            if input.isolated || input.matter.is_some() {
+                return Err(CauseCode::AdmissionDenied);
+            }
+            self.revalidate_input(w, &admission)?;
+            if admission.binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer {
+                let selected = peer_runtime::model_catalog::resolve_harness_model(
+                    self.data_home(),
+                    "project_agent",
+                    profile.model_policy.as_ref(),
+                    &admission.binding,
+                )
+                .map_err(|_| CauseCode::ModelMismatch)?;
+                let model = models.0.ok_or(CauseCode::ModelLoadFailed)?;
+                if model.model_id() != selected.entry.model_id
+                    || model.provider_id() != selected.entry.provider_id
+                {
+                    return Err(CauseCode::ModelMismatch);
+                }
+            }
+            Ok(())
+        };
+        let failed = |reason| {
+            let facts = crate::vnext::host::fault(reason, ());
+            facts
+                .bind(
+                    FailureSubjectV1::Attempt {
+                        attempt_id: attempt.clone(),
+                    },
+                    None,
+                    facts.default_retryable() && reason != CauseCode::ModelMismatch,
+                    true,
+                )
+                .map_err(|_| ProjectError::code("ADMISSION_DENIED"))
+        };
+        let key = uuid::Uuid::new_v4().to_string();
+        report.inputs_consumed = 1;
+        if let Err(cause) = check() {
+            fg.kernel
+                .transition_attempt(
+                    db::Operation {
+                        key: &key,
+                        fence: f,
+                    },
+                    &attempt,
+                    claim.version,
+                    db::Transition::Failed(&failed(cause)?),
+                )
+                .map_err(error)?;
+        } else {
+            let turn = uuid::Uuid::new_v4().to_string();
+            fg.kernel
+                .transition_attempt(
+                    db::Operation {
+                        key: &key,
+                        fence: f,
+                    },
+                    &attempt,
+                    claim.version,
+                    db::Transition::Running(&turn),
+                )
+                .map_err(error)?;
+            claim.version += 1;
+            let result = Box::pin(self.run_logical_input(
+                crate::runner::LogicalInputTurn {
+                    fence: f,
+                    bot: &fg.bot,
+                    logical: &fg.logical,
+                    claim: &claim,
+                    turn: &turn,
+                    worker_selection: worker.clone(),
+                },
+                models.0,
+                models.1,
+                cancel,
+            ))
+            .await;
+            let fence = fg.fence(self, w)?;
+            let op = db::Operation {
+                fence,
+                key: &uuid::Uuid::new_v4().to_string(),
+            };
+            match &result {
+                Ok(out) if matches!(out.end, TurnEndKind::ReplyCommitted { .. }) => {}
+                _ if let Some(v) = fg
+                    .kernel
+                    .sealed_attempt_version(fence, &fg.logical, &claim)
+                    .map_err(error)? =>
+                {
+                    fg.kernel
+                        .transition_attempt(op, &attempt, v, db::Transition::EffectUnknown)
+                        .map_err(error)?;
+                }
+                Ok(out)
+                    if out.tool_calls == 0
+                        && matches!(
+                            out.end,
+                            TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen
+                        ) =>
+                {
+                    fg.kernel
+                        .transition_attempt(
+                            op,
+                            &attempt,
+                            claim.version,
+                            db::Transition::Failed(&failed(CauseCode::HelperInvalidReply)?),
+                        )
+                        .map_err(error)?;
+                }
+                _ => {
+                    fg.kernel
+                        .transition_attempt(
+                            op,
+                            &attempt,
+                            claim.version,
+                            db::Transition::EffectUnknown,
+                        )
+                        .map_err(error)?;
+                }
+            }
+            report.bot_turns_run = 1;
+            let outcome = result?;
+            report.delivery_commit_failed = outcome.delivery_commit_failed;
+            report.continue_user_inputs = !outcome.halt_foreground;
+            report.last_turn = Some(outcome);
+        }
+        let fence = fg.fence(self, w)?;
+        for _ in 0..64 {
+            if fg
+                .kernel
+                .commit_next_timeline_item(fence, &fg.logical)
+                .map_err(error)?
+                .is_none()
+            {
+                break;
+            }
+        }
+        report.continue_user_inputs &= fg
+            .kernel
+            .queued_foreground(w, &fg.bot, &fg.logical)
+            .map_err(error)?
+            .is_some();
+        Ok(())
+    }
+}

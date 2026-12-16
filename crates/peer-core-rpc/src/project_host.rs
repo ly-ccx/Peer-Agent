@@ -361,7 +361,7 @@ pub struct ProjectHostRuntime {
     in_flight_retries: Mutex<HashSet<String>>,
     workspace_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     wakes: Mutex<WorkspaceWakes>,
-    heartbeat_paused_inputs: Mutex<HashMap<String, Option<String>>>,
+    heartbeat_paused_inputs: Mutex<HashSet<String>>,
     yielded_until: Mutex<HashMap<String, tokio::time::Instant>>,
     loop_cancel: Mutex<Option<CancellationToken>>,
     interactive_catalog: Arc<RwLock<Option<String>>>,
@@ -452,7 +452,7 @@ impl ProjectHostRuntime {
             in_flight_retries: Mutex::new(HashSet::new()),
             workspace_locks: Mutex::new(HashMap::new()),
             wakes: Mutex::new(WorkspaceWakes::default()),
-            heartbeat_paused_inputs: Mutex::new(HashMap::new()),
+            heartbeat_paused_inputs: Mutex::new(HashSet::new()),
             yielded_until: Mutex::new(HashMap::new()),
             webhook_sources,
             loop_cancel: Mutex::new(None),
@@ -1301,16 +1301,12 @@ impl ProjectHostRuntime {
 
     pub(crate) fn is_paused_after_failure(&self, workspace_id: &str) -> bool {
         if let Ok(paused) = self.heartbeat_paused_inputs.lock()
-            && let Some(paused_cursor) = paused.get(workspace_id)
+            && paused.contains(workspace_id)
         {
-            let has_new_unread = self.host.inputs().pending_probe(workspace_id);
-            let has_new_unread =
-                matches!(has_new_unread, PendingProbe::Pending { unread: 1.., .. })
-                    || self
-                        .host
-                        .inputs()
-                        .read_cursor(workspace_id)
-                        .is_ok_and(|cursor| &cursor != paused_cursor);
+            let has_new_unread = matches!(
+                self.host.inputs().pending_probe(workspace_id),
+                PendingProbe::Pending { unread: 1.., .. }
+            );
             let has_queued_sessions = self
                 .host
                 .supervisor()
@@ -1543,31 +1539,6 @@ impl ProjectHostRuntime {
             return true;
         }
 
-        let mut prepared = match self.host.prepare_input_delivery(workspace_id) {
-            Ok(delivery) => {
-                self.clear_delivery_blocker(
-                    workspace_id,
-                    &[InputDeliveryStage::Consume, InputDeliveryStage::Commit],
-                );
-                Some(delivery)
-            }
-            Err(error) => {
-                let stage = match error.code {
-                    "INPUT_COMMIT_FAILED"
-                    | "BACKGROUND_HISTORY_CORRUPT"
-                    | "BACKGROUND_HISTORY_LIMIT"
-                    | "BACKGROUND_VERSION_CHANGED" => InputDeliveryStage::Commit,
-                    "CORRUPT_INPUT_CURSOR"
-                    | "CORRUPT_INPUT_QUEUE"
-                    | "INVALID_QUEUED_INPUT"
-                    | "INPUT_QUEUE_LIMIT" => InputDeliveryStage::Queue,
-                    _ => InputDeliveryStage::Consume,
-                };
-                self.block_delivery(workspace_id, stage, error.code);
-                return true;
-            }
-        };
-
         let turn_cancel = loop_cancel.child_token();
         if let Ok(mut turns) = self.active_turns.lock() {
             turns.insert(
@@ -1586,13 +1557,12 @@ impl ProjectHostRuntime {
             presence: &self.presence,
         };
         self.presence.invalidate([workspace_id.to_owned()]);
-        let preparation_start = std::time::Instant::now();
         let model_result = tokio::select! {
             biased;
             _ = turn_cancel.cancelled() => return !loop_cancel.is_cancelled(),
             result = tokio::time::timeout(
                 MODEL_PREPARATION_TIMEOUT,
-                self.prepare_direct_model(workspace_id,conv_id.as_deref(),prepared.as_ref(),&turn_cancel),
+                self.prepare_direct_model(workspace_id,conv_id.as_deref(),&turn_cancel),
             ) => result,
         };
         let bot_model = match model_result {
@@ -1602,51 +1572,11 @@ impl ProjectHostRuntime {
             }
             result => {
                 turn_cancel.cancel();
-                let (code, denied, mut facts) = match &result {
-                    Err(_) => (
-                        "MODEL_PREPARATION_TIMEOUT",
-                        None,
-                        FailureFacts {
-                            duration_ms: MODEL_PREPARATION_TIMEOUT.as_millis() as u64,
-                            ..FailureFacts::new(Stage::ModelLoad, Cause::PreparationTimeout)
-                        },
-                    ),
-                    Ok(Err(RoleLoadFailure::Runtime(d))) => (
-                        d.code,
-                        Some(d),
-                        FailureFacts::new(Stage::Admission, Cause::AdmissionDenied),
-                    ),
-                    Ok(Err(RoleLoadFailure::Model(f))) => ("MODEL_UNAVAILABLE", None, *f),
+                let code = match &result {
+                    Err(_) => "MODEL_PREPARATION_TIMEOUT",
+                    Ok(Err(e)) => e.code(),
                     Ok(Ok(_)) => unreachable!(),
                 };
-                facts.duration_ms = preparation_start.elapsed().as_millis() as u64;
-                if prepared
-                    .as_ref()
-                    .is_some_and(|delivery| delivery.has_pending_execution())
-                {
-                    stderr_line(format_args!(
-                        "project-host tick failed for {workspace_id}: {code}"
-                    ));
-                    self.block_delivery(workspace_id, InputDeliveryStage::Model, code);
-                    self.pause_after_failure(workspace_id);
-                    if self
-                        .host
-                        .record_host_input_failure_with_runtime(
-                            workspace_id,
-                            code,
-                            denied,
-                            Some(facts),
-                        )
-                        .unwrap_or(false)
-                    {
-                        self.emit_conversation_changed(workspace_id, conv_id.as_deref());
-                    }
-                }
-                // A previously delivered input may remain pending after model failure.
-                // Only a fresh send preempts a due wake's failure settlement.
-                if !prepared
-                    .as_ref()
-                    .is_some_and(|delivery| delivery.has_fresh_input())
                 {
                     if let Err(error) = self.host.defer_coordination_after_model_failure(
                         workspace_id,
@@ -1690,7 +1620,7 @@ impl ProjectHostRuntime {
                     Err(_) => {
                         turn_cancel.cancel();
                         self.block_delivery(workspace_id, InputDeliveryStage::Model, "MODEL_PREPARATION_TIMEOUT");
-                        if !prepared.as_ref().is_some_and(|delivery| delivery.has_fresh_input()) {
+                        {
                             let _ = self.host.defer_coordination_after_model_failure(workspace_id,conv_id.as_deref(),"MODEL_PREPARATION_TIMEOUT");
                         }
                         self.pause_after_failure(workspace_id);
@@ -1709,12 +1639,11 @@ impl ProjectHostRuntime {
             let tick_res = FOREGROUND_SLICE
                 .scope(
                     Arc::clone(&slice),
-                    Box::pin(self.host.tick_foreground_after_delivery(
+                    Box::pin(self.host.tick_retained_domains(
                         workspace_id,
                         (bot_model.as_ref(), verifier_model.as_ref()),
                         worker_sel.clone(),
                         &turn_cancel,
-                        prepared.take(),
                     )),
                 )
                 .await;
@@ -1753,9 +1682,8 @@ impl ProjectHostRuntime {
     }
 
     fn pause_after_failure(&self, workspace_id: &str) {
-        let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
         if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
-            paused.insert(workspace_id.to_owned(), cursor);
+            paused.insert(workspace_id.to_owned());
         }
     }
 
@@ -1816,9 +1744,8 @@ impl ProjectHostRuntime {
                     && !matter_wake_pending
                     && !report.continue_user_inputs
                 {
-                    let cursor = self.host.inputs().read_cursor(workspace_id).ok().flatten();
                     if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
-                        paused.insert(workspace_id.to_owned(), cursor);
+                        paused.insert(workspace_id.to_owned());
                     }
                 } else if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
                     paused.remove(workspace_id);
@@ -1877,28 +1804,6 @@ impl ProjectHostRuntime {
                     self.emit_conversation_changed(workspace_id, None);
                     self.emit_changed(vec![workspace_id.to_owned()]);
                     return;
-                }
-                if !turn_cancel.is_cancelled()
-                    && !matches!(
-                        err.code,
-                        "LEASE_REQUIRED" | "LEASE_HELD_BY_OTHER" | "BOT_NOT_BOUND"
-                    )
-                    && self.host.inputs().has_pending(workspace_id)
-                {
-                    let stage = if err.code == "INPUT_COMMIT_FAILED" {
-                        InputDeliveryStage::Commit
-                    } else {
-                        InputDeliveryStage::Execution
-                    };
-                    self.block_delivery(workspace_id, stage, err.code);
-                    self.pause_after_failure(workspace_id);
-                    if self
-                        .host
-                        .record_host_input_failure(workspace_id, err.code)
-                        .unwrap_or(false)
-                    {
-                        self.emit_conversation_changed(workspace_id, conv_id);
-                    }
                 }
                 self.emit_changed(vec![workspace_id.to_owned()]);
                 stderr_line(format_args!(
@@ -2245,7 +2150,6 @@ impl ProjectHostRuntime {
         &self,
         workspace: &str,
         conversation: Option<&str>,
-        prepared: Option<&peer_project_agent::host::PreparedInputDelivery>,
         cancel: &CancellationToken,
     ) -> Result<Option<NativeModel>, RoleLoadFailure> {
         use peer_protocol::runtime_harness::RuntimeKind;
@@ -2255,71 +2159,7 @@ impl ProjectHostRuntime {
         if profile.is_none() {
             return Err(RoleLoadFailure::at(Stage::Profile, Cause::ProfileMissing));
         }
-        let frozen = if let (Some(delivery), Some(cid)) = (prepared, conversation) {
-            delivery
-                .frozen_input_runtime(self.host.conversations(), cid)
-                .map_err(|_| RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid))?
-        } else {
-            None
-        };
-        if let Some(frozen) = &frozen {
-            if matches!(
-                frozen.run_runtime_kind,
-                RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
-            ) {
-                return Ok(None);
-            }
-            if frozen.run_runtime_kind != RuntimeKind::Peer {
-                return Err(RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid));
-            }
-            let id = frozen
-                .model_provider_id
-                .clone()
-                .ok_or_else(|| RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid))?;
-            let selection = json!({"modelProviderId":id,"modelId":frozen.model,"reasoningEffort":frozen.effort});
-            let model = self.load_frozen(&selection, cancel).await?;
-            return Ok(Some(model));
-        }
-        if let (Some(delivery), Some(profile)) = (prepared, profile.as_ref())
-            && delivery.has_pending_execution()
-        {
-            match delivery.first_runtime_selection(&self.data_home, profile, frozen.as_ref()) {
-                Ok(Some(selected))
-                    if matches!(
-                        selected.binding.kind,
-                        RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
-                    ) =>
-                {
-                    return Ok(None);
-                }
-                Ok(Some(selected)) if selected.binding.kind != RuntimeKind::Peer => {
-                    return Err(RoleLoadFailure::Runtime(
-                        peer_runtime::harness::RuntimeDenied {
-                            code: "runtime_execution_driver_pending",
-                            role: peer_runtime::harness::HarnessRole::Direct,
-                            kind: selected.binding.kind,
-                            version: None,
-                            blockers: vec![],
-                        },
-                    ));
-                }
-                Err(error) => {
-                    return Err(RoleLoadFailure::Runtime(
-                        peer_runtime::harness::RuntimeDenied {
-                            code: error.code,
-                            role: peer_runtime::harness::HarnessRole::Direct,
-                            kind: delivery
-                                .first_runtime_override()
-                                .or(profile.runtime_binding.as_ref())
-                                .map_or(RuntimeKind::Peer, |binding| binding.kind),
-                            version: None,
-                            blockers: vec![],
-                        },
-                    ));
-                }
-                _ => {}
-            }
-        } else if let Some(selected) = self
+        if let Some(selected) = self
             .host
             .resolve_pending_wake_runtime(workspace, conversation)
         {
@@ -2341,15 +2181,9 @@ impl ProjectHostRuntime {
         {
             return Ok(None);
         }
-        self.prepare_role_model(
-            workspace,
-            "project_agent",
-            prepared.and_then(|p| p.first_runtime_override()),
-            true,
-            cancel,
-        )
-        .await
-        .map(|(model, _)| Some(model))
+        self.prepare_role_model(workspace, "project_agent", None, true, cancel)
+            .await
+            .map(|(model, _)| Some(model))
     }
 
     fn recover_worker_selection(

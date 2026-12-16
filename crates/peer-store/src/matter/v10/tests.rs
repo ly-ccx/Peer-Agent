@@ -2858,3 +2858,126 @@ fn native_closure_rejects_second_dispatch_and_missing_stop_proof() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn handoff_queue_requires_exact_snapshot_and_cancels_only_ordinary_inputs() -> Result<()> {
+    let a = test_admission();
+    let target = FrozenRuntime {
+        locked: a.locked,
+        binding: a.binding,
+        pack: Some(peer_protocol::runtime_harness::ContextHandoffPack {
+            pack_version: 1,
+            source_runtime_instance_id: "source".into(),
+            source_runtime_kind: None,
+            source_attempt_id: None,
+            matter_id: None,
+            current_goal: "keep history".into(),
+            decisions: vec![],
+            touched_files: vec![],
+            file_revisions: Default::default(),
+            recent_turns_summary: String::new(),
+            open_questions: vec![],
+            source_links: vec![],
+        }),
+    };
+    for kind in [
+        "ordinary",
+        "arrival",
+        "changed",
+        "generation",
+        "matter_input",
+        "question_answer",
+        "answerTo",
+        "retry_input",
+        "preparing",
+        "running",
+        "effect_unknown",
+    ] {
+        let (_d, mut k, l) = fixture()?;
+        let first = k.enqueue_input(op("one"), &l, "one", "first")?;
+        let mut snapshot = k.handoff_queue("w", "bot", &l)?;
+        assert_eq!(snapshot.discardable, vec![(first, 1)]);
+        match kind {
+            "generation" => snapshot.generation += 1,
+            "changed" => {
+                k.db.execute("UPDATE turn_attempts SET version=version+1", [])?;
+            }
+            "arrival" | "ordinary" => {
+                k.enqueue_input(op("two"), &l, "two", "second")?;
+            }
+            "matter_input" => {
+                k.enqueue_admitted_input(
+                    op("bound"),
+                    &l,
+                    "two",
+                    "command",
+                    Some(TaskInput {
+                        bot: "bot",
+                        matter: "m",
+                        expected_version: None,
+                    }),
+                    Some(&test_admission()),
+                )?;
+            }
+            "question_answer" | "answerTo" => {
+                k.admit_foreground_message(ForegroundSubmission{workspace:"w",bot:"bot",logical:&l,generation:0,input:"two",text:"yes",question:(kind=="question_answer").then_some("q"),admission:Some(&test_admission()),now:F.now},Some(&json!({"kind":"user_input","role":"user","inputId":"two","content":"yes","answerTo":if kind=="answerTo"{Some("question")}else{None}})))?;
+            }
+            "retry_input" => {
+                let parent = k.enqueue_input(op("two"), &l, "two", "second")?;
+                k.db.execute("UPDATE turn_attempts SET state='failed',failure_stage='load',failure_cause_code='model',user_safe_message='failed',retryable=1 WHERE attempt_id=?",[&parent])?;
+                k.retry_attempt(op("retry"), &parent, 1)?;
+            }
+            state => {
+                let id = k.enqueue_input(op("two"), &l, "two", "second")?;
+                k.db.execute(
+                    "UPDATE turn_attempts SET state=? WHERE attempt_id=?",
+                    params![state, id],
+                )?;
+            }
+        }
+        if !matches!(kind, "arrival" | "changed" | "generation") {
+            snapshot = k.handoff_queue("w", "bot", &l)?;
+            if kind != "ordinary" {
+                assert_eq!(
+                    snapshot.blockers,
+                    vec![match kind {
+                        "answerTo" => "question_answer",
+                        "preparing" | "running" => "active_run",
+                        "effect_unknown" => "unknown_outcome",
+                        other => other,
+                    }]
+                );
+            }
+        }
+        let result = k.commit_handoff(op("handoff"), "bot", &l, "digest", &target, &snapshot);
+        if kind == "ordinary" {
+            assert_eq!(result?.generation, 1);
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM turn_attempts WHERE state='cancelled'"
+                ),
+                2
+            );
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM timeline_outbox WHERE entity_kind='input'"
+                ),
+                2
+            );
+            assert_eq!(count(&k.db, "SELECT count(*) FROM input_admissions"), 2);
+        } else {
+            assert!(matches!(result, Err(Error::Conflict)), "{kind}: {result:?}");
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM turn_attempts WHERE state='cancelled'"
+                ),
+                0
+            );
+            assert_eq!(k.foreground_head("w", "bot", &l)?.generation, 0);
+        }
+    }
+    Ok(())
+}

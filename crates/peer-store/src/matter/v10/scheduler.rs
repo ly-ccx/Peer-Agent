@@ -188,11 +188,36 @@ impl MatterKernelV10 {
         l: &str,
         until: i64,
     ) -> Result<Option<ClaimedTurnAttempt>> {
+        self.claim_queued_attempt(op, l, until, None)
+    }
+    pub fn claim_queued_attempt(
+        &mut self,
+        op: Operation,
+        l: &str,
+        until: i64,
+        expected: Option<&str>,
+    ) -> Result<Option<ClaimedTurnAttempt>> {
         let f = op.fence;
         if until <= f.now {
             return Err(Error::Invalid);
         }
-        let receipt = self.write_tx(op, "claim_input", None, (l, until), |db| {
+        let receipt = self.write_tx(op, "claim_input", None, (l, until,expected), |db| {
+            // A prepared embedded tick has one current foreground model. Only the
+            // full RPC host can admit a scoped command or an isolated retry.
+            if let Some(id) = expected {
+                let scoped: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM turn_attempts a
+                     JOIN logical_conversations c USING(logical_conversation_id)
+                     JOIN input_admissions i USING(logical_conversation_id,input_id)
+                     JOIN timeline_outbox o ON o.deterministic_message_id=a.input_ref
+                       AND o.target_logical_conversation_id=c.logical_conversation_id
+                     WHERE a.attempt_id=? AND c.workspace_id=? AND c.logical_conversation_id=?
+                       AND a.state='queued' AND (json_type(o.payload_json,'$.matterId') IS NOT NULL
+                         OR i.generation<>coalesce((SELECT max(generation) FROM foreground_boundaries
+                             WHERE logical_conversation_id=c.logical_conversation_id),0)))",
+                    params![id, f.workspace, l], |r| r.get(0))?;
+                if scoped {return Err(Error::Fenced);}
+            }
             let item = db
                 .query_row(
                     "UPDATE turn_attempts SET
@@ -201,9 +226,9 @@ impl MatterKernelV10 {
             USING(logical_conversation_id) WHERE workspace_id=?4 AND logical_conversation_id=?5 AND
             state='queued' AND created_at<=?3 AND NOT EXISTS(
               SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=?5 AND busy.state IN ('preparing','running'))
-            ORDER BY created_at,(SELECT seq FROM timeline_outbox WHERE deterministic_message_id=turn_attempts.input_ref),attempt_id LIMIT 1) AND state='queued'
+            ORDER BY created_at,(SELECT seq FROM timeline_outbox WHERE deterministic_message_id=turn_attempts.input_ref),attempt_id LIMIT 1) AND state='queued' AND (?6 IS NULL OR attempt_id=?6)
             RETURNING attempt_id,input_id,input_ref,lease_generation,version",
-                    params![f.owner, until, f.now, f.workspace, l],
+                    params![f.owner, until, f.now, f.workspace, l,expected],
                     |r| {
                         Ok(ClaimedTurnAttempt {
                             attempt_id: r.get(0)?,
