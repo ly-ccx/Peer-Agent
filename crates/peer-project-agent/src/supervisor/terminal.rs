@@ -72,7 +72,7 @@ impl SessionSupervisor {
         if row.matter_id != matter
             || authority.matter.owner_bot_id != bot
             || row.brief_revision != origin["matterBriefRevision"]
-            || authority.matter.active_run_id.as_deref() != Some(&row.run_id)
+            || !authority.current_slot
             || row.brief_revision != authority.matter.brief_revision
         {
             return Err(ProjectError::code("session_state_changed"));

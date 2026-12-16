@@ -103,6 +103,11 @@ fn v10_schema_and_upgrade() -> Result<()> {
         let k = MatterKernelV10::open_isolated(dir.path())?;
         assert_eq!(count(&k.db, "SELECT count(*) FROM matters JOIN matter_runs ON active_run_id=run_id JOIN matter_numbers
           USING(scope)"), if v==9{4}else{1});
+        assert_eq!(count(&k.db, "SELECT count(*) FROM frozen_review_pairs"), 0);
+        assert_eq!(
+            count(&k.db, "SELECT count(*) FROM authorized_run_slots"),
+            if v == 9 { 4 } else { 1 }
+        );
         if v == 9 {
             for (name, matter, run) in [
                 ("m", "code_patch", "code_patch"),
@@ -1715,5 +1720,106 @@ fn preparation_selection_is_read_only_and_cancel_is_idempotent() -> Result<()> {
         1
     );
     k.erase_workspace(F, false)?;
+    Ok(())
+}
+
+#[test]
+fn review_slot_requires_explicit_pair_and_matching_generation() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    k.db.execute_batch(r#"
+        INSERT INTO matter_session_owners VALUES('w','rev-session','m');
+        INSERT INTO matter_runs VALUES('rev','w','m',1,'rev-session',4,2,'read_only','worktree','research_report',
+         '{"kind":"review","read_only":true,"base_ref":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}','digest','reserved',1,NULL,NULL);
+        INSERT OR REPLACE INTO run_resources VALUES('r',1,'live',NULL,'{"deliveryBinding":{"worktreePath":"/main"}}');
+        INSERT INTO run_resources VALUES('rev',1,'live',NULL,'{"deliveryBinding":{"worktreePath":"/review","readOnlyReview":true,"baselineCommit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}');
+    "#)?;
+    let review = Run {
+        matter: "m",
+        run: "rev",
+        epoch: 4,
+        version: 1,
+    };
+    assert!(review.check(&k.db, "w").is_err());
+    let insert = "INSERT INTO frozen_review_pairs VALUES('w','m',1,'r','s',0,1,'rev','rev-session',4,?,?,'/main','/review')";
+    let baseline = "a".repeat(40);
+    assert!(k.db.execute(insert, params![1, baseline]).is_err());
+    assert!(k.db.execute(insert, params![2, "b".repeat(40)]).is_err());
+    k.db.execute(insert, params![2, baseline])?;
+    assert_eq!(review.check(&k.db, "w")?, "reserved");
+    assert!(review.check(&k.db, "other").is_err());
+    assert!(
+        Run {
+            version: 2,
+            ..review
+        }
+        .check(&k.db, "w")
+        .is_err()
+    );
+    assert!(Run { epoch: 3, ..review }.check(&k.db, "w").is_err());
+    assert!(
+        k.resolve_active_run_authority("w", "rev-session", 4, 1)?
+            .is_none()
+    );
+    assert!(
+        k.resolve_active_run_authority("w", "rev-session", 4, 2)?
+            .is_some()
+    );
+    k.db.execute(
+        "UPDATE matters SET brief_revision=2 WHERE matter_id='m'",
+        [],
+    )?;
+    assert!(review.check(&k.db, "w").is_err());
+    assert!(R.check(&k.db, "w").is_err());
+    k.erase_workspace(F, false)?;
+    assert_eq!(count(&k.db, "SELECT count(*) FROM frozen_review_pairs"), 0);
+    Ok(())
+}
+
+#[test]
+fn task_turn_claim_skips_notices_and_refuses_duplicate_leases() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    k.post_notice(op("notice"), R, &json!({"reason":"progress"}))?;
+    k.post_question(op("question"), R, 1, &json!({"question":"next?"}))?;
+    let filter = DueScheduleFilter {
+        sources: Some(vec![DueKind::Mail]),
+        task_turns_only: true,
+        ..Default::default()
+    };
+    let item = k
+        .peek_next_due_work(F.now, &filter)?
+        .ready_items
+        .pop()
+        .unwrap();
+    assert_eq!(item.key, json!(["r", 0, 2]).to_string());
+    assert!(
+        k.claim_task_turn(op("wrong"), "other", &item.key, 300)
+            .is_err()
+    );
+    assert!(
+        k.claim_task_turn(
+            op("notice-claim"),
+            "bot",
+            &json!(["r", 0, 1]).to_string(),
+            300
+        )
+        .is_err()
+    );
+    let target = k
+        .claim_task_turn(op("claim"), "bot", &item.key, 300)?
+        .target
+        .unwrap();
+    assert_eq!((target.seq, target.kind.as_str()), (2, "question"));
+    assert!(
+        k.claim_task_turn(op("again"), "bot", &item.key, 300)
+            .is_err()
+    );
+    assert!(k.peek_next_due_work(F.now, &filter)?.ready_items.is_empty());
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE kind='notice' AND state='pending'"
+        ),
+        1
+    );
     Ok(())
 }

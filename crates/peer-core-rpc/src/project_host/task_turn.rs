@@ -1,0 +1,318 @@
+//! A task turn owns no chat and no resumable provider conversation. Only
+//! the fenced lease can turn its output into a reply or a finalization.
+use super::*;
+use peer_project_agent::vnext::{
+    self, Result as TurnResult, VNextError as Error, authority as auth,
+    context::{Source, Target, digest},
+    host::{Breaker, Reply, TaskTurn, fault, finish_turn},
+    scheduler::{Commit, Job},
+};
+use peer_protocol::{
+    LocalAccessLevel,
+    runtime_harness::{RuntimeBinding, RuntimeKind},
+};
+use peer_store::matter::v10 as db;
+
+struct LiveSource {
+    rt: Arc<ProjectHostRuntime>,
+    bot: String,
+}
+impl LiveSource {
+    fn binding(&self, w: &str) -> TurnResult<(RuntimeBinding, u64, String, auth::Access)> {
+        let p = self
+            .rt
+            .host
+            .profiles()
+            .read_strict(w)
+            .map_err(|_| Error::Retryable)?
+            .filter(|p| {
+                p.is_active()
+                    && p.workspace_id == w
+                    && p.registration_id.as_ref() == Some(&self.bot)
+            })
+            .ok_or(Error::PermissionDenied)?;
+        let policy = PolicyStore::new(&self.rt.data_home)
+            .read_existing(w)
+            .map_err(|_| Error::PermissionDenied)?;
+        if policy.workspace_id != w
+            || p.agent_conversation_id.as_deref() != Some(&policy.conversation_id)
+        {
+            return Err(Error::PermissionDenied);
+        }
+        let access = match policy.access_level {
+            LocalAccessLevel::SessionLocal => auth::Access::SessionLocal,
+            LocalAccessLevel::FullLocal => auth::Access::FullLocal,
+            _ => auth::Access::Read,
+        };
+        let binding = p.runtime_binding.unwrap_or_default();
+        let identity = digest(json!([binding, p.model_policy, self.bot]).to_string());
+        Ok((binding, policy.revision, identity, access))
+    }
+}
+impl Source for LiveSource {
+    fn runtime_policy(&self, t: Target<'_>, _: &Value) -> TurnResult<(String, u64)> {
+        let (_, version, identity, _) = self.binding(t.workspace)?;
+        Ok((identity, version))
+    }
+    fn read(&self, t: Target<'_>, id: &str) -> TurnResult<Vec<u8>> {
+        let slice = peer_store::MatterFiles::new(self.rt.data_home.clone())
+            .read_artifact_slice(t.run.matter, id, 0, peer_store::MAX_MATTER_ARTIFACT_BYTES)
+            .map_err(|_| Error::SourceMissing)?;
+        if slice.total_bytes != slice.bytes.len() as u64 {
+            return Err(Error::SourceMissing);
+        }
+        Ok(slice.bytes)
+    }
+}
+struct Claimed {
+    source: LiveSource,
+    epoch: String,
+    run: db::RunRecord,
+    mail: db::MailRecord,
+    writer: db::WorkspaceWriterState,
+}
+fn audit(e: auth::AuthorizationEvidence) {
+    stderr_line(format_args!(
+        "task authorization capability={} allowed={} subject={}",
+        e.capability, e.allowed, e.subject_digest
+    ));
+}
+impl Claimed {
+    fn target(&self) -> Target<'_> {
+        Target {
+            workspace: &self.run.scope,
+            run: db::Run {
+                matter: &self.run.matter_id,
+                run: &self.run.run_id,
+                epoch: self.run.epoch,
+                version: self.run.version,
+            },
+            mail_seq: Some(self.mail.seq),
+        }
+    }
+    fn lease(&self) -> db::Lease<'_> {
+        db::Lease {
+            seq: self.mail.seq,
+            owner: &self.writer.owner,
+            generation: self.mail.lease_generation,
+            version: self.mail.version,
+        }
+    }
+    fn request<'a>(
+        &'a self,
+        now: i64,
+        answer: Option<&'a str>,
+    ) -> TurnResult<auth::AuthorizationRequest<'a>> {
+        let r = self.target().run;
+        let (_, _, _, access) = self.source.binding(&self.run.scope)?;
+        let action = if answer.is_some() {
+            auth::Action::AnswerWorker {
+                question_seq: self.mail.seq,
+            }
+        } else {
+            auth::Action::ReadMatter
+        };
+        Ok(auth::AuthorizationRequest {
+            principal_workspace_id: &self.run.scope,
+            principal_bot_id: &self.source.bot,
+            caller_kind: auth::CallerKind::BackgroundTaskTurn {
+                frozen_matter_id: r.matter,
+                frozen_run_id: r.run,
+                frozen_epoch: r.epoch,
+            },
+            action,
+            grant: auth::Grant {
+                capability: action.capability(),
+                resource_scope: r.matter,
+                expires_at_ms: self.mail.lease_until.ok_or(Error::StaleEpoch)?,
+                revoked: false,
+                access,
+            },
+            policy_allowed: answer.is_none() || !matches!(access, auth::Access::Read),
+            now_ms: now,
+            target: r,
+            session_id: &self.run.session_id,
+            attempt_no: self.run.attempt_no,
+            claim: answer.map(|key| auth::Claim {
+                lease: self.lease(),
+                operation_key: key,
+            }),
+            new_worktree: false,
+        })
+    }
+    fn commit(
+        &self,
+        k: &mut db::MatterKernelV10,
+        turn: &TaskTurn,
+        now: i64,
+        outcome: Result<String, FailureFacts>,
+    ) -> TurnResult<()> {
+        let rt = &self.source.rt;
+        let scope = &self.run.scope;
+        if !rt.is_enabled() || !rt.host.holds_lease_generation(scope, &self.epoch) {
+            return Err(Error::StaleEpoch);
+        }
+        let key = format!(
+            "task:{}:{}:{}:{}",
+            self.run.run_id, self.run.epoch, self.mail.seq, self.mail.lease_generation
+        );
+        let op = db::Operation {
+            key: &key,
+            fence: db::Fence {
+                workspace: scope,
+                owner: &self.writer.owner,
+                generation: self.writer.generation,
+                now,
+            },
+        };
+        let t = self.target();
+        auth::authorize(k, self.request(now, None)?, audit)?;
+        if self.mail.kind == "question" {
+            match outcome {
+                Ok(text) => {
+                    turn.answer(
+                        k,
+                        self.request(now, Some(&key))?,
+                        &self.source,
+                        &json!({"answer":text}),
+                        audit,
+                    )?;
+                }
+                Err(_) => {
+                    k.fail_question_turn(op, t.run, self.lease(), false)?;
+                }
+            }
+        } else {
+            let reply = match &outcome {
+                Ok(text) => Reply::Summary(text),
+                Err(f) => Reply::Failed(
+                    *f,
+                    Breaker {
+                        provider: &turn.context().identity.runtime_identity,
+                        generation: self.writer.generation,
+                    },
+                ),
+            };
+            finish_turn(k, op, t, turn.context(), &self.source, reply)?;
+        }
+        rt.emit_changed(vec![scope.clone()]);
+        Ok(())
+    }
+}
+pub(super) fn claim(
+    rt: Arc<ProjectHostRuntime>,
+    k: &mut db::MatterKernelV10,
+    item: db::DueItem,
+    now: i64,
+    cancel: CancellationToken,
+    writer: db::WorkspaceWriterState,
+    epoch: String,
+) -> TurnResult<Job> {
+    let source = LiveSource {
+        rt: rt.clone(),
+        bot: item.bot_id,
+    };
+    let (binding, _, _, _) = source.binding(&item.workspace_id)?;
+    let f = db::Fence {
+        workspace: &item.workspace_id,
+        owner: &writer.owner,
+        generation: writer.generation,
+        now,
+    };
+    let snap = k.claim_task_turn(
+        db::Operation {
+            key: &uuid::Uuid::new_v4().to_string(),
+            fence: f,
+        },
+        &source.bot,
+        &item.key,
+        now.checked_add(120000).ok_or(Error::Conflict)?,
+    )?;
+    let task = Claimed {
+        source,
+        epoch,
+        run: snap.authority.run,
+        mail: snap.target.ok_or(Error::SourceMissing)?,
+        writer,
+    };
+    let rules = peer_project_agent::system_context::task_turn_rules(task.mail.kind == "question");
+    let turn = TaskTurn::freeze(
+        k,
+        task.request(now, None)?,
+        task.target(),
+        &task.source,
+        rules,
+        32768,
+        audit,
+    )?;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let workspace = task.run.scope.clone();
+    let history =
+        json!([{"role":"user","content":json!(turn.context().untrusted_facts).to_string()}]);
+    let runtime = rt.clone();
+    rt.spawner
+        .spawn(move |guard| {
+            tokio::task::spawn_local(async move {
+                let _guard = guard;
+                let result = runtime
+                    .generate_task_reply(&workspace, &binding, rules, &history, &cancel)
+                    .await;
+                let _ = send.send(result);
+            });
+        })
+        .map_err(|_| Error::Interrupted)?;
+    Ok(Box::pin(async move {
+        let outcome = receive
+            .await
+            .unwrap_or_else(|_| Err(fault(Cause::ModelLoadFailed, ())));
+        let commit: Commit = Box::new(move |k, now| task.commit(k, &turn, now, outcome));
+        commit
+    }))
+}
+impl ProjectHostRuntime {
+    async fn generate_task_reply(
+        &self,
+        w: &str,
+        binding: &RuntimeBinding,
+        rules: &str,
+        history: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<String, FailureFacts> {
+        if binding.kind != RuntimeKind::Peer {
+            return Err(fault(Cause::AdmissionDenied, ()));
+        }
+        let mut prepared = None;
+        let expected = binding.model.as_deref().unwrap_or("policy");
+        vnext::host::prepare(cancel.clone(), MODEL_PREPARATION_TIMEOUT, expected, async {
+            let (model, _) = self
+                .prepare_role_model(w, "project_agent", Some(binding), true, cancel)
+                .await
+                .map_err(|e| match e {
+                    RoleLoadFailure::Model(f) => f,
+                    RoleLoadFailure::Runtime(_) => fault(Cause::AdmissionDenied, ()),
+                })?;
+            let name = if binding.model.is_some() {
+                model.model_id().to_owned()
+            } else {
+                "policy".to_owned()
+            };
+            prepared = Some(model);
+            Ok(name)
+        })
+        .await?;
+        let model = prepared.ok_or_else(|| fault(Cause::ModelLoadFailed, ()))?;
+        let tools = json!([]);
+        let answer = tokio::time::timeout(
+            Duration::from_secs(60),
+            model.turn(rules, history, &tools, cancel),
+        )
+        .await
+        .map_err(|_| fault(Cause::PreparationTimeout, ()))?
+        .map_err(|_| fault(Cause::ModelLoadFailed, ()))?;
+        let text = answer.content.trim();
+        if !answer.calls.is_empty() || text.is_empty() || text.len() > 16384 {
+            return Err(fault(Cause::HelperInvalidReply, ()));
+        }
+        Ok(text.to_owned())
+    }
+}

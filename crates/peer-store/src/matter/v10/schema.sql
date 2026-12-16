@@ -198,3 +198,35 @@ CREATE TABLE worker_checkpoints(
  version INTEGER NOT NULL CHECK(version>0), resume_json TEXT NOT NULL CHECK(json_type(resume_json)='object'),
  progress_json TEXT NOT NULL CHECK(json_type(progress_json)='object'), updated_at INTEGER NOT NULL) STRICT;
 CREATE UNIQUE INDEX current_selection ON dispatch_preparations(plan_id) WHERE state IN ('blocked','cancelled');
+
+-- A paired review never replaces the primary pointer. Both identities are
+-- immutable, including the two attempt numbers and their shared revision.
+CREATE TABLE frozen_review_pairs(
+ scope TEXT NOT NULL, matter_id TEXT PRIMARY KEY, brief_revision INTEGER NOT NULL,
+ primary_run TEXT NOT NULL, primary_session TEXT NOT NULL, primary_epoch INTEGER NOT NULL, primary_attempt INTEGER NOT NULL,
+ review_run TEXT NOT NULL UNIQUE, review_session TEXT NOT NULL, review_epoch INTEGER NOT NULL, review_attempt INTEGER NOT NULL,
+ baseline TEXT NOT NULL CHECK(length(baseline) IN (40,64) AND baseline NOT GLOB '*[^0-9a-f]*'),
+ primary_path TEXT NOT NULL, review_path TEXT NOT NULL,
+ CHECK(primary_path<>review_path AND length(primary_path)>0 AND length(review_path)>0 AND primary_run<>review_run AND primary_session<>review_session),
+ FOREIGN KEY(scope,matter_id,brief_revision,primary_run,primary_session,primary_epoch,primary_attempt)
+ REFERENCES matter_runs(scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no),
+ FOREIGN KEY(scope,matter_id,brief_revision,review_run,review_session,review_epoch,review_attempt)
+ REFERENCES matter_runs(scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no)) STRICT;
+CREATE TRIGGER freeze_review_pair BEFORE UPDATE ON frozen_review_pairs BEGIN SELECT RAISE(ABORT,'immutable_review_pair'); END;
+CREATE TRIGGER validate_review_pair BEFORE INSERT ON frozen_review_pairs
+WHEN NOT EXISTS(SELECT 1 FROM matters m JOIN matter_runs p ON m.active_run_id=p.run_id
+ JOIN matter_runs r ON r.run_id=NEW.review_run JOIN run_resources x ON x.run_id=p.run_id JOIN run_resources y ON y.run_id=r.run_id
+ WHERE m.scope=NEW.scope AND m.matter_id=NEW.matter_id AND m.brief_revision=NEW.brief_revision AND p.run_id=NEW.primary_run
+ AND p.execution_mode='write' AND p.isolation='worktree' AND p.state IN ('reserved','running','waiting')
+ AND r.execution_mode='read_only' AND r.isolation='worktree' AND r.state='reserved'
+ AND r.contract_json->>'kind'='review' AND r.contract_json->>'read_only'=1 AND r.contract_json->>'base_ref'=NEW.baseline
+ AND x.resource_json->>'$.deliveryBinding.worktreePath'=NEW.primary_path AND y.resource_json->>'$.deliveryBinding.worktreePath'=NEW.review_path
+ AND y.resource_json->>'$.deliveryBinding.baselineCommit'=NEW.baseline AND y.resource_json->>'$.deliveryBinding.readOnlyReview'=1
+ AND x.worktree_cleanup_state='live' AND y.worktree_cleanup_state='live')
+BEGIN SELECT RAISE(ABORT,'invalid_review_pair'); END;
+CREATE VIEW authorized_run_slots AS
+ SELECT r.* FROM matter_runs r JOIN matters m USING(scope,matter_id,brief_revision)
+ WHERE r.run_id=m.active_run_id OR EXISTS(
+ SELECT 1 FROM frozen_review_pairs p WHERE p.scope=r.scope AND p.matter_id=r.matter_id AND p.brief_revision=r.brief_revision
+ AND p.primary_run=m.active_run_id AND p.review_run=r.run_id AND p.review_session=r.session_id
+ AND p.review_epoch=r.epoch AND p.review_attempt=r.attempt_no);

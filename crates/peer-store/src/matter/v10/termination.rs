@@ -104,10 +104,17 @@ impl MatterKernelV10 {
             }
             one(db.execute("UPDATE matter_runs SET state='settled',ended_at=?,version=version+1 WHERE run_id=? AND state='reserved' AND version=? AND started_at IS NULL",
                 params![f.now,r.run,r.version])?)?;
-            let l:String=db.query_row("UPDATE matters SET active_run_id=NULL,revision=revision+1,changed_at=?,
-                status=CASE WHEN status='cancelled' THEN status ELSE 'pending' END,waiting_json=NULL
-                WHERE scope=? AND matter_id=? AND active_run_id=? RETURNING logical_conversation_id",
-                params![f.now,f.workspace,r.matter,r.run],|row|row.get(0))?;
+            let paired=db.prepare("SELECT 1 FROM frozen_review_pairs WHERE scope=? AND matter_id=? AND (review_run=?3 OR primary_run=?3)")?.exists(params![f.workspace,r.matter,r.run])?;
+            let l:String=if paired {
+                db.query_row("UPDATE matters SET revision=revision+1,changed_at=? WHERE scope=? AND matter_id=?
+                    AND EXISTS(SELECT 1 FROM authorized_run_slots WHERE run_id=?) RETURNING logical_conversation_id",
+                    params![f.now,f.workspace,r.matter,r.run],|row|row.get(0))?
+            } else {
+                db.query_row("UPDATE matters SET active_run_id=NULL,revision=revision+1,changed_at=?,
+                    status=CASE WHEN status='cancelled' THEN status ELSE 'pending' END,waiting_json=NULL
+                    WHERE scope=? AND matter_id=? AND active_run_id=? RETURNING logical_conversation_id",
+                    params![f.now,f.workspace,r.matter,r.run],|row|row.get(0))?
+            };
             let payload=json!({"kind":"reservation_ended","matterId":r.matter,"runId":r.run,"outcome":outcome,"receipt":receipt});
             v10_timeline::enqueue(db,f,&l,"reservation",r.run,"notice",&payload)?;
             Ok(receipt.to_owned())

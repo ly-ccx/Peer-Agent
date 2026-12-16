@@ -7,6 +7,7 @@ DELETE FROM worker_mailbox WHERE run_id IN (SELECT run_id FROM matter_runs WHERE
 DELETE FROM finalization_failures WHERE result_id IN (SELECT result_id FROM matter_results WHERE workspace_id=?);
 DELETE FROM review_history WHERE result_id IN (SELECT result_id FROM matter_results WHERE workspace_id=?);
 DELETE FROM matter_results WHERE workspace_id=?;
+DELETE FROM frozen_review_pairs WHERE scope=?;
 DELETE FROM worker_checkpoints WHERE run_id IN (SELECT run_id FROM matter_runs WHERE scope=?);
 DELETE FROM dispatch_preparations WHERE scope=?;
 DELETE FROM run_resources WHERE run_id IN (SELECT run_id FROM matter_runs WHERE scope=?);

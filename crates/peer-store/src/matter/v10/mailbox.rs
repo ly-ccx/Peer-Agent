@@ -21,9 +21,8 @@ pub enum Retry {
 impl Run<'_> {
     pub(super) fn check(self, db: &Connection, w: &str) -> Result<String> {
         db.query_row(
-            "SELECT r.state FROM matter_runs r JOIN matters m USING(matter_id) WHERE r.scope=? AND
-              r.matter_id=? AND r.run_id=? AND r.epoch=? AND r.version=? AND m.active_run_id=r.run_id AND
-              m.brief_revision=r.brief_revision",
+            "SELECT r.state FROM authorized_run_slots r WHERE r.scope=? AND
+              r.matter_id=? AND r.run_id=? AND r.epoch=? AND r.version=?",
             params![w, self.matter, self.run, self.epoch, self.version],
             |r| r.get(0),
         )
@@ -275,5 +274,30 @@ impl MatterKernelV10 {
                 Ok(owner_event.into())
             },
         )
+    }
+}
+
+impl MatterKernelV10 {
+    /// A failed model preparation never impersonates a Worker answer.
+    pub fn fail_question_turn(
+        &mut self,
+        op: Operation,
+        r: Run,
+        lease: Lease,
+        uncertain: bool,
+    ) -> Result<String> {
+        if lease.owner != op.fence.owner {
+            return Err(Error::Fenced);
+        }
+        self.write_tx(op,"question_turn_failed",Some(r.matter),(r,lease,uncertain),|db|{
+            if r.check(db,op.fence.workspace)?!="waiting"{return Err(Error::Conflict)}
+            let now=op.fence.now;
+            one(db.execute("UPDATE worker_mailbox SET state=CASE WHEN ? THEN 'unknown' WHEN attempts>=3 THEN 'dead_letter' ELSE 'pending' END,
+                lease_owner=NULL,lease_until=NULL,version=version+1,lease_generation=lease_generation+1,next_due_at=?
+                WHERE run_id=? AND epoch=? AND seq=? AND kind='question' AND state='leased' AND lease_until>?
+                AND lease_owner=? AND lease_generation=? AND version=?",
+                params![uncertain,now.checked_add(1000).ok_or(Error::Invalid)?,r.run,r.epoch,lease.seq,now,lease.owner,lease.generation,lease.version])?)?;
+            Ok(lease.seq.to_string())
+        })
     }
 }

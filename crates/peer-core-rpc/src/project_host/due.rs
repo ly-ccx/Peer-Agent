@@ -12,7 +12,9 @@ impl Dispatcher for LiveDispatcher {
     fn schedule_filter(&self) -> db::DueScheduleFilter {
         db::DueScheduleFilter {
             writer_owner: Some(self.0.host.host_id().to_owned()),
+            task_turns_only: true,
             sources: Some(vec![
+                Mail,
                 Timeline,
                 TimelineExpiry,
                 MailExpiry,
@@ -26,11 +28,11 @@ impl Dispatcher for LiveDispatcher {
         &mut self,
         k: &mut db::MatterKernelV10,
         item: db::DueItem,
-        _now: i64,
+        now: i64,
         cancel: CancellationToken,
     ) -> vnext::Result<Job> {
         let rt = self.0.clone();
-        let workspace = item.workspace_id;
+        let workspace = item.workspace_id.clone();
         let writer = k
             .workspace_writer_state(&workspace)?
             .ok_or(VNextError::StaleEpoch)?;
@@ -38,6 +40,9 @@ impl Dispatcher for LiveDispatcher {
             .host
             .lease_epoch(&workspace)
             .ok_or(VNextError::StaleEpoch)?;
+        if item.kind == Mail {
+            return super::task_turn::claim(rt, k, item, now, cancel, writer, epoch);
+        }
         let commit: Commit = Box::new(move |k, now| {
             if cancel.is_cancelled()
                 || !rt.is_enabled()

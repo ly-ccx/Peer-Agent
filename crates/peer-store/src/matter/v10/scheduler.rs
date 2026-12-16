@@ -35,6 +35,9 @@ pub struct DueScheduleFilter {
     /// A live actor may only discover work for its own unexpired writer.
     pub writer_owner: Option<String>,
     pub sources: Option<Vec<DueKind>>,
+    /// The host orchestrates questions and settlements only. Worker-bound
+    /// answers and notices must not occupy this scheduler lane.
+    pub task_turns_only: bool,
     pub busy_foreground_bots: HashSet<(String, String)>,
     pub busy_background_bots: HashSet<(String, String)>,
     pub open_breaker_bots: HashSet<(String, String)>,
@@ -426,7 +429,16 @@ impl MatterKernelV10 {
             } else {
                 ("l.workspace_id", "l.bot_id")
             };
-            let extra = if join == timeline { ordered } else { "" };
+            let extra = if join == timeline {
+                ordered
+            } else if kind == Mail && filter.task_turns_only {
+                "AND x.kind IN ('question','settled') AND l.status!='cancelled' AND EXISTS(
+                   SELECT 1 FROM authorized_run_slots a WHERE a.run_id=x.run_id AND a.epoch=x.epoch AND
+                   ((x.kind='question' AND a.state='waiting') OR (x.kind='settled' AND a.state='settled')))
+                 AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=x.matter_id AND b.kind IN ('question','settled') AND b.state='leased')"
+            } else {
+                ""
+            };
             // SQLite sorts NULL first. An indexed committed head without a
             // lease is immediately recoverable after a crash before ack.
             let deadline = if kind == TimelineExpiry {
@@ -465,5 +477,45 @@ impl MatterKernelV10 {
         }
         out.ready_items.sort();
         Ok(out)
+    }
+}
+
+impl MatterKernelV10 {
+    /// Resolve the scheduler's exact tuple again in the claim transaction.
+    /// A notice or answer with an earlier due time cannot be substituted.
+    pub fn claim_task_turn(
+        &mut self,
+        op: Operation,
+        bot: &str,
+        key: &str,
+        until: i64,
+    ) -> Result<TaskTurnContextSnapshot> {
+        let (run, epoch, seq): (String, i64, i64) = serde_json::from_str(key)?;
+        let f = op.fence;
+        if until <= f.now {
+            return Err(Error::Invalid);
+        }
+        let matter: String = self.db.query_row(
+            "SELECT r.matter_id FROM authorized_run_slots r JOIN matters m USING(scope,matter_id)
+            WHERE r.scope=? AND r.run_id=? AND r.epoch=? AND m.owner_bot_id=?",
+            params![f.workspace, run, epoch, bot],
+            |r| r.get(0),
+        )?;
+        self.write_tx(op,"claim_task_turn",Some(&matter),(bot,key,until),|db|{
+            let kind:String=db.query_row("UPDATE worker_mailbox SET state='leased',lease_owner=?1,lease_until=?2,
+                lease_generation=lease_generation+1,version=version+1,attempts=attempts+1
+                WHERE run_id=?3 AND epoch=?4 AND seq=?5 AND matter_id=?6 AND state='pending' AND next_due_at<=?7
+                AND EXISTS(SELECT 1 FROM authorized_run_slots r JOIN matters m USING(scope,matter_id)
+                  WHERE r.scope=?8 AND r.run_id=?3 AND r.epoch=?4 AND m.owner_bot_id=?9 AND m.status!='cancelled'
+                  AND ((worker_mailbox.kind='question' AND r.state='waiting') OR (worker_mailbox.kind='settled' AND r.state='settled')))
+                AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=?6 AND b.kind IN ('question','settled') AND b.state='leased')
+                RETURNING kind",params![f.owner,until,run,epoch,seq,matter,f.now,f.workspace,bot],|r|r.get(0)).optional()?.ok_or(Error::Conflict)?;
+            if kind=="settled" {
+                one(db.execute("UPDATE matter_results SET finalization_status='running',version=version+1
+                  WHERE workspace_id=? AND matter_id=? AND run_id=? AND epoch=? AND finalization_status IN ('pending','failed')",params![f.workspace,matter,run,epoch])?)?;
+            }
+            Ok(kind)
+        })?;
+        self.read_task_turn_context(f.workspace, &matter, &run, epoch, Some(seq), 0)
     }
 }

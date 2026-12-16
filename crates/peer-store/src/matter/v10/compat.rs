@@ -210,7 +210,13 @@ impl MatterWrite<'_> {
         let attempt = run["attemptNo"].as_u64().unwrap_or(1);
         let existing:Option<(String,String,String)>=self.db.query_row("SELECT run_id,state,contract_digest FROM matter_runs WHERE scope=? AND matter_id=? AND session_id=? AND epoch=? AND attempt_no=?",params![self.scope,id,session,epoch,attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let key = if let Some((key, old, original)) = existing {
-            if original != digest || run["runId"].as_str().is_some_and(|id| id != key) {
+            if original != digest
+                || run["runId"].as_str().is_some_and(|id| id != key)
+                || !self
+                    .db
+                    .prepare("SELECT 1 FROM authorized_run_slots WHERE run_id=?")?
+                    .exists([&key])?
+            {
                 return Err(E::OperationConflict);
             }
             if old != state {
@@ -251,6 +257,36 @@ impl MatterWrite<'_> {
             self.db.execute("INSERT INTO run_resources(run_id,worktree_cleanup_state,resource_json) VALUES(?,?,?)",params![key,if isolation=="worktree"{"live"}else{"none"},run.to_string()])?;
             key
         };
+        if self
+            .db
+            .prepare(
+                "SELECT 1 FROM frozen_review_pairs WHERE scope=? AND matter_id=? AND review_run=?",
+            )?
+            .exists(params![self.scope, id, key])?
+        {
+            return Ok(());
+        }
+        if run["executionMode"]=="read_only_review" && self.db.prepare(
+            "SELECT 1 FROM matters m JOIN matter_runs p ON p.run_id=m.active_run_id WHERE m.scope=? AND m.matter_id=? AND p.execution_mode='write' AND p.state IN ('reserved','running','waiting')"
+        )?.exists(params![self.scope,id])? {
+            let n=self.db.execute("INSERT INTO frozen_review_pairs
+              SELECT m.scope,m.matter_id,m.brief_revision,p.run_id,p.session_id,p.epoch,p.attempt_no,r.run_id,r.session_id,r.epoch,r.attempt_no,
+              r.contract_json->>'base_ref',x.resource_json->>'$.deliveryBinding.worktreePath',y.resource_json->>'$.deliveryBinding.worktreePath'
+              FROM matters m JOIN matter_runs p ON p.run_id=m.active_run_id JOIN matter_runs r ON r.run_id=?
+              JOIN run_resources x ON x.run_id=p.run_id JOIN run_resources y ON y.run_id=r.run_id
+              WHERE m.scope=? AND m.matter_id=? AND EXISTS(SELECT 1 FROM dispatch_preparations d WHERE d.scope=m.scope AND d.matter_id=m.matter_id
+              AND d.session_id=r.session_id AND d.epoch=r.epoch AND d.attempt_no=r.attempt_no AND d.state='unknown')",
+              params![key,self.scope,id])?;
+            if n!=1 {return Err(E::OperationConflict)}
+            return Ok(());
+        }
+        if self.db.prepare("SELECT 1 FROM frozen_review_pairs WHERE scope=? AND matter_id=? AND primary_run!=?")?.exists(params![self.scope,id,key])? {
+            // No pointer replacement may orphan the parallel Worker or
+            // discard its settled, still unacknowledged task turn.
+            if self.db.execute("DELETE FROM frozen_review_pairs WHERE scope=? AND matter_id=?
+                AND NOT EXISTS(SELECT 1 FROM matter_runs r WHERE r.run_id IN (primary_run,review_run)
+                  AND (r.state!='settled' OR EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.run_id=r.run_id AND b.kind IN ('question','settled') AND b.state NOT IN ('acked','cancelled'))))",params![self.scope,id])?!=1{return Err(E::OperationConflict)}
+        }
         self.db.execute(
             "UPDATE matters SET active_run_id=? WHERE scope=? AND matter_id=? AND brief_revision=?",
             params![key, self.scope, id, brief],
@@ -274,7 +310,7 @@ impl MatterRead<'_> {
 impl MatterWrite<'_> {
     pub fn detach_settled_run(&self, id: &str, run: &str) -> Stored<()> {
         if self.db.execute("UPDATE matters SET active_run_id=NULL WHERE scope=? AND matter_id=? AND active_run_id=?
-            AND EXISTS(SELECT 1 FROM matter_runs WHERE run_id=? AND state='settled')",params![self.scope,id,run,run])?!=1{return Err(E::OperationConflict)}
+            AND NOT EXISTS(SELECT 1 FROM frozen_review_pairs p WHERE p.primary_run=matters.active_run_id) AND EXISTS(SELECT 1 FROM matter_runs WHERE run_id=? AND state='settled')",params![self.scope,id,run,run])?!=1{return Err(E::OperationConflict)}
         Ok(())
     }
 }

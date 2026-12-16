@@ -1958,6 +1958,106 @@ mod tests {
         assert_eq!(start.len(), 2);
         assert!(start.contains(&write["run"]["sessionId"].as_str().unwrap().to_owned()));
         assert!(start.contains(&review["run"]["sessionId"].as_str().unwrap().to_owned()));
+        use peer_store::matter::v10 as db;
+        let now = chrono::Utc::now().timestamp_millis();
+        let sessions =
+            [&write, &review].map(|receipt| receipt["run"]["sessionId"].as_str().unwrap());
+        let leases = sessions.map(|session| {
+            service
+                .store
+                .acquire_worker_run_lease(scope, id, session, 0, now)
+                .unwrap()
+        });
+        let mut kernel = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let writer = kernel.workspace_writer_state(scope).unwrap().unwrap();
+        let fence = db::Fence {
+            workspace: scope,
+            owner: &writer.owner,
+            generation: writer.generation,
+            now,
+        };
+        let mut results = Vec::new();
+        for lease in &leases {
+            let ctx = kernel
+                .read_task_turn_context(scope, id, &lease.run_id, 0, None, 0)
+                .unwrap();
+            assert!(ctx.authority.current_slot);
+            assert_eq!(
+                ctx.authority.matter.active_run_id.as_deref(),
+                Some(sessions[0])
+            );
+            let run = db::Run {
+                matter: id,
+                run: &lease.run_id,
+                epoch: 0,
+                version: ctx.authority.run.version,
+            };
+            assert!(
+                kernel
+                    .post_notice(
+                        db::Operation {
+                            key: "stale",
+                            fence
+                        },
+                        db::Run { epoch: 1, ..run },
+                        &json!({})
+                    )
+                    .is_err()
+            );
+            assert!(
+                kernel
+                    .post_notice(
+                        db::Operation {
+                            key: "wrong-matter",
+                            fence
+                        },
+                        db::Run {
+                            matter: cancel_id,
+                            ..run
+                        },
+                        &json!({})
+                    )
+                    .is_err()
+            );
+            let evidence = || db::Evidence {
+                report_digest: "fixture-report",
+                commit: None,
+                evidence_refs: vec!["verified".into()],
+                outcome: "completed",
+                lease_token: lease.fencing_token,
+            };
+            let result = kernel
+                .settle_run(
+                    db::Operation {
+                        key: &format!("settle-{}", lease.run_id),
+                        fence,
+                    },
+                    run,
+                    evidence(),
+                )
+                .unwrap();
+            assert_eq!(
+                kernel
+                    .settle_run(
+                        db::Operation {
+                            key: &format!("replay-{}", lease.run_id),
+                            fence
+                        },
+                        run,
+                        evidence()
+                    )
+                    .unwrap(),
+                result
+            );
+            let ctx = kernel
+                .read_task_turn_context(scope, id, &lease.run_id, 0, Some(1), 0)
+                .unwrap();
+            assert_eq!(ctx.target.unwrap().kind, "settled");
+            assert_eq!(ctx.result.unwrap().result_id, result);
+            results.push(result);
+        }
+        assert_ne!(results[0], results[1]);
+        assert!(!home.path().join("goal-plans/index.jsonl").exists());
     }
 
     #[test]

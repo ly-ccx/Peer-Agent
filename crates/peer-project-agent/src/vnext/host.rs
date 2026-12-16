@@ -141,95 +141,7 @@ impl<H: FailpointHook> VNextHost<H> {
         reply: Reply<'_>,
     ) -> Result<String> {
         self.hit(Failpoint::AfterFinalizationResponseBeforeCommit)?;
-        let f = op.fence;
-        if f.workspace != t.workspace || f.generation != ctx.identity.writer_generation {
-            return Err(Error::StaleEpoch);
-        }
-        let snap = self.kernel.read_task_turn_context(
-            t.workspace,
-            t.run.matter,
-            t.run.run,
-            t.run.epoch,
-            t.mail_seq,
-            0,
-        )?;
-        let result = snap.result.ok_or(Error::SourceMissing)?;
-        let q = snap.target.ok_or(Error::SourceMissing)?;
-        if q.kind != "settled" || q.lease_owner.as_deref() != Some(f.owner) {
-            return Err(Error::PermissionDenied);
-        }
-        let lease = db::Lease {
-            seq: q.seq,
-            owner: f.owner,
-            generation: q.lease_generation,
-            version: q.version,
-        };
-        let mut c = db::Conclusion {
-            status: "unknown",
-            summary: None,
-            error: None,
-            action: None,
-        };
-        let mut breaker = None;
-        match reply {
-            Reply::Summary(s) if !s.trim().is_empty() => {
-                c.status = "completed";
-                c.summary = Some(s)
-            }
-            Reply::Summary(_) => return Err(Error::Conflict),
-            Reply::NoReply => c.status = "no_reply",
-            Reply::Unknown => {}
-            Reply::Failed(facts, b) => {
-                let deterministic = matches!(
-                    facts.cause,
-                    CauseCode::ConfigReadFailed
-                        | CauseCode::ModelMismatch
-                        | CauseCode::HelperDenied
-                        | CauseCode::HelperNotFound
-                        | CauseCode::AdmissionDenied
-                        | CauseCode::BindingInvalid
-                        | CauseCode::ProfileMissing
-                );
-                let failure = json!(bind(
-                    facts,
-                    FailureSubjectV1::ResultMail {
-                        result_id: result.result_id.clone(),
-                        mail_seq: q.seq as u64
-                    }
-                )?);
-                breaker = Some((
-                    b,
-                    failure["causeCode"]
-                        .as_str()
-                        .ok_or(Error::Incompatible)?
-                        .to_owned(),
-                    deterministic,
-                ));
-                c.status = "failed";
-                c.error = Some(failure);
-            }
-        }
-        ctx.revalidate(&self.kernel, t, src, f.now)?;
-        let id = self.kernel.commit_finalization(
-            op,
-            t.run,
-            &result.result_id,
-            result.version,
-            lease,
-            &c,
-        )?;
-        if let Some((b, code, d)) = breaker {
-            self.kernel.record_model_breaker_failure(
-                db::Operation {
-                    key: &format!("breaker-{}", op.key),
-                    fence: f,
-                },
-                b.provider,
-                &code,
-                b.generation,
-                d,
-            )?;
-        }
+        let id = finish_turn(&mut self.kernel, op, t, ctx, src, reply)?;
         self.hit(Failpoint::AfterFinalizationCommitBeforeOutbox)?;
         Ok(id)
     }
@@ -354,4 +266,98 @@ impl TaskTurn {
             audit,
         )
     }
+}
+
+/// Commit against the scheduler's owned connection under the original claim.
+pub fn finish_turn(
+    kernel: &mut db::MatterKernelV10,
+    op: db::Operation,
+    t: Target<'_>,
+    ctx: &Context,
+    src: &impl Source,
+    reply: Reply<'_>,
+) -> Result<String> {
+    let f = op.fence;
+    if f.workspace != t.workspace || f.generation != ctx.identity.writer_generation {
+        return Err(Error::StaleEpoch);
+    }
+    let snap = kernel.read_task_turn_context(
+        t.workspace,
+        t.run.matter,
+        t.run.run,
+        t.run.epoch,
+        t.mail_seq,
+        0,
+    )?;
+    let result = snap.result.ok_or(Error::SourceMissing)?;
+    let q = snap.target.ok_or(Error::SourceMissing)?;
+    if q.kind != "settled" || q.lease_owner.as_deref() != Some(f.owner) {
+        return Err(Error::PermissionDenied);
+    }
+    let lease = db::Lease {
+        seq: q.seq,
+        owner: f.owner,
+        generation: q.lease_generation,
+        version: q.version,
+    };
+    let mut c = db::Conclusion {
+        status: "unknown",
+        summary: None,
+        error: None,
+        action: None,
+    };
+    let mut breaker = None;
+    match reply {
+        Reply::Summary(s) if !s.trim().is_empty() => {
+            c.status = "completed";
+            c.summary = Some(s)
+        }
+        Reply::Summary(_) => return Err(Error::Conflict),
+        Reply::NoReply => c.status = "no_reply",
+        Reply::Unknown => {}
+        Reply::Failed(facts, b) => {
+            let deterministic = matches!(
+                facts.cause,
+                CauseCode::ConfigReadFailed
+                    | CauseCode::ModelMismatch
+                    | CauseCode::HelperDenied
+                    | CauseCode::HelperNotFound
+                    | CauseCode::AdmissionDenied
+                    | CauseCode::BindingInvalid
+                    | CauseCode::ProfileMissing
+            );
+            let failure = json!(bind(
+                facts,
+                FailureSubjectV1::ResultMail {
+                    result_id: result.result_id.clone(),
+                    mail_seq: q.seq as u64
+                }
+            )?);
+            breaker = Some((
+                b,
+                failure["causeCode"]
+                    .as_str()
+                    .ok_or(Error::Incompatible)?
+                    .to_owned(),
+                deterministic,
+            ));
+            c.status = "failed";
+            c.error = Some(failure);
+        }
+    }
+    ctx.revalidate(kernel, t, src, f.now)?;
+    let id = kernel.commit_finalization(op, t.run, &result.result_id, result.version, lease, &c)?;
+    if let Some((b, code, d)) = breaker {
+        kernel.record_model_breaker_failure(
+            db::Operation {
+                key: &format!("breaker-{}", op.key),
+                fence: f,
+            },
+            b.provider,
+            &code,
+            b.generation,
+            d,
+        )?;
+    }
+    Ok(id)
 }

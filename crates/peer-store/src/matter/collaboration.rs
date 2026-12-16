@@ -309,7 +309,7 @@ impl MatterStore {
             if let Some(epoch) = worker_epoch {
                 let updated=tx.read.db.execute("UPDATE matter_runs SET state='running',version=version+(state='reserved'),started_at=coalesce(started_at,?1)
                     WHERE scope=?2 AND matter_id=?3 AND session_id=?4 AND epoch=?5 AND run_id=?6 AND state IN ('reserved','running')
-                    AND EXISTS(SELECT 1 FROM matters m WHERE m.matter_id=?3 AND m.active_run_id=?6 AND m.brief_revision=matter_runs.brief_revision)",
+                    AND EXISTS(SELECT 1 FROM authorized_run_slots a WHERE a.matter_id=?3 AND a.run_id=?6 AND a.epoch=?5)",
                     params![now_ms,scope,matter_id,session,epoch,run_id])?;
                 if updated!=1 {return Err(MatterStoreError::Invalid)}
                 if let Some(lease) = &existing {
@@ -335,7 +335,7 @@ impl MatterStore {
                 Some(lease) => (lease.fencing_token.saturating_add(1), now_ms),
                 None if worker_epoch.is_some() => {
                     let prior:i64=tx.db.query_row("SELECT coalesce(max(l.fencing_token),0) FROM matter_run_leases l
-                        JOIN matter_runs r USING(run_id,matter_id) WHERE r.scope=? AND r.session_id=?",
+                        JOIN matter_runs r USING(run_id,matter_id) WHERE r.scope=? AND (r.session_id=?2 OR r.run_id=?2)",
                         params![scope,session],|r|r.get(0))?;
                     (prior.checked_add(1).ok_or(MatterStoreError::Invalid)?,now_ms)
                 }
@@ -378,12 +378,22 @@ impl MatterStore {
             let active: Option<String> = tx
                 .db
                 .query_row(
-                    "SELECT r.run_id FROM matter_runs r JOIN matters m USING(matter_id)
-                WHERE r.scope=? AND r.session_id=? AND m.active_run_id=r.run_id",
+                    "SELECT r.run_id FROM authorized_run_slots r
+                WHERE r.scope=? AND (r.session_id=?2 OR r.run_id=?2)",
                     params![scope, run_id],
                     |row| row.get(0),
                 )
                 .optional()?;
+            if active.is_none()
+                && tx
+                    .db
+                    .prepare(
+                        "SELECT 1 FROM matter_runs WHERE scope=? AND (run_id=? OR session_id=?)",
+                    )?
+                    .exists(params![scope, run_id, run_id])?
+            {
+                return Err(MatterStoreError::Invalid);
+            }
             let run_id = active.as_deref().unwrap_or(run_id);
             let lease = load_lease(tx.read.db, run_id)?.ok_or(MatterStoreError::NotFound)?;
             require_matter(&tx.read, &lease.matter_id)?;
@@ -412,9 +422,10 @@ impl MatterStore {
         now_ms: i64,
     ) -> MatterStoreResult<()> {
         self.write(scope, |tx| {
-            let active:Option<String>=tx.db.query_row("SELECT r.run_id FROM matter_runs r JOIN matters m USING(matter_id)
-                WHERE r.scope=? AND r.session_id=? AND m.active_run_id=r.run_id",
+            let active:Option<String>=tx.db.query_row("SELECT r.run_id FROM authorized_run_slots r
+                WHERE r.scope=? AND (r.session_id=?2 OR r.run_id=?2)",
                 params![scope,run_id],|row|row.get(0)).optional()?;
+            if active.is_none() && tx.db.prepare("SELECT 1 FROM matter_runs WHERE scope=? AND (run_id=? OR session_id=?)")?.exists(params![scope,run_id,run_id])? {return Err(MatterStoreError::Invalid)}
             let run_id=active.as_deref().unwrap_or(run_id);
             let lease = load_lease(tx.read.db, run_id)?.ok_or(MatterStoreError::NotFound)?;
             require_matter(&tx.read, &lease.matter_id)?;
@@ -521,7 +532,7 @@ impl MatterStore {
 
                 let changed=tx.db.execute("UPDATE matter_runs SET state='effect_unknown',version=version+1
                     WHERE scope=? AND matter_id=? AND (run_id=? OR session_id=?) AND epoch=? AND state IN ('running','waiting','stopping')
-                    AND run_id=(SELECT active_run_id FROM matters WHERE matter_id=?)",
+                    AND run_id IN (SELECT run_id FROM authorized_run_slots WHERE matter_id=?)",
                     params![workspace,lease.matter_id,lease.run_id,lease.run_id,lease.follow_up_epoch,lease.matter_id])?;
                 if changed==1 {
                     let key=format!("lease-expired:{}:{}:{}",lease.run_id,lease.follow_up_epoch,lease.fencing_token);
@@ -820,19 +831,23 @@ impl MatterRead<'_> {
         now_ms: i64,
     ) -> MatterStoreResult<bool> {
         require_matter(self, matter)?;
-        let bound:Option<String>=self.db.query_row(
-            "SELECT r.run_id FROM matter_runs r JOIN matters m USING(matter_id)
-              WHERE r.scope=? AND r.matter_id=? AND r.session_id=? AND r.epoch=? AND m.active_run_id=r.run_id",
-            params![self.scope,matter,run,epoch],|r|r.get(0)).optional()?;
-        Ok(
-            load_lease(self.db, bound.as_deref().unwrap_or(run))?.is_some_and(|lease| {
-                lease.matter_id == matter
-                    && lease.follow_up_epoch == epoch
-                    && lease.fencing_token == token
-                    && lease.state == "active"
-                    && lease.heartbeat_at_ms.saturating_add(lease.ttl_ms) > now_ms
-            }),
-        )
+        let bound: Option<String> = self
+            .db
+            .query_row(
+                "SELECT r.run_id FROM authorized_run_slots r
+              WHERE r.scope=? AND r.matter_id=? AND (r.session_id=?3 OR r.run_id=?3) AND r.epoch=?4",
+                params![self.scope, matter, run, epoch],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(bound) = bound else { return Ok(false) };
+        Ok(load_lease(self.db, &bound)?.is_some_and(|lease| {
+            lease.matter_id == matter
+                && lease.follow_up_epoch == epoch
+                && lease.fencing_token == token
+                && lease.state == "active"
+                && lease.heartbeat_at_ms.saturating_add(lease.ttl_ms) > now_ms
+        }))
     }
 
     pub fn worker_submission(

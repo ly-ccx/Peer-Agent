@@ -13,6 +13,7 @@ mod foreground_slice;
 mod groups;
 pub(crate) mod presence;
 mod routines;
+mod task_turn;
 use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
 
 use crate::{RpcPeer, classic::ModelLoader, server::LocalBackgroundSpawner};

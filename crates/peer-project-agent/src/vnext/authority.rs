@@ -137,7 +137,7 @@ fn check(k: &db::MatterKernelV10, q: AuthorizationRequest<'_>) -> Result<db::Run
             frozen_epoch,
         } => {
             (frozen_matter_id, frozen_run_id, frozen_epoch) == (r.matter, r.run, r.epoch)
-                && m.active_run_id.as_deref() == Some(r.run)
+                && a.current_slot
                 && q.action != ReadWorkerResource
         }
         Worker {

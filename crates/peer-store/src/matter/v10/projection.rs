@@ -176,11 +176,13 @@ lease_until:Option<i64>,
 lease_generation:i64,
 version:i64});
 pub struct RunAuthorityRecord {
+    pub current_slot: bool,
     pub is_active_run: bool,
     pub run: RunRecord,
     pub matter: MatterRecord,
 }
 pub struct TaskTurnContextSnapshot {
+    pub artifact_digests: std::collections::BTreeMap<String, String>,
     pub generation: i64,
     pub authority: RunAuthorityRecord,
     pub result: Option<ResultRecord>,
@@ -217,11 +219,15 @@ fn authority(db: &Connection, run: RunRecord) -> Result<RunAuthorityRecord> {
         params![run.scope, run.matter_id],
         MatterRecord::read,
     )?;
-    let is_active_run = matter.active_run_id.as_deref() == Some(run.run_id.as_str())
+    let current_slot = db
+        .prepare("SELECT 1 FROM authorized_run_slots WHERE run_id=?")?
+        .exists([&run.run_id])?;
+    let is_active_run = current_slot
         && matter.brief_revision == run.brief_revision
         && matches!(run.state.as_str(), "reserved" | "running" | "waiting")
         && matches!(matter.status.as_str(), "in_progress" | "waiting");
     Ok(RunAuthorityRecord {
+        current_slot,
         run,
         matter,
         is_active_run,
@@ -296,7 +302,14 @@ impl MatterKernelV10 {
         } else {
             None
         };
+        let artifact_digests=tx.prepare("SELECT relative_path,sha256 FROM matter_artifacts a
+            WHERE a.matter_id=?1 AND ((a.kind='spec' AND a.run_id='' AND a.version=?2)
+             OR (a.kind='report' AND a.run_id IN (?3,?4) AND a.version=(SELECT MAX(b.version) FROM matter_artifacts b
+             WHERE b.matter_id=a.matter_id AND b.kind=a.kind AND b.run_id=a.run_id))) ORDER BY relative_path")?
+            .query_map(params![m,run.brief_revision,r,run.session_id],|row|Ok((row.get(0)?,row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(TaskTurnContextSnapshot {
+            artifact_digests,
             generation,
             authority: authority(&tx, run)?,
             target,
