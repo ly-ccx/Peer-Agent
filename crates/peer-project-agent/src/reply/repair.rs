@@ -230,6 +230,11 @@ mod tests {
             "ok", "invalid", "tool", "timeout", "stop", "drift", "forged",
         ] {
             let home = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let host = crate::NativeProjectHost::new(home.path(), "repair", None).unwrap();
+            let (entry, _) = host.bind_workspace(workspace.path(), None).unwrap();
+            let scope = &entry.workspace_id;
+            host.ensure_lease(scope).unwrap();
             let mut input = sample();
             let cancel = CancellationToken::new();
             let stop = cancel.clone();
@@ -252,7 +257,7 @@ mod tests {
                 Duration::from_secs(4)
             };
             let repaired =
-                repair_once(home.path(), "scope", &input, Some(&model), &cancel, limit).await;
+                repair_once(home.path(), scope, &input, Some(&model), &cancel, limit).await;
             if case == "drift" {
                 input.session_facts[0].source_revision = Some("2".into());
             }
@@ -272,7 +277,7 @@ mod tests {
             }
             let again = repair_once(
                 home.path(),
-                "scope",
+                scope,
                 &input,
                 Some(&model),
                 &CancellationToken::new(),

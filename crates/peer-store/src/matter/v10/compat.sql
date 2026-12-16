@@ -87,6 +87,8 @@ CREATE TEMP VIEW IF NOT EXISTS legacy_run_reads AS
    'planId',p.plan_id,'briefRevision',p.brief_revision,'preparationAttempt',p.attempt_no,
    'executionMode',p.selection_json->>'executionMode','role','worker','hostStatus',p.state,'phase',p.state,
    'state',CASE p.state WHEN 'cancelled' THEN 'settled' ELSE 'blocked' END,
+   'failureCode',CASE WHEN p.state='blocked' THEN p.diagnostic_json->>'reasonCode' END,
+   'blockReason',CASE WHEN p.state='blocked' THEN p.diagnostic_json->>'reasonCode' END,
    'deliveryBinding',json_object('requestedIsolation',p.selection_json->>'requestedIsolation','isolationDiagnostic',json(p.diagnostic_json)))
  FROM dispatch_preparations p JOIN matter_documents m USING(scope,matter_id)
  WHERE p.state IN ('blocked','cancelled');

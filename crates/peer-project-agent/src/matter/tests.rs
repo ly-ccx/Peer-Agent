@@ -30,7 +30,7 @@ fn reserve(service: &MatterService, scope: &str, matter: &str, session: &str, ep
         })
         .unwrap()
 }
-fn finish_fixture(
+pub(crate) fn finish_fixture(
     service: &MatterService,
     scope: &str,
     matter: &str,

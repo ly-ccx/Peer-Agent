@@ -363,14 +363,32 @@ impl SessionSupervisor {
             .map_err(|_| invalid())?;
         publish_input()?;
         plan["preparationAttempt"] = json!(attempt);
+        // Check before entering Git. Once materialization starts an I/O error
+        // cannot distinguish a refused checkout from a partially created branch.
+        let obstructed = plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"]
+            == "preparation_pending"
+            && std::fs::symlink_metadata(self.data_home.join("goal-plans/worktrees"))
+                .is_ok_and(|m| m.is_file());
+        if obstructed {
+            worktree::block_binding(
+                &mut plan["deliveryBinding"],
+                "prepare",
+                "worktree_root_obstructed",
+            );
+            Self::apply_isolation_result(plan);
+        }
         let diagnostic = &plan["deliveryBinding"]["isolationDiagnostic"];
-        if diagnostic["reasonCode"] == "needs-target" {
-            let keys = diagnostic["candidates"]
-                .as_array()
-                .ok_or_else(invalid)?
-                .iter()
-                .map(|v| v["repoKey"].as_str().map(str::to_owned).ok_or_else(invalid))
-                .collect::<Result<Vec<_>, _>>()?;
+        if obstructed || diagnostic["reasonCode"] == "needs-target" {
+            let keys = if obstructed {
+                vec![]
+            } else {
+                diagnostic["candidates"]
+                    .as_array()
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .map(|v| v["repoKey"].as_str().map(str::to_owned).ok_or_else(invalid))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             let mut selection = fields(&plan["delegationOrigin"], SELECTION);
             selection["originWorkspacePath"] = plan["originWorkspacePath"].clone();
             selection["createdAt"] = plan["createdAt"].clone();
@@ -380,7 +398,11 @@ impl SessionSupervisor {
             selection["requestedContract"] = json!(contract);
             store
                 .write(&scope, |tx| {
-                    tx.block_target_selection(token, &id, &selection, &keys)
+                    if obstructed {
+                        tx.block_worktree_root(token, &id, &selection)
+                    } else {
+                        tx.block_target_selection(token, &id, &selection, &keys)
+                    }
                 })
                 .map_err(|_| invalid())?;
             return Ok(());

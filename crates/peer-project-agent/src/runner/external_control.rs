@@ -1340,12 +1340,40 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
-        let global = host.ensure_global_bot().unwrap();
-        host.ensure_lease(&global.workspace_id).unwrap();
-        let (target, profile) = host
-            .bind_workspace(folder.path(), Some("Target Bot"))
+        let target = host
+            .registry()
+            .register(folder.path().to_str().unwrap(), None)
             .unwrap();
+        let active = "target-source";
+        host.profiles()
+            .create(&crate::CreateBotProfile {
+                workspace_id: &target.workspace_id,
+                display_name: "Target Bot",
+                managed: false,
+                agent_conversation_id: active,
+                avatar_salt: "",
+            })
+            .unwrap();
+        for id in [active, "detached"] {
+            host.conversations()
+                .create_project_conversation(
+                    &peer_store::NewProjectConversation {
+                        id: Some(id),
+                        title: "Target Bot",
+                        workspace_id: &target.workspace_id,
+                        workspace_path: folder.path().to_str(),
+                        role: "project_agent",
+                        parent_conversation_id: None,
+                        mode: "project_agent",
+                        created_at: "2026-12-01T00:00:00.000Z",
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
         crate::routines::RoutineService::new(home.path())
             .create(
                 "item-355-scheduled-check",
@@ -1359,10 +1387,6 @@ mod tests {
                 chrono::Utc::now(),
             )
             .unwrap();
-        let active = host
-            .seed_legacy_sibling(&target.workspace_id, None)
-            .unwrap();
-        let active = active["conversationId"].as_str().unwrap();
         let old_at = "2026-12-05T12:00:00.000Z";
         let store = host.conversations();
         let append = |conversation: &str, id: &str, role: &str, text: &str, at: &str| {
@@ -1382,13 +1406,7 @@ mod tests {
                 )
                 .unwrap();
         };
-        append(
-            profile.agent_conversation_id.as_deref().unwrap(),
-            "root-only",
-            "user",
-            "STALE_ROOT_THREAD",
-            old_at,
-        );
+        append("detached", "root-only", "user", "STALE_ROOT_THREAD", old_at);
         let old_text = "旧日期的公开进度。".repeat(65);
         assert!(old_text.len() * 90 > 80 * 1024);
         for index in 0..90 {
@@ -1456,7 +1474,23 @@ mod tests {
             ),
             LATEST_AT,
         );
-        let main = global.profile.agent_conversation_id.unwrap();
+        drop(host);
+        peer_store::matter::MatterStore::new(home.path())
+            .create_legacy_fixture()
+            .unwrap();
+        let offline = peer_store::matter::v10::cutover::OfflineIsolation::acquire(
+            home.path(),
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        crate::vnext::offline::migrate(&offline).unwrap();
+        drop(offline);
+        let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
+        let global = host.ensure_global_bot().unwrap();
+        host.ensure_lease(&global.workspace_id).unwrap();
+        let main = host.logical_main(&global.profile).unwrap();
         let workspace = global.workspace_id;
         let root = home.path().join("global-workspace").canonicalize().unwrap();
         let epoch = host.coordination().lease_epoch(&workspace).unwrap();
@@ -1479,10 +1513,12 @@ mod tests {
             .insert(target.workspace_id.clone(), "idle".into());
         let lease = || host.holds_lease(&workspace);
         let cancel = CancellationToken::new();
-        let runtime = NativeConversationRuntime::new(
-            home.path(),
-            crate::verifier::delegated_access(home.path(), &workspace).unwrap(),
-        );
+        let make_runtime = || {
+            NativeConversationRuntime::new(
+                home.path(),
+                crate::verifier::delegated_access(home.path(), &workspace).unwrap(),
+            )
+        };
         let mut review = Review {
             decision: LocalPermissionDecision::Approve,
             prompts: Arc::default(),
@@ -1546,6 +1582,8 @@ mod tests {
             assert!(last["summary"].as_str().unwrap().starts_with("旧日期"));
         };
         let native_allow = [INSPECT.to_owned()];
+        let ctx = crate::runner::logical::LogicalTurn::fixture(&host, &workspace, "native-355");
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut native = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -1590,6 +1628,7 @@ mod tests {
             .unwrap();
         assert_older(&older.result["output"], before);
         native.finish().await.unwrap();
+        ctx.close_fixture();
 
         let scope = McpScopeSpec {
             bot_id: workspace.clone(),
@@ -1635,6 +1674,8 @@ mod tests {
             }),
             matter_host: None,
         };
+        let ctx = crate::runner::logical::LogicalTurn::fixture(&host, &workspace, "mcp-355");
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut external = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -1700,10 +1741,14 @@ mod tests {
             assert_older(&older, before);
         }).await;
         external.finish().await.unwrap();
+        ctx.close_fixture();
         assert!(host.directory().read_cursor(&target.workspace_id).is_none());
-        let global_history = store.read_committed(&main, None, 512 * 1024).unwrap();
+        let global_history = host
+            .directory()
+            .read_interactions(&workspace, 100, None)
+            .unwrap();
         assert!(
-            !json!(global_history.history.messages)
+            !json!(global_history.messages)
                 .to_string()
                 .contains(LATEST_UNREAD)
         );
@@ -1942,7 +1987,7 @@ mod tests {
             .coordination()
             .lease_epoch(&global.workspace_id)
             .unwrap();
-        let main = global.profile.agent_conversation_id.clone().unwrap();
+        let main = host.logical_main(&global.profile).unwrap();
         let root = home.path().join("global-workspace");
         let steward = GlobalSteward {
             supervisor: std::sync::Arc::clone(host.runner().supervisor()),
@@ -2049,6 +2094,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let recipient_dir = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
         let global = host.ensure_global_bot().unwrap();
         host.ensure_lease(&global.workspace_id).unwrap();
@@ -2060,7 +2106,7 @@ mod tests {
             .lease_epoch(&global.workspace_id)
             .unwrap();
         let turn_epoch = epoch.clone();
-        let main = global.profile.agent_conversation_id.clone().unwrap();
+        let main = host.logical_main(&global.profile).unwrap();
         let sandbox = home.path().join("global-workspace");
         std::fs::create_dir_all(&sandbox).unwrap();
         let sandbox = sandbox.canonicalize().unwrap();
@@ -2089,10 +2135,12 @@ mod tests {
             steward: Some(steward),
             matter_host: None,
         };
-        let runtime = NativeConversationRuntime::new(
-            home.path(),
-            crate::verifier::delegated_access(home.path(), &global.workspace_id).unwrap(),
-        );
+        let make_runtime = || {
+            NativeConversationRuntime::new(
+                home.path(),
+                crate::verifier::delegated_access(home.path(), &global.workspace_id).unwrap(),
+            )
+        };
         let allowlist = [GLOBAL_CREATE, MAIL].map(str::to_owned);
         let create_args =
             json!({"mode":"bind","folderPath":folder,"displayName":"Reviewed external"});
@@ -2106,6 +2154,12 @@ mod tests {
         };
         let lease = || host.holds_lease(&global.workspace_id);
         let cancel = CancellationToken::new();
+        let ctx = crate::runner::logical::LogicalTurn::fixture(
+            &host,
+            &global.workspace_id,
+            "create-closed",
+        );
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut closed = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -2135,6 +2189,7 @@ mod tests {
             )
             .await;
         closed.finish().await.unwrap();
+        ctx.close_fixture();
         // ProjectWrite on a direct turn is rejected in resource admission while
         // direct_global is false, before permission.rs can emit out_of_scope.
         assert!(
@@ -2147,6 +2202,12 @@ mod tests {
         let mut project = provider.clone();
         project.is_global = false;
         project.steward = None;
+        let ctx = crate::runner::logical::LogicalTurn::fixture(
+            &host,
+            &global.workspace_id,
+            "create-project",
+        );
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut mismatched = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -2178,10 +2239,17 @@ mod tests {
             .await
             .unwrap();
         mismatched.finish().await.unwrap();
+        ctx.close_fixture();
         assert_eq!(scope.result["error"]["code"], "runtime_scope_mismatch");
         assert!(prompts.lock().unwrap().is_empty());
         assert_eq!(bots(), before);
 
+        let ctx = crate::runner::logical::LogicalTurn::fixture(
+            &host,
+            &global.workspace_id,
+            "create-open",
+        );
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut opened = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -2236,6 +2304,7 @@ mod tests {
             .await
             .unwrap();
         opened.finish().await.unwrap();
+        ctx.close_fixture();
         assert_eq!(prompts.lock().unwrap().len(), 2, "{:?}", mailed.result);
         assert!(
             mailed.result["output"]["deliveryId"].is_string(),
@@ -2261,10 +2330,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (repo, _) = git_change();
         let root = repo.path().canonicalize().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
         let (workspace, profile) = host.bind_workspace(&root, Some("Peer")).unwrap();
         let scope = &workspace.workspace_id;
-        let conversation = profile.agent_conversation_id.as_deref().unwrap();
+        let conversation = &*host.logical_main(&profile).unwrap();
         host.ensure_lease(scope).unwrap();
         let epoch = host.coordination().lease_epoch(scope).unwrap();
         let supervisor = host.supervisor();
@@ -2291,11 +2361,14 @@ mod tests {
                 effects: Default::default(),
             }),
         };
-        let runtime = NativeConversationRuntime::new(
-            home.path(),
-            crate::verifier::delegated_access(home.path(), scope).unwrap(),
-        );
+        let make_runtime = || {
+            NativeConversationRuntime::new(
+                home.path(),
+                crate::verifier::delegated_access(home.path(), scope).unwrap(),
+            )
+        };
         let service = MatterService::new(home.path());
+        crate::verifier::delegated_access(home.path(), scope).unwrap();
         let policies = peer_store::PolicyStore::new(home.path());
         let lease = || host.holds_lease(scope);
         let cancel = CancellationToken::new();
@@ -2368,6 +2441,8 @@ mod tests {
                 decision,
                 prompts: Arc::clone(&prompts),
             };
+            let ctx = crate::runner::logical::LogicalTurn::fixture(&host, scope, case);
+            let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
             let mut executor = runtime
                 .begin_direct_turn_with_providers(
                     DirectTurnOptions {
@@ -2393,6 +2468,7 @@ mod tests {
                 native_chat: None,
             }).await.unwrap();
             executor.finish().await.unwrap();
+            ctx.close_fixture();
             assert_eq!(
                 prompts.lock().unwrap().len(),
                 expected_prompts,
@@ -2473,7 +2549,7 @@ mod tests {
         let turn = LiveDispatch {
             scope,
             workspace: &root,
-            conversation_id: profile.agent_conversation_id.as_deref().unwrap(),
+            conversation_id: &host.logical_main(&profile).unwrap(),
             anchors: &[],
             holds_lease: true,
         };
@@ -2602,10 +2678,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path().canonicalize().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
         let (entry, profile) = host.bind_workspace(&root, None).unwrap();
         let scope = &entry.workspace_id;
-        let conversation = profile.agent_conversation_id.as_deref().unwrap();
+        let conversation = &*host.logical_main(&profile).unwrap();
         host.ensure_lease(scope).unwrap();
         let epoch = host.coordination().lease_epoch(scope).unwrap();
         let access = crate::verifier::delegated_access(home.path(), scope).unwrap();
@@ -2692,7 +2769,7 @@ mod tests {
                 let envelope: Value = serde_json::from_str(&body).unwrap();
                 assert!(
                     envelope["result"]["structuredContent"].is_object(),
-                    "{envelope}"
+                    "{name}: {envelope}"
                 );
                 envelope["result"].clone()
             }
@@ -2720,13 +2797,16 @@ mod tests {
                 effects: Default::default(),
             }),
         };
-        let runtime = NativeConversationRuntime::new(home.path(), access);
+        let make_runtime = || NativeConversationRuntime::new(home.path(), access.clone());
         let mut review = Review {
             decision: LocalPermissionDecision::Approve,
             prompts: Arc::new(Mutex::new(Vec::new())),
         };
         let lease = || host.holds_lease(scope);
         let cancel = CancellationToken::new();
+        let ctx =
+            crate::runner::logical::LogicalTurn::fixture(&host, scope, "turn-dispatch-admission");
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut executor = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -2837,6 +2917,7 @@ mod tests {
             })
             .await;
         executor.finish().await.unwrap();
+        ctx.close_fixture();
     }
 
     #[tokio::test]
@@ -2851,16 +2932,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (repo_a, _base_a) = git_change();
         let repo_b = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
         let (ws_a, profile_a) = host.bind_workspace(repo_a.path(), Some("Peer A")).unwrap();
         let (ws_b, _) = host.bind_workspace(repo_b.path(), Some("Peer B")).unwrap();
         host.ensure_lease(&ws_a.workspace_id).unwrap();
         host.ensure_lease(&ws_b.workspace_id).unwrap();
         let epoch_a = host.coordination().lease_epoch(&ws_a.workspace_id).unwrap();
-        let conv_a = profile_a
-            .agent_conversation_id
-            .clone()
-            .unwrap_or_else(|| "conv-direct-a".into());
+        let conv_a = host.logical_main(&profile_a).unwrap();
 
         // Seed a Matter in workspace B to prove cross-workspace isolation.
         let service = MatterService::new(home.path());
@@ -2956,16 +3035,14 @@ mod tests {
             &json!({"matterId":long_id,"operationId":"op-list-needs-you","kind":"needs_you","body":"Review the pages."}),
             "parent_bot",
         ).unwrap();
-        let closed = service.matter_dispatch(
-            &ws_a.workspace_id,
+        let closed = service.dispatch_supervised(host.supervisor(),&LiveDispatch{scope:&ws_a.workspace_id,workspace:repo_a.path(),conversation_id:&conv_a,anchors:&[],holds_lease:true},
             &json!({"operationId":"op-closed-a","title":"Closed","goal":"Check list timestamps.",
                 "doneMeans":["Closed."],"deliveryContract":"research_report","specBody":"Closed spec.\n"}),
         ).unwrap();
         let closed_id = closed["matterId"].as_str().unwrap();
-        service.matter_resolve(
-            &ws_a.workspace_id,
-            &json!({"matterId":closed_id,"operationId":"op-list-cancel","expectedRevision":closed["revision"],
-                "outcome":"cancelled","summary":"Close for the list."}),
+        service.cancel_supervised(host.supervisor(),
+            &ws_a.workspace_id,true,
+            &json!({"matterId":closed_id,"operationId":"op-list-cancel","reason":"Close for the list."}),
         ).unwrap();
         let workspace_file = "Workspace text line.\n".repeat(500);
         std::fs::write(repo_a.path().join("whole-read.txt"), &workspace_file).unwrap();
@@ -3079,10 +3156,12 @@ mod tests {
             }),
         };
 
-        let runtime = NativeConversationRuntime::new(
-            home.path(),
-            crate::verifier::delegated_access(home.path(), &ws_a.workspace_id).unwrap(),
-        );
+        let make_runtime = || {
+            NativeConversationRuntime::new(
+                home.path(),
+                crate::verifier::delegated_access(home.path(), &ws_a.workspace_id).unwrap(),
+            )
+        };
         let prompts = std::sync::Arc::new(Mutex::new(Vec::new()));
         let mut approval = Review {
             decision: LocalPermissionDecision::Approve,
@@ -3090,6 +3169,12 @@ mod tests {
         };
         let lease = || host.holds_lease(&ws_a.workspace_id);
         let cancel = CancellationToken::new();
+        let ctx = crate::runner::logical::LogicalTurn::fixture(
+            &host,
+            &ws_a.workspace_id,
+            "turn-mcp-e2e-1",
+        );
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut executor = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -3580,6 +3665,7 @@ mod tests {
             })
             .await;
         executor.finish().await.unwrap();
+        ctx.close_fixture();
         assert!(!dispatched_id.is_empty());
 
         // Phase 2: FullLocal removes the permission prompt but keeps the Core closure gate.
@@ -3596,6 +3682,12 @@ mod tests {
             decision: LocalPermissionDecision::Approve,
             prompts: std::sync::Arc::clone(&full_prompts),
         };
+        let ctx = crate::runner::logical::LogicalTurn::fixture(
+            &host,
+            &ws_a.workspace_id,
+            "turn-mcp-e2e-full",
+        );
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut full_executor = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -3836,6 +3928,7 @@ mod tests {
             })
             .await;
         full_executor.finish().await.unwrap();
+        ctx.close_fixture();
         assert_eq!(
             full_prompts.lock().unwrap().len(),
             0,
@@ -3853,16 +3946,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (repo_a, _base_a) = git_change();
         let repo_b = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
         let (ws_a, profile_a) = host.bind_workspace(repo_a.path(), Some("Peer A")).unwrap();
         let (ws_b, _) = host.bind_workspace(repo_b.path(), Some("Peer B")).unwrap();
         host.ensure_lease(&ws_a.workspace_id).unwrap();
         host.ensure_lease(&ws_b.workspace_id).unwrap();
         let epoch_a = host.coordination().lease_epoch(&ws_a.workspace_id).unwrap();
-        let conv_a = profile_a
-            .agent_conversation_id
-            .clone()
-            .unwrap_or_else(|| "conv-direct-a".into());
+        let conv_a = host.logical_main(&profile_a).unwrap();
 
         let lead_scope = |matter: bool| McpScopeSpec {
             bot_id: ws_a.workspace_id.clone(),
@@ -3958,10 +4049,12 @@ mod tests {
             }),
         };
 
-        let runtime = NativeConversationRuntime::new(
-            home.path(),
-            crate::verifier::delegated_access(home.path(), &ws_a.workspace_id).unwrap(),
-        );
+        let make_runtime = || {
+            NativeConversationRuntime::new(
+                home.path(),
+                crate::verifier::delegated_access(home.path(), &ws_a.workspace_id).unwrap(),
+            )
+        };
         let prompts = std::sync::Arc::new(Mutex::new(Vec::new()));
         let mut approval = Review {
             decision: LocalPermissionDecision::Approve,
@@ -4052,6 +4145,12 @@ mod tests {
         );
         let mut expected = vec![];
         {
+            let ctx = crate::runner::logical::LogicalTurn::fixture(
+                &host,
+                &ws_a.workspace_id,
+                "native-control",
+            );
+            let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
             let mut exec = runtime
                 .begin_direct_turn_with_providers(
                     DirectTurnOptions {
@@ -4124,7 +4223,14 @@ mod tests {
                 expected.push(out);
             }
             exec.finish().await.unwrap();
+            ctx.close_fixture();
         }
+        let ctx = crate::runner::logical::LogicalTurn::fixture(
+            &host,
+            &ws_a.workspace_id,
+            "turn-mcp-e2e-1",
+        );
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut executor = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -4230,17 +4336,18 @@ mod tests {
             conversation_host::{DirectTurnOptions, NativeConversationRuntime},
             session_host::LocalPermissionDecision,
         };
-        use peer_store::{NewConversation, NewConversationExecution};
+        use peer_store::{NewConversationExecution, NewProjectConversation};
         use std::collections::BTreeSet;
 
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path().canonicalize().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (ws, profile) = host.bind_workspace(&root, Some("Lead")).unwrap();
         host.ensure_lease(&ws.workspace_id).unwrap();
         let epoch = host.lease_epoch(&ws.workspace_id).unwrap();
-        let conv_id = profile.agent_conversation_id.unwrap();
+        let conv_id = host.logical_main(&profile).unwrap();
         let service = MatterService::new(home.path());
 
         let scope = McpScopeSpec {
@@ -4303,16 +4410,24 @@ mod tests {
             }),
         };
 
-        let runtime = NativeConversationRuntime::new(
-            home.path(),
-            crate::verifier::delegated_access(home.path(), &ws.workspace_id).unwrap(),
-        );
+        let make_runtime = || {
+            NativeConversationRuntime::new(
+                home.path(),
+                crate::verifier::delegated_access(home.path(), &ws.workspace_id).unwrap(),
+            )
+        };
         let mut approval = Review {
             decision: LocalPermissionDecision::Approve,
             prompts: Arc::new(Mutex::new(Vec::new())),
         };
         let lease = || host.holds_lease(&ws.workspace_id);
         let cancel = CancellationToken::new();
+        let ctx = crate::runner::logical::LogicalTurn::fixture(
+            &host,
+            &ws.workspace_id,
+            "turn-lead-promo",
+        );
+        let runtime = make_runtime().with_foreground_session(Some(ctx.session.clone()));
         let mut executor = runtime
             .begin_direct_turn_with_providers(
                 DirectTurnOptions {
@@ -4414,15 +4529,9 @@ mod tests {
                 let at = "2026-12-11T00:00:00.000Z";
                 let store = host.conversations();
                 let worker = store
-                    .create(
-                        &NewConversation {
-                            title: "Worker",
-                            workspace_path: Some(root.to_str().unwrap()),
-                            mode: "chat",
-                            created_at: at,
-                        },
-                        None,
-                    )
+                    .create_project_conversation(&NewProjectConversation {
+                        id:None,title:"Worker",workspace_id:&ws.workspace_id,workspace_path:root.to_str(),role:"work_session",parent_conversation_id:Some(&conv_id),mode:"chat",created_at:at
+                    },None,None)
                     .unwrap();
                 let worker_id = worker["id"].as_str().unwrap().to_owned();
                 let history = store.read_committed(&worker_id, None, 1024 * 1024).unwrap();
@@ -4474,11 +4583,8 @@ mod tests {
                     .find_plan_by_session(&ws.workspace_id, &handed_run)
                     .unwrap();
                 completed["delegationOrigin"]["workerConversationId"] = json!(worker_id);
-                completed["status"] = json!("completed");
-                completed["delegationOrigin"]["phase"] = json!("result_ready");
-                completed["runner"]["status"] = json!("completed");
                 host.supervisor().save_plan_json(&completed).unwrap();
-
+                crate::matter::tests::finish_fixture(&service,&ws.workspace_id,&matter_id,&handed_run,0,"completed");
                 let revised = mcp_call(
                     "matter_post",
                     json!({
@@ -4548,9 +4654,9 @@ mod tests {
             manual_trial: false,
             worker_model_selection: Value::Null,
         };
-        let prepared = host
-            .runner()
-            .prepare_external_turn_input(&opts, None)
+        let prepared = ctx
+            .clone()
+            .scoped(|| host.runner().prepare_external_turn_input(&opts, None))
             .unwrap();
         let frozen = RuntimeFrozenIdentity {
             run_runtime_kind: RuntimeKind::Acp,
@@ -4568,16 +4674,18 @@ mod tests {
             turn_id: prepared.turn_id.clone(),
             attempt_id: prepared.turn_id.clone(),
         };
-        let outcome = host
-            .runner()
-            .settle_external_turn(
-                &opts,
-                &frozen,
-                &prepared,
-                "reply-ext-1",
-                &mut content,
-                Ok(()),
-            )
+        let outcome = ctx
+            .clone()
+            .scoped(|| {
+                host.runner().settle_external_turn(
+                    &opts,
+                    &frozen,
+                    &prepared,
+                    "reply-ext-1",
+                    &mut content,
+                    Ok(()),
+                )
+            })
             .unwrap();
         assert_eq!(
             outcome.spawned_session_ids,

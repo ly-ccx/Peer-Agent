@@ -312,13 +312,34 @@ impl MatterWrite<'_> {
         selection: &Value,
         candidates: &[String],
     ) -> Stored<()> {
+        self.block_preparation(token, plan, selection, Some(candidates))
+    }
+
+    /// The managed root was a file before any Git materialization was attempted.
+    pub fn block_worktree_root(
+        &self,
+        token: PreparedWorker<'_>,
+        plan: &str,
+        selection: &Value,
+    ) -> Stored<()> {
+        self.block_preparation(token, plan, selection, None)
+    }
+
+    fn block_preparation(
+        &self,
+        token: PreparedWorker<'_>,
+        plan: &str,
+        selection: &Value,
+        targets: Option<&[String]>,
+    ) -> Stored<()> {
+        let candidates = targets.unwrap_or_default();
         let f = self.fence.ok_or(E::Unavailable)?;
         f.check(self.db).map_err(|_| E::Unavailable)?;
         let p = token.request;
         if token.workspace != self.scope
             || token.generation != f.generation
             || plan.is_empty()
-            || candidates.len() < 2
+            || (targets.is_some() && candidates.len() < 2)
             || candidates
                 .iter()
                 .any(|s| s.is_empty() || s.contains(['/', '\\', '\n', '\r']) || s.len() > 256)
@@ -351,8 +372,12 @@ impl MatterWrite<'_> {
         {
             return Err(E::Invalid);
         }
-        let diagnostic = json!({"reasonCode":"needs-target","stage":"select","candidates":candidates.iter().map(|k|json!({"repoKey":k})).collect::<Vec<_>>()});
-        let receipt = json!({"sessionId":p.session,"epoch":p.epoch,"attempt":p.attempt,"state":"blocked","reasonCode":"needs-target"});
+        let diagnostic = if targets.is_none() {
+            json!({"reasonCode":"worktree_root_obstructed","stage":"prepare"})
+        } else {
+            json!({"reasonCode":"needs-target","stage":"select","candidates":candidates.iter().map(|k|json!({"repoKey":k})).collect::<Vec<_>>()})
+        };
+        let receipt = json!({"sessionId":p.session,"epoch":p.epoch,"attempt":p.attempt,"state":"blocked","reasonCode":diagnostic["reasonCode"]});
         if self.db.execute("UPDATE dispatch_preparations SET state='blocked',plan_id=?,selection_json=?,diagnostic_json=? WHERE scope=? AND operation_id=? AND generation=? AND state='unknown'",params![plan,selection.to_string(),diagnostic.to_string(),self.scope,p.operation,f.generation])?!=1 ||
           self.db.execute("UPDATE control_operations SET state='committed',receipt_json=?,updated_at_ms=? WHERE scope=? AND principal='worker-prepare' AND operation_id=? AND fingerprint=? AND state='unknown'",params![receipt.to_string(),f.now,self.scope,p.operation,token.fingerprint])?!=1 {return Err(E::OperationConflict)}
         Ok(())

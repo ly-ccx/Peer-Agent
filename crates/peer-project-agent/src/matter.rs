@@ -1512,7 +1512,7 @@ fn verify_brief_change(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod property_input_and_delivery;

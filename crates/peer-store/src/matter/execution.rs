@@ -93,9 +93,15 @@ impl MatterWrite<'_> {
         )? == 1)
     }
     pub fn consume_repair(&self, turn: &str) -> MatterStoreResult<bool> {
+        let fence = self.fence.ok_or(MatterStoreError::Unavailable)?;
+        if turn.is_empty() {
+            return Err(MatterStoreError::Invalid);
+        }
+        let digest = format!("{:x}", Sha256::digest(turn.as_bytes()));
         Ok(self.db.execute(
-            "INSERT OR IGNORE INTO matter_reply_repairs VALUES(?,?)",
-            params![self.scope, turn],
+            "INSERT INTO control_operations VALUES(?1,'reply-repair',?2,'consume_repair',?3,'committed',?2,'{}',?4)
+             ON CONFLICT(scope,principal,operation_id) DO NOTHING",
+            params![self.scope,turn,digest,fence.now],
         )? == 1)
     }
     pub fn advance_successor(
