@@ -307,7 +307,8 @@ impl MatterKernelV10 {
                 .query_row("SELECT * FROM run_resources WHERE run_id=?", [r], ResourceRecord::read)
                 .optional()?,
             view: tx.query_row("SELECT * FROM matter_view_meta WHERE matter_id=?", [m], ViewRecord::read).optional()?,
-            gates: rows(&tx, "SELECT * FROM decision_gates WHERE matter_id=? AND status='open'", [m])?,
+            gates: rows(&tx, "SELECT * FROM decision_gates WHERE matter_id=? AND
+            (status='open' OR (status='answered' AND created_by_run_id=?)) ORDER BY created_at,gate_id", params![m,r])?,
         })
     }
     pub fn read_bot_projection_snapshot(

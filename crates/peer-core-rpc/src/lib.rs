@@ -578,3 +578,4 @@ mod tests {
         server_handle.await.expect("join").expect("clean exit");
     }
 }
+pub mod vnext_projection;

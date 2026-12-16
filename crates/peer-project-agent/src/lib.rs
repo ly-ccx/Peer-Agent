@@ -581,3 +581,4 @@ pub mod quiet_feed;
 #[cfg(test)]
 #[path = "../tests/support/project_agent_model.rs"]
 mod test_model;
+pub mod vnext;

@@ -461,7 +461,7 @@ async fn blocked_candidates_never_send_verifier_http() {
 }
 
 use peer_protocol::projection::DeliveryContract;
-fn report_manifest(body: &str) -> Result<Value, &'static str> {
+pub(crate) fn report_manifest(body: &str) -> Result<Value, &'static str> {
     if let Ok(v @ Value::Object(_)) = serde_json::from_str(body) {
         return Ok(v);
     }
@@ -519,7 +519,7 @@ fn report_manifest(body: &str) -> Result<Value, &'static str> {
     }
     Ok(fenced.or(inline).unwrap_or_default())
 }
-fn delivery_gate(
+pub(crate) fn delivery_gate(
     delivery: DeliveryContract,
     read_only: bool,
     m: &Value,
