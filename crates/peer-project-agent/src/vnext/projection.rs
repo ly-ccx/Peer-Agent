@@ -586,3 +586,38 @@ pub fn read_archived_matter(
             _ => Error::SourceMissing,
         })
 }
+
+/// The directory previews the latest committed item on the registered L.
+/// No Worker, detached conversation or archived M is eligible.
+pub(crate) fn directory_head(
+    home: &std::path::Path,
+    profile: &crate::BotProfile,
+) -> Option<(String, Option<serde_json::Value>)> {
+    let bot = profile.registration_id.as_deref()?;
+    if !profile.is_active() || !home.join(peer_store::matter::MATTER_DATABASE).is_file() {
+        return None;
+    }
+    let k = db::MatterKernelV10::open_live(home).ok()?;
+    let w = &profile.workspace_id;
+    let l = k.logical_for_bot(w, bot).ok()??;
+    let row = k
+        .read_logical_timeline_page(w, &l, None, 1)
+        .ok()?
+        .messages
+        .pop();
+    let preview = row.and_then(|row| {
+        let p = &row["payload"];
+        let at = p["createdAt"].as_str()?;
+        let mut msg = json!({"role":"assistant","createdAt":at,"id":row["id"]});
+        if let Some(summary) = p["summary"].as_str() {
+            msg["content"] = json!(summary)
+        } else if p["kind"] == "delivery" {
+            msg["kind"] = json!("system_card");
+            msg["cards"] = json!([{"kind":"matter_delivery","matterId":p["matterId"],"activityId":p["activityId"]}]);
+        } else {
+            return None;
+        }
+        Some(msg)
+    });
+    Some((l, preview))
+}

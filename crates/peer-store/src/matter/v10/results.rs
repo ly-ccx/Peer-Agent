@@ -177,7 +177,7 @@ impl MatterKernelV10 {
                         "result",
                         result,
                         "reply",
-                        &json!({"summary":c.summary.ok_or(Error::Invalid)?}),
+                        &json!({"summary":c.summary.ok_or(Error::Invalid)?,"createdAt":crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?}),
                     )?)
                 } else {
                     None

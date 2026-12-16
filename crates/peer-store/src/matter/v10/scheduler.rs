@@ -125,6 +125,27 @@ impl MatterKernelV10 {
         tx.commit()?;
         Ok(s)
     }
+    /// Expire only the writer that belongs to this still-held host lease.
+    /// A late shutdown callback cannot revoke a successor.
+    pub fn release_workspace_writer(&mut self, token: &crate::LeaseToken) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let w = token.workspace_id().map_err(|_| Error::Fenced)?;
+        if !token.holds().map_err(|_| Error::Fenced)? {
+            return Err(Error::Fenced);
+        }
+        if let Some(current) = writer(&tx, w)?
+            && current.mode == WorkspaceMode::Active
+            && current.owner == token.record().host_id
+        {
+            one(tx.execute("UPDATE workspace_writer SET lease_until=0 WHERE workspace_id=? AND owner=? AND generation=? AND mode='active'",
+                params![w,current.owner,current.generation])?)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_workspace_mode(
         &mut self,
         w: &str,

@@ -394,6 +394,14 @@ impl ProjectAgentRunner {
 
     /// Override ACP wall-clock turn timeout and idle-without-event timeout
     /// (primarily for deterministic fast tests).
+    pub fn acp_task_deadline(&self) -> std::time::Duration {
+        self.acp_turn_timeout
+            .lock()
+            .ok()
+            .and_then(|v| *v)
+            .unwrap_or(std::time::Duration::from_secs(85))
+            .min(std::time::Duration::from_secs(85))
+    }
     pub fn set_acp_turn_timeouts(
         &self,
         turn_timeout: Option<std::time::Duration>,
@@ -3659,12 +3667,7 @@ impl ProjectAgentRunner {
             Vec::new()
         };
 
-        let visible_activity = opts.kind == "user"
-            || !unanswered_wake_anchors.is_empty()
-            || opts
-                .wake_events
-                .iter()
-                .any(crate::matter::is_candidate_review_wake);
+        let visible_activity = opts.kind == "user" || !unanswered_wake_anchors.is_empty();
         if visible_activity {
             let activity_reply_to = if opts.kind == "user" {
                 current_input_anchors.clone()

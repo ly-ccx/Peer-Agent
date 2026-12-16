@@ -2535,7 +2535,7 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
 }
 
 #[tokio::test]
-async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_thread() {
+async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_read_projection_v1() {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let workspace = temp.path().join("workspace");
@@ -2624,10 +2624,54 @@ async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_thread() {
             json!({"workspaceId":ws,"matterId":id,"inputId":"thread-a","text":"One last note"}),
         )
         .await;
+    let bound = &input["result"]["input"];
+    assert_eq!(bound["matterId"], id, "{input}");
+    let logical = bound["logicalConversationId"].as_str().unwrap();
+    let replay = client
+        .call(
+            "project.bot.submitInput",
+            json!({"workspaceId":ws,"matterId":id,"inputId":"thread-a","text":"One last note"}),
+        )
+        .await;
+    assert_eq!(replay["result"]["input"], *bound, "{replay}");
+    let listed = client.call("project.bot.list", json!({})).await;
+    let row = listed["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["workspaceId"] == ws)
+        .unwrap();
+    assert_eq!(row["logicalConversationId"], logical);
+    let page = client.call("project.bot.readProjectionV1",json!({"workspaceId":ws,"botId":row["botId"],"logicalConversationId":logical,"locale":"en","limit":50})).await;
+    let projection = &page["result"];
+    assert_eq!(projection["schemaVersion"], 1, "{page}");
+    assert_eq!(projection["logicalConversationId"], logical);
+    for key in ["generation", "snapshotSeq", "segmentNo"] {
+        assert!(projection[key].is_u64(), "{page}");
+    }
     assert_eq!(
-        input["result"]["input"]["threadTarget"]["matterId"], id,
-        "{input}"
+        projection["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["attemptId"] == bound["attemptId"])
+            .count(),
+        1,
+        "{page}"
     );
+    let physical = client.call("project.bot.submitInput",json!({"workspaceId":ws,"matterId":id,"conversationId":"physical-m","inputId":"physical","text":"No direct write"})).await;
+    assert_eq!(physical["result"]["code"], "UPGRADE_REQUIRED");
+    let archived = client
+        .call(
+            "project.bot.readConversation",
+            json!({"workspaceId":ws,"matterId":id}),
+        )
+        .await;
+    assert_eq!(
+        archived["result"]["code"], "HistoricalSourceUnavailable",
+        "{archived}"
+    );
+    assert!(!home.join("conversations/physical-m.jsonl").exists());
     let cancel = client.call("project.matter.cancel",json!({"workspaceId":ws,"matterId":id,"operationId":"cancel","revision":4,"reason":"User cancelled"})).await;
     assert_eq!(cancel["result"]["status"], "cancelled");
     let scope = client

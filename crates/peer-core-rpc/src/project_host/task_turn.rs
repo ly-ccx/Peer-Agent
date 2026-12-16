@@ -183,8 +183,17 @@ impl Claimed {
                 }
             }
         } else {
+            let parsed;
             let reply = match &outcome {
-                Ok(text) => Reply::Summary(text),
+                Ok(text) => {
+                    parsed = peer_project_agent::parse_quiet_reply(text);
+                    let visible = parsed.leading_text.trim();
+                    if visible.is_empty() {
+                        Reply::NoReply
+                    } else {
+                        Reply::Summary(visible)
+                    }
+                }
                 Err(None) => Reply::Unknown,
                 Err(Some(f)) => Reply::Failed(
                     *f,
@@ -246,10 +255,19 @@ pub(super) fn claim(
         32768,
         audit,
     )?;
+    let permit = rt
+        .host
+        .try_claim_candidate_review(&task.run.scope, &task.run.matter_id, &cancel)
+        .ok_or(Error::Interrupted)?;
+    let cancel = permit.cancel_token().clone();
+    let attempt = permit.turn_id().to_owned();
+    let guard = TaskTurnGuard {
+        runtime: rt.clone(),
+        permit: Some(permit),
+    };
     let (send, receive) = tokio::sync::oneshot::channel();
     let workspace = task.run.scope.clone();
-    let history =
-        json!([{"role":"user","content":json!(turn.context().untrusted_facts).to_string()}]);
+    let history = json!({"messages":[{"role":"user","content":json!(turn.context().untrusted_facts).to_string()}]});
     let runtime = rt.clone();
     let id = &turn.context().identity;
     let logical = id.logical_conversation_id.clone();
@@ -265,7 +283,7 @@ pub(super) fn claim(
         seq: task.mail.seq,
         generation: task.writer.generation,
         lease_generation: task.mail.lease_generation,
-        attempt: uuid::Uuid::new_v4().to_string(),
+        attempt,
     };
     rt.spawner
         .spawn(move |guard| {
@@ -313,9 +331,12 @@ pub(super) fn claim(
                         authority: &authority,
                     };
                     let local = cancel.child_token();
-                    match tokio::time::timeout(Duration::from_secs(85), request.execute(&local))
-                        .await
-                    {
+                    let limit = if binding.kind == RuntimeKind::Acp {
+                        runtime.host.runner().acp_task_deadline()
+                    } else {
+                        Duration::from_secs(85)
+                    };
+                    match tokio::time::timeout(limit, request.execute(&local)).await {
                         Ok(Ok(text)) => Ok(text),
                         Ok(Err(TaskFailure::Unavailable)) => {
                             Err(Some(fault(Cause::AdmissionDenied, ())))
@@ -335,7 +356,10 @@ pub(super) fn claim(
         .map_err(|_| Error::Interrupted)?;
     Ok(Box::pin(async move {
         let outcome = receive.await.unwrap_or(Err(None));
-        let commit: Commit = Box::new(move |k, now| task.commit(k, &turn, now, outcome));
+        let commit: Commit = Box::new(move |k, now| {
+            let _guard = guard;
+            task.commit(k, &turn, now, outcome)
+        });
         commit
     }))
 }

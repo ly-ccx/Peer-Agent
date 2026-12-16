@@ -58,7 +58,7 @@ impl MatterWrite<'_> {
             return Err(E::Invalid);
         }
         let (f, l) = self.subject(matter, activity)?;
-        let payload = json!({"matterId":matter,"activityId":activity,"kind":kind,"card":body});
+        let payload = json!({"matterId":matter,"activityId":activity,"kind":kind,"card":body,"createdAt":crate::lease::stamp(f.now).map_err(|_|E::Invalid)?});
         v10_timeline::enqueue(self.db, f, &l, kind, activity, "card", &payload)
             .map_err(|_| E::Unavailable)?;
         Ok(())

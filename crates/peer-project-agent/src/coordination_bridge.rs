@@ -584,7 +584,11 @@ impl CoordinationHub {
             .unwrap_or(false)
     }
 
-    pub fn release(&self, workspace_id: &str) -> Result<(), ProjectError> {
+    pub(crate) fn release_with(
+        &self,
+        workspace_id: &str,
+        before: impl FnOnce(&LeaseToken) -> Result<(), ProjectError>,
+    ) -> Result<(), ProjectError> {
         let removed = {
             let mut guard = self
                 .stores
@@ -599,9 +603,16 @@ impl CoordinationHub {
             guard.remove(workspace_id)
         };
         if let Some(store) = removed {
-            store.into_lease().release()?;
+            let lease = store.into_lease();
+            let writer = before(&lease);
+            lease.release()?;
+            writer?;
         }
         Ok(())
+    }
+
+    pub fn release(&self, workspace_id: &str) -> Result<(), ProjectError> {
+        self.release_with(workspace_id, |_| Ok(()))
     }
 
     pub fn release_all(&self) {

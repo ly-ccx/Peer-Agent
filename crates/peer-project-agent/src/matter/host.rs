@@ -43,6 +43,7 @@ impl MatterError {
     }
 }
 
+#[cfg(test)]
 fn wake_intent_is_due(intent: &OutboxIntent, now_ms: i64) -> bool {
     if intent.state != "pending" {
         return false;
@@ -343,64 +344,14 @@ impl MatterService {
         }
         self.outbox(scope).is_ok_and(|intents| {
             intents.iter().any(|intent| {
-                if intent.kind == "wake_matter_thread" {
-                    wake_intent_is_due(intent, now_ms)
-                } else {
-                    intent.state == "pending" && intent.kind != "memory_delivery_candidate"
-                        || intent.kind == "dispatch_run"
-                            && matches!(intent.state.as_str(), "dispatched" | "unknown")
-                            && self
-                                .rejected_initial_dispatch(scope, intent)
-                                .unwrap_or(false)
-                }
+                intent.state == "pending" && intent.kind != "memory_delivery_candidate"
+                    || intent.kind == "dispatch_run"
+                        && matches!(intent.state.as_str(), "dispatched" | "unknown")
+                        && self
+                            .rejected_initial_dispatch(scope, intent)
+                            .unwrap_or(false)
             })
         })
-    }
-
-    pub(crate) fn has_non_candidate_review_work_at(&self, scope: &str, now_ms: i64) -> bool {
-        let at = now_ms.to_string();
-        if self
-            .read(scope, |read| match read {
-                Some(read) => Ok(!read.pending_handoffs()?.is_empty()
-                    || !read.waiting_for("timer", &at)?.is_empty()),
-                None => Ok(false),
-            })
-            .unwrap_or(false)
-        {
-            return true;
-        }
-        self.outbox(scope).is_ok_and(|intents| {
-            intents.iter().any(|intent| {
-                if intent.kind == "wake_matter_thread" {
-                    wake_intent_is_due(intent, now_ms) && !intent_is_candidate_review_wake(intent)
-                } else {
-                    intent.state == "pending" && intent.kind != "memory_delivery_candidate"
-                        || intent.kind == "dispatch_run"
-                            && matches!(intent.state.as_str(), "dispatched" | "unknown")
-                            && self
-                                .rejected_initial_dispatch(scope, intent)
-                                .unwrap_or(false)
-                }
-            })
-        })
-    }
-
-    pub(crate) fn due_candidate_review_matter_ids(
-        &self,
-        scope: &str,
-        now_ms: i64,
-    ) -> Result<Vec<String>> {
-        let mut seen = HashSet::new();
-        let mut matters = Vec::new();
-        for intent in self.outbox(scope)? {
-            if intent_is_candidate_review_wake(&intent)
-                && wake_intent_is_due(&intent, now_ms)
-                && seen.insert(intent.matter_id.clone())
-            {
-                matters.push(intent.matter_id);
-            }
-        }
-        Ok(matters)
     }
 
     pub(crate) fn reclaim_expired_runs(
@@ -799,6 +750,7 @@ impl MatterService {
         self.wake_events_at(scope, now_ms)
     }
 
+    #[cfg(test)]
     pub(crate) fn wake_events_at(&self, scope: &str, now_ms: i64) -> Result<Vec<Value>> {
         Ok(self.outbox(scope)?.into_iter().filter(|intent| {
             intent.kind == "wake_matter_thread" && wake_intent_is_due(intent, now_ms)
@@ -810,6 +762,7 @@ impl MatterService {
         })).collect())
     }
 
+    #[cfg(test)]
     pub fn record_wake_failure(
         &self,
         scope: &str,
@@ -820,6 +773,7 @@ impl MatterService {
         self.record_turn_failure(scope, events, now_ms, reason, None)
             .map(|rows| rows.len())
     }
+    #[cfg(test)]
     pub(crate) fn record_turn_failure(
         &self,
         scope: &str,
@@ -858,18 +812,6 @@ impl MatterService {
             Ok(())
         })
     }
-}
-
-fn intent_is_candidate_review_wake(intent: &OutboxIntent) -> bool {
-    intent.kind == "wake_matter_thread"
-        && intent.payload["status"] == "result_ready"
-        && intent.payload["resultRevision"].is_string()
-}
-
-pub(crate) fn is_candidate_review_wake(event: &Value) -> bool {
-    event["matterOutboxId"].is_number()
-        && event["payload"]["status"] == "result_ready"
-        && event["payload"]["resultRevision"].is_string()
 }
 
 impl MatterService {

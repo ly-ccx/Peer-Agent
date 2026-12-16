@@ -1687,8 +1687,15 @@ impl BotDirectory {
         );
         let cursor = self.read_cursor(&workspace_id);
         let active_runtime_binding = self.active_runtime_binding(&profile);
+        let (logical, head) = crate::vnext::projection::directory_head(&self.data_home, &profile)
+            .map(|(l, m)| (Some(l), m))
+            .unwrap_or_default();
+        let preview = head.as_ref().map(project_bot_list_message);
+        let last_msg = preview.as_ref().or(last_msg);
         let mut cache = row_cache.map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
         if let Some(previous) = cache.as_deref().and_then(Option::as_ref)
+            && logical.is_none()
+            && previous.row.item.logical_conversation_id.is_none()
             && previous.row.item.profile == profile
             && previous.sessions == sessions
             && previous.cursor == cursor
@@ -1701,6 +1708,7 @@ impl BotDirectory {
         let mut item =
             project_bot_list_item(profile, last_msg, sessions, &attention, cursor.as_deref());
         item.active_runtime_binding = active_runtime_binding;
+        item.logical_conversation_id = logical;
         let titles = sessions
             .iter()
             .filter(|s| !s.title.is_empty())

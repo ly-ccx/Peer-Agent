@@ -1451,11 +1451,22 @@ fn idle_mixed_retries_escalate_once_and_owner_answer_resets() {
         })
         .unwrap();
     let due = || {
-        f.service
-            .due_candidate_review_matter_ids(&f.scope, i64::MAX)
+        use peer_store::matter::v10::*;
+        MatterKernelV10::open_live(f.home.path())
             .unwrap()
+            .peek_next_due_work(
+                i64::MAX,
+                &DueScheduleFilter {
+                    sources: Some(vec![DueKind::Mail]),
+                    task_turns_only: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .ready_items
     };
-    assert_eq!(due(), vec![f.matter.clone()]);
+    // A notice that merely looks like a candidate cannot authorize a model turn.
+    assert!(due().is_empty());
     let handoff = || {
         f.service.handoff_supervised(f.supervisor(),&f.retry_turn(),&json!({"operationId":"handoff-4","matterId":f.matter,"brief":"Continue reviewing."})).unwrap()
     };
@@ -1471,12 +1482,27 @@ fn idle_mixed_retries_escalate_once_and_owner_answer_resets() {
     );
     assert_eq!(count(), before);
     assert!(due().is_empty());
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(f.home.path()).unwrap();
+    let bot = f
+        .host
+        .profiles()
+        .read(&f.scope)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let l = k.logical_for_bot(&f.scope, &bot).unwrap().unwrap();
+    let snapshot = k
+        .read_bot_projection_snapshot(&f.scope, &bot, &l, None, 100)
+        .unwrap();
     assert!(
-        f.service
-            .outbox(&f.scope)
-            .unwrap()
+        snapshot
+            .mailbox
             .iter()
-            .any(|item| item.payload["status"] == "other")
+            .any(|m| m.kind == "notice" && m.payload_json.contains("other"))
+            || snapshot
+                .timeline
+                .iter()
+                .any(|m| m.payload_json.contains("other"))
     );
     let doc = f.document();
     assert_eq!(doc["activeRunId"], next["runId"]);

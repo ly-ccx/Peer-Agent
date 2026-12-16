@@ -744,8 +744,14 @@ impl MatterRead<'_> {
         if self.version < 2 {
             return Ok(Vec::new());
         }
-        let mut q=self.db.prepare("SELECT m.document,a.activity_id,a.seq,COALESCE(a.projection_kind,a.kind),a.actor_kind,a.body,a.payload_json,a.operation_id,a.created_at
- FROM matter_activities a JOIN matter_documents m USING(matter_id) WHERE m.scope=?1 AND a.created_at>=?2 AND a.created_at<?3
+        let mut q=self.db.prepare("SELECT m.document,a.activity_id,a.seq,
+ CASE WHEN r.run_id IS NOT NULL THEN 'run_settled' ELSE COALESCE(a.projection_kind,a.kind) END,a.actor_kind,a.body,
+ coalesce(r.document,a.payload_json),a.operation_id,a.created_at
+ FROM matter_activities a JOIN matter_documents m USING(matter_id)
+ LEFT JOIN matter_results t ON a.projection_kind IN ('settle','settle_without_report')
+ AND t.result_id=a.payload_json->>'ref' AND t.matter_id=a.matter_id AND t.workspace_id=m.scope
+ LEFT JOIN run_documents r ON r.run_id=t.run_id AND r.scope=m.scope
+ WHERE m.scope=?1 AND a.created_at>=?2 AND a.created_at<?3
  ORDER BY a.created_at DESC,a.seq DESC,a.activity_id DESC LIMIT ?4")?;
         let mut rows = q.query(params![self.scope, start, end, limit])?;
         let mut out = Vec::new();

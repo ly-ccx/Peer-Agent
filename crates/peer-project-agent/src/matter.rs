@@ -37,7 +37,7 @@ pub use runtime_handoff::RuntimeHandoffInput;
 mod host;
 pub use execution::ClaimSession;
 pub(crate) use execution::RunBinding;
-pub(crate) use host::is_candidate_review_wake;
+
 pub(crate) mod memory;
 mod projection;
 pub(crate) use projection::matter_run_engine;

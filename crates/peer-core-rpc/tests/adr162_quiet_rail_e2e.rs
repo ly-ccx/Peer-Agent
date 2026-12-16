@@ -86,6 +86,7 @@ fn bind(host: &NativeProjectHost, root: &Path, name: &str) -> (String, String) {
     let repo = root.join(name);
     std::fs::create_dir(&repo).unwrap();
     let (ws, p) = host.bind_workspace(&repo, Some(name)).unwrap();
+    host.ensure_lease(&ws.workspace_id).unwrap();
     (ws.workspace_id, p.agent_conversation_id.unwrap())
 }
 
@@ -185,14 +186,20 @@ fn dispatch(home: &Path, id: &str) -> EventWait {
         "updatedAt":at, "lastEffectiveChangeAt":at
     });
     MatterStore::new(home)
+        .with_registration(|home, w| {
+            peer_project_agent::BotProfileStore::new(home)
+                .read(w)?
+                .registration_id
+        })
         .write::<_, MatterStoreError>(id, |tx| {
             tx.create("m504", document)?;
             let run = json!({
-                "sessionId":"worker504", "state":"settled", "followUpEpoch":0,
+                "sessionId":"worker504", "state":"running", "followUpEpoch":0,
                 "role":"worker", "executionMode":"write"
             });
             tx.link_run("m504", "worker504", 0, &run)?;
-            for kind in ["run_dispatched", "run_settled"] {
+            {
+                let kind = "run_dispatched";
                 let mut activity = Activity {
                     activity_id: kind.into(),
                     seq: 0,
@@ -208,6 +215,38 @@ fn dispatch(home: &Path, id: &str) -> EventWait {
             tx.arm_wait(&wait)
         })
         .unwrap();
+    use peer_store::matter::v10::{Evidence, Fence, MatterKernelV10, Operation, Run};
+    let now = chrono::Utc::now().timestamp_millis();
+    let lease = MatterStore::new(home)
+        .acquire_worker_run_lease(id, "m504", "worker504", 0, now)
+        .unwrap();
+    let mut k = MatterKernelV10::open_live(home).unwrap();
+    let writer = k.workspace_writer_state(id).unwrap().unwrap();
+    k.settle_run(
+        Operation {
+            key: "settle-504",
+            fence: Fence {
+                workspace: id,
+                owner: &writer.owner,
+                generation: writer.generation,
+                now,
+            },
+        },
+        Run {
+            matter: "m504",
+            run: "worker504",
+            version: 1,
+            epoch: 0,
+        },
+        Evidence {
+            report_digest: "report-504",
+            commit: None,
+            evidence_refs: vec!["CI".into()],
+            outcome: "completed",
+            lease_token: lease.fencing_token,
+        },
+    )
+    .unwrap();
     wait
 }
 
@@ -418,7 +457,13 @@ async fn mail_to_reply_and_cold_read() {
             .await;
         assert_eq!(rejected, json!({"ok":false,"code":"NOT_FOUND"}));
     }
-    let thread = cold.read(&id, json!({"matterId":"m504"})).await;
+    let thread = cold
+        .call(
+            "project.bot.readConversation",
+            json!({"workspaceId":id,"matterId":"m504","includeQuietFeed":true}),
+        )
+        .await;
+    assert_eq!(thread["code"], "HistoricalSourceUnavailable");
     assert!(thread.get("quietFeed").is_none() && thread.get("quietFeedStatus").is_none());
     cold.stop().await;
 }
@@ -465,6 +510,14 @@ async fn adjacent_pages_partition_the_boundary_and_only_tail_has_live_waits() {
     assert_eq!(b.len(), items(&tail).len());
     assert!(a.is_disjoint(&b));
     assert!(b.contains("turn:s2"));
+    let settlement = items(&tail)
+        .iter()
+        .chain(items(&history))
+        .find(|v| v["payload"]["kind"] == "worker_delivery")
+        .unwrap();
+    assert_eq!(settlement["payload"]["sessionId"], "worker504");
+    let activity = settlement["id"].as_str().unwrap();
+    assert!(activity.starts_with("activity:"));
     assert_eq!(
         a.union(&b).cloned().collect::<BTreeSet<_>>(),
         [
@@ -473,7 +526,7 @@ async fn adjacent_pages_partition_the_boundary_and_only_tail_has_live_waits() {
             "turn:s2",
             "turn:s3",
             "activity:run_dispatched",
-            "activity:run_settled"
+            activity
         ]
         .map(String::from)
         .into()

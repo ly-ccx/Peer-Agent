@@ -114,7 +114,9 @@ impl MatterService {
         let review_wakes: Vec<&Value> = events
             .iter()
             .filter(|event| {
-                event["targetConversationId"] == thread && is_candidate_review_wake(event)
+                event["targetConversationId"] == thread
+                    && event["payload"]["status"] == "result_ready"
+                    && event["payload"]["resultRevision"].is_string()
             })
             .collect();
         if review_wakes.is_empty() {

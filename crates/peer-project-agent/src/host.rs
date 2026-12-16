@@ -65,8 +65,8 @@ pub const FAMILIARIZE_READ_CAPABILITIES: [&str; 5] = [
     "local.search.aggregate",
 ];
 pub const RESPONSIBILITY_QUESTION: &str = "这个机器人主要负责什么";
-/// Maximum concurrent read-only candidate review wakes per workspace (distinct `matter_id`s).
-pub const MAX_CONCURRENT_CANDIDATE_REVIEWS: usize = 3;
+/// One background model slot per registered Bot.
+const MAX_CONCURRENT_CANDIDATE_REVIEWS: usize = 1;
 
 pub struct IsolatedBotTurn<'a> {
     pub workspace_id: &'a str,
@@ -199,6 +199,7 @@ impl Drop for WakeAdmission<'_> {
 }
 
 struct ActiveWakeEntry {
+    turn_id: String,
     cancel: CancellationToken,
     preempted: Arc<AtomicBool>,
 }
@@ -224,6 +225,7 @@ impl Drop for ActiveWakeGuard<'_> {
 /// Host-owned RAII permit bounding concurrent candidate reviews per workspace and
 /// enforcing single-flight per `(workspace_id, matter_id)`.
 pub struct CandidateReviewPermit {
+    turn_id: String,
     active: Arc<Mutex<HashMap<(String, String), ActiveWakeEntry>>>,
     workspace_id: String,
     matter_id: String,
@@ -232,6 +234,9 @@ pub struct CandidateReviewPermit {
 }
 
 impl CandidateReviewPermit {
+    pub fn turn_id(&self) -> &str {
+        &self.turn_id
+    }
     pub fn workspace_id(&self) -> &str {
         &self.workspace_id
     }
@@ -774,24 +779,6 @@ impl NativeProjectHost {
         }
     }
 
-    // Backoff and exhaustion commit without an activity or a pump receipt.
-    fn record_matter_failure(
-        &self,
-        workspace: &str,
-        events: &[Value],
-        now_ms: i64,
-        reason: &str,
-        turn: Option<&str>,
-    ) -> crate::matter::Result<usize> {
-        let mut rows = MatterService::new(&self.data_home)
-            .record_turn_failure(workspace, events, now_ms, reason, turn)?;
-        let count = rows.len();
-        rows.sort_unstable();
-        rows.dedup();
-        self.notify_matters(workspace, rows.iter().map(|(id, rev)| (id.as_str(), *rev)));
-        Ok(count)
-    }
-
     fn pump_matter(&self, workspace: &str, _main: &str) {
         if let Ok(receipts) =
             MatterService::new(&self.data_home).reconcile_controls(&self.supervisor, workspace)
@@ -1094,8 +1081,7 @@ impl NativeProjectHost {
                 .iter()
                 .any(|s| s.status == "queued")
             || self.inbox.has_pending(workspace_id)
-            || MatterService::new(&self.data_home)
-                .has_non_candidate_review_work_at(workspace_id, now_ms)
+            || MatterService::new(&self.data_home).has_work_at(workspace_id, now_ms)
             || self
                 .supervisor
                 .has_due_coordination_wakes(workspace_id, now_ms)
@@ -1126,7 +1112,15 @@ impl NativeProjectHost {
         self.supervisor.cancel_workspace_verifications(workspace_id);
         self.recovery.drop_workspace(workspace_id);
         self.watch_publisher.forget(workspace_id);
-        self.coordination.release(workspace_id)
+        self.coordination.release_with(workspace_id, |lease| {
+            use peer_store::matter::{MATTER_DATABASE, v10::MatterKernelV10};
+            if self.data_home.join(MATTER_DATABASE).is_file() {
+                MatterKernelV10::open_live(&self.data_home)
+                    .and_then(|mut k| k.release_workspace_writer(lease))
+                    .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+            }
+            Ok(())
+        })
     }
 
     pub fn release_all_leases(&self) {
@@ -1136,7 +1130,9 @@ impl NativeProjectHost {
                 self.watch_publisher.forget(&entry.workspace_id);
             }
         }
-        self.coordination.release_all();
+        for workspace in self.coordination.owned_workspaces() {
+            let _ = self.release_lease(&workspace);
+        }
     }
 
     /// Write `host.yield` targeting the active lease holder (`true` if a holder existed,
@@ -1875,82 +1871,25 @@ impl NativeProjectHost {
         }
     }
 
-    /// Atomically claim up to the remaining `MAX_CONCURRENT_CANDIDATE_REVIEWS` slots for
-    /// distinct due `matter_id` candidate reviews in `workspace_id`.
-    pub fn claim_candidate_review_permits(
-        &self,
-        workspace_id: &str,
-        parent_cancel: &CancellationToken,
-    ) -> Vec<CandidateReviewPermit> {
-        if parent_cancel.is_cancelled()
-            || !self.holds_lease(workspace_id)
-            || self.takeover_requested(workspace_id)
-        {
-            return Vec::new();
-        }
-        let Some(main_id) = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .and_then(|profile| profile.agent_conversation_id)
-        else {
-            return Vec::new();
-        };
-        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let Ok(matters) = MatterService::new(&self.data_home)
-            .due_candidate_review_matter_ids(workspace_id, now_ms)
-        else {
-            return Vec::new();
-        };
-        if matters.is_empty() {
-            return Vec::new();
-        }
-        let Ok(mut active) = self.active_candidate_reviews.lock() else {
-            return Vec::new();
-        };
-        let mut current = active.keys().filter(|(ws, _)| ws == workspace_id).count();
-        let mut permits = Vec::new();
-        for matter_id in matters {
-            if current >= MAX_CONCURRENT_CANDIDATE_REVIEWS {
-                break;
-            }
-            if matter_id == main_id {
-                continue;
-            }
-            let key = (workspace_id.to_owned(), matter_id.clone());
-            if active.contains_key(&key)
-                || self.conversation_busy(&matter_id)
-                || self.is_wake_held(
-                    &Self::thread_hold_key(workspace_id, &main_id, &matter_id),
-                    now_ms,
-                )
-                || self
-                    .inputs
-                    .has_pending_for_conversation(workspace_id, &main_id, &matter_id)
-            {
-                continue;
-            }
-            let cancel = parent_cancel.child_token();
-            let preempted = Arc::new(AtomicBool::new(false));
-            active.insert(
-                key,
-                ActiveWakeEntry {
-                    cancel: cancel.clone(),
-                    preempted: Arc::clone(&preempted),
-                },
-            );
-            current += 1;
-            permits.push(CandidateReviewPermit {
-                active: Arc::clone(&self.active_candidate_reviews),
-                workspace_id: workspace_id.to_owned(),
-                matter_id,
-                cancel,
-                preempted,
-            });
-        }
-        permits
+    pub fn scoped_turn_id(&self, ws: &str, matter: &str) -> Option<String> {
+        self.active_candidate_reviews
+            .lock()
+            .ok()?
+            .get(&(ws.into(), matter.into()))
+            .map(|entry| entry.turn_id.clone())
     }
-
+    pub fn cancel_scoped_turn(&self, ws: &str, turn: &str) -> bool {
+        let Ok(active) = self.active_candidate_reviews.lock() else {
+            return false;
+        };
+        let Some(entry) = active.iter().find_map(|((workspace, _), entry)| {
+            (workspace == ws && entry.turn_id == turn).then_some(entry)
+        }) else {
+            return false;
+        };
+        entry.cancel.cancel();
+        true
+    }
     pub fn try_claim_candidate_review(
         &self,
         workspace_id: &str,
@@ -1971,54 +1910,23 @@ impl NativeProjectHost {
         }
         let cancel = parent_cancel.child_token();
         let preempted = Arc::new(AtomicBool::new(false));
+        let turn_id = uuid::Uuid::new_v4().to_string();
         active.insert(
             key,
             ActiveWakeEntry {
+                turn_id: turn_id.clone(),
                 cancel: cancel.clone(),
                 preempted: Arc::clone(&preempted),
             },
         );
         Some(CandidateReviewPermit {
+            turn_id,
             active: Arc::clone(&self.active_candidate_reviews),
             workspace_id: workspace_id.to_owned(),
             matter_id: matter_id.to_owned(),
             cancel,
             preempted,
         })
-    }
-
-    pub async fn record_candidate_review_failure(
-        &self,
-        workspace_id: &str,
-        matter_id: &str,
-        reason: &str,
-        cancel: &CancellationToken,
-    ) -> Result<usize, ProjectError> {
-        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let matter_service = MatterService::new(&self.data_home);
-        let events: Vec<_> = matter_service
-            .wake_events_at(workspace_id, now_ms)
-            .map_err(|err| err.project_error())?
-            .into_iter()
-            .filter(|event| {
-                event["targetConversationId"] == matter_id
-                    && crate::matter::is_candidate_review_wake(event)
-            })
-            .take(4)
-            .collect();
-        let updated = self
-            .record_matter_failure(workspace_id, &events, now_ms, reason, None)
-            .map_err(|err| err.project_error())?;
-        if let Some(parent_id) = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-            .and_then(|profile| profile.agent_conversation_id)
-        {
-            self.pump_matter_async(workspace_id, Some(&parent_id), cancel)
-                .await;
-        }
-        Ok(updated)
     }
 
     /// Persist a visible `agent_unavailable` card when host-level setup (e.g. model loading or
@@ -2552,17 +2460,6 @@ impl NativeProjectHost {
         Some(main_id)
     }
 
-    /// Physical task conversations are never admitted as model targets.
-    pub async fn run_candidate_review_wake(
-        &self,
-        _workspace_id: &str,
-        _permit: &CandidateReviewPermit,
-        _models: (Option<&NativeModel>, Option<&NativeModel>),
-        _worker_model_selection: Value,
-    ) -> Result<Option<AgentTurnOutcome>, ProjectError> {
-        Err(ProjectError::code("UPGRADE_REQUIRED"))
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn maybe_run_wake_turn(
         &self,
@@ -2801,6 +2698,7 @@ impl NativeProjectHost {
             active.insert(
                 workspace_id.to_owned(),
                 ActiveWakeEntry {
+                    turn_id: String::new(),
                     cancel: wake_cancel.clone(),
                     preempted: Arc::clone(&preempted),
                 },
