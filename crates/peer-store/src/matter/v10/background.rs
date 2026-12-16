@@ -15,6 +15,7 @@ pub enum BackgroundClaim {
 #[derive(Clone, Copy)]
 pub enum BackgroundEnd {
     Silent,
+    Deferred { tool_count: usize },
     Rejected { tool_count: usize },
     Undispatched,
     Unknown,
@@ -44,6 +45,30 @@ impl MatterKernelV10 {
         binding: &str,
         previous_turn: Option<&str>,
     ) -> Result<BackgroundClaim> {
+        self.claim_inbox_batch(
+            f,
+            bot,
+            l,
+            generation,
+            events,
+            binding,
+            previous_turn,
+            || Ok(None),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_inbox_batch(
+        &mut self,
+        f: Fence,
+        bot: &str,
+        l: &str,
+        generation: i64,
+        events: &[String],
+        binding: &str,
+        previous_turn: Option<&str>,
+        check_delivery: impl FnOnce() -> Result<Option<usize>>,
+    ) -> Result<BackgroundClaim> {
         if events.is_empty() || events.iter().any(|v| v.trim().is_empty()) {
             return Err(Error::Invalid);
         }
@@ -66,7 +91,24 @@ impl MatterKernelV10 {
             WHERE b.logical_conversation_id=? AND b.generation=? AND b.source_event_batch_digest=?
             AND a.attempt_kind='background' ORDER BY b.attempt_no DESC LIMIT 1",params![l,generation,digest],
             |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?))).optional()?;
+        let delivered = check_delivery()?;
+        if tx.prepare("SELECT 1 FROM background_admissions b JOIN turn_attempts a USING(attempt_id,logical_conversation_id)
+            WHERE b.logical_conversation_id=? AND b.source_event_batch_digest=? AND b.generation!=? AND a.state='deferred'")?.exists(params![l,digest,generation])? {
+            return Err(Error::Fenced);
+        }
         let n = match previous {
+            Some((n, state, _, None, prior)) if state == "deferred" => {
+                let count:usize = tx.query_row("SELECT count(*) FROM background_admissions b JOIN turn_attempts a USING(attempt_id,logical_conversation_id)
+                    WHERE b.logical_conversation_id=? AND b.generation=? AND b.source_event_batch_digest=? AND a.state='deferred'",params![l,generation,digest],|r|r.get(0))?;
+                if prior != binding
+                    || previous_turn.is_some()
+                    || delivered != Some(count)
+                    || count > 2
+                {
+                    return Err(Error::Fenced);
+                }
+                n.checked_add(1).ok_or(Error::Invalid)?
+            }
             Some((_, state, turn, message, _)) if state == "answered" => {
                 return Ok(BackgroundClaim::Completed { turn, message });
             }
@@ -93,7 +135,7 @@ impl MatterKernelV10 {
                 n.checked_add(1).ok_or(Error::Invalid)?
             }
             Some(_) => return Err(Error::Unknown),
-            None if previous_turn.is_none() => 1,
+            None if previous_turn.is_none() && delivered.unwrap_or_default() == 0 => 1,
             None => return Err(Error::Fenced),
         };
         if tx.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND state IN ('queued','preparing','running','parked','effect_unknown')")?.exists([l])?{return Err(Error::Conflict)}
@@ -129,6 +171,7 @@ impl MatterKernelV10 {
             .exists([c.attempt])?;
         let mut diagnostic = Value::Null;
         let state=match end {
+            BackgroundEnd::Deferred{tool_count} if !sealed && closed && foreground_state::stopped(&tx,c).unwrap_or(false) && proven_read_only(&tx,c,tool_count,true,true).unwrap_or(false)=>"deferred",
             BackgroundEnd::Rejected{tool_count} if !sealed && closed && foreground_state::stopped(&tx,c).unwrap_or(false) && proven_failure(&tx,c,tool_count,true).unwrap_or(false)=>{
                 use peer_protocol::projection::*;
                 let failure=FailureFacts::new(FailureStage::ModelLoad,CauseCode::ModelLoadFailed).bind(FailureSubjectV1::Attempt{attempt_id:c.attempt.into()},None,false,true).map_err(|_|Error::Invalid)?;
@@ -271,6 +314,16 @@ pub(super) fn proven_failure(
     tool_count: usize,
     background: bool,
 ) -> Result<bool> {
+    proven_read_only(tx, c, tool_count, background, false)
+}
+
+fn proven_read_only(
+    tx: &Connection,
+    c: ForegroundExecution,
+    tool_count: usize,
+    background: bool,
+    deferred: bool,
+) -> Result<bool> {
     let (raw,digest):(String,String)=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_id=turn_id",params![c.logical,c.generation,c.attempt,c.turn],|r|Ok((r.get(0)?,r.get(1)?)))?;
     if hash(raw.as_bytes()) != digest {
         return Err(Error::DigestConflict);
@@ -278,8 +331,10 @@ pub(super) fn proven_failure(
     let m: Value = serde_json::from_str(&raw)?;
     if m["kind"] != "agent_turn"
         || m["turnKind"] != if background { "wake" } else { "user" }
-        || m["meta"]["diagnosticTiming"]["outcome"] != "error"
-        || if background {
+        || m["meta"]["diagnosticTiming"]["outcome"] != if deferred { "yielded" } else { "error" }
+        || if deferred {
+            m["turnId"] != c.turn || m["meta"]["yieldCount"].as_u64().unwrap_or(0) == 0
+        } else if background {
             m["meta"]["modelRejected"] != true
         } else {
             m["meta"]["streamInterrupted"] != true || m["turnId"] != c.turn

@@ -3564,3 +3564,132 @@ fn unproven_takeover_and_dispatched_grants_never_requeue() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn deferred_only_after_proven_readonly_background_yield() -> Result<()> {
+    use peer_protocol::NativeProcessRecorder;
+    for case in ["open", "write", "missing_evidence", "wrong_end", "readonly"] {
+        let home = tempfile::tempdir()?;
+        let mut k = MatterKernelV10::open_live(home.path())?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let f = Fence { now, ..F };
+        let l = k.initialize_workspace(f, now + 60000, "bot")?;
+        let events = ["delivery:revision".to_owned()];
+        let BackgroundClaim::New { attempt, turn } =
+            k.admit_background(f, "bot", &l, 0, &events)?
+        else {
+            panic!()
+        };
+        let c = ForegroundExecution {
+            fence: f,
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            attempt: &attempt,
+            turn: &turn,
+            lease_generation: 1,
+        };
+        let session = ForegroundSession::new(home.path(), c)?;
+        session
+            .bind(
+                "w",
+                &l,
+                &turn,
+                &json!({"workspaceId":"w","role":"project_agent","mode":"project_agent"}),
+            )
+            .unwrap();
+        let store = crate::ConversationStore::new(home.path()).with_foreground(session.clone());
+        let at = "2026-01-01T00:00:00.000Z";
+        let recorder = NativeProcessRecorder {
+            boot_id: "boot".into(),
+            pid: std::process::id(),
+            pid_start: "started".into(),
+            host_id: "host".into(),
+            acquired_at: at.into(),
+        };
+        let initial = store.read_execution_history(&l).unwrap();
+        let (mut token, _) = store
+            .claim_project_turn_execution(
+                &initial,
+                &crate::NewConversationExecution {
+                    stream_id: &turn,
+                    engine: "peer-native",
+                    owner: &recorder,
+                    attribution: &json!({"id":&turn,"workspaceId":"w","role":"project_agent"}),
+                    selected_model: None,
+                    at,
+                },
+                "w",
+                "root",
+                None,
+            )
+            .map_err(|_| Error::Fenced)?;
+        if case != "open" {
+            store.stop_conversation_admission(&mut token, at).unwrap();
+            store
+                .finish_conversation_execution(
+                    &mut token,
+                    &peer_protocol::ConversationStopObservation {
+                        owner: recorder,
+                        observed_at: at.into(),
+                        runner_idle: true,
+                        admission_closed: true,
+                        handles_ended: true,
+                    },
+                    at,
+                )
+                .unwrap();
+        }
+        let row = json!({"kind":"agent_turn","id":turn,"turnId":turn,"turnKind":"wake",
+            "meta":{"yieldCount":1,"diagnosticTiming":{"outcome":if case=="wrong_end"{"done"}else{"yielded"}}},
+            "rounds":[{"toolCalls":[{"toolCallId":"tool","capabilityId":if case=="write"{"local.file.write"}else{"local.file.read"},
+            "effectStatus":"success","evidenceRef":if case=="missing_evidence"{""}else{"evidence"}}]}]});
+        k.record_foreground_execution(c, &row, &[])?;
+        let result = k.end_background(c, BackgroundEnd::Deferred { tool_count: 1 });
+        if case != "readonly" {
+            assert!(matches!(result, Err(Error::Unknown)), "{case}");
+            assert!(k.admit_background(f, "bot", &l, 0, &events).is_err());
+            continue;
+        }
+        result?;
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM turn_attempts WHERE state='deferred' AND diagnostic_json IS NULL AND retryable=0"
+            ),
+            1
+        );
+        assert!(
+            k.db.execute(
+                "UPDATE turn_attempts SET attempt_kind='foreground',input_id='x',input_ref='y'",
+                []
+            )
+            .is_err()
+        );
+        for (generation, acct, budget) in [
+            (1, "fixture", 1),
+            (0, "changed", 1),
+            (0, "fixture", 0),
+            (0, "fixture", 3),
+        ] {
+            assert!(
+                k.claim_inbox_batch(
+                    f,
+                    "bot",
+                    &l,
+                    generation,
+                    &events,
+                    &hash(acct.as_bytes()),
+                    None,
+                    || Ok(Some(budget))
+                )
+                .is_err()
+            );
+        }
+        assert!(k.admit_background(f, "bot", &l, 0, &events).is_err());
+        assert!(
+            matches!(k.claim_inbox_batch(f,"bot",&l,0,&events,&hash(b"fixture"),None,||Ok(Some(1)))?,BackgroundClaim::New{turn:next,..} if next!=turn)
+        );
+    }
+    Ok(())
+}

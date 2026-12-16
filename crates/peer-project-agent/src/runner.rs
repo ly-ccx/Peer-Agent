@@ -6320,7 +6320,11 @@ impl ProjectAgentRunner {
             TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen => "error",
             TurnEndKind::Preempted => "preempted",
             TurnEndKind::UserStopped => "stopped",
-            TurnEndKind::Yielded if cooperative_yield => "yielded",
+            TurnEndKind::Yielded
+                if cooperative_yield || (opts.kind == "wake" && logical.is_some()) =>
+            {
+                "yielded"
+            }
             _ => "done",
         };
         let quiet_summary = (matches!(&final_end, TurnEndKind::QuietSettled { .. })
@@ -6381,7 +6385,7 @@ impl ProjectAgentRunner {
             rounds_record.clear();
             public_updates.clear();
         }
-        if outcome_label == "yielded" && !trace_offloaded {
+        if outcome_label == "yielded" && !trace_offloaded && logical.is_none() {
             final_end =
                 self.record_turn_failure(&failure_ctx, "yield_checkpoint_write_failed", cancel);
             diagnostic_timing["outcome"] =
@@ -6440,7 +6444,7 @@ impl ProjectAgentRunner {
                 prior.previous_turn_id.clone(),
             ));
         }
-        if matches!(final_end, TurnEndKind::Yielded) && cooperative_yield {
+        if outcome_label == "yielded" {
             meta["yieldCount"] = json!(yield_count + 1);
         }
         if let Some(previous) = resumed_from {

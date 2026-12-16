@@ -111,7 +111,7 @@ CREATE TABLE turn_attempts(
  attempt_kind TEXT NOT NULL DEFAULT 'foreground' CHECK(attempt_kind IN ('foreground','background')),
  input_id TEXT, input_ref TEXT, idempotency_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
  parent_attempt_id TEXT UNIQUE, superseded_by_attempt_id TEXT UNIQUE,
- state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','parked','answered','failed','cancelled','effect_unknown')),
+ state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','parked','answered','failed','cancelled','effect_unknown','deferred')),
  failure_stage TEXT, failure_cause_code TEXT, diagnostic_json TEXT CHECK(json_valid(diagnostic_json)),
  user_safe_message TEXT, retryable INTEGER NOT NULL DEFAULT 0 CHECK(retryable IN (0,1)),
  timeline_message_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -122,8 +122,9 @@ CREATE TABLE turn_attempts(
  CHECK(state!='failed' OR (failure_stage IS NOT NULL AND failure_cause_code IS NOT NULL AND user_safe_message IS NOT NULL)),
  CHECK((attempt_kind='foreground' AND input_id IS NOT NULL AND input_ref IS NOT NULL)
     OR (attempt_kind='background' AND input_id IS NULL AND input_ref IS NULL AND parent_attempt_id IS NULL
-        AND superseded_by_attempt_id IS NULL AND retryable=0 AND state IN ('running','answered','effect_unknown','cancelled','failed')
+        AND superseded_by_attempt_id IS NULL AND retryable=0 AND state IN ('running','answered','effect_unknown','cancelled','failed','deferred')
         AND (state!='failed' OR (timeline_message_id IS NULL AND diagnostic_json IS NOT NULL AND json_extract(diagnostic_json,'$.retryable') IS 0)))),
+ CHECK(state!='deferred' OR (attempt_kind='background' AND timeline_message_id IS NULL AND diagnostic_json IS NULL AND failure_stage IS NULL AND failure_cause_code IS NULL AND user_safe_message IS NULL AND retryable=0)),
  CHECK(state!='effect_unknown' OR retryable=0)) STRICT;
 CREATE TABLE background_admissions(
  logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations, generation INTEGER NOT NULL CHECK(generation>=0),

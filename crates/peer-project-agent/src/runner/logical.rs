@@ -336,8 +336,35 @@ impl crate::NativeProjectHost {
             model.map(route),
             verifier.map(route)
         ]));
+        let mut batch = events.clone();
+        let mut deliveries = Vec::new();
+        for (key, event) in batch.iter_mut().zip(opts.wake_events) {
+            if let Some(rev) = event["payload"]["deliveryRevision"].as_str() {
+                let sid = crate::wake_envelope::wake_event_session_id(event).ok_or_else(denied)?;
+                *key = crate::sha256_json(&json!(["delivery", sid, rev]));
+                deliveries.push((sid, rev));
+            }
+        }
         let (attempt, turn) = match k
-            .claim_background(fence, bot, l, generation, &events, &binding, prior)
+            .claim_inbox_batch(fence, bot, l, generation, &batch, &binding, prior, || {
+                if deliveries.is_empty() || prior.is_some() {
+                    return Ok(None);
+                }
+                let cursor = self.inbox().read_cursor_document(w);
+                let mut count = None;
+                for (id, rev) in deliveries {
+                    let item = cursor.pending_deliveries.get(id).ok_or(db::Error::Fenced)?;
+                    if item.stage != crate::inbox::DeliveryStage::Wake
+                        || item.revision != rev
+                        || !item.is_due(fence.now)
+                        || count.is_some_and(|n| n != item.attempts)
+                    {
+                        return Err(db::Error::Fenced);
+                    }
+                    count = Some(item.attempts);
+                }
+                Ok(count)
+            })
             .map_err(|_| ProjectError::code("background_claim"))?
         {
             db::BackgroundClaim::New { attempt, turn } => (attempt, turn),
@@ -426,6 +453,9 @@ impl crate::NativeProjectHost {
                         tool_count: o.tool_calls,
                     }
                 }
+                Ok(o) if matches!(o.end, TurnEndKind::Yielded) => db::BackgroundEnd::Deferred {
+                    tool_count: o.tool_calls,
+                },
                 _ => db::BackgroundEnd::Unknown,
             };
             k.end_background(ctx.token(), end).map_err(|_| denied())?;
