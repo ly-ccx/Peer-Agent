@@ -79,6 +79,6 @@ impl MatterKernelV10 {
     }
 }
 pub(super) fn revoke(db: &Connection, w: &str, now: i64) -> Result<()> {
-    db.execute("UPDATE turn_attempts SET state='effect_unknown',lease_until=NULL,lease_owner=NULL,retryable=0,version=version+1,updated_at=? WHERE state='running' AND attempt_id IN (SELECT attempt_id FROM secondary_read_approvals WHERE workspace_id=? AND phase IN ('open','approved','denied'))", params![now,w])?;
+    db.execute("UPDATE turn_attempts SET state='effect_unknown',lease_until=NULL,lease_owner=NULL,retryable=0,version=version+1,updated_at=? WHERE state='running' AND attempt_id IN (SELECT attempt_id FROM secondary_read_approvals WHERE workspace_id=?2 AND phase IN ('open','approved','denied') UNION ALL SELECT attempt_id FROM external_protocol_approvals WHERE workspace_id=?2 AND phase IN ('open','approved','denied'))", params![now,w])?;
     Ok(())
 }

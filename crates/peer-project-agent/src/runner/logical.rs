@@ -162,6 +162,24 @@ impl LogicalTurn {
             })
             .map_err(|_| "runtime_receipt_unconfirmed")
     }
+    pub(super) fn acp_before_intake(&self) -> Result<(), &'static str> {
+        self.account()
+            .and_then(|_| {
+                self.kernel()?
+                    .acp_before_intake(self.token())
+                    .map_err(|_| denied())
+            })
+            .map_err(|_| "runtime_attempt_effect_unknown")
+    }
+    pub(super) fn acp_permission(
+        &self,
+        row: &Value,
+        decision: Option<bool>,
+    ) -> Result<(), ProjectError> {
+        self.kernel()?
+            .acp_permission(self.token(), row, decision, || self.account().is_ok())
+            .map_err(|_| denied())
+    }
     pub(super) fn secondary_read(
         &self,
         approval: &Value,

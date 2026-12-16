@@ -41,6 +41,40 @@ pub(super) enum InterruptedTurn {
     Reissue(Box<(DirectTurnRecovery, SavedApproval)>),
 }
 
+/// External tools must keep the slot while the protocol request is in flight.
+pub(super) struct AcpPermissionPort {
+    pub logical: super::logical::LogicalTurn,
+    pub port: Box<dyn PermissionInput>,
+}
+impl PermissionInput for AcpPermissionPort {
+    fn decide<'a>(
+        &'a mut self,
+        prompt: Value,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = LocalPermissionDecision> + 'a>> {
+        Box::pin(async move {
+            use LocalPermissionDecision::*;
+            let row = prompt["approval"].clone();
+            if cancel.is_cancelled() || self.logical.acp_permission(&row, None).is_err() {
+                return Cancel;
+            }
+            let decision = self.port.decide(prompt, cancel).await;
+            let allowed = match decision {
+                Approve | ApproveSession | ApprovePersistent => true,
+                Deny => false,
+                _ => return Cancel,
+            };
+            if cancel.is_cancelled() || self.logical.acp_permission(&row, Some(allowed)).is_err() {
+                return Cancel;
+            }
+            decision
+        })
+    }
+    fn resume_after_decision(&mut self) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        self.port.resume_after_decision()
+    }
+}
+
 pub(super) struct ContinuationPermission {
     pub logical: Option<super::logical::LogicalTurn>,
     pub port: Box<dyn PermissionInput>,

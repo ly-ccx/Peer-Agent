@@ -5375,7 +5375,21 @@ mod persistent_workspace;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() {
+async fn acp_default_direct_turn_uses_core_approval_and_warm_pool() {
+    acp_fixture("approval").await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_external_stop_remains_unknown() {
+    acp_fixture("stop").await
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_cold_resume_requires_completed_predecessor() {
+    acp_fixture("cold").await
+}
+#[cfg(unix)]
+async fn acp_fixture(case: &str) {
     use std::os::unix::fs::PermissionsExt;
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("data");
@@ -5422,13 +5436,28 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
         .await;
     assert_eq!(created["ok"], true, "{created}");
     let ws = created["profile"]["workspaceId"].as_str().unwrap();
-    let conversation = created["profile"]["agentConversationId"].as_str().unwrap();
+    let bot = BotProfileStore::new(&home)
+        .read(ws)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let conversation = peer_store::matter::v10::MatterKernelV10::open_live(&home)
+        .unwrap()
+        .logical_for_bot(ws, &bot)
+        .unwrap()
+        .unwrap();
+    let db = rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap();
     client
         .call("project.bot.hostConfigure", json!({"enabled":true}))
         .await;
 
     let mut warm_pid = None;
-    for (mode, decision) in [("deny", "reject"), ("allow", "approve"), ("stop", "")] {
+    let modes = match case {
+        "approval" => vec![("deny", "reject"), ("allow", "approve")],
+        "stop" => vec![("stop", "")],
+        _ => vec![("warm", "")],
+    };
+    for (mode, decision) in modes {
         let submitted = client
             .call(
                 "project.bot.submitInput",
@@ -5452,7 +5481,28 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
                 )
                 .await;
             assert_eq!(stopped["ok"], true, "{stopped}");
-        } else {
+            tokio::time::timeout(Duration::from_secs(10),async{
+                while !db.prepare("SELECT 1 FROM turn_attempts WHERE input_id='stop' AND state='effect_unknown' AND retryable=0").unwrap().exists([]).unwrap(){tokio::time::sleep(Duration::from_millis(25)).await}
+            }).await.unwrap();
+            let retry = client
+                .call(
+                    "project.bot.retry",
+                    json!({"workspaceId":ws,"turnId":active["params"]["activity"]["turnId"]}),
+                )
+                .await;
+            assert_ne!(retry["ok"], true, "{retry}");
+            assert!(workspace.join("acp-cancelled").exists());
+            assert!(
+                db.prepare(
+                    "SELECT 1 FROM turn_attempts WHERE input_id='stop' AND state='effect_unknown'"
+                )
+                .unwrap()
+                .exists([])
+                .unwrap()
+            );
+            client.shutdown(handle).await;
+            return;
+        } else if !decision.is_empty() {
             let card =
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
@@ -5479,11 +5529,23 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
                 .call("runtime.pool.release", json!({"all":true}))
                 .await;
             assert_eq!(busy, json!({"releasedCount":0,"skippedBusyCount":1}));
+            if mode == "deny" {
+                probe_acp(
+                    &db,
+                    &home,
+                    ws,
+                    &conversation,
+                    card["refs"]["approvalId"].as_str().unwrap(),
+                )
+            }
             let decided = client.call("project.bot.decideApproval", json!({
                 "workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once",
             })).await;
             assert_eq!(decided["ok"], true, "{decided}");
+            let replay=client.call("project.bot.decideApproval",json!({"workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once"})).await;
+            assert_ne!(replay["ok"], true, "{replay}");
         }
+        let input_anchor = logical_fixture::admitted_anchor(&home, &conversation, mode);
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let page = client
@@ -5491,12 +5553,9 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
                     .await;
                 let found = page["messages"].as_array().is_some_and(|messages| {
                     messages.iter().any(|row| {
-                        row["replyTo"] == json!([format!("input-{mode}")])
-                            && if mode == "stop" {
-                                row["card"] == "agent_stopped"
-                            } else {
-                                row["kind"] == "agent_reply" && row["content"] == "Fixture reply"
-                            }
+                        row["replyTo"] == json!([input_anchor])
+                            && row["kind"] == "agent_reply"
+                            && row["content"] == "Fixture reply"
                     })
                 });
                 if found {
@@ -5514,7 +5573,6 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
             );
         }
     }
-    assert!(workspace.join("acp-cancelled").exists());
     let released = client
         .call("runtime.pool.release", json!({"instanceId":"acp-test"}))
         .await;
@@ -5533,6 +5591,19 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
             .success()
     );
 
+    if case == "approval" {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM external_protocol_approvals WHERE phase='closed'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        client.shutdown(handle).await;
+        return;
+    }
     let submitted = client
         .call(
             "project.bot.submitInput",
@@ -5560,7 +5631,13 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
                     .call("project.bot.readConversation", json!({"workspaceId":ws}))
                     .await;
                 if page["messages"].as_array().unwrap().iter().any(|m| {
-                    m["replyTo"] == json!([format!("input-{before}")]) && m["kind"] == "agent_reply"
+                    m["replyTo"]
+                        == json!([logical_fixture::admitted_anchor(
+                            &home,
+                            &conversation,
+                            before
+                        )])
+                        && m["kind"] == "agent_reply"
                 }) {
                     break;
                 }
@@ -5621,18 +5698,19 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
             .status
             .success()
     );
-    let store = peer_store::ConversationStore::new(&home);
-    let history = || {
-        store
-            .read_committed(conversation, None, 1024 * 1024)
-            .unwrap()
-            .history
-            .messages
-    };
+    let history = || logical_fixture::private_records(&home, &conversation);
     let rows = history();
     let recovered = rows
         .iter()
-        .find(|m| m["kind"] == "agent_turn" && m["replyTo"] == json!(["input-recover-once"]))
+        .find(|m| {
+            m["kind"] == "agent_turn"
+                && m["replyTo"]
+                    == json!([logical_fixture::admitted_anchor(
+                        &home,
+                        &conversation,
+                        "recover-once"
+                    )])
+        })
         .unwrap();
     assert_eq!(
         recovered["meta"]["runtimeResumeDiagnostic"],
@@ -5658,10 +5736,15 @@ async fn acp_default_direct_turn_uses_core_approval_stop_pool_and_cold_resume() 
         .await;
     let failed = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
-            if let Some(row) = history()
-                .into_iter()
-                .find(|m| m["kind"] == "agent_turn" && m["replyTo"] == json!(["input-double"]))
-            {
+            if let Some(row) = history().into_iter().find(|m| {
+                m["kind"] == "agent_turn"
+                    && m["replyTo"]
+                        == json!([logical_fixture::admitted_anchor(
+                            &home,
+                            &conversation,
+                            "double"
+                        )])
+            }) {
                 break row;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -5790,4 +5873,72 @@ fn anchor(home: &Path, w: &str, input: &str) -> String {
         .unwrap()
         .unwrap();
     logical_fixture::admitted_anchor(home, &logical, input)
+}
+
+#[cfg(unix)]
+fn probe_acp(source: &rusqlite::Connection, root: &Path, w: &str, l: &str, id: &str) {
+    use peer_store::matter::{
+        MATTER_DATABASE,
+        v10::{Fence, ForegroundExecution, MatterKernelV10},
+    };
+    for case in [
+        "surrender",
+        "takeover",
+        "scope",
+        "wrong_id",
+        "replay",
+        "revoked",
+    ] {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(MATTER_DATABASE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        source
+            .execute("VACUUM INTO ?", [path.to_str().unwrap()])
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (bot,attempt,generation,lease,turn,owner,writer,until):(String,String,i64,i64,String,String,i64,i64)=db.query_row("SELECT p.bot_id,p.attempt_id,p.generation,p.lease_epoch,p.turn_id,p.host_owner,p.writer_generation,w.lease_until FROM external_protocol_approvals p JOIN workspace_writer w USING(workspace_id) WHERE p.phase='open' AND p.approval_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).unwrap();
+        let mut row = peer_store::ApprovalStore::new(root)
+            .list_project_turn(w, l, &turn)
+            .unwrap()
+            .into_iter()
+            .find(|a| a["approvalId"] == id)
+            .unwrap();
+        let fence = Fence {
+            workspace: w,
+            owner: &owner,
+            generation: writer,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        let c = ForegroundExecution {
+            fence,
+            bot: &bot,
+            logical: l,
+            generation,
+            attempt: &attempt,
+            turn: &turn,
+            lease_generation: lease,
+        };
+        let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+        assert!(k.approval_live(w, l, &turn, id, fence.now).unwrap());
+        assert!(!k.foreground_lent(l).unwrap());
+        assert!(k.erase_workspace(fence, false).is_err());
+        match case {
+            "surrender" => k.yield_approvals(fence).unwrap(),
+            "takeover" => {
+                k.acquire_or_renew_workspace_lease(w, "other", Some(writer), until + 1, 1000)
+                    .unwrap();
+            }
+            "scope" => row["approvalScope"] = json!({"path":"elsewhere"}),
+            "wrong_id" => row["approvalId"] = json!("forged"),
+            "replay" => k.acp_permission(c, &row, Some(false), || true).unwrap(),
+            _ => {}
+        }
+        assert!(
+            k.acp_permission(c, &row, Some(true), || case != "revoked")
+                .is_err(),
+            "{case}"
+        );
+        assert!(!k.approval_live(w, l, &turn, id, fence.now).unwrap());
+        assert!(db.prepare("SELECT 1 FROM external_protocol_approvals p JOIN turn_attempts a USING(attempt_id) WHERE p.phase='unknown' AND a.state='effect_unknown' AND a.retryable=0 AND p.approval_id=?").unwrap().exists([id]).unwrap(),"{case}");
+    }
 }

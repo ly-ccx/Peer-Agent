@@ -19,6 +19,24 @@ fn external(db: &Connection, c: ForegroundExecution) -> Result<()> {
 }
 
 impl MatterKernelV10 {
+    /// A replacement ACP connection may only be established before the
+    /// first user intake, dispatch or tool state for this model turn.
+    pub fn acp_before_intake(&self, c: ForegroundExecution) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        c.check(&tx, false)?;
+        let (raw,digest):(String,String)=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE attempt_id=?1 AND turn_id=?2 AND logical_conversation_id=?3 AND generation=?4 AND record_id='launch:'||turn_id
+          AND NOT EXISTS(SELECT 1 FROM foreground_execution_records WHERE attempt_id=?1 AND record_id!='launch:'||?2)
+          AND NOT EXISTS(SELECT 1 FROM foreground_execution_state WHERE attempt_id=?1)
+          AND EXISTS(SELECT 1 FROM turn_attempts a JOIN input_admissions i USING(logical_conversation_id,input_id) WHERE a.attempt_id=?1 AND i.original_attempt_id=?1 AND i.binding_json->>'$.binding.kind'='acp')",
+            params![c.attempt,c.turn,c.logical,c.generation],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if hash(raw.as_bytes()) != digest
+            || serde_json::from_str::<Value>(&raw)?["externalLaunchAuthorized"] != true
+        {
+            return Err(Error::Fenced);
+        }
+        Ok(())
+    }
+
     /// Must precede the first opportunity to start a gateway, driver or MCP host.
     pub fn authorize_external_launch(&mut self, c: ForegroundExecution) -> Result<()> {
         let tx = self
@@ -136,6 +154,7 @@ pub(super) fn check_inbox(
           AND NOT EXISTS(SELECT 1 FROM control_operations WHERE scope=?2 AND state!='committed')
           AND NOT EXISTS(SELECT 1 FROM foreground_children WHERE attempt_id=?1)
           AND NOT EXISTS(SELECT 1 FROM foreground_approvals WHERE attempt_id=?1 AND phase!='closed')
+          AND NOT EXISTS(SELECT 1 FROM external_protocol_approvals WHERE attempt_id=?1 AND phase!='closed')
           AND NOT EXISTS(SELECT 1 FROM secondary_read_approvals WHERE attempt_id=?1 AND phase!='closed')
           AND NOT EXISTS(SELECT 1 FROM foreground_execution_state WHERE attempt_id=?1 AND phase!='closed')")?
             .exists(params![attempt,f.workspace])? {return Err(Error::Conflict)}

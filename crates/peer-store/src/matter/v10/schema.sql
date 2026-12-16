@@ -478,3 +478,27 @@ CREATE TRIGGER revoke_unconfirmed_read AFTER UPDATE OF state ON turn_attempts
  UPDATE secondary_read_approvals SET phase='unknown' WHERE attempt_id=NEW.attempt_id AND phase!='closed';
  UPDATE foreground_execution_state SET phase='unknown' WHERE attempt_id=NEW.attempt_id AND phase='running';
  END;
+CREATE TABLE external_protocol_approvals(
+ workspace_id TEXT NOT NULL, bot_id TEXT NOT NULL, logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
+ generation INTEGER NOT NULL CHECK(generation>=0), attempt_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+ request_digest TEXT NOT NULL CHECK(length(request_digest)=64), binding_digest TEXT NOT NULL CHECK(length(binding_digest)=64), scope_digest TEXT NOT NULL CHECK(length(scope_digest)=64),
+ approval_id TEXT PRIMARY KEY CHECK(length(approval_id)>0), host_owner TEXT NOT NULL,
+ writer_generation INTEGER NOT NULL, lease_epoch INTEGER NOT NULL,
+ phase TEXT NOT NULL CHECK(phase IN ('open','approved','denied','closed','unknown')),
+ FOREIGN KEY(attempt_id,turn_id) REFERENCES foreground_execution_state(attempt_id,turn_id),
+ UNIQUE(attempt_id,turn_id,request_digest)
+) STRICT;
+CREATE UNIQUE INDEX external_protocol_open ON external_protocol_approvals(attempt_id) WHERE phase='open';
+CREATE INDEX external_protocol_unresolved ON external_protocol_approvals(workspace_id,attempt_id) WHERE phase!='closed';
+CREATE TRIGGER revoke_unconfirmed_protocol AFTER UPDATE OF state ON turn_attempts
+ WHEN NEW.state='effect_unknown' AND EXISTS(SELECT 1 FROM external_protocol_approvals WHERE attempt_id=NEW.attempt_id AND phase!='closed')
+ BEGIN
+ UPDATE external_protocol_approvals SET phase='unknown' WHERE attempt_id=NEW.attempt_id AND phase!='closed';
+ UPDATE foreground_execution_state SET phase='unknown' WHERE attempt_id=NEW.attempt_id AND phase='running';
+ END;
+CREATE TRIGGER external_only_park BEFORE INSERT ON foreground_approvals
+ WHEN EXISTS(SELECT 1 FROM external_protocol_approvals WHERE attempt_id=NEW.attempt_id OR approval_id=NEW.approval_id)
+ BEGIN SELECT RAISE(ABORT,'external approval cannot park'); END;
+CREATE TRIGGER external_only_read BEFORE INSERT ON secondary_read_approvals
+ WHEN EXISTS(SELECT 1 FROM external_protocol_approvals WHERE attempt_id=NEW.attempt_id OR approval_id=NEW.approval_id)
+ BEGIN SELECT RAISE(ABORT,'external approval cannot use secondary read'); END;

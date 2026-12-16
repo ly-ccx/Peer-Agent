@@ -335,6 +335,7 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
         if let Some(blocker) = ctx
             .project_host
             .input_delivery_blocker_for(workspace_id, &thread)
+            && (blocker.held_by_other_host || page["deliveryBlocker"].is_null())
         {
             page["deliveryBlocker"] = json!(blocker);
         }

@@ -2255,7 +2255,7 @@ mod shutdown_tests {
         let host = engine.project_host.host();
         let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
         let scope = &entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         host.inbox()
             .append(
                 scope,
@@ -2271,11 +2271,11 @@ mod shutdown_tests {
             .await
             .unwrap()
             .unwrap();
-        let read_execution = || {
-            host.conversations()
-                .read_conversation_execution(&conversation)
-                .unwrap()
-                .unwrap()
+        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap();
+        let read_execution = || -> peer_protocol::ConversationExecution {
+            let raw:String=db.query_row("SELECT s.coordination_json FROM foreground_execution_state s JOIN turn_attempts a USING(attempt_id,logical_conversation_id) WHERE a.attempt_kind='background' AND s.logical_conversation_id=? AND a.model_turn_id=s.turn_id",[&conversation],|r|r.get(0)).unwrap();
+            serde_json::from_str(&raw).unwrap()
         };
         let active = read_execution();
         assert!(!active.permits_new_run());

@@ -12,6 +12,7 @@ mod bus_quiet;
 pub use background::*;
 mod approvals;
 mod children;
+mod external_approvals;
 mod foreground_state;
 mod secondary_reads;
 mod slices;

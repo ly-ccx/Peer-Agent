@@ -367,6 +367,7 @@ async fn bound_submit_uses_one_logical_timeline_and_rejects_physical_writes() {
     .unwrap();
     let ctx = engine.context_for_client(1);
     let host = ctx.project_host.host();
+    crate::project_host::wake_tests::catalog(home.path(), "mock-gpt");
     let (w, p) = host.bind_workspace(repo.path(), Some("Tasks")).unwrap();
     let w = &w.workspace_id;
     let bot = p.registration_id.unwrap();

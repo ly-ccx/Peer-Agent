@@ -1027,6 +1027,17 @@ for raw in sys.stdin:
             .contains(protected.to_str().unwrap())
     );
     assert!(!protected.exists());
+    assert_eq!(
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM external_protocol_approvals",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
     probe_unknown_inbox(home.path(), workspace, &conversation);
     for pass in 0..5 {
         if pass == 1 {

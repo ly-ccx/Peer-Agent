@@ -300,6 +300,9 @@ impl ProjectAgentRunner {
                 let approval_cancel = cancel.child_token();
                 let mut port = self.direct_permission_factory.lock().ok().and_then(|slot| slot.clone())
                     .map_or_else(|| Box::new(UnavailablePermission) as Box<dyn PermissionInput>, |factory| factory(opts.workspace_id));
+                if let Some(t)=logical.as_ref().filter(|t|!t.input_ref.is_empty()){
+                    port=Box::new(direct_recovery::AcpPermissionPort{logical:t.clone(),port});
+                }
                 let mut direct = None;
                 let mut seen = std::collections::HashSet::new();
                 let mut dispatched = false;
@@ -325,7 +328,9 @@ impl ProjectAgentRunner {
                         lease.take().ok_or("runtime_invalid_transition")?.finish(false).await?;
                         let revalidate = || {
                             check_open_authority(cancel, still_admitted)?;
-                            if transcript.receipt(&frozen)?.is_some() {
+                            if let Some(t)=logical.as_ref(){
+                                t.acp_before_intake()?;
+                            }else if transcript.receipt(&frozen)?.is_some() {
                                 return Err("runtime_attempt_effect_unknown");
                             }
                             let current = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)

@@ -101,9 +101,14 @@ impl AcpApprovalBridge {
         };
         let projection = host.projection_guard().map_err(|err| err.0)?;
         let (mut admission, outcome) = self.core.stage(item.clone())?;
+        // A tool ID alone can recur across different permission challenges.
+        let request_key = peer_protocol::approval_args_digest(&json!({
+            "session":driver.session_id().ok_or("runtime_session_missing")?,
+            "request":request.rpc_id, "tool":request.tool["toolCallId"],
+        }))
+        .map_err(|_| "runtime_invalid_permission")?;
         let effect = host.execute_with_id(
-            // ACP tool IDs only have uniqueness within a session.
-            format!("acp-{}", uuid::Uuid::new_v4()),
+            format!("acp-{request_key}"),
             ModelToolCall {
                 name: alias.into(),
                 arguments: item,
