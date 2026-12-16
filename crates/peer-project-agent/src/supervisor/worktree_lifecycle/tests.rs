@@ -1657,59 +1657,106 @@ fn seed_matter_conflict_plan(
 ) -> (String, WorkSessionSummary, Value) {
     let repo = f.workspace.path();
     init(repo);
-    let (summary, mut plan) = f.spawn("worktree", None, None);
-    worker_commit(&plan);
-    fs::write(repo.join("file"), "target conflict").unwrap();
-    git(repo, &["add", "file"]);
-    commit(repo, "conflicting target commit");
-    reviewed(f, &mut plan);
-
-    let service = crate::matter::MatterService::new(&f.host.supervisor().data_home);
-    let opened = service
-        .create_user(
-            &f.scope,
-            &format!("create-matter-{}", uuid::Uuid::new_v4()),
-            serde_json::from_value(json!({
-                "title": "Conflict handoff matter",
-                "goal": "Test handoff repair against matter lifecycle",
-                "doneMeans": "Verified",
-            }))
-            .unwrap(),
+    use peer_store::matter::v10 as db;
+    let supervisor = f.host.supervisor();
+    let service = crate::matter::MatterService::new(&supervisor.data_home);
+    let parent = f.request("worktree", None, None).parent_conversation_id;
+    let opened=service.dispatch_supervised(supervisor,&crate::matter::LiveDispatch{
+        scope:&f.scope,workspace:repo,conversation_id:&parent,anchors:&["anchor-1".to_owned()],holds_lease:true
+    },&json!({"operationId":"dispatch-repair","title":"Conflict handoff matter","goal":"Repair merge conflict","doneMeans":"Verify the merge",
+        "specBody":"Resolve the reported conflict and verify the worktree.",
+        "deliveryContract":"code_patch","workspaceMode":"worktree","isolation":"worktree"})).unwrap();
+    let matter_id = opened["matterId"].as_str().unwrap().to_owned();
+    let session = opened["runId"].as_str().unwrap();
+    let plan = supervisor.find_plan_by_session(&f.scope, session).unwrap();
+    let commit_id = worker_commit(&plan);
+    let store = super::super::checkpoint::worker_store(&supervisor.data_home);
+    let now = chrono::Utc::now().timestamp_millis();
+    let lease = store
+        .acquire_worker_run_lease(&f.scope, &matter_id, session, 0, now)
+        .unwrap();
+    let mut k = db::MatterKernelV10::open_live(&supervisor.data_home).unwrap();
+    let writer = k.workspace_writer_state(&f.scope).unwrap().unwrap();
+    let fence = db::Fence {
+        workspace: &f.scope,
+        owner: &writer.owner,
+        generation: writer.generation,
+        now,
+    };
+    let op = |key| db::Operation { key, fence };
+    let r = db::Run {
+        matter: &matter_id,
+        run: &lease.run_id,
+        epoch: 0,
+        version: 2,
+    };
+    if prior_run_state == "settled" {
+        let result = k
+            .settle_run(
+                op("settle"),
+                r,
+                db::Evidence {
+                    report_digest: "verified-report",
+                    commit: Some(&commit_id),
+                    evidence_refs: vec!["review".into()],
+                    outcome: "completed",
+                    lease_token: lease.fencing_token,
+                },
+            )
+            .unwrap();
+        let r = db::Run { version: 3, ..r };
+        k.record_verification(
+            op("verify"),
+            r,
+            &result,
+            1,
+            "passed",
+            &json!({"commit":commit_id}),
         )
         .unwrap();
-    let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
-    let brief_revision = opened.receipt["briefRevision"].as_u64().unwrap();
-
-    plan["delegationOrigin"]["matterId"] = json!(&matter_id);
-    plan["delegationOrigin"]["matterBriefRevision"] = json!(brief_revision);
-    plan["delegationOrigin"]["matterExecutionMode"] = json!("write");
-    plan["deliveryHandoff"] = json!({
-        "status": "stopped",
-        "stoppedReason": "merge_conflict",
-        "updatedAt": crate::now_iso_offset_ms(2),
-    });
-    let expected_tip = git(repo, &["rev-parse", "HEAD"]);
-    plan["deliveryBinding"]["expectedTargetTip"] = json!(expected_tip);
-    f.host.supervisor().save_plan_json(&plan).unwrap();
-
-    let store = peer_store::matter::MatterStore::new(&f.host.supervisor().data_home);
-    let prior_run = json!({
-        "sessionId": summary.session_id,
-        "followUpEpoch": 0,
-        "workspaceId": f.scope,
-        "planId": summary.plan_id,
-        "role": "worker",
-        "executionMode": "write",
-        "state": prior_run_state,
-        "hostStatus": if prior_run_state == "settled" { "accepted" } else { prior_run_state },
-        "git": { "isolation": "worktree" },
-        "briefRevision": brief_revision,
-    });
+        let claim = k
+            .claim_finalization(op("finalize"), r, &result, 2, now + 10000)
+            .unwrap();
+        let [seq, generation, version]: [i64; 3] = serde_json::from_str(&claim).unwrap();
+        k.commit_finalization(
+            op("closed"),
+            r,
+            &result,
+            3,
+            db::Lease {
+                owner: &writer.owner,
+                seq,
+                generation,
+                version,
+            },
+            &db::Conclusion {
+                status: "no_reply",
+                summary: None,
+                error: None,
+                action: None,
+            },
+        )
+        .unwrap();
+        store
+            .write(&f.scope, |tx| {
+                tx.accept_worker_result(
+                    &lease.run_id,
+                    &json!({"acceptedAt":now_iso(),"acceptedBy":"user","resultRevision":result}),
+                )
+            })
+            .unwrap();
+    } else if prior_run_state == "unknown" {
+        k.retain_unknown_execution(op("unknown"), r).unwrap();
+    }
+    let mut plan = supervisor.find_plan_by_session(&f.scope, session).unwrap();
+    supervisor.load_worktree_state(&mut plan).unwrap();
+    plan["deliveryHandoff"] = json!({"status":"stopped","stoppedReason":"merge_conflict","updatedAt":crate::now_iso_offset_ms(2)});
+    supervisor.persist_worktree_state(&mut plan, None).unwrap();
+    let summary = supervisor.summarize(&plan);
     store
         .write(
             &f.scope,
             |tx| -> peer_store::matter::MatterStoreResult<()> {
-                tx.link_run(&matter_id, &summary.session_id, 0, &prior_run)?;
                 let mut doc = tx.get(&matter_id)?;
                 let versions = peer_store::matter::MatterVersions {
                     revision: doc["revision"].as_u64().unwrap_or_default(),
@@ -1718,6 +1765,8 @@ fn seed_matter_conflict_plan(
                 match matter_state {
                     "delivered" => {
                         doc["status"] = json!("delivered");
+                        doc["delivery"] =
+                            json!({"deliveredAt":now_iso(),"summary":"Conflict reviewed"});
                         doc["lifecycleState"] = json!("done");
                         doc["revision"] = json!(versions.revision + 1);
                         tx.replace(&matter_id, versions, &doc)?;
@@ -1807,7 +1856,7 @@ fn handoff_resolve_conflict_rejected_on_terminal_matter_without_mutating_plan_or
 
         let after_reject = supervisor.read_plan(&summary.plan_id).unwrap();
         assert_eq!(after_reject["status"], "completed");
-        assert_eq!(after_reject["delegationOrigin"]["phase"], "completed");
+        assert_eq!(after_reject["delegationOrigin"]["phase"], "accepted");
         assert_eq!(
             after_reject["delegationOrigin"]["followUpEpoch"]
                 .as_u64()
@@ -1840,17 +1889,13 @@ fn handoff_resolve_conflict_rejected_on_terminal_matter_without_mutating_plan_or
 }
 
 #[test]
-fn handoff_resolve_conflict_on_active_matter_registers_epoch_settles_prior_and_promotes() {
+fn handoff_resolve_conflict_on_settled_matter_atomically_promotes_once() {
     let f = Fixture::new();
-    // Seed an active Matter whose prior epoch 0 is still "running" in matter_runs and holds an active lease.
-    let (matter_id, summary, plan) = seed_matter_conflict_plan(&f, "active", "running");
+    let (matter_id, summary, plan) = seed_matter_conflict_plan(&f, "active", "settled");
     let supervisor = f.host.supervisor();
-    let store = peer_store::matter::MatterStore::new(&supervisor.data_home);
-    let now_ms = crate::parse_iso_ms(&now_iso()).unwrap_or(1_765_000_000_000);
-    store
-        .acquire_worker_run_lease(&f.scope, &matter_id, &summary.session_id, 0, now_ms)
-        .unwrap();
-
+    let store = super::super::checkpoint::worker_store(&supervisor.data_home);
+    let frozen = || repair_snapshot(supervisor, &summary.session_id);
+    let prior_snapshot = frozen();
     // Card projection on an active Matter must include resolve_conflict_in_task.
     let cards =
         crate::cards::project_workspace_cards(&supervisor.data_home, &f.scope, &[], &now_iso())
@@ -1887,7 +1932,10 @@ fn handoff_resolve_conflict_on_active_matter_registers_epoch_settles_prior_and_p
     assert_eq!(updated["delegationOrigin"]["phase"], "running");
     assert!(SessionSupervisor::is_handoff_repair_epoch(&updated));
 
-    // Matter store must have atomically settled epoch 0, released its lease, linked epoch 1, and updated activeRunId.
+    let again = f.host.act_handoff_card(&request);
+    assert_eq!(again["replayed"], true, "{again}");
+    assert_eq!(again["status"], "repairing");
+    assert_eq!(prior_snapshot, frozen());
     let matter_service = crate::matter::MatterService::new(&supervisor.data_home);
     assert!(matter_service.execution_admitted(&f.scope, &updated));
     store
@@ -1905,47 +1953,76 @@ fn handoff_resolve_conflict_on_active_matter_registers_epoch_settles_prior_and_p
             assert_eq!(next["briefRevision"], 1, "{next}");
             assert_eq!(next["git"]["isolation"], "worktree", "{next}");
             let doc = r.get(&matter_id)?;
-            assert_eq!(doc["activeRunId"], summary.session_id);
+            assert_ne!(next["runId"], summary.session_id);
+            assert_eq!(doc["activeRunId"], next["runId"]);
             assert_eq!(doc["status"], "in_progress");
             Ok(())
         })
         .unwrap();
     // Acquiring the worker run lease for epoch 1 succeeds because epoch 0's lease was released.
     store
-        .acquire_worker_run_lease(&f.scope, &matter_id, &summary.session_id, 1, now_ms + 10)
+        .acquire_worker_run_lease(
+            &f.scope,
+            &matter_id,
+            &summary.session_id,
+            1,
+            chrono::Utc::now().timestamp_millis(),
+        )
         .expect("epoch 1 lease must be acquirable after epoch 0 lease release");
 }
 
-#[test]
-fn handoff_resolve_conflict_failure_in_matter_ledger_does_not_leave_dirty_executing_plan() {
-    let f = Fixture::new();
-    // Seed an active Matter where prior epoch 0 has state = "unknown", which register_handoff_repair_epoch rejects with RUN_CLOSED.
-    let (_matter_id, summary, plan) = seed_matter_conflict_plan(&f, "active", "unknown");
-    let supervisor = f.host.supervisor();
-    let fact = crate::acceptance::build_handoff_fact(&plan, &summary.session_id).unwrap();
-    let request: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
-        "workspaceId": f.scope,
-        "sessionId": summary.session_id,
-        "questionId": fact.question_id,
-        "cardId": format!("card:question:{}:{}", summary.session_id, fact.question_id),
-        "action": "resolve_conflict_in_task",
-        "operationId": "fail-ledger-op",
-    }))
+fn repair_snapshot(supervisor: &SessionSupervisor, run: &str) -> String {
+    let db = rusqlite::Connection::open(
+        supervisor
+            .data_home
+            .join(peer_store::matter::MATTER_DATABASE),
+    )
     .unwrap();
-    let receipt = f.host.act_handoff_card(&request);
-    assert_eq!(receipt["status"], "failed", "{receipt}");
-    assert_eq!(receipt["reason"], "RUN_CLOSED", "{receipt}");
-
-    let after = supervisor.read_plan(&summary.plan_id).unwrap();
-    assert_eq!(after["status"], "completed");
-    assert_eq!(after["delegationOrigin"]["phase"], "completed");
-    assert_eq!(
-        after["delegationOrigin"]["followUpEpoch"]
-            .as_u64()
-            .unwrap_or(0),
-        0
-    );
-    assert!(after["handoffRepair"].is_null());
+    let mut snapshot = String::new();
+    for table in [
+        "matter_runs",
+        "worker_checkpoints",
+        "run_resources",
+        "matter_results",
+        "matter_run_leases",
+    ] {
+        let mut q = db
+            .prepare(&format!("SELECT * FROM {table} WHERE run_id=?"))
+            .unwrap();
+        let n = q.column_count();
+        let mut rows = q.query([run]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..n {
+                snapshot.push_str(&format!("{:?}", row.get_ref(i).unwrap()));
+            }
+        }
+    }
+    snapshot
+}
+#[test]
+fn handoff_resolve_conflict_rejects_unsettled_and_unknown_without_mutation() {
+    for state in ["running", "unknown"] {
+        let f = Fixture::new();
+        let (_, summary, plan) = seed_matter_conflict_plan(&f, "active", state);
+        let supervisor = f.host.supervisor();
+        let before = repair_snapshot(supervisor, &summary.session_id);
+        let mut stale = plan.clone();
+        stale["status"] = json!("completed");
+        stale["resultAcceptance"] = json!({"acceptedAt":now_iso()});
+        let fact = crate::acceptance::build_handoff_fact(&stale, &summary.session_id).unwrap();
+        let request: crate::acceptance::HandoffCardRequest = serde_json::from_value(json!({
+            "workspaceId":f.scope,"sessionId":summary.session_id,"questionId":fact.question_id,
+            "cardId":format!("card:question:{}:{}",summary.session_id,fact.question_id),
+            "action":"resolve_conflict_in_task","operationId":"fail-ledger-op"
+        }))
+        .unwrap();
+        let receipt = f.host.act_handoff_card(&request);
+        assert_eq!(receipt["ok"], false, "{receipt}");
+        assert_eq!(before, repair_snapshot(supervisor, &summary.session_id));
+        let after = supervisor.read_plan(&summary.plan_id).unwrap();
+        assert_eq!(after["delegationOrigin"]["followUpEpoch"], 0);
+        assert!(after["handoffRepair"].is_null());
+    }
 }
 
 fn setup_ignored_target(worktree: &Path, relative_file: &str) -> PathBuf {

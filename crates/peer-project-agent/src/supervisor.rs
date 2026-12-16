@@ -1765,7 +1765,12 @@ impl SessionSupervisor {
         }
         let path = self.plan_file(plan_id);
         let raw = fs::read_to_string(&path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
-        serde_json::from_str(&raw).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))
+        let plan: Value =
+            serde_json::from_str(&raw).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))?;
+        if !plan["delegationOrigin"]["matterId"].is_null() {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        Ok(plan)
     }
 
     pub fn save_plan_json(&self, plan: &Value) -> Result<(), ProjectError> {
@@ -2088,6 +2093,9 @@ impl SessionSupervisor {
         } else {
             self.read_plan(plan_id)?
         };
+        if !value["delegationOrigin"]["matterId"].is_null() {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let cache_bytes = if lifecycle_only {
             // A legacy plan can also have large tasks or runner fields.
             serde_json::to_vec(&value).map_or(u64::MAX, |bytes| bytes.len() as u64)
@@ -3232,9 +3240,6 @@ impl SessionSupervisor {
         }
         let matter = crate::matter::MatterService::new(&self.data_home);
         let mut all_plans = self.list_workspace_plans(workspace_id);
-        for plan in &mut all_plans {
-            let _ = self.heal_orphaned_handoff_repair_locked(workspace_id, plan);
-        }
         all_plans.retain(|plan| {
             !matches!(
                 plan["delegationOrigin"]["phase"].as_str(),
@@ -5219,29 +5224,6 @@ impl SessionSupervisor {
         )
     }
 
-    /// Replay the exact acceptance already committed by the Matter ledger.
-    pub(crate) fn apply_matter_acceptance(
-        &self,
-        candidate: &Value,
-        acceptance: &Value,
-    ) -> Result<(), ProjectError> {
-        let _transition = self.transition_lock()?;
-        let plan_id = candidate["planId"]
-            .as_str()
-            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
-        let mut plan = self.read_plan(plan_id)?;
-        if plan == *candidate
-            && !plan["resultAcceptance"]["acceptedAt"].is_string()
-            && acceptance["resultRevision"].is_string()
-            && acceptance["resultRevision"] == plan["workerResultRevision"]
-        {
-            plan["resultAcceptance"] = acceptance.clone();
-            plan["delegationOrigin"]["phase"] = json!("accepted");
-            self.write_plan(&plan)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn settle_reported_revision(
         &self,
         workspace_id: &str,
@@ -5422,7 +5404,19 @@ impl SessionSupervisor {
                 plan["delegationOrigin"]["phase"] = json!("accepted");
             }
             plan["updatedAt"] = json!(at);
-            self.write_plan(&plan)?;
+            if plan["delegationOrigin"]["matterId"].is_string() {
+                let run = plan["checkpointRun"]
+                    .as_str()
+                    .ok_or_else(|| ProjectError::code("RUN_CLOSED"))?;
+                checkpoint::worker_store(&self.data_home)
+                    .write(workspace_id, |tx| {
+                        tx.accept_worker_result(run, &plan["resultAcceptance"])
+                    })
+                    .map_err(|_| ProjectError::code("RUN_CLOSED"))?;
+            } else {
+                self.write_plan(&plan)?;
+            }
+
             self.emit_event(
                 workspace_id,
                 "session_verified",
@@ -6080,10 +6074,6 @@ impl SessionSupervisor {
                         continue;
                     }
                     *plan = self.read_plan(plan_id)?;
-                }
-                if self.heal_orphaned_handoff_repair_locked(workspace_id, plan)? {
-                    recovered += 1;
-                    continue;
                 }
                 let event = &plan["delegationOrigin"]["terminalEvent"];
                 if event["kind"] == "session_ended" && event["workspaceId"] == workspace_id {

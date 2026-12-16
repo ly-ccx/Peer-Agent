@@ -10,6 +10,7 @@ const FIELDS: &[&str] = &[
     "worktreeWriteRecovery",
     "deliveryHandoff",
     "handoffOperations",
+    "handoffRepair",
     "externalClosure",
 ];
 const AUTH_FIELDS: &[&str] = &[
@@ -128,13 +129,7 @@ impl SessionSupervisor {
         if plan["worktreeResourceRevision"].as_i64().unwrap_or(0) != revision {
             return Err(conflict());
         }
-        let mut saved = json!({"generation":operation_generation(plan),"binding":sha256_json(&plan["deliveryBinding"])});
-        for key in FIELDS {
-            saved[*key] = plan[*key].clone();
-        }
-        for key in AUTH_FIELDS {
-            saved[*key] = plan["delegationOrigin"][*key].clone();
-        }
+        let saved = lifecycle_snapshot(plan);
         data["worktreeLifecycle"] = saved;
         let operation = &plan["worktreeOperation"];
         let last = plan["worktreeOperationHistory"]
@@ -297,4 +292,15 @@ fn bound_gc_and_card_recovery_never_rewrite_goal_plan() {
     assert_eq!(after["worktreeOperation"]["verifiedReceipt"], receipt);
     assert_eq!(after["handoffOperations"]["card"]["receipt"], receipt);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+pub(super) fn lifecycle_snapshot(plan: &Value) -> Value {
+    let mut saved = json!({"generation":operation_generation(plan),"binding":sha256_json(&plan["deliveryBinding"])});
+    for key in FIELDS {
+        saved[*key] = plan[*key].clone();
+    }
+    for key in AUTH_FIELDS {
+        saved[*key] = plan["delegationOrigin"][*key].clone();
+    }
+    saved
 }

@@ -31,7 +31,7 @@ const SELECTION: &[&str] = &[
     "executionGeneration",
     "requireIndependentVerifier",
 ];
-fn checkpoint(plan: &Value) -> Result<WorkerCheckpoint, ProjectError> {
+pub(super) fn checkpoint(plan: &Value) -> Result<WorkerCheckpoint, ProjectError> {
     let o = &plan["delegationOrigin"];
     let mut resume = fields(o, SELECTION);
     for k in [
@@ -120,6 +120,7 @@ fn project(row: Value) -> Value {
     let status = match phase {
         "blocked" | "awaiting_outcome" => "paused",
         "approved" | "queued" => "accepted",
+        "running" => "executing",
         "result_ready" | "accepted" => "completed",
         other => other,
     };
@@ -178,6 +179,15 @@ fn project(row: Value) -> Value {
         "successCriteria":resume["successCriteria"],"evidenceRefs":progress["evidenceRefs"],"version":row["version"],
         "tasks":[{"taskId":"task-1","title":row["title"],"status":progress["taskStatus"],"evidenceRefs":progress["evidenceRefs"]}],
         "preparationAttempt":row["attempt"],"checkpointVersion":row["version"],"checkpointRun":row["runId"]});
+    plan["workerResultRevision"] = run["resultRevision"].clone();
+    plan["workerResultAt"] = run["resultAt"].clone();
+    if run["state"] == "settled"
+        && run["acceptance"]["resultRevision"].is_string()
+        && run["acceptance"]["resultRevision"] == run["resultRevision"]
+    {
+        plan["resultAcceptance"] = run["acceptance"].clone();
+        plan["delegationOrigin"]["phase"] = json!("accepted");
+    }
     if row["verification"].is_object() {
         let mut check = row["verification"].clone();
         if let Some(receipt) = check
@@ -207,7 +217,7 @@ fn project(row: Value) -> Value {
     }
     plan
 }
-fn worker_store(home: &Path) -> MatterStore {
+pub(super) fn worker_store(home: &Path) -> MatterStore {
     MatterStore::new(home).with_registration(|home, w| {
         crate::BotProfileStore::new(home)
             .read(w)

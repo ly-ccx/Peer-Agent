@@ -28,6 +28,8 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
    '$.effort',coalesce(c.resume_json->>'$.workerRuntimeSelection.binding.effort',x.resource_json->>'effort'),
    '$.startedAt',strftime('%Y-%m-%dT%H:%M:%fZ',r.started_at/1000.0,'unixepoch'),
    '$.endedAt',strftime('%Y-%m-%dT%H:%M:%fZ',r.ended_at/1000.0,'unixepoch'),
+   '$.acceptance',json((SELECT receipt_json FROM control_operations WHERE scope=r.scope AND principal='worker-accept'
+       AND operation_id=t.result_id AND subject_id=r.run_id AND state='committed')),
    '$.resultId',t.result_id,'$.resultRevision',t.result_id,'$.resultVersion',t.version,
    '$.resultAt',strftime('%Y-%m-%dT%H:%M:%fZ',t.ended_at/1000.0,'unixepoch'),
    '$.failureCode',CASE WHEN r.state='settled' THEN (SELECT c.receipt_json->>'$[1].failure_code'

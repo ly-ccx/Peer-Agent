@@ -80,83 +80,6 @@ impl MatterService {
         .map_err(MatterError::project_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn register_handoff_repair_epoch(
-        &self,
-        scope: &str,
-        matter_id: &str,
-        session_id: &str,
-        prior_epoch: u64,
-        next_epoch: u64,
-        brief_revision: u64,
-        plan: &Value,
-        summary: &crate::WorkSessionSummary,
-    ) -> Result<()> {
-        self.store.write(scope, |tx| {
-            let mut doc = match tx.get(matter_id) {
-                Ok(doc) => doc,
-                Err(MatterStoreError::NotFound) => {
-                    return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
-                }
-                Err(error) => return Err(error.into()),
-            };
-            if require_active(&doc).is_err() {
-                return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
-            }
-            crate::orchestration::workbench::guard_matter(tx, matter_id)?;
-            let versions = current_versions(&doc);
-            let mut prior_mode = None;
-            match tx.run(matter_id, session_id, prior_epoch) {
-                Ok(mut previous) => {
-                    if previous["state"] == "unknown" {
-                        return Err(MatterError::Rejected("RUN_CLOSED"));
-                    }
-                    prior_mode = previous["executionMode"].as_str().map(str::to_owned);
-                    if previous["state"] != "settled" {
-                        previous["state"] = json!("settled");
-                        previous["endedAt"] = json!(now());
-                        tx.link_run(matter_id, session_id, prior_epoch, &previous)?;
-                    }
-                    tx.release_settled_run_lease(
-                        matter_id,
-                        session_id,
-                        prior_epoch,
-                        crate::parse_iso_ms(&now()).unwrap_or_default(),
-                    )?;
-                }
-                Err(MatterStoreError::NotFound) => {}
-                Err(error) => return Err(error.into()),
-            }
-            let mode = plan["delegationOrigin"]["matterExecutionMode"]
-                .as_str()
-                .or(prior_mode.as_deref())
-                .unwrap_or("write");
-            let mut run = execution::run_fact(plan, summary, mode, brief_revision);
-            run["state"] = json!("queued");
-            tx.link_run(matter_id, session_id, next_epoch, &run)?;
-            let other_live_active = doc["activeRunId"]
-                .as_str()
-                .filter(|active| *active != session_id)
-                .is_some_and(|active| {
-                    tx.runs(matter_id, 0, 100, true)
-                        .map(|runs| {
-                            runs.iter().any(|other| {
-                                other["sessionId"] == active
-                                    && !(other["sessionId"] == session_id
-                                        && other["followUpEpoch"] == next_epoch)
-                            })
-                        })
-                        .unwrap_or(false)
-                });
-            if !other_live_active {
-                activate_run(&mut doc, session_id)?;
-            }
-            bump(&mut doc, true);
-            tx.replace(matter_id, versions, &doc)?;
-            Ok(())
-        })
-    }
-
     pub(crate) fn execution_admitted(&self, scope: &str, plan: &Value) -> bool {
         let Some((id, _)) = super::bound_matter_ref(plan) else {
             return true;
@@ -1208,8 +1131,23 @@ mod fair_delivery_tests {
         assert_eq!(payload_2["hostStatus"], "verifying");
     }
 
+    fn seed_historical_repair(home: &Path, plan: &Value) -> std::path::PathBuf {
+        use std::io::Write;
+        let root = home.join("goal-plans");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(format!("{}.json", plan["planId"].as_str().unwrap()));
+        std::fs::write(&path, serde_json::to_vec(plan).unwrap()).unwrap();
+        let mut index = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("index.jsonl"))
+            .unwrap();
+        writeln!(index,"{}",json!({"planId":plan["planId"],"status":plan["status"],"updatedAt":plan["updatedAt"],"title":plan["title"]})).unwrap();
+        path
+    }
+
     #[tokio::test]
-    async fn heal_orphaned_handoff_repair_converges_legacy_zombies_and_clears_active_badge() {
+    async fn historical_repair_never_reenters_recovery_or_active_badges() {
         for (mode, pre_stopping) in [
             ("recover_workspace", false),
             ("recover_workspace", true),
@@ -1252,22 +1190,9 @@ mod fair_delivery_tests {
             service
                 .store
                 .write(scope, |tx| -> Result<()> {
-                    tx.link_run(
-                        &matter_id,
-                        session_id,
-                        0,
-                        &json!({
-                            "sessionId": session_id,
-                            "followUpEpoch": 0,
-                            "role": "worker",
-                            "executionMode": "write",
-                            "state": "settled",
-                            "hostStatus": "accepted",
-                            "briefRevision": 1,
-                        }),
-                    )?;
                     let mut doc = tx.get(&matter_id)?;
                     let versions = current_versions(&doc);
+                    doc["delivery"] = json!({"deliveredAt":now(),"summary":"Completed"});
                     doc["status"] = json!("delivered");
                     doc["lifecycleState"] = json!("done");
                     bump(&mut doc, true);
@@ -1326,25 +1251,13 @@ mod fair_delivery_tests {
                     "reason": "pre-fix failed stop",
                 });
             }
-            host.supervisor().save_plan_json(&zombie_plan).unwrap();
-
-            // Before healing: projected as active in current list -> sidebar badge = 1.
-            let before_lifecycle =
-                crate::session_projection::decide_lifecycle(&zombie_plan, false, false, None, None);
-            assert!(
-                before_lifecycle.follow_up.in_current_list,
-                "{mode}/{pre_stopping}: expected zombie to be in current list before healing"
+            let source = seed_historical_repair(home.path(), &zombie_plan);
+            let original = std::fs::read(&source).unwrap();
+            assert_eq!(
+                host.supervisor().read_plan(plan_id).unwrap_err().code,
+                "UPGRADE_REQUIRED"
             );
-            let before_bots = host
-                .directory()
-                .list(&host.supervisor().list_all_bot_sessions());
-            let before_bot = before_bots
-                .iter()
-                .find(|bot| bot.workspace_id == *scope)
-                .unwrap();
-            assert_eq!(before_bot.active_session_total, 1, "{mode}/{pre_stopping}");
-
-            // Trigger healing through the target recovery / reconciliation seam.
+            assert!(host.supervisor().list_sessions(scope).is_empty());
             match mode {
                 "recover_workspace" => {
                     let count = host
@@ -1352,7 +1265,7 @@ mod fair_delivery_tests {
                         .recover_workspace(scope, &tokio_util::sync::CancellationToken::new(), true)
                         .await
                         .unwrap();
-                    assert!(count >= 1, "{mode}/{pre_stopping}");
+                    assert_eq!(count, 0, "{mode}/{pre_stopping}");
                 }
                 "pump" => {
                     service.pump(host.supervisor(), scope, main).unwrap();
@@ -1367,25 +1280,7 @@ mod fair_delivery_tests {
                 _ => unreachable!(),
             }
 
-            let healed = host.supervisor().read_plan(plan_id).unwrap();
-            assert_eq!(
-                healed["status"], "cancelled",
-                "{mode}/{pre_stopping}: {healed}"
-            );
-            assert_eq!(healed["delegationOrigin"]["phase"], "cancelled");
-            assert_eq!(
-                healed["delegationOrigin"]["cancellation"]["phase"],
-                "completed"
-            );
-            assert_eq!(healed["runner"]["status"], "cancelled");
-            assert_eq!(healed["runner"]["enabled"], false);
-
-            // UI projection must show terminal cancelled and sidebar active badge = 0.
-            let after_lifecycle =
-                crate::session_projection::decide_lifecycle(&healed, false, false, None, None);
-            assert_eq!(after_lifecycle.status, "cancelled");
-            assert_eq!(after_lifecycle.action_right, "terminal");
-            assert!(!after_lifecycle.follow_up.in_current_list);
+            assert_eq!(std::fs::read(&source).unwrap(), original);
             let after_bots = host
                 .directory()
                 .list(&host.supervisor().list_all_bot_sessions());
@@ -1403,8 +1298,6 @@ mod fair_delivery_tests {
                 .unwrap();
             assert_eq!(doc_after, doc_before);
 
-            // Idempotency: running the seam a second time must not rewrite the healed plan.
-            let healed_updated_at = healed["updatedAt"].clone();
             match mode {
                 "recover_workspace" => {
                     let count = host
@@ -1422,15 +1315,12 @@ mod fair_delivery_tests {
                 }
                 _ => unreachable!(),
             }
-            assert_eq!(
-                host.supervisor().read_plan(plan_id).unwrap()["updatedAt"],
-                healed_updated_at
-            );
+            assert_eq!(std::fs::read(source).unwrap(), original);
         }
     }
 
     #[test]
-    fn heal_orphaned_handoff_repair_skips_fenced_and_registered_repairs() {
+    fn historical_repair_does_not_replace_registered_runs_or_clear_fences() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(2)).unwrap();
@@ -1471,7 +1361,7 @@ mod fair_delivery_tests {
                 "executionGeneration": "gen-reg", "workerTurnsUsed": 0,
             },
         });
-        host.supervisor().save_plan_json(&registered_plan).unwrap();
+        let registered_source = seed_historical_repair(home.path(), &registered_plan);
 
         // 2) Unregistered repair epoch WITH an unreconciled SQLite worker fence -> must NOT be healed.
         let fenced_plan = json!({
@@ -1488,17 +1378,12 @@ mod fair_delivery_tests {
                 "executionGeneration": "gen-fenced", "workerTurnsUsed": 0,
             },
         });
-        host.supervisor().save_plan_json(&fenced_plan).unwrap();
+        let fenced_source = seed_historical_repair(home.path(), &fenced_plan);
 
         service
             .store
             .write(scope, |tx| -> Result<()> {
-                tx.link_run(
-                    &matter_id,
-                    "sess-reg",
-                    1,
-                    &json!({"sessionId":"sess-reg","followUpEpoch":1,"role":"worker","state":"queued","executionMode":"write"}),
-                )?;
+                tx.link_run(&matter_id,"sess-reg",1,&json!({"runId":"registered-epoch","sessionId":"sess-reg","followUpEpoch":1,"role":"worker","state":"queued","executionMode":"write","executionContract":{"deliveryContract":"code_patch"}}))?;
                 tx.transition_worker(
                     &peer_store::matter::worktree_fences::WorkerKey {
                         session_id: "sess-fenced".into(),
@@ -1517,13 +1402,25 @@ mod fair_delivery_tests {
 
         service.pump(host.supervisor(), scope, main).unwrap();
         assert_eq!(
-            host.supervisor().read_plan("plan-registered").unwrap()["status"],
-            "executing"
+            std::fs::read(registered_source).unwrap(),
+            serde_json::to_vec(&registered_plan).unwrap()
         );
         assert_eq!(
-            host.supervisor().read_plan("plan-fenced").unwrap()["status"],
-            "executing"
+            std::fs::read(fenced_source).unwrap(),
+            serde_json::to_vec(&fenced_plan).unwrap()
         );
+        service
+            .store
+            .read(scope, |r| -> Result<()> {
+                let r = r.unwrap();
+                assert_eq!(
+                    r.run(&matter_id, "sess-reg", 1)?["runId"],
+                    "registered-epoch"
+                );
+                assert!(r.has_unreconciled_fence("sess-fenced")?);
+                Ok(())
+            })
+            .unwrap();
     }
 }
 
