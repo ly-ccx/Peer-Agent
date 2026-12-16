@@ -1,23 +1,5 @@
 use super::*;
-use peer_store::ConversationStore;
-
 impl MatterService {
-    pub(super) fn verified_origin(&self, scope: &str, chat: &str, source: &str) -> Option<String> {
-        let conversations = ConversationStore::new(&self.home);
-        let meta = conversations.read_metadata(chat).ok()?.metadata?;
-        if meta["role"] != "project_agent" || meta["workspaceId"] != scope {
-            return None;
-        }
-        conversations
-            .read_committed_message(chat, source)
-            .ok()?
-            .history
-            .messages
-            .iter()
-            .any(|row| row["id"] == source && row["role"] == "user" && row["kind"] == "user_input")
-            .then(|| chat.to_owned())
-    }
-
     pub(super) fn archived_message(&self, scope: &str, id: &str, message: &str) -> Option<Value> {
         use peer_store::matter::v10::legacy_archive::{ArchiveScope, LegacyArchiveReader};
         let bot_id = crate::BotProfileStore::new(&self.home)

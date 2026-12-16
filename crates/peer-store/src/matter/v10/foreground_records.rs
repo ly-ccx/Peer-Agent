@@ -30,7 +30,7 @@ impl ForegroundExecution<'_> {
           AND (json_type(o.payload_json,'$.matterId') IS NULL OR EXISTS(
             SELECT 1 FROM matters m WHERE m.scope=l.workspace_id AND m.owner_bot_id=l.bot_id
             AND m.logical_conversation_id=l.logical_conversation_id AND m.matter_id=o.payload_json->>'matterId'
-            AND m.brief_revision=o.payload_json->>'briefRevision' AND i.input_ref=a.input_ref
+            AND m.brief_revision=o.payload_json->>'briefRevision' AND coalesce(json_array_length(m.brief_json,'$.deliveryHistory'),0)=o.payload_json->>'reopenEpoch' AND i.input_ref=a.input_ref
             AND o.purpose='input' AND i.binding_json->>'$.binding.kind'='peer'))
           AND (a.timeline_message_id IS NOT NULL)=?")?
           .exists(params![f.workspace,self.bot,self.logical,self.generation,self.attempt,self.turn,expected,f.owner,self.lease_generation,f.now,sealed])?{

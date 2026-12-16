@@ -15,6 +15,7 @@ mod children;
 mod foreground_state;
 mod slices;
 pub use foreground_state::ForegroundSession;
+mod direct_evidence;
 mod external_exit;
 mod foreground_records;
 pub use external_exit::ExternalExit;

@@ -1063,7 +1063,20 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
         )
         .await;
     let scope = bot["profile"]["workspaceId"].as_str().unwrap();
-    let main = bot["profile"]["agentConversationId"].as_str().unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let logical = |scope: &str| {
+        db.query_row(
+            "SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?",
+            [scope],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let main = logical(scope);
     client
         .call(
             "project.bot.hostConfigure",
@@ -1096,17 +1109,11 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
         )
         .await;
     let foreign_scope = foreign_bot["profile"]["workspaceId"].as_str().unwrap();
-    let sources = peer_store::ConversationStore::new(home.path());
-    for (id, source_scope, conversation) in [
-        ("rejected-main-proof", scope, main),
-        (
-            "rejected-foreign-proof",
-            foreign_scope,
-            foreign_bot["profile"]["agentConversationId"]
-                .as_str()
-                .unwrap(),
-        ),
+    for (id, source_scope) in [
+        ("rejected-main-proof", scope),
+        ("rejected-foreign-proof", foreign_scope),
     ] {
+        let conversation = logical(source_scope);
         assert_eq!(client.call("project.bot.submitInput", json!({
             "workspaceId":source_scope,"inputId":id,"text":format!("Read proof.txt once in this chat. Test identity: {id}.")
         })).await["ok"], true);
@@ -1118,36 +1125,11 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
         .await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let reference = loop {
-            let read = sources.fold_committed(
-                conversation,
-                || None,
-                |value, row, _| {
-                    if row["kind"] != "direct_tool_step" {
-                        return Ok(());
-                    }
-                    for segment in row["segments"].as_array().into_iter().flatten() {
-                        let result = &segment["result"];
-                        if result["capabilityId"] == "local.file.read"
-                            && result["status"] == "success"
-                            && result["output"]["path"] == "proof.txt"
-                        {
-                            *value = peer_protocol::collect_tool_result_evidence_refs(
-                                segment["toolCallId"].as_str(),
-                                result,
-                            )
-                            .unwrap()
-                            .into_iter()
-                            .find(|reference| reference.starts_with("tool-result://"));
-                        }
-                    }
-                    Ok(())
-                },
-            );
+            let read=db.query_row("SELECT seg.value->>'toolCallId' FROM foreground_execution_records r, json_each(r.record_json,'$.segments') seg WHERE r.logical_conversation_id=? AND r.record_json->>'kind'='direct_tool_step' AND seg.value->>'$.result.capabilityId'='local.file.read' AND seg.value->>'$.result.status'='success' AND seg.value->>'$.result.output.path'='proof.txt'",[&conversation],|r|r.get::<_,String>(0));
             match read {
-                Ok((Some(reference), _)) => break reference,
-                // A lock-free read can cross a daemon append before its index commit.
-                Ok((None, _)) | Err(peer_store::StoreError::CommitUncertain) => {}
-                Err(error) => panic!("main tool Evidence read failed for {id}: {error}"),
+                Ok(call) => break format!("tool-result://{call}"),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => panic!("evidence: {e}"),
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -1167,6 +1149,12 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
     assert_eq!(client.call("project.bot.submitInput", json!({
         "workspaceId":scope,"inputId":"direct-dossier","text":"Please record the direct proof in a Matter."
     })).await["ok"], true);
+    let created = wait_for_matter(&mut client, scope, "#1", |r| {
+        r["matter"]["matterId"].is_string()
+    })
+    .await;
+    let target = &created["matter"]["matterId"];
+    assert_eq!(client.call("project.bot.submitInput",json!({"workspaceId":scope,"matterId":target,"inputId":"direct-check","text":"Read proof.txt, review the evidence and deliver."})).await["ok"],true);
     let result = wait_for_matter(&mut client, scope, "#1", |result| {
         result["matter"]["status"] == "delivered"
     })
@@ -1174,7 +1162,7 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
     assert_eq!(result["matter"]["originChatId"], main);
     assert_eq!(
         result["matter"]["originMessageId"],
-        input_message_id("direct-dossier").unwrap()
+        db.query_row("SELECT input_ref FROM turn_attempts WHERE logical_conversation_id=? AND input_id='direct-dossier'",[&main],|r|r.get::<_,String>(0)).unwrap()
     );
     assert_eq!(result["matter"]["doneMeans"][0]["status"], "met");
     assert_eq!(result["runs"], json!([]));
@@ -1192,17 +1180,25 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
             .any(|request| tool_output(request, "direct-forge").is_some())
     );
     let id = result["matter"]["matterId"].as_str().unwrap().to_owned();
-    let store = peer_store::ConversationStore::new(home.path());
+    assert_eq!(
+        result["matter"]["delivery"]["review"]["candidateVersion"]["kind"],
+        "direct"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM memory_delivery_candidates WHERE matter_id=?",
+            [&id],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
     let cards = || {
-        store
-            .fold_committed(main, Vec::new, |cards, row, _| {
-                if row["card"] == "matter_delivery" && row["matterId"] == id {
-                    cards.push(row);
-                }
-                Ok(())
-            })
+        let mut stmt=db.prepare("SELECT payload_json FROM timeline_outbox WHERE target_logical_conversation_id=? AND entity_kind='delivery' AND purpose='card' AND payload_json->>'matterId'=? AND state='acked' AND EXISTS (SELECT 1 FROM message_index i WHERE i.message_id=timeline_outbox.deterministic_message_id AND i.payload_digest=timeline_outbox.payload_digest)").unwrap();
+        stmt.query_map([&main, &id], |row| row.get::<_, String>(0))
             .unwrap()
-            .0
+            .map(|r| serde_json::from_str::<Value>(&r.unwrap()).unwrap())
+            .collect::<Vec<_>>()
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while cards().is_empty() {
@@ -1226,6 +1222,19 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
                 row["activityId"] == card["activityId"] && row["kind"] == "matter_delivered"
             })
     );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (state,phase):(String,String)=db.query_row("SELECT a.state,s.phase FROM turn_attempts a JOIN foreground_execution_state s USING(attempt_id) WHERE a.input_id='direct-check' AND a.logical_conversation_id=?",[&main],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        if state == "answered" {
+            assert_eq!(phase, "closed");
+            break;
+        }
+        assert!(
+            state == "running" && tokio::time::Instant::now() < deadline,
+            "{state} {phase}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     client.shutdown(handle).await;
 
     let (mut restarted, handle) =
@@ -1246,6 +1255,36 @@ async fn adr147_direct_matter_uses_its_own_indexed_evidence_and_rejects_a_forger
     );
     assert_eq!(cards().len(), 1);
     restarted.shutdown(handle).await;
+    // Against this isolated, stopped fixture, verify a stale snapshot cannot
+    // authorize even the real tool triplet that just passed review.
+    let refs = vec![
+        result["matter"]["delivery"]["evidenceRefs"][0]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    ];
+    let store = peer_store::matter::MatterStore::new(home.path());
+    let available = || {
+        store
+            .read(scope, |r| r.unwrap().task_tool_steps(&id, &refs))
+            .is_ok_and(|v| v.len() == 1)
+    };
+    assert!(available());
+    let fixture =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    fixture
+        .execute(
+            "UPDATE matters SET brief_revision=brief_revision+1 WHERE matter_id=?",
+            [&id],
+        )
+        .unwrap();
+    assert!(!available());
+    fixture.execute("UPDATE matters SET brief_revision=brief_revision-1,brief_json=json_set(brief_json,'$.deliveryHistory',json('[{}]')) WHERE matter_id=?",[&id]).unwrap();
+    assert!(!available());
+    fixture.execute("UPDATE matters SET brief_json=json_set(brief_json,'$.deliveryHistory',json('[]')) WHERE matter_id=?",[&id]).unwrap();
+    assert!(available());
+    fixture.execute("INSERT INTO foreground_boundaries SELECT ?1,coalesce(max(generation),0)+1,'rotate-test',1,'reset',NULL,'reset-test','test',1 FROM foreground_boundaries WHERE logical_conversation_id=?1",[&main]).unwrap();
+    assert!(!available());
     stop.cancel();
 }
 

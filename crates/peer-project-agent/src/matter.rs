@@ -786,7 +786,9 @@ impl MatterService {
                 return spec_files::duplicate_spec(tx, &existing, body);
             }
             let (mut doc, activity) = op.create(tx, &brief, origin)?;
-            if let (Some(chat), Actor::MainBot(source)) = (origin_chat, op.actor) {
+            if let (Some(chat), Actor::MainBot(source)) = (origin_chat, op.actor)
+                && tx.logical_input_origin(source)?.as_ref() == Some(&chat)
+            {
                 doc["originChatId"] = json!(chat);
                 doc["originMessageId"] = json!(source);
                 tx.replace(matter_id(&doc)?, current_versions(&doc), &doc)?;
@@ -1036,6 +1038,12 @@ impl MatterService {
                             }
                             let request = input.delivery.as_ref().ok_or_else(invalid)?;
                             let delivery = if request.review_id.is_some() {
+                                if doc["review"]["candidateVersion"]["kind"] == "direct" {
+                                    let Actor::MainBot(source) = op.actor else {
+                                        return Err(invalid());
+                                    };
+                                    tx.require_direct_command(id, source)?;
+                                }
                                 self.review_delivery(supervisor, tx, &mut doc, request)?
                             } else {
                                 execution::waived_delivery(tx, &doc, request)?

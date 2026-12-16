@@ -117,11 +117,11 @@ impl MatterKernelV10 {
             if let Some(task) = task {
                 // Resolve the current brief under the writer lock. Retries return the
                 // original receipt before consulting any later version of the task.
-                let (revision, brief, status): (i64, i64, String) = db.query_row(
-                    "SELECT revision,brief_revision,status FROM matters WHERE scope=? AND owner_bot_id=?
+                let (revision, brief, status, reopen): (i64, i64, String,i64) = db.query_row(
+                    "SELECT revision,brief_revision,status,coalesce(json_array_length(brief_json,'$.deliveryHistory'),0) FROM matters WHERE scope=? AND owner_bot_id=?
                      AND logical_conversation_id=? AND matter_id=?",
                     params![op.fence.workspace,task.bot,l,task.matter],
-                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+                    |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
                 if task.expected_version.is_some_and(|expected| expected!=revision)
                     || !matches!(status.as_str(),"pending"|"waiting"|"in_progress") {
                     return Err(Error::Conflict);
@@ -129,6 +129,7 @@ impl MatterKernelV10 {
                 body["matterId"] = json!(task.matter);
                 body["surface"]=json!(task.surface);
                 body["matterVersion"] = json!(revision);
+                body["reopenEpoch"]=json!(reopen);
                 body["briefRevision"] = json!(brief);
             }
             let attempt = id();
@@ -437,7 +438,7 @@ impl MatterKernelV10 {
              AND (json_type(t.payload_json,'$.matterId') IS NULL OR EXISTS(
                SELECT 1 FROM matters m WHERE m.scope=c.workspace_id AND m.owner_bot_id=c.bot_id
                AND m.logical_conversation_id=c.logical_conversation_id AND m.matter_id=t.payload_json->>'matterId'
-               AND m.brief_revision=t.payload_json->>'briefRevision' AND m.status IN ('pending','waiting','in_progress')))",
+               AND m.brief_revision=t.payload_json->>'briefRevision' AND coalesce(json_array_length(m.brief_json,'$.deliveryHistory'),0)=t.payload_json->>'reopenEpoch' AND m.status IN ('pending','waiting','in_progress')))",
           params![f.workspace,bot,l,a.attempt_id,a.version,f.owner,a.lease_generation,f.now,a.input_id,a.input_ref],
           |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?))).optional()?;
         let Some((binding, generation, payload, digest, fp, current)) = row else {

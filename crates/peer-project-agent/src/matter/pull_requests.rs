@@ -2,7 +2,7 @@
 use super::*;
 use crate::SessionSupervisor;
 use peer_protocol::project_matter::MatterPullRequestLink;
-use peer_store::{ConversationStore, ToolArtifactRef, ToolArtifactStore, ToolProvenance};
+use peer_store::{ToolArtifactRef, ToolArtifactStore};
 
 fn unavailable() -> MatterError {
     MatterError::Rejected("PULL_REQUEST_SOURCE_UNAVAILABLE")
@@ -32,12 +32,12 @@ impl MatterService {
             if candidate.version["git"]["clean"] != true {
                 return Err(unavailable());
             }
-            let indexed = self.direct_rows(&doc, std::slice::from_ref(&link.evidence_ref))?
+            let indexed = self.bound_observations(tx,id, std::slice::from_ref(&link.evidence_ref))?
                 .into_iter().next().ok_or_else(unavailable)?;
-            let output = self.pull_request_output(id, &indexed).ok_or_else(unavailable)?;
+            let output = self.pull_request_output(&indexed).ok_or_else(unavailable)?;
             let head = candidate.version["git"]["commit"].as_str().ok_or_else(unavailable)?;
             let base = candidate.version["git"]["baseSha"].as_str().ok_or_else(unavailable)?;
-            let mut source = verified_source(&self.home, id, &output, head, base).ok_or_else(unavailable)?;
+            let mut source = verified_source(&self.home, indexed.row["conversationId"].as_str().ok_or_else(unavailable)?, &output, head, base).ok_or_else(unavailable)?;
             let repo = source["repository"].as_str().ok_or_else(unavailable)?;
             if !crate::worktree::matter_github_repository(binding, repo) {
                 return Err(unavailable());
@@ -66,7 +66,12 @@ impl MatterService {
         })
     }
 
-    pub(super) fn pull_request_deliverables(&self, doc: &Value, runs: &[Value]) -> Vec<Value> {
+    pub(super) fn pull_request_deliverables(
+        &self,
+        tx: &MatterRead<'_>,
+        doc: &Value,
+        runs: &[Value],
+    ) -> Vec<Value> {
         doc["pullRequestLinks"]
             .as_array()
             .into_iter()
@@ -81,25 +86,30 @@ impl MatterService {
                             && run["followUpEpoch"] == reference["followUpEpoch"]
                     })
                     .map(|run| &run["deliveryBinding"]);
-                self.revalidate_pull_request(record, binding)
+                self.revalidate_pull_request(tx, record, binding)
             })
             .collect()
     }
 
-    pub(super) fn revalidate_pull_request(&self, record: &Value, binding: Option<&Value>) -> Value {
+    pub(super) fn revalidate_pull_request(
+        &self,
+        tx: &MatterRead<'_>,
+        record: &Value,
+        binding: Option<&Value>,
+    ) -> Value {
         let source = &record["sourceRef"];
         let check = || {
             let id = record["runRef"]["matterId"].as_str()?;
             let reference = source["evidenceRef"].as_str()?;
-            let row = ToolProvenance::new(&self.home)
-                .list_for_conversation(id, None)
+            let row = self
+                .bound_observations(tx, id, &[reference.to_owned()])
                 .ok()?
                 .into_iter()
-                .find(|row| row["evidenceRef"] == reference)?;
-            let output = self.pull_request_output(id, &row)?;
+                .next()?;
+            let output = self.pull_request_output(&row)?;
             let mut current = verified_source(
                 &self.home,
-                id,
+                row.row["conversationId"].as_str()?,
                 &output,
                 source["headSha"].as_str()?,
                 source["baseSha"].as_str()?,
@@ -121,41 +131,9 @@ impl MatterService {
         record
     }
 
-    fn pull_request_output(&self, id: &str, row: &Value) -> Option<Value> {
-        if row["conversationId"] != id
-            || row["capabilityId"] != "local.web.fetch"
-            || !row["planId"].is_null()
-        {
-            return None;
-        }
-        let call = row["toolCallId"].as_str()?;
-        let stream = row["streamId"].as_str()?;
-        let store = ConversationStore::new(&self.home);
-        let (output, _) = store
-            .fold_committed(
-                id,
-                || None,
-                |output, message, _| {
-                    if message["kind"] != "direct_tool_step"
-                        || message["turnId"] != stream
-                        || message["streamId"] != stream
-                        || review::positive_result_ref(row, &message).is_none()
-                    {
-                        return Ok(());
-                    }
-                    if let Some(segment) = message["segments"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .find(|segment| segment["toolCallId"] == call)
-                    {
-                        *output = Some(segment["result"]["output"].clone());
-                    }
-                    Ok(())
-                },
-            )
-            .ok()?;
-        output
+    fn pull_request_output(&self, proof: &review::direct::Observation) -> Option<Value> {
+        (proof.row["capabilityId"] == "local.web.fetch" && proof.row["planId"].is_null())
+            .then(|| proof.output.clone())
     }
 }
 

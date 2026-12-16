@@ -4658,6 +4658,14 @@ impl ProjectAgentRunner {
                 capabilities.push("local.interaction.request_user_input".into());
             }
             if thread.is_some() {
+                // The bound review command is filtered again at dispatch. Creation,
+                // arbitrary patches and unscoped dossier tools remain unavailable.
+                let review = "local.matter.update_matter";
+                if registered_project_tools.iter().any(|id| id == review)
+                    && !capabilities.iter().any(|id| id == review)
+                {
+                    capabilities.push(review.into());
+                }
                 capabilities.retain(|id| crate::matter::tools::bound_capability(id));
             }
             capabilities

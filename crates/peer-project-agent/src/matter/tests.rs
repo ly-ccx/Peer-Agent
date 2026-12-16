@@ -277,6 +277,12 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
     let mut plan = supervisor.find_plan_by_session(scope, session).unwrap();
     let doc = || service.store.read(scope, |r| r.unwrap().get(id)).unwrap();
     let version = || current_versions(&doc());
+    assert!(matches!(
+        service
+            .store
+            .read(scope, |tx| tx.unwrap().require_never_dispatched(id)),
+        Err(MatterStoreError::OperationConflict)
+    ));
     let legacy = || {
         parse(json!({"status":"delivered","delivery":{"summary":"Compatibility verified","sessionId":session,"followUpEpoch":0}})).unwrap()
     };
@@ -582,6 +588,12 @@ fn legacy_session_is_claimed_explicitly_and_retains_one_owner() {
             .code,
         "HISTORICAL_SESSION_READ_ONLY"
     );
+    assert!(matches!(
+        service
+            .store
+            .read(scope, |tx| tx.unwrap().require_never_dispatched(id)),
+        Err(MatterStoreError::OperationConflict)
+    ));
     let old_request=parse(json!({"status":"delivered","delivery":{"sessionId":"historic-run","followUpEpoch":2,"summary":"Attempt historical delivery"}})).unwrap();
     assert!(matches!(
         service.update_user(

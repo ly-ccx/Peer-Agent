@@ -397,9 +397,10 @@ impl MatterService {
         tx.cancel_blocked_preparations(id)?;
         let activity = op.record(tx, doc, "delivered", summary, delivery.clone())?;
         tx.publish_card(id, &activity.activity_id, "delivery", &delivery)?;
-        if delivery["evidenceRefs"]
-            .as_array()
-            .is_some_and(|refs| !refs.is_empty())
+        if delivery["review"]["candidateVersion"]["kind"] != "direct"
+            && delivery["evidenceRefs"]
+                .as_array()
+                .is_some_and(|refs| !refs.is_empty())
         {
             tx.queue_memory_delivery(id, &activity.activity_id, &delivery)?;
         }

@@ -578,7 +578,7 @@ impl MatterService {
                 &candidate_document(&doc),
                 latest.as_ref().unwrap_or(&Value::Null),
             )?;
-            self.project_document(&mut doc, &runs, &open_events)?;
+            self.project_document(read, &mut doc, &runs, &open_events)?;
             attach_collaboration(Some(read), &id, &doc.clone(), &mut doc)?;
             let active_run = if let Some(active_id) = doc["activeRunId"].as_str() {
                 let active = if matches!(doc["status"].as_str(), Some("cancelled" | "delivered")) {
@@ -759,24 +759,26 @@ impl MatterService {
 
     fn project_document(
         &self,
+        read: &MatterRead<'_>,
         doc: &mut Value,
         runs: &[Value],
         open_events: &[Value],
     ) -> Result<()> {
         let scope = doc["workspaceId"].as_str().ok_or_else(invalid)?;
         let id = matter_id(doc)?;
-        let parent = crate::BotProfileStore::new(&self.home)
-            .read(scope)
-            .and_then(|profile| profile.agent_conversation_id);
-        let chat = doc["originChatId"].as_str().or(parent.as_deref());
         let source = doc["originMessageId"].as_str().or_else(|| {
             (doc["origin"]["kind"] == "message")
                 .then(|| doc["origin"]["ref"].as_str())
                 .flatten()
         });
-        let origin = chat.zip(source).filter(|(chat, source)| {
-            parent.as_deref() == Some(*chat) && self.verified_origin(scope, chat, source).is_some()
-        });
+        let parent = source
+            .map(|id| read.logical_input_origin(id))
+            .transpose()?
+            .flatten();
+        let chat = doc["originChatId"].as_str().or(parent.as_deref());
+        let origin = chat
+            .zip(source)
+            .filter(|(chat, _)| parent.as_deref() == Some(*chat));
         let origin_projection = if doc["originKind"] == "group_chat" {
             match doc["originGroupChatId"].as_str().zip(source) {
                 Some((group, message))
@@ -811,8 +813,8 @@ impl MatterService {
             "cancel":active,"reopen":doc["status"] == "delivered",
         });
         let catalog = if activity::protected_history(doc) {
-            let mut resources = self.project_deliverables(scope, id, last, runs);
-            resources.extend(self.pull_request_deliverables(doc, runs));
+            let mut resources = self.project_deliverables(read, scope, id, last, runs);
+            resources.extend(self.pull_request_deliverables(read, doc, runs));
             resources
         } else {
             Vec::new()

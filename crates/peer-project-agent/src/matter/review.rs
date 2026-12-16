@@ -1,6 +1,7 @@
 //! Reviews bind the main Bot's semantic judgment to host-owned candidate facts.
 
 use super::*;
+pub(super) mod direct;
 use crate::{SessionSupervisor, acceptance};
 use peer_protocol::project_matter::{
     MatterCriterionReview, MatterNonRunCandidate, MatterResultVersion, MatterReviewCandidate,
@@ -163,6 +164,10 @@ impl MatterService {
             if tx.has_dispatch_intent(id)? {
                 return Err(MatterError::Rejected("SETTLEMENT_PENDING"));
             }
+            if matches!(request.candidate,MatterReviewCandidate::Other(MatterNonRunCandidate::Direct{..})) {
+                let Actor::MainBot(source)=op.actor else{return Err(unknown_evidence())};
+                tx.require_direct_command(id,source).map_err(|_|unknown_evidence())?;
+            }
             let facts = self.candidate_facts(supervisor, tx, &doc, &request.candidate, None)?;
             let previous = &doc["review"];
             let mut checks: BTreeMap<String, MatterCriterionReview> = if previous["candidateVersion"] == facts.version
@@ -186,8 +191,10 @@ impl MatterService {
                 checks.insert(check.criterion_id.clone(), check.clone());
             }
             let ordered: Vec<_> = criteria.iter().filter_map(|item| checks.remove(item["id"].as_str()?)).collect();
+            let nonce=uuid::Uuid::new_v4().to_string();
+            let review_id=if facts.version["kind"]=="direct"{format!("direct-{}",crate::sha256_json(&json!([nonce,facts.version])))}else{nonce};
             let review = json!({
-                "reviewId":uuid::Uuid::new_v4().to_string(),"candidate":request.candidate,
+                "reviewId":review_id,"candidate":request.candidate,
                 "candidateVersion":facts.version,"criteria":ordered,"briefRevision":doc["briefRevision"],
                 "reopenedAt":doc["reopenedAt"],"reviewedAt":now(),"reviewedBy":op.actor.name(),
             });
@@ -300,13 +307,7 @@ impl MatterService {
                 {
                     return Err(unknown_evidence());
                 }
-                let rows = self.direct_rows(doc, evidence_refs)?;
-                Ok(CandidateFacts {
-                    version: json!(candidate),
-                    plan: None,
-                    run: Value::Null,
-                    rows,
-                })
+                self.direct_candidate(tx, doc, evidence_refs)
             }
             MatterReviewCandidate::Other(MatterNonRunCandidate::Waivers) => Ok(CandidateFacts {
                 version: json!(candidate),
@@ -484,93 +485,6 @@ impl MatterService {
                 .as_str()
                 .is_some_and(|reference| refs.iter().any(|wanted| wanted == reference))
         });
-        Ok(rows)
-    }
-
-    pub(super) fn direct_rows(&self, doc: &Value, refs: &[String]) -> Result<Vec<Value>> {
-        let id = matter_id(doc)?;
-        let store = ConversationStore::new(&self.home);
-        let meta = store
-            .read_metadata(id)
-            .map_err(|_| unknown_evidence())?
-            .metadata
-            .ok_or_else(unknown_evidence)?;
-        if meta["role"] != "matter_thread" || meta["workspaceId"] != doc["workspaceId"] {
-            return Err(unknown_evidence());
-        }
-        let active = store
-            .read_conversation_execution(id)
-            .map_err(|_| unknown_evidence())?;
-        let mut rows = ToolProvenance::new(&self.home)
-            .list_for_conversation(id, None)
-            .map_err(|_| unknown_evidence())?;
-        rows.retain(|row| {
-            row["evidenceRef"]
-                .as_str()
-                .is_some_and(|reference| refs.iter().any(|wanted| wanted == reference))
-        });
-        rows.retain_mut(|row| {
-            let scope =
-                json!({"workspaceId":doc["workspaceId"],"matterId":id,"turnId":row["streamId"]});
-            self.project_browser_row(row, &scope)
-        });
-        if rows.len() != refs.len()
-            || rows.iter().any(|row| {
-                row["conversationId"] != id
-                    || !row["planId"].is_null()
-                    || !row["streamId"].is_string()
-                    || !row["toolCallId"].is_string()
-                    || !row["capabilityId"].as_str().is_some_and(|capability| {
-                        crate::verifier::WORKER_CAPABILITY_CEILING.contains(&capability)
-                            || capability.starts_with("local.mcp.")
-                            || capability.starts_with("local.skill.")
-                    })
-            })
-        {
-            return Err(unknown_evidence());
-        }
-        let (found, _) = store
-            .fold_committed(
-                id,
-                || (HashSet::new(), HashSet::new()),
-                |(turns, found), message, _| {
-                    if message["kind"] != "direct_tool_step" || message["role"] != "assistant" {
-                        return Ok(());
-                    }
-                    let Some(turn) = message["turnId"].as_str() else {
-                        return Ok(());
-                    };
-                    if message["directIntakeDigest"].is_string()
-                        && message["matterBriefRevision"] == doc["briefRevision"]
-                        && message["matterReopenedAt"] == doc["reopenedAt"]
-                    {
-                        turns.insert(turn.to_owned());
-                    }
-                    if !turns.contains(turn) || message["streamId"] != turn {
-                        return Ok(());
-                    }
-                    for row in rows.iter().filter(|row| row["streamId"] == turn) {
-                        let call = row["toolCallId"].as_str().unwrap_or_default();
-                        if active.as_ref().is_some_and(|execution| {
-                            execution.identity.stream_id == turn
-                                && execution
-                                    .pending_tools
-                                    .iter()
-                                    .any(|pending| pending.tool_call_id == call)
-                        }) {
-                            continue;
-                        }
-                        if let Some(reference) = positive_result_ref(row, &message) {
-                            found.insert(reference.to_owned());
-                        }
-                    }
-                    Ok(())
-                },
-            )
-            .map_err(|_| unknown_evidence())?;
-        if found.1.len() != refs.len() {
-            return Err(unknown_evidence());
-        }
         Ok(rows)
     }
 
@@ -786,12 +700,17 @@ impl MatterService {
         ));
         let scope = doc["workspaceId"].as_str().ok_or_else(invalid)?;
         let mut deliverables = self.project_deliverables(
+            tx,
             scope,
             matter_id(doc)?,
             &snapshot,
             std::slice::from_ref(&facts.run),
         );
-        deliverables.extend(self.pull_request_deliverables(doc, std::slice::from_ref(&facts.run)));
+        deliverables.extend(self.pull_request_deliverables(
+            tx,
+            doc,
+            std::slice::from_ref(&facts.run),
+        ));
         snapshot["deliverables"] = json!(deliverables);
         Ok(snapshot)
     }

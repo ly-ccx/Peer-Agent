@@ -20,6 +20,7 @@ pub(crate) fn bound_capability(id: &str) -> bool {
             | "local.web.fetch"
             | "local.web.search"
             | "local.delegation.post_reply"
+            | "local.matter.update_matter"
             | "local.matter.matter_read"
             | "local.matter.matter_post"
             | "local.matter.matter_submit"
@@ -40,6 +41,18 @@ pub(crate) fn bound_arguments(id: &str, capability: &str, args: &Value) -> bool 
             }),
             Value::Array(a) => a.iter().all(|x| matches_target(id, x)),
             _ => true,
+        }
+    }
+    if capability == "local.matter.update_matter" {
+        let Some(patch) = args["patch"].as_object() else {
+            return false;
+        };
+        if !(patch.len() == 1 && (patch.contains_key("review") || patch.contains_key("linkPr"))
+            || patch.len() == 2
+                && args["patch"]["status"] == "delivered"
+                && args["patch"]["delivery"]["reviewId"].is_string())
+        {
+            return false;
         }
     }
     bound_capability(capability)
@@ -371,7 +384,7 @@ impl MatterService {
                 .origin_chat_id
                 .as_deref()
                 .filter(|chat| *chat == state.conversation_id)
-                .and_then(|chat| self.verified_origin(workspace.as_str(), chat, source));
+                .map(str::to_owned);
             let group_origin = authorization.group_origin.as_ref();
             if let Some(group) = group_origin
                 && !crate::group_chat::GroupChatOrchestrator::new(&self.home).admits_matter_source(
@@ -547,6 +560,24 @@ impl MatterService {
 
 #[test]
 fn single_matter_authority_denies_unscoped_legacy_and_cross_target_calls() {
+    let update = "local.matter.update_matter";
+    assert!(bound_arguments(
+        "m",
+        update,
+        &json!({"matterId":"m","patch":{"review":{"candidate":{"kind":"direct"}}}})
+    ));
+    for patch in [
+        json!({"status":"delivered"}),
+        json!({"brief":{"goal":"replace"}}),
+        json!({"review":{"matterId":"foreign"}}),
+        json!({"delivery":{"reviewId":"x"},"status":"delivered","decision":{}}),
+    ] {
+        assert!(!bound_arguments(
+            "m",
+            update,
+            &json!({"matterId":"m","patch":patch})
+        ));
+    }
     for capability in [
         "local.matter.create_matter",
         "local.matter.matter_create",
