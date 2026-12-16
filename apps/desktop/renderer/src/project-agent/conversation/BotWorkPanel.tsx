@@ -1,10 +1,9 @@
-import { ActiveMatterContext, MainMatterContext } from '../matter/MainChatReview';
-import { summarizeMatters } from '../state/needsYouSummary';
+import { useProjection } from '../state/useBotProjection';
+import { Receipt } from './ProjectionSurfaces';
 import { QuietContext } from './QuietEventRow';
 import { QuietInspectorView, useQuietInspector } from './QuietInspectorView';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { MatterDetail } from '@peer-agent/protocol';
 import { MatterWorkList, WorkHistory } from '../matter/MatterWorkList';
 import { matterQuickCancelRequest } from '../matter/collaboration';
 import { matterGroups, useMatterList } from '../matter/matterState';
@@ -36,7 +35,7 @@ interface BoardActions {
 }
 
 /** A stable conversation container; panel visibility never remounts the thread or Composer. */
-export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false, suppressed = false, covered = false, viewing = true, workIndex, messages, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
+export function BotWorkPanel({ quietWaits, workspaceId, global = false, suppressed = false, covered = false, viewing = true, workIndex, messages, headerTarget, i18n, selectedMatterId, selectedSessionId, conversationRequestId, onOpenMatter,
   onOpenDocuments, onOpenAutomations, widePreference, onWidePreference, onRefreshWork, obligationGrants, archiveTotal = 0, focusRequest, onDismissWorkFocus, children, onCloseMatterPane, onRevealWorkPanel, matterDetail, matterDetailFull = false, ...actions }: BoardActions & {
   readonly workspaceId: string;
   readonly quietWaits?: readonly import('@peer-agent/protocol').LiveWaitItem[];
@@ -53,7 +52,6 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
   readonly selectedMatterId: string | null;
   readonly selectedSessionId?: string | null;
   readonly conversationRequestId?: number;
-  readonly mainChat?: boolean;
   readonly onOpenMatter: (matter: import('../state/botNavigationState').MatterTarget) => void;
   readonly onOpenDocuments?: (trigger: HTMLButtonElement) => void;
   readonly onOpenAutomations: (trigger: HTMLButtonElement, automationId?: string) => void;
@@ -124,11 +122,7 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
   const prevPaintedModeRef = useRef<'wide' | 'compact' | null>(null);
   const staysOpenWhenNarrowRef = useRef(false);
   const cards = useMemo(() => workPanelCards(messages), [messages]);
-  const [activeDetail, setActiveDetail] = useState<MatterDetail | null>(null);
-  const summary = useMemo(() => mainChat && (matters.value || !matters.error)
-    ? summarizeMatters(workspaceId, matterGroups.flatMap(group => matters.value?.[group] ?? []),
-      activeDetail?.matter.matterId === selectedMatterId ? activeDetail : null) : null,
-    [mainChat, workspaceId, matters.value, matters.error, activeDetail, selectedMatterId]);
+  const projection = useProjection();
   const groups = useMemo(() => workPanelGroups(matters.value, workIndex, cards, obligationGrants),
     [matters.value, workIndex, cards, obligationGrants]);
   const current = [...groups.needsYou, ...groups.doing];
@@ -384,7 +378,8 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
         {matters.error ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')} retry={() => void matters.reload()} i18n={i18n} /> : null}
         {!workIndex.available && !waiting ? <ReadFailure message={i18n.t('projectAgent.workPanel.unavailable')}
           retry={() => void onRefreshWork()} i18n={i18n} /> : null}
-        <MatterWorkList matters={activeMatters} count={matters.value?.activeCount ?? activeMatters.length} current={otherCurrent} loading={archiveLoading} available={!!matters.value}
+        {projection?.snapshot?.items.map(m => <Receipt key={m.matterId} item={m} open={onOpenMatter}/>)}
+        {(!projection || !!otherCurrent.length) && <MatterWorkList matters={projection ? [] : activeMatters} count={projection ? 0 : matters.value?.activeCount ?? activeMatters.length} current={otherCurrent} loading={archiveLoading} available={!!matters.value}
           active={open} selectedId={selectedId} unread={unread} i18n={i18n} more={activeMore} onOpen={openRow}
           onQuickCancel={async row => {
             if (row.target.kind !== 'matter') return false;
@@ -400,7 +395,7 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
               }
               return result.ok;
             } catch { return false; }
-          }} />
+          }} />}
         {cancelNotice ? <p className="bot-work-panel-note" role="status">{cancelNotice}</p> : null}
         {waiting && <p className="bot-work-panel-note" role="status">{i18n.t('resources.loading')}</p>}
         <section className="bot-work-panel-foundation">
@@ -434,14 +429,10 @@ export function BotWorkPanel({ mainChat, quietWaits, workspaceId, global = false
   return <div ref={layout} className="bot-main-body bot-work-layout" data-work-panel-open={open} data-work-panel-wide={wide} data-matter-phase={matterPhase}>
     {(!suppressed || onCloseMatterPane) && (headerTarget ? createPortal(toggle, headerTarget) : <div className="bot-work-panel-local-trigger">{toggle}</div>)}
     <div className="bot-work-primary"><QuietContext.Provider value={quiet}>
-      <MainMatterContext.Provider value={summary && { ...summary, open: target => {
-        if (inspect) quiet.dispatch({ type: 'inspect', value: null });
-        if (covered) onRevealWorkPanel?.();
-        onOpenMatter(target);
-      } }}>{children}</MainMatterContext.Provider>
+      {children}
     </QuietContext.Provider></div>
     {overlayVisible ? <div ref={scrim} className="bot-work-panel-scrim" data-motion-open={open} aria-hidden="true" onClick={open ? close : undefined} /> : null}
-    <ActiveMatterContext.Provider value={setActiveDetail}>{panelContent}</ActiveMatterContext.Provider>
+    {panelContent}
 
   </div>;
 }

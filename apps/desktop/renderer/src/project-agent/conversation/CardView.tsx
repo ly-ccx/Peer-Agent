@@ -111,7 +111,7 @@ function CardItem({
   const [fullPlan, setFullPlan] = useState(false);
   const [receipt, setReceipt] = useState<{ key: string; source: BotChatCard; card: BotChatCard; once?: boolean } | null>(null);
   const [submitted, setSubmitted] = useState<string | null>(null);
-  const [retired, setRetired] = useState<{ key: string; source: BotChatCard } | null>(null);
+
   const key = `${workspaceId}:${cardDecisionKey(sourceCard)}`;
   // A terminal host receipt remains valid for an identical challenge after a refresh.
   // Scope or challenge changes invalidate key; newer terminal source facts win.
@@ -185,10 +185,9 @@ function CardItem({
       if (!latest.ok || !Array.isArray(latest.cards)) throw new Error('unavailable');
       const current = readBotCards(latest.cards).find(item =>
         item.cardId === sourceCard.cardId
-        || Boolean(sourceCard.handoff && sourceCard.refs?.sessionId && item.handoff && item.refs?.sessionId === sourceCard.refs.sessionId),
       );
       if (current) setReceipt({ key, source: sourceCard, card: current });
-      else setRetired({ key, source: sourceCard });
+      else setError(i18n.t('projectAgent.chat.cardsUnavailable'));
       onDone?.();
     } catch { setError(i18n.t('projectAgent.chat.cardsUnavailable')); }
   }
@@ -199,7 +198,7 @@ function CardItem({
   const decisionDisabled = !actionsReady || busy || waitingForFacts || resolved;
   const dismissal = useQuestionDismissal(question && resolved, onClosed, node =>
     node.closest('.bot-convo')?.querySelector<HTMLTextAreaElement>('.bot-composer textarea:not(:disabled)') ?? null);
-  if (retired?.key === key && retired.source === sourceCard || question && !dismissal.present) return null;
+  if (question && !dismissal.present) return null;
   if (question && (card.handoff || /^card:question:(?!reply:|objective:)[^:]+:handoff/.test(card.cardId))) {
     if (resolved) return null;
     const handoffSession = sessionId ? workIndex?.byId.get(sessionId) : undefined;

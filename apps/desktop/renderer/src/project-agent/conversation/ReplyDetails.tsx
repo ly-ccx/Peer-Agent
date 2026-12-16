@@ -1,3 +1,4 @@
+import { useProjection } from '../state/useBotProjection';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import type { ConversationDisplayRow } from '../state/botConversationState';
 import { replyWork, type BotWorkIndex } from '../state/botWorkState';
@@ -18,11 +19,12 @@ export function ReplyDetails({ row, segments, earlier = false, onLoadEarlier, lo
   readonly onOpenWork: (id: string) => void;
   readonly disclosure: ProcessDisclosure;
 }) {
+  const projection = useProjection();
   if (loading) return <p className="bot-reply-details-note" role="status">{i18n.t('projectAgent.background.loading')}</p>;
   if (!row || row.type === 'separator') return <p className="bot-reply-details-note">{i18n.t('projectAgent.chat.context.unavailable')}</p>;
   const message = row.type === 'message' ? row.message : undefined;
   const work = replyWork(message ?? { sources: [], marks: [], meta: {}, replyTo: row.activity?.replyTo ?? [] }, workIndex);
-  const diagnosticCards = message?.cards.filter(card => card.kind === 'agent_unavailable' && card.content) ?? [];
+  const diagnosticCards = projection ? [] : message?.cards.filter(card => card.kind === 'agent_unavailable' && card.content) ?? [];
   return <div className="bot-reply-details" data-reply-id={message?.id ?? row.activity?.turnId}>
     <BotProcess row={row} segments={segments} earlier={earlier} onLoadEarlier={onLoadEarlier} botName={botName} workspacePath={workspacePath} i18n={i18n} disclosure={disclosure} />
     <ReplyDetailsContext key={message?.id ?? row.activity?.turnId} workspaceId={workspaceId} message={message} i18n={i18n}>

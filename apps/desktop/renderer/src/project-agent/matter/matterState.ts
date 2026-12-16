@@ -181,7 +181,7 @@ function threadMessages(rows: readonly Record<string, unknown>[]): ThreadMessage
   });
 }
 
-export function useMatterDetail(workspaceId: string | null, matterId: string | null) {
+export function useMatterDetail(workspaceId: string | null, matterId: string | null, logical = false) {
   const [snapshot, setSnapshot] = useState<DetailSnapshot & { matterId: string }>({
     matterId: '', value: null, messages: [], activity: null, error: null, threadError: null,
   });
@@ -263,7 +263,7 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
           activity: current && old.matterId === matterId ? old.activity : null,
         }));
       }
-      if (!live || !current) return;
+      if (!live || !current || logical) return;
       try {
         const readRevision = pushRevision;
         const thread = await clientApi.projectAgentReadConversation({ workspaceId, matterId, limit: 30 });
@@ -376,7 +376,7 @@ export function useMatterDetail(workspaceId: string | null, matterId: string | n
     });
     void reader.request();
     return () => { live = false; recovery.stop(); refresh.current = null; transient.stop(); reader.stop(); offMatter?.(); offBot?.(); offThread?.(); offActivity?.(); };
-  }, [workspaceId, matterId]);
+  }, [workspaceId, matterId, logical]);
   const reload = useCallback(() => {
     transientRetry.current?.reset();
     void refresh.current?.start();

@@ -1,7 +1,6 @@
-import { MainMatterContext } from '../matter/MainChatReview';
 import {
   generateAvatar,
-  type QuietTimelineItem,
+  type QuietRailProjection,
   type QuietActorRef,
   type QuietInspectTarget,
   type BotAvatar as Avatar,
@@ -11,8 +10,6 @@ import type { I18nRuntime } from '@peer-agent/i18n';
 import { EntityLinkContext, type EntityLinks } from '../../chat/components/markdown/EntityLinkContext';
 import { PeerIcon } from '../../ui/icons';
 import { BotAvatar } from '../BotAvatar';
-import { ExecutorIcon } from '../ExecutorIcon';
-import { quietText } from '../state/quietFeedGrouping';
 import type { QuietAction, QuietState } from '../state/quietFeedInspectorState';
 import '../styles/quiet-orchestration-rail.css';
 
@@ -57,71 +54,8 @@ export function ProviderIcon({ provider, kind }: { provider: QuietActorRef; kind
     <PeerIcon name={kind === 'webhook' ? 'globe' : kind === 'process_exit' ? 'terminal' : 'clock'} size={14} />
   );
 }
-export function QuietIcon({ item, size = 16 }: { item: QuietTimelineItem; size?: number }) {
-  const p = item.payload;
-  switch (p.kind) {
-    case 'cross_bot_mail':
-      return <ActorIcon actor={p.peerBot} />;
-    case 'worker_handoff':
-      return (
-        <svg
-          width="14"
-          height="14"
-          viewBox="0 0 16 16"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-        >
-          <path d="M14.2 1.8 6.8 9.2" />
-          <path d="M14.2 1.8 9.6 14.2 6.8 9.2 1.8 6.4 14.2 1.8Z" />
-        </svg>
-      );
-    case 'worker_status':
-    case 'worker_delivery':
-      return <ExecutorIcon kind={p.executor.id} manifestId={p.executor.id} size={size} />;
-    case 'event_wait_settled':
-      return <ProviderIcon provider={p.provider} kind={p.waitKind} />;
-    default:
-      return <PeerIcon name="terminal" size={size} />;
-  }
-}
-export function QuietEventRow({ item }: { item: QuietTimelineItem }) {
-  const { state, open } = useContext(QuietContext)!;
-  const main = useContext(MainMatterContext);
-  const p = item.payload;
-  if (p.kind === 'worker_delivery' && (p.reviewPhase || (p.outcome === 'failed' && p.replyMessageId)) && p.matterId && p.matterNumber &&
-      item.inspectTarget.kind === 'matter' && item.inspectTarget.matterId === p.matterId) {
-    const matter = { matterId: p.matterId, number: p.matterNumber, title: p.targetTitle };
-    const result = p.outcome === 'failed' ? '核对未通过' : p.reviewPhase === 'awaiting_confirmation' ? '待你确认结案'
-      : p.reviewPhase === 'revision_requested' ? '已退回修改' : '已结案';
-    return <button type="button" className="review-done-row" onClick={event => main
-      ? main.open({ ...matter, dossier: 'timeline', replyTarget: p.replyMessageId ? { id: p.replyMessageId } : undefined })
-      : open(item.inspectTarget, event.currentTarget, item.id)}>
-      <PeerIcon name={p.outcome === 'failed' ? 'warning' : 'check'} size={14} />
-      <span><strong>#{matter.number} {matter.title}{p.outcome === 'failed' ? '' : ' 已验收完成'}</strong> · {result}</span>
-      <span className="review-link">查看回复 <PeerIcon name="chevronRight" size={12} /></span>
-    </button>;
-  }
-  const [title, note] = quietText(item);
-  return (
-    <button
-      type="button"
-      className="quiet-row"
-      data-quiet={item.payload.kind}
-      aria-current={state.activeQuietInspect?.itemId === item.id}
-      title={[title, note].filter(Boolean).join(' · ')}
-      onClick={(e) => open(item.inspectTarget, e.currentTarget, item.id)}
-    >
-      <QuietIcon item={item} />
-      <span className="quiet-title">{title}</span>
-      <span className="quiet-note">
-        {note && '· '}
-        {note}
-      </span>
-      <PeerIcon name="chevronRight" size={12} />
-    </button>
-  );
+export function QuietEventRow({item,locale}: {item: QuietRailProjection; locale:'zh'|'en'}) {
+  return <div data-result={item.resultId} data-attempt={item.attemptId}>
+    <span>{item.actorLabel}</span> {item.display[locale]}
+  </div>;
 }

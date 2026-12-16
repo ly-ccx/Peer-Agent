@@ -1,3 +1,4 @@
+import { useProjection, type Projection } from './useBotProjection';
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import type { DecisionGate, DecisionGateRef, GateAnswer, Matter } from '@peer-agent/protocol';
 import { clientApi } from '../../clientApi';
@@ -78,7 +79,7 @@ function createController(ref: DecisionGateRef, initial?: DecisionGate) {
     }
     return () => { listeners.delete(listener); queueMicrotask(dispose); };
   }
-  async function submit() {
+  async function submit(projection?: Projection) {
     const { gate, draft, busy, conflict } = snapshot;
     if (!gate || gate.status !== 'open' || busy || conflict || snapshot.error === 'loadFailed') return;
     const answers = gate.questions.map(q => draft.get(q.questionId));
@@ -88,6 +89,15 @@ function createController(ref: DecisionGateRef, initial?: DecisionGate) {
     if (operation?.signature !== signature) operation = { signature, id: crypto.randomUUID() };
     update({ busy: true, error: undefined });
     try {
+      if (projection) {
+        const action = projection.actions.find(a => a.kind === 'decision_gate' && 'gateId' in a.subject && a.subject.gateId === gateId);
+        if (!action || action.version !== gate.version) { update({ conflict: true }); return; }
+        const result = await projection.act(action, answers);
+        if (result === 'committed') await refresh(false);
+        else if (result === 'VERSION_CONFLICT') update({ conflict: true });
+        else update({ error: 'failed' });
+        return;
+      }
       const result = await clientApi.projectMatter({ method: 'answer_gate', version: 1, ...payload, operationId: operation.id });
       if (result.ok) adopt(result.gate);
       else if (result.code === 'VERSION_CONFLICT') update({ conflict: true });
@@ -103,10 +113,10 @@ function createController(ref: DecisionGateRef, initial?: DecisionGate) {
     update({ draft });
   }
   return { subscribe, read: () => snapshot, adopt, refresh, submit,
-    onAnswer(questionId: string, optionId: string) {
+    onAnswer(questionId: string, optionId: string, projection?: Projection) {
       if (snapshot.busy || snapshot.conflict) return;
       edit(questionId, { questionId, optionId });
-      if (snapshot.gate?.questions.length === 1) void submit();
+      if (snapshot.gate?.questions.length === 1) void submit(projection);
     },
     onFreeText(questionId: string, text?: string) {
       edit(questionId, text === undefined ? undefined : { questionId, text });
@@ -115,6 +125,7 @@ function createController(ref: DecisionGateRef, initial?: DecisionGate) {
 }
 
 export function useDecisionGate(ref: DecisionGateRef, initial?: DecisionGate) {
+  const projection = useProjection();
   const key = identity(ref);
   const controller = useMemo(() => {
     const existing = controllers.get(key);
@@ -128,6 +139,6 @@ export function useDecisionGate(ref: DecisionGateRef, initial?: DecisionGate) {
     if (initial) controller.adopt(initial);
     else void controller.refresh(false);
   }, [controller, initial]);
-  return { ...snapshot, onAnswer: controller.onAnswer, onFreeText: controller.onFreeText,
-    onSubmit: controller.submit, onRefresh: controller.refresh };
+  return { ...snapshot, onAnswer: (questionId: string, optionId: string) => controller.onAnswer(questionId,optionId,projection), onFreeText: controller.onFreeText,
+    onSubmit: () => controller.submit(projection), onRefresh: controller.refresh };
 }

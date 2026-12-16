@@ -167,3 +167,16 @@ export async function signalLegacyDaemon(descriptor, readCurrent, { authenticate
     unlinkSync(claim);
   }
 }
+
+// Core refuses legacy stores before opening a JSON-RPC channel. Only accept the
+// structured CLI startup record, never infer a cutover from arbitrary log text.
+export function offlineCutoverError(line) {
+  const record = /^peer(?: core --daemon)?: (\{[^\n]+\})$/.exec(line.trim());
+  if (!record) return;
+  try {
+    const {code, userVersion} = JSON.parse(record[1]);
+    if (code === 'offline_cutover_required' && Number.isInteger(userVersion) && userVersion >= 0 && userVersion <= 9) {
+      return Object.assign(new Error(code), {code, data: {code, userVersion}});
+    }
+  } catch { /* Non-JSON diagnostic */ }
+}

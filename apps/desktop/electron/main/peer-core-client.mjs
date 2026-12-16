@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { readMemoryWriterGuard } from './host-runtime/data-store.mjs';
 import {
+  offlineCutoverError,
   daemonConnectOptions,
   daemonHandoffError,
   daemonVersionIsOlder,
@@ -245,6 +246,7 @@ export function createPeerCoreClient(options = {}) {
   let memoryWriterGuard = null;
   let registeredExternalCapabilities = [];
   let projectSessionCoordinationVersion;
+  let cutoverError;
   let restartCount = 0;
   let exitWaiters = [];
   let healthProbeGeneration = null;
@@ -569,7 +571,7 @@ export function createPeerCoreClient(options = {}) {
       channel = null;
       activePid = null;
     }
-    if (unexpected && (targetChannel.kind === 'stdio' || targetChannel.initialized)) {
+    if (unexpected && !cutoverError && (targetChannel.kind === 'stdio' || targetChannel.initialized)) {
       state = 'exited';
       try {
         onUnexpectedExit?.({ code, signal, error, restartCount, transport: targetChannel.kind });
@@ -616,7 +618,8 @@ export function createPeerCoreClient(options = {}) {
       while ((nl = stderrCarry.indexOf('\n')) !== -1) {
         const line = stderrCarry.slice(0, nl).trim();
         stderrCarry = stderrCarry.slice(nl + 1);
-        if (line) {
+        if (state === 'starting') cutoverError ??= offlineCutoverError(line);
+        if (line && !cutoverError) {
           logger?.warn?.('[peer-core:stderr]', line);
         }
       }
@@ -636,7 +639,10 @@ export function createPeerCoreClient(options = {}) {
     };
 
     spawned.on('error', (error) => onDone(null, null, error));
-    spawned.on('exit', (code, signal) => onDone(code, signal, null));
+    spawned.on('exit', (code, signal) => {
+      if (state !== 'starting' || !spawned.stderr) onDone(code, signal);
+    });
+    spawned.on('close', (code, signal) => onDone(code, signal));
   }
 
   function attachSocketStreams(targetChannel, generation) {
@@ -730,7 +736,7 @@ export function createPeerCoreClient(options = {}) {
       } catch {
         // Ignore cleanup kill failures.
       }
-      throw error;
+      throw cutoverError ?? error;
     }
   }
 
@@ -1024,6 +1030,8 @@ export function createPeerCoreClient(options = {}) {
           finishResolve(candidate);
           return;
         }
+        cutoverError = offlineCutoverError(stderrTail.toString('utf8').trim().split('\n').at(-1));
+        if (cutoverError) { finishReject(cutoverError); return; }
         if (startupDetail().includes('peer core daemon is already running')) {
           // The daemon lifetime lock can be held before the winner publishes readiness.
           return;
@@ -1101,7 +1109,7 @@ export function createPeerCoreClient(options = {}) {
       try {
         return await spawnDaemonAndInitialize();
       } catch (daemonErr) {
-        if (daemonErr?.daemonHandoff || daemonErr?.code === 'memory_writer_floor_unsupported'
+        if (cutoverError || daemonErr?.daemonHandoff || daemonErr?.code === 'memory_writer_floor_unsupported'
           || state === 'disposing' || state === 'disposed' || !fallbackToStdio) {
           if (state !== 'disposing' && state !== 'disposed') {
             state = 'exited';
@@ -1116,6 +1124,7 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function start() {
+    if (cutoverError) throw cutoverError;
     if (state === 'disposing' || state === 'disposed') {
       throw new Error('peer_core_disposed');
     }
@@ -1141,6 +1150,7 @@ export function createPeerCoreClient(options = {}) {
   }
 
   async function ensureStarted() {
+    if (cutoverError) throw cutoverError;
     if (state === 'disposing' || state === 'disposed') {
       throw new Error('peer_core_disposed');
     }

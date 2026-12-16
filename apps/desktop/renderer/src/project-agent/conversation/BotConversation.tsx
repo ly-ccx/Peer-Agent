@@ -1,4 +1,3 @@
-import { MainChatReviewStrip, NeedsYouActionStrip } from '../matter/MainChatReview';
 import { BotProjectMaterials } from './BotProjectMaterials';
 import { displayShortcut, useDesktopShortcutHandler, useDesktopShortcuts } from '../../app/state/desktopShortcuts';
 import { interactionLayers } from '../../app/components/interactionLayers';
@@ -23,6 +22,8 @@ import { ReplyDetails } from './ReplyDetails';
 import { ReplyThreadDrawer } from './ReplyThreadDrawer';
 import { indexBotReplyThreads, replyThreadForMessage, resolveReplyThreadOrigin } from '../state/replyThreadState';
 import { BotDocumentPreview } from './BotDocumentPreview';
+import { ProjectionContext, useBotProjection } from '../state/useBotProjection';
+import { ProjectionBar } from './ProjectionSurfaces';
 import { useBotConversation } from '../state/useBotConversation';
 import type { BotModelsControlState } from '../state/useBotModels';
 import type { BotWorkIndex } from '../state/botWorkState';
@@ -59,7 +60,7 @@ export function BotConversation({ openConversationRequest, seenConversationToken
   const selectedId = selection?.workspaceId === props.workspaceId ? selection.id : undefined;
   const defaultConversationId = props.profile.activeConversationId || props.profile.agentConversationId;
   const currentConversationId = selectedId ?? defaultConversationId;
-  const siblingId = currentConversationId && currentConversationId !== props.profile.agentConversationId ? currentConversationId : undefined;
+  const siblingId = !props.logicalConversationId && currentConversationId && currentConversationId !== props.profile.agentConversationId ? currentConversationId : undefined;
   const { slot } = useSelectedBotSwitchView(siblingId ? props.workspaceId : null, siblingId, true);
   useEffect(() => {
     const request = openConversationRequest;
@@ -137,7 +138,7 @@ function BotConversationContent({
   onRefreshWork,
   activeRuntimeBinding = null,
   onAvatarRuntime,
-  activeConversationId,
+  botId, logicalConversationId, activeConversationId,
   focusOnThreadOpen,
   onOpenThread,
 }: {
@@ -203,12 +204,16 @@ function BotConversationContent({
   readonly onRefreshWork: () => Promise<void>;
   readonly activeRuntimeBinding?: RuntimeBinding | null;
   readonly onAvatarRuntime?: (runtime: BotAvatarRuntimeProps) => void;
+  readonly botId?: string;
+  readonly logicalConversationId?: string;
   readonly activeConversationId?: string;
   readonly focusOnThreadOpen: boolean;
   readonly onOpenThread: (id: string, focus?: boolean) => void;
 }) {
   const global = isGlobalBotProfile(profile);
-  const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId, profile.agentConversationId, profile.activeConversationId);
+  const conversation = useBotConversation(workspaceId, viewing && !taskWorkspace && !matterPane, global, activeConversationId, logicalConversationId ?? profile.agentConversationId, profile.activeConversationId);
+  const projection = useBotProjection(workspaceId, botId, logicalConversationId,
+    viewing && !taskWorkspace && !matterPane && !conversation.detached && !activeConversationId, i18n.locale.startsWith('zh') ? 'zh' : 'en');
   const entries = useBotRuntimeEntries();
   const session = conversation.recovery.session;
   const runtimeOverride = useSyncExternalStore(
@@ -223,7 +228,7 @@ function BotConversationContent({
   useEffect(() => {
     onAvatarRuntime?.({ executorKind, runtimeManifestId });
   }, [executorKind, runtimeManifestId, onAvatarRuntime]);
-  const visibleConversationId = activeConversationId ?? profile.agentConversationId;
+  const visibleConversationId = activeConversationId ?? logicalConversationId ?? profile.agentConversationId;
   const waitingForModel = global && !hasModel;
   const connectInline = waitingForModel && conversation.status === 'ready'
     && !conversation.hasOlder && !conversation.messages.some(message => message.kind === 'user_input' || message.kind === 'agent_reply');
@@ -410,7 +415,8 @@ function BotConversationContent({
     <GlobalConciergeContext.Provider value={globalConciergeValue}>
     {projectMaterialsTarget && createPortal(<BotProjectMaterials workspaceId={workspaceId} index={workIndex}
       rows={conversation.rows} messages={conversation.messages} i18n={i18n} onOpenTask={onLocateSession} />, projectMaterialsTarget)}
-    <BotWorkPanel mainChat={!activeConversationId || activeConversationId === profile.activeConversationId} quietWaits={conversation.quietFeed?.activeWaits} suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
+    <ProjectionContext.Provider value={projection}>
+    <BotWorkPanel suppressed={suppressWorkPanel} covered={coverWorkPanel} onRevealWorkPanel={onRevealWorkPanel} onCloseMatterPane={onCloseMatterPane} matterDetail={matterDetail} matterDetailFull={matterDetailFull} viewing={viewing} workspaceId={workspaceId} global={global} workIndex={workIndex} messages={conversation.messages}
       headerTarget={workPanelTarget} i18n={i18n}
       selectedMatterId={selectedMatterId} onOpenMatter={onOpenMatter} selectedSessionId={contextSessionId}
       conversationRequestId={taskRequest?.id}
@@ -432,7 +438,6 @@ function BotConversationContent({
     <div ref={thread} className="bot-convo" hidden={Boolean(taskWorkspace || matterPane)} style={{
       '--bot-message-accent': avatar.kind === 'generated' ? resolveCatTheme(avatar.color).accent : generateAvatar(workspaceId).color,
     } as CSSProperties}>
-      <MainChatReviewStrip />
       {global && viewing && !taskWorkspace && !matterPane && newConversationTarget ? createPortal(
       <button type="button" className="bot-profile is-icon"
         title={`${i18n.t('globalBot.conversation.new')} (${displayShortcut(bindings.newConversation.accelerator)})`} aria-label={i18n.t('globalBot.conversation.new')}
@@ -457,7 +462,7 @@ function BotConversationContent({
             onLoadOlder={conversation.loadOlder}
             onJump={(messageId) => { setHighlightedId(messageId); setHighlightRequestId(value => value + 1); }}
             onSendQuotedReply={conversation.sendQuotedReply}
-            readOnly={Boolean(conversation.threadRuntime?.handoffDestinationId)}
+            readOnly={Boolean((projection && (!projection.snapshot || projection.blocked)) || conversation.threadRuntime?.handoffDestinationId)}
             i18n={i18n}
           />
         </BotDocumentPreview>,
@@ -487,7 +492,7 @@ function BotConversationContent({
         </div>
       ) : (
         <BotMessageList key={`thread:${workspaceId}`} ready={conversation.status === 'ready'} locateMessage={conversation.locateMessage}
-          leading={<ConversationHandoffLink origin={conversation.threadRuntime?.lockedRuntime?.handoffOrigin}
+          leading={!logicalConversationId && <ConversationHandoffLink origin={conversation.threadRuntime?.lockedRuntime?.handoffOrigin}
             destination={conversation.threadRuntime?.handoffDestinationId}
             zh={i18n.locale.startsWith('zh')} onOpen={onOpenThread} />}
           workspaceId={workspaceId}
@@ -505,7 +510,6 @@ function BotConversationContent({
           executorKind={channel.executorKind}
           runtimeManifestId={channel.runtimeManifestId}
           receiptScope={conversation.receiptScope}
-          quietFeed={conversation.detached ? undefined : conversation.quietFeed}
           rows={conversation.viewRows}
           followRequestId={conversation.followRequestId}
           onReload={conversation.reload}
@@ -586,7 +590,10 @@ function BotConversationContent({
       {conversation.stopError ? <p className="bot-thread-error" role="alert">{i18n.t('projectAgent.chat.stopFailed')}</p> : null}
       <ObligationGrantList grants={obligations.grants} error={obligations.error} writer={obligations.writer} submittingId={obligations.submittingId}
         i18n={i18n} onConfirm={obligations.confirm} onReject={obligations.reject} onRetry={obligations.retry} />
-      <NeedsYouActionStrip />
+      {projection && <ProjectionBar open={onOpenMatter} locate={inputId => {
+        const message = conversation.messages.find(m => m.inputId === inputId);
+        if (message) { setHighlightedId(message.id); setHighlightRequestId(value => value + 1); }
+      }}/>}
       <BotConversationComposer key={`composer:${workspaceId}`} workspaceId={workspaceId}
         conversation={conversation} profile={profile} waitingForModel={waitingForModel} modelControls={modelControls} label={label} i18n={i18n} taskRequest={taskRequest}
         citeRequest={citeRequest} onOpenTask={onLocateSession} onOpenRuntimes={onOpenRuntimes}
@@ -595,6 +602,7 @@ function BotConversationContent({
     {matterPane}
     {taskWorkspace}
     </BotWorkPanel>
+    </ProjectionContext.Provider>
     </GlobalConciergeContext.Provider>
     </BotInputContext.Provider>
     </BrowserEvidenceContext.Provider>

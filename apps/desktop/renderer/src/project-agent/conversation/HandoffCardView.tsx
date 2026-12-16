@@ -85,7 +85,7 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
   refresh: () => Promise<void>;
 }) {
   const showReceipt = useContext(HandoffReceiptContext);
-  const [retired, setRetired] = useState(false);
+  const [closed, setClosed] = useState<{sessionId: string; questionId: string}>();
   const [copied, setCopied] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
@@ -98,7 +98,7 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
   const conflict = handoffReason(data.stoppedReason) === 'conflict';
   const landed = data.status === 'already_landed';
   const published = data.status === 'published_branch';
-  if (retired || data.status === 'closed_external') return null;
+  if ((closed?.sessionId === sessionId && closed.questionId === questionId) || data.status === 'closed_external') return null;
   const mismatch = data.branchMismatch && !conflict && !landed && !published;
   const status = landed ? 'already_landed' : published ? 'published_branch'
     : data.status === 'delivered' ? 'delivered' : data.status === 'repairing' ? 'repairing'
@@ -144,7 +144,7 @@ export function HandoffCardView({ card, workspaceId, i18n, disabled, onOpenWork,
       });
       operation.current = null;
       if (action === 'mark_already_landed' && result.ok && result.status === 'closed_external') {
-        setRetired(true);
+        setClosed({sessionId, questionId});
         showReceipt?.({ sessionId, cardId: card.cardId, result });
       }
       const category = !result.ok ? handoffReason(result.reason ?? result.stoppedReason) : null;

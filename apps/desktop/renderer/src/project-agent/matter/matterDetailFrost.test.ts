@@ -706,7 +706,6 @@ test('MatterSplit uses single-layer breadcrumb back nav, Frost evidence pane, hi
     exports: splitExports,
     require(id: string) {
       if (id === 'react') return hookReact;
-      if (id === '../matter/MainChatReview') return { ActiveMatterContext: {} };
       if (id === 'react/jsx-runtime') return jsx;
       if (id === '../state/TaskCancellation') return { TaskCancellationProvider: ({ children }: { children: React.ReactNode }) => children };
       if (id === '../../app/components/Overlay') return { Overlay: () => null };
@@ -742,6 +741,8 @@ test('MatterSplit uses single-layer breadcrumb back nav, Frost evidence pane, hi
           },
         };
       }
+      if (id === '../conversation/ProjectionHistory') return {};
+      if (id === '../state/useBotProjection') return { useProjection: () => undefined };
       throw new Error(`Unexpected require in MatterSplit test: ${id}`);
     },
     document: { activeElement: null },

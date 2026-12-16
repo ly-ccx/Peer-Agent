@@ -446,61 +446,24 @@ test('deliveryBlockerMessageKey and historyContinueErrorKey map all codes to nat
   }
 });
 
-test('main quiet feed coalesces bus notices, retains unchanged identity and excludes sibling reads', async () => {
-  const reads: Record<string, unknown>[] = [];
-  const harness = loadHookHarness({ read: async params => {
-    if (params.view === 'cards') return { ok: true, cards: [] };
-    reads.push(params);
-    return { ok: true, messages: [], quietFeedStatus: reads.length === 1 ? 'full' : 'unchanged',
-      quietFeed: { items: [], activeWaits: [], feedVersion: 'v1' } };
-  } });
-  harness.mount('ws-1');
-  await harness.flush();
-  const first = harness.current().quietFeed;
-  assert.equal(first.feedVersion, 'v1');
-  assert.equal(reads[0]?.includeQuietFeed, true);
-  harness.emitBus();
-  harness.emitBus();
-  await harness.advance(149);
-  assert.equal(reads.length, 1);
-  await harness.advance(1);
-  assert.equal(reads[1]?.quietFeedVersion, 'v1');
-  assert.equal(harness.current().quietFeed, first);
-  harness.unmount();
-  harness.mount('ws-2', true, false, 'sibling');
-  await harness.flush();
-  assert.equal(reads.at(-1)?.includeQuietFeed, undefined);
-  assert.equal(harness.current().quietFeed, undefined);
-  harness.unmount();
-});
-
-test('active handoff subscribes and starts each generation without an inherited feed version', async () => {
+test('conversation pager never requests or subscribes to a split quiet feed, including active handoffs', async () => {
   const reads: Record<string, unknown>[] = [];
   const harness = loadHookHarness({ read: async p => {
     if (p.view === 'cards') return { ok: true, cards: [] };
     reads.push(p);
-    return { ok: true, messages: [], quietFeedStatus: 'full',
-      quietFeed: { items: [], activeWaits: [], feedVersion: p.conversationId } };
+    return { ok: true, messages: [] };
   } });
-  for (const id of ['handoff-a', 'handoff-b']) {
-    harness.mount('ws-1', true, false, id, 'root', id);
+  for (const id of [undefined, 'handoff-a', 'handoff-b', 'root']) {
+    harness.mount('ws-1', true, false, id, 'root', 'handoff-b');
     await harness.flush();
-    assert.equal(reads.at(-1)?.includeQuietFeed, true);
-    assert.equal(reads.at(-1)?.quietFeedVersion, undefined);
-    harness.emitBus();
-    await harness.advance(150);
-    assert.equal(reads.at(-1)?.quietFeedVersion, id);
-    harness.unmount();
-  }
-  for (const archived of ['handoff-a', 'root']) {
-    harness.mount('ws-1', true, false, archived, 'root', 'handoff-b');
-    await harness.flush();
+    assert.ok(reads.length);
     assert.equal(reads.at(-1)?.includeQuietFeed, undefined);
+    assert.equal(reads.at(-1)?.quietFeedVersion, undefined);
     assert.equal(harness.current().quietFeed, undefined);
     const before = reads.length;
     harness.emitBus();
     await harness.advance(150);
-    assert.equal(reads.length, before, 'archived conversations must not subscribe to bus updates');
+    assert.equal(reads.length, before);
     harness.unmount();
   }
 });

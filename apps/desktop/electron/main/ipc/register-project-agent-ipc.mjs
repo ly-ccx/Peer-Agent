@@ -27,6 +27,13 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
     readInputDraft: assertFunction(projectAgent?.readInputDraft, 'projectAgent.readInputDraft'),
     writeInputDraft: assertFunction(projectAgent?.writeInputDraft, 'projectAgent.writeInputDraft'),
     matter: assertFunction(projectAgent?.matter, 'projectAgent.matter'),
+    readProjectionV1: assertFunction(projectAgent?.readProjectionV1, 'projectAgent.readProjectionV1'),
+    retryAttempt: assertFunction(projectAgent?.retryAttempt, 'projectAgent.retryAttempt'),
+    reopenFinalization: assertFunction(projectAgent?.reopenFinalization, 'projectAgent.reopenFinalization'),
+    answerDecisionGate: assertFunction(projectAgent?.answerDecisionGate, 'projectAgent.answerDecisionGate'),
+    reconcileEffectUnknown: assertFunction(projectAgent?.reconcileEffectUnknown, 'projectAgent.reconcileEffectUnknown'),
+    resolveLegacyDeepLink: assertFunction(projectAgent?.resolveLegacyDeepLink, 'projectAgent.resolveLegacyDeepLink'),
+    readArchivedMatter: assertFunction(projectAgent?.readArchivedMatter, 'projectAgent.readArchivedMatter'),
     readConversation: assertFunction(projectAgent?.readConversation, 'projectAgent.readConversation'),
     readQuietItemDetail: assertFunction(projectAgent?.readQuietItemDetail, 'projectAgent.readQuietItemDetail'),
     readInputImage: assertFunction(projectAgent?.readInputImage, 'projectAgent.readInputImage'),
@@ -106,6 +113,13 @@ export function createProjectAgentIpcRegistrations({ projectAgent, readGitStatus
       ipc.handle('project-agent:read-input-draft', (_event, payload) => ports.readInputDraft(payload));
       ipc.handle('project-agent:write-input-draft', (_event, payload) => ports.writeInputDraft(payload));
       ipc.handle('project-agent:matter', (_event, payload) => ports.matter(payload));
+      ipc.handle('project-agent:read-projection-v1', (_event, payload) => ports.readProjectionV1(payload));
+      ipc.handle('project-agent:retry-attempt', (_event, payload) => ports.retryAttempt(payload));
+      ipc.handle('project-agent:reopen-finalization', (_event, payload) => ports.reopenFinalization(payload));
+      ipc.handle('project-agent:answer-decision-gate', (_event, payload) => ports.answerDecisionGate(payload));
+      ipc.handle('project-agent:reconcile-effect-unknown', (_event, payload) => ports.reconcileEffectUnknown(payload));
+      ipc.handle('project-agent:resolve-legacy-deep-link', (_event, payload) => ports.resolveLegacyDeepLink(payload));
+      ipc.handle('project-agent:read-archived-matter', (_event, payload) => ports.readArchivedMatter(payload));
       ipc.handle('project-agent:read-conversation', (_event, payload) => ports.readConversation(payload));
       ipc.handle('project-agent:read-quiet-item-detail', (_event, payload) => ports.readQuietItemDetail(payload));
       ipc.handle('project-agent:read-input-image', (_event, payload) => ports.readInputImage(payload));

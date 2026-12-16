@@ -1,3 +1,4 @@
+import { LegacyOrigin } from '../conversation/ProjectionHistory';
 import { matterWaitReason } from './collaboration';
 import { MatterWaitLinks } from './MatterWaitLinks';
 import { DecisionGateView, MatterAttentionStrip } from './DecisionGateCard';
@@ -7,6 +8,8 @@ import { DirectToolApprovalCards } from '../conversation/DirectToolApprovalCards
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { I18nRuntime } from '@peer-agent/i18n';
 import { projectInputWasReceived, type Matter, type MatterActivity, type MatterRun } from '@peer-agent/protocol';
+import { useProjection } from '../state/useBotProjection';
+import { Receipt } from '../conversation/ProjectionSurfaces';
 import { Finalization } from './Finalization';
 import { clientApi } from '../../clientApi';
 import { subscribeVisibleClock } from '../../app/state/visibleClock';
@@ -95,6 +98,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
   askCancelRef?: { current: (() => void) | null };
 }) {
   const detail = read.value;
+  const projection = useProjection();
+  const projected = projection?.snapshot?.items.find(m => m.matterId === matterId);
   const matter = detail?.matter;
   const scroll = useRef<HTMLDivElement>(null);
   const focusRestore = useRef<{ run: string; top: number } | null>(null);
@@ -122,8 +127,9 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
   const generation = JSON.stringify([workspaceId, matterId, matter?.status, activeRunId, run?.sessionId, run?.followUpEpoch, run?.state]);
   const rerunQueued = queued === generation || read.messages.some(message => message.pending)
     || read.pendingInputs?.some(item => item.threadTarget.kind === 'matter' && item.threadTarget.matterId === matterId);
-  const finalizing = retryBusy || run?.finalizationState?.kind === 'queued' || run?.finalizationState?.kind === 'running';
-  const recoverable = run?.finalizationState?.kind === 'exhausted' || !!run?.exhaustedWake;
+  const finalizing = projection ? projected?.finalization.status === 'running' : retryBusy || run?.finalizationState?.kind === 'queued' || run?.finalizationState?.kind === 'running';
+  const recoverable = projection ? projection.actions.some(a => a.kind === 'retry_finalization' && projected?.actionIds.includes(a.actionId))
+    : run?.finalizationState?.kind === 'exhausted';
   useEffect(() => {
     if (queued && queued !== generation) {
       receivedRun.current = undefined;
@@ -241,19 +247,20 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
   const presented = matter ? matterPresentation({ ...matter, runs: detail?.runs ?? [] }) : null;
   const parentWait = presented?.hintKey === 'projectAgent.workPanel.lifecycle.wait.parent_bot'
     ? i18n.t('projectAgent.workPanel.lifecycle.workerQuestion') : undefined;
-  const botReview = presented?.display === 'review';
+  const botReview = projection ? projection.actions.some(a => a.kind === 'candidate_review' && projected?.actionIds.includes(a.actionId))
+    : presented?.display === 'review';
   const reviewPhase = presented?.reviewPhase;
   const isReviewActive = isActiveReviewPhase(reviewPhase);
   const isReviewFailed = reviewPhase === 'review_failed';
   const hasFinalizationNotice = run?.finalizationState && run.finalizationState.kind !== 'superseded'
     && (isReviewFailed || isReviewActive || !reviewPhase || reviewPhase === 'awaiting_review');
-  const showReviewCallout = Boolean(!hasFinalizationNotice && presented && (botReview || (presented.display === 'running' && isReviewActive)));
-  const awaitingConfirmation = reviewPhase === 'awaiting_confirmation';
+  const showReviewCallout = Boolean(!projection && !hasFinalizationNotice && presented && (botReview || (presented.display === 'running' && isReviewActive)));
+  const awaitingConfirmation = projection ? botReview : reviewPhase === 'awaiting_confirmation';
   const ownerWait = presented?.display === 'attention' && (!matter?.openGate || awaitingConfirmation);
   const delivered = presented?.display === 'delivered';
   const failedRun = matter ? latestMatterRunFailure(matter, detail?.runs ?? []) : undefined;
-  const stalled = Boolean(failedRun) || ((detail?.runs.length ?? 0) === 0
-    && (presented?.display === 'blocked' || presented?.display === 'verification_failed' || presented?.display === 'idle'));
+  const stalled = !projection && (Boolean(failedRun) || ((detail?.runs.length ?? 0) === 0
+    && (presented?.display === 'blocked' || presented?.display === 'verification_failed' || presented?.display === 'idle')));
   const canCancel = Boolean(matter && (actions?.cancel ?? (matter.status !== 'cancelled' && !matter.cancelSettling)));
   useEffect(() => {
     if (!askCancelRef) return undefined;
@@ -307,7 +314,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
     const run = detail?.runs[0];
     const inputId = confirmation.current.for({
       matterId, sessionId: run?.sessionId, epoch: run?.followUpEpoch,
-      version: run?.resultRevision ?? matter.candidateReview?.replyMessageId ?? matter.revision,
+      version: projected?.version ?? matter.revision,
     });
     try {
       const result = await clientApi.projectAgentSubmitInput({
@@ -388,7 +395,8 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                 onClick={() => setChange('reopen')}>{i18n.t('projectAgent.matterDetail.reopen')}</button> : null}
             createdAt={detail.activities.find(item => item.kind === 'created')?.createdAt}
             notice={<>
-              {run && <Finalization key={JSON.stringify([matterId, run.sessionId, run.followUpEpoch, run.resultRevision])}
+              {projected && <Receipt item={projected}/>}
+              {!projection && run && <Finalization key={JSON.stringify([matterId, run.sessionId, run.followUpEpoch, run.resultRevision])}
                 workspaceId={workspaceId} matterId={matterId} run={run} zh={isZh} refresh={refresh}
                 onReply={id => setReply({ id })} onBusy={setRetryBusy} rerunQueued={rerunQueued} disabled={busy} />}
               {revisionOpen && (botReview || ownerWait) ? <MatterRevisionDrawer workspaceId={workspaceId} matterId={matterId} revision={matter.revision} isZh={isZh} owner={ownerWait} busy={busy} onClose={() => setRevisionOpen(false)} onAccepted={refresh} /> : null}
@@ -426,7 +434,7 @@ export function MatterDetailView({ workspaceId, matterId, focusDecision, focusRe
                     : !reviewPhase || reviewPhase === 'awaiting_review' ? <span className="matter-callout-desc">{i18n.t('projectAgent.matterReview.waitHint', { host })}</span>
                     : null}
                   {matter.candidateReview?.leadSummary ? <span className="matter-callout-desc">{matter.candidateReview.leadSummary}</span> : null}
-                  {isReviewFailed && !detail.runs[0]?.exhaustedWake && matter.candidateReview?.reasonCode
+                  {isReviewFailed && matter.candidateReview?.reasonCode
                     ? <span className="matter-callout-desc matter-review-reason">{i18n.t('projectAgent.matterReview.failedReason', { code: isZh ? '请检查模型连接后重试' : 'Check the model connection' })}</span> : null}
                 </div>
               </div> : null}
@@ -593,6 +601,7 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, a
   const presented = matterPresentation({ ...matter, runs });
   const status = presented.display;
   const statusActive = isActiveMatterStatus(status, presented.reviewPhase);
+  const projection = useProjection();
   const source = matter.source;
   const message = source?.validity === 'available'
     ? source.originKind === 'group_chat' ? source.originMessageId : source.messageId
@@ -606,19 +615,22 @@ function MatterCover({ matter, runs, botName, isZh, i18n, onOrigin, createdAt, a
       <div className="matter-ledger-meta">
         <span className="matter-ledger-status" data-status={status} data-lifecycle={presented.lifecycle}
           data-review-phase={presented.reviewPhase} data-active={statusActive ? 'true' : undefined}
-          title={presented.hintKey ? i18n.t(presented.hintKey) : undefined}>{i18n.t(presented.labelKey)}
-          {presented.hintKey ? <span className="matter-lifecycle-hint">{i18n.t(presented.hintKey)}</span> : null}
+          title={!projection && presented.hintKey ? i18n.t(presented.hintKey) : undefined}>{projection?.snapshot?.items.find(m => m.matterId === matter.matterId)?.display[projection.locale] ?? i18n.t(presented.labelKey)}
+          {!projection && presented.hintKey ? <span className="matter-lifecycle-hint">{i18n.t(presented.hintKey)}</span> : null}
         </span>
         <span className="matter-meta-sep" aria-hidden="true">·</span>
         <span>{isZh ? '主持' : 'Host'} {botName}</span>
         {message && onOrigin ? <>
           <span className="matter-meta-sep" aria-hidden="true">·</span>
-          <button className="matter-origin-link" type="button" onClick={() => onOrigin(message, groupId)}>
+          {projection && source?.originKind !== 'group_chat' && source?.chatId && source.chatId !== projection.scope.logicalConversationId
+            ? <LegacyOrigin sourceConversationId={source.chatId}
+              originalOrdinal={'originalOrdinal' in source && typeof source.originalOrdinal === 'number' ? source.originalOrdinal : undefined} messageId={message} jump={onOrigin}/>
+            : <button className="matter-origin-link" type="button" onClick={() => onOrigin(message, groupId)}>
             <span>{groupId ? (isZh ? '群聊来源' : 'Group origin') : (isZh ? '主对话' : 'Main chat')}</span>
             {createdAt && <time dateTime={createdAt}>{new Date(createdAt).toLocaleTimeString(isZh ? 'zh-CN' : 'en',
               { hour: '2-digit', minute: '2-digit' })}</time>}
             <PeerIcon name="arrowUpRight" size={11} />
-          </button>
+          </button>}
         </> : null}
         {action}
       </div>

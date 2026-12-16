@@ -1,3 +1,4 @@
+import { validProjectionRequest, projectionError } from './projection-rpc.mjs';
 import { globalConciergeSteps, globalCreationCards } from './global-concierge-presentation.mjs';
 import { createAttentionExpiry } from './attention-expiry.mjs';
 import { createBotAccessPolicyService } from './bot-access-policy-service.mjs';
@@ -164,6 +165,8 @@ export function createProjectAgentApplicationService({
   }
 
   function list(payload = {}) {
+    const cutover = classicCoreBridge?.getOfflineCutover?.();
+    if (cutover) return cutover;
     if (!open()) return disabled();
     if (!coreAvailable()) return unavailable();
     const hasQuery = typeof payload?.query === 'string' && payload.query.trim().length > 0;
@@ -176,7 +179,7 @@ export function createProjectAgentApplicationService({
       const items = Array.isArray(res.items) ? res.items : [];
       if (!hasQuery && !needsYouOnly) expiry.retain(items.map(item => item.workspaceId));
       return { ok: true, items: items.map(withAgentStatus) };
-    });
+    }, projectionError);
   }
 
   function listAttention(payload = {}) {
@@ -193,9 +196,11 @@ export function createProjectAgentApplicationService({
   }
 
   function get(payload = {}) {
+    const cutover = classicCoreBridge?.getOfflineCutover?.();
+    if (cutover) return cutover;
     if (!open()) return disabled();
     if (!coreAvailable()) return unavailable();
-    return classicCoreBridge.projectBotGet({ workspaceId: payload?.workspaceId }).then(decorateBotDetail);
+    return classicCoreBridge.projectBotGet({ workspaceId: payload?.workspaceId }).then(decorateBotDetail, projectionError);
   }
 
   function readAvatar(payload = {}) {
@@ -570,6 +575,19 @@ export function createProjectAgentApplicationService({
     if (!open()) return disabled();
     if (!coreAvailable()) return unavailable();
     return classicCoreBridge.projectBotReadQuietItemDetail(payload);
+  }
+
+  async function projection(method, port, payload) {
+    const cutover = classicCoreBridge?.getOfflineCutover?.();
+    if (cutover) return cutover;
+    if (!open()) return disabled();
+    if (!validProjectionRequest(method, payload)) return { ok: false, code: 'INVALID_INPUT' };
+    if (!coreAvailable()) return { ok: false, code: 'UNAVAILABLE' };
+    try {
+      return await classicCoreBridge[port](payload);
+    } catch (error) {
+      return projectionError(error);
+    }
   }
 
   function readConversation(payload = {}) {
@@ -1014,6 +1032,13 @@ export function createProjectAgentApplicationService({
     submitInput,
     readInputDraft: payload => draftRequest(payload, 'read'),
     writeInputDraft: payload => draftRequest(payload, 'write'),
+    readProjectionV1: payload => projection('readProjectionV1', 'projectBotReadProjectionV1', payload),
+    retryAttempt: payload => projection('retryAttempt', 'projectBotRetryAttempt', payload),
+    reopenFinalization: payload => projection('reopenFinalization', 'projectBotReopenFinalization', payload),
+    answerDecisionGate: payload => projection('answerDecisionGate', 'projectBotAnswerDecisionGate', payload),
+    reconcileEffectUnknown: payload => projection('reconcileEffectUnknown', 'projectBotReconcileEffectUnknown', payload),
+    resolveLegacyDeepLink: payload => projection('resolveLegacyDeepLink', 'projectBotResolveLegacyDeepLink', payload),
+    readArchivedMatter: payload => projection('readArchivedMatter', 'projectBotReadArchivedMatter', payload),
     readConversation,
     readQuietItemDetail,
     matter,
