@@ -246,6 +246,11 @@ impl SessionSupervisor {
                 session,
                 attempt,
                 kind,
+                failure_code: plan["failure"]["code"].as_str().filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 96
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }),
                 receipt_digest: &digest,
             };
             let receipt = format!("proof:{key}");

@@ -7,6 +7,7 @@ const FIELDS: &[&str] = &[
     "worktreeOperation",
     "worktreeOperationHistory",
     "worktreeCleanup",
+    "worktreeWriteRecovery",
     "deliveryHandoff",
     "handoffOperations",
     "externalClosure",
@@ -21,6 +22,32 @@ fn conflict() -> ProjectError {
 }
 fn text(v: &Value) -> Result<&str, ProjectError> {
     v.as_str().filter(|s| !s.is_empty()).ok_or_else(conflict)
+}
+pub(in crate::supervisor) fn project_lifecycle(
+    plan: &mut Value,
+    saved: &Value,
+) -> Result<(), ProjectError> {
+    if saved["generation"] != operation_generation(plan)
+        || saved["binding"] != sha256_json(&plan["deliveryBinding"])
+    {
+        return Err(conflict());
+    }
+    for key in FIELDS {
+        plan[*key] = saved[*key].clone();
+    }
+    let recovery = &saved["worktreeWriteRecovery"];
+    if saved["worktreeCleanup"]["status"] == "cleaned"
+        && recovery["disposition"] == "discard"
+        && recovery["priorExecutionGeneration"] == plan["delegationOrigin"]["executionGeneration"]
+        && recovery["priorBlockedReason"] == "worktree_write_reconciliation_required"
+        && plan["runner"]["blockedReason"] == recovery["priorBlockedReason"]
+    {
+        plan["runner"]["blockedReason"] = Value::Null;
+    }
+    for key in AUTH_FIELDS {
+        plan["delegationOrigin"][*key] = saved[*key].clone();
+    }
+    Ok(())
 }
 struct Snapshot {
     kernel: db::MatterKernelV10,
@@ -78,17 +105,7 @@ impl SessionSupervisor {
         }
         let snapshot = self.resource_snapshot(plan)?;
         if let Some(saved) = snapshot.data.get("worktreeLifecycle") {
-            if saved["generation"] != operation_generation(plan)
-                || saved["binding"] != sha256_json(&plan["deliveryBinding"])
-            {
-                return Err(conflict());
-            }
-            for key in FIELDS {
-                plan[*key] = saved[*key].clone();
-            }
-            for key in AUTH_FIELDS {
-                plan["delegationOrigin"][*key] = saved[*key].clone();
-            }
+            project_lifecycle(plan, saved)?;
         }
         plan["worktreeResourceRevision"] = json!(snapshot.revision);
         Ok(())

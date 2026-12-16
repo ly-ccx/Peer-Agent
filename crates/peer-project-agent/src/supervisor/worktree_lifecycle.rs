@@ -7,6 +7,7 @@ mod claims;
 mod delivery;
 mod gc;
 mod resources;
+pub(super) use resources::project_lifecycle;
 mod review;
 
 pub use gc::{DEFAULT_WORKTREE_GC_MIN_IDLE_SECS, WorktreeGcSweepReport};

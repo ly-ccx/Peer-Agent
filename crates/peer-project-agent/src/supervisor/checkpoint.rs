@@ -169,14 +169,26 @@ fn project(row: Value) -> Value {
         }
     }
     let approval = resume["approvalRequired"] == true || resume["planApprovalId"].is_string();
-    json!({"planId":row["planId"],"conversationId":row["sessionId"],"title":row["title"],"goal":resume["instruction"],
+    let mut plan = json!({"planId":row["planId"],"conversationId":row["sessionId"],"title":row["title"],"goal":resume["instruction"],
         "createdAt":resume["createdAt"],"updatedAt":progress.get("updatedAt").unwrap_or(&resume["createdAt"]),
         "originWorkspacePath":resume["originWorkspacePath"],"targetWorkspacePath":binding["executionRoot"],
         "delegationOrigin":origin,"deliveryBinding":binding,"runner":runner,"status":status,
         "workflowKind":if approval {"plan_approval"}else{"goal_self_driven"},
         "successCriteria":resume["successCriteria"],"evidenceRefs":progress["evidenceRefs"],"version":row["version"],
         "tasks":[{"taskId":"task-1","title":row["title"],"status":progress["taskStatus"],"evidenceRefs":progress["evidenceRefs"]}],
-        "preparationAttempt":row["attempt"],"checkpointVersion":row["version"],"checkpointRun":row["runId"]})
+        "preparationAttempt":row["attempt"],"checkpointVersion":row["version"],"checkpointRun":row["runId"]});
+    if let Some(code) = run["failureCode"].as_str().filter(|_| phase == "failed") {
+        plan["failure"] = json!({"code":code});
+    }
+    if let Some(saved) = run.get("worktreeLifecycle") {
+        // Untrusted or obsolete snapshots confer no cleanup authority.
+        // Mutation paths reload and validate the current resource revision.
+        if super::worktree_lifecycle::project_lifecycle(&mut plan, saved).is_err() {
+            plan["worktreeCleanup"] =
+                json!({"status":"blocked","reason":"worktree_cleanup_reconciliation_required"});
+        }
+    }
+    plan
 }
 fn worker_store(home: &Path) -> MatterStore {
     MatterStore::new(home).with_registration(|home, w| {

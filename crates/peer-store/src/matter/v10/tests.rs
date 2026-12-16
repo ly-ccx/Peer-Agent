@@ -1407,6 +1407,7 @@ fn termination_proof_distinguishes_unstarted_and_executed_runs() -> Result<()> {
             session: "s",
             attempt: 1,
             kind,
+            failure_code: None,
             receipt_digest: &digest,
         };
         if !executed {
@@ -1495,6 +1496,7 @@ fn termination_proof_cannot_release_a_changed_lease() -> Result<()> {
         session: "s",
         attempt: 1,
         kind: TerminationKind::WorkerFailed { lease_token: 1 },
+        failure_code: None,
         receipt_digest: &digest,
     };
     k.record_termination(op("proof"), R, proof)?;
@@ -2026,6 +2028,7 @@ fn parked_cancellation_requires_current_proof_and_never_reacquires_execution() -
     let proof = HostTermination {
         session: "s",
         attempt: 1,
+        failure_code: None,
         receipt_digest: &digest,
         kind: TerminationKind::ParkedCancelled {
             released_token: 1,

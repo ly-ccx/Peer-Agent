@@ -27,6 +27,10 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
    '$.endedAt',strftime('%Y-%m-%dT%H:%M:%fZ',r.ended_at/1000.0,'unixepoch'),
    '$.resultId',t.result_id,'$.resultRevision',t.result_id,'$.resultVersion',t.version,
    '$.resultAt',strftime('%Y-%m-%dT%H:%M:%fZ',t.ended_at/1000.0,'unixepoch'),
+   '$.failureCode',CASE WHEN r.state='settled' THEN (SELECT c.receipt_json->>'$[1].failure_code'
+      FROM control_operations c WHERE c.scope=r.scope AND c.principal='worker-terminal' AND c.method='termination'
+      AND c.subject_id=r.matter_id AND c.state='committed' AND c.receipt_json->>'$[0].run'=r.run_id
+      AND c.receipt_json->>'$[0].version'=r.version-1) END,
    '$.hostStatus',CASE WHEN t.execution_outcome='completed' AND t.verification_status IN ('blocked','rejected','infra_unavailable') THEN 'verification_failed'
      WHEN t.execution_outcome='completed' THEN 'result_ready' WHEN t.execution_outcome IS NOT NULL THEN t.execution_outcome
      WHEN r.state='settled' AND r.started_at IS NULL THEN

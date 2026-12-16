@@ -25,13 +25,19 @@ pub struct HostTermination<'a> {
     pub session: &'a str,
     pub attempt: i64,
     pub kind: TerminationKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<&'a str>,
     /// SHA-256 of the durable, host-authored decision or process-exit receipt.
     pub receipt_digest: &'a str,
 }
 
 impl HostTermination<'_> {
     fn verify(&self, db: &Connection, f: Fence, r: Run) -> Result<()> {
-        if self.receipt_digest.len() != 64
+        if self.failure_code.is_some_and(|s| {
+            s.is_empty()
+                || s.len() > 96
+                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }) || self.receipt_digest.len() != 64
             || !self.receipt_digest.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(Error::Invalid);
