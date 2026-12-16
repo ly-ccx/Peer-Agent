@@ -9,7 +9,6 @@ use crate::{
     client::DaemonClient,
     server::{CoreEngine, CoreServerConfig, DaemonRuntimeMeta, serve_connection},
 };
-use fs2::FileExt;
 use peer_project_agent::{now_iso, sha256_json};
 use peer_runtime::CancellationToken;
 use serde::{Deserialize, Serialize};
@@ -25,7 +24,6 @@ use tokio::task::JoinSet;
 
 const DESCRIPTOR_VERSION: u32 = 1;
 const DESCRIPTOR_FILENAME: &str = "core-daemon.json";
-const DAEMON_LOCK_FILENAME: &str = ".core-daemon.lock";
 #[cfg(unix)]
 const MAX_UNIX_SOCKET_BYTES: usize = 96;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -178,24 +176,19 @@ pub fn cleanup_stale_descriptor(data_home: &Path, existing: &DaemonDescriptor) {
     }
 }
 
-pub(crate) fn lock_daemon_lifetime(data_home: &Path) -> io::Result<File> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(data_home.join(DAEMON_LOCK_FILENAME))?;
-    FileExt::try_lock_exclusive(&lock).map_err(|err| {
-        if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
-            io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "peer core daemon is already running",
-            )
-        } else {
-            err
-        }
-    })?;
-    Ok(lock)
+pub(crate) use peer_store::matter::v10::cutover::lock_daemon_lifetime;
+
+pub(crate) fn matter_service_guard(home: &Path) -> io::Result<File> {
+    use peer_store::matter::v10::{Error, MatterKernelV10};
+    MatterKernelV10::service_guard(home).map_err(|error| match error {
+        Error::Version(version @ 0..=9) => io::Error::new(
+            io::ErrorKind::Unsupported,
+            serde_json::json!({"code":"offline_cutover_required","userVersion":version})
+                .to_string(),
+        ),
+        Error::Io(e) => e,
+        _ => io::Error::new(io::ErrorKind::InvalidData, "matter_database_unavailable"),
+    })
 }
 
 fn matches_descriptor(data_home: &Path, expected: &DaemonDescriptor) -> bool {
@@ -295,6 +288,7 @@ pub async fn serve_daemon(
     // Hold the same cross-process lock while binding, publishing and draining.
     // Never unlink the lock file: waiters must lock the same file identity.
     let _lifetime_lock = lock_daemon_lifetime(&config.data_home)?;
+    let _version_guard = matter_service_guard(&config.data_home)?;
 
     if let Ok(Some(existing)) = read_daemon_descriptor(&config.data_home) {
         if DaemonClient::probe_descriptor(&existing).await {

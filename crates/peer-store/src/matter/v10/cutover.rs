@@ -106,7 +106,7 @@ impl Cutover {
     fn save(&self, m: &CutoverManifest) -> Result<()> {
         publish(&self.root, MANIFEST, &serde_json::to_vec(m)?)
     }
-    pub fn prepare(&self, now: i64) -> Result<()> {
+    pub(super) fn prepare(&self, now: i64) -> Result<()> {
         if self.root.join(MANIFEST).try_exists()? {
             return Err(Error::Conflict);
         }
@@ -187,7 +187,7 @@ impl Cutover {
         self.save(&m)?;
         Ok(m.phase)
     }
-    pub fn install(&self) -> Result<Phase> {
+    pub(super) fn install(&self) -> Result<Phase> {
         if self.recover()? != Phase::Prepared {
             return Err(Error::Conflict);
         }
@@ -242,5 +242,127 @@ impl Cutover {
         m.phase = Phase::Restored;
         self.save(&m)?;
         Ok(m.phase)
+    }
+}
+
+pub fn lock_daemon_lifetime(data_home: &Path) -> std::io::Result<File> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data_home.join(".core-daemon.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock).map_err(|err| {
+        if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "peer core daemon is already running",
+            )
+        } else {
+            err
+        }
+    })?;
+    Ok(lock)
+}
+
+// SQLite can create a WAL index even on a read-only connection. Read the
+// header before opening SQLite. A zero version can be a WAL-only first commit.
+pub(super) fn require_live_header(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut header = [0u8; 64];
+    File::open(path)?.read_exact(&mut header)?;
+    if &header[..16] != b"SQLite format 3\0" {
+        return Err(Error::Corrupt);
+    }
+    let version = i32::from_be_bytes(header[60..64].try_into().map_err(|_| Error::Corrupt)?);
+    if version != 10 {
+        return Err(Error::Version(version.into()));
+    }
+    Ok(())
+}
+
+/// Local installer attestation. The installer must keep legacy launchers
+/// disabled through the return of migrate. Never deserialize from an RPC.
+pub struct OfflineIsolation {
+    home: PathBuf,
+    _lifetime: File,
+    cutover: Cutover,
+}
+impl OfflineIsolation {
+    pub fn acquire(
+        home: &Path,
+        daemon_stopped: bool,
+        cli_stopped: bool,
+        launchers_isolated: bool,
+    ) -> Result<Self> {
+        if !(daemon_stopped && cli_stopped && launchers_isolated) {
+            return Err(Error::Fenced);
+        }
+        let home = home.canonicalize()?;
+        let lifetime = lock_daemon_lifetime(&home)?;
+        let path = super::super::MatterStore::new(&home)
+            .admitted_path()
+            .map_err(|_| Error::Invalid)?;
+        let cutover = Cutover::acquire(path.parent().ok_or(Error::Invalid)?)?;
+        Ok(Self {
+            home,
+            _lifetime: lifetime,
+            cutover,
+        })
+    }
+
+    pub fn migrate(&self, src: &importer::SnapshotSource, now: i64) -> Result<Phase> {
+        let c = &self.cutover;
+        if src
+            .database
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .canonicalize()?
+            != self.home.join(super::super::MATTER_DATABASE)
+        {
+            return Err(Error::Invalid);
+        }
+        if c.root.join(MANIFEST).try_exists()? {
+            return match c.recover()? {
+                Phase::Prepared => c.install(),
+                Phase::Installed => Ok(Phase::Installed),
+                _ => Err(Error::Conflict),
+            };
+        }
+        checkpoint(&c.live(), false)?;
+        let original = file_digest(&c.live())?;
+        let opt = importer::ImportOptions {
+            max_segment_messages: 1024,
+            batch_budget: None,
+            now_ms: now,
+        };
+        if !importer::import_guarded(src, &c.root, &opt, c._guard.try_clone()?)?.complete {
+            return Err(Error::Conflict);
+        }
+        {
+            let mut kernel =
+                MatterKernelV10::open_guarded(&c.root, &c.candidate(), c._guard.try_clone()?)?;
+            kernel.verify_and_mark(src, now)?;
+        }
+        checkpoint(&c.live(), false)?;
+        if file_digest(&c.live())? != original {
+            return Err(Error::DigestConflict);
+        }
+        // Freeze the catalog and database image too, not just the JSONL blobs.
+        for entry in fs::read_dir(c.root.join("legacy_archive"))? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                return Err(Error::Invalid);
+            }
+            let file = File::open(entry.path())?;
+            let mut perms = file.metadata()?.permissions();
+            if !perms.readonly() {
+                perms.set_readonly(true);
+                file.set_permissions(perms)?;
+                file.sync_all()?;
+            }
+        }
+        c.prepare(now)?;
+        c.install()
     }
 }

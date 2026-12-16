@@ -394,7 +394,17 @@ pub fn import_snapshot(
     root: &Path,
     opt: &ImportOptions,
 ) -> Result<ImportProgress> {
-    if opt.max_segment_messages == 0 || src.registrations.is_empty() {
+    fs::create_dir_all(root)?;
+    import_guarded(src, root, opt, cutover::writer_guard(root)?)
+}
+
+pub(super) fn import_guarded(
+    src: &SnapshotSource,
+    root: &Path,
+    opt: &ImportOptions,
+    guard: File,
+) -> Result<ImportProgress> {
+    if opt.max_segment_messages == 0 || (src.registrations.is_empty() && src.database.is_none()) {
         return Err(Error::Invalid);
     }
     let mut scopes = BTreeSet::new();
@@ -413,7 +423,7 @@ pub fn import_snapshot(
     }
     let archive = root.join("legacy_archive");
     fs::create_dir_all(&archive)?;
-    let _guard = cutover::writer_guard(root)?;
+
     let lock = File::options()
         .create(true)
         .truncate(false)
@@ -485,7 +495,7 @@ pub fn import_snapshot(
             Some(&src.registrations),
         )?
     }
-    let mut k = MatterKernelV10::open_isolated(root)?;
+    let mut k = MatterKernelV10::open_guarded(root, &dest, guard)?;
     let mut progress = ImportProgress {
         snapshot_id: snapshot_id.clone(),
         complete: false,

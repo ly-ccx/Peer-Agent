@@ -95,6 +95,71 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stdio_rejects_offline_upgrade_and_holds_guard_through_drain() {
+        use peer_store::matter::v10::cutover::Cutover;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("project-runtime");
+        let config = || CoreServerConfig::new("test", home.path().to_owned());
+        let (client, server) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(server);
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(serve_io(read, write, config(), shutdown.clone()));
+        let (read, writer) = tokio::io::split(client);
+        let mut client = TestClient {
+            reader: BufReader::new(read),
+            writer,
+        };
+        client
+            .send(&json!({"jsonrpc":"2.0","id":1,"method":"core.ping","params":{}}))
+            .await;
+        assert_eq!(client.recv().await.unwrap()["id"], 1);
+        assert!(Cutover::acquire(&root).is_err());
+        drop(client);
+        shutdown.cancel();
+        handle.await.unwrap().unwrap();
+        let _exclusive = Cutover::acquire(&root).unwrap();
+        assert!(
+            serve_io(
+                tokio::io::empty(),
+                tokio::io::sink(),
+                config(),
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_rejects_legacy_header_without_creating_sqlite_sidecars() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("project-runtime");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("matters.sqlite");
+        for version in 1i32..=9 {
+            let mut header = [0u8; 100];
+            header[..16].copy_from_slice(b"SQLite format 3\0");
+            header[60..64].copy_from_slice(&version.to_be_bytes());
+            std::fs::write(&path, header).unwrap();
+            let error = serve_io(
+                tokio::io::empty(),
+                tokio::io::sink(),
+                CoreServerConfig::new("test", home.path().to_owned()),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+            let result: Value = serde_json::from_str(&error.to_string()).unwrap();
+            assert_eq!(
+                result,
+                json!({"code":"offline_cutover_required","userVersion":version})
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), header);
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        }
+    }
+
     fn spawn_server(
         timeout: Duration,
     ) -> (

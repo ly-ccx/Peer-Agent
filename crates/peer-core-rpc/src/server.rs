@@ -1801,6 +1801,7 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let _version_guard = crate::daemon::matter_service_guard(&config.data_home)?;
     match crate::daemon::lock_daemon_lifetime(&config.data_home) {
         Ok(_lock) => crate::daemon::retire_legacy_evidence(&config.data_home),
         Err(error) => eprintln!(

@@ -712,6 +712,8 @@ fn unknown_outbox_kind_blocks_candidate_publication() -> Result<()> {
     )?;
     db.execute_batch("INSERT INTO matter_activities VALUES('a','58',1,'comment','host','','{}','op','1970-01-01T00:00:00.020Z',NULL);
         INSERT INTO matter_outbox VALUES(1,'58','a','other_effect','settled','{}')")?;
+    // The ordinary opener reads only the main-file header. Seal this fixture at v9.
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     drop(db);
     let source = home.path().join(MATTER_DATABASE);
     let candidate = home.path().join("candidate.sqlite");
@@ -842,5 +844,108 @@ fn real_rotated_history_preserves_ordinals_and_archive_paging() -> Result<()> {
         reader.read_legacy_matter_thread(&r.scope, "m", None, None, 1),
         Err(ArchiveError::HistoricalSourceUnavailable { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn offline_isolation_is_required_and_held_through_verification() -> Result<()> {
+    use super::super::{MATTER_DATABASE, MatterStore};
+    use cutover::*;
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let root = home.join("project-runtime");
+    let legacy = MatterStore::new(&home);
+    drop(legacy.connect(true).unwrap());
+    let live = home.join(MATTER_DATABASE);
+    let snapshot = || -> Result<std::collections::BTreeMap<_, _>> {
+        fs::read_dir(&root)?
+            .map(|item| {
+                let e = item?;
+                Ok((e.file_name(), fs::read(e.path())?))
+            })
+            .collect()
+    };
+    let bytes = snapshot()?;
+    assert!(matches!(
+        MatterKernelV10::service_guard(&home),
+        Err(Error::Version(0..=9))
+    ));
+    assert!(matches!(
+        MaintenanceWriter::open_live(&home),
+        Err(Error::Version(0..=9))
+    ));
+    for (d, c, l) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        assert!(matches!(
+            OfflineIsolation::acquire(&home, d, c, l),
+            Err(Error::Fenced)
+        ));
+    }
+    assert_eq!(bytes, snapshot()?);
+    let running = lock_daemon_lifetime(&home)?;
+    assert!(OfflineIsolation::acquire(&home, true, true, true).is_err());
+    drop(running);
+    let read = legacy.connect(false).unwrap();
+    assert!(OfflineIsolation::acquire(&home, true, true, true).is_err());
+    drop(read);
+    let offline = OfflineIsolation::acquire(&home, true, true, true)?;
+    assert!(lock_daemon_lifetime(&home).is_err());
+    assert!(legacy.connect(false).is_err());
+    let mut src = sample(&home, "w", 3)?;
+    src.database = Some(live);
+    assert_eq!(offline.migrate(&src, 100)?, Phase::Installed);
+    assert!(MatterKernelV10::service_guard(&home).is_err());
+    assert!(root.join("v9.backup").metadata()?.permissions().readonly());
+    assert!(root.join("cutover-manifest.json").is_file());
+    assert!(root.join("legacy_archive/catalog.json").is_file());
+    drop(offline);
+    let service = MatterKernelV10::service_guard(&home)?;
+    assert!(Cutover::acquire(&root).is_err());
+    let kernel = MatterKernelV10::open_live(&home)?;
+    assert_eq!(
+        kernel.db.query_row(
+            "SELECT mode FROM workspace_writer WHERE workspace_id='w'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "active"
+    );
+    drop(kernel);
+    drop(service);
+    Cutover::acquire(&root)?;
+    Ok(())
+}
+
+/// On POSIX an unguarded binary can retain the old inode even after an
+/// atomic replacement. Demonstrate why clean() alone cannot grant isolation.
+#[cfg(unix)]
+#[test]
+fn late_legacy_opener_can_commit_after_last_clean_check() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tmp.path().join("matters.sqlite");
+    let candidate = tmp.path().join("candidate.sqlite");
+    for (path, version) in [(&live, 9), (&candidate, 10)] {
+        let db = Connection::open(path)?;
+        db.execute_batch(&format!("PRAGMA journal_mode=WAL;PRAGMA user_version={version};CREATE TABLE data_{version}(i INTEGER);"))?;
+        assert_eq!(
+            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    let digest = file_digest(&live)?;
+    cutover::clean(&live)?;
+    assert_eq!(file_digest(&live)?, digest);
+    let old = Connection::open(&live)?;
+    assert_eq!(
+        old.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        9
+    );
+    fs::rename(candidate, &live)?;
+    assert_eq!(old.execute("INSERT INTO data_9 VALUES(7)", [])?, 1);
+    assert!(live.with_extension("sqlite-wal").is_file());
     Ok(())
 }

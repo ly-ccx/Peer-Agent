@@ -10,10 +10,14 @@ impl MaintenanceWriter {
         let path = super::super::MatterStore::new(data_home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
+        cutover::require_live_header(&path)?;
         Self::open(path.parent().ok_or(Error::Invalid)?, &path)
     }
     fn open(root: &Path, path: &Path) -> Result<Self> {
         let guard = cutover::writer_guard(root)?;
+        if path.file_name() == Some(std::ffi::OsStr::new("matters.sqlite")) {
+            cutover::require_live_header(path)?;
+        }
         let db = upgrade::connect(path)?;
         upgrade::validate(&db)?;
         db.authorizer(Some(|ctx: AuthContext<'_>| {

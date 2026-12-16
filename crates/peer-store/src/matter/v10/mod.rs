@@ -137,6 +137,11 @@ impl MatterKernelV10 {
         Self::open_guarded(root, &path, guard)
     }
 
+    /// Hold the version guard through service drain, even between connections.
+    pub fn service_guard(data_home: &Path) -> Result<std::fs::File> {
+        Ok(Self::open_live(data_home)?._guard)
+    }
+
     /// Only initialize an absent live database. Existing pre-v10 stores require offline cutover.
     pub fn open_live(data_home: &Path) -> Result<Self> {
         let path = data_home.join(super::MATTER_DATABASE);
@@ -152,7 +157,12 @@ impl MatterKernelV10 {
         if !std::fs::symlink_metadata(root)?.is_dir() {
             return Err(Error::Invalid);
         }
-        if !path.try_exists()? {
+        if path.try_exists()? {
+            let admitted = super::MatterStore::new(data_home)
+                .admitted_path()
+                .map_err(|_| Error::Invalid)?;
+            cutover::require_live_header(&admitted)?;
+        } else {
             let _exclusive = cutover::Cutover::acquire(root)?;
             if !path.try_exists()? {
                 cutover::clean(&path)?;
@@ -168,6 +178,7 @@ impl MatterKernelV10 {
         super::MatterStore::new(data_home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
+        cutover::require_live_header(&path)?;
         Self::open_guarded(root, &path, guard)
     }
 
