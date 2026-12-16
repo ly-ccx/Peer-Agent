@@ -1,9 +1,11 @@
 //! ADR 163 Matter kernel. No public SQL handle or application callback crosses this boundary.
+mod worker_launch;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+pub use worker_launch::WorkerLaunch;
 mod attempts;
 mod foreground_state;
 pub use foreground_state::ForegroundSession;
@@ -347,6 +349,20 @@ impl MatterKernelV10 {
                 "UPDATE matters SET activity_seq=activity_seq+1 WHERE matter_id=? AND scope=?",
                 params![m, f.workspace],
             )?)?;
+            let mut activity = json!({"ref":receipt});
+            if method == "claim_finalization"
+                || (method == "claim_task_turn" && receipt == "settled")
+            {
+                let mut q=tx.prepare("SELECT run_id,epoch,lease_generation FROM worker_mailbox WHERE matter_id=? AND kind='settled' AND state='leased' LIMIT 2")?;
+                let mut rows = q.query([m])?;
+                let row = rows.next()?.ok_or(Error::Conflict)?;
+                activity["runId"] = json!(row.get::<_, String>(0)?);
+                activity["epoch"] = json!(row.get::<_, i64>(1)?);
+                activity["leaseGeneration"] = json!(row.get::<_, i64>(2)?);
+                if rows.next()?.is_some() {
+                    return Err(Error::Conflict);
+                }
+            }
             tx.execute(
                 "INSERT INTO
                   matter_activities(activity_id,matter_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at,projection_kind)
@@ -359,7 +375,7 @@ impl MatterKernelV10 {
                         "reservation_failed" | "execution_unknown" => "status_changed",
                         _ => "comment",
                     },
-                    json!({"ref":receipt}).to_string(),
+                    activity.to_string(),
                     op.key,
                     crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?,
                     method,

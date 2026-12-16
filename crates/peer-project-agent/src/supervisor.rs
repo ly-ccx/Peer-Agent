@@ -2623,30 +2623,22 @@ impl SessionSupervisor {
         &self,
         scope: &str,
         target: &str,
-        invoking: &str,
+        _invoking: &str,
     ) -> Result<String, ProjectError> {
-        if target != invoking {
-            return Ok(invoking.to_owned());
-        }
+        use peer_store::matter::{MatterStore, MatterStoreError};
         let invalid = || ProjectError::code("coordination_binding_invalid");
-        let profile = self
+        let bot = self
             .profiles
-            .read(scope)
+            .read_strict(scope)?
             .filter(|p| p.is_active())
+            .and_then(|p| p.registration_id)
             .ok_or_else(invalid)?;
-        let store = peer_store::ConversationStore::new(&self.data_home);
-        let parent =
-            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
-                store.read_metadata(id).ok()?.metadata
+        MatterStore::new(&self.data_home)
+            .read(scope, |read| {
+                read.ok_or(MatterStoreError::NotFound)?
+                    .matter_logical_parent(&bot, target)
             })
-            .ok_or_else(invalid)?;
-        if parent == target
-            || !crate::runtime_binding::authorized_main_conversation(&store, &profile, &parent)
-                .map_err(|_| invalid())?
-        {
-            return Err(invalid());
-        }
-        Ok(parent)
+            .map_err(|_| invalid())
     }
 
     pub(crate) fn spawn_matter_session(
@@ -4826,7 +4818,23 @@ impl SessionSupervisor {
                         &owns_lease,
                     )?;
                     self.write_plan(&updated)?;
-                    let started = updated.clone();
+                    let started = if updated["checkpointRun"].is_string() {
+                        // A bound checkpoint is a narrow projection, not the transient verifier input.
+                        let saved = self.read_plan(&plan_id)?;
+                        if saved["checkpointRun"] != updated["checkpointRun"]
+                            || saved["checkpointVersion"].as_u64()
+                                != updated["checkpointVersion"]
+                                    .as_u64()
+                                    .and_then(|v| v.checked_add(1))
+                            || saved["runner"]["verifierRuns"] != updated["runner"]["verifierRuns"]
+                        {
+                            return Err(ProjectError::code("session_state_changed"));
+                        }
+                        updated["checkpointVersion"] = saved["checkpointVersion"].clone();
+                        saved
+                    } else {
+                        updated.clone()
+                    };
                     drop(transition.take());
                     self.verify_plan(
                         &mut updated,

@@ -2670,6 +2670,18 @@ impl MatterService {
                 {
                     return Err(MatterError::Rejected("VERSION_CONFLICT"));
                 }
+                if runs
+                    .iter()
+                    .any(|r| r["sessionId"] == session && r["state"] == "queued")
+                {
+                    let worker = supervisor
+                        .cancel_bound_reservation(scope, &plan, operation, reason)
+                        .map_err(MatterError::RuntimeRejected)?;
+                    let current = self
+                        .store
+                        .read(scope, |r| r.ok_or(MatterStoreError::NotFound)?.get(&id))?;
+                    return self.remember(scope,operation,&fingerprint,json!({"ok":true,"deduped":false,"scope":"run_only","matterId":id,"worker":worker,"stoppedLive":false,"cancelledRunId":run_id,"revision":current["revision"],"status":current["status"]}));
+                }
                 let worker = supervisor
                     .stop_worker(
                         scope,
@@ -3103,8 +3115,6 @@ fn event_digest(service: &MatterService, scope: &str, matter_id: &str) -> String
     text
 }
 
-impl MatterService {}
-
 pub(crate) fn admit_external_run(
     home: &Path,
     scope: &str,
@@ -3112,8 +3122,9 @@ pub(crate) fn admit_external_run(
     run_id: &str,
     worktree: &Path,
     base_sha: Option<&str>,
-    required_epoch: Option<u64>,
+    launch: Option<&peer_store::matter::v10::WorkerLaunch>,
 ) -> Result<Option<i64>> {
+    let required_epoch = launch.map(|p| p.epoch);
     if !valid_run_token(run_id) {
         return Ok(None);
     }
@@ -3140,14 +3151,15 @@ pub(crate) fn admit_external_run(
             .write_run_meta(matter_id, run_id, &meta.to_string())
             .map_err(file_error)
     };
-    if let Some(epoch) = required_epoch {
+    if let Some(proof) = launch {
+        let epoch = proof.epoch;
+        if proof.session != run_id || proof.matter != matter_id || proof.workspace != scope {
+            return Err(invalid());
+        }
         if meta["unknownOutcome"] == true {
             return Err(MatterError::Rejected("execution_outcome_unknown"));
         }
-        let lease =
-            service
-                .store
-                .acquire_worker_run_lease(scope, matter_id, run_id, epoch, now_ms())?;
+        let lease = service.store.claim_preflight_worker(proof, now_ms())?;
         if meta["externalSessionEpoch"].is_null()
             && (meta["externalSessionRef"].is_string() || meta["externalSessionAlive"] == true)
         {
@@ -3155,17 +3167,15 @@ pub(crate) fn admit_external_run(
             meta["externalSessionEpoch"] = json!(meta["epoch"].as_u64().unwrap_or_default());
         }
         meta["epoch"] = json!(epoch);
-        if let Err(error) = write_binding(&mut meta, Some(lease.fencing_token)) {
-            let _ = service.store.release_run_lease(
-                scope,
-                &lease.run_id,
-                lease.fencing_token,
-                now_ms(),
-            );
-            return Err(error);
-        }
+        // Failure after claim leaves the execution fenced for reconciliation.
+        write_binding(&mut meta, Some(lease.fencing_token))?;
         return Ok(Some(lease.fencing_token));
     }
+    #[cfg(not(test))]
+    {
+        Err(MatterError::Rejected("LEASE_REQUIRED"))
+    }
+    #[cfg(test)]
     match service
         .store
         .acquire_run_lease(scope, matter_id, run_id, now_ms())
@@ -4320,15 +4330,18 @@ mod tests {
         let opened = dispatch(&service, "op-seq", "Specification.\n");
         let matter = opened["matterId"].as_str().unwrap();
         assert_latest_seq(&service, matter, 1);
-        let wakes = |service: &MatterService| {
-            service
-                .outbox(SCOPE)
-                .unwrap()
-                .into_iter()
-                .filter(|intent| intent.kind == "wake_matter_thread" && intent.state == "pending")
-                .count()
+        let mailbox = || {
+            let db = rusqlite::Connection::open_with_flags(
+                home.path().join(peer_store::matter::MATTER_DATABASE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_row("SELECT count(*) FROM worker_mailbox", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
         };
-        let before = wakes(&service);
+        let before = mailbox();
         service
             .matter_post(
                 SCOPE,
@@ -4336,7 +4349,7 @@ mod tests {
                 "worker",
             )
             .unwrap();
-        assert_eq!(wakes(&service), before);
+        assert_eq!(mailbox(), before);
         assert_latest_seq(&service, matter, 2);
         service
             .matter_post(
@@ -4345,7 +4358,11 @@ mod tests {
                 "worker",
             )
             .unwrap();
-        assert!(wakes(&service) > before);
+        // No Worker was admitted for this collaboration log. A question
+        // remains visible without manufacturing a runnable mailbox entry.
+        assert_eq!(mailbox(), before);
+        let log = service.collaboration_events(SCOPE, matter, 2, 50).unwrap();
+        assert_eq!(log["events"][0]["kind"], "question");
         assert_latest_seq(&service, matter, 3);
         service
             .matter_submit(

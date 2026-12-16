@@ -173,14 +173,15 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             "missing-dispatch",
             Some(WorkerCheckoutFailure::ParentConversationMissing),
         ),
+        ("dispatch-success", handoff, None),
+        ("same-engine-handoff", handoff, None),
+        ("cross-engine-handoff", handoff, None),
         (
             "expired-lease",
             handoff,
             Some(WorkerCheckoutFailure::LeaseChanged),
         ),
-        ("dispatch-success", handoff, None),
-        ("same-engine-handoff", handoff, None),
-        ("cross-engine-handoff", handoff, None),
+        ("launch-race", handoff, None),
     ] {
         let receipt = service
             .dispatch_supervised(
@@ -232,19 +233,31 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             receipt
         };
         let matter = receipt["matterId"].as_str().unwrap();
-        let session = receipt["runId"].as_str().unwrap();
+        let session = receipt["sessionId"].as_str().unwrap();
+        let run_id = receipt["runId"].as_str().unwrap();
         let plan = host
             .supervisor()
             .find_plan_by_session(scope, session)
             .unwrap();
         let tree = PathBuf::from(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
         assert_eq!(git(&tree, &["rev-parse", "HEAD"]), base);
+        let logical = host
+            .supervisor()
+            .matter_parent(scope, matter, parent)
+            .unwrap();
+        assert_eq!(plan["delegationOrigin"]["parentConversationId"], logical);
+        assert_eq!(
+            host.conversations()
+                .read_metadata(session)
+                .unwrap()
+                .metadata
+                .unwrap()["parentConversationId"],
+            logical
+        );
         if failure == Some(WorkerCheckoutFailure::ParentConversationMissing) {
-            // Preserve the trusted dispatch provenance on the Plan. A damaged
-            // Worker reference must stop checkout without losing the receipt.
-            let mut plan = plan;
-            plan["delegationOrigin"]["parentConversationId"] = json!(handoff);
-            host.supervisor().save_plan_json(&plan).unwrap();
+            host.conversations()
+                .fixture_edit_metadata(session, |m| m["parentConversationId"] = Value::Null)
+                .unwrap();
         }
         let db =
             rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap();
@@ -252,18 +265,20 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
         let count: u64 = db
             .query_row(
                 "SELECT count(*) FROM matter_run_leases WHERE run_id=?1",
-                [session],
+                [run_id],
                 |row| row.get(0),
             )
             .unwrap();
         assert_eq!(count, 0, "{operation} queued without a lease");
         let future = crate::parse_iso_ms(&now()).unwrap() + 120_000;
-        assert_eq!(
-            service
-                .reclaim_expired_runs_at(host.supervisor(), scope, future, &now())
-                .unwrap(),
-            0
-        );
+        if operation != "launch-race" {
+            assert_eq!(
+                service
+                    .reclaim_expired_runs_at(host.supervisor(), scope, future, &now())
+                    .unwrap(),
+                0
+            );
+        }
         assert_eq!(
             service.get(scope, matter, &DetailPage::default()).unwrap()["runs"][0]["state"],
             "queued"
@@ -326,6 +341,55 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             handoff
         };
         host.supervisor().promote_queued(scope, true).unwrap();
+        if operation == "launch-race" {
+            let bot = profile.registration_id.as_deref().unwrap();
+            let proof = service
+                .store
+                .read(scope, |r| {
+                    r.unwrap().preflight_worker(
+                        bot,
+                        matter,
+                        plan["planId"].as_str().unwrap(),
+                        session,
+                        0,
+                        1,
+                    )
+                })
+                .unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let now = chrono::Utc::now().timestamp_millis();
+            let outcomes = std::thread::scope(|t| {
+                let claim = || {
+                    let store = MatterService::new(&home);
+                    barrier.wait();
+                    store.store.claim_preflight_worker(&proof, now)
+                };
+                let a = t.spawn(claim);
+                let b = t.spawn(claim);
+                [a.join().unwrap(), b.join().unwrap()]
+            });
+            assert_eq!(
+                outcomes.iter().filter(|r| r.is_ok()).count(),
+                1,
+                "{outcomes:?}"
+            );
+            let active: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM matter_run_leases WHERE run_id=? AND state='active'",
+                    [run_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(active, 1);
+            assert!(
+                service
+                    .store
+                    .claim_preflight_worker(&proof, now + 1)
+                    .is_err()
+            );
+            assert!(!tree.join("worker-prompt-observed").exists());
+            continue;
+        }
         let result = host
             .run_promoted_external_worker(
                 scope,
@@ -362,7 +426,15 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
 
             let detail = service.get(scope, matter, &DetailPage::default()).unwrap();
             let run = &detail["runs"][0];
-            assert_eq!(run["state"], "settled");
+            if failure == WorkerCheckoutFailure::LeaseChanged {
+                assert_eq!(run["state"], "unknown", "{run}");
+                let effects:i64=db.query_row("SELECT (SELECT count(*) FROM matter_results WHERE matter_id=?1)+(SELECT count(*) FROM worker_mailbox WHERE matter_id=?1 AND kind='settled')",[matter],|r|r.get(0)).unwrap();
+                assert_eq!(effects, 0);
+                assert!(!tree.join("worker-prompt-observed").exists());
+                host.assert_no_physical_task(scope, matter).unwrap();
+                continue;
+            }
+            assert_eq!(run["state"], "settled", "{run}");
             assert_eq!(run["engine"], "antigravity_acp");
             assert_eq!(run["failureStage"], "preflight");
             assert_eq!(run["failureReasonCode"], json!(failure));
@@ -370,14 +442,14 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             assert_eq!(service.meta(matter, session)["externalSessionAlive"], false);
             assert!(!tree.join("worker-prompt-observed").exists());
 
-            let lease: String = db
+            let count: i64 = db
                 .query_row(
-                    "SELECT state FROM matter_run_leases WHERE run_id=?1",
-                    [session],
-                    |row| row.get(0),
+                    "SELECT count(*) FROM matter_run_leases WHERE matter_id=?",
+                    [matter],
+                    |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(lease, "released");
+            assert_eq!(count, 0, "preflight rejection must never mint a lease");
             if home
                 .join("project-runtime/execution-resources.sqlite")
                 .is_file()
@@ -386,63 +458,48 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
                 assert!(!resources.has_worker_checkout(scope, session).unwrap());
             }
 
-            assert!(service.wake_events(scope).unwrap().iter().any(|event| {
-                event["targetConversationId"] == matter
-                    && event["payload"]["failureStage"] == "preflight"
-            }));
+            let logical: String = db
+                .query_row(
+                    "SELECT logical_conversation_id FROM matters WHERE scope=? AND matter_id=?",
+                    [scope, matter],
+                    |r| r.get(0),
+                )
+                .unwrap();
             let receipts = || {
-                host.conversations()
-                    .read_execution_history(target)
-                    .unwrap()
-                    .history
-                    .messages
-                    .into_iter()
-                    .filter(|msg| msg["card"] == "matter_run_failure")
-                    .collect::<Vec<_>>()
+                db.query_row("SELECT
+                (SELECT count(*) FROM matter_results WHERE run_id=?1 AND execution_outcome='failed' AND verification_status='skipped'),
+                (SELECT count(*) FROM worker_mailbox WHERE run_id=?1 AND kind='settled'),
+                (SELECT count(*) FROM timeline_outbox WHERE entity_id=?1 AND entity_kind='reservation' AND purpose='notice' AND target_logical_conversation_id=?2)",
+                [run_id,&logical],|r|Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?))).unwrap()
             };
-            let first = receipts();
-            assert_eq!(first.len(), 1);
-            assert_eq!(first[0]["cards"][0]["matterId"], matter);
-            assert_eq!(
-                first[0]["cards"][0]["failureCode"],
-                "runtime_checkout_unverified"
-            );
-            host.assert_no_physical_task(scope, matter).unwrap();
-            let at = now();
-            let reply_id = format!("reply-{session}");
-            host.conversations().append_message_idempotent(matter,&json!({
-                "id":reply_id,"role":"assistant","kind":"agent_reply","content":"任务受阻，请检查权限。","createdAt":at
-            }),&at,None).unwrap();
-            let events = service
-                .wake_events(scope)
-                .unwrap()
-                .into_iter()
-                .filter(|e| e["sessionId"] == session && e["payload"]["status"] == "failed")
-                .collect::<Vec<_>>();
-            assert!(!events.is_empty());
+            let started: bool = db
+                .query_row(
+                    "SELECT started_at IS NOT NULL FROM matter_runs WHERE run_id=?",
+                    [run_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let expected = if started { (1, 1, 0) } else { (0, 0, 1) };
             for _ in 0..2 {
-                service
-                    .publish_failure_reply(scope, target, matter, &events, &reply_id)
-                    .unwrap();
+                host.settle_worker_matter(scope);
+                host.assert_no_physical_task(scope, matter).unwrap();
+                assert_eq!(receipts(), expected);
+                assert!(
+                    !host
+                        .conversations()
+                        .read_execution_history(target)
+                        .unwrap()
+                        .history
+                        .messages
+                        .iter()
+                        .any(|msg| msg["cards"][0]["matterId"] == matter)
+                );
             }
-            assert_eq!(
-                host.conversations()
-                    .read_execution_history(target)
-                    .unwrap()
-                    .history
-                    .messages
-                    .iter()
-                    .filter(|m| m["content"] == "任务受阻，请检查权限。")
-                    .count(),
-                1
-            );
-            // Replay the persisted intent after the conversation commit.
-            db.execute("UPDATE matter_outbox SET state='pending' WHERE matter_id=?1 AND kind='emit_run_failure_receipt'", [matter]).unwrap();
-            host.settle_worker_matter(scope);
-            host.settle_worker_matter(scope);
-            assert_eq!(receipts(), first);
         } else {
-            let result = result.unwrap();
+            let result = result.unwrap_or_else(|e|{
+                let facts:(String,i64,i64,String)=db.query_row("SELECT r.state,r.version,c.version,c.progress_json->>'phase' FROM matter_runs r JOIN worker_checkpoints c USING(run_id) WHERE r.run_id=?",[run_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+                panic!("{operation} {e:?}, run/checkpoint={facts:?}, process_started={}",tree.join("worker-prompt-observed").exists())
+            });
             assert_eq!(result.status, "completed", "{:?}", result.stop);
             let completed = host
                 .supervisor()
@@ -464,7 +521,10 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
                 "applied"
             );
             host.settle_worker_matter(scope);
-            for target in [handoff, successor] {
+            for target in [handoff, successor]
+                .into_iter()
+                .take(if target == successor { 2 } else { 1 })
+            {
                 assert!(
                     !host
                         .conversations()
@@ -483,97 +543,4 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             );
         }
     }
-}
-
-#[test]
-fn user_cancellation_does_not_create_a_failure_transition() {
-    assert_eq!(
-        failure_transition(
-            &json!({"state":"settled","hostStatus":"cancelled","failureCode":"CANCELLED"})
-        ),
-        None,
-    );
-    assert_eq!(
-        failure_transition(&json!({"state":"settled","hostStatus":"result_ready"})),
-        None,
-    );
-}
-
-#[test]
-fn failure_card_is_unique_per_run_and_epoch_even_across_transitions_and_replay() {
-    let home = tempfile::tempdir().unwrap();
-    let workspace = tempfile::tempdir().unwrap();
-    let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-    let (entry, profile) = host
-        .bind_workspace(workspace.path(), Some("Receipts"))
-        .unwrap();
-    let scope = &entry.workspace_id;
-    let main = profile.agent_conversation_id.as_deref().unwrap();
-    let service = MatterService::new(home.path());
-    let matter = service
-        .create_user(
-            scope,
-            "new",
-            Brief {
-                title: "Receipt identity".into(),
-                goal: "Verify epochs".into(),
-                constraints: vec![],
-                done_means: DoneMeans::Text("Receipts match".into()),
-            },
-        )
-        .unwrap();
-    let matter = matter_id(&matter.receipt).unwrap();
-    let plan = json!({"delegationOrigin":{"parentConversationId":main}});
-    let at = now();
-    service
-        .store
-        .write(scope, |tx| -> Result<()> {
-            let doc = tx.get(matter)?;
-            for (sequence, (session, epoch, state, status)) in [
-                ("run-a", 0, "unknown", "interrupted"),
-                ("run-a", 0, "settled", "failed"),
-                ("run-a", 1, "settled", "failed"),
-                ("run-b", 0, "settled", "failed"),
-                ("run-a", 1, "settled", "failed"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let id = format!("receipt-activity-{sequence}");
-                let run = json!({
-                    "sessionId":session,"followUpEpoch":epoch,
-                    "state":state,"hostStatus":status,
-                });
-                let mut activity = Activity {
-                    activity_id: id.clone(),
-                    seq: 0,
-                    kind: "status_changed".into(),
-                    actor_kind: "host".into(),
-                    body: String::new(),
-                    payload: run.clone(),
-                    operation_id: id,
-                    created_at: at.clone(),
-                };
-                tx.activity(matter, &mut activity)?;
-                service.enqueue_run_failure_receipt(tx, scope, &doc, &activity, &plan, &run)?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    service.pump(host.supervisor(), scope, main).unwrap();
-    service.pump(host.supervisor(), scope, main).unwrap();
-    let messages = host
-        .conversations()
-        .read_execution_history(main)
-        .unwrap()
-        .history
-        .messages;
-    let failures: Vec<_> = messages
-        .iter()
-        .filter(|row| row["card"] == "matter_run_failure")
-        .collect();
-    assert_eq!(failures.len(), 3);
-    assert_eq!(failures[0]["cards"][0]["transition"], "outcome_unknown");
-    assert_eq!(failures[1]["cards"][0]["transition"], "failed");
-    assert_eq!(failures[2]["cards"][0]["transition"], "failed");
 }

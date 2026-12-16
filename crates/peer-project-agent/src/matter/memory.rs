@@ -266,26 +266,6 @@ pub(crate) fn legacy_ref(item: &crate::MemoryItem) -> Option<MemoryRef> {
 }
 
 impl MatterService {
-    #[cfg(test)]
-    pub(super) fn store_candidate(
-        &self,
-        scope: &str,
-        intent: &peer_store::matter::OutboxIntent,
-    ) -> Result<bool> {
-        let refs = self.read(scope, |read| {
-            Ok(read
-                .ok_or(MatterStoreError::NotFound)?
-                .memory_refs_for(&intent.matter_id)?)
-        })?;
-        self.persist_candidate(
-            scope,
-            &intent.matter_id,
-            &intent.activity_id,
-            &intent.payload,
-            refs,
-        )
-    }
-
     pub fn collect_memory_deliveries(
         &self,
         k: &mut peer_store::matter::v10::MatterKernelV10,

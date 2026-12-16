@@ -17,146 +17,8 @@ fn versions(revision: u64, brief: u64) -> MatterVersions {
     }
 }
 
-#[tokio::test]
-async fn incomplete_matter_run_wakes_replay_after_restart_without_a_false_receipt() {
-    use crate::test_model::{mock_model, sse_text, start_mock_server};
-    use crate::{NativeProjectHost, TurnEndKind};
-    use peer_runtime::CancellationToken;
-    use std::time::Duration;
-    use tokio::net::TcpListener;
-
-    for (kind, interrupted) in [
-        ("matter_run_accepted", false),
-        ("matter_run_gate_settled", false),
-        ("matter_run_accepted", true),
-    ] {
-        let home = tempfile::tempdir().unwrap();
-        let checkout = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
-        let host = NativeProjectHost::new(home.path(), "before-restart", Some(1)).unwrap();
-        let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
-        host.ensure_lease(&entry.workspace_id).unwrap();
-        let scope = &entry.workspace_id;
-        let created = service.create_user(scope, "create", brief()).unwrap();
-        let matter = created.receipt["matterId"].as_str().unwrap();
-        let activity = created.receipt["activityId"].as_str().unwrap();
-        service
-            .store
-            .write(scope, |tx| {
-                tx.enqueue(
-                    matter,
-                    activity,
-                    "wake_matter_thread",
-                    &json!({"wakeKind": kind}),
-                )
-            })
-            .unwrap();
-        let events = service.wake_events(scope).unwrap();
-        assert_eq!(events.len(), 1);
-        let event_id = &events[0]["eventId"];
-        let receipts = |host: &NativeProjectHost| {
-            host.conversations()
-                .fold_committed(matter, Vec::new, |receipts, row, _| {
-                    receipts.extend(row["meta"].get("matterWakeEventIds").cloned());
-                    Ok(())
-                })
-                .unwrap()
-                .0
-        };
-        let cancel = CancellationToken::new();
-        let report = if interrupted {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
-            let model = mock_model(&endpoint);
-            let (report, _socket) = tokio::join!(
-                host.tick_foreground(scope, &model, json!({}), &cancel),
-                async {
-                    let (socket, _) =
-                        tokio::time::timeout(Duration::from_secs(5), listener.accept())
-                            .await
-                            .unwrap()
-                            .unwrap();
-                    cancel.cancel();
-                    socket
-                },
-            );
-            report
-        } else {
-            let server = start_mock_server(vec![Box::new(|_| sse_text(""))]);
-            host.tick_foreground(scope, &mock_model(&server.endpoint), json!({}), &cancel)
-                .await
-        };
-        let turn = report.unwrap().last_turn.unwrap();
-        assert!(receipts(&host).is_empty(), "{kind}: {:?}", turn.end);
-        if interrupted {
-            assert_eq!(service.wake_events(scope).unwrap(), events);
-        } else {
-            // Failed matter wakes enter 15s backoff instead of spinning immediately,
-            // while remaining pending (no false receipt) until due again.
-            assert!(service.wake_events(scope).unwrap().is_empty());
-            let now_ms = crate::parse_iso_ms(&crate::now_iso()).unwrap_or(0);
-            let due_later = service.wake_events_at(scope, now_ms + 20_000).unwrap();
-            assert_eq!(due_later.len(), 1);
-            assert_eq!(due_later[0]["eventId"], *event_id);
-            assert_eq!(due_later[0]["payload"]["wakeRetry"]["attempts"], 1);
-            assert_eq!(due_later[0]["payload"]["wakeRetry"]["status"], "backoff");
-        }
-        assert!(turn.has_pending_matter_wake());
-        assert_eq!(
-            turn.end,
-            if interrupted {
-                TurnEndKind::UserStopped
-            } else {
-                TurnEndKind::Failed {
-                    code: "model_empty_response".into(),
-                }
-            }
-        );
-        host.release_all_leases();
-        drop(host);
-
-        if !interrupted {
-            // Fast-forward past the 15s backoff window so the restarted host can replay immediately.
-            let db_path = home.path().join(peer_store::matter::MATTER_DATABASE);
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
-            let raw: String = conn
-                .query_row(
-                    "SELECT payload_json FROM matter_outbox WHERE kind='wake_matter_thread' AND state='pending'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let mut payload: Value = serde_json::from_str(&raw).unwrap();
-            payload["wakeRetry"]["nextAttemptMs"] = json!(1);
-            conn.execute(
-                "UPDATE matter_outbox SET payload_json=?1 WHERE kind='wake_matter_thread' AND state='pending'",
-                rusqlite::params![payload.to_string()],
-            )
-            .unwrap();
-        }
-
-        let restarted = NativeProjectHost::new(home.path(), "after-restart", Some(1)).unwrap();
-        let server = start_mock_server(vec![Box::new(move |request| {
-            assert!(request["messages"].to_string().contains(kind));
-            sse_text("NO_REPLY")
-        })]);
-        let turn = restarted
-            .tick_foreground(
-                scope,
-                &mock_model(&server.endpoint),
-                json!({}),
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap()
-            .last_turn
-            .unwrap();
-        assert!(matches!(turn.end, TurnEndKind::QuietSettled { .. }));
-        assert!(service.wake_events(scope).unwrap().is_empty());
-        assert_eq!(receipts(&restarted), [json!([event_id])]);
-    }
-}
-
+// Crash windows, quiet settlement and retry are exercised against the leased
+// result mailbox in vnext::tests and peer_store::matter::v10::tests.
 #[test]
 fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
     let home = tempfile::tempdir().unwrap();
@@ -211,9 +73,15 @@ fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
             .unwrap()
             .replay
     );
-    let replay = service.wake_events(scope).unwrap();
-    assert_eq!(replay.len(), 1);
-    assert_eq!(replay[0]["targetConversationId"], id);
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM timeline_outbox t JOIN matters m ON m.logical_conversation_id=t.target_logical_conversation_id WHERE m.matter_id=? AND t.entity_kind='activity' AND t.purpose='notice' AND t.payload_json->>'$.notice.requestId'=?2",[id,request],|r|r.get::<_,usize>(0)).unwrap(),1);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM gate_continuation", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
     assert_eq!(
         service.get(scope, id, &DetailPage::default()).unwrap()["matter"]["needsYou"],
         false
@@ -259,19 +127,15 @@ fn matter_waits_answers_replays_and_requires_exact_waiver_authority() {
             .unwrap()
             .replay
     );
-    let intents = service.outbox(scope).unwrap();
+    assert!(service.outbox(scope).unwrap().is_empty());
+    assert_eq!(db.query_row("SELECT count(*) FROM timeline_outbox WHERE entity_kind='delivery' AND purpose='card' AND entity_id=?",[delivered.receipt["activityId"].as_str().unwrap()],|r|r.get::<_,usize>(0)).unwrap(),1);
     assert_eq!(
-        intents
-            .iter()
-            .filter(|intent| intent.kind == "emit_delivery_light_card")
-            .count(),
-        1
-    );
-    assert_eq!(
-        intents
-            .iter()
-            .filter(|intent| intent.kind == "memory_delivery_candidate")
-            .count(),
+        db.query_row(
+            "SELECT count(*) FROM memory_delivery_candidates WHERE matter_id=?",
+            [id],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
         0
     );
     let reopened = service
@@ -381,19 +245,38 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
     let delivered = apply().unwrap();
     assert_eq!(delivered.receipt["status"], "delivered");
     assert!(apply().unwrap().replay);
-    let intents = service.outbox(scope).unwrap();
-    assert_eq!(intents.len(), 2);
-    let candidate = intents
-        .iter()
-        .find(|intent| intent.kind == "memory_delivery_candidate")
+    let mut k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let bot = crate::BotProfileStore::new(home.path())
+        .read(scope)
+        .unwrap()
+        .registration_id
         .unwrap();
-    assert!(service.store_candidate(scope, candidate).unwrap());
-    assert!(service.store_candidate(scope, candidate).unwrap());
+    let state = k.workspace_writer_state(scope).unwrap().unwrap();
+    let fence = peer_store::matter::v10::Fence {
+        workspace: scope,
+        owner: &state.owner,
+        generation: state.generation,
+        now: chrono::Utc::now().timestamp_millis(),
+    };
+    let pending = k.pending_memory_deliveries(fence, &bot).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        service
+            .collect_memory_deliveries(&mut k, fence, &bot)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        service
+            .collect_memory_deliveries(&mut k, fence, &bot)
+            .unwrap(),
+        0
+    );
     let governance = crate::memory::migration::open_memory_governance(home.path()).unwrap();
     let candidate = governance
         .candidate(
             &MemoryScopeKey::project(scope).unwrap(),
-            &format!("matter-{}", candidate.activity_id),
+            &format!("matter-{}", pending[0].activity),
         )
         .unwrap()
         .unwrap();

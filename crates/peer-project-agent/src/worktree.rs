@@ -719,23 +719,6 @@ pub(crate) fn verify_binding(binding: &Value) -> bool {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn candidate_target_checkout(binding: &Value) -> (Option<bool>, Option<bool>) {
-    let Some(target) = binding["targetWorkspacePath"].as_str().map(Path::new) else {
-        return (None, None);
-    };
-    let dirty = local_checkout_git(target, &["status", "--porcelain=v1"])
-        .ok()
-        .map(|status| !status.is_empty());
-    let tip_changed = binding["targetBranch"]
-        .as_str()
-        .zip(binding["expectedTargetTip"].as_str())
-        .and_then(|(branch, tip)| {
-            resolve_commit(target, &format!("refs/heads/{branch}")).map(|head| head != tip)
-        });
-    (dirty, tip_changed)
-}
-
 pub(crate) fn in_place_delivery_head(binding: &Value) -> Option<String> {
     let root = Path::new(binding["repoRoot"].as_str()?);
     let common = Path::new(binding["repoCommonDir"].as_str()?);

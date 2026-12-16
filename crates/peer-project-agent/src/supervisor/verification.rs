@@ -1432,23 +1432,9 @@ mod tests {
             peer_protocol::project_matter::MatterLifecycleState::Working
         );
 
-        let inbox = crate::ProjectInbox::new(home.path()).list_recent(&ws_id, 20);
-        assert!(
-            inbox.iter().any(|ev| {
-                ev["kind"] == "report_available"
-                    && ev["payload"]["error"] == "verifier_timeout"
-                    && ev["payload"]["recommendedNextAction"].is_string()
-            }),
-            "expected inbox timeout wake, got {inbox:?}"
-        );
-        let wakes = service.wake_events(&ws_id).unwrap();
-        assert!(
-            wakes.iter().any(|ev| {
-                ev["kind"] == "verification_timeout"
-                    && ev["sessionId"] == session_id
-                    && ev["payload"]["error"] == "verifier_timeout"
-            }),
-            "expected Matter outbox verification_timeout wake, got {wakes:?}"
-        );
+        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap();
+        let notices:usize=db.query_row("SELECT count(*) FROM matter_activities a JOIN timeline_outbox t ON t.entity_id=a.activity_id WHERE a.matter_id=? AND t.entity_kind='activity' AND t.purpose='notice' AND a.payload_json->>'error'='verifier_timeout' AND a.payload_json->>'recommendedNextAction' IS NOT NULL",[&matter_id],|r|r.get(0)).unwrap();
+        assert_eq!(notices, 1);
     }
 }

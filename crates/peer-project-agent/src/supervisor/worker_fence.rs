@@ -90,7 +90,9 @@ fn worker_key(plan: &Value, tree: Option<String>) -> Result<WorkerKey, ProjectEr
     };
     Ok(WorkerKey {
         session_id: session.into(),
-        run_id: if epoch == 0 {
+        run_id: if let Some(run) = plan["checkpointRun"].as_str() {
+            run.into()
+        } else if epoch == 0 {
             session.into()
         } else {
             format!("{session}-{epoch}-{attempt}")

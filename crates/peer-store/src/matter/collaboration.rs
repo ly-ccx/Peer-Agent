@@ -17,7 +17,6 @@ const EVENT_KINDS: &[&str] = &[
     "resolution",
 ];
 const AUTHOR_ROLES: &[&str] = &["parent_bot", "worker", "owner", "host"];
-const WAKE_RETRY_DELAYS_MS: [i64; 2] = [15_000, 60_000];
 
 // Event sequence is authoritative for recorded starts. Initial Run facts
 // cover older dispatches without a collaboration start event.
@@ -273,7 +272,7 @@ impl MatterStore {
         run_id: &str,
         now_ms: i64,
     ) -> MatterStoreResult<MatterRunLease> {
-        self.acquire_run_lease_inner(scope, matter_id, run_id, now_ms, None)
+        self.acquire_run_lease_inner(scope, matter_id, run_id, now_ms, None, None)
     }
 
     /// The dossier's Run dispatch can leave lease creation to the Worker. It
@@ -286,7 +285,22 @@ impl MatterStore {
         epoch: u64,
         now_ms: i64,
     ) -> MatterStoreResult<MatterRunLease> {
-        self.acquire_run_lease_inner(scope, matter_id, run_id, now_ms, Some(epoch))
+        self.acquire_run_lease_inner(scope, matter_id, run_id, now_ms, Some(epoch), None)
+    }
+
+    pub fn claim_preflight_worker(
+        &self,
+        proof: &super::v10::WorkerLaunch,
+        now_ms: i64,
+    ) -> MatterStoreResult<MatterRunLease> {
+        self.acquire_run_lease_inner(
+            &proof.workspace,
+            &proof.matter,
+            &proof.session,
+            now_ms,
+            Some(proof.epoch),
+            Some(proof),
+        )
     }
 
     fn acquire_run_lease_inner(
@@ -296,12 +310,14 @@ impl MatterStore {
         run_id: &str,
         now_ms: i64,
         worker_epoch: Option<u64>,
+        proof: Option<&super::v10::WorkerLaunch>,
     ) -> MatterStoreResult<MatterRunLease> {
         if !valid_token(matter_id) || !valid_token(run_id) {
             return Err(MatterStoreError::Invalid);
         }
         self.write(scope, |tx| {
             require_matter(&tx.read, matter_id)?;
+            if let Some(p)=proof { tx.read.verify_worker_launch(p).map_err(|_|MatterStoreError::SessionOwned)?; }
             let session=run_id;
             let bound=worker_epoch.map(|epoch|tx.run(matter_id,session,epoch)).transpose()?;
             let run_id=bound.as_ref().and_then(|r|r["runId"].as_str()).unwrap_or(session);
@@ -553,79 +569,6 @@ impl MatterStore {
                 reclaimed.push(lease);
             }
             Ok(reclaimed)
-        })
-    }
-
-    /// Bounded exponential backoff for `wake_matter_thread` outbox intents:
-    /// failure 1 -> +15s, failure 2 -> +60s, failure 3 -> exhausted (`state = 'unknown'`).
-    pub fn record_wake_outbox_failure(
-        &self,
-        scope: &str,
-        outbox_ids: &[i64],
-        now_ms: i64,
-        reason: &str,
-        turn_id: Option<&str>,
-    ) -> MatterStoreResult<Vec<(String, u64)>> {
-        if outbox_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.write(scope, |tx| {
-            let mut updated = Vec::new();
-            for &id in outbox_ids {
-                let row: Option<(String, String, u64)> = tx
-                    .read
-                    .db
-                    .query_row(
-                        "SELECT o.payload_json, o.matter_id, m.revision
-                         FROM matter_outbox o
-                         JOIN matters m USING (matter_id)
-                         WHERE m.scope=?1 AND o.id=?2
-                           AND o.kind='wake_matter_thread' AND o.state='pending'",
-                        params![scope, id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .optional()?;
-                let Some((payload_json, matter, revision)) = row else {
-                    continue;
-                };
-                let mut payload: Value = serde_json::from_str(&payload_json)?;
-                let attempts = payload["wakeRetry"]["attempts"].as_u64().unwrap_or(0) as usize;
-                let next_attempt_ms = WAKE_RETRY_DELAYS_MS
-                    .get(attempts)
-                    .map(|delay| now_ms.saturating_add(*delay));
-                let next_attempts = attempts.saturating_add(1);
-                let exhausted = next_attempt_ms.is_none();
-                let mut history = payload["wakeRetry"]["history"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                history.push(json!({
-                    "turnId":turn_id, "error":reason,
-                    "attemptMs":now_ms, "nextAttemptMs":next_attempt_ms,
-                }));
-                let retry = &mut payload["wakeRetry"];
-                if !retry.is_object() {
-                    *retry = json!({});
-                }
-                retry["history"] = json!(history);
-                retry["manualRetryCount"] = json!(retry["manualRetryCount"].as_u64().unwrap_or(0));
-                retry["attempts"] = json!(next_attempts);
-                retry["nextAttemptMs"] = json!(next_attempt_ms);
-                retry["exhausted"] = json!(exhausted);
-                retry["status"] = json!(if exhausted { "exhausted" } else { "backoff" });
-                retry["lastError"] = json!(reason);
-                retry["lastAttemptMs"] = json!(now_ms);
-                let next_state = if exhausted { "unknown" } else { "pending" };
-                let changed = tx.read.db.execute(
-                    "UPDATE matter_outbox SET state=?1, payload_json=?2
-                     WHERE id=?3 AND state='pending'",
-                    params![next_state, serde_json::to_string(&payload)?, id],
-                )?;
-                if changed > 0 {
-                    updated.push((matter, revision));
-                }
-            }
-            Ok(updated)
         })
     }
 }
@@ -1046,58 +989,4 @@ fn posix_relative(path: &str) -> bool {
         && path
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
-}
-
-impl MatterRead<'_> {
-    pub fn terminal_wake_id(&self, matter: &str, activity: &str) -> MatterStoreResult<i64> {
-        Ok(self.db.query_row(
-            "SELECT o.id FROM matter_outbox o JOIN matters m USING(matter_id)
-             WHERE m.scope=? AND o.matter_id=? AND o.activity_id=? AND o.kind='wake_matter_thread'",
-            params![self.scope, matter, activity],
-            |r| r.get(0),
-        )?)
-    }
-}
-
-impl MatterWrite<'_> {
-    pub fn settle_superseded_wake(&self, id: i64) -> MatterStoreResult<()> {
-        self.db.execute(
-            "UPDATE matter_outbox SET state='settled',payload_json=json_set(payload_json,'$.settlementReason','superseded')
-             WHERE id=? AND kind='wake_matter_thread' AND state='pending' AND EXISTS(
-                SELECT 1 FROM matters m WHERE m.scope=? AND m.matter_id=matter_outbox.matter_id)",
-            params![id,self.scope],
-        )?;
-        Ok(())
-    }
-
-    pub fn retry_terminal_wake(
-        &self,
-        matter: &str,
-        id: i64,
-        manual: u64,
-        at: i64,
-    ) -> MatterStoreResult<bool> {
-        let changed = self.db.execute(
-            "UPDATE matter_outbox SET state='pending',payload_json=json_set(payload_json,
-               '$.wakeRetry.history',coalesce(json_extract(payload_json,'$.wakeRetry.history'),
-                   json_array(json_extract(payload_json,'$.wakeRetry'))),
-               '$.wakeRetry.manualRetryCount',?1+1,'$.wakeRetry.exhausted',json('false'),
-               '$.wakeRetry.attempts',0,'$.wakeRetry.status','pending','$.wakeRetry.nextAttemptMs',?2)
-             WHERE id=?3 AND matter_id=?4 AND kind='wake_matter_thread' AND (
-                 (state='unknown' AND json_extract(payload_json,'$.wakeRetry.exhausted')=1)
-                 OR (state='settled' AND ?1>=1 AND json_extract(payload_json,'$.wakeKind')='session_ended'
-                     AND json_extract(payload_json,'$.wakeRetry.attempts')=0
-                     AND json_extract(payload_json,'$.wakeRetry.status')='pending'
-                     AND EXISTS(SELECT 1 FROM matters m WHERE m.matter_id=?4 AND m.scope=?5
-                       AND json_extract(m.document,'$.activeRunId')=json_extract(payload_json,'$.sessionId')
-                       AND json_extract(m.document,'$.candidateReview.phase')='review_failed'
-                       AND json_extract(m.document,'$.candidateReview.candidate.runId')=json_extract(payload_json,'$.sessionId')
-                       AND json_extract(m.document,'$.candidateReview.candidate.followUpEpoch')=json_extract(payload_json,'$.followUpEpoch')
-                       AND json_extract(m.document,'$.candidateReview.candidate.resultRevision')=json_extract(payload_json,'$.resultRevision'))))
-               AND coalesce(json_extract(payload_json,'$.wakeRetry.manualRetryCount'),0)=?1
-               AND EXISTS(SELECT 1 FROM matters WHERE scope=?5 AND matter_id=?4)",
-            params![manual,at,id,matter,self.scope],
-        )?;
-        Ok(changed == 1)
-    }
 }

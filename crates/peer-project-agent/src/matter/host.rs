@@ -6,10 +6,8 @@ use crate::{ProjectError, SessionSupervisor};
 use peer_store::ConversationStore;
 use peer_store::matter::{OutboxIntent, RunLeaseExpiry};
 
-#[cfg(test)]
-mod delivery_reply;
-#[cfg(test)]
-mod failure_receipt;
+#[cfg(all(test, unix))]
+mod external_checkout_tests;
 #[cfg(test)]
 mod idle_tests;
 
@@ -41,20 +39,6 @@ impl MatterError {
         };
         ProjectError::code(code)
     }
-}
-
-#[cfg(test)]
-fn wake_intent_is_due(intent: &OutboxIntent, now_ms: i64) -> bool {
-    if intent.state != "pending" {
-        return false;
-    }
-    let retry = &intent.payload["wakeRetry"];
-    if retry["exhausted"].as_bool() == Some(true) || retry["status"].as_str() == Some("exhausted") {
-        return false;
-    }
-    retry["nextAttemptMs"]
-        .as_i64()
-        .is_none_or(|next_ms| next_ms <= now_ms)
 }
 
 fn classify_expired_lease(home: &Path, plan: &Value, meta: &Value) -> RunLeaseExpiry {
@@ -683,102 +667,9 @@ impl MatterService {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn delivery_target_owned(
-        &self,
-        scope: &str,
-        main: &str,
-        target: &str,
-        conversations: &ConversationStore,
-    ) -> Result<bool> {
-        if target == main {
-            return Ok(true);
-        }
-        let target_meta = conversations
-            .read_metadata(target)
-            .map_err(|_| MatterStoreError::Unavailable)?
-            .metadata;
-        Ok(crate::BotProfileStore::new(&self.home)
-            .read(scope)
-            .as_ref()
-            .zip(target_meta.as_ref())
-            .is_some_and(|(profile, meta)| {
-                crate::runtime_binding::direct_conversation_owned(profile, target, meta)
-            }))
-    }
-
     pub(super) fn settle(&self, scope: &str, intent: &OutboxIntent) -> Result<()> {
         self.store.write(scope, |tx| -> Result<()> {
             tx.set_intent_state(intent.id, &intent.state, "settled")?;
-            Ok(())
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wake_events(&self, scope: &str) -> Result<Vec<Value>> {
-        let now_ms = crate::parse_iso_ms(&now()).unwrap_or_default();
-        self.wake_events_at(scope, now_ms)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wake_events_at(&self, scope: &str, now_ms: i64) -> Result<Vec<Value>> {
-        Ok(self.outbox(scope)?.into_iter().filter(|intent| {
-            intent.kind == "wake_matter_thread" && wake_intent_is_due(intent, now_ms)
-        }).map(|intent| json!({
-            "eventId":format!("matter-wake-{}", intent.activity_id),
-            "matterOutboxId":intent.id,"targetConversationId":intent.matter_id,
-            "kind":intent.payload["wakeKind"].as_str().unwrap_or("matter_updated"),
-            "workspaceId":scope, "sessionId":intent.payload["sessionId"],"payload":intent.payload
-        })).collect())
-    }
-
-    #[cfg(test)]
-    pub fn record_wake_failure(
-        &self,
-        scope: &str,
-        events: &[Value],
-        now_ms: i64,
-        reason: &str,
-    ) -> Result<usize> {
-        self.record_turn_failure(scope, events, now_ms, reason, None)
-            .map(|rows| rows.len())
-    }
-    #[cfg(test)]
-    pub(crate) fn record_turn_failure(
-        &self,
-        scope: &str,
-        events: &[Value],
-        now_ms: i64,
-        reason: &str,
-        turn: Option<&str>,
-    ) -> Result<Vec<(String, u64)>> {
-        let ids: Vec<i64> = events
-            .iter()
-            .filter_map(|event| event["matterOutboxId"].as_i64())
-            .collect();
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        Ok(self
-            .store
-            .record_wake_outbox_failure(scope, &ids, now_ms, reason, turn)?)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn settle_wakes(&self, scope: &str, events: &[Value]) -> Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        self.store.write(scope, |tx| -> Result<()> {
-            for event in events {
-                if let Some(id) = event["matterOutboxId"].as_i64() {
-                    if event["settlementReason"] == "superseded" {
-                        tx.settle_superseded_wake(id)?;
-                    } else {
-                        tx.set_intent_state(id, "pending", "settled")?;
-                    }
-                }
-            }
             Ok(())
         })
     }
@@ -927,74 +818,12 @@ mod fair_delivery_tests {
     use super::*;
 
     #[test]
-    fn pump_delivers_card_after_120_failed_memory_candidates() {
-        let home = tempfile::tempdir().unwrap();
-        let service = MatterService::new(home.path());
-        let workspace = tempfile::tempdir().unwrap();
-        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-        let (entry, profile) = host
-            .bind_workspace(workspace.path(), Some("Delivery"))
-            .unwrap();
-        let scope = &entry.workspace_id;
-        let main = profile.agent_conversation_id.as_deref().unwrap();
-        let at = "2026-12-03T00:00:00Z";
-        let conversations = ConversationStore::new(home.path());
-        let doc=service.create_user(scope,"create",parse(json!({"title":"Test","goal":"Verify delivery","doneMeans":[{"id":"done","text":"Done"}]})).unwrap()).unwrap();
-        let id = doc.receipt["matterId"].as_str().unwrap();
-        service
-            .store
-            .write(scope, |tx| -> Result<()> {
-                for n in 0..121 {
-                    let key = format!("activity-{n}");
-                    tx.activity(
-                        id,
-                        &mut peer_store::matter::Activity {
-                            activity_id: key.clone(),
-                            seq: 0,
-                            kind: "comment".into(),
-                            actor_kind: "host".into(),
-                            body: String::new(),
-                            payload: json!({}),
-                            operation_id: key.clone(),
-                            created_at: at.into(),
-                        },
-                    )?;
-                    tx.enqueue(
-                        id,
-                        &key,
-                        if n == 120 {
-                            "emit_delivery_light_card"
-                        } else {
-                            "memory_delivery_candidate"
-                        },
-                        &json!({"trust":"verified","deliveredAt":at}),
-                    )?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        // A directory in the database slot makes just the memory destination unavailable.
-        std::fs::create_dir(home.path().join("project-runtime/memory-governance.sqlite")).unwrap();
-        assert!(service.has_work(scope));
-        service.pump(host.supervisor(), scope, main).unwrap();
-        let history = conversations.read_execution_history(main).unwrap();
-        assert_eq!(
-            history
-                .history
-                .messages
-                .iter()
-                .filter(|row| row["id"] == "matter-delivery-activity-120")
-                .count(),
-            1
-        );
-        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
-            .unwrap();
-        let pending:i64=db.query_row("SELECT count(*) FROM matter_outbox WHERE kind='memory_delivery_candidate' AND state='pending'",[],|r|r.get(0)).unwrap();
-        assert_eq!(pending, 120);
+    fn timeline_delivers_card_after_120_failed_memory_candidates() {
+        super::assert_delivery_fairness(120, 120);
     }
 
     #[test]
-    fn expired_run_lease_reclaims_zombie_running_run_stops_timer_and_wakes_parent() {
+    fn expired_run_lease_reclaims_zombie_without_false_settlement() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
@@ -1128,12 +957,23 @@ mod fair_delivery_tests {
                 .any(|ev| ev.run_id.as_deref() == Some(session_id) && ev.kind == "progress")
         );
 
-        let wakes = service.wake_events(scope).unwrap();
+        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM worker_mailbox WHERE matter_id=? AND kind='settled'",
+                [matter],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+            0
+        );
         assert!(
-            wakes
-                .iter()
-                .any(|ev| ev["kind"] == "worker_lease_expired" && ev["sessionId"] == session_id),
-            "expected worker_lease_expired wake, got {wakes:?}"
+            host.conversations()
+                .read_metadata(matter)
+                .unwrap()
+                .metadata
+                .is_none()
         );
 
         // Reconciliation preserves the recorded interruption and timer even
@@ -1178,7 +1018,7 @@ mod fair_delivery_tests {
     }
 
     #[test]
-    fn reconcile_runs_emits_wake_when_running_worker_transitions_to_unknown() {
+    fn unknown_worker_never_emits_a_settled_mail() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
@@ -1196,7 +1036,7 @@ mod fair_delivery_tests {
                     title: "Abnormal transition wake".into(),
                     goal: "Notify parent when worker crashes into unknown".into(),
                     constraints: vec![],
-                    done_means: DoneMeans::Text("Emit wake_matter_thread".into()),
+                    done_means: DoneMeans::Text("Deliver the scheduled notice".into()),
                 },
             )
             .unwrap();
@@ -1267,12 +1107,23 @@ mod fair_delivery_tests {
             .collect();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0]["cards"][0]["transition"], "outcome_unknown");
-        let wakes = service.wake_events(scope).unwrap();
+        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM worker_mailbox WHERE matter_id=? AND kind='settled'",
+                [matter],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+            0
+        );
         assert!(
-            wakes
-                .iter()
-                .any(|ev| ev["kind"] == "matter_run_interrupted" && ev["sessionId"] == session_id),
-            "expected matter_run_interrupted wake, got {wakes:?}"
+            host.conversations()
+                .read_metadata(matter)
+                .unwrap()
+                .metadata
+                .is_none()
         );
     }
 
@@ -2006,3 +1857,100 @@ mod fair_delivery_tests {
 
 #[cfg(test)]
 mod receipt_tests;
+
+#[cfg(test)]
+pub(super) fn assert_delivery_fairness(backlog: usize, card_index: usize) {
+    use crate::vnext::{actions::acquire_fence, projection::Main};
+    use peer_store::matter::v10::MatterKernelV10;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let host = crate::NativeProjectHost::new(home.path(), "fair", Some(1)).unwrap();
+    let (entry, profile) = host
+        .bind_workspace(workspace.path(), Some("Delivery"))
+        .unwrap();
+    let w = &entry.workspace_id;
+    host.ensure_lease(w).unwrap();
+    let b = profile.registration_id.as_deref().unwrap();
+    let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+    let l = k.logical_for_bot(w, b).unwrap().unwrap();
+    let service = MatterService::new(home.path());
+    let doc = service
+        .create_user(
+            w,
+            "create",
+            parse(json!({"title":"Test","goal":"Verify delivery","doneMeans":"Done"})).unwrap(),
+        )
+        .unwrap();
+    let id = doc.receipt["matterId"].as_str().unwrap();
+    let at = "2026-12-04T00:00:00Z";
+    service
+        .store
+        .write(w, |tx| -> Result<()> {
+            for n in 0..=backlog {
+                let key = format!("event-{n}");
+                tx.activity(
+                    id,
+                    &mut peer_store::matter::Activity {
+                        activity_id: key.clone(),
+                        seq: 0,
+                        kind: "comment".into(),
+                        actor_kind: "host".into(),
+                        body: String::new(),
+                        payload: json!({}),
+                        operation_id: key.clone(),
+                        created_at: at.into(),
+                    },
+                )?;
+                let payload = json!({"trust":"verified","deliveredAt":at});
+                if n == card_index {
+                    tx.publish_card(id, &key, "delivery", &payload)?;
+                } else {
+                    tx.queue_memory_delivery(id, &key, &payload)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    std::fs::create_dir(home.path().join("project-runtime/memory-governance.sqlite")).unwrap();
+    for _ in 0..2 {
+        let f = acquire_fence(
+            &host,
+            &mut k,
+            Main {
+                workspace: w,
+                bot: b,
+                logical: &l,
+            },
+            None,
+        )
+        .unwrap();
+        service.reconcile_controls(host.supervisor(), w).unwrap();
+        while k.commit_next_timeline_item(f, &l).unwrap().is_some() {}
+        let page = k.read_conversation_window(w, b, &l, None, 20).unwrap();
+        assert_eq!(
+            page.messages
+                .iter()
+                .filter(|m| m["entityKind"] == "delivery"
+                    && m["entityId"] == format!("event-{card_index}"))
+                .count(),
+            1
+        );
+        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM memory_delivery_candidates WHERE state='pending'",
+                [],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+            backlog
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM worker_mailbox", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+    }
+}

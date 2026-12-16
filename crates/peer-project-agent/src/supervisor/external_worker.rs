@@ -82,68 +82,7 @@ impl SessionSupervisor {
         }
         let matter_id = origin["matterId"].as_str();
         let local_cancel = cancel.child_token();
-        let mut lease = {
-            let _transition = self.transition_lock()?;
-            let latest = self.read_plan(plan_id)?;
-            self.authorize_plan(&latest)?;
-            Self::check_episode_generation(plan, &latest)?;
-            if !owns()
-                || local_cancel.is_cancelled()
-                || latest["delegationOrigin"]["phase"] != "running"
-                || latest["deliveryBinding"] != *binding
-                || crate::session_projection::frozen_runtime_identity(&latest).is_some()
-            {
-                return Err(ProjectError::code("session_state_changed"));
-            }
-            matter_id
-                .map(|matter| {
-                    let token = crate::matter::admit_external_run(
-                        &self.data_home,
-                        workspace,
-                        matter,
-                        session,
-                        cwd,
-                        binding["baselineCommit"].as_str(),
-                        Some(epoch),
-                    )
-                    .map_err(|error| match error {
-                        crate::matter::MatterError::Store(
-                            peer_store::matter::MatterStoreError::SessionOwned,
-                        ) => ProjectError::code("session_state_changed"),
-                        _ => WorkerCheckoutFailure::LeaseChanged.into(),
-                    })?
-                    .ok_or(WorkerCheckoutFailure::LeaseChanged)?;
-                    let run = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
-                        .and_then(|k| {
-                            k.resolve_active_run_authority(
-                                workspace,
-                                session,
-                                epoch as i64,
-                                origin["attemptNo"].as_i64().unwrap_or(1),
-                            )
-                        })
-                        .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?
-                        .filter(|r| r.run.matter_id == matter)
-                        .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
-                    Ok::<_, ProjectError>(WorkerRunLease::new(
-                        &self.data_home,
-                        workspace,
-                        matter,
-                        &run.run.run_id,
-                        token,
-                        &local_cancel,
-                    ))
-                })
-                .transpose()?
-        };
-        let lost_lease = lease.as_ref().map(|lease| lease.lost.clone());
-        let lease_token = lease.as_ref().map(|lease| lease.token);
-        let lease_run = lease.as_ref().map(|l| l.run.clone());
-        let lease_lost = || {
-            lost_lease
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-        };
+        let preflight = self.bound_worker_preflight(plan)?;
         let mut selection: super::runtime_identity::WorkerSelection =
             serde_json::from_value(origin["workerRuntimeSelection"].clone())
                 .map_err(|_| ProjectError::code("invalid_runtime_binding"))?;
@@ -166,7 +105,7 @@ impl SessionSupervisor {
         };
         tokio::select! {
             biased;
-            _ = local_cancel.cancelled() => return Err(cancelled_start(lease_lost())),
+            _ = local_cancel.cancelled() => return Err(cancelled_start(false)),
             result = admit_worker_instance(&instance, &selection.binding, permissions) =>
                 result.map_err(|error| ProjectError::new(error.code, json!(error).to_string()))?,
         }
@@ -189,52 +128,6 @@ impl SessionSupervisor {
             turn_id: attempt.clone(),
             attempt_id: attempt,
         };
-        let mut last_frozen = None;
-        let mut freeze = |identity: &RuntimeFrozenIdentity, session_ref: &str| {
-            let _transition = self.transition_lock().map_err(|error| error.code)?;
-            let mut latest = self.read_plan(plan_id).map_err(|error| error.code)?;
-            if !owns()
-                || local_cancel.is_cancelled()
-                || access.snapshot().ok() != Some(policy)
-                || latest["delegationOrigin"]["phase"] != "running"
-                || latest["deliveryBinding"] != *binding
-            {
-                return Err("runtime_authority_changed");
-            }
-            Self::check_episode_generation(plan, &latest).map_err(|error| error.code)?;
-            if let (Some(matter), Some(token)) = (matter_id, lease_token)
-                && crate::matter::beat_external_lease(
-                    &self.data_home,
-                    workspace,
-                    matter,
-                    lease_run.as_deref().ok_or("runtime_authority_changed")?,
-                    token,
-                )
-                .is_err()
-            {
-                if let Some(lost) = &lost_lease {
-                    lost.cancel();
-                }
-                local_cancel.cancel();
-                return Err("runtime_checkout_unverified");
-            }
-            latest["delegationOrigin"]["runtimeAdmission"] = json!({
-                "identity":identity,"generation":generation,"epoch":epoch,
-            });
-            latest["delegationOrigin"]["workerConversationId"] = json!(session);
-            self.write_plan(&latest).map_err(|error| error.code)?;
-            if let Some(matter) = origin["matterId"].as_str() {
-                crate::matter::remember_external_session(
-                    &self.data_home,
-                    matter,
-                    session,
-                    session_ref,
-                )
-                .map_err(|_| "matter_worker_session_record_failed")?;
-            }
-            last_frozen = Some(identity.clone());
-            Ok(())
-        };
         let bridge = WorkerBridge::with_access(instance.kind(), permissions.peer_native())
             .map_err(ProjectError::code)?;
         let (allowed, provider) = bridge.projection();
@@ -243,6 +136,7 @@ impl SessionSupervisor {
         let mut allowed =
             filter_worker_bridge_capabilities(&allowed, &capabilities.allowlist, read_only);
         let runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
+            .with_worker_launch(preflight.clone())
             .with_worker_runtime(frozen.clone(), workspace, origin["matterId"].as_str())
             .with_delegated_contract(DelegatedTaskContract {
                 session_id: session.to_owned(),
@@ -253,7 +147,8 @@ impl SessionSupervisor {
                 ..Default::default()
             })
             .with_verified_delivery_scope(cwd, plan_id)?;
-        let authority = || !lease_lost() && owns() && access.snapshot().ok() == Some(policy);
+        let authority =
+            || !local_cancel.is_cancelled() && owns() && access.snapshot().ok() == Some(policy);
         let turn = crate::runner::external_launch::ExternalTurn {
             home: &self.data_home,
             workspace,
@@ -268,7 +163,7 @@ impl SessionSupervisor {
         };
         let launched = tokio::select! {
             biased;
-            _ = local_cancel.cancelled() => return Err(cancelled_start(lease_lost())),
+            _ = local_cancel.cancelled() => return Err(cancelled_start(false)),
             result = turn.launch_resources(&instance, &frozen, &local_cancel) => result?,
         };
         let crate::runner::external_launch::ExternalLaunch {
@@ -290,13 +185,6 @@ impl SessionSupervisor {
             Ok(spec) => spec,
             Err(error) => return Ok(outcome("failed", String::new(), 0, Some(error.code))),
         };
-        if let (Some(spec), Some(control)) = (&spec, &mut control) {
-            control.bind_worker_spec(
-                spec.revision,
-                &spec.artifact.sha256,
-                lease_token.map(|token| (epoch, token)),
-            );
-        }
         if let Some(model) = launch.model() {
             selection.binding.model = Some(model.to_owned());
             frozen.model = Some(model.to_owned());
@@ -326,12 +214,6 @@ impl SessionSupervisor {
                 providers,
             )
             .await;
-        if lease_lost() {
-            if let Ok(tools) = tool_host {
-                let _ = Box::pin(tools.finish()).await;
-            }
-            return Err(WorkerCheckoutFailure::LeaseChanged.into());
-        }
         let mut tools = tool_host?;
         if !crate::worktree::verify_binding(binding) {
             Box::pin(tools.finish()).await?;
@@ -472,9 +354,6 @@ impl SessionSupervisor {
             resume_choice,
             Some(crate::matter::ResumeChoice::RefuseUnknown)
         ) {
-            if let Some(lease) = &mut lease {
-                lease.retain();
-            }
             return self.retain_external_unknown(plan, workspace, session, owns);
         }
         let resume = match resume_choice {
@@ -491,7 +370,7 @@ impl SessionSupervisor {
         };
         if local_cancel.is_cancelled() {
             Box::pin(tools.finish()).await?;
-            return Err(cancelled_start(lease_lost()));
+            return Err(cancelled_start(false));
         }
         let without_control = spec.as_ref().map(|spec| {
             spec.inline_prompt(&self.data_home)
@@ -511,6 +390,130 @@ impl SessionSupervisor {
             },
             (None, _) => prompt,
         };
+        let observer = self
+            .process_group(plan)
+            .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
+        if !authority() || !crate::worktree::verify_binding(binding) {
+            Box::pin(tools.finish()).await?;
+            return Err(ProjectError::code("runtime_authority_changed"));
+        }
+        let acquire = || {
+            let _transition = self.transition_lock()?;
+            let latest = self.read_plan(plan_id)?;
+            self.authorize_plan(&latest)?;
+            Self::check_episode_generation(plan, &latest)?;
+            if !owns()
+                || local_cancel.is_cancelled()
+                || latest["delegationOrigin"]["phase"] != "running"
+                || latest["deliveryBinding"] != *binding
+                || crate::session_projection::frozen_runtime_identity(&latest).is_some()
+            {
+                return Err(ProjectError::new(
+                    "session_state_changed",
+                    "preflight binding changed",
+                ));
+            }
+            matter_id
+                .map(|matter| {
+                    let token = crate::matter::admit_external_run(
+                        &self.data_home,
+                        workspace,
+                        matter,
+                        session,
+                        cwd,
+                        binding["baselineCommit"].as_str(),
+                        preflight.as_ref(),
+                    )
+                    .map_err(|error| match error {
+                        crate::matter::MatterError::Store(
+                            peer_store::matter::MatterStoreError::SessionOwned,
+                        ) => ProjectError::new("session_state_changed", "launch CAS lost"),
+                        _ => WorkerCheckoutFailure::LeaseChanged.into(),
+                    })?
+                    .ok_or(WorkerCheckoutFailure::LeaseChanged)?;
+                    let run = preflight
+                        .as_ref()
+                        .ok_or(WorkerCheckoutFailure::LeaseChanged)?;
+                    Ok::<_, ProjectError>(WorkerRunLease::new(
+                        &self.data_home,
+                        workspace,
+                        matter,
+                        &run.run,
+                        token,
+                        &local_cancel,
+                    ))
+                })
+                .transpose()
+        };
+        let mut lease = match acquire() {
+            Ok(l) => l,
+            Err(e) => {
+                Box::pin(tools.finish()).await?;
+                return Err(e);
+            }
+        };
+
+        let lost_lease = lease.as_ref().map(|lease| lease.lost.clone());
+        let lease_token = lease.as_ref().map(|lease| lease.token);
+        let lease_run = lease.as_ref().map(|l| l.run.clone());
+        let lease_lost = || {
+            lost_lease
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        };
+        if let (Some(spec), Some(control)) = (&spec, &mut control) {
+            control.bind_worker_spec(
+                spec.revision,
+                &spec.artifact.sha256,
+                lease_token.map(|token| (epoch, token)),
+            );
+        }
+        let mut last_frozen = None;
+        let mut freeze = |identity: &RuntimeFrozenIdentity, session_ref: &str| {
+            let _transition = self.transition_lock().map_err(|error| error.code)?;
+            let mut latest = self.read_plan(plan_id).map_err(|error| error.code)?;
+            if !owns()
+                || local_cancel.is_cancelled()
+                || access.snapshot().ok() != Some(policy)
+                || latest["delegationOrigin"]["phase"] != "running"
+                || latest["deliveryBinding"] != *binding
+            {
+                return Err("runtime_authority_changed");
+            }
+            Self::check_episode_generation(plan, &latest).map_err(|error| error.code)?;
+            if let (Some(matter), Some(token)) = (matter_id, lease_token)
+                && crate::matter::beat_external_lease(
+                    &self.data_home,
+                    workspace,
+                    matter,
+                    lease_run.as_deref().ok_or("runtime_authority_changed")?,
+                    token,
+                )
+                .is_err()
+            {
+                if let Some(lost) = &lost_lease {
+                    lost.cancel();
+                }
+                local_cancel.cancel();
+                return Err("runtime_checkout_unverified");
+            }
+            latest["delegationOrigin"]["runtimeAdmission"] = json!({
+                "identity":identity,"generation":generation,"epoch":epoch,
+            });
+            latest["delegationOrigin"]["workerConversationId"] = json!(session);
+            self.write_plan(&latest).map_err(|error| error.code)?;
+            if let Some(matter) = origin["matterId"].as_str() {
+                crate::matter::remember_external_session(
+                    &self.data_home,
+                    matter,
+                    session,
+                    session_ref,
+                )
+                .map_err(|_| "matter_worker_session_record_failed")?;
+            }
+            last_frozen = Some(identity.clone());
+            Ok(())
+        };
         let transport = WorkerTransport {
             home: &self.data_home,
             cwd,
@@ -524,9 +527,6 @@ impl SessionSupervisor {
         if let Some(lease) = &mut lease {
             lease.retain();
         }
-        let observer = self
-            .process_group(plan)
-            .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
         let result = observer
             .observe(launch.run(transport.run(
                 &bridge,

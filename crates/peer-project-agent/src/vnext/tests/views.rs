@@ -380,3 +380,82 @@ fn vnext_projection_legacy_finalization_never_exports_raw_diagnostics() {
         }
     }
 }
+
+#[test]
+fn finalization_routes_only_once_to_authorized_main_across_engines_and_outcomes() {
+    for engine in ["peer", "codex", "claude_code", "acp"] {
+        for outcome in ["completed", "cancelled", "failed"] {
+            let (dir, k, l) = fixture(engine);
+            let mut h = VNextHost {
+                kernel: k,
+                hook: (),
+            };
+            let facts = db::Evidence {
+                outcome,
+                ..evidence()
+            };
+            let result = h.settle(op("settled"), R, facts).unwrap();
+            let ctx = claim(&mut h.kernel, &l, 100);
+            let stale = Target {
+                run: Run {
+                    epoch: 0,
+                    ..SETTLED
+                },
+                ..target()
+            };
+            assert!(
+                h.finish(
+                    op("stale"),
+                    stale,
+                    &ctx,
+                    &Files,
+                    Reply::Summary("wrong generation")
+                )
+                .is_err()
+            );
+            assert!(
+                h.finish(op("blank"), target(), &ctx, &Files, Reply::Summary(" "))
+                    .is_err()
+            );
+            assert!(h.flush(F, &l).unwrap().is_none());
+            let reply = if outcome == "cancelled" {
+                Reply::NoReply
+            } else {
+                Reply::Summary("signed conclusion")
+            };
+            h.finish(op("finish"), target(), &ctx, &Files, reply)
+                .unwrap();
+            assert!(
+                h.finish(
+                    op("duplicate"),
+                    target(),
+                    &ctx,
+                    &Files,
+                    Reply::Summary("second")
+                )
+                .is_err()
+            );
+            let anchor = h.flush(F, &l).unwrap();
+            drop(h);
+            let mut k = Kernel::open_isolated(dir.path()).unwrap();
+            assert!(k.commit_next_timeline_item(F, &l).unwrap().is_none());
+            assert_eq!(snap(&k, &l).results[0].result_id, result);
+            assert!(
+                k.read_conversation_window("w", "bot", "m", None, 20)
+                    .is_err()
+            );
+            let page = k
+                .read_conversation_window("w", "bot", &l, None, 20)
+                .unwrap();
+            if outcome == "cancelled" {
+                assert!(anchor.is_none() && page.messages.is_empty());
+            } else {
+                assert_eq!(page.messages.len(), 1);
+                let msg = &page.messages[0];
+                assert_eq!(msg["id"], anchor.unwrap());
+                assert_eq!(msg["entityId"], result);
+                assert_eq!(msg["payload"]["summary"], "signed conclusion");
+            }
+        }
+    }
+}

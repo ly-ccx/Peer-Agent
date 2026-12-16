@@ -15,6 +15,40 @@ fn required(value: &Value) -> Result<&str, ProjectError> {
 }
 
 impl SessionSupervisor {
+    pub(super) fn bound_worker_preflight(
+        &self,
+        plan: &Value,
+    ) -> Result<Option<db::WorkerLaunch>, ProjectError> {
+        use peer_protocol::project_matter::WorkerCheckoutFailure;
+        let o = &plan["delegationOrigin"];
+        let Some(matter) = o["matterId"].as_str() else {
+            return Ok(None);
+        };
+        let workspace = required(&o["workspaceId"])?;
+        let session = required(&o["sessionId"])?;
+        let plan_id = required(&plan["planId"])?;
+        let epoch = o["followUpEpoch"].as_u64().ok_or_else(unconfirmed)?;
+        let attempt = o["attemptNo"].as_u64().ok_or_else(unconfirmed)?;
+        let bot = self
+            .profiles
+            .read_strict(workspace)?
+            .filter(|p| p.is_active() && p.workspace_id == workspace)
+            .and_then(|p| p.registration_id)
+            .ok_or(WorkerCheckoutFailure::MatterBindingMismatch)?;
+        let proof = MatterStore::new(&self.data_home)
+            .read(workspace, |r| {
+                r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
+                    .preflight_worker(&bot, matter, plan_id, session, epoch, attempt)
+            })
+            .map_err(|_| WorkerCheckoutFailure::LeaseChanged)?;
+        if o["parentConversationId"] != proof.logical {
+            return Err(WorkerCheckoutFailure::ParentConversationOwnerMismatch.into());
+        }
+        if plan["checkpointRun"] != proof.run {
+            return Err(WorkerCheckoutFailure::LeaseChanged.into());
+        }
+        Ok(Some(proof))
+    }
     pub(super) fn start_bound_worker_lease(
         &self,
         plan: &Value,
@@ -25,15 +59,9 @@ impl SessionSupervisor {
             return Ok(None);
         };
         let workspace = required(&origin["workspaceId"])?;
-        let session = required(&origin["sessionId"])?;
+        let proof = self.bound_worker_preflight(plan)?.ok_or_else(unconfirmed)?;
         let lease = MatterStore::new(&self.data_home)
-            .acquire_worker_run_lease(
-                workspace,
-                matter,
-                session,
-                origin["followUpEpoch"].as_u64().unwrap_or(0),
-                chrono::Utc::now().timestamp_millis(),
-            )
+            .claim_preflight_worker(&proof, chrono::Utc::now().timestamp_millis())
             .map_err(|_| unconfirmed())?;
         Ok(Some(external_worker::WorkerRunLease::new(
             &self.data_home,
@@ -45,6 +73,49 @@ impl SessionSupervisor {
         )))
     }
 
+    pub(crate) fn cancel_bound_reservation(
+        &self,
+        w: &str,
+        expected: &Value,
+        operation: &str,
+        reason: &str,
+    ) -> Result<Value, ProjectError> {
+        let _guard = self.transition_lock()?;
+        let mut plan = self.read_plan(required(&expected["planId"])?)?;
+        Self::check_episode_generation(expected, &plan)?;
+        let o = &plan["delegationOrigin"];
+        let bot = self
+            .profiles
+            .read_strict(w)?
+            .filter(|p| p.is_active())
+            .and_then(|p| p.registration_id)
+            .ok_or_else(unconfirmed)?;
+        let matter = required(&o["matterId"])?;
+        let session = required(&o["sessionId"])?;
+        let plan_id = required(&plan["planId"])?;
+        let epoch = o["followUpEpoch"].as_u64().ok_or_else(unconfirmed)?;
+        let attempt = o["attemptNo"].as_u64().ok_or_else(unconfirmed)?;
+        let proof = MatterStore::new(&self.data_home)
+            .read(w, |r| {
+                r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
+                    .preflight_worker(&bot, matter, plan_id, session, epoch, attempt)
+            })
+            .map_err(|_| unconfirmed())?;
+        if !proof.is_reserved()
+            || plan["checkpointRun"] != proof.run
+            || self.has_live_episode(&plan)
+            || !o["runtimeAdmission"].is_null()
+        {
+            return Err(unconfirmed());
+        }
+        plan["delegationOrigin"]["cancellation"] =
+            json!({"phase":"completed","operationId":operation,"reason":reason});
+        plan["status"] = json!("cancelled");
+        self.persist_matter_terminal(&mut plan, None)?;
+        Ok(
+            json!({"disposition":"cancelled","fenced":false,"runId":proof.run,"sessionId":proof.session,"followUpEpoch":epoch}),
+        )
+    }
     pub(super) fn persist_matter_terminal(
         &self,
         plan: &mut Value,
@@ -103,6 +174,17 @@ impl SessionSupervisor {
         let op = db::Operation { fence, key: &key };
         let uncertain = origin["runtimeOutcome"] == "unknown";
         let cancellation = &origin["cancellation"];
+        use peer_protocol::project_matter::WorkerCheckoutFailure;
+        let checkout_failure = if plan["failure"]["code"] == WorkerCheckoutFailure::CODE
+            && plan["failure"]["diagnostic"]["failureStage"] == "preflight"
+        {
+            serde_json::from_value::<WorkerCheckoutFailure>(
+                plan["failure"]["diagnostic"]["failureReasonCode"].clone(),
+            )
+            .ok()
+        } else {
+            None
+        };
         let kind = match (row.state.as_str(), outcome, token) {
             ("waiting", "cancelled", None)
                 if cancellation["phase"] == "completed"
@@ -141,7 +223,9 @@ impl SessionSupervisor {
                 })
             }
             ("reserved", "failed", None)
-                if plan["failure"]["launchRejected"] == true
+                if checkout_failure
+                    .is_some_and(|reason| reason != WorkerCheckoutFailure::LeaseChanged)
+                    || plan["failure"]["launchRejected"] == true
                     || plan["failure"]["failureV1"].is_object()
                     || plan["failure"]["runtimeAdmission"].is_object() =>
             {
@@ -211,6 +295,14 @@ impl SessionSupervisor {
             } else {
                 "infra_unavailable"
             };
+            let mut verified = review.clone();
+            if verified.is_object()
+                && let Some(receipt) = plan["runner"]["verifierRuns"]
+                    .as_array()
+                    .and_then(|r| r.last())
+            {
+                verified["verifierReceipt"] = receipt.clone();
+            }
             k.record_verification(
                 db::Operation {
                     fence,
@@ -223,7 +315,7 @@ impl SessionSupervisor {
                 &result,
                 1,
                 status,
-                review,
+                &verified,
             )
             .map_err(|_| unconfirmed())?;
         } else if let Some(kind) = kind.filter(|_| {
@@ -240,6 +332,7 @@ impl SessionSupervisor {
                 cancellation,
                 plan["failure"]["code"],
                 plan["failure"]["failureV1"],
+                checkout_failure,
                 token
             ]));
             let proof = db::HostTermination {
@@ -251,6 +344,7 @@ impl SessionSupervisor {
                         && s.len() <= 96
                         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 }),
+                checkout_failure,
                 receipt_digest: &digest,
             };
             let receipt = format!("proof:{key}");

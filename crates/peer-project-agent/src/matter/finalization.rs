@@ -26,6 +26,11 @@ pub(super) fn projection(
     let mut state = json!({"kind":kind,"resultId":result,"resultRevision":result,
         "sessionId":run["sessionId"],"followUpEpoch":run["followUpEpoch"],
         "expectedVersion":run["resultVersion"],"canRetry":kind=="exhausted"});
+    if kind == "running"
+        && let Some(at) = run["finalizationStartedAt"].as_str()
+    {
+        state["startedAt"] = json!(at);
+    }
     if kind == "completed" {
         state["replyMessageId"] = run["replyMessageId"].clone();
         state["summary"] = json!(candidate_review::safe_excerpt(

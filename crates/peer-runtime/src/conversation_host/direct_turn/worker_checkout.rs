@@ -71,6 +71,29 @@ impl NativeConversationRuntime {
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or(Failure::ParentConversationMissing)?;
+        if let Some(matter) = contract.matter_id.as_deref() {
+            let p = self
+                .worker_launch
+                .as_ref()
+                .ok_or(Failure::MatterBindingMismatch)?;
+            if parent != p.logical {
+                return Err(Failure::ParentConversationOwnerMismatch);
+            }
+            if p.workspace != workspace
+                || p.matter != matter
+                || p.session != contract.session_id
+                || p.epoch != contract.follow_up_epoch
+                || Some(p.plan.as_str()) != contract.plan_id.as_deref()
+            {
+                return Err(Failure::MatterBindingMismatch);
+            }
+            return MatterStore::new(&self.home)
+                .read(workspace, |read| {
+                    read.ok_or(MatterStoreError::NotFound)?
+                        .verify_worker_launch(p)
+                })
+                .map_err(|_| Failure::MatterBindingMismatch);
+        }
         let root = bot["id"].as_str().ok_or(Failure::ScopeMismatch)?;
         let parents = ConversationStore::new(&self.home);
         let parent_meta;
@@ -93,30 +116,12 @@ impl NativeConversationRuntime {
             }
             return Err(Failure::ScopeMismatch);
         }
-        if metadata["role"] == "matter_thread" && metadata["mode"] == "project_agent" {
-            if metadata["parentConversationId"] != root {
-                return Err(Failure::ParentConversationOwnerMismatch);
-            }
-            if contract.matter_id.as_deref() != Some(parent) {
-                return Err(Failure::MatterBindingMismatch);
-            }
-            let bound = MatterStore::new(&self.home).read(workspace, |read| {
-                let run = read.ok_or(MatterStoreError::NotFound)?.run(
-                    parent,
-                    &contract.session_id,
-                    contract.follow_up_epoch,
-                )?;
-                Ok::<_, MatterStoreError>(
-                    run["planId"].as_str() == contract.plan_id.as_deref()
-                        && run["sessionId"] == contract.session_id
-                        && matches!(run["state"].as_str(), Some("queued" | "running")),
-                )
-            });
-            return if matches!(bound, Ok(true)) {
-                Ok(())
+        if metadata["role"] == "matter_thread" {
+            return Err(if metadata["parentConversationId"] != root {
+                Failure::ParentConversationOwnerMismatch
             } else {
-                Err(Failure::MatterBindingMismatch)
-            };
+                Failure::MatterBindingMismatch
+            });
         }
         if metadata["role"] == "project_agent"
             && (!metadata["directConversationRoot"].is_null()
@@ -300,27 +305,12 @@ mod tests {
                 check(Some("matter-thread"), None),
                 Err(Failure::MatterBindingMismatch)
             );
-            let storage = MatterStore::new(f.home.path());
-            storage
-                .write(WS, |tx| {
-                    tx.create("matter-thread", json!({
-                    "title":"Matter","goal":"goal","doneMeans":"done","status":"pending",
-                    "revision":1,"briefRevision":1,"origin":{"kind":"explicit_user","ref":"op"},
-                    "needsYou":false,"cancelSettling":false,"deliveryHistory":[],
-                    "createdAt":AT,"updatedAt":AT,"lastEffectiveChangeAt":AT
-                }))?;
-                    tx.link_run(
-                        "matter-thread",
-                        "session",
-                        0,
-                        &json!({
-                            "role":"worker","executionMode":"write","state":"queued",
-                            "planId":"plan","sessionId":"session","followUpEpoch":0,
-                        }),
-                    )
-                })
-                .unwrap();
-            assert_eq!(check(Some("matter-thread"), Some("matter-thread")), Ok(()));
+            for parent in ["root", "handoff", "matter-thread", "missing"] {
+                assert_eq!(
+                    check(Some(parent), Some("matter-thread")),
+                    Err(Failure::MatterBindingMismatch)
+                );
+            }
             assert_eq!(
                 f.check(Some("root"), None, &f.primary, &f.identity, WS),
                 Err(Failure::WorktreeRootUnmanaged)

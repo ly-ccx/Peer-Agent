@@ -478,6 +478,7 @@ pub struct NativeConversationRuntime {
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
+    worker_launch: Option<peer_store::matter::v10::WorkerLaunch>,
     worker_runtime: Option<(
         peer_protocol::runtime_harness::RuntimeFrozenIdentity,
         String,
@@ -532,6 +533,7 @@ impl NativeConversationRuntime {
             delegated_materials: None,
             delegated_contract: None,
             foreground: None,
+            worker_launch: None,
             worker_runtime: None,
             delegated_write_scope: None,
             parent_notice: None,
@@ -546,6 +548,13 @@ impl NativeConversationRuntime {
     }
     pub fn with_capability_overrides(mut self, overrides: CapabilityOverrides) -> Self {
         self.capability_overrides = overrides;
+        self
+    }
+    pub fn with_worker_launch(
+        mut self,
+        proof: Option<peer_store::matter::v10::WorkerLaunch>,
+    ) -> Self {
+        self.worker_launch = proof;
         self
     }
     pub fn with_worker_runtime(

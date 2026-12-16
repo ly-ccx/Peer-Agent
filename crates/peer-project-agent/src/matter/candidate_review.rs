@@ -1,32 +1,8 @@
 use super::*;
-#[cfg(test)]
-use crate::SessionSupervisor;
 use peer_protocol::project_matter::MatterReviewPhase as Phase;
+#[cfg(test)]
+use std::collections::HashMap;
 use std::sync::LazyLock;
-#[cfg(test)]
-use std::{collections::HashMap, path::PathBuf, sync::Mutex};
-
-#[cfg(test)]
-type ActiveReviewKey = (PathBuf, String, String);
-#[cfg(test)]
-static ACTIVE_REVIEWS: LazyLock<Mutex<HashMap<ActiveReviewKey, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The durable phase is paired with a host-owned live guard. A daemon restart
-/// cannot make a persisted in-flight phase look like an active turn.
-#[cfg(test)]
-pub(crate) struct ReviewWakeGuard(Vec<ActiveReviewKey>);
-
-#[cfg(test)]
-impl Drop for ReviewWakeGuard {
-    fn drop(&mut self) {
-        if let Ok(mut active) = ACTIVE_REVIEWS.lock() {
-            for key in &self.0 {
-                active.remove(key);
-            }
-        }
-    }
-}
 
 fn identity(doc: &Value, run: &Value) -> Option<Value> {
     let revision = run["resultRevision"].as_str()?;
@@ -119,17 +95,12 @@ fn saved_review(saved: &Value) -> Value {
     projected
 }
 
-#[cfg(test)]
-fn wake_key(home: &Path, matter: &str, wake: &str) -> ActiveReviewKey {
-    (home.to_path_buf(), matter.to_owned(), wake.to_owned())
-}
-
 fn phase(review: &Value, value: Phase) -> bool {
     review["phase"] == json!(value)
 }
 
 fn run_phase_started_at(run: &Value) -> Option<&str> {
-    run["updatedAt"]
+    run["phaseStartedAt"]
         .as_str()
         .filter(|value| !value.trim().is_empty())
         .or_else(|| {
@@ -208,7 +179,12 @@ pub(super) fn project_review(
     }
     if let Some(state) = super::finalization::projection(tx, doc, run, home, None, read_reply)? {
         match state["kind"].as_str() {
-            Some("running") => review["phase"] = json!(Phase::Reviewing),
+            Some("running") => {
+                review["phase"] = json!(Phase::Reviewing);
+                if let Some(value) = state["startedAt"].as_str() {
+                    review["startedAt"] = json!(value)
+                }
+            }
             Some("exhausted" | "unknown") => {
                 review["phase"] = json!(Phase::ReviewFailed);
                 review["reasonCode"] = state["lastErrorCode"].clone();
@@ -222,78 +198,6 @@ pub(super) fn project_review(
         }
     }
     Ok(review)
-}
-
-#[cfg(test)]
-impl MatterService {
-    pub(crate) fn begin_candidate_review(
-        &self,
-        supervisor: &SessionSupervisor,
-        scope: &str,
-        events: &mut [Value],
-    ) -> Result<ReviewWakeGuard> {
-        let mut guard = ReviewWakeGuard(Vec::new());
-        for event in events.iter_mut().filter(|event| {
-            event["matterOutboxId"].is_number()
-                && matches!(
-                    event["payload"]["status"].as_str(),
-                    Some("result_ready" | "verification_failed")
-                )
-        }) {
-            let id = event["targetConversationId"].as_str().ok_or_else(invalid)?;
-            let wake = event["eventId"].as_str().ok_or_else(invalid)?;
-            let key = wake_key(&self.home, id, wake);
-            let inserted = ACTIVE_REVIEWS.lock().is_ok_and(|mut active| {
-                if active.contains_key(&key) {
-                    false
-                } else {
-                    active.insert(key.clone(), now());
-                    true
-                }
-            });
-            if !inserted {
-                continue;
-            }
-            guard.0.push(key);
-            // Failed verification can have a live follow-up, but is never an acceptance candidate.
-            if event["payload"]["status"] == "verification_failed" {
-                continue;
-            }
-            let candidate_facts = self.store.write(scope, |tx| -> Result<Value> {
-                let mut doc = tx.get(id)?;
-                let Some(run) = tx.runs(id, 0, 1, false)?.into_iter().next() else {
-                    return Ok(Value::Null);
-                };
-                let projected = review_projection(&self.home, tx, &doc, &run)?;
-                if !phase(&projected, Phase::Reviewing) {
-                    return Ok(Value::Null);
-                }
-                let versions = current_versions(&doc);
-                doc["candidateReview"] = projected.clone();
-                tx.replace(id, versions, &doc)?;
-                Ok(json!({
-                    "candidate":projected["candidate"],
-                    "matterRevision":doc["revision"],
-                    "independentVerification":run["candidateVerifierOutcome"],
-                    "mainTreeDirtyAtDispatch":run["candidateMainTreeDirty"],
-                }))
-            })?;
-            if candidate_facts.is_object() {
-                let mut candidate_facts = candidate_facts;
-                if let Some(plan) = event["payload"]["sessionId"]
-                    .as_str()
-                    .and_then(|session| supervisor.find_plan_by_session(scope, session))
-                {
-                    let (dirty, tip_changed) =
-                        crate::worktree::candidate_target_checkout(&plan["deliveryBinding"]);
-                    candidate_facts["mainTreeDirty"] = json!(dirty);
-                    candidate_facts["targetTipChanged"] = json!(tip_changed);
-                }
-                event["payload"]["candidateReview"] = candidate_facts;
-            }
-        }
-        Ok(guard)
-    }
 }
 
 #[cfg(test)]
@@ -440,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn active_review_verifying_and_submitting_expose_started_at_and_drop_clears_guard() {
+    fn review_started_at_tracks_the_current_finalization_lease() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
@@ -448,6 +352,7 @@ mod tests {
             .bind_workspace(workspace.path(), Some("ReviewTiming"))
             .unwrap();
         let scope = &entry.workspace_id;
+        host.ensure_lease(scope).unwrap();
         let service = MatterService::new(home.path());
         let created = service
             .create_user(
@@ -462,10 +367,9 @@ mod tests {
             )
             .unwrap();
         let id = created.receipt["matterId"].as_str().unwrap();
-        let activity = created.receipt["activityId"].as_str().unwrap();
         let at = "2026-12-13T10:00:00.000Z";
 
-        // Verifying & Submitting prefer run.updatedAt, fall back to run.startedAt, and omit when absent.
+        // Verifying & Submitting prefer the explicit phase start, fall back to run.startedAt, and omit when absent.
         service
             .read(scope, |read| {
                 let read = read.unwrap();
@@ -488,7 +392,7 @@ mod tests {
                     &json!({
                         "hostStatus": "verifying",
                         "startedAt": "2026-12-13T09:50:00.000Z",
-                        "updatedAt": "2026-12-13T09:55:00.000Z",
+                        "phaseStartedAt": "2026-12-13T09:55:00.000Z",
                     }),
                 )?;
                 assert_eq!(verifying_updated["phase"], "verifying");
@@ -523,7 +427,7 @@ mod tests {
                         "state": "running",
                         "hostStatus": "result_ready",
                         "startedAt": "2026-12-13T09:40:00.000Z",
-                        "updatedAt": "2026-12-13T09:58:00.000Z",
+                        "phaseStartedAt": "2026-12-13T09:58:00.000Z",
                     }),
                 )?;
                 assert_eq!(submitting_updated["phase"], "submitting");
@@ -553,69 +457,19 @@ mod tests {
             })
             .unwrap();
 
-        // Reviewing exposes startedAt while the live guard is held and clears cleanly on drop.
-        let run = json!({
-            "sessionId": "run-timing",
-            "state": "settled",
-            "hostStatus": "result_ready",
-            "executionMode": "write",
-            "role": "worker",
-            "briefRevision": 1,
-            "followUpEpoch": 0,
-            "candidateVerifierOutcome": "passed",
-            "resultRevision": at,
-        });
-        service
-            .store
-            .write(scope, |tx| -> Result<()> {
-                let mut doc = tx.get(id)?;
-                let versions = current_versions(&doc);
-                doc["activeRunId"] = json!("run-timing");
-                tx.replace(id, versions, &doc)?;
-                tx.link_run(id, "run-timing", 0, &run)?;
-                tx.notify_task(
-                    id,
-                    activity,
-                    &json!({
-                        "sessionId": "run-timing",
-                        "wakeKind": "session_ended",
-                        "status": "result_ready",
-                        "followUpEpoch": 0,
-                        "resultRevision": at,
-                    }),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-
-        let mut events = service.wake_events(scope).unwrap();
-        assert_eq!(events.len(), 1);
-        let guard = service
-            .begin_candidate_review(host.supervisor(), scope, &mut events)
-            .unwrap();
-
-        let during = service.get(scope, id, &DetailPage::default()).unwrap();
-        let review_during = &during["matter"]["candidateReview"];
-        assert_eq!(review_during["phase"], "reviewing");
-        let started_at = review_during["startedAt"]
-            .as_str()
-            .expect("reviewing phase must include startedAt");
-        assert!(
-            crate::parse_iso_ms(started_at).is_some(),
-            "startedAt must be valid ISO timestamp, got {started_at}"
-        );
-
-        let progress = &during["runs"][0]["finalizationState"];
-        assert_eq!(progress["kind"], "running");
-        assert_eq!(progress["startedAt"], started_at);
-        drop(guard);
-
-        let after = service.get(scope, id, &DetailPage::default()).unwrap();
-        assert_eq!(
-            after["matter"]["candidateReview"]["phase"],
-            "awaiting_review"
-        );
-        assert!(after["matter"]["candidateReview"]["startedAt"].is_null());
+        service.read(scope,|read|{
+            let read=read.unwrap();
+            let doc=read.get(id)?;
+            let mut run=json!({"sessionId":"run-timing","state":"settled","hostStatus":"result_ready","briefRevision":1,"followUpEpoch":0,"resultRevision":"result","resultId":"result","finalizationStatus":"running","finalizationStartedAt":at});
+            let during=review_projection(home.path(),read,&doc,&run)?;
+            assert_eq!(during["phase"],"reviewing");
+            assert_eq!(during["startedAt"],at);
+            run["finalizationStatus"]=json!("pending");
+            let after=review_projection(home.path(),read,&doc,&run)?;
+            assert_eq!(after["phase"],"awaiting_review");
+            assert!(after["startedAt"].is_null());
+            Ok(())
+        }).unwrap();
     }
 
     #[test]

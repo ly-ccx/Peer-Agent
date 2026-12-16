@@ -1262,47 +1262,6 @@ impl MatterWrite<'_> {
         self.bind_worker(id, session, epoch, run)
     }
 
-    pub fn enqueue(
-        &self,
-        id: &str,
-        activity_id: &str,
-        kind: &str,
-        payload: &Value,
-    ) -> MatterStoreResult<()> {
-        self.db.execute("INSERT INTO matter_outbox(matter_id,activity_id,kind,payload_json)
-            SELECT matter_id,?1,?2,?3 FROM matters WHERE scope=?4 AND matter_id=?5 ON CONFLICT DO NOTHING",
-            params![activity_id,kind,encode(payload)?,self.scope,id])?;
-        Ok(())
-    }
-
-    pub fn enqueue_run_failure_receipt(
-        &self,
-        id: &str,
-        activity_id: &str,
-        receipt_keys: [&str; 4],
-        payload: &Value,
-    ) -> MatterStoreResult<()> {
-        self.db.execute(
-            "INSERT INTO matter_outbox(matter_id,activity_id,kind,payload_json)
-             SELECT matter_id,?1,'emit_run_failure_receipt',?2 FROM matters
-             WHERE scope=?3 AND matter_id=?4 AND NOT EXISTS (
-                 SELECT 1 FROM matter_outbox WHERE matter_id=?4 AND kind='emit_run_failure_receipt'
-                      AND json_extract(payload_json,'$.transitionKey') IN (?5,?6,?7,?8)
-             ) ON CONFLICT DO NOTHING",
-            params![
-                activity_id,
-                encode(payload)?,
-                self.scope,
-                id,
-                receipt_keys[0],
-                receipt_keys[1],
-                receipt_keys[2],
-                receipt_keys[3]
-            ],
-        )?;
-        Ok(())
-    }
-
     /// Release the coordination lease of the current settled run. An older
     /// episode cannot release a subsequent epoch of the same session.
     pub fn release_settled_run_lease(

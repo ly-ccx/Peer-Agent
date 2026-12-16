@@ -2335,6 +2335,7 @@ fn adr160_worker_start_only_accepts_the_existing_registered_specification() {
     let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(&repo, Some("Worktree")).unwrap();
     let scope = &entry.workspace_id;
+    host.ensure_lease(scope).unwrap();
     let service = MatterService::new(home.path());
     let opened = service
         .create_user(
@@ -2386,10 +2387,12 @@ fn adr160_worker_start_only_accepts_the_existing_registered_specification() {
     assert_eq!(revised["specRef"], "spec/v2.md");
     assert!(start(id, 2, "spec/v1.md").is_err());
     let root = profile.agent_conversation_id.as_deref().unwrap();
-    assert_eq!(
-        host.supervisor().matter_parent(scope, id, id).unwrap(),
-        root
-    );
+    let l = peer_store::matter::v10::MatterKernelV10::open_live(home.path())
+        .unwrap()
+        .logical_for_bot(scope, profile.registration_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.supervisor().matter_parent(scope, id, id).unwrap(), l);
     let tail =
         crate::supervisor::parent_coordination::fixture_direct_tail(home.path(), scope, root);
     let run = start(id, 2, "spec/v2.md").unwrap();
@@ -2402,23 +2405,24 @@ fn adr160_worker_start_only_accepts_the_existing_registered_specification() {
         .find_plan_by_session(scope, run["run"]["sessionId"].as_str().unwrap())
         .unwrap();
     let origin = &plan["delegationOrigin"];
-    assert_eq!(origin["matterThreadConversationId"], id);
+    assert!(origin["matterThreadConversationId"].is_null());
     assert_ne!(origin["parentConversationId"], id);
-    assert_eq!(origin["parentConversationId"], tail);
+    assert_ne!(origin["parentConversationId"], tail);
+    assert_eq!(origin["parentConversationId"], l);
     crate::supervisor::parent_coordination::assert_matter_target(&plan, id);
     assert_eq!(host.supervisor().list_workspace_plans(scope).len(), 1);
     assert!(start(id, 1, "spec/v1.md").is_err());
     assert_eq!(host.supervisor().list_workspace_plans(scope).len(), 1);
-    // Legacy run-only cancellation cannot manufacture an exit receipt.
+    // A never-started reservation can be cancelled without an execution result.
     let cancel =
         json!({"matterId":id,"operationId":"run-only","reason":"owner","scope":"run_only"});
     let result = service
         .cancel_supervised(host.supervisor(), scope, true, &cancel)
         .unwrap();
     assert_eq!(result["stoppedLive"], false);
-    assert!(result["cancelledRunId"].is_null());
-    assert_eq!(result["worker"]["disposition"], "abandoned");
-    assert_eq!(result["worker"]["fenced"], true);
+    assert_eq!(result["cancelledRunId"], run["run"]["sessionId"]);
+    assert_eq!(result["worker"]["disposition"], "cancelled");
+    assert_eq!(result["worker"]["fenced"], false);
     let replay = service
         .cancel_supervised(host.supervisor(), scope, true, &cancel)
         .unwrap();

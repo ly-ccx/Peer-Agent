@@ -27,6 +27,8 @@ pub struct HostTermination<'a> {
     pub kind: TerminationKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_code: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_failure: Option<peer_protocol::project_matter::WorkerCheckoutFailure>,
     /// SHA-256 of the durable, host-authored decision or process-exit receipt.
     pub receipt_digest: &'a str,
 }

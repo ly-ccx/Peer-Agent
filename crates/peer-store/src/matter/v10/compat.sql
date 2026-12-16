@@ -23,11 +23,22 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
    '$.isolation',r.isolation,'$.deliveryContract',r.delivery_contract,
    '$.state',CASE r.state WHEN 'reserved' THEN 'queued' WHEN 'effect_unknown' THEN 'unknown'
        ELSE r.state END,
+   '$.engine',coalesce(c.resume_json->>'$.workerRuntimeSelection.manifestId',x.resource_json->>'engine'),
+   '$.model',coalesce(c.resume_json->>'$.workerRuntimeSelection.binding.model',x.resource_json->>'model'),
+   '$.effort',coalesce(c.resume_json->>'$.workerRuntimeSelection.binding.effort',x.resource_json->>'effort'),
    '$.startedAt',strftime('%Y-%m-%dT%H:%M:%fZ',r.started_at/1000.0,'unixepoch'),
    '$.endedAt',strftime('%Y-%m-%dT%H:%M:%fZ',r.ended_at/1000.0,'unixepoch'),
    '$.resultId',t.result_id,'$.resultRevision',t.result_id,'$.resultVersion',t.version,
    '$.resultAt',strftime('%Y-%m-%dT%H:%M:%fZ',t.ended_at/1000.0,'unixepoch'),
    '$.failureCode',CASE WHEN r.state='settled' THEN (SELECT c.receipt_json->>'$[1].failure_code'
+      FROM control_operations c WHERE c.scope=r.scope AND c.principal='worker-terminal' AND c.method='termination'
+      AND c.subject_id=r.matter_id AND c.state='committed' AND c.receipt_json->>'$[0].run'=r.run_id
+      AND c.receipt_json->>'$[0].version'=r.version-1) END,
+   '$.failureReasonCode',CASE WHEN r.state='settled' THEN (SELECT c.receipt_json->>'$[1].checkout_failure'
+      FROM control_operations c WHERE c.scope=r.scope AND c.principal='worker-terminal' AND c.method='termination'
+      AND c.subject_id=r.matter_id AND c.state='committed' AND c.receipt_json->>'$[0].run'=r.run_id
+      AND c.receipt_json->>'$[0].version'=r.version-1) END,
+   '$.failureStage',CASE WHEN r.state='settled' THEN (SELECT CASE WHEN c.receipt_json->>'$[1].checkout_failure' IS NOT NULL THEN 'preflight' END
       FROM control_operations c WHERE c.scope=r.scope AND c.principal='worker-terminal' AND c.method='termination'
       AND c.subject_id=r.matter_id AND c.state='committed' AND c.receipt_json->>'$[0].run'=r.run_id
       AND c.receipt_json->>'$[0].version'=r.version-1) END,
@@ -44,11 +55,16 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
      WHEN r.state='waiting' AND m.waiting_json->>'run'=r.run_id THEN 'waiting_agent'
      WHEN r.state='effect_unknown' THEN 'awaiting_outcome' ELSE coalesce(x.resource_json->>'hostStatus',r.state) END,
    '$.replyMessageId',CASE WHEN t.timeline_delivery_status='acked' AND EXISTS(SELECT 1 FROM message_index i WHERE i.message_id=t.finalization_reply_message_id) THEN t.finalization_reply_message_id END,
+   '$.finalizationStartedAt',CASE WHEN t.finalization_status='running' THEN
+       (SELECT a.created_at FROM matter_activities a JOIN worker_mailbox b ON b.run_id=r.run_id AND b.epoch=r.epoch AND b.kind='settled'
+       WHERE a.matter_id=r.matter_id AND b.state='leased' AND a.projection_kind IN ('claim_task_turn','claim_finalization')
+       AND a.payload_json->>'runId'=r.run_id AND a.payload_json->>'epoch'=r.epoch AND a.payload_json->>'leaseGeneration'=b.lease_generation
+       ORDER BY a.seq DESC LIMIT 1) END,
    '$.finalizationSummary',t.finalization_summary,'$.finalizationFailure',json(t.finalization_error_json),
    '$.executionOutcome',t.execution_outcome,'$.verificationStatus',t.verification_status,
    '$.finalizationStatus',t.finalization_status,'$.timelineDeliveryStatus',t.timeline_delivery_status) AS document
  FROM main.matter_runs r JOIN matter_documents m USING(matter_id)
- LEFT JOIN main.run_resources x USING(run_id) LEFT JOIN main.matter_results t USING(run_id);
+ LEFT JOIN main.run_resources x USING(run_id) LEFT JOIN main.matter_results t USING(run_id) LEFT JOIN main.worker_checkpoints c USING(run_id);
 CREATE TEMP VIEW IF NOT EXISTS execution_intents AS
  SELECT c.rowid AS id,c.scope,c.subject_id AS matter_id,c.operation_id AS activity_id,
  c.method AS kind,CASE c.state WHEN 'committed' THEN 'settled' ELSE c.state END AS state,

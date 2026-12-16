@@ -84,6 +84,7 @@ fn checkpoint(plan: &Value) -> Result<WorkerCheckpoint, ProjectError> {
             "status",
             "blockedReason",
             "waitingOnUser",
+            "verifierRuns",
             "startedAt",
             "endedAt",
             "lastHeartbeatAt",
@@ -177,6 +178,22 @@ fn project(row: Value) -> Value {
         "successCriteria":resume["successCriteria"],"evidenceRefs":progress["evidenceRefs"],"version":row["version"],
         "tasks":[{"taskId":"task-1","title":row["title"],"status":progress["taskStatus"],"evidenceRefs":progress["evidenceRefs"]}],
         "preparationAttempt":row["attempt"],"checkpointVersion":row["version"],"checkpointRun":row["runId"]});
+    if row["verification"].is_object() {
+        let mut check = row["verification"].clone();
+        if let Some(receipt) = check
+            .as_object_mut()
+            .and_then(|o| o.remove("verifierReceipt"))
+            && let Some(last) = plan["runner"]["verifierRuns"]
+                .as_array_mut()
+                .and_then(|r| r.last_mut())
+            && last["verifierRunId"].is_string()
+            && last["verifierRunId"] == receipt["verifierRunId"]
+        {
+            *last = receipt.clone();
+            plan["verificationReport"] = json!({"passed": run["verificationStatus"]=="passed", "summary":receipt["summary"],"error":receipt["error"]});
+        }
+        plan["verificationV2"] = check;
+    }
     if let Some(code) = run["failureCode"].as_str().filter(|_| phase == "failed") {
         plan["failure"] = json!({"code":code});
     }
