@@ -14,7 +14,7 @@ pub struct ForegroundExecution<'a> {
     pub lease_generation: i64,
 }
 impl ForegroundExecution<'_> {
-    fn check(&self, db: &Connection) -> Result<()> {
+    fn check(&self, db: &Connection, sealed: bool) -> Result<()> {
         let f = self.fence;
         f.check(db)?;
         if !db.prepare("SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
@@ -23,8 +23,8 @@ impl ForegroundExecution<'_> {
           WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=? AND i.generation=? AND i.binding_json->>'bot'=l.bot_id
           AND i.generation=coalesce((SELECT max(generation) FROM foreground_boundaries b WHERE b.logical_conversation_id=l.logical_conversation_id),0)
           AND a.attempt_id=? AND a.model_turn_id=? AND a.state='running' AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?
-          AND json_type(o.payload_json,'$.matterId') IS NULL")?
-          .exists(params![f.workspace,self.bot,self.logical,self.generation,self.attempt,self.turn,f.owner,self.lease_generation,f.now])?{
+          AND json_type(o.payload_json,'$.matterId') IS NULL AND (a.timeline_message_id IS NOT NULL)=?")?
+          .exists(params![f.workspace,self.bot,self.logical,self.generation,self.attempt,self.turn,f.owner,self.lease_generation,f.now,sealed])?{
             return Err(Error::Fenced)
         }
         Ok(())
@@ -37,6 +37,26 @@ impl MatterKernelV10 {
         c: ForegroundExecution,
         record: &Value,
         refs: &[MemoryRef],
+    ) -> Result<()> {
+        self.write_foreground_record(c, record, refs, false)
+    }
+    pub fn finish_foreground_reply(
+        &mut self,
+        c: ForegroundExecution,
+        record: &Value,
+        refs: &[MemoryRef],
+    ) -> Result<()> {
+        if record["kind"] != "agent_turn" {
+            return Err(Error::Invalid);
+        }
+        self.write_foreground_record(c, record, refs, true)
+    }
+    fn write_foreground_record(
+        &mut self,
+        c: ForegroundExecution,
+        record: &Value,
+        refs: &[MemoryRef],
+        terminal: bool,
     ) -> Result<()> {
         let id = record["id"]
             .as_str()
@@ -55,7 +75,7 @@ impl MatterKernelV10 {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        c.check(&tx)?;
+        c.check(&tx, terminal)?;
         let mut tokens = std::collections::BTreeSet::new();
         for r in refs {
             let key = super::super::erasure::token(&r.scope_key, &r.id);
@@ -73,12 +93,21 @@ impl MatterKernelV10 {
     params![c.logical,c.generation,c.attempt,c.turn,id,digest,raw,tokens])?;
         if n==0 && !tx.prepare("SELECT 1 FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_id=?
     AND digest=? AND record_json IS NOT NULL AND memory_tokens=?")?.exists(params![c.logical,c.generation,c.attempt,c.turn,id,digest,tokens])?{return Err(Error::OperationConflict)}
+        if terminal {
+            one(tx.execute("UPDATE turn_attempts SET state='answered',version=version+1,updated_at=?,lease_owner=NULL,lease_until=NULL
+                WHERE attempt_id=? AND state='running' AND timeline_message_id IS NOT NULL AND lease_generation=? AND model_turn_id=?
+                AND EXISTS(SELECT 1 FROM control_operations o JOIN timeline_outbox t ON t.deterministic_message_id=turn_attempts.timeline_message_id
+                 WHERE o.scope=? AND o.principal=? AND o.operation_id=turn_attempts.idempotency_key AND o.subject_id=turn_attempts.attempt_id AND o.method='turn_answer'
+                 AND o.state='committed' AND o.receipt_json->>'messageId'=t.deterministic_message_id AND o.receipt_json->>'digest'=t.payload_digest
+                 AND t.target_logical_conversation_id=? AND t.entity_kind='attempt' AND t.entity_id=turn_attempts.attempt_id AND t.purpose='answer')",
+                params![c.fence.now,c.attempt,c.lease_generation,c.turn,c.fence.workspace,c.bot,c.logical])?)?;
+        }
         tx.commit()?;
         Ok(())
     }
     pub fn foreground_execution(&self, c: ForegroundExecution, id: &str) -> Result<Option<Value>> {
         let tx = self.db.unchecked_transaction()?;
-        c.check(&tx)?;
+        c.check(&tx, false)?;
         let row=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_id=?",
     params![c.logical,c.generation,c.attempt,c.turn,id],|r|Ok((r.get::<_,Option<String>>(0)?,r.get::<_,String>(1)?))).optional()?;
         let Some((raw, digest)) = row else {
@@ -89,5 +118,63 @@ impl MatterKernelV10 {
             return Err(Error::Corrupt);
         }
         Ok(Some(serde_json::from_str(&raw)?))
+    }
+}
+
+impl MatterKernelV10 {
+    /// Use at each tool admission, including external engines. A durable
+    /// reply makes this attempt ineligible even after host state is lost.
+    pub fn check_foreground_tool(&self, c: ForegroundExecution) -> Result<()> {
+        c.check(&self.db, false)
+    }
+
+    /// Commit the public effect before returning success to the tool. Only
+    /// finish_foreground_reply can then consume the remaining running lease.
+    pub fn seal_foreground_reply(
+        &mut self,
+        c: ForegroundExecution,
+        reply: &Value,
+    ) -> Result<String> {
+        let text = reply["content"].as_str().ok_or(Error::Invalid)?;
+        if reply["kind"] != "agent_reply"
+            || reply["role"] != "assistant"
+            || text.len() > 200_000
+            || (text.trim().is_empty() && reply["cards"].as_array().is_none_or(Vec::is_empty))
+        {
+            return Err(Error::Invalid);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        c.check(&tx, false)?;
+        let (input, key): (String, String) = tx.query_row(
+            "SELECT input_ref,idempotency_key FROM turn_attempts WHERE attempt_id=?",
+            [c.attempt],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let at = crate::lease::stamp(c.fence.now).map_err(|_| Error::Invalid)?;
+        let mut public = reply.clone();
+        public["replyTo"] = json!([input]);
+        public["turnId"] = json!(c.turn);
+        public["createdAt"] = json!(at);
+        public["id"] = json!(deterministic_message_id(
+            c.fence.workspace,
+            c.bot,
+            c.logical,
+            "attempt",
+            c.attempt,
+            "answer"
+        ));
+        let body = json!({"text":text,"replyTo":[input],"attemptId":c.attempt,"createdAt":at,"message":public});
+        let message = v10_timeline::enqueue(
+            &tx, c.fence, c.logical, "attempt", c.attempt, "answer", &body,
+        )?;
+        let digest = hash(body.to_string().as_bytes());
+        tx.execute("INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+          VALUES(?,?,?,'turn_answer',?,'committed',?,?,?)",params![c.fence.workspace,c.bot,key,digest,c.attempt,json!({"messageId":message,"digest":digest}).to_string(),c.fence.now])?;
+        one(tx.execute("UPDATE turn_attempts SET timeline_message_id=?,updated_at=?,version=version+1 WHERE attempt_id=? AND timeline_message_id IS NULL AND state='running' AND lease_generation=?",
+         params![message,c.fence.now,c.attempt,c.lease_generation])?)?;
+        tx.commit()?;
+        Ok(message)
     }
 }

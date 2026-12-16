@@ -224,6 +224,19 @@ impl MatterKernelV10 {
                     )
                     .optional()?
                     .ok_or(Error::Conflict)?;
+                if let Some(sealed)=db.query_row("SELECT timeline_message_id FROM turn_attempts WHERE attempt_id=?",[attempt],|r|r.get::<_,Option<String>>(0))? {
+                    match (&next,&proof) {
+                        (Transition::EffectUnknown,None) if state=="running"=>{},
+                        (Transition::Answered,Some(p)) if state=="effect_unknown" && p.effect_confirmed && p.evidence_ref==sealed && db.prepare(
+                            "SELECT 1 FROM timeline_outbox t JOIN message_index i ON i.message_id=t.deterministic_message_id AND i.payload_digest=t.payload_digest
+                             JOIN control_operations o ON o.scope=? AND o.operation_id=? AND o.subject_id=t.entity_id AND o.method='turn_answer' AND o.state='committed'
+                             JOIN logical_conversations c ON c.logical_conversation_id=t.target_logical_conversation_id AND c.workspace_id=o.scope AND c.bot_id=o.principal
+                             WHERE t.entity_kind='attempt' AND t.entity_id=? AND t.purpose='answer' AND t.target_logical_conversation_id=? AND t.state='acked'
+                             AND t.deterministic_message_id=? AND o.receipt_json->>'messageId'=i.message_id AND o.receipt_json->>'digest'=i.payload_digest"
+                        )?.exists(params![op.fence.workspace,key,attempt,l,sealed])?=>{},
+                        _=>return Err(Error::Fenced)
+                    }
+                }
                 if let Some(p) = &proof {
                     if state != "effect_unknown" || p.operation_ref != key {
                         return Err(Error::Conflict);
@@ -266,7 +279,7 @@ impl MatterKernelV10 {
                 };
                 one(db.execute(
                     "UPDATE turn_attempts SET
-                      state=?,model_turn_id=coalesce(?,model_turn_id),failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=?,retryable=?,updated_at=?,version=version+1
+                      state=?,lease_owner=CASE WHEN ?1 IN ('preparing','running') THEN lease_owner END,lease_until=CASE WHEN ?1 IN ('preparing','running') THEN lease_until END,model_turn_id=coalesce(?,model_turn_id),failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=?,retryable=?,updated_at=?,version=version+1
                       WHERE attempt_id=? AND version=? AND state=?",
                     params![
                         to,
@@ -339,7 +352,7 @@ impl MatterKernelV10 {
            JOIN timeline_outbox t ON t.deterministic_message_id=i.input_ref AND t.target_logical_conversation_id=c.logical_conversation_id
            WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.attempt_id=?
              AND a.version=? AND a.state IN ('preparing','running') AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?
-             AND a.input_id=? AND a.input_ref=? AND i.input_ref=a.input_ref AND i.binding_json IS NOT NULL
+             AND a.input_id=? AND a.input_ref=? AND i.input_ref=a.input_ref AND i.binding_json IS NOT NULL AND a.timeline_message_id IS NULL
              AND t.entity_kind='input' AND t.purpose='input'
              AND (json_type(t.payload_json,'$.matterId') IS NULL OR EXISTS(
                SELECT 1 FROM matters m WHERE m.scope=c.workspace_id AND m.owner_bot_id=c.bot_id
@@ -386,7 +399,7 @@ impl MatterKernelV10 {
         self.write_tx(op,"turn_answer",None,(bot,l,a,text),|db|{
             let operation:String=db.query_row("UPDATE turn_attempts SET state='answered',version=version+1,updated_at=?,
                lease_owner=NULL,lease_until=NULL WHERE attempt_id=? AND version=? AND input_id=? AND input_ref=?
-               AND lease_owner=? AND lease_generation=? AND lease_until>? AND state='running' AND model_turn_id IS NOT NULL
+               AND lease_owner=? AND lease_generation=? AND lease_until>? AND state='running' AND model_turn_id IS NOT NULL AND timeline_message_id IS NULL
                AND logical_conversation_id=? AND EXISTS(SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=?
                AND logical_conversation_id=?) RETURNING idempotency_key",
                params![f.now,a.attempt_id,a.version,a.input_id,a.input_ref,f.owner,a.lease_generation,f.now,l,f.workspace,bot,l],

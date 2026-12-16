@@ -2459,23 +2459,7 @@ fn foreground_execution_is_private_fenced_and_scrubbed() -> Result<()> {
     let home = tempfile::tempdir()?;
     let mut k = MatterKernelV10::open_live(home.path())?;
     let l = k.initialize_workspace(F, 10000, "bot")?;
-    use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
-    let admission = InputAdmission {
-        bot: "bot".into(),
-        generation: 0,
-        policy_revision: 7,
-        provider_digest: "provider".into(),
-        binding: RuntimeBinding::default(),
-        locked: LockedConversationRuntime {
-            kind: RuntimeKind::Peer,
-            instance_id: "original".into(),
-            manifest_id: "peer".into(),
-            account_scope_fingerprint: "old-account".into(),
-            locked_at: "2026-01-01T00:00:00.000Z".into(),
-            handoff_origin: None,
-        },
-    };
-
+    let admission = test_admission();
     let attempt = k.admit_foreground(ForegroundSubmission {
         workspace: "w",
         bot: "bot",
@@ -2571,5 +2555,146 @@ fn racing_initial_open_shares_one_schema_and_excludes_offline_installer() -> Res
     drop(opened);
     let _exclusive = cutover::Cutover::acquire(&root)?;
     assert!(MatterKernelV10::open_live(home.path()).is_err());
+    Ok(())
+}
+
+fn test_admission() -> InputAdmission {
+    use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
+    let admission = InputAdmission {
+        bot: "bot".into(),
+        generation: 0,
+        policy_revision: 7,
+        provider_digest: "provider".into(),
+        binding: RuntimeBinding::default(),
+        locked: LockedConversationRuntime {
+            kind: RuntimeKind::Peer,
+            instance_id: "original".into(),
+            manifest_id: "peer".into(),
+            account_scope_fingerprint: "old-account".into(),
+            locked_at: "2026-01-01T00:00:00.000Z".into(),
+            handoff_origin: None,
+        },
+    };
+
+    admission
+}
+#[test]
+fn sealed_foreground_reply_has_one_effect_and_one_terminal_record() -> Result<()> {
+    for crash in [false, true] {
+        let home = tempfile::tempdir()?;
+        let mut k = MatterKernelV10::open_live(home.path())?;
+        let l = k.initialize_workspace(F, 10000, "bot")?;
+        let attempt = k.admit_foreground(ForegroundSubmission {
+            workspace: "w",
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            input: "in",
+            text: "hello",
+            question: None,
+            admission: Some(&test_admission()),
+            now: F.now,
+        })?;
+        let mut a = k.claim_next_due_input(op("claim"), &l, 200)?.unwrap();
+        k.transition_attempt(op("running"), &attempt, a.version, Transition::Running("t"))?;
+        a.version += 1;
+        let c = ForegroundExecution {
+            fence: F,
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            attempt: &attempt,
+            turn: "t",
+            lease_generation: a.lease_generation,
+        };
+        k.check_foreground_tool(c)?;
+        let reply = json!({"kind":"agent_reply","role":"assistant","content":"visible","cards":[{"kind":"question"}]});
+        let mid = k.seal_foreground_reply(c, &reply)?;
+        drop(k);
+        let mut k = MatterKernelV10::open_live(home.path())?;
+        assert!(k.check_foreground_tool(c).is_err());
+        assert!(k.seal_foreground_reply(c, &reply).is_err());
+        a.version += 1;
+        assert!(k.claimed_input(F, "bot", &l, &a)?.is_none());
+        assert!(
+            k.commit_turn_answer(op("duplicate"), "bot", &l, &a, "late")
+                .is_err()
+        );
+        assert!(
+            k.transition_attempt(op("cancel"), &attempt, a.version, Transition::Cancelled)
+                .is_err()
+        );
+        assert!(
+            k.transition_attempt(op("bypass"), &attempt, a.version, Transition::Answered)
+                .is_err()
+        );
+        let step = json!({"id":"late","turnId":"t","kind":"direct_tool_step"});
+        assert!(k.record_foreground_execution(c, &step, &[]).is_err());
+        assert!(k.finish_foreground_reply(c, &step, &[]).is_err());
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM turn_attempts WHERE state='running' AND lease_owner IS NOT NULL"
+            ),
+            1
+        );
+        let terminal = json!({"id":"final","turnId":"t","kind":"agent_turn","content":""});
+        if crash {
+            let later = Fence { now: 400, ..F };
+            let op = |key| Operation { fence: later, key };
+            assert_eq!(k.reclaim_expired_leases_batch(op("expire"), 10)?.inputs, 1);
+            assert!(k.claim_next_due_input(op("no-replay"), &l, 500)?.is_none());
+            let snap = k.read_bot_projection_snapshot("w", "bot", &l, None, 32)?;
+            let row = &snap.attempts[0];
+            assert_eq!(row.state, "effect_unknown");
+            assert!(k.indexed_answer("w", "bot", &l, row)?.is_none());
+            let proof = || Reconciliation {
+                operation_ref: &row.idempotency_key,
+                evidence_ref: &mid,
+                effect_confirmed: true,
+            };
+            assert!(
+                k.reconcile_effect_unknown(
+                    op("early"),
+                    &attempt,
+                    row.version,
+                    Transition::Answered,
+                    proof()
+                )
+                .is_err()
+            );
+            k.commit_next_timeline_item(later, &l)?;
+            k.commit_next_timeline_item(later, &l)?;
+            assert_eq!(k.indexed_answer("w", "bot", &l, row)?, Some(mid.clone()));
+            k.reconcile_effect_unknown(
+                op("recover"),
+                &attempt,
+                row.version,
+                Transition::Answered,
+                proof(),
+            )?;
+        } else {
+            k.finish_foreground_reply(c, &terminal, &[])?;
+        }
+        assert!(k.finish_foreground_reply(c, &terminal, &[]).is_err());
+        assert_eq!(
+            count(&k.db, "SELECT count(*) FROM foreground_execution_records"),
+            i64::from(!crash)
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM turn_attempts WHERE state='answered' AND lease_owner IS NULL AND lease_until IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM timeline_outbox WHERE purpose='answer' AND payload_json->>'$.message.cards[0].kind'='question'"
+            ),
+            1
+        );
+    }
     Ok(())
 }

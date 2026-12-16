@@ -129,7 +129,7 @@ impl MatterWrite<'_> {
           !self.db.prepare("SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
           JOIN input_admissions i USING(logical_conversation_id,input_id) JOIN timeline_outbox o ON o.deterministic_message_id=i.input_ref
           WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=? AND a.attempt_id=? AND a.model_turn_id=?
-          AND a.version=? AND a.state='running' AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?
+          AND a.version=? AND a.state='running' AND a.timeline_message_id IS NULL AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?
           AND i.binding_json->>'$.locked.instanceId'=? AND o.payload_json->>'matterId' IS ?")?
           .exists(params![self.scope,t.bot,t.logical,t.attempt,t.turn,t.version,f.owner,t.lease_generation,f.now,driver,t.matter])?{
             return Err(E::OperationConflict)
