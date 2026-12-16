@@ -35,6 +35,7 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
      WHEN r.state='running' AND (SELECT e.kind FROM matter_events e WHERE e.matter_id=r.matter_id
        AND e.run_id=r.run_id AND e.kind IN ('submission','revision_request','run_started')
        AND coalesce(e.payload_json->>'late',0)=0 ORDER BY e.seq DESC LIMIT 1)='submission' THEN 'result_ready'
+     WHEN r.state='waiting' AND m.waiting_json->>'run'=r.run_id THEN 'waiting_agent'
      WHEN r.state='effect_unknown' THEN 'awaiting_outcome' ELSE coalesce(x.resource_json->>'hostStatus',r.state) END,
    '$.replyMessageId',CASE WHEN t.timeline_delivery_status='acked' AND EXISTS(SELECT 1 FROM message_index i WHERE i.message_id=t.finalization_reply_message_id) THEN t.finalization_reply_message_id END,
    '$.finalizationSummary',t.finalization_summary,'$.finalizationFailure',json(t.finalization_error_json),

@@ -104,6 +104,32 @@ impl SessionSupervisor {
         let uncertain = origin["runtimeOutcome"] == "unknown";
         let cancellation = &origin["cancellation"];
         let kind = match (row.state.as_str(), outcome, token) {
+            ("waiting", "cancelled", None)
+                if cancellation["phase"] == "completed"
+                    && cancellation["operationId"].is_string() =>
+            {
+                let waiting: Value = serde_json::from_str(
+                    authority
+                        .matter
+                        .waiting_json
+                        .as_deref()
+                        .ok_or_else(unconfirmed)?,
+                )
+                .map_err(|_| unconfirmed())?;
+                if waiting["run"] != row.run_id {
+                    return Err(unconfirmed());
+                }
+                Some(ParkedCancelled {
+                    released_token: waiting["releasedToken"].as_i64().ok_or_else(unconfirmed)?,
+                    question_seq: waiting["seq"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(unconfirmed)?,
+                    checkpoint_version: plan["checkpointVersion"]
+                        .as_i64()
+                        .ok_or_else(unconfirmed)?,
+                })
+            }
             ("reserved", "cancelled", None)
                 if cancellation["phase"] == "completed"
                     && cancellation["operationId"].is_string() =>

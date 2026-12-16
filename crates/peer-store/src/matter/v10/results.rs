@@ -280,6 +280,19 @@ impl Run<'_> {
                   follow_up_epoch=? AND fencing_token=? AND state='active' AND heartbeat_at_ms+ttl_ms>?",
                 params![f.now, r.run, r.matter, r.epoch, lease_token, f.now],
             )?)?;
+        self.finish_released(db, op, digest, outcome, verification, &state)
+    }
+    pub(super) fn finish_released(
+        self,
+        db: &Connection,
+        op: Operation,
+        digest: &str,
+        outcome: &str,
+        verification: &str,
+        state: &str,
+    ) -> Result<String> {
+        let r = self;
+        let f = op.fence;
         one(db.execute("UPDATE matter_runs SET state='settled',ended_at=?,version=version+1 WHERE run_id=? AND version=?
               AND state=?", params![f.now, r.run, r.version, state])?)?;
         let result = id();

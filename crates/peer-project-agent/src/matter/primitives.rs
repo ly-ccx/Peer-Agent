@@ -550,7 +550,21 @@ impl MatterService {
                 false
             };
             if is_run_message {
-                payload["resume"] = json!(!stale);
+                let parked =
+                    kind == "reply" && !stale && doc["waiting"]["releasedToken"].is_number();
+                if parked {
+                    if !matches!(role, "owner" | "parent_bot") {
+                        return Err(invalid());
+                    }
+                    tx.answer_parked_question(
+                        id,
+                        active.ok_or_else(invalid)?,
+                        &target.as_ref().ok_or_else(invalid)?.event_id,
+                        operation,
+                        body,
+                    )?;
+                }
+                payload["resume"] = json!(!stale && !parked);
                 if stale {
                     run_id = target.as_ref().and_then(|target| target.run_id.clone());
                     payload["staleRunReply"] = json!(true);

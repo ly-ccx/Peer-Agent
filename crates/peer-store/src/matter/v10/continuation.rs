@@ -5,6 +5,50 @@ use super::*;
 use crate::matter::{MatterStoreError as E, MatterStoreResult as Stored, MatterWrite};
 
 impl MatterWrite<'_> {
+    /// Direct owner/parent answers race the scheduler for the same pending
+    /// question. The caller appends its collaboration event in this transaction.
+    pub fn answer_parked_question(
+        &self,
+        matter: &str,
+        run: &str,
+        event: &str,
+        key: &str,
+        text: &str,
+    ) -> Stored<()> {
+        let fence = self.fence.ok_or(E::Unavailable)?;
+        if text.trim().is_empty() || text.len() > 16384 {
+            return Err(E::Invalid);
+        }
+        let (epoch,version,seq):(i64,i64,i64)=self.db.query_row(
+            "SELECT r.epoch,r.version,q.seq FROM authorized_run_slots r
+            JOIN matters m USING(scope,matter_id)
+            JOIN worker_mailbox q ON q.run_id=r.run_id AND q.epoch=r.epoch AND q.matter_id=m.matter_id
+            JOIN worker_plan_heads h ON h.run_id=r.run_id JOIN worker_checkpoints c ON c.run_id=h.run_id
+            JOIN matter_run_leases l ON l.run_id=r.run_id AND l.follow_up_epoch=r.epoch
+            WHERE m.scope=? AND m.matter_id=? AND r.run_id=? AND m.status='waiting' AND r.state='waiting'
+            AND m.waiting_json->>'run'=r.run_id AND m.waiting_json->>'seq'=CAST(q.seq AS TEXT)
+            AND q.kind='question' AND q.state='pending' AND q.payload_json->>'eventId'=? AND q.lease_generation=0
+            AND l.state='released' AND l.fencing_token=m.waiting_json->>'releasedToken'
+            AND c.version=m.waiting_json->>'checkpointVersion' AND c.resume_json->>'matterWaitEventId'=?",
+            params![self.scope,matter,run,event,event],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or(E::OperationConflict)?;
+        if self.db.execute("UPDATE worker_mailbox SET state='acked',ack_at=?,version=version+1 WHERE run_id=? AND epoch=? AND seq=? AND state='pending' AND lease_generation=0",params![fence.now,run,epoch,seq])?!=1{return Err(E::OperationConflict)}
+        Run {
+            matter,
+            run,
+            epoch,
+            version,
+        }
+        .mail(
+            self.db,
+            Operation { fence, key },
+            "answer",
+            Some(seq),
+            &json!({"answer":text}),
+        )
+        .map_err(|_| E::OperationConflict)?;
+        Ok(())
+    }
+
     pub fn park_worker_question(
         &self,
         run: &str,
@@ -69,7 +113,7 @@ impl MatterWrite<'_> {
             .map_err(|_| E::OperationConflict)?;
         if self.db.execute("UPDATE matter_runs SET state='waiting',version=version+1 WHERE run_id=? AND state='running' AND version=?",params![run,version])?!=1 ||
            self.db.execute("UPDATE matters SET status='waiting',revision=revision+1,waiting_json=? WHERE scope=? AND matter_id=? AND status='in_progress'",
-              params![json!({"run":run,"seq":seq,"releasedToken":token,"checkpointVersion":checkpoint.version+1}).to_string(),self.scope,matter])?!=1{return Err(E::OperationConflict)}
+              params![json!({"run":run,"seq":seq,"releasedToken":token,"checkpointVersion":checkpoint.version+1,"reason":"Worker question","source":{"kind":"worker_coordination","ref":session}}).to_string(),self.scope,matter])?!=1{return Err(E::OperationConflict)}
         Ok(())
     }
 }

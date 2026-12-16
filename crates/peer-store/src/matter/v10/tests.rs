@@ -1988,9 +1988,8 @@ fn explicit_followup_swaps_only_the_current_checkpoint() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn answer_consumption_and_resume_are_distinct_fenced_facts() -> Result<()> {
-    let (_dir, mut k, _) = fixture()?;
+fn parked_fixture() -> Result<(tempfile::TempDir, MatterKernelV10)> {
+    let (dir, mut k, _) = fixture()?;
     k.admit(Some("bot")).unwrap();
     let c = WorkerCheckpoint {
         plan_id: "p".into(),
@@ -2017,6 +2016,92 @@ fn answer_consumption_and_resume_are_distinct_fenced_facts() -> Result<()> {
         .park_worker_question("r", 1, &c, "call", &payload)
         .unwrap();
     tx.commit()?;
+    Ok((dir, k))
+}
+#[test]
+fn parked_cancellation_requires_current_proof_and_never_reacquires_execution() -> Result<()> {
+    let (_dir, mut k) = parked_fixture()?;
+    let r = Run { version: 2, ..R };
+    let digest = hash(b"confirmed stop");
+    let proof = HostTermination {
+        session: "s",
+        attempt: 1,
+        receipt_digest: &digest,
+        kind: TerminationKind::ParkedCancelled {
+            released_token: 1,
+            question_seq: 1,
+            checkpoint_version: 2,
+        },
+    };
+    for (token, seq, version) in [(2, 1, 2), (1, 2, 2), (1, 1, 3)] {
+        assert!(
+            k.record_termination(
+                op("invalid"),
+                r,
+                HostTermination {
+                    kind: TerminationKind::ParkedCancelled {
+                        released_token: token,
+                        question_seq: seq,
+                        checkpoint_version: version
+                    },
+                    ..proof
+                }
+            )
+            .is_err()
+        );
+    }
+    k.record_termination(op("proof"), r, proof)?;
+    let result = k.terminate_without_report(op("cancel"), r, "proof", proof)?;
+    assert_eq!(
+        result,
+        k.terminate_without_report(op("cancel"), r, "proof", proof)?
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE kind='question' AND state='cancelled'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE kind='settled' AND state='pending'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_results WHERE execution_outcome='cancelled' AND verification_status='skipped'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_run_leases WHERE state='released' AND fencing_token=1"
+        ),
+        1
+    );
+    let (_dir, mut k) = parked_fixture()?;
+    k.record_termination(op("proof"), r, proof)?;
+    k.claim_due_mail(op("lease"), r, 200)?;
+    assert!(
+        k.terminate_without_report(op("cancel"), r, "proof", proof)
+            .is_err()
+    );
+    k.post_answer(op("answer"), r, LEASE, &json!({"answer":"yes"}))?;
+    assert!(
+        k.terminate_without_report(op("cancel"), r, "proof", proof)
+            .is_err()
+    );
+    assert_eq!(count(&k.db, "SELECT count(*) FROM matter_results"), 0);
+    Ok(())
+}
+#[test]
+fn answer_consumption_and_resume_are_distinct_fenced_facts() -> Result<()> {
+    let (_dir, mut k) = parked_fixture()?;
     let r = Run { version: 2, ..R };
     k.claim_due_mail(op("lease"), r, 200)?;
     k.post_answer(op("answer"), r, LEASE, &json!({"answer":"yes"}))?;

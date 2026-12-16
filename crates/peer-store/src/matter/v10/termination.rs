@@ -4,11 +4,20 @@ use super::*;
 
 #[derive(Clone, Copy, Serialize)]
 pub enum TerminationKind {
+    ParkedCancelled {
+        released_token: i64,
+        question_seq: i64,
+        checkpoint_version: i64,
+    },
     ApprovalDenied,
     QueueCancelled,
     LaunchFailed,
-    WorkerFailed { lease_token: i64 },
-    WorkerCancelled { lease_token: i64 },
+    WorkerFailed {
+        lease_token: i64,
+    },
+    WorkerCancelled {
+        lease_token: i64,
+    },
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -32,6 +41,26 @@ impl HostTermination<'_> {
             "SELECT started_at FROM matter_runs WHERE run_id=? AND session_id=? AND attempt_no=?",
             params![r.run,self.session,self.attempt],|row|row.get(0)).optional()?.ok_or(Error::Conflict)?;
         match self.kind {
+            TerminationKind::ParkedCancelled{released_token,question_seq,checkpoint_version}=>{
+                if state!="waiting" || started.is_none() || !db.prepare(
+                    "SELECT 1 FROM matters m JOIN matter_run_leases l USING(matter_id)
+                     JOIN worker_plan_heads h ON h.run_id=l.run_id JOIN worker_checkpoints c ON c.run_id=h.run_id AND c.plan_id=h.plan_id
+                     JOIN worker_mailbox q ON q.run_id=l.run_id AND q.epoch=l.follow_up_epoch AND q.matter_id=m.matter_id
+                     WHERE m.scope=?1 AND m.matter_id=?2 AND m.status='waiting' AND l.run_id=?3 AND l.follow_up_epoch=?4
+                     AND l.state='released' AND l.fencing_token=?5 AND m.waiting_json->>'releasedToken'=?5
+                     AND m.waiting_json->>'run'=?3 AND m.waiting_json->>'seq'=CAST(?6 AS TEXT) AND m.waiting_json->>'answerSeq' IS NULL
+                     AND q.kind='question' AND q.seq=?6 AND q.state='pending' AND c.version=?7 AND m.waiting_json->>'checkpointVersion'=?7
+                     AND c.progress_json->>'phase'='waiting_agent' AND c.progress_json->>'$.runner.blockedReason'='waiting_parent_agent'
+                     AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=?2 AND (b.state IN ('leased','unknown')
+                       OR (b.run_id=?3 AND b.epoch=?4 AND b.kind='answer' AND b.reply_to_seq=?6)))
+                     AND NOT EXISTS(SELECT 1 FROM gate_continuation WHERE matter_id=?2 AND state IN ('leased','unknown'))
+                     AND NOT EXISTS(SELECT 1 FROM worker_fences WHERE scope=?1 AND session_id=?8 AND follow_up_epoch=?4
+                       AND (fenced=1 OR disposition!='stopped'))
+                     AND NOT EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND subject_id IN (?2,?3,?8) AND state IN ('pending','unknown'))"
+                 )?.exists(params![f.workspace,r.matter,r.run,r.epoch,released_token,question_seq,checkpoint_version,self.session])?{
+                    return Err(Error::Conflict)
+                }
+            }
             TerminationKind::ApprovalDenied | TerminationKind::QueueCancelled | TerminationKind::LaunchFailed => {
                 if state!="reserved" || started.is_some() || db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM matter_run_leases WHERE run_id=? AND follow_up_epoch=?)",
@@ -81,6 +110,7 @@ impl MatterKernelV10 {
     ) -> Result<String> {
         use TerminationKind::*;
         let (method, outcome, token) = match proof.kind {
+            ParkedCancelled { .. } => ("settle_without_report", "cancelled", None),
             ApprovalDenied | QueueCancelled => ("reservation_cancelled", "cancelled", None),
             LaunchFailed => ("reservation_failed", "failed", None),
             WorkerFailed { lease_token } => ("settle_without_report", "failed", Some(lease_token)),
@@ -97,6 +127,14 @@ impl MatterKernelV10 {
                 AND operation_id=? AND method='termination' AND state='committed' AND subject_id=? AND fingerprint=? AND receipt_json=?)",
                 params![f.workspace,receipt,r.matter,digest,body],|row|row.get::<_,bool>(0))? {
                 return Err(Error::Unknown)
+            }
+            if let ParkedCancelled{question_seq,..}=proof.kind {
+                one(db.execute("UPDATE worker_mailbox SET state='cancelled',version=version+1 WHERE matter_id=? AND run_id=? AND epoch=? AND seq=? AND kind='question' AND state='pending'",
+                    params![r.matter,r.run,r.epoch,question_seq])?)?;
+                one(db.execute("UPDATE matters SET status='in_progress',waiting_json=NULL,revision=revision+1,changed_at=? WHERE scope=? AND matter_id=? AND status='waiting' AND waiting_json->>'run'=?",
+                    params![f.now,f.workspace,r.matter,r.run])?)?;
+                let evidence=hash(&serde_json::to_vec(&(receipt,digest,outcome))?);
+                return r.finish_released(db,op,&evidence,outcome,"skipped","waiting")
             }
             if let Some(token)=token {
                 let evidence=hash(&serde_json::to_vec(&(Option::<String>::None,receipt,digest,outcome))?);
