@@ -705,7 +705,24 @@ impl MatterKernelV10 {
             m["entityKind"] = json!(kind);
             m["entityId"] = json!(id);
             m["purpose"] = json!(purpose);
+            attach_failure_origin(tx, l, m)?;
         }
         Ok(page)
     }
+}
+
+/// Legacy cards have to point at the actual admitted input even when that
+/// message falls outside the page. Never derive a physical id from input_id.
+pub(super) fn attach_failure_origin(tx: &Connection, l: &str, row: &mut Value) -> Result<()> {
+    if row["entityKind"] == "attempt" && row["purpose"] == "failure" {
+        let id = row["entityId"].as_str().ok_or(Error::Corrupt)?;
+        if row["payload"]["subject"]["attemptId"] != id {
+            return Err(Error::Corrupt);
+        }
+        let (anchor,updated,turn):(String,i64,Option<String>)=tx.query_row("SELECT input_ref,updated_at,model_turn_id FROM turn_attempts WHERE logical_conversation_id=? AND attempt_id=? AND attempt_kind='foreground'",params![l,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        row["turnId"] = json!(turn);
+        row["inputAnchor"] = json!(anchor);
+        row["failedAt"] = json!(crate::lease::stamp(updated).map_err(|_| Error::Corrupt)?);
+    }
+    Ok(())
 }

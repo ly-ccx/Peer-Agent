@@ -332,10 +332,12 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
                 })
             })
             .unwrap_or_default();
-        page["deliveryBlocker"] = json!(
-            ctx.project_host
-                .input_delivery_blocker_for(workspace_id, &thread)
-        );
+        if let Some(blocker) = ctx
+            .project_host
+            .input_delivery_blocker_for(workspace_id, &thread)
+        {
+            page["deliveryBlocker"] = json!(blocker);
+        }
         if page["ok"] == true {
             match host.direct_thread_projection(workspace_id, conversation_id) {
                 Ok(projection) => page["threadRuntime"] = projection,
@@ -346,7 +348,9 @@ pub fn handle_bot_read_conversation(ctx: &ServerContext, params: Value) -> Resul
             }
         }
     }
-    remove_delivered_pending(&mut page);
+    if page["logicalConversationId"].is_null() {
+        remove_delivered_pending(&mut page);
+    }
     Ok(page)
 }
 

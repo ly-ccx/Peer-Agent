@@ -362,6 +362,21 @@ impl MatterKernelV10 {
         {
             return Ok(None);
         }
+        Self::external_session_proof(&tx, c, &a, &turn, &old)
+    }
+
+    pub(super) fn external_session_proof(
+        tx: &Connection,
+        c: ForegroundExecution,
+        a: &str,
+        turn: &str,
+        old: &InputAdmission,
+    ) -> Result<
+        Option<(
+            peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+            String,
+        )>,
+    > {
         let mut q=tx.prepare("SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_json->>'kind'='direct_tool_step' AND record_json->>'$.runtimeProtocol.phase' IN ('dispatch','terminal') ORDER BY rowid LIMIT 3")?;
         let mut rows = q.query(params![c.logical, c.generation, a, turn])?;
         let mut proof = None;

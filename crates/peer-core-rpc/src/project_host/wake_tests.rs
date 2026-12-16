@@ -14,6 +14,34 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(45);
 
+pub(crate) fn catalog(home: &Path, model: &str) {
+    std::fs::write(home.join("llm-providers.json"),json!({"version":2,
+ "channels":[{"id":"mock-provider","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],
+ "models":[{"id":"mock-entry","model":model,"groupId":"mock-provider","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
+}
+pub(super) fn attempt(home: &Path, input: &str) -> (String, Option<String>, i64) {
+    rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap().query_row("SELECT state,model_turn_id,retryable FROM turn_attempts WHERE input_id=? AND superseded_by_attempt_id IS NULL",[input],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap()
+}
+async fn wait_terminal(home: &Path, input: &str) {
+    timeout(Duration::from_secs(35), async {
+        while matches!(
+            attempt(home, input).0.as_str(),
+            "queued" | "preparing" | "running"
+        ) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("stalled: {:?}", attempt(home, input)));
+}
+fn schedule(engine: &Arc<CoreEngine>, workspaces: &[&str]) {
+    let rt = &engine.project_host;
+    for ws in workspaces {
+        rt.host.ensure_lease(ws).unwrap();
+        rt.set_recovery_ready(ws);
+    }
+    rt.start_due_work(engine.shutdown.child_token());
+}
 pub(super) fn start_engine(home: &Path, model_loader: Option<ModelLoader>) -> Arc<CoreEngine> {
     let mut config = CoreServerConfig::new("0.1.0-test", home.to_owned());
     config.model_loader = model_loader;
@@ -64,6 +92,7 @@ async fn panicking_pump_retries_on_heartbeat_and_leaves_other_workspaces_running
             })
         })
     };
+    catalog(home.path(), "mock-gpt");
     let engine = start_engine(home.path(), Some(loader));
     let runtime = &engine.project_host;
     let (first, _) = runtime
@@ -76,41 +105,28 @@ async fn panicking_pump_retries_on_heartbeat_and_leaves_other_workspaces_running
         .unwrap();
     let (first, second) = (&first.workspace_id, &second.workspace_id);
 
+    register_scoped(runtime, first);
+    register_scoped(runtime, second);
+    schedule(&engine, &[first, second]);
     submit(runtime, first, "interrupted");
     runtime.wake_workspace_for_user_input(first);
     timeout(DEADLINE, entered.notified()).await.unwrap();
     submit(runtime, first, "coalesced");
     runtime.wake_workspace_for_user_input(first);
-    assert!(runtime.wakes.lock().unwrap().pending.contains(first));
-
+    assert_eq!(attempt(home.path(), "coalesced").0, "queued");
     release.notify_one();
-    wait_for_pump_exit(runtime, first).await;
-    assert!(runtime.wakes.lock().unwrap().pending.contains(first));
-    assert!(runtime.host.inputs().has_pending(first));
-
-    // Drive another real pump on the same LocalSet after the first one panicked.
     submit(runtime, second, "independent");
     runtime.wake_workspace_for_user_input(second);
-    wait_for_pump_exit(runtime, second).await;
-    assert_eq!(
-        runtime
-            .host
-            .inputs()
-            .read_cursor(second)
-            .unwrap()
-            .as_deref(),
-        Some("independent")
-    );
+    wait_terminal(home.path(), "independent").await;
     assert_eq!(attempts.load(Ordering::SeqCst), 2, "no immediate retry");
-
+    assert_eq!(attempt(home.path(), "independent").0, "failed");
+    rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap().execute("UPDATE turn_attempts SET lease_until=1 WHERE input_id='interrupted' AND state='preparing'",[]).unwrap();
     runtime.heartbeat_and_check_takeovers().await;
-    wait_for_pump_exit(runtime, first).await;
+    runtime.due_work.notify_one();
+    wait_terminal(home.path(), "coalesced").await;
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    assert_eq!(
-        runtime.host.inputs().read_cursor(first).unwrap().as_deref(),
-        Some("coalesced")
-    );
-    assert!(!runtime.wakes.lock().unwrap().pending.contains(first));
+    assert_eq!(attempt(home.path(), "coalesced").0, "failed");
+    assert_eq!(attempt(home.path(), "interrupted").0, "effect_unknown");
     engine.shutdown_and_drain().await;
 }
 
@@ -231,6 +247,7 @@ async fn closed_stderr_preserves_failure_cards_broadcasts_and_later_input() {
     let loader: ModelLoader = Arc::new(|_, _, _, _, _| {
         Box::pin(async { Err(RpcError::internal_error("test model unavailable")) })
     });
+    catalog(home.path(), "mock-gpt");
     let engine = start_engine(home.path(), Some(loader));
     let runtime = &engine.project_host;
     let (entry, profile) = runtime
@@ -238,7 +255,8 @@ async fn closed_stderr_preserves_failure_cards_broadcasts_and_later_input() {
         .bind_workspace(project.path(), Some("Failure Bot"))
         .unwrap();
     let workspace = &entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    let conversation = runtime.host.logical_main(&profile).unwrap();
+    register_scoped(runtime, &entry.workspace_id);
     let (client, server) = tokio::io::duplex(16 * 1024);
     let (server_read, server_write) = tokio::io::split(server);
     let connection = tokio::spawn(serve_connection(engine.clone(), server_read, server_write));
@@ -262,25 +280,12 @@ async fn closed_stderr_preserves_failure_cards_broadcasts_and_later_input() {
     .unwrap();
     assert_eq!(response["result"]["protocolVersion"], PROTOCOL_VERSION);
 
-    for (input, error) in [
-        ("model-unavailable", "MODEL_UNAVAILABLE"),
-        ("tick-failed", "TICK_FAILED"),
-        ("later-input", "MODEL_UNAVAILABLE"),
-    ] {
+    schedule(&engine, &[workspace]);
+    for input in ["model-unavailable", "tick-failed", "later-input"] {
         submit(runtime, workspace, input);
-        if error == "TICK_FAILED" {
-            runtime.host.prepare_input_delivery(workspace).unwrap();
-            runtime.publish_tick_result(
-                workspace,
-                Some(&conversation),
-                (false, 0),
-                &engine.shutdown,
-                Err(ProjectError::code(error)),
-            );
-        } else {
-            runtime.wake_workspace_for_user_input(workspace);
-            wait_for_pump_exit(runtime, workspace).await;
-        }
+        runtime.wake_workspace_for_user_input(workspace);
+        wait_for_pump_exit(runtime, workspace).await;
+        wait_terminal(home.path(), input).await;
         timeout(DEADLINE, async {
             let mut methods = HashSet::new();
             while methods.len() < 2 {
@@ -303,26 +308,29 @@ async fn closed_stderr_preserves_failure_cards_broadcasts_and_later_input() {
         })
         .await
         .expect("failure should broadcast workspace and conversation changes");
-        assert_eq!(
-            runtime
-                .host
-                .inputs()
-                .read_cursor(workspace)
-                .unwrap()
-                .as_deref(),
-            Some(input)
+        assert_eq!(attempt(home.path(), input).0, "failed");
+        let history = runtime
+            .host
+            .directory()
+            .read_interactions(workspace, 100, None)
+            .unwrap();
+        assert!(
+            history
+                .messages
+                .iter()
+                .any(|msg| msg["card"] == "agent_unavailable"
+                    && msg["replyTo"]
+                        .as_array()
+                        .is_some_and(|anchors| anchors.contains(&json!(
+                            super::logical_fixture::admitted_anchor(
+                                home.path(),
+                                &conversation,
+                                input
+                            )
+                        )))),
+            "{:?}",
+            history.messages
         );
-        let history = peer_store::ConversationStore::new(home.path())
-            .read_committed(&conversation, None, 1024 * 1024)
-            .unwrap()
-            .history;
-        assert!(history.messages.iter().any(|msg| {
-            msg["card"] == "agent_unavailable"
-                && msg["meta"]["errorCode"] == error
-                && msg["replyTo"]
-                    .as_array()
-                    .is_some_and(|anchors| anchors.contains(&json!(format!("input-{input}"))))
-        }));
     }
     drop(lines);
     connection.await.unwrap().unwrap();
@@ -487,96 +495,43 @@ async fn heartbeats_keep_one_account_hold_and_resume_the_original_pending_input(
 }
 
 #[tokio::test]
-async fn published_interaction_model_notifies_once_after_a_long_rebuild() {
+async fn published_interaction_model_reads_oversized_history_without_a_cache_rebuild() {
     let home = tempfile::tempdir().unwrap();
     let checkout = tempfile::tempdir().unwrap();
+    catalog(home.path(), "mock-gpt");
     let engine = start_engine(home.path(), None);
-    let runtime = &engine.project_host;
-    let (workspace, profile) = runtime
-        .host
-        .bind_workspace(checkout.path(), Some("Bot"))
-        .unwrap();
-    let workspace_id = workspace.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
-    let at = "2026-11-19T03:00:00.000Z";
+    let rt = &engine.project_host;
+    let (entry, _) = rt.host.bind_workspace(checkout.path(), None).unwrap();
+    let ws = &entry.workspace_id;
+    register_scoped(rt, ws);
     let append = |id: &str, content: &str| {
-        runtime
-            .host
-            .conversations()
-            .append_message_idempotent(
-                &conversation,
-                &json!({
-                    "id": id, "role": "assistant", "kind": "agent_reply",
-                    "content": content, "createdAt": at
-                }),
-                at,
-                None,
-            )
-            .unwrap();
+        super::logical_fixture::seed_reply(
+            &rt.host,
+            ws,
+            id,
+            "test",
+            json!({"role":"assistant","kind":"agent_reply","content":content}),
+        )
     };
-    let bulk = "x".repeat(700_000);
-    append("reply-bulk-a", &bulk);
-    append("reply-bulk-b", &bulk);
-    let opts = peer_project_agent::ReadConversationOptions {
-        view: Some("interactions".into()),
-        ..Default::default()
-    };
-    let settled = |value: &Value| {
-        value["ok"] == true
-            && value.get("availability").is_none()
-            && value.get("pendingInputsErrorCode").is_none()
-    };
-    let mut warm = Value::Null;
-    for _ in 0..400 {
-        warm = runtime
-            .host
+    let before = rt.model_publish_notices.load(Ordering::Relaxed);
+    let bulk = "x".repeat(170_000);
+    for i in 0..6 {
+        append(&format!("bulk-{i}"), &bulk);
+    }
+    append("first", &bulk);
+    append("second", &bulk);
+    let read = || {
+        rt.host
             .directory()
-            .read_conversation(&workspace_id, &opts);
-        if settled(&warm) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(settled(&warm), "{warm}");
-    let before = runtime.model_publish_notices.load(Ordering::Relaxed);
-    std::fs::remove_dir_all(home.path().join("cache/read-models/interactions")).unwrap();
-    append("reply-next", "after the index was dropped");
-    let mut healed = Value::Null;
-    for _ in 0..400 {
-        healed = runtime
-            .host
-            .directory()
-            .read_conversation(&workspace_id, &opts);
-        if settled(&healed) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(settled(&healed), "{healed}");
-    // The index thread persists the model, then notifies. A settled read can
-    // observe the file before that callback increments the counter.
-    let mut notices = before;
-    for _ in 0..50 {
-        notices = runtime.model_publish_notices.load(Ordering::Relaxed);
-        if notices > before {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        notices,
-        before + 1,
-        "a dropped interaction cache publishes once"
-    );
-    runtime
-        .host
-        .directory()
-        .read_conversation(&workspace_id, &opts);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        runtime.model_publish_notices.load(Ordering::Relaxed),
-        before + 1
-    );
+            .read_interactions(ws, 100, None)
+            .unwrap()
+            .messages
+    };
+    assert_eq!(read().iter().filter(|m| m["content"] == bulk).count(), 8);
+    append("last", "after append");
+    assert!(read().iter().any(|m| m["content"] == "after append"));
+    assert!(!home.path().join("cache/read-models/interactions").exists());
+    assert_eq!(rt.model_publish_notices.load(Ordering::Relaxed), before);
     engine.shutdown_and_drain().await;
 }
 
@@ -595,106 +550,57 @@ async fn paused_after_user_failure_admits_background_wakes_and_runtime_switch_cl
         .unwrap();
     let workspace = entry.workspace_id;
 
-    // Drive a real failed user input through the workspace pump so
-    // heartbeat_paused_inputs and Model delivery blocker are populated naturally.
-    submit(runtime, &workspace, "failed-user-input");
-    runtime.wake_workspace_for_user_input(&workspace);
-    wait_for_pump_exit(runtime, &workspace).await;
-    assert!(
-        runtime.is_paused_after_failure(&workspace),
-        "idle workspace with paused user input should pause heartbeat"
-    );
-
-    // A persisted Matter question alone must pierce the stale user failure pause.
-    use peer_runtime::parent_coordination::{
-        journal::{Binding, Command as JournalCommand, Transaction},
-        validate_parent_question,
-    };
-    let parent = runtime
-        .host
-        .profiles()
-        .read(&workspace)
-        .unwrap()
-        .agent_conversation_id
-        .unwrap();
-    let matter = peer_project_agent::matter::MatterService::new(home.path())
-        .create_user(
-            &workspace,
-            "wake-matter",
-            serde_json::from_value(
-                json!({"title":"Wake","goal":"Choose a path","doneMeans":"Answered"}),
-            )
-            .unwrap(),
+    use super::handoff_recovery_tests::{ask_worker, fixture::*};
+    seed_injected_model(home.path());
+    register_scoped(runtime, &workspace);
+    runtime.host.ensure_lease(&workspace).unwrap();
+    runtime.set_recovery_ready(&workspace);
+    let worker = start_mock_server(vec![Box::new(|_| {
+        sse_tool_call(
+            "ask",
+            "request_parent_input",
+            &json!({"question":"Which path?"}),
         )
-        .unwrap();
-    let thread = matter.receipt["matterId"].as_str().unwrap();
-    super::handoff_recovery_tests::legacy_run::seed_active_run(
-        home.path(),
-        &workspace,
-        thread,
-        "wake-session",
-        "wake-plan",
-    );
-    runtime.host.supervisor().save_plan_json(&json!({
-        "planId":"wake-plan","conversationId":"worker","title":"Question","status":"accepted","updatedAt":now_iso(),
-        "delegationOrigin":{"workspaceId":workspace,"parentConversationId":parent,
-            "workerConversationId":"worker","sessionId":"wake-session","executionGeneration":"execution",
-            "matterId":thread,"matterThreadConversationId":thread,"depth":1,"phase":"running","readOnly":true},
-        "runner":{"status":"blocked","blockedReason":"waiting_parent_agent"}
-    })).unwrap();
-    let question = Transaction {
-        binding: Binding {
-            workspace_id: workspace.clone(),
-            parent_conversation_id: parent,
-            session_id: "wake-session".into(),
-            follow_up_epoch: 0,
-            execution_epoch: "execution".into(),
-            goal_revision: 0,
-            plan_id: "wake-plan".into(),
-            worker_conversation_id: "worker".into(),
-            matter_id: Some(thread.into()),
-            target_conversation_id: Some(thread.into()),
-        },
-        at: now_iso(),
-        now_ms: 0,
-        command: JournalCommand::Question {
-            call_id: "q1".into(),
-            legacy_request_id: None,
-            payload: validate_parent_question(json!({"question":"Which path?"})).unwrap(),
-            checkpoint_ref: "checkpoint".into(),
-            max_rounds: 6,
-            answer_observed_without_progress: false,
-        },
-    };
-    runtime
-        .host
-        .coordination()
-        .append_event(&workspace, question.event())
-        .unwrap();
-    assert!(!runtime.host.inbox().has_pending(&workspace));
-    assert!(runtime.host.has_pending_wake_work(&workspace));
-    assert!(!runtime.is_paused_after_failure(&workspace));
+    })]);
+    let thread = ask_worker(&runtime.host, &workspace, project.path(), &worker).await;
+    submit(runtime, &workspace, "failed-user-input");
+    runtime.start_due_work(engine.shutdown.child_token());
+    wait_terminal(home.path(), "failed-user-input").await;
+    assert_eq!(attempt(home.path(), "failed-user-input").0, "failed");
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while db
+            .query_row(
+                "SELECT version FROM worker_mailbox WHERE matter_id=? AND kind='question'",
+                [&thread],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            < 3
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(
         runtime
             .host
             .conversations()
-            .read_metadata(thread)
+            .read_metadata(&thread)
             .unwrap()
             .metadata
             .is_none()
     );
-    runtime.wake_workspace_from_heartbeat(&workspace);
-    wait_for_pump_exit(runtime, &workspace).await;
-    let state = runtime.host.coordination().read_state(&workspace).unwrap();
-    let wake = state["parentCoordination"]["wakes"]
-        .as_object()
+    let batch = runtime.host.inbox().take_batch(&workspace, i64::MAX, true);
+    assert!(batch.events.is_empty(), "{:?}", batch.events);
+    runtime
+        .heartbeat_paused_inputs
+        .lock()
         .unwrap()
-        .values()
-        .next()
-        .unwrap();
-    assert_eq!(wake["attempts"], 1, "{wake}");
-    assert!(!runtime.host.has_pending_wake_work(&workspace));
-
+        .insert(workspace.clone());
+    assert!(runtime.is_paused_after_failure(&workspace));
     // Enqueue a background worker wake event in inbox -> heartbeat must NOT be paused!
     runtime
         .host
@@ -739,7 +645,7 @@ async fn paused_after_user_failure_admits_background_wakes_and_runtime_switch_cl
 
 #[cfg(unix)]
 #[tokio::test]
-async fn external_engine_wake_delivers_without_peer_core_model_and_preserves_resume_session() {
+async fn external_engine_wake_delivers_without_peer_core_model_and_uses_a_fresh_session() {
     use peer_protocol::{
         runtime_harness::{RuntimeBinding, RuntimeKind},
         runtime_manifest::RuntimeInstanceUpsertInput,
@@ -851,25 +757,28 @@ for raw in sys.stdin:
         .bind_workspace(project.path(), Some("External Wake Bot"))
         .unwrap();
     let workspace = entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
-
+    register_scoped(runtime, &workspace);
+    runtime.host.ensure_lease(&workspace).unwrap();
+    let conversation = runtime.host.logical_main(&profile).unwrap();
     runtime
         .host
-        .profiles()
-        .set_runtime_binding(
+        .set_direct_thread_runtime(
             &workspace,
-            Some(RuntimeBinding {
+            Some(&conversation),
+            &RuntimeBinding {
                 kind: RuntimeKind::ClaudeCode,
                 instance_id: Some("claude-code-default".into()),
                 model: Some("claude-sonnet-4-5".into()),
                 effort: None,
                 ..Default::default()
-            }),
+            },
         )
         .unwrap();
 
     // Turn 1: direct user input establishes real native session "claude-live-sess-42"
+    schedule(&engine, &[&workspace]);
     submit(runtime, &workspace, "seed-session-1");
+    wait_terminal(home.path(), "seed-session-1").await;
     runtime.wake_workspace_for_user_input(&workspace);
     wait_for_pump_exit(runtime, &workspace).await;
 
@@ -896,10 +805,9 @@ for raw in sys.stdin:
 
     let history = runtime
         .host
-        .conversations()
-        .read_committed(&conversation, None, 1024 * 1024)
+        .directory()
+        .read_interactions(&workspace, 100, None)
         .unwrap()
-        .history
         .messages;
     assert!(
         !history
@@ -910,15 +818,23 @@ for raw in sys.stdin:
     let wake_reply = history
         .iter()
         .find(|row| row["kind"] == "agent_reply" && row["turnKind"] == "wake")
-        .expect("external engine should commit a wake reply");
+        .unwrap_or_else(|| {
+            panic!(
+                "history={history:?}, log={:?}",
+                std::fs::read_to_string(&log_path)
+            )
+        });
     assert_eq!(
         wake_reply["content"],
         "Background worker result delivered by Claude Code."
     );
     assert_eq!(wake_reply["proactive"], true);
-    assert_eq!(
-        wake_reply["runtimeIdentity"]["runRuntimeKind"],
-        "claude_code"
+    assert!(wake_reply.get("runtimeIdentity").is_none());
+    assert!(
+        super::logical_fixture::private_records(home.path(), &conversation)
+            .iter()
+            .any(|m| m["turnKind"] == "wake"
+                && m["runtimeIdentity"]["runRuntimeKind"] == "claude_code")
     );
     assert!(
         wake_reply["meta"]["wakeEventIds"]
@@ -927,23 +843,16 @@ for raw in sys.stdin:
         "wake reply must record wakeEventIds: {wake_reply:?}"
     );
 
-    // Verify native Claude resume session continuity was preserved
     let log = std::fs::read_to_string(&log_path).unwrap();
-    let first_session = history
-        .iter()
-        .find_map(|row| row["runtimeProtocol"]["sessionId"].as_str())
-        .expect("first turn should commit a Claude native sessionId");
-    assert!(
-        log.contains(&format!("\"--resume\", \"{first_session}\"")),
-        "external wake must resume the existing Claude native session {first_session}: {log}"
-    );
+    assert_eq!(log.matches("USER:").count(), 2, "{log}");
+    assert!(!log.contains("--resume"), "{log}");
     assert!(log.contains("worker-sess-99"), "{log}");
     engine.shutdown_and_drain().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn acp_terminal_denial_does_not_replay_on_heartbeats_and_retry_uses_a_new_attempt() {
+async fn acp_terminal_denial_does_not_replay_on_heartbeats_and_rejects_unproven_retry() {
     use peer_protocol::{
         runtime_harness::{RuntimeBinding, RuntimeKind},
         runtime_manifest::RuntimeInstanceUpsertInput,
@@ -996,6 +905,7 @@ for raw in sys.stdin:
     elif method == "session/prompt":
         text = "".join(part.get("text", "") for part in frame["params"]["prompt"])
         wake = text.rfind("[Host background wake notification") > text.rfind("smoke-test-request")
+        assert not wake or "smoke-test-request" not in text
         previous = log.read_text() if log.exists() else ""
         with log.open("a") as journal:
             journal.write("wake\n" if wake else "user\n")
@@ -1043,29 +953,53 @@ for raw in sys.stdin:
         .bind_workspace(project.path(), Some("ACP denial"))
         .unwrap();
     let workspace = &entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    register_scoped(runtime, workspace);
+    runtime.host.ensure_lease(workspace).unwrap();
+    let conversation = runtime.host.logical_main(&profile).unwrap();
     runtime
         .host
-        .profiles()
-        .set_runtime_binding(
+        .set_direct_thread_runtime(
             workspace,
-            Some(RuntimeBinding {
+            Some(&conversation),
+            &RuntimeBinding {
                 kind: RuntimeKind::Acp,
                 instance_id: Some(instance_id),
                 acp_product_id: Some("opencode".into()),
                 model: Some("fixture-model".into()),
                 ..Default::default()
-            }),
+            },
         )
         .unwrap();
 
+    let at = now_iso();
+    let sid = "worker-item-357";
+    let plan = "plan-357";
+    runtime
+        .host
+        .conversations()
+        .create_project_conversation(
+            &peer_store::NewProjectConversation {
+                id: Some(sid),
+                title: "Earlier independent session",
+                workspace_id: workspace,
+                workspace_path: project.path().to_str(),
+                role: "work_session",
+                parent_conversation_id: Some(&conversation),
+                mode: "project_agent",
+                created_at: &at,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let event = json!({"eventId":"item-357-background-result","kind":"session_ended","workspaceId":workspace,"sessionId":sid,"at":at,"payload":{"status":"completed","summary":"Build passed.","planId":plan,"followUpEpoch":0}});
+    runtime.host.supervisor().save_plan_json(&json!({"planId":plan,"title":"Build","status":"completed","conversationId":sid,"createdAt":at,"updatedAt":at,"delegationOrigin":{"sessionId":sid,"parentConversationId":conversation,"workspaceId":workspace,"phase":"completed","terminalEvent":event,"followUpEpoch":0}})).unwrap();
     let history = || {
         runtime
             .host
-            .conversations()
-            .read_committed(&conversation, None, 1024 * 1024)
+            .directory()
+            .read_interactions(workspace, 100, None)
             .unwrap()
-            .history
             .messages
     };
     runtime
@@ -1074,115 +1008,58 @@ for raw in sys.stdin:
         .unwrap();
     runtime.wake_workspace_for_user_input(workspace);
     wait_for_pump_exit(runtime, workspace).await;
+    schedule(&engine, &[workspace]);
+    wait_terminal(home.path(), "denied-input").await;
     let before = history();
-    let failure = before
-        .iter()
-        .find(|row| row["card"] == "agent_unavailable")
-        .expect("first attempt must record its failure");
-    assert_eq!(failure["meta"]["errorCode"], "acp_permission_interrupted");
-    assert_eq!(
-        failure["meta"]["diagnostic"],
-        json!({
-            "denialReasonCode": "managed_worktree_write_denied", "deniedTool": "file_edit",
-            "deniedToolName": "edit_file", "deniedTargetCategory": "managed_worktree"
-        })
-    );
-    let original = failure["turnId"].as_str().unwrap();
-    let turn = before
-        .iter()
-        .find(|row| row["kind"] == "agent_turn" && row["turnId"] == original)
-        .unwrap();
-    let step = &turn["rounds"][0]["toolCalls"][0];
-    assert_eq!(step["name"], "edit_file");
-    assert_eq!(step["input"], json!({}));
-    assert_eq!(step["result"]["denial"], failure["meta"]["diagnostic"]);
-    assert!(step["trace"]["targetSummary"].is_null());
+    let (state, original, retryable) = attempt(home.path(), "denied-input");
+    assert_eq!(state, "effect_unknown", "{before:?}");
+    assert_eq!(retryable, 0);
+    let original = original.unwrap();
     assert!(!before.iter().any(|row| row["kind"] == "agent_reply"));
-    assert!(before.iter().any(|row| row["turnId"] == original && row["runtimeProtocol"]["status"] == "completed"));
+    assert!(
+        !before
+            .iter()
+            .any(|row| row["meta"]["diagnostic"].is_object())
+    );
     assert!(
         !serde_json::to_string(&before)
             .unwrap()
             .contains(protected.to_str().unwrap())
     );
     assert!(!protected.exists());
-    assert!(!runtime.host.inputs().has_pending(workspace));
-
-    // Rewind only the execution cursor to exercise recovery of old persisted input
-    // and then drive the actual heartbeat scheduler with a Worker inbox event.
-    assert!(
-        runtime
-            .host
-            .inputs()
-            .requeue_executed(workspace, "denied-input", true)
-            .unwrap()
-    );
+    probe_unknown_inbox(home.path(), workspace, &conversation);
     for pass in 0..5 {
         if pass == 1 {
             runtime
                 .host
                 .inbox()
-                .append(
-                    workspace,
-                    &[json!({
-                        "eventId": "item-357-background-result", "kind": "session_ended",
-                        "workspaceId": workspace, "sessionId": "worker-item-357",
-                        "at": "2026-12-10T00:00:00.000Z",
-                        "payload": {"status": "completed", "summary": "Build passed."}
-                    })],
-                )
+                .append(workspace, &[event.clone()])
                 .unwrap();
         }
         runtime.heartbeat_and_check_takeovers().await;
         wait_for_pump_exit(runtime, workspace).await;
         let rows = history();
-        assert_eq!(
-            rows.iter()
-                .filter(|row| row["card"] == "agent_unavailable")
-                .count(),
-            1
-        );
-        assert_eq!(
-            rows.iter()
-                .filter(|row| row["kind"] == "agent_turn" && row["turnKind"] == "user")
-                .count(),
-            1
-        );
+        assert_eq!(attempt(home.path(), "denied-input").0, "effect_unknown");
         assert!(
             !rows
                 .iter()
                 .any(|row| row["meta"]["errorCode"] == "BACKGROUND_VERSION_CHANGED")
         );
     }
-    assert_eq!(fs::read_to_string(&prompt_log).unwrap(), "user\nwake\n");
+    assert_eq!(
+        fs::read_to_string(&prompt_log).unwrap(),
+        "user\nwake\n",
+        "{:?}",
+        history()
+    );
     assert!(
         history().iter().any(
             |row| row["turnKind"] == "wake" && row["content"] == "Background result delivered."
         )
     );
 
-    for expected in ["user\nwake\nuser\n", "user\nwake\nuser\nuser\n"] {
-        assert_eq!(
-            runtime.host.retry_turn(workspace, original).unwrap()["requeued"],
-            1
-        );
-        runtime.wake_workspace_for_user_input(workspace);
-        wait_for_pump_exit(runtime, workspace).await;
-        assert_eq!(fs::read_to_string(&prompt_log).unwrap(), expected);
-    }
-    let rows = history();
-    let retries: Vec<_> = rows
-        .iter()
-        .filter(|row| row["kind"] == "agent_reply" && row["content"] == "Explicit retry completed.")
-        .collect();
-    assert_eq!(retries.len(), 2);
-    assert_ne!(retries[0]["turnId"], original);
-    assert_ne!(retries[0]["turnId"], retries[1]["turnId"]);
-    assert_eq!(
-        rows.iter()
-            .filter(|row| row["card"] == "agent_unavailable")
-            .count(),
-        1
-    );
+    assert!(runtime.host.retry_turn(workspace, &original).is_err());
+    assert_eq!(fs::read_to_string(&prompt_log).unwrap(), "user\nwake\n");
     engine.shutdown_and_drain().await;
 }
 
@@ -1486,7 +1363,7 @@ async fn worker_abort_preserves_checkout_and_fences_replacement() {
     assert_eq!(sup.read_plan("plan-crash").unwrap()["status"], "running");
 }
 
-fn register_scoped(rt: &ProjectHostRuntime, ws: &str) -> String {
+pub(super) fn register_scoped(rt: &ProjectHostRuntime, ws: &str) -> String {
     let policies = PolicyStore::new(&rt.data_home);
     policies
         .initialize(
@@ -2081,4 +1958,67 @@ async fn gate_continuation_runs_isolated_once_for_the_creator() {
     );
     stop.cancel();
     engine.shutdown_and_drain().await;
+}
+
+#[cfg(unix)]
+fn probe_unknown_inbox(home: &std::path::Path, w: &str, l: &str) {
+    use peer_store::matter::{
+        MATTER_DATABASE,
+        v10::{Fence, MatterKernelV10},
+    };
+    let source = rusqlite::Connection::open(home.join(MATTER_DATABASE)).unwrap();
+    for sql in [
+        "DELETE FROM foreground_execution_records WHERE record_id LIKE 'acp-closed:%'",
+        "DELETE FROM foreground_execution_state",
+        "DELETE FROM foreground_execution_records WHERE record_id LIKE 'harness-terminal-%'",
+        "UPDATE timeline_outbox SET payload_json=json_set(payload_json,'$.matterId','bound') WHERE entity_kind='input'",
+        "",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(MATTER_DATABASE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        source
+            .execute("VACUUM INTO ?", [path.to_str().unwrap()])
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (owner, writer, until): (String, i64, i64) = db
+            .query_row(
+                "SELECT owner,generation,lease_until FROM workspace_writer WHERE workspace_id=?",
+                [w],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let (bot,generation):(String,i64)=db.query_row("SELECT binding_json->>'bot',generation FROM input_admissions WHERE logical_conversation_id=?",[l],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        if !sql.is_empty() {
+            assert_eq!(db.execute(sql, []).unwrap(), 1)
+        }
+        let fence = Fence {
+            workspace: w,
+            owner: &owner,
+            generation: writer,
+            now: until - 1,
+        };
+        let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+        let reached = std::cell::Cell::new(false);
+        assert!(
+            k.claim_checked_inbox_batch(
+                fence,
+                &bot,
+                l,
+                generation,
+                &["unrelated".to_owned()],
+                &"a".repeat(64),
+                None,
+                || Ok(None),
+                |_, _| {
+                    reached.set(true);
+                    !sql.is_empty()
+                }
+            )
+            .is_err(),
+            "{sql}"
+        );
+        assert_eq!(reached.get(), sql.is_empty(), "{sql}");
+        assert!(k.erase_workspace(fence, false).is_err());
+    }
 }

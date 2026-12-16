@@ -2254,6 +2254,40 @@ impl BotDirectory {
         })
     }
 
+    /// Public, committed anchors only. The current registration must still own the segment.
+    pub fn committed_bot_message(
+        &self,
+        workspace: &str,
+        logical: Option<&str>,
+        message: &str,
+    ) -> Result<Value, ProjectError> {
+        let snapshot = self.active_profile_snapshot(workspace)?;
+        let missing = || ProjectError::code("NOT_FOUND");
+        let bot = snapshot
+            .profile
+            .registration_id
+            .as_deref()
+            .ok_or_else(missing)?;
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+            .map_err(|_| missing())?;
+        let l = k
+            .logical_for_bot(workspace, bot)
+            .map_err(|_| missing())?
+            .ok_or_else(missing)?;
+        if logical.is_some_and(|id| id != l) {
+            return Err(missing());
+        }
+        let tx = k
+            .interaction_snapshot(workspace, bot, &l, None)
+            .map_err(|_| missing())?;
+        let row = tx.message(message).map_err(|_| missing())?;
+        let result = crate::vnext::conversation::message(workspace, row)
+            .filter(is_visible_bot_message)
+            .ok_or_else(missing)?;
+        snapshot.check()?;
+        Ok(result)
+    }
+
     pub fn read_interaction_fragment(
         &self,
         workspace_id: &str,

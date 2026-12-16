@@ -22,7 +22,7 @@ async fn failure_hold_pauses_wake_drain_on_429_and_releases_on_user_input_or_exp
         let mut script: Vec<HttpScriptHandler> = vec![Box::new(|_| {
             (
                 429,
-                "application/json\r\nRetry-After: 2",
+                "application/json\r\nRetry-After: 10",
                 json!({"error":{"type":"rate_limit","message":"Try again later"}}).to_string(),
             )
         })];
@@ -47,7 +47,7 @@ async fn failure_hold_pauses_wake_drain_on_429_and_releases_on_user_input_or_exp
         assert_eq!(hold.consecutive_holds, 1);
         let now = crate::parse_iso_ms(&crate::now_iso()).unwrap();
         assert!(
-            (0..=2_000).contains(&(hold.hold_until_ms - now)),
+            (0..=10_000).contains(&(hold.hold_until_ms - now)),
             "{hold:?}"
         );
         assert_eq!(host.inbox().read_cursor(&ws_id).seq, original_seq);

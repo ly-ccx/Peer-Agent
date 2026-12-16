@@ -8,7 +8,7 @@ use peer_client_core::{
 };
 use peer_protocol::{DecimalAmount, model_pricing::CostBasis, runtime_manifest::RuntimePoolState};
 use peer_store::{
-    ApprovalStore, ConversationListQuery, ConversationStore,
+    ApprovalStore,
     usage_index::{Filter, Source, UsageIndex},
 };
 use serde::{Deserialize, Serialize};
@@ -280,20 +280,13 @@ fn collect(ctx: &Arc<ServerContext>, now: u64) -> Result<BTreeMap<String, D3Enti
     let mut insert = |entity: D3Entity| {
         entities.insert(entity.key(), entity);
     };
-    let history = ConversationStore::new(home);
-    let conversations = history
-        .list_conversations_view(&ConversationListQuery {
-            roles: Some(vec!["project_agent".to_owned()]),
-            ..Default::default()
-        })
-        .map_err(|_| Error::Offline)?;
     let approvals = ApprovalStore::new(home);
     for bot in rows(&bots["items"]) {
         let Some(workspace) = bot["workspaceId"].as_str() else {
             continue;
         };
         let profile = &bot["profile"];
-        let conversation = owned_text(&profile["agentConversationId"]);
+        let conversation = owned_text(&bot["logicalConversationId"]);
         insert(D3Entity::Bot(BotProjection {
             workspace_id: workspace.into(),
             name: text(&profile["displayName"]).to_owned(),
@@ -304,20 +297,12 @@ fn collect(ctx: &Arc<ServerContext>, now: u64) -> Result<BTreeMap<String, D3Enti
             .runner()
             .activity_for(workspace)
             .filter(|active| active.finished_at.is_none());
-        let mut remaining_history = 500;
-        for row in rows(&conversations).filter(|row| {
-            row["botWorkspaceId"] == workspace
-                || row["workspaceId"] == workspace
-                || row["id"].as_str() == conversation.as_deref()
-        }) {
-            let Some(id) = row["id"].as_str() else {
-                continue;
-            };
+        if let Some(id) = conversation.as_deref() {
             if let Ok(thread) = host.direct_thread_projection(workspace, Some(id)) {
                 insert(D3Entity::Conversation(ConversationProjection {
                     workspace_id: workspace.into(),
                     conversation_id: id.into(),
-                    title: text(&row["title"]).to_owned(),
+                    title: text(&profile["displayName"]).to_owned(),
                     runtime_state: text(&thread["runtimeState"]).to_owned(),
                     locked_runtime: serde_json::from_value(thread["lockedRuntime"].clone()).ok(),
                     handoff_destination_id: owned_text(&thread["handoffDestinationId"]),
@@ -335,23 +320,13 @@ fn collect(ctx: &Arc<ServerContext>, now: u64) -> Result<BTreeMap<String, D3Enti
                                 .unwrap_or_else(|| active.turn_id.clone())
                         }),
                 }));
-                if remaining_history > 0 {
-                    let page = history
-                        .read_public_conversation_window(id, Some(remaining_history), None, false)
-                        .map_err(|_| Error::Offline)?;
-                    for row in page
-                        .as_ref()
-                        .into_iter()
-                        .flat_map(|page| rows(&page["window"]))
-                    {
-                        if remaining_history == 0 {
-                            break;
-                        }
-                        let Some(message) = public_message(row, id, workspace) else {
-                            continue;
-                        };
+                let page = host
+                    .directory()
+                    .read_interactions(workspace, 500, None)
+                    .map_err(|_| Error::Offline)?;
+                for row in page.messages.iter().filter(|r| r["conversationId"] == id) {
+                    if let Some(message) = public_message(row, id, workspace) {
                         insert(D3Entity::Message(message));
-                        remaining_history -= 1;
                     }
                 }
             }

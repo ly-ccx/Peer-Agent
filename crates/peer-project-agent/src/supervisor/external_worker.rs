@@ -728,12 +728,14 @@ impl SessionSupervisor {
         }
         mark_unknown(&mut latest);
         self.write_plan(&latest)?;
-        self.emit_event(
-            workspace,
-            "worker_runtime_outcome_unknown",
-            session,
-            json!({"runId":plan_id}),
-        );
+        if latest["delegationOrigin"]["matterId"].is_null() {
+            self.emit_event(
+                workspace,
+                "worker_runtime_outcome_unknown",
+                session,
+                json!({"runId":plan_id}),
+            );
+        }
         Ok(outcome(
             "awaiting_outcome",
             String::new(),

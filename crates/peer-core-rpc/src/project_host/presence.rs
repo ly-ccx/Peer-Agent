@@ -7,7 +7,7 @@ use peer_protocol::presence::{
     SnapshotPresence,
 };
 use peer_store::{
-    ApprovalStore, ConversationStore, SourceRevision, StoreError,
+    ApprovalStore, StoreError,
     matter::{MatterStore, MatterStoreError},
     presence::PresenceReads,
 };
@@ -32,17 +32,10 @@ struct Entry {
     sent: Option<(Instant, PresenceSnapshot)>,
 }
 
-struct RecentTurn {
-    conversation: String,
-    source: (SourceRevision, [SourceRevision; 2]),
-    completion: Option<(String, i64)>,
-}
-
 #[derive(Default)]
 struct Queue {
     dirty: HashSet<String>,
     entries: HashMap<String, Entry>,
-    recent_turns: HashMap<String, RecentTurn>,
     next_revision: u64,
 }
 
@@ -80,7 +73,6 @@ impl Presence {
             return;
         }
         let Some(mut projection) = projected else {
-            queue.recent_turns.remove(workspace);
             if let Some(existing) = queue.entries.get_mut(workspace) {
                 existing.projection.snapshot.activity_summary.clear();
             }
@@ -92,57 +84,6 @@ impl Presence {
         queue
             .entries
             .insert(workspace.to_owned(), Entry { projection, sent });
-    }
-
-    fn recent_turn_completion(
-        &self,
-        workspace: &str,
-        history: &ConversationStore,
-        conversation: &str,
-    ) -> Option<(String, i64)> {
-        let observe = || {
-            Some((
-                history.history_index_revision().ok()?,
-                history.history_body_revision(conversation).ok()?,
-            ))
-        };
-        let source = observe();
-        if let Some(source) = &source
-            && let Ok(queue) = self.queue.lock()
-            && let Some(cached) = queue.recent_turns.get(workspace)
-            && cached.conversation == conversation
-            && &cached.source == source
-        {
-            return cached.completion.clone();
-        }
-        let mut rows = history
-            .read_recent_committed_by_kind(conversation, "agent_turn", 1, 1024 * 1024)
-            .ok()?;
-        let completion = rows.pop().and_then(|turn| {
-            if turn["meta"]["diagnosticTiming"]["completedForPresence"] != true {
-                return None;
-            }
-            Some((
-                format!("turn:{}", turn["turnId"].as_str()?),
-                turn["createdAt"].as_str().and_then(parse_iso_ms)?,
-            ))
-        });
-        // An empty observation is reusable too, but never after an unreadable
-        // or changing source. The committed history stays authoritative.
-        if let Some(source) = source
-            && observe().as_ref() == Some(&source)
-            && let Ok(mut queue) = self.queue.lock()
-        {
-            queue.recent_turns.insert(
-                workspace.to_owned(),
-                RecentTurn {
-                    conversation: conversation.to_owned(),
-                    source,
-                    completion: completion.clone(),
-                },
-            );
-        }
-        completion
     }
 
     fn snapshot_for(&self, workspace: &str) -> Option<PresenceSnapshot> {
@@ -478,13 +419,21 @@ impl ProjectHostRuntime {
                 })
                 .unwrap_or_default(),
         );
-        let matters = MatterStore::new(&self.data_home)
+        let (matters, (running, failed, turn_completion)) = MatterStore::new(&self.data_home)
             .read::<_, MatterStoreError>(&workspace, |read| {
-                read.map(|read| read.presence_facts())
-                    .transpose()
-                    .map(Option::unwrap_or_default)
+                let Some(read) = read else {
+                    return Ok(Default::default());
+                };
+                let turn = profile
+                    .registration_id
+                    .as_deref()
+                    .and_then(|b| read.bot_turn_presence(b).ok())
+                    .unwrap_or_default();
+                Ok((read.presence_facts()?, turn))
             })
             .unwrap_or_default();
+        let active_turn = active_turn || running;
+        blocked |= failed;
         pending.extend(matters.decisions);
         if sessions
             .iter()
@@ -509,13 +458,6 @@ impl ProjectHostRuntime {
         }
         blocked |= matters.blocked;
         let completion = if pending.is_empty() && !blocked && !active_turn && runs.is_empty() {
-            let turn_completion = profile.agent_conversation_id.and_then(|conversation| {
-                self.presence.recent_turn_completion(
-                    &workspace,
-                    &ConversationStore::new(&self.data_home),
-                    &conversation,
-                )
-            });
             let matter_completion = matters
                 .completion
                 .and_then(|(id, at)| Some((format!("matter:{id}"), parse_iso_ms(&at)?)));
@@ -669,43 +611,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presence_refreshes_a_cached_turn_when_committed_history_changes() {
-        let temp = tempfile::tempdir().unwrap();
-        let directory = temp.path().join("conversations");
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::write(
-            directory.join("index.jsonl"),
-            "{\"id\":\"chat\",\"messageCount\":1,\"contentRevision\":1}\n",
-        )
-        .unwrap();
-        let body = directory.join("chat.jsonl");
-        let history = ConversationStore::new(temp.path());
-        let presence = Presence::new();
-        let write_turn = |completed| {
-            let row = json!({
-                "id": "one", "kind": "agent_turn", "role": "assistant", "turnId": "turn-one",
-                "createdAt": "2026-12-07T00:00:00Z",
-                "meta": {"diagnosticTiming": {"completedForPresence": completed}}
-            });
-            std::fs::write(&body, format!("{row}\n")).unwrap();
-        };
-        let read = || presence.recent_turn_completion("bot", &history, "chat");
-
-        write_turn(false);
-        assert_eq!(read(), None);
-        assert!(
-            presence
-                .queue
-                .lock()
+    fn presence_refreshes_from_committed_private_turns_and_rejects_damage() {
+        use super::super::{logical_fixture::*, wake_tests::catalog};
+        let home = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        catalog(home.path(), "mock-gpt");
+        let host =
+            peer_project_agent::NativeProjectHost::new(home.path(), "presence", Some(1)).unwrap();
+        let (entry, p) = host.bind_workspace(checkout.path(), None).unwrap();
+        let w = &entry.workspace_id;
+        let bot = p.registration_id.as_deref().unwrap();
+        let l = host.logical_main(&p).unwrap();
+        let read = || {
+            MatterStore::new(home.path())
+                .read::<_, MatterStoreError>(w, |r| {
+                    Ok(r.and_then(|r| r.bot_turn_presence(bot).ok())
+                        .and_then(|v| v.2))
+                })
                 .unwrap()
-                .recent_turns
-                .contains_key("bot")
+        };
+        assert_eq!(read(), None);
+        seed_reply(
+            &host,
+            w,
+            "first",
+            "hello",
+            json!({"content":"done","kind":"agent_reply","role":"assistant"}),
         );
-        write_turn(true);
-        let time = parse_iso_ms("2026-12-07T00:00:00Z").unwrap();
-        assert_eq!(read(), Some(("turn:turn-one".into(), time)));
-        assert_eq!(read(), Some(("turn:turn-one".into(), time)));
-        std::fs::write(&body, "invalid history\n").unwrap();
+        assert!(!admitted_anchor(home.path(), &l, "first").is_empty());
+        let turn = private_records(home.path(), &l).pop().unwrap();
+        assert_eq!(
+            read().unwrap().0,
+            format!("turn:{}", turn["turnId"].as_str().unwrap())
+        );
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+            .unwrap()
+            .execute(
+                "UPDATE foreground_execution_records SET record_json='{}'",
+                [],
+            )
+            .unwrap();
         assert_eq!(read(), None);
     }
 

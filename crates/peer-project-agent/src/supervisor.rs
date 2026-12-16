@@ -3260,19 +3260,23 @@ impl SessionSupervisor {
 
         let all_plans = self.list_workspace_plans(&req.workspace_id);
         let _ = self.scheduler.reconcile(&req.workspace_id, &all_plans);
-        self.emit_event(
+        if plan["delegationOrigin"]["matterId"].is_null() {
+            self.emit_event(
             &req.workspace_id,
             "session_spawned",
             &session_id,
             json!({"planId": plan_id, "title": req.title, "phase": plan["delegationOrigin"]["phase"]}),
         );
+        }
         if let Some(handoff) = runtime_handoff {
-            self.emit_event(&req.workspace_id, "runtime_handoff", &session_id, json!({
+            if plan["delegationOrigin"]["matterId"].is_null() {
+                self.emit_event(&req.workspace_id, "runtime_handoff", &session_id, json!({
                 "sourceSessionId":handoff.source_session, "sourceAttemptId":handoff.pack.source_attempt_id,
                 "sourceRuntimeInstanceId":handoff.pack.source_runtime_instance_id,
                 "targetRuntimeInstanceId":plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["instanceId"],
                 "runId":plan_id, "attemptId":plan["delegationOrigin"]["initialAttemptId"],
             }));
+            }
         }
         Ok(self.summarize(&plan))
     }
@@ -3327,12 +3331,14 @@ impl SessionSupervisor {
                 plan["status"] = json!("executing");
                 plan["updatedAt"] = json!(at);
                 self.write_plan(&plan)?;
-                self.emit_event(
-                    workspace_id,
-                    "session_running",
-                    sid,
-                    json!({"planId": plan["planId"]}),
-                );
+                if plan["delegationOrigin"]["matterId"].is_null() {
+                    self.emit_event(
+                        workspace_id,
+                        "session_running",
+                        sid,
+                        json!({"planId": plan["planId"]}),
+                    );
+                }
             }
         }
         Ok(outcome)
@@ -4682,12 +4688,14 @@ impl SessionSupervisor {
                 updated["runner"]["status"] = json!("running");
                 updated["updatedAt"] = json!(at);
                 self.write_plan(&updated)?;
-                self.emit_event(
-                    workspace_id,
-                    "session_resumed",
-                    session_id,
-                    json!({"planId": plan_id}),
-                );
+                if updated["delegationOrigin"]["matterId"].is_null() {
+                    self.emit_event(
+                        workspace_id,
+                        "session_resumed",
+                        session_id,
+                        json!({"planId": plan_id}),
+                    );
+                }
                 return Ok(outcome);
             }
             let turns_used = updated["delegationOrigin"]["workerTurnsUsed"]
@@ -4720,16 +4728,18 @@ impl SessionSupervisor {
                 updated["runner"]["blockedReason"] = json!("waiting_parent_agent");
                 updated["updatedAt"] = json!(at);
                 self.write_plan(&updated)?;
-                self.emit_event(
-                    workspace_id,
-                    "worker_question",
-                    session_id,
-                    json!({
-                        "planId": plan_id,
-                        "requestId": question["id"],
-                        "question": question["text"],
-                    }),
-                );
+                if updated["delegationOrigin"]["matterId"].is_null() {
+                    self.emit_event(
+                        workspace_id,
+                        "worker_question",
+                        session_id,
+                        json!({
+                            "planId": plan_id,
+                            "requestId": question["id"],
+                            "question": question["text"],
+                        }),
+                    );
+                }
                 return Ok(outcome);
             }
             let mut final_status = match outcome.status {
@@ -5482,16 +5492,18 @@ impl SessionSupervisor {
                 self.write_plan(&plan)?;
             }
 
-            self.emit_event(
-                workspace_id,
-                "session_verified",
-                session_id,
-                json!({
-                    "planId": plan_id,
-                    "verdict": decision.verdict.outcome,
-                    "acceptedBy": by,
-                }),
-            );
+            if plan["delegationOrigin"]["matterId"].is_null() {
+                self.emit_event(
+                    workspace_id,
+                    "session_verified",
+                    session_id,
+                    json!({
+                        "planId": plan_id,
+                        "verdict": decision.verdict.outcome,
+                        "acceptedBy": by,
+                    }),
+                );
+            }
         }
         Ok(decision)
     }

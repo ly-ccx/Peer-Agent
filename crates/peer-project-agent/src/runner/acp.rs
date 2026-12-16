@@ -462,8 +462,11 @@ impl ProjectAgentRunner {
                 } else {
                     Ok(())
                 };
+                let refusal=turn.is_ok() && dispatched && !cancelled && content.acp_denial.is_some()
+                    && content.acp_timeout.is_none() && content.acp_restore_timeout.is_none()
+                    && content.reply.is_empty() && content.streamed.is_empty() && lease.is_some();
                 let closed = match lease {
-                    Some(active) => active.finish(turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok()).await,
+                    Some(active) => active.finish(!refusal && (turn.is_ok() || explicitly_stopped && dispatched && stopped.is_ok())).await,
                     None => Ok(()),
                 };
                 if let Some(host) = direct {
@@ -475,7 +478,13 @@ impl ProjectAgentRunner {
                 if cancelled {
                     return Err(ProjectError::code("CANCELLED"));
                 }
-                stopped.and(closed).and(turn).map_err(ProjectError::code)
+                stopped.and(closed).and(turn).map_err(ProjectError::code)?;
+                if refusal && let Some(t)=super::logical::current(opts.conversation_id)
+                    && t.task.is_none() && !t.input_ref.is_empty() {
+                    t.private(&json!({"kind":"execution_progress","turnId":t.turn,"id":format!("acp-closed:{}",t.turn),
+                        "processStopped":true,"transportClosed":true,"denial":content.acp_denial}))?;
+                }
+                Ok(())
             }).await
         }.await;
         content.acp_setup_timing = Some((started_ms, started.elapsed().as_millis() as i64));

@@ -14,6 +14,7 @@ pub(crate) struct LogicalTurn {
     pub logical: String,
     pub turn: String,
     pub input_ref: String,
+    pub(super) isolated_wake: bool,
     pub task: Option<(String, u64)>,
     task_account: Option<(u64, String, peer_protocol::runtime_harness::RuntimeBinding)>,
     attempt: String,
@@ -65,6 +66,7 @@ impl LogicalTurn {
             logical: l.into(),
             turn,
             input_ref: String::new(),
+            isolated_wake: false,
             task: None,
             task_account: None,
             attempt,
@@ -90,6 +92,7 @@ impl LogicalTurn {
             logical: t.logical.into(),
             turn: t.turn.into(),
             input_ref: t.claim.input_ref.clone(),
+            isolated_wake: false,
             task: None,
             task_account: None,
             attempt: t.claim.attempt_id.clone(),
@@ -281,7 +284,7 @@ impl LogicalTurn {
             .map_err(|_| denied())
     }
     pub(crate) fn handoff_prompt(&self) -> Result<Option<String>, ProjectError> {
-        if self.task.is_some() {
+        if self.task.is_some() || self.input_ref.is_empty() {
             return Ok(None);
         }
         self.kernel()?
@@ -485,26 +488,44 @@ impl crate::NativeProjectHost {
                 deliveries.push((sid, rev));
             }
         }
+        let isolated = std::cell::Cell::new(false);
         let (attempt, turn) = match k
-            .claim_inbox_batch(fence, bot, l, generation, &batch, &binding, prior, || {
-                if deliveries.is_empty() || prior.is_some() {
-                    return Ok(None);
-                }
-                let cursor = self.inbox().read_cursor_document(w);
-                let mut count = None;
-                for (id, rev) in deliveries {
-                    let item = cursor.pending_deliveries.get(id).ok_or(db::Error::Fenced)?;
-                    if item.stage != crate::inbox::DeliveryStage::Wake
-                        || item.revision != rev
-                        || !item.is_due(fence.now)
-                        || count.is_some_and(|n| n != item.attempts)
-                    {
-                        return Err(db::Error::Fenced);
+            .claim_checked_inbox_batch(
+                fence,
+                bot,
+                l,
+                generation,
+                &batch,
+                &binding,
+                prior,
+                || {
+                    if deliveries.is_empty() || prior.is_some() {
+                        return Ok(None);
                     }
-                    count = Some(item.attempts);
-                }
-                Ok(count)
-            })
+                    let cursor = self.inbox().read_cursor_document(w);
+                    let mut count = None;
+                    for (id, rev) in deliveries {
+                        let item = cursor.pending_deliveries.get(id).ok_or(db::Error::Fenced)?;
+                        if item.stage != crate::inbox::DeliveryStage::Wake
+                            || item.revision != rev
+                            || !item.is_due(fence.now)
+                            || count.is_some_and(|n| n != item.attempts)
+                        {
+                            return Err(db::Error::Fenced);
+                        }
+                        count = Some(item.attempts);
+                    }
+                    Ok(count)
+                },
+                |admission, before| {
+                    isolated.set(true);
+
+                    admission.binding == selection.exact_binding()
+                        && self.revalidate_input(w, admission).is_ok()
+                        && prior.is_none()
+                        && self.independent_terminal_batch(opts, before)
+                },
+            )
             .map_err(|e| {
                 ProjectError::code(if matches!(e, db::Error::Unknown) {
                     "background_effect_unknown"
@@ -536,7 +557,7 @@ impl crate::NativeProjectHost {
                 });
             }
         };
-        let ctx = LogicalTurn::for_background(
+        let mut ctx = LogicalTurn::for_background(
             self.data_home(),
             fence,
             bot,
@@ -545,6 +566,7 @@ impl crate::NativeProjectHost {
             attempt,
             turn,
         )?;
+        ctx.isolated_wake = isolated.get();
         let running = cancel.child_token();
         let runner = LOGICAL.scope(
             ctx.clone(),
@@ -933,5 +955,81 @@ impl LogicalTurn {
             db::Transition::EffectUnknown,
         )
         .unwrap();
+    }
+}
+
+// Only a Classic work_session whose terminal event predates the unknown
+// input can establish an independent cause. The inbox is not its own proof.
+impl crate::NativeProjectHost {
+    fn independent_terminal_batch(&self, opts: &RunTurnOptions<'_>, before: i64) -> bool {
+        let stored = self.inbox().take_batch(opts.workspace_id, i64::MAX, true);
+        !opts.wake_events.is_empty()
+            && opts.wake_events.iter().all(|event| {
+                let (Some(sid), Some(plan), Some(at)) = (
+                    event["sessionId"].as_str(),
+                    event["payload"]["planId"].as_str(),
+                    event["at"].as_str().and_then(crate::parse_iso_ms),
+                ) else {
+                    return false;
+                };
+
+                if at >= before
+                    || event["kind"] != "session_ended"
+                    || event["workspaceId"] != opts.workspace_id
+                    || event.get("matterId").is_some()
+                    || event["payload"].get("matterId").is_some()
+                {
+                    return false;
+                }
+                let Ok(Some(p)) =
+                    peer_store::GoalStore::new(self.data_home()).read_plan_snapshot(plan)
+                else {
+                    return false;
+                };
+                let Ok(Some(meta)) = self.conversations().read_metadata(sid).map(|m| m.metadata)
+                else {
+                    return false;
+                };
+                let o = &p["delegationOrigin"];
+                let mut original = event.clone();
+                if let Some(revision) = original["payload"].get("deliveryRevision") {
+                    if !revision.is_string() || revision != &p["updatedAt"] {
+                        return false;
+                    }
+                    original["payload"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("deliveryRevision");
+                }
+                if !stored.events.contains(&original) && !stored.events.contains(event) {
+                    return false;
+                }
+                let Some(fields) = original.as_object_mut() else {
+                    return false;
+                };
+                fields.remove("seq");
+                fields.remove("memorySourceAdmission");
+
+                meta["role"] == "work_session"
+                    && meta["workspaceId"] == opts.workspace_id
+                    && meta["parentConversationId"] == opts.conversation_id
+                    && p["planId"] == plan
+                    && p["conversationId"] == sid
+                    && p["matterId"].is_null()
+                    && o["matterId"].is_null()
+                    && o["sessionId"] == sid
+                    && o["workspaceId"] == opts.workspace_id
+                    && o["parentConversationId"] == opts.conversation_id
+                    && o["terminalEvent"] == original
+                    && matches!(
+                        p["status"].as_str(),
+                        Some("completed" | "failed" | "cancelled")
+                    )
+                    && p["status"] == event["payload"]["status"]
+                    && o["followUpEpoch"].as_u64().unwrap_or(0)
+                        == event["payload"]["followUpEpoch"]
+                            .as_u64()
+                            .unwrap_or(u64::MAX)
+            })
     }
 }

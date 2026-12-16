@@ -231,9 +231,9 @@ impl InteractionSnapshot<'_> {
         if digest != r.get::<_, String>(5)? || digest != r.get::<_, String>(6)? {
             return Err(Error::DigestConflict);
         }
-        Ok(
-            json!({"id":id,"seq":r.get::<_,i64>(0)?,"conversation":self.logical,"entityKind":r.get::<_,String>(1)?,"entityId":r.get::<_,String>(2)?,"purpose":r.get::<_,String>(3)?,"payload":serde_json::from_str::<Value>(&raw)?,"digest":digest}),
-        )
+        let mut item = json!({"id":id,"seq":r.get::<_,i64>(0)?,"conversation":self.logical,"entityKind":r.get::<_,String>(1)?,"entityId":r.get::<_,String>(2)?,"purpose":r.get::<_,String>(3)?,"payload":serde_json::from_str::<Value>(&raw)?,"digest":digest});
+        super::projection::attach_failure_origin(&self.tx, &self.logical, &mut item)?;
+        Ok(item)
     }
     fn range(&self, row: &Value) -> Result<Option<Range>> {
         if row["entityKind"] != "legacy" {
@@ -290,6 +290,37 @@ impl InteractionSnapshot<'_> {
             return Err(Error::Invalid);
         }
         Ok(())
+    }
+    /// Only first admissions that have not yet reached the public segment
+    /// need an echo. Retries keep the already delivered anchor.
+    pub fn pending_inputs(&self) -> Result<(Vec<Value>, usize, u32)> {
+        let mut q=self.tx.prepare("SELECT a.input_id,t.payload_json,t.payload_digest,count(*) OVER()
+        FROM turn_attempts a JOIN timeline_outbox t ON t.target_logical_conversation_id=a.logical_conversation_id AND t.deterministic_message_id=a.input_ref
+        WHERE a.logical_conversation_id=? AND a.attempt_kind='foreground' AND a.state='queued' AND a.parent_attempt_id IS NULL
+        AND t.entity_kind='input' AND t.purpose='input' AND t.state NOT IN ('committed','acked')
+        ORDER BY t.seq DESC LIMIT 50")?;
+        let mut rows = q.query([&self.logical])?;
+        let mut inputs = Vec::new();
+        let mut total = 0;
+        while let Some(r) = rows.next()? {
+            let raw: String = r.get(1)?;
+            if hash(raw.as_bytes()) != r.get::<_, String>(2)? {
+                return Err(Error::DigestConflict);
+            }
+            let p: Value = serde_json::from_str(&raw)?;
+            let m = &p["message"];
+            if m["inputId"] != r.get::<_, String>(0)?
+                || m["role"] != "user"
+                || m["kind"] != "user_input"
+            {
+                return Err(Error::Corrupt);
+            }
+            inputs.push(m.clone());
+            total = r.get(3)?;
+        }
+        inputs.reverse();
+        let blocked=self.tx.query_row("SELECT count(*) FROM turn_attempts a WHERE logical_conversation_id=? AND attempt_kind='foreground' AND state='failed' AND retryable=1 AND failure_cause_code='MODEL_LOAD_FAILED' AND superseded_by_attempt_id IS NULL AND NOT EXISTS(SELECT 1 FROM turn_attempts n WHERE n.parent_attempt_id=a.attempt_id)",[&self.logical],|r|r.get(0))?;
+        Ok((inputs, total, blocked))
     }
     pub fn previous_raw(&mut self) -> Result<Option<Value>> {
         let id:Option<String>=self.tx.prepare_cached("SELECT deterministic_message_id FROM timeline_outbox INDEXED BY timeline_durable

@@ -3573,7 +3573,7 @@ impl NativeProjectHost {
         }
     }
 
-    fn lifecycle_anchor(
+    pub fn lifecycle_anchor(
         &self,
         profile: &BotProfile,
         anchor: peer_store::matter::v10::LifecycleAnchor,

@@ -3052,7 +3052,7 @@ impl PermissionInput for BotApprovalPermissionInput {
 }
 
 #[cfg(test)]
-mod wake_tests;
+pub(crate) mod wake_tests;
 
 #[cfg(test)]
 mod yielded_turn_tests {
@@ -3061,7 +3061,7 @@ mod yielded_turn_tests {
         CoreEngine, CoreServerConfig, ResolvedTurnModel, project_bot_live::handle_stop_response,
     };
     use peer_runtime::model::{ModelConfig, wire::Wire};
-    use std::{future::poll_fn, task::Poll};
+
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -3260,7 +3260,7 @@ mod yielded_turn_tests {
                         Duration::from_secs(5),
                     )
                     .unwrap(),
-                    provider_id: "mock-openai".into(),
+                    provider_id: "mock-provider".into(),
                     effort: "default".into(),
                 })
             })
@@ -3274,61 +3274,71 @@ mod yielded_turn_tests {
             .bind_workspace(workspace.path(), Some("Handoff Bot"))
             .unwrap();
         let ws = &entry.workspace_id;
-        let conv_id = profile.agent_conversation_id.unwrap();
+        wake_tests::catalog(home.path(), "mock-gpt");
+        wake_tests::register_scoped(runtime, ws);
+        let conv_id = runtime.host.logical_main(&profile).unwrap();
+        runtime.host.ensure_lease(ws).unwrap();
+        runtime.set_recovery_ready(ws);
         runtime
             .host
             .submit_user_input(ws, "stop-handoff", "Inspect this project", None)
             .unwrap();
-
-        let cancel = CancellationToken::new();
-        let mut tick = Box::pin(runtime.run_single_tick(ws, &cancel, None));
-        // Observe the real pump at its scheduling boundary, while the first
-        // slice's activity is still live and the next slice has not been polled.
-        let (turn, token) = tokio::time::timeout(
-            Duration::from_secs(30),
-            poll_fn(|cx| {
-                assert!(
-                    tick.as_mut().poll(cx).is_pending(),
-                    "pump ended without yielding"
-                );
-                let turns = runtime.active_turns.lock().unwrap();
-                if let Some(entry) = turns.get(ws)
-                    && let Some(activity) = &entry.yielded_activity
-                {
-                    assert!(activity.finished_at.is_none());
-                    return Poll::Ready((activity.turn_id.clone(), entry.cancel.clone()));
-                }
-                Poll::Pending
-            }),
-        )
-        .await
-        .unwrap();
-        assert!(!token.is_cancelled());
-        let result =
-            handle_stop_response(&ctx, json!({"workspaceId": ws, "turnId": turn})).unwrap();
-        assert_eq!(result["ok"], true, "{result}");
-        assert!(token.is_cancelled());
-
-        let listener = mock.await.unwrap();
-        tokio::select! {
-            biased;
-            _ = listener.accept() => panic!("stopped continuation sent another provider request"),
-            result = tokio::time::timeout(Duration::from_secs(5), tick) => result.unwrap(),
-        }
-        assert!(runtime.active_turns.lock().unwrap().get(ws).is_none());
-        assert!(!runtime.host.inputs().has_pending(ws));
-        let snap = peer_store::ConversationStore::new(home.path())
-            .read_committed(&conv_id, None, 1024 * 1024)
+        use peer_store::matter::v10 as db;
+        let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let now = || chrono::Utc::now().timestamp_millis();
+        let filter = db::DueScheduleFilter {
+            sources: Some(vec![db::DueKind::Input]),
+            ..Default::default()
+        };
+        let item = k
+            .peek_next_due_work(now(), &filter)
+            .unwrap()
+            .ready_items
+            .pop()
             .unwrap();
-        let stopped = snap
-            .history
-            .messages
+        let writer = k.workspace_writer_state(ws).unwrap().unwrap();
+        let job = logical_input::claim(
+            runtime.clone(),
+            &mut k,
+            item,
+            now(),
+            CancellationToken::new(),
+            writer,
+            runtime.host.lease_epoch(ws).unwrap(),
+        )
+        .unwrap();
+        let commit = tokio::time::timeout(Duration::from_secs(30), job)
+            .await
+            .unwrap();
+        commit(&mut k, now()).unwrap();
+        let (state, turn, _) = wake_tests::attempt(home.path(), "stop-handoff");
+        assert_eq!(state, "suspended");
+        let turn = turn.unwrap();
+        let records = logical_fixture::private_records(home.path(), &conv_id);
+        let yielded = records
             .iter()
-            .find(|row| row["meta"]["diagnosticTiming"]["outcome"] == "stopped")
-            .expect("the stopped continuation settles an agent turn");
-        assert_eq!(stopped["meta"]["workTrace"]["previousTurnId"], turn);
-        assert_eq!(stopped["meta"]["workTrace"]["summary"]["steps"], 14);
-        assert_eq!(stopped["meta"]["workTrace"]["summary"]["failures"], 0);
+            .find(|r| r["kind"] == "agent_turn" && r["turnId"] == turn)
+            .unwrap();
+        assert_eq!(yielded["meta"]["traceSummary"]["steps"], 14, "{yielded}");
+        assert_eq!(yielded["meta"]["traceSummary"]["failures"], 0);
+        let result = handle_stop_response(&ctx, json!({"workspaceId":ws,"turnId":turn})).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            wake_tests::attempt(home.path(), "stop-handoff").0,
+            "cancelled"
+        );
+        assert!(
+            k.peek_next_due_work(now() + 120000, &filter)
+                .unwrap()
+                .ready_items
+                .is_empty()
+        );
+        let listener = mock.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
         assert!(
             runtime
                 .host
@@ -3576,3 +3586,7 @@ mod image_approval_tests {
 
 #[cfg(test)]
 mod handoff_recovery_tests;
+
+#[cfg(test)]
+#[path = "../../peer-project-agent/tests/support/logical_fixture.rs"]
+pub(crate) mod logical_fixture;

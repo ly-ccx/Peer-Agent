@@ -43,7 +43,24 @@ pub fn handle_save_from_prompt(ctx: &ServerContext, params: Value) -> Result<Val
                         .as_str()
                         .is_some_and(|content| !content.trim().is_empty())
             }),
-            Err(StoreError::NotFound | StoreError::InvalidInput) => false,
+            Err(StoreError::NotFound | StoreError::InvalidInput) => {
+                peer_store::matter::v10::MatterKernelV10::open_live(&ctx.config.data_home)
+                    .ok()
+                    .and_then(|k| k.logical_workspace(id).ok().flatten())
+                    .and_then(|w| {
+                        ctx.project_host
+                            .host()
+                            .directory()
+                            .committed_bot_message(&w, Some(id), &source.message_id)
+                            .ok()
+                    })
+                    .is_some_and(|m| {
+                        matches!(m["kind"].as_str(), Some("user_input" | "agent_reply"))
+                            && m["content"]
+                                .as_str()
+                                .is_some_and(|content| !content.trim().is_empty())
+                    })
+            }
             Err(error) => return Err(map_store_error(error)),
         },
         (None, Some(group)) => {

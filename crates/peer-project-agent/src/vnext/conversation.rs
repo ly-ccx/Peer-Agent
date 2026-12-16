@@ -11,7 +11,7 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
     let mut out = match (entity, purpose) {
         ("legacy", "history")
         | ("digest", "summary")
-        | ("lifecycle", "welcome" | "readme" | "resume") => p["message"].clone(),
+        | ("lifecycle", "welcome" | "readme" | "resume" | "routine") => p["message"].clone(),
         ("input", "input") if p["message"].is_object() => p["message"].clone(),
         ("input", "input") => {
             json!({"kind":"user_input","role":"user","inputId":p["input"],"content":p["text"],"matterId":p["matterId"]})
@@ -22,7 +22,7 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
         }
         ("attempt", "failure") => {
             json!({"kind":"system_card","role":"assistant","card":"agent_unavailable",
-            "meta":{"attemptId":row["entityId"],"diagnostic":p},"content":p["userSafeMessage"]})
+            "turnId":row["turnId"],"createdAt":row["failedAt"],"replyTo":[row["inputAnchor"].as_str()?],"meta":{"attemptId":row["entityId"],"errorCode":p["causeCode"],"diagnostic":p},"content":p["userSafeMessage"]})
         }
         ("boundary", "admission" | "reset" | "handoff") => {
             json!({"kind":peer_protocol::CONTEXT_BOUNDARY_KIND,"role":"assistant","content":"","nativeSessionGeneration":p["generation"]})
@@ -257,15 +257,41 @@ pub(crate) fn interactions(
         }
         let messages = crate::directory::present_interactions(&selected, &turns);
         let revision = snapshot.source_revision()?;
-        let version = crate::sha256_json(&json!([main.logical, before, messages, cursor]));
+        let mut page = json!({"ok":true,"conversationId":main.logical,"logicalConversationId":main.logical,"messages":messages,"nextCursor":cursor,"hasMore":more,"sourceRevision":revision});
+        if before.is_none() {
+            let (rows, total, blocked) = snapshot.pending_inputs()?;
+            page["pendingInputsTruncated"] = json!(total > rows.len());
+            page["pendingInputsTotal"] = json!(total);
+            page["pendingInputs"]=Value::Array(rows.into_iter().map(|m|{
+                let mut chars=m["content"].as_str().unwrap_or_default().chars();
+                let mut text:String=chars.by_ref().take(4096).collect();
+                if chars.next().is_some(){text.push('…')}
+                json!({"inputId":m["inputId"],"createdAt":m["createdAt"],"text":text,"surface":m["surface"],"threadTarget":crate::matter::ConversationThreadTarget::default()})
+            }).collect());
+            if blocked > 0 {
+                page["deliveryBlocker"] = json!(crate::input_delivery::InputDeliveryBlocker::new(
+                    crate::input_delivery::InputDeliveryStage::Model,
+                    "MODEL_UNAVAILABLE",
+                    Some(blocked)
+                ));
+            }
+        }
+        let version = crate::sha256_json(&json!([
+            main.logical,
+            before,
+            messages,
+            cursor,
+            page["pendingInputs"],
+            page["pendingInputsTotal"],
+            page["deliveryBlocker"]["pendingCount"]
+        ]));
         if opts.source_version.as_deref() == Some(&version) {
             return Ok(
-                json!({"ok":true,"status":"unchanged","sourceVersion":version,"sourceRevision":revision}),
+                json!({"ok":true,"status":"unchanged","sourceVersion":version,"sourceRevision":revision,"deliveryBlocker":page["deliveryBlocker"]}),
             );
         }
-        Ok(
-            json!({"ok":true,"conversationId":main.logical,"logicalConversationId":main.logical,"messages":messages,"nextCursor":cursor,"hasMore":more,"sourceVersion":version,"sourceRevision":revision}),
-        )
+        page["sourceVersion"] = json!(version);
+        Ok(page)
     };
     match read() {
         Ok(page) => page,

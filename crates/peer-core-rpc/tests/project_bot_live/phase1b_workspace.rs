@@ -1,3 +1,13 @@
+fn main_id(home: &std::path::Path, workspace: &str) -> String {
+    let profile = peer_project_agent::BotProfileStore::new(home)
+        .read(workspace)
+        .unwrap();
+    peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .unwrap()
+        .logical_for_bot(workspace, &profile.registration_id.unwrap())
+        .unwrap()
+        .unwrap()
+}
 use super::*;
 
 #[tokio::test]
@@ -17,12 +27,8 @@ async fn phase1b_daemon_saves_reviewed_skill_prompt() {
             params["entityId"] == bot && params["state"] == "done_recent"
         })
         .await;
-    let profile = daemon
-        .rpc("project.bot.get", json!({ "workspaceId": bot }))
-        .await;
-    let conversation_id = profile["profile"]["agentConversationId"].as_str().unwrap();
-    let source =
-        json!({"conversationId": conversation_id, "messageId": input_message_id(input).unwrap()});
+    let conversation_id = main_id(home.path(), &bot);
+    let source = json!({"conversationId": conversation_id, "messageId": crate::logical_fixture::admitted_anchor(home.path(),&conversation_id,input)});
 
     let mut request = json!({
         "destination": {"scope":"workspace","workspaceId":bot},
@@ -45,7 +51,7 @@ async fn phase1b_daemon_saves_reviewed_skill_prompt() {
     );
     let published =
         fs::read_to_string(project.path().join("skills/write-summary/SKILL.md")).unwrap();
-    assert!(published.contains(conversation_id));
+    assert!(published.contains(&conversation_id));
     assert!(published.contains("Write a short summary of changes and cite verified evidence."));
     assert!(!published.contains("Please handle this test request"));
     request["prompt"] = json!("Changed without a fresh operation.");
@@ -1016,7 +1022,7 @@ async fn phase1b_daemon_group_memory_isolation_and_archived_members() {
                 "groupChatId":id,"operationId":"initial-private-group","inputId":"private-group-in",
                 "text":"@A @B Summarize INITIAL-GROUP-TOPIC",
                 "mentions":[{"botId":a,"start":0,"end":2},{"botId":b,"start":3,"end":5}],
-                "attachments":[{"workspaceId":a,"messageId":"input-group-attachment-source","attachmentId":"project-upload"}],
+                "attachments":[{"workspaceId":a,"messageId":crate::logical_fixture::admitted_anchor(home.path(),&main_id(home.path(),&a),"group-attachment-source"),"attachmentId":"project-upload"}],
             }),
         )
         .await;
@@ -1836,13 +1842,7 @@ async fn adr152_g05_bot_creates_once_routines_and_delivers_only_nonquiet_result(
     }));
     let mut daemon = WorkspaceDaemon::start_config(config.clone()).await;
     let bot = daemon.create_bot(repo.path(), "Native Routine Bot").await;
-    let profile = daemon
-        .rpc("project.bot.get", json!({"workspaceId":bot}))
-        .await;
-    let conversation = profile["profile"]["agentConversationId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let conversation = main_id(home.path(), &bot);
     daemon.start_host().await;
     let mut ids = Vec::new();
     for (index, output) in ["NO_REPLY", "A monitored condition changed."]
@@ -1894,15 +1894,16 @@ async fn adr152_g05_bot_creates_once_routines_and_delivers_only_nonquiet_result(
             })
             .await;
         let id = changed["routineId"].as_str().unwrap().to_owned();
-        let conversation_store = peer_store::ConversationStore::new(home.path());
-        let input_anchor = input_message_id(&input).unwrap();
+        let conversation_store = peer_project_agent::BotDirectory::new(home.path());
+        let input_anchor =
+            crate::logical_fixture::admitted_anchor(home.path(), &conversation, &input);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
         let creation_turn = loop {
             let reply = conversation_store
-                .read_committed(&conversation, None, 4 * 1024 * 1024)
+                .read_interactions(&bot, 100, None)
                 .ok()
                 .and_then(|snapshot| {
-                    snapshot.history.messages.into_iter().find(|row| {
+                    snapshot.messages.into_iter().find(|row| {
                         row["kind"] == "agent_reply"
                             && row["content"] == confirmation
                             && row["replyTo"] == json!([input_anchor])
@@ -1987,11 +1988,10 @@ async fn adr152_g05_bot_creates_once_routines_and_delivers_only_nonquiet_result(
         assert!(prompt.contains(snippet), "{prompt}");
     }
     let assert_delivery = || {
-        let history = peer_store::ConversationStore::new(home.path())
-            .read_committed(&conversation, None, 4 * 1024 * 1024)
+        let history = peer_project_agent::BotDirectory::new(home.path())
+            .read_interactions(&bot, 100, None)
             .unwrap();
         let alerts: Vec<_> = history
-            .history
             .messages
             .iter()
             .filter(|row| row["meta"]["runId"].is_string())

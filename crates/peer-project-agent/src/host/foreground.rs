@@ -371,7 +371,7 @@ impl NativeProjectHost {
                                 op,
                                 &attempt,
                                 claim.version,
-                                db::Transition::Failed(&failed(CauseCode::HelperInvalidReply)?),
+                                db::Transition::Failed(&failed(CauseCode::Unknown)?),
                             )
                             .map_err(error)?;
                     }

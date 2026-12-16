@@ -69,6 +69,31 @@ impl MatterKernelV10 {
         previous_turn: Option<&str>,
         check_delivery: impl FnOnce() -> Result<Option<usize>>,
     ) -> Result<BackgroundClaim> {
+        self.claim_checked_inbox_batch(
+            f,
+            bot,
+            l,
+            generation,
+            events,
+            binding,
+            previous_turn,
+            check_delivery,
+            |_, _| false,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_checked_inbox_batch(
+        &mut self,
+        f: Fence,
+        bot: &str,
+        l: &str,
+        generation: i64,
+        events: &[String],
+        binding: &str,
+        previous_turn: Option<&str>,
+        check_delivery: impl FnOnce() -> Result<Option<usize>>,
+        independent: impl Fn(&InputAdmission, i64) -> bool,
+    ) -> Result<BackgroundClaim> {
         if events.is_empty() || events.iter().any(|v| v.trim().is_empty()) {
             return Err(Error::Invalid);
         }
@@ -138,7 +163,8 @@ impl MatterKernelV10 {
             None if previous_turn.is_none() && delivered.unwrap_or_default() == 0 => 1,
             None => return Err(Error::Fenced),
         };
-        if tx.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND state IN ('queued','preparing','running','parked','suspended','effect_unknown')")?.exists([l])?{return Err(Error::Conflict)}
+        if tx.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND state IN ('queued','preparing','running','parked','suspended')")?.exists([l])?{return Err(Error::Conflict)}
+        external_exit::check_inbox(&tx, f, bot, l, generation, independent)?;
         let attempt = id();
         let turn = id();
         let key = hash(&serde_json::to_vec(&(
@@ -383,9 +409,17 @@ pub(super) fn proven_read_only(
 
 #[derive(Clone, Copy)]
 pub enum LifecycleAnchor<'a> {
+    Routine {
+        routine: &'a str,
+        run: &'a str,
+        conversation: &'a str,
+    },
     Welcome,
     Readme,
-    Resume { session: &'a str, request: &'a str },
+    Resume {
+        session: &'a str,
+        request: &'a str,
+    },
 }
 
 impl MatterKernelV10 {
@@ -401,6 +435,14 @@ impl MatterKernelV10 {
             return Err(Error::Invalid);
         }
         let (purpose, entity) = match anchor {
+            LifecycleAnchor::Routine {
+                routine,
+                run,
+                conversation,
+            } if !routine.is_empty() && !run.is_empty() && !conversation.is_empty() => (
+                "routine",
+                hash(&serde_json::to_vec(&(l, routine, run, conversation))?),
+            ),
             LifecycleAnchor::Welcome => ("welcome", l.to_owned()),
             LifecycleAnchor::Readme => ("readme", l.to_owned()),
             LifecycleAnchor::Resume { session, request }
@@ -421,8 +463,14 @@ impl MatterKernelV10 {
             if serde_json::from_str::<Value>(&raw)?["text"]!=text{return Err(Error::OperationConflict)}
         }else{
             let at=crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?;
-            let msg=json!({"id":id,"kind":if purpose=="welcome" {"agent_reply"}else{"system_card"},
+            let mut msg=json!({"id":id,"kind":if purpose=="welcome" {"agent_reply"}else{"system_card"},
                 "role":"assistant","content":text,"createdAt":at,"meta":{"lifecycle":purpose}});
+            if let LifecycleAnchor::Routine {routine,run,conversation}=anchor {
+                msg["kind"]=json!("agent_reply");
+                msg["memorySourceOrigin"]=json!(peer_protocol::memory::MemorySourceOrigin::DaemonRoutine);
+                msg["memorySourceAdmission"]=json!("blocked");
+                msg["meta"]=json!({"routineId":routine,"runId":run,"routineConversationId":conversation});
+            }
             v10_timeline::enqueue(&tx,f,l,"lifecycle",&entity,purpose,&json!({"message":msg,"text":text,"createdAt":at}))?;
         }
         tx.commit()?;

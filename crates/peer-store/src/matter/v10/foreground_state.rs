@@ -66,20 +66,34 @@ pub(super) fn state(db: &Connection, c: ForegroundExecution) -> Result<Option<(i
 fn pending_artifact(db: &Connection, c: ForegroundExecution) -> Result<bool> {
     Ok(db.prepare("SELECT 1 FROM foreground_artifacts WHERE attempt_id=? AND turn_id=? AND commit_state IN ('pending','pending_revoked')")?.exists(params![c.attempt,c.turn])?)
 }
+impl MatterKernelV10 {
+    /// Confirms only that local execution stopped. It cannot settle external effects.
+    pub fn foreground_stopped(&self, logical: &str, turn: &str) -> Result<bool> {
+        let raw:Option<String>=self.db.query_row("SELECT s.coordination_json FROM foreground_execution_state s
+        JOIN turn_attempts a USING(logical_conversation_id,attempt_id)
+        WHERE s.logical_conversation_id=? AND s.turn_id=? AND a.model_turn_id=s.turn_id
+        AND a.attempt_kind='foreground' AND s.phase='closed' AND NOT EXISTS
+         (SELECT 1 FROM foreground_artifacts t WHERE t.attempt_id=a.attempt_id AND t.commit_state IN ('pending','pending_revoked'))",params![logical,turn],|r|r.get(0)).optional()?;
+        let Some(raw) = raw else { return Ok(false) };
+        let run: Run = serde_json::from_str(&raw)?;
+        Ok(run.identity.stream_id == turn && closed(&run))
+    }
+}
 pub(super) fn stopped(db: &Connection, c: ForegroundExecution) -> Result<bool> {
     if pending_artifact(db, c)? {
         return Ok(false);
     }
-    Ok(state(db, c)?.is_some_and(|(_, run)| {
-        run.valid()
-            && run.phase == Phase::Stopped
-            && run.permits_new_run()
-            && run.handles.is_empty()
-            && run.pending_tools.is_empty()
-            && run.stop.as_ref().is_some_and(|s| {
-                s.handles_ended && s.runner_idle && s.admission_closed && s.owner == run.owner
-            })
-    }))
+    Ok(state(db, c)?.is_some_and(|(_, run)| closed(&run)))
+}
+fn closed(run: &Run) -> bool {
+    run.valid()
+        && run.phase == Phase::Stopped
+        && run.permits_new_run()
+        && run.handles.is_empty()
+        && run.pending_tools.is_empty()
+        && run.stop.as_ref().is_some_and(|s| {
+            s.handles_ended && s.runner_idle && s.admission_closed && s.owner == run.owner
+        })
 }
 pub(super) fn check_seal(db: &Connection, c: ForegroundExecution) -> Result<()> {
     if pending_artifact(db, c)? {
@@ -557,4 +571,40 @@ pub struct SettledForegroundProcess {
     pub rounds: Vec<Value>,
     pub spans: Vec<peer_protocol::reply_trace::ReplyTraceModelSpan>,
     pub summary: Option<peer_protocol::reply_trace::ReplyTraceSummary>,
+}
+
+/// Presence observes the last terminal record for the registered Bot. Never
+/// expose a private turn body, and never reuse stale success after a failure.
+pub type BotTurnPresence = (bool, bool, Option<(String, i64)>);
+impl super::super::MatterRead<'_> {
+    pub fn bot_turn_presence(&self, bot: &str) -> Result<BotTurnPresence> {
+        let row=self.db.query_row("SELECT a.state,a.model_turn_id,a.updated_at,r.record_json,r.digest
+          FROM logical_conversations c JOIN turn_attempts a USING(logical_conversation_id)
+          LEFT JOIN foreground_execution_records r ON r.logical_conversation_id=c.logical_conversation_id
+          AND r.attempt_id=a.attempt_id AND r.turn_id=a.model_turn_id AND r.record_id=r.turn_id
+          WHERE c.workspace_id=? AND c.bot_id=? ORDER BY a.updated_at DESC,a.rowid DESC LIMIT 1",
+          params![self.scope,bot],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?))).optional()?;
+        let Some((state, turn, at, raw, digest)) = row else {
+            return Ok(Default::default());
+        };
+        let completion = if let ("answered", Some(turn), Some(raw), Some(digest)) =
+            (state.as_str(), turn, raw, digest)
+        {
+            if hash(raw.as_bytes()) != digest {
+                return Err(Error::DigestConflict);
+            }
+            let record: Value = serde_json::from_str(&raw)?;
+            (record["kind"] == "agent_turn"
+                && record["turnId"] == turn
+                && record["meta"]["diagnosticTiming"]["completedForPresence"] == true)
+                .then(|| (format!("turn:{turn}"), at))
+        } else {
+            None
+        };
+        Ok((
+            matches!(state.as_str(), "preparing" | "running" | "suspended"),
+            matches!(state.as_str(), "failed" | "effect_unknown"),
+            completion,
+        ))
+    }
 }

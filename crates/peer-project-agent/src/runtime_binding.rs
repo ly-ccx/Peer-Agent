@@ -744,6 +744,15 @@ pub(crate) fn prepare_external_direct_turn(
     mode: ExternalResumeMode,
 ) -> Result<ExternalDirectTurnContext, ProjectError> {
     if let Some(t) = crate::runner::logical::current(conversation) {
+        // A background wake has no admitted user anchor. Its event envelope
+        // is the entire prompt, with neither a history bridge nor native resume.
+        if t.input_ref.is_empty() {
+            return Ok(ExternalDirectTurnContext {
+                resume_session_id: None,
+                prompt: input.text.clone(),
+                fallback_bridge_prompt: None,
+            });
+        }
         if let Some(context) = t.handoff_prompt()? {
             return Ok(ExternalDirectTurnContext {
                 resume_session_id: None,

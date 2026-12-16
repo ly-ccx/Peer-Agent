@@ -1,8 +1,7 @@
 use peer_core_rpc::{CoreServerConfig, ModelLoader, PROTOCOL_VERSION, ResolvedTurnModel, serve_io};
 use peer_project_agent::{
-    BotProfileStore, InputQueue, NativeProjectHost, SpawnCriterion, SpawnSessionRequest,
-    build_session_report, host_resource_plan_from_plan, input_message_id,
-    project_completion_review_for_plan, sha256_hex,
+    BotProfileStore, NativeProjectHost, SpawnCriterion, SpawnSessionRequest, build_session_report,
+    host_resource_plan_from_plan, input_message_id, project_completion_review_for_plan, sha256_hex,
 };
 use peer_protocol::{
     HostSurface, LocalAccessLevel, javascript_json_digest, javascript_json_string,
@@ -374,6 +373,17 @@ fn make_test_loader(endpoint: String) -> ModelLoader {
     })
 }
 
+fn seed_live_catalog(data_home: &Path, model_loader: &Option<ModelLoader>) {
+    // Freeze the same provider identity that the injected loader returns.
+    let catalog = data_home.join("llm-providers.json");
+    if model_loader.is_some() && !catalog.exists() {
+        fs::create_dir_all(data_home).unwrap();
+        fs::write(catalog,json!({"version":2,
+            "channels":[{"id":"mock-provider","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],
+            "models":[{"id":"mock-entry","model":"mock-gpt","groupId":"mock-provider","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
+    }
+}
+
 async fn spawn_live_server(
     data_home: &Path,
     model_loader: Option<ModelLoader>,
@@ -383,14 +393,7 @@ async fn spawn_live_server(
     let shutdown = CancellationToken::new();
     let mut config = CoreServerConfig::new("0.1.0-test", data_home.to_path_buf());
     config.reverse_request_timeout = Duration::from_secs(5);
-    // Freeze the same provider identity that the injected loader returns.
-    let catalog = data_home.join("llm-providers.json");
-    if model_loader.is_some() && !catalog.exists() {
-        fs::create_dir_all(data_home).unwrap();
-        fs::write(catalog,json!({"version":2,
-            "channels":[{"id":"mock-provider","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],
-            "models":[{"id":"mock-entry","model":"mock-gpt","groupId":"mock-provider","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
-    }
+    seed_live_catalog(data_home, &model_loader);
     config.model_loader = model_loader;
     let handle = tokio::spawn(serve_io(server_read, server_write, config, shutdown));
     let client = LiveTestClient::initialize(client_stream).await;
@@ -1099,7 +1102,8 @@ async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
             let activity = client
                 .wait_for_notification(Duration::from_secs(5), "active head", |n| {
                     n["method"] == "project.bot.activity"
-                        && n["params"]["activity"]["replyTo"] == json!(["input-head"])
+                        && n["params"]["activity"]["replyTo"]
+                            == json!([anchor(home.path(), ws, "head")])
                 })
                 .await;
             let result = client
@@ -1137,8 +1141,14 @@ async fn queued_followups_run_after_failed_or_stopped_head_without_heartbeat() {
             .iter()
             .filter(|m| m["kind"] == "agent_reply")
             .collect();
-        assert_eq!(replies[0]["replyTo"], json!(["input-first-followup"]));
-        assert_eq!(replies[1]["replyTo"], json!(["input-second-followup"]));
+        assert_eq!(
+            replies[0]["replyTo"],
+            json!([anchor(home.path(), ws, "first-followup")])
+        );
+        assert_eq!(
+            replies[1]["replyTo"],
+            json!([anchor(home.path(), ws, "second-followup")])
+        );
         let card = if stop {
             "agent_stopped"
         } else {
@@ -3255,7 +3265,7 @@ async fn heartbeat_does_not_replay_failed_turn_until_explicit_retry() {
     assert_eq!(duplicate["ok"], true);
     fail_first.send(()).unwrap();
 
-    // Wait for the first failure card with HTTP 400 detail.
+    // Only the private record may retain provider rejection details.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let failed_turn_id = loop {
         let conv = client
@@ -3268,7 +3278,7 @@ async fn heartbeat_does_not_replay_failed_turn_until_explicit_retry() {
         if let Some(card) = msgs.iter().find(|m| m["card"] == "agent_unavailable") {
             let content = card["content"].as_str().unwrap_or("");
             assert!(
-                content.contains("HTTP 400 (model_http_rejected): INVALID_ARGUMENT: bad schema"),
+                content == "操作未完成" && !card.to_string().contains("bad schema"),
                 "unexpected failure card content: {content}"
             );
             break card["turnId"].as_str().unwrap().to_owned();
@@ -3613,7 +3623,7 @@ async fn submit_input_preempts_inflight_slow_background_wake_and_replies_promptl
         if msgs.iter().any(|m| {
             m["kind"] == "agent_reply"
                 && m["content"] == "立即回复用户消息"
-                && m["replyTo"] == json!(["input-inp-preempt-live"])
+                && m["replyTo"] == json!([anchor(home.path(), &ws_id, "inp-preempt-live")])
         }) {
             break;
         }
@@ -3644,24 +3654,15 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
                     NativeProjectHost::new_for_surface(&home, HostSurface::Tui, "read-only", None)
                         .unwrap();
                 let entry = host.registry().list().unwrap().pop().unwrap();
-                assert_eq!(
-                    host.inputs()
-                        .read_cursor(&entry.workspace_id)
-                        .unwrap()
-                        .as_deref(),
-                    Some("inp-model-err-1")
-                );
-                let id = host
-                    .profiles()
-                    .read(&entry.workspace_id)
-                    .unwrap()
-                    .agent_conversation_id
+                let input = anchor(&home, &entry.workspace_id, "inp-model-err-1");
+                let db = rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE))
                     .unwrap();
-                let snapshot = host
-                    .conversations()
-                    .read_committed_message(&id, "input-inp-model-err-1")
+                assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE input_ref=? AND state IN ('preparing','running')").unwrap().exists([&input]).unwrap());
+                let msg = host
+                    .directory()
+                    .committed_bot_message(&entry.workspace_id, None, &input)
                     .unwrap();
-                assert_eq!(snapshot.history.messages[0]["content"], "还在吗？");
+                assert_eq!(msg["content"], "还在吗？");
                 checked.fetch_add(1, Ordering::SeqCst);
                 Err(peer_core_rpc::RpcError::internal_error(
                     "oauth token expired at https://private-proxy.example with Bearer private-token",
@@ -3712,7 +3713,7 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
         let msgs = conv["messages"].as_array().cloned().unwrap_or_default();
         if let Some(card) = msgs.iter().find(|m| m["card"] == "agent_unavailable") {
             let content = card["content"].as_str().unwrap_or("");
-            assert!(content.contains("无法加载模型"), "{content}");
+            assert!(content.contains("模型加载失败"), "{content}");
             let payload = conv.to_string();
             for private_detail in [
                 "oauth token expired",
@@ -3721,8 +3722,11 @@ async fn model_load_failure_surfaces_unavailable_card_instead_of_silent_received
             ] {
                 assert!(!payload.contains(private_detail), "{payload}");
             }
-            assert_eq!(card["meta"]["errorCode"], "MODEL_UNAVAILABLE");
-            assert_eq!(card["replyTo"], json!(["input-inp-model-err-1"]));
+            assert_eq!(card["meta"]["errorCode"], "MODEL_LOAD_FAILED");
+            assert_eq!(
+                card["replyTo"],
+                json!([anchor(home.path(), &ws_id, "inp-model-err-1")])
+            );
             break;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -3802,23 +3806,16 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
         .bind_workspace(&ws_dir, Some("QueuedAttentionBot"))
         .unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.clone().unwrap();
-    seed_host
-        .conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "reply-q-live",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "Which option?",
-                "createdAt": "2026-11-27T03:01:00.000Z",
-                "question": { "options": ["Option 1", "Option 2"] }
-            }),
-            "2026-11-27T03:01:00.000Z",
-            None,
-        )
-        .unwrap();
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
+    let conv_id = seed_host.logical_main(&profile).unwrap();
+    let question = logical_fixture::seed_reply(
+        &seed_host,
+        &ws_id,
+        "before-question",
+        "Ask",
+        json!({"role":"assistant","kind":"agent_reply","content":"Which option?","question":{"options":["Option 1","Option 2"]}}),
+    );
+    let card_id = format!("card:question:reply:{question}");
     // Initialize coordination index so view="cards" succeeds cleanly.
     let _ = seed_host.ensure_lease(&ws_id);
     seed_host
@@ -3887,7 +3884,7 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
             .as_array()
             .unwrap()
             .iter()
-            .find(|c| c["cardId"] == "card:question:reply:reply-q-live")
+            .find(|c| c["cardId"] == card_id)
             .unwrap()["resolvedState"],
         "open"
     );
@@ -3900,7 +3897,7 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
                 "workspaceId": ws_id,
                 "inputId": "ans-live-1",
                 "text": "Option 1",
-                "answerTo": "card:question:reply:reply-q-live",
+                "answerTo": card_id,
             }),
         )
         .await;
@@ -3924,7 +3921,7 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
             .as_array()
             .unwrap()
             .iter()
-            .find(|c| c["cardId"] == "card:question:reply:reply-q-live")
+            .find(|c| c["cardId"] == card_id)
             .unwrap()["resolvedState"],
         "resolved"
     );
@@ -3937,7 +3934,7 @@ async fn queued_question_answer_clears_needs_you_before_consume_and_emits_on_con
                 "workspaceId": ws_id,
                 "inputId": "ans-live-2",
                 "text": "Option 1",
-                "answerTo": "card:question:reply:reply-q-live",
+                "answerTo": card_id,
             }),
         )
         .await;
@@ -4399,9 +4396,10 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
 }
 
 #[tokio::test]
-async fn external_lease_preserves_pending_echo_and_cursor_faults_stay_visible() {
+async fn external_lease_preserves_pending_echo_and_obsolete_cursor_cannot_change_delivery() {
     let home = TempDir::new().unwrap();
     let workspace = TempDir::new().unwrap();
+    seed_live_catalog(home.path(), &Some(make_test_loader(String::new())));
     let terminal =
         NativeProjectHost::new_for_surface(home.path(), HostSurface::Tui, "test", None).unwrap();
     let (entry, _) = terminal
@@ -4449,54 +4447,34 @@ async fn external_lease_preserves_pending_echo_and_cursor_faults_stay_visible() 
         .join(&ws)
         .join("input-cursor.json");
     fs::write(&cursor, r#"{"inputId":"absent"}"#).unwrap();
+    let id = anchor(home.path(), &ws, "receipt");
+    assert_eq!(
+        client
+            .call("project.bot.readConversation", query.clone())
+            .await["pendingInputs"][0]["inputId"],
+        "receipt"
+    );
     terminal.release_lease(&ws).unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let status = client
-            .call("project.bot.hostStatus", json!({"workspaceId":ws}))
-            .await;
-        if status["inputDeliveryBlockers"][&ws]["errorCode"] == "CORRUPT_INPUT_CURSOR" {
-            assert!(status["inputDeliveryBlockers"][&ws]["pendingCount"].is_null());
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "queue blocker was not observed"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let broken = client
-        .call("project.bot.readConversation", query.clone())
-        .await;
-    assert!(broken.get("pendingInputs").is_none());
-    assert_eq!(broken["pendingInputsErrorCode"], "CORRUPT_INPUT_CURSOR");
-    fs::remove_file(cursor).unwrap();
-    let queue = InputQueue::new(home.path());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let page = client
             .call("project.bot.readConversation", query.clone())
             .await;
-        // The pending projection can race the daemon's cursor write even when
-        // the later history read already sees the committed receipt.
-        let pending_error = page.get("pendingInputsErrorCode");
-        if let Some(code) = pending_error {
-            assert_eq!(code, "INPUT_QUEUE_UNAVAILABLE", "{page}");
-        } else if queue.read_cursor(&ws).unwrap().as_deref() == Some("receipt")
-            && page["messages"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|m| m["id"] == "input-receipt"))
+        if page["messages"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|m| m["id"] == id))
         {
-            assert_eq!(page["ok"], true);
             assert_eq!(page["pendingInputs"], json!([]));
             assert_eq!(page["pendingInputsTotal"], 0);
+            assert!(page.get("pendingInputsErrorCode").is_none());
+            assert_eq!(
+                fs::read_to_string(&cursor).unwrap(),
+                r#"{"inputId":"absent"}"#
+            );
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "receipt and recovered pending queue were not visible together: {page}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(tokio::time::Instant::now() < deadline, "{page}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     client.shutdown(handle).await;
 }
@@ -5797,3 +5775,19 @@ async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
 
 #[path = "project_bot_live/handoff_card.rs"]
 mod handoff_card;
+
+#[path = "../../peer-project-agent/tests/support/logical_fixture.rs"]
+#[allow(dead_code)]
+mod logical_fixture;
+
+fn anchor(home: &Path, w: &str, input: &str) -> String {
+    let profile = peer_project_agent::BotProfileStore::new(home)
+        .read(w)
+        .unwrap();
+    let logical = peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .unwrap()
+        .logical_for_bot(w, &profile.registration_id.unwrap())
+        .unwrap()
+        .unwrap();
+    logical_fixture::admitted_anchor(home, &logical, input)
+}

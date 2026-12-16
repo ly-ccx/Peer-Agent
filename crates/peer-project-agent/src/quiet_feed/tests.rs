@@ -208,7 +208,13 @@ fn all_sources_merge_with_live_wait_only_on_tail() {
             serde_json::from_value(request).unwrap(),
         )
         .unwrap();
-    let at = chrono::Utc::now().timestamp_millis();
+    let at = peer_store::bot_bus_store::BotBusStore::open_reader(home)
+        .unwrap()
+        .unwrap()
+        .list_bot_window_events(id, 0, i64::MAX, 1)
+        .unwrap()[0]
+        .at_ms;
+
     let document = json!({
         "title":"Build","goal":"goal","doneMeans":"done","status":"pending","revision":1,
         "briefRevision":1,"origin":{"kind":"explicit_user","ref":"op"},"needsYou":false,

@@ -51,6 +51,31 @@ impl ProjectTestClient {
     }
 }
 
+fn migrate_profile_history(home: &std::path::Path) {
+    peer_store::matter::MatterStore::new(home)
+        .create_legacy_fixture()
+        .unwrap();
+    let guard = peer_store::matter::v10::cutover::OfflineIsolation::acquire(home, true, true, true)
+        .unwrap();
+    peer_project_agent::vnext::offline::migrate(&guard).unwrap();
+}
+fn historical_anchor(home: &std::path::Path, w: &str, source: &str, id: &str) -> String {
+    use peer_store::matter::v10::{LegacyAnchorResolution, MatterKernelV10};
+    let bot = peer_project_agent::BotProfileStore::new(home)
+        .read(w)
+        .unwrap()
+        .registration_id
+        .unwrap();
+    let k = MatterKernelV10::open_live(home).unwrap();
+    let LegacyAnchorResolution::Resolved {
+        deterministic_message_id,
+        ..
+    } = k.resolve_legacy_anchor(w, &bot, source, id, None).unwrap()
+    else {
+        panic!("missing {id}")
+    };
+    deterministic_message_id
+}
 async fn spawn_server(
     data_home: &Path,
 ) -> (
@@ -740,6 +765,7 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
     let png_bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 42, 43, 44];
     fs::write(&png_path, &png_bytes).unwrap();
 
+    migrate_profile_history(&home);
     let (mut client, server_handle) = spawn_server(&home).await;
 
     // Archive hist-conv-archived so listHistory skips it.
@@ -1133,7 +1159,10 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
         .clone();
     assert_eq!(mark1["ok"], true);
     assert_eq!(mark1["changed"], true);
-    assert_eq!(mark1["messageId"], "bot-msg-1");
+    assert_eq!(
+        mark1["messageId"],
+        historical_anchor(&home, &ws_id, &bot_conv_id, "bot-msg-1")
+    );
     assert_eq!(mark1["at"], "2026-11-20T01:00:00.000Z");
 
     let mark2 = client
@@ -1143,25 +1172,39 @@ async fn project_bot_profile_access_read_approvals_history_and_search_roundtrip(
     assert_eq!(mark2["ok"], true);
     assert_eq!(mark2["changed"], false);
 
-    conv_store
-        .append_classic_message(
-            &bot_conv_id,
-            &json!({
-                "id": "bot-msg-2",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "Follow-up summary",
-                "createdAt": "2026-11-20T02:00:00.000Z",
-            }),
+    let host = peer_project_agent::NativeProjectHost::new(&home, "append", Some(1)).unwrap();
+    host.ensure_lease(&ws_id).unwrap();
+    let profile = host.profiles().read(&ws_id).unwrap();
+    let mut k = peer_store::matter::v10::MatterKernelV10::open_live(&home).unwrap();
+    let logical = host.logical_main(&profile).unwrap();
+    let writer = k.workspace_writer_state(&ws_id).unwrap().unwrap();
+    let fence = peer_store::matter::v10::Fence {
+        workspace: &ws_id,
+        owner: &writer.owner,
+        generation: writer.generation,
+        now: chrono::Utc::now().timestamp_millis(),
+    };
+    let next = k
+        .lifecycle_anchor(
+            fence,
+            profile.registration_id.as_deref().unwrap(),
+            &logical,
+            peer_store::matter::v10::LifecycleAnchor::Welcome,
+            "Follow-up summary",
         )
         .unwrap();
+    while k
+        .commit_next_timeline_item(fence, &logical)
+        .unwrap()
+        .is_some()
+    {}
     let mark3 = client
         .call("project.bot.markRead", json!({ "workspaceId": ws_id }))
         .await["result"]
         .clone();
     assert_eq!(mark3["ok"], true);
     assert_eq!(mark3["changed"], true);
-    assert_eq!(mark3["messageId"], "bot-msg-2");
+    assert_eq!(mark3["messageId"], next);
 
     // 4. project.bot.listApprovals
     let all_approvals = client.call("project.bot.listApprovals", json!({})).await["result"].clone();
@@ -2086,6 +2129,7 @@ async fn project_bot_list_attention_get_search_items_and_obligation_grants_round
         )
         .unwrap();
 
+    migrate_profile_history(&home);
     let (mut client, server_handle) = spawn_server(&home).await;
 
     // 1. project.bot.list
@@ -2377,10 +2421,6 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
             avatar_salt: "",
         })
         .unwrap();
-    peer_store::matter::v10::MatterKernelV10::open_live(home)
-        .unwrap()
-        .register_bot(&ws_id, profile.registration_id.as_deref().unwrap())
-        .unwrap();
     profile.readme_offer = Some(json!({ "offered": true }));
     profiles.save(profile).unwrap();
 
@@ -2416,6 +2456,7 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
     )
     .unwrap();
 
+    migrate_profile_history(home);
     let (mut client, server_handle) = spawn_server(home).await;
 
     // 1. project.bot.listSessions
@@ -2462,11 +2503,12 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
         .await["result"]
         .clone();
     assert_eq!(conv_def["ok"], true);
+    let reply_id = historical_anchor(home, &ws_id, &conv_id, "r-1");
     let r1 = conv_def["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["id"] == "r-1")
+        .find(|m| m["id"] == reply_id)
         .unwrap();
     assert_eq!(r1["meta"]["sessionStates"][0]["sessionId"], "sess-rpc-1");
 
@@ -2496,12 +2538,12 @@ async fn project_bot_read_conversation_and_sessions_roundtrip() {
     let conv_proc = client
         .call(
             "project.bot.readConversation",
-            json!({ "workspaceId": ws_id, "processFor": "r-1" }),
+            json!({ "workspaceId": ws_id, "processFor": reply_id }),
         )
         .await["result"]
         .clone();
     assert_eq!(conv_proc["ok"], true);
-    assert_eq!(conv_proc["processMessageId"], "r-1");
+    assert_eq!(conv_proc["processMessageId"], reply_id);
     assert_eq!(conv_proc["messages"].as_array().unwrap().len(), 2);
 
     // 4. Missing coordination index breaks default/cards, but view: "interactions" stays isolated!
@@ -2550,6 +2592,7 @@ async fn project_matter_rpc_v1_roundtrips_scope_cas_idempotency_and_read_project
     let workspace = temp.path().join("workspace");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&workspace).unwrap();
+    fs::write(home.join("llm-providers.json"),json!({"version":2,"channels":[{"id":"openai","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],"models":[{"id":"mock-entry","model":"mock-e2e-model","groupId":"openai","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
     let seed = peer_project_agent::NativeProjectHost::new(&home, "test", None).unwrap();
     let (entry, _) = seed.bind_workspace(&workspace, Some("Matter Bot")).unwrap();
     let ws = entry.workspace_id;
@@ -3271,7 +3314,11 @@ async fn separate_thread_is_rejected_without_changing_profile_or_history() {
     let home = home.path();
     let profile = home.join("projects").join(&workspace).join("profile.json");
     let snapshot = || {
-        let mut files = fs::read_dir(home.join("conversations"))
+        let dir = home.join("conversations");
+        if !dir.exists() {
+            return (fs::read(&profile).unwrap(), Vec::new());
+        }
+        let mut files = fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.is_file())

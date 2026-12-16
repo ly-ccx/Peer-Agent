@@ -15,6 +15,7 @@ impl WorkspaceDaemon {
 
     async fn start_config(config: CoreServerConfig) -> Self {
         let home = config.data_home.clone();
+        seed_live_catalog(&home, &config.model_loader);
         let (ready, wait) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(serve_daemon(
             config,

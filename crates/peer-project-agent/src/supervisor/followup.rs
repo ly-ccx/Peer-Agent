@@ -578,14 +578,16 @@ impl SessionSupervisor {
                 let _ = WorkingPlanStore::new(&self.data_home)
                     .archive_for_epoch(worker_cid, next_epoch, &at);
             }
-            self.emit_event(
-                req.workspace_id,
-                "session_resumed",
-                req.session_id,
-                json!({
-                    "planId": plan["planId"], "followUpEpoch": next_epoch,
-                }),
-            );
+            if plan["delegationOrigin"]["matterId"].is_null() {
+                self.emit_event(
+                    req.workspace_id,
+                    "session_resumed",
+                    req.session_id,
+                    json!({
+                        "planId": plan["planId"], "followUpEpoch": next_epoch,
+                    }),
+                );
+            }
             return Ok(outcome(self.summarize(&plan), "resumed_followup", None));
         }
 

@@ -257,7 +257,11 @@ impl ProjectAgentRunner {
                 }
                 if let Some(sid) = session_id {
                     parts.push(format!("sessionId={sid}"));
-                    if let Ok(report) = self.supervisor.read_report(opts.workspace_id, sid) {
+                    if super::logical::current(opts.conversation_id)
+                        .is_some_and(|t| t.isolated_wake)
+                    {
+                        parts.push(format!("status={}", event["payload"]["status"]));
+                    } else if let Ok(report) = self.supervisor.read_report(opts.workspace_id, sid) {
                         parts.push(format!("title={}", report.summary.title));
                         parts.push(format!("status={}", report.summary.status));
                         parts.push(format!("verdict={}", report.verdict_outcome));

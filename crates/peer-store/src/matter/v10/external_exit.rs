@@ -105,3 +105,79 @@ impl MatterKernelV10 {
         Ok(())
     }
 }
+
+/// A confirmed permission refusal does not prove the absence of external writes.
+/// The foreground stays unknown. Only independently rooted Classic events may
+/// use the now-closed execution slot, after the host verifies their source.
+pub(super) fn check_inbox(
+    tx: &Connection,
+    f: Fence,
+    bot: &str,
+    l: &str,
+    generation: i64,
+    independent: impl Fn(&InputAdmission, i64) -> bool,
+) -> Result<()> {
+    let mut q = tx.prepare(
+        "SELECT a.attempt_id,a.model_turn_id,a.created_at,i.binding_json,a.lease_generation
+        FROM turn_attempts a LEFT JOIN input_admissions i USING(logical_conversation_id,input_id)
+        WHERE a.logical_conversation_id=? AND a.state='effect_unknown'",
+    )?;
+    let mut rows = q.query([l])?;
+    while let Some(row) = rows.next()? {
+        let attempt: String = row.get(0)?;
+        let turn = row.get::<_, Option<String>>(1)?.ok_or(Error::Conflict)?;
+        let a: InputAdmission =
+            serde_json::from_str(&row.get::<_, Option<String>>(3)?.ok_or(Error::Conflict)?)?;
+        if a.generation!=generation || a.bot!=bot || a.binding.kind!=peer_protocol::runtime_harness::RuntimeKind::Acp
+          || a.locked.kind!=a.binding.kind || !tx.prepare("SELECT 1 FROM turn_attempts a
+          JOIN timeline_outbox o ON o.target_logical_conversation_id=a.logical_conversation_id AND o.deterministic_message_id=a.input_ref
+          WHERE a.attempt_id=?1 AND a.attempt_kind='foreground' AND a.timeline_message_id IS NULL AND a.lease_owner IS NULL
+          AND o.entity_kind='input' AND o.purpose='input' AND json_type(o.payload_json,'$.matterId') IS NULL
+          AND NOT EXISTS(SELECT 1 FROM control_operations WHERE scope=?2 AND state!='committed')
+          AND NOT EXISTS(SELECT 1 FROM foreground_children WHERE attempt_id=?1)
+          AND NOT EXISTS(SELECT 1 FROM foreground_approvals WHERE attempt_id=?1 AND phase!='closed')
+          AND NOT EXISTS(SELECT 1 FROM secondary_read_approvals WHERE attempt_id=?1 AND phase!='closed')
+          AND NOT EXISTS(SELECT 1 FROM foreground_execution_state WHERE attempt_id=?1 AND phase!='closed')")?
+            .exists(params![attempt,f.workspace])? {return Err(Error::Conflict)}
+        let c = ForegroundExecution {
+            fence: f,
+            bot,
+            logical: l,
+            generation,
+            attempt: &attempt,
+            turn: &turn,
+            lease_generation: row.get(4)?,
+        };
+        if !foreground_state::stopped(tx, c)?
+            || MatterKernelV10::external_session_proof(tx, c, &attempt, &turn, &a)?.is_none()
+        {
+            return Err(Error::Conflict);
+        }
+        let record = |id: &str| -> Result<Value> {
+            let (raw,digest):(String,String)=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_id=? AND record_json IS NOT NULL",params![l,generation,attempt,turn,id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::Conflict)?;
+            if hash(raw.as_bytes()) != digest {
+                return Err(Error::DigestConflict);
+            }
+            let v: Value = serde_json::from_str(&raw)?;
+            if v["turnId"] != turn || v["id"] != id {
+                return Err(Error::Conflict);
+            }
+            Ok(v)
+        };
+        let closure = record(&format!("acp-closed:{turn}"))?;
+        let terminal = record(&turn)?;
+        if record(&format!("launch:{turn}"))?["externalLaunchAuthorized"] != true
+            || closure["processStopped"] != true
+            || closure["transportClosed"] != true
+            || closure["denial"]["denialReasonCode"] != "managed_worktree_write_denied"
+            || terminal["kind"] != "agent_turn"
+            || terminal["turnKind"] != "user"
+            || terminal["meta"]["diagnostic"] != closure["denial"]
+            || terminal["meta"]["externalFailureCode"] != "acp_permission_interrupted"
+            || !independent(&a, row.get(2)?)
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}

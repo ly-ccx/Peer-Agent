@@ -597,20 +597,15 @@ async fn stop(core: &Arc<CoreEngine>, target: StopTarget) -> Result<RemoteRespon
 }
 
 fn confirm_direct_stop(home: &std::path::Path, conversation: &str, attempt_id: &str) -> bool {
-    let store = peer_store::ConversationStore::new(home);
+    let Ok(kernel) = peer_store::matter::v10::MatterKernelV10::open_live(home) else {
+        return false;
+    };
     let deadline = std::time::Instant::now() + Duration::from_millis(300);
     loop {
-        if let Ok(Some(execution)) = store.read_conversation_execution(conversation) {
-            if execution.identity.stream_id != attempt_id {
-                return false;
-            }
-            match execution.phase {
-                peer_protocol::ConversationExecutionPhase::Stopped => {
-                    return execution.stop.is_some();
-                }
-                peer_protocol::ConversationExecutionPhase::RecoveryRequired => return false,
-                _ => {}
-            }
+        match kernel.foreground_stopped(conversation, attempt_id) {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) => {}
         }
         if std::time::Instant::now() >= deadline {
             return false;

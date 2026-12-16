@@ -166,9 +166,12 @@ impl ExternalTurn<'_> {
         .map_err(ProjectError::code)?;
         let profile = BotProfileStore::new(self.home).read(self.workspace);
         let is_global = profile.as_ref().is_some_and(BotProfile::is_global);
-        let mcp = instance.manifest().capabilities.mcp_injection;
+        let isolated = super::logical::current(self.conversation).is_some_and(|t| t.isolated_wake);
+        let mcp = !isolated && instance.manifest().capabilities.mcp_injection;
         let base_note = direct_context_note(self.role, self.matter.is_some(), mcp, is_global);
-        let matter_summary = self.render_external_matter_context();
+        let matter_summary = (!isolated)
+            .then(|| self.render_external_matter_context())
+            .flatten();
         let context_note = compose_context_note(base_note, matter_summary.as_deref());
         let observe = |launch| ObservedLaunch {
             launch,

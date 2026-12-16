@@ -273,6 +273,17 @@ impl MatterKernelV10 {
         Ok(bot)
     }
 
+    pub fn logical_workspace(&self, logical: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT workspace_id FROM logical_conversations WHERE logical_conversation_id=?",
+                [logical],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn logical_for_bot(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?", params![workspace,bot],|r|r.get(0)).optional()?)
     }

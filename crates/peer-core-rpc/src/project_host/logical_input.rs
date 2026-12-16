@@ -172,7 +172,7 @@ impl Turn {
                     Err(failure(Cause::Unknown))
                 }
                 TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen if result.tool_calls == 0 => {
-                    Err(failure(Cause::HelperInvalidReply))
+                    Err(failure(Cause::Unknown))
                 }
                 _ => Err(None),
             };
@@ -265,7 +265,7 @@ impl Turn {
             }
         }
         self.rt
-            .emit_conversation_changed(&self.item.workspace_id, None);
+            .emit_conversation_changed(&self.item.workspace_id, Some(&self.item.key));
         self.rt.emit_changed(vec![self.item.workspace_id]);
         Ok(())
     }
@@ -313,6 +313,7 @@ pub(super) fn claim(
         interrupted: None,
         a,
     };
+    rt.emit_conversation_changed(&turn.item.workspace_id, Some(&turn.item.key));
     let input = turn.read(k, now);
     let (send, receive) = oneshot::channel();
     rt.spawner
@@ -330,7 +331,11 @@ pub(super) fn claim(
     Ok(Box::pin(async move {
         let result = receive.await;
         let commit: Commit = Box::new(move |k, now| {
-            let (turn, outcome) = result.map_err(|_| Error::Interrupted)?;
+            // A lost runner leaves its own attempt fenced until lease expiry.
+            // Restarting the scheduler here would abort other Bots’ live jobs.
+            let Ok((turn, outcome)) = result else {
+                return Ok(());
+            };
             turn.finish(k, now, outcome)
         });
         commit
