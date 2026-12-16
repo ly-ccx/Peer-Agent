@@ -26,6 +26,7 @@ impl MaintenanceWriter {
                 Read {
                     table_name: "foreground_approvals"
                         | "foreground_execution_state"
+                        | "foreground_artifacts"
                         | "foreground_slices"
                         | "foreground_user_stops"
                         | "foreground_children"
@@ -203,6 +204,28 @@ impl MatterKernelV10 {
           EXISTS(SELECT 1 FROM worker_mailbox JOIN matters USING(matter_id) WHERE scope=?1 AND
           state='unknown')")?.exists([w])? {
             return Err(Error::Unknown);
+        }
+        let root = Path::new(tx.path().ok_or(Error::Invalid)?)
+            .parent()
+            .ok_or(Error::Invalid)?;
+        for row in tx
+            .prepare(
+                "SELECT artifact_id,commit_state FROM foreground_artifacts WHERE workspace_id=?",
+            )?
+            .query_map([w], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+        {
+            let (id, state) = row?;
+            if state.starts_with("pending") || uuid::Uuid::parse_str(&id).is_err() {
+                return Err(Error::Unknown);
+            }
+            let dir = root.join(format!("private-result-{id}"));
+            match dir.symlink_metadata() {
+                Ok(m) if m.is_dir() => std::fs::remove_dir_all(dir)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err(Error::Unknown),
+            }
         }
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
         for statement in include_str!("erase.sql")

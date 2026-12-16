@@ -1,3 +1,4 @@
+DELETE FROM foreground_artifacts WHERE workspace_id=?;
 DELETE FROM foreground_approvals WHERE attempt_id IN (SELECT attempt_id FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?);
 DELETE FROM bus_quiet_sources WHERE workspace_id=?;
 DELETE FROM child_replies WHERE parent IN (SELECT attempt_id FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?);

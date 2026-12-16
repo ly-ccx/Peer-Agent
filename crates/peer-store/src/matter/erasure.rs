@@ -64,7 +64,7 @@ fn protect_copies(connection: &Connection, key: Option<&[u8]>) -> MatterStoreRes
         .path()
         .and_then(|p| Path::new(p).parent())
         .ok_or(MatterStoreError::Unavailable)?;
-    let possible=shared_chain(connection,root,key)? || ["v9.backup","legacy_archive","cutover-manifest.json"].iter().any(|name|
+    let possible=fs::read_dir(root).map_or(true,|mut entries|entries.any(|e|e.map_or(true,|e|e.file_name().to_string_lossy().starts_with("private-result-")))) || connection.prepare("SELECT 1 FROM foreground_artifacts")?.exists([])? || shared_chain(connection,root,key)? || ["v9.backup","legacy_archive","cutover-manifest.json"].iter().any(|name|
         !matches!(fs::symlink_metadata(root.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
         || connection.prepare("SELECT 1 FROM conversation_segments WHERE state<>'active' OR legacy_conversation_id IS NOT NULL UNION ALL SELECT 1 FROM legacy_map WHERE kind IN ('message','source','matter') UNION ALL SELECT 1 FROM bus_quiet_sources UNION ALL SELECT 1 FROM logical_conversations WHERE quiet_incomplete=1")?.exists([])?;
     if possible && !archive_blocked(root) {
@@ -282,6 +282,9 @@ fn finish_erasures(db: &mut Connection) -> MatterStoreResult<()> {
 }
 
 fn scrub(db: &Connection, key: &[u8]) -> MatterStoreResult<()> {
+    // Large bodies are intentionally outside the searchable execution ledger.
+    // Quarantine the existing set until an offline scrub can attest coverage.
+    db.execute("UPDATE foreground_artifacts SET commit_state=CASE WHEN commit_state='pending' THEN 'pending_revoked' ELSE 'revoked' END WHERE commit_state IN ('pending','committed')",[])?;
     // Keep a non-replayable tombstone so a delayed runner cannot reinsert private data.
     db.execute(
         "UPDATE foreground_execution_records SET record_json=NULL,memory_tokens='[]'
@@ -469,6 +472,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unindexed_private_file_blocks_memory_coverage() {
+        let home = tempfile::tempdir().unwrap();
+        let store = super::super::tests::live(home.path(), &["test"]);
+        let root = store.path.parent().unwrap();
+        let dir = root.join(format!("private-result-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".partial"), b"topic-1").unwrap();
+        let scope = MemoryScopeKey::project("test").unwrap();
+        assert!(!store.erase_memory(&scope, "topic-1").unwrap().covered);
+        assert!(archive_blocked(root));
     }
 
     #[test]

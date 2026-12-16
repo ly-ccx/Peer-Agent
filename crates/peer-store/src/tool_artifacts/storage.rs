@@ -70,6 +70,32 @@ mod imp {
             create: bool,
             cancel: &impl Fn() -> bool,
         ) -> Result<Self, Error> {
+            Self::scoped(home, conversation, create, cancel, None)
+        }
+        pub fn scoped(
+            home: &Path,
+            conversation: &str,
+            create: bool,
+            cancel: &impl Fn() -> bool,
+            private: Option<&str>,
+        ) -> Result<Self, Error> {
+            if private.is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) {
+                return Err(Error::Invalid);
+            }
+            let parent_name = if private.is_some() {
+                "project-runtime"
+            } else {
+                "conversations"
+            };
+            let body_name = if private.is_some() {
+                "matters.sqlite".into()
+            } else {
+                format!("{conversation}.jsonl")
+            };
+            let name = private.map_or_else(
+                || format!("{conversation}.tool-results"),
+                |id| format!("private-result-{id}"),
+            );
             if !valid_id(conversation, false) {
                 return Err(Error::Invalid);
             }
@@ -81,12 +107,12 @@ mod imp {
             )
             .map(File::from)
             .map_err(failure)?;
-            let parent = directory_at(&home_file, "conversations")?;
+            let parent = directory_at(&home_file, parent_name)?;
             // A blob cannot create or resurrect a conversation. The host owns its
             // metadata/lease; this check also rejects a missing or special body.
             let body = rustix::fs::openat(
                 &parent,
-                format!("{conversation}.jsonl"),
+                &body_name,
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
             )
@@ -95,7 +121,7 @@ mod imp {
             if !body.metadata().map_err(|_| Error::Unavailable)?.is_file() {
                 return Err(Error::Invalid);
             }
-            let name = format!("{conversation}.tool-results");
+
             let directory = match directory_at(&parent, &name) {
                 Ok(file) => file,
                 Err(Error::Missing) if create => {
@@ -132,7 +158,7 @@ mod imp {
                 home: home_file,
                 parent,
                 body,
-                body_name: format!("{conversation}.jsonl"),
+                body_name,
                 directory,
                 name,
             };
@@ -151,7 +177,15 @@ mod imp {
             if identity(&home)? != identity(&self.home)? {
                 return Err(Error::Changed);
             }
-            let parent = directory_at(&home, "conversations").map_err(|_| Error::Changed)?;
+            let parent = directory_at(
+                &home,
+                if self.body_name == "matters.sqlite" {
+                    "project-runtime"
+                } else {
+                    "conversations"
+                },
+            )
+            .map_err(|_| Error::Changed)?;
             let directory = directory_at(&parent, &self.name).map_err(|_| Error::Changed)?;
             if identity(&parent)? != identity(&self.parent)?
                 || identity(&directory)? != identity(&self.directory)?
@@ -247,6 +281,11 @@ mod imp {
 
         pub fn publish(&self, temp: &str, name: &str) -> Result<(), Error> {
             self.check_path()?;
+            if self.body_name == "matters.sqlite" {
+                rustix::fs::renameat(&self.directory, temp, &self.directory, name)
+                    .map_err(failure)?;
+                return self.sync();
+            }
             // linkat is atomic and never replaces an existing content address.
             rustix::fs::linkat(
                 &self.directory,
@@ -331,22 +370,48 @@ mod imp {
             create: bool,
             cancel: &impl Fn() -> bool,
         ) -> Result<Self, Error> {
+            Self::scoped(home, conversation, create, cancel, None)
+        }
+        pub fn scoped(
+            home: &Path,
+            conversation: &str,
+            create: bool,
+            cancel: &impl Fn() -> bool,
+            private: Option<&str>,
+        ) -> Result<Self, Error> {
+            if private.is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) {
+                return Err(Error::Invalid);
+            }
+            let parent_name = if private.is_some() {
+                "project-runtime"
+            } else {
+                "conversations"
+            };
+            let body_name = if private.is_some() {
+                "matters.sqlite".into()
+            } else {
+                format!("{conversation}.jsonl")
+            };
+            let name = private.map_or_else(
+                || format!("{conversation}.tool-results"),
+                |id| format!("private-result-{id}"),
+            );
             if !valid_id(conversation, false) {
                 return Err(Error::Invalid);
             }
             check(cancel)?;
             let home_path = home.to_path_buf();
             let home_id = check_dir(&home_path)?;
-            let parent_path = home_path.join("conversations");
+            let parent_path = home_path.join(parent_name);
             let parent_id = check_dir(&parent_path)?;
-            let body_path = parent_path.join(format!("{conversation}.jsonl"));
+            let body_path = parent_path.join(body_name);
             let body_file = open_readonly_nofollow(&body_path).map_err(map_io)?;
             let body_meta = body_file.metadata().map_err(|_| Error::Unavailable)?;
             if !body_meta.is_file() || is_reparse_point(&body_meta) {
                 return Err(Error::Invalid);
             }
             let body_id = metadata_dev_ino(&body_meta);
-            let directory_path = parent_path.join(format!("{conversation}.tool-results"));
+            let directory_path = parent_path.join(name);
             let dir_id = match check_dir(&directory_path) {
                 Ok(id) => id,
                 Err(Error::Missing) if create => {

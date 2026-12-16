@@ -3808,36 +3808,21 @@ mod tests {
     fn matter_owned_plans_suppress_legacy_confirm_and_completion_review_flags() {
         let dir = tempdir().unwrap();
         let home = dir.path();
-        let ws = "ws-matter-proj";
-
-        let profiles = crate::BotProfileStore::new(home);
-        let (mut profile, _) = profiles
-            .create(&crate::CreateBotProfile {
-                workspace_id: ws,
-                display_name: "MatterProjBot",
-                managed: false,
-                agent_conversation_id: "p-conv",
-                avatar_salt: "",
-            })
-            .unwrap();
+        let workspace = tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home, "projection", Some(2)).unwrap();
+        let (entry, mut profile) = host.bind_workspace(workspace.path(), None).unwrap();
+        let ws = entry.workspace_id.as_str();
         profile.acceptance_policy = Some("confirm".into());
-        profiles.save(profile).unwrap();
-
+        host.profiles().save(profile).unwrap();
         let service = crate::matter::MatterService::new(home);
-        let opened = service
-            .create_user(
-                ws,
-                "open-matter-proj",
-                serde_json::from_value(json!({
-                    "title": "Matter Confirm Test",
-                    "goal": "Ensure no legacy confirm flags leak",
-                    "constraints": [],
-                    "doneMeans": "Clean projection"
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
+        let (matter_id, ready) =
+            crate::matter::tests::reserved(&host, ws, workspace.path(), "ready");
+        crate::matter::tests::finish_fixture(&service, ws, &matter_id, &ready, 0, "finalized");
+        let (_, dod) = crate::matter::tests::reserved(&host, ws, workspace.path(), "dod");
+        let mut plan = host.supervisor().find_plan_by_session(ws, &dod).unwrap();
+        plan["runner"]["status"] = json!("blocked");
+        plan["runner"]["blockedReason"] = json!("manual_dod_confirmation_required");
+        host.supervisor().save_plan_json(&plan).unwrap();
 
         let convs = peer_store::ConversationStore::new(home);
         let make_child = |title: &str, body: &str| {
@@ -3957,30 +3942,19 @@ mod tests {
         }
         fs::write(plan_dir.join("index.jsonl"), index).unwrap();
 
-        peer_store::matter::MatterStore::new(home)
-            .write(
-                ws,
-                |tx| -> Result<(), peer_store::matter::MatterStoreError> {
-                    for sid in ["sess-m-ready", "sess-m-dod"] {
-                        tx.link_run(
-                            &matter_id,
-                            sid,
-                            0,
-                            &json!({
-                                "sessionId": sid,
-                                "followUpEpoch": 0,
-                                "role": "worker",
-                                "state": "result_ready",
-                                "executionMode": "write",
-                                "briefRevision": 1,
-                            }),
-                        )?;
-                    }
-                    Ok(())
-                },
-            )
-            .unwrap();
-
+        // Stale bound goal files cannot appear even when their legacy index survives.
+        let rows = host.supervisor().list_bot_sessions(ws);
+        assert!(
+            !rows
+                .iter()
+                .any(|r| matches!(r.session_id.as_str(), "sess-m-ready" | "sess-m-dod"))
+        );
+        for id in [&ready, &dod] {
+            let row = rows.iter().find(|r| &r.session_id == id).unwrap();
+            assert!(row.matter_owner.is_some());
+            assert!(!row.completion_review_required);
+            assert_ne!(row.result_confirmation_required, Some(true));
+        }
         // 1. project_card_sessions
         let sup = SessionSupervisor::new(home, None);
         let all = sup.projected_delegated_summaries();
@@ -3990,13 +3964,13 @@ mod tests {
             .iter()
             .filter_map(|s| Some((s["sessionId"].as_str()?, s)))
             .collect();
-        assert_eq!(card_by_id["sess-m-ready"]["status"], "result_ready");
+        assert_eq!(card_by_id[ready.as_str()]["status"], "result_ready");
         assert_eq!(
-            card_by_id["sess-m-ready"]["resultConfirmationRequired"],
+            card_by_id[ready.as_str()]["resultConfirmationRequired"],
             false
         );
         assert_eq!(
-            card_by_id["sess-m-dod"]["resultConfirmationRequired"],
+            card_by_id[dod.as_str()]["resultConfirmationRequired"],
             false
         );
         assert_eq!(card_by_id["sess-p-ready"]["status"], "result_ready");
@@ -4011,23 +3985,23 @@ mod tests {
             .iter()
             .filter_map(|s| Some((s["sessionId"].as_str()?, s)))
             .collect();
-        assert_eq!(list_by_id["sess-m-ready"]["status"], "result_ready");
+        assert_eq!(list_by_id[ready.as_str()]["status"], "result_ready");
         assert_eq!(
-            list_by_id["sess-m-ready"]["resultConfirmationRequired"],
+            list_by_id[ready.as_str()]["resultConfirmationRequired"],
             false
         );
         assert!(
-            list_by_id["sess-m-ready"]
+            list_by_id[ready.as_str()]
                 .get("completionReviewRequired")
                 .is_none()
         );
-        assert_eq!(list_by_id["sess-m-ready"]["followUp"]["owner"], "bot");
+        assert_eq!(list_by_id[ready.as_str()]["followUp"]["owner"], "bot");
         assert!(
-            list_by_id["sess-m-dod"]
+            list_by_id[dod.as_str()]
                 .get("completionReviewRequired")
                 .is_none()
         );
-        assert_ne!(list_by_id["sess-m-dod"]["resultConfirmationRequired"], true);
+        assert_ne!(list_by_id[dod.as_str()]["resultConfirmationRequired"], true);
 
         assert_eq!(list_by_id["sess-p-ready"]["status"], "result_ready");
         assert_eq!(
@@ -4038,9 +4012,9 @@ mod tests {
         assert_eq!(list_by_id["sess-p-dod"]["completionReviewRequired"], true);
 
         // 3. get_session_projected & project_completion_review_for_plan
-        let m_ready_detail = get_session_projected(home, "sess-m-ready", None).unwrap();
+        let m_ready_detail = get_session_projected(home, ready.as_str(), None).unwrap();
         assert_eq!(m_ready_detail["resultConfirmationRequired"], false);
-        let m_dod_detail = get_session_projected(home, "sess-m-dod", Some("report")).unwrap();
+        let m_dod_detail = get_session_projected(home, dod.as_str(), Some("report")).unwrap();
         assert!(m_dod_detail.get("completionReviewRequired").is_none());
         assert!(
             project_completion_review_for_plan(&matter_dod_plan, &m_dod_detail["report"]).is_none()

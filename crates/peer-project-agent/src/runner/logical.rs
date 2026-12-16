@@ -280,6 +280,34 @@ impl LogicalTurn {
             })
             .transpose()
     }
+    pub(crate) fn search_history(&self) -> Result<Vec<Value>, ProjectError> {
+        if self.task.is_some() {
+            return Err(denied());
+        }
+        let k = self.kernel()?;
+        k.check_foreground_tool(self.token())
+            .map_err(|_| denied())?;
+        let head = k
+            .foreground_head(&self.workspace, &self.bot, &self.logical)
+            .map_err(|_| denied())?;
+        if head.generation != self.generation {
+            return Err(denied());
+        }
+        let mut snapshot = k
+            .interaction_snapshot(&self.workspace, &self.bot, &self.logical, None)
+            .map_err(|_| denied())?;
+        let mut messages = Vec::new();
+        while let Some(row) = snapshot.previous_raw().map_err(|_| denied())? {
+            if row["seq"].as_i64().is_none_or(|seq| seq < head.first_seq) {
+                break;
+            }
+            if let Some(m) = crate::vnext::conversation::message(&self.workspace, row) {
+                messages.push(m)
+            }
+        }
+        messages.reverse();
+        Ok(messages)
+    }
     pub(crate) fn history(&self, row: Option<&ProjectInput>) -> Result<Vec<Value>, ProjectError> {
         let k = self.kernel()?;
         k.check_foreground_tool(self.token())

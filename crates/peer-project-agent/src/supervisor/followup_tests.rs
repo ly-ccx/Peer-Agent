@@ -6,7 +6,7 @@ use tempfile::tempdir;
 
 #[tokio::test]
 async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
-    use crate::{MessageSessionRequest, matter::RunBinding, worktree::GoalWorktreeAdapter};
+    use crate::{MessageSessionRequest, matter::RunBinding};
     use std::process::Command;
 
     for mode in ["same", "changed", "inherited"] {
@@ -44,18 +44,19 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
         };
         let before = commit("before");
         let after = commit("after");
+        seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-        let (entry, profile) = host.bind_workspace(ws.path(), Some("Review")).unwrap();
+        let (entry, _) = host.bind_workspace(ws.path(), Some("Review")).unwrap();
         let scope = &entry.workspace_id;
-        let parent = profile.agent_conversation_id.unwrap();
         host.ensure_lease(scope).unwrap();
-        let original = spawn_autonomy_fixture(&host, scope, &parent, ws.path());
         let supervisor = host.supervisor();
+        let (matter_id, session) =
+            crate::matter::tests::frozen_review(&host, scope, ws.path(), &before);
         supervisor.promote_queued(scope, true).unwrap();
         let worker = start_mock_server(vec![Box::new(|_| sse_text("Original review."))]);
         host.run_promoted_session(
             scope,
-            &original.session_id,
+            &session,
             &mock_model(&worker.endpoint),
             None,
             &mut AutoAllowPermission,
@@ -64,13 +65,27 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
         )
         .await
         .unwrap();
-        let frozen = GoalWorktreeAdapter::new(home.path(), None)
-            .prepare_frozen_review("prior", ws.path(), &before)
+        let service = crate::matter::MatterService::new(home.path());
+        service
+            .pump(
+                supervisor,
+                scope,
+                &host
+                    .logical_main(&host.profiles().read(scope).unwrap())
+                    .unwrap(),
+            )
             .unwrap();
-        let mut plan = supervisor.read_plan(&original.plan_id).unwrap();
+        let plan = supervisor.find_plan_by_session(scope, &session).unwrap();
+        let frozen =
+            std::path::Path::new(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
         let binding = |operation: &str, review_commit| RunBinding {
-            requested_contract: None,
-            matter_id: "matter-review".into(),
+            requested_contract: RunBinding::from_previous(
+                &plan["delegationOrigin"],
+                &plan["deliveryBinding"],
+            )
+            .unwrap()
+            .requested_contract,
+            matter_id: matter_id.clone(),
             operation_id: operation.into(),
             brief_revision: 1,
             execution_mode: "read_only_review",
@@ -78,12 +93,64 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
             context_handoff: None,
             handoff_commit: None,
         };
-        binding("original", Some(before.clone())).apply(&mut plan["delegationOrigin"]);
-        plan["deliveryBinding"] = json!({"executionIsolation":"worktree", "targetWorkspacePath":ws.path(),
-            "worktreePath":frozen.worktree_path, "branch":frozen.branch, "baselineCommit":before, "readOnlyReview":true});
-        supervisor.save_plan_json(&plan).unwrap();
+        use peer_store::matter::v10 as db;
+        let c = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let (result,version,rv):(String,i64,i64)=c.query_row("SELECT t.result_id,t.version,r.version FROM matter_runs r JOIN matter_results t USING(run_id) WHERE r.session_id=? AND r.state='settled' AND t.finalization_status='pending'",[&session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let writer = k.workspace_writer_state(scope).unwrap().unwrap();
+        let fence = db::Fence {
+            workspace: scope,
+            owner: &writer.owner,
+            generation: writer.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        let run = db::Run {
+            matter: &matter_id,
+            run: &session,
+            version: rv,
+            epoch: 0,
+        };
+        let claimed = k
+            .claim_finalization(
+                db::Operation {
+                    fence,
+                    key: "claim-review",
+                },
+                run,
+                &result,
+                version,
+                fence.now + 10000,
+            )
+            .unwrap();
+        let [seq, generation, lease_version]: [i64; 3] = serde_json::from_str(&claimed).unwrap();
+        k.commit_finalization(
+            db::Operation {
+                fence,
+                key: "close-review",
+            },
+            run,
+            &result,
+            version + 1,
+            db::Lease {
+                owner: fence.owner,
+                seq,
+                generation,
+                version: lease_version,
+            },
+            &db::Conclusion {
+                status: "no_reply",
+                summary: None,
+                error: None,
+                action: None,
+            },
+        )
+        .unwrap();
         let followup = supervisor.message_matter_session(MessageSessionRequest {
-            workspace_id: scope, session_id: &original.session_id, text: "Review the requested revision.",
+            workspace_id: scope, session_id: &session, text: "Review the requested revision.",
             intent: "followup", expected_epoch: Some(0), anchor_message_ids: vec![], holds_lease: true,
             worker_model_selection: Some(json!({"providerName":"openai", "modelId": if mode == "inherited" {"new-model"} else {"mock-e2e-model"}})),
         }, binding("followup", match mode { "same" => Some(before.clone()), "changed" => Some(after.clone()), _ => None }), None, crate::supervisor::SessionMessageSender::ParentBot).unwrap();
@@ -105,12 +172,12 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
         );
         if mode == "same" {
             assert_eq!(followup.delivery, "resumed_followup");
-            assert_eq!(followup.session_id, original.session_id);
+            assert_eq!(followup.session_id, session);
             assert_eq!(followup.follow_up_epoch, 1);
         } else {
             assert_eq!(followup.delivery, "started_fresh");
-            assert_ne!(followup.session_id, original.session_id);
-            assert_ne!(checkout, frozen.worktree_path);
+            assert_ne!(followup.session_id, session);
+            assert_ne!(checkout, frozen);
         }
     }
 }

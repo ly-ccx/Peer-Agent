@@ -15,6 +15,19 @@ mod test_model;
 use test_model::*;
 /// Inspect private recorder facts in the isolated test home. These records
 /// must never be discoverable through the public conversation projection.
+fn admitted_anchor(home: &std::path::Path, logical: &str, input: &str) -> String {
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.query_row(
+        "SELECT input_ref FROM input_admissions WHERE logical_conversation_id=? AND input_id=?",
+        [logical, input],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
 fn private_records(home: &std::path::Path, logical: &str) -> Vec<Value> {
     let db = rusqlite::Connection::open_with_flags(
         home.join(peer_store::matter::MATTER_DATABASE),
@@ -644,7 +657,7 @@ async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply
     seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(path.path(), Some("MemoryBot")).unwrap();
-    let anchor = input_message_id("missed").unwrap();
+    let logical = host.logical_main(&profile).unwrap();
     host.submit_user_input(
         &entry.workspace_id,
         "missed",
@@ -652,6 +665,7 @@ async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply
         None,
     )
     .unwrap();
+    let anchor = admitted_anchor(home.path(), &logical, "missed");
     let server = start_mock_server(vec![
         Box::new(|_| sse_text("收到。")),
         Box::new(move |req| {
@@ -675,14 +689,9 @@ async fn explicit_memory_missed_by_the_model_is_extracted_once_in_the_same_reply
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].text, "本项目文档使用中文");
     let history = host
-        .conversations()
-        .read_committed(
-            profile.agent_conversation_id.as_deref().unwrap(),
-            None,
-            1024 * 1024,
-        )
-        .unwrap()
-        .history;
+        .directory()
+        .read_interactions(&entry.workspace_id, 100, None)
+        .unwrap();
     assert!(
         history
             .messages
@@ -788,14 +797,18 @@ async fn memory_and_objective_tools_through_governed_provider_with_chinese_fts_a
     assert_eq!(objectives.len(), 1);
     assert_eq!(objectives[0].title, "Finish native CLI");
 
-    let conv_id = profile.agent_conversation_id.as_deref().unwrap();
-    let ev = ToolProvenance::new(home.path())
-        .list_for_conversation(conv_id, None)
-        .unwrap();
+    let logical = host.logical_main(&profile).unwrap();
+    let records = private_records(home.path(), &logical);
+    let refs = records
+        .iter()
+        .filter(|m| m["kind"] == "agent_turn")
+        .flat_map(|m| m["rounds"].as_array().unwrap())
+        .flat_map(|r| r["toolCalls"].as_array().into_iter().flatten())
+        .filter_map(|call| call["evidenceRef"].as_str())
+        .collect::<std::collections::HashSet<_>>();
     assert!(
-        ev.len() >= 4,
-        "all 4 governed bot tools must register Evidence, got {}",
-        ev.len()
+        refs.len() >= 4,
+        "all four governed tools must register Evidence: {refs:?}"
     );
 }
 
@@ -903,19 +916,11 @@ async fn tool_preview_projects_real_results_to_activity_and_persisted_rounds() {
         }
     }
 
-    let persisted = host.directory().read_conversation(
-        &entry.workspace_id,
-        &ReadConversationOptions {
-            kinds: Some(vec!["agent_turn".into()]),
-            ..Default::default()
-        },
-    );
-    let turn = persisted["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["id"] == turn_id)
+    let logical = host
+        .logical_main(&host.profiles().read(&entry.workspace_id).unwrap())
         .unwrap();
+    let records = private_records(home.path(), &logical);
+    let turn = records.iter().find(|m| m["id"] == turn_id).unwrap();
     let success = &turn["rounds"][0]["toolCalls"][0];
     let failure = &turn["rounds"][1]["toolCalls"][0];
     assert_eq!(success["input"]["path"], "README.md");
@@ -5950,7 +5955,7 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
     let host = NativeProjectHost::new(data_dir.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("SearchBot")).unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let cancel = CancellationToken::new();
 
     assert!(matches!(
@@ -5967,12 +5972,17 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
     ] {
         host.submit_user_input(&ws_id, id, text, None).unwrap();
     }
-    host.inputs()
-        .consume(&ws_id, &conv_id, host.conversations(), true)
-        .unwrap();
-    host.inputs()
-        .mark_executed(&ws_id, &["zh-1".into(), "sec-1".into()], &[], true)
-        .unwrap();
+    let zh = admitted_anchor(data_dir.path(), &conv_id, "zh-1");
+    let secret = admitted_anchor(data_dir.path(), &conv_id, "sec-1");
+    let seed = start_mock_server(vec![
+        Box::new(|_| sse_text("Received.")),
+        Box::new(|_| sse_text("Acknowledged.")),
+    ]);
+    for _ in 0..2 {
+        host.tick_foreground(&ws_id, &mock_model(&seed.endpoint), json!({}), &cancel)
+            .await
+            .unwrap();
+    }
 
     // Topic conflict & supersession resolution via MemoryStore
     let mem1 = host
@@ -5983,9 +5993,9 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
             kind: "fact",
             text: "Repo uses npm",
             trust: "verified",
-            source_refs: vec!["input-zh-1".into()],
+            source_refs: vec![zh.clone()],
             pinned: false,
-            anchor_message_id: Some("input-zh-1"),
+            anchor_message_id: Some(zh.as_str()),
             expires_at: None,
             topic_key: Some("pkg_mgr"),
             topic_value: Some("npm"),
@@ -6001,9 +6011,9 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
             kind: "fact",
             text: "Switched repo to pnpm for 支付网关",
             trust: "stated",
-            source_refs: vec!["input-zh-1".into()],
+            source_refs: vec![zh.clone()],
             pinned: false,
-            anchor_message_id: Some("input-zh-1"),
+            anchor_message_id: Some(zh.as_str()),
             expires_at: None,
             topic_key: Some("pkg_mgr"),
             topic_value: Some("pnpm"),
@@ -6024,9 +6034,9 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
             kind: "preference",
             text: "Prefer Neovim for editing",
             trust: "stated",
-            source_refs: vec!["input-zh-1".into()],
+            source_refs: vec![zh.clone()],
             pinned: false,
-            anchor_message_id: Some("input-zh-1"),
+            anchor_message_id: Some(zh.as_str()),
             expires_at: None,
             topic_key: Some("editor"),
             topic_value: Some("neovim"),
@@ -6042,9 +6052,9 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
             kind: "preference",
             text: "Inferred preference for VS Code",
             trust: "inferred",
-            source_refs: vec!["input-zh-1".into()],
+            source_refs: vec![zh.clone()],
             pinned: false,
-            anchor_message_id: Some("input-zh-1"),
+            anchor_message_id: Some(zh.as_str()),
             expires_at: None,
             topic_key: Some("editor"),
             topic_value: Some("vscode"),
@@ -6075,13 +6085,13 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
     assert!(
         short_hits
             .iter()
-            .any(|h| h.kind == "message" && h.message_id.as_deref() == Some("input-zh-1"))
+            .any(|h| h.kind == "message" && h.message_id.as_deref() == Some(zh.as_str()))
     );
     let fts_hits = host.search_workspace(&ws_id, "部署日志", 20).unwrap();
     assert!(
         fts_hits
             .iter()
-            .any(|h| h.kind == "message" && h.message_id.as_deref() == Some("input-zh-1"))
+            .any(|h| h.kind == "message" && h.message_id.as_deref() == Some(zh.as_str()))
     );
     assert!(
         data_dir
@@ -6126,13 +6136,13 @@ async fn conversation_search_index_fts5_trigram_chinese_and_redaction_with_memor
                 &json!({"query": "deploy token"}),
             )
         }),
-        Box::new(|req| {
+        Box::new(move |req| {
             let out = last_tool_result_json(req).expect("secret search output");
             assert_eq!(out["ok"], true);
             let matches = out["matches"].as_array().unwrap();
             let sec = matches
                 .iter()
-                .find(|m| m["id"] == "input-sec-1")
+                .find(|m| m["id"] == secret)
                 .expect("secret match present");
             assert_eq!(sec["redacted"], true);
             assert_eq!(sec["snippet"], "[REDACTED]");

@@ -1786,7 +1786,10 @@ mod tests {
             .offline_write("scope", |tx| {
                 assert_eq!(tx.version, 9);
                 assert_eq!(tx.get("kept")?["claim"]["executionEpoch"], 73);
-                assert!(tx.consume_repair("turn")?);
+                assert!(matches!(
+                    tx.consume_repair("turn"),
+                    Err(MatterStoreError::Unavailable)
+                ));
                 assert!(tx.advance_successor("run", "handoff", "prepared", None)?);
                 assert!(!tx.advance_successor("run", "other", "prepared", None)?);
                 Ok::<_, MatterStoreError>(())
@@ -1794,13 +1797,22 @@ mod tests {
             .unwrap();
         store
             .offline_write("scope", |tx| {
-                assert!(!tx.consume_repair("turn")?);
                 assert!(tx.advance_successor("run", "handoff", "stopping_old", None)?);
                 assert!(tx.advance_successor("run", "handoff", "activated", Some("next"))?);
                 assert!(!tx.advance_successor("run", "handoff", "activated", Some("other"))?);
                 Ok::<_, MatterStoreError>(())
             })
             .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let online = live(home.path(), &["scope"]);
+        for expected in [true, false] {
+            assert_eq!(
+                online
+                    .write("scope", |tx| tx.consume_repair("turn"))
+                    .unwrap(),
+                expected
+            );
+        }
         std::thread::scope(|threads| {
             let attempts = ["53", "54"].map(|op| {
                 threads.spawn({

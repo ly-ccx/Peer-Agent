@@ -3391,21 +3391,8 @@ impl MatterService {
             let versions = current_versions(&doc);
             let mut run = match tx.run(&id, &k.session_id, k.follow_up_epoch) {
                 Ok(run) => run,
-                Err(MatterStoreError::NotFound) => {
-                    if require_active(&doc).is_err() {
-                        return Ok(fence);
-                    }
-                    if !fence.fenced
-                        && (doc["activeRunId"] == k.session_id || doc["activeRunId"] == k.run_id)
-                    {
-                        doc.as_object_mut()
-                            .ok_or_else(invalid)?
-                            .remove("activeRunId");
-                        bump(&mut doc, true);
-                        tx.replace(&id, versions, &doc)?;
-                    }
-                    return Ok(fence);
-                }
+                // A stale epoch may fence its own orphan, never another run's slot.
+                Err(MatterStoreError::NotFound) => return Ok(fence),
                 Err(error) => return Err(error.into()),
             };
             let state = match (fence.disposition.as_str(), fence.fenced) {

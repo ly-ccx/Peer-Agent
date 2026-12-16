@@ -106,9 +106,9 @@ fn v10_schema_and_upgrade() -> Result<()> {
         assert_eq!(
             count(
                 &k.db,
-                "SELECT count(*) FROM pragma_table_list WHERE name IN ('foreground_execution_records','foreground_execution_state','bus_quiet_sources') AND strict=1"
+                "SELECT count(*) FROM pragma_table_list WHERE name IN ('foreground_execution_records','foreground_execution_state','bus_quiet_sources','foreground_artifacts') AND strict=1"
             ),
-            3
+            4
         );
         assert_eq!(count(&k.db, "SELECT count(*) FROM frozen_review_pairs"), 0);
         assert_eq!(
@@ -3063,7 +3063,11 @@ fn exercise_native_closure(case: &str) -> Result<()> {
         );
         assert!(k.erase_workspace(f, false).is_err());
         let maintenance = MaintenanceWriter::open_live(home.path())?;
-        for table in ["foreground_execution_state", "foreground_execution_records"] {
+        for table in [
+            "foreground_execution_state",
+            "foreground_execution_records",
+            "foreground_artifacts",
+        ] {
             assert!(
                 maintenance
                     .0
@@ -3916,5 +3920,43 @@ fn external_exit_requires_prelaunch_proof_even_without_visible_tools() -> Result
             assert!(k.erase_workspace(F, false).is_err())
         }
     }
+    Ok(())
+}
+
+#[test]
+fn private_result_pending_blocks_erase_and_committed_file_is_removed() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let attempt = k.enqueue_input(op("submit"), &l, "input", "test")?;
+    let a = k.claim_next_due_input(op("claim"), &l, 500)?.unwrap();
+    k.transition_attempt(
+        op("start"),
+        &attempt,
+        a.version,
+        Transition::Running("turn"),
+    )?;
+    k.db.execute(
+        "INSERT INTO foreground_execution_state VALUES(?,0,1,?,'turn',1,'running','{}')",
+        params![l, attempt],
+    )?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = Path::new(k.db.path().unwrap())
+        .parent()
+        .unwrap()
+        .join(format!("private-result-{id}"));
+    std::fs::create_dir(&dir)?;
+    std::fs::write(dir.join("test"), b"private")?;
+    k.db.execute(
+        "INSERT INTO foreground_artifacts VALUES('w',?,0,?,'turn','call',?,?,'utf8',7,'pending')",
+        params![l, attempt, id, hash(b"private")],
+    )?;
+    assert!(k.erase_workspace(F, true).is_err());
+    assert!(dir.is_dir());
+    k.db.execute(
+        "UPDATE foreground_artifacts SET commit_state='committed'",
+        [],
+    )?;
+    k.erase_workspace(F, true)?;
+    assert!(!dir.exists());
+    assert_eq!(count(&k.db, "SELECT count(*) FROM foreground_artifacts"), 0);
     Ok(())
 }

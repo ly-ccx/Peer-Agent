@@ -2227,11 +2227,25 @@ fn execute_search_conversation(
             .map(str::to_owned)
             .collect()
     });
-    let messages = crate::read_full_conversation_messages(
-        &ConversationStore::new(data_home),
-        &state.conversation_id,
-    )
-    .map_err(ProjectError::from)?;
+    let messages = if let Some(turn) = &state.logical {
+        let mut rows = turn.search_history()?;
+        // The current admitted input can precede the segment writer. Never
+        // include later queued inputs that this execution hasn't seen.
+        if let Some(text) = state.memory_inputs.get(&turn.input_ref)
+            && !rows.iter().any(|row| row["id"] == turn.input_ref)
+        {
+            rows.push(
+                json!({"id":turn.input_ref,"kind":"user_input","role":"user","content":text}),
+            );
+        }
+        rows
+    } else {
+        crate::read_full_conversation_messages(
+            &ConversationStore::new(data_home),
+            &state.conversation_id,
+        )
+        .map_err(ProjectError::from)?
+    };
 
     let mut docs = Vec::new();
     let mut row_by_id: std::collections::HashMap<String, (&str, Value)> =

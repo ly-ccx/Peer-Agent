@@ -7088,18 +7088,10 @@ mod tests {
 
         let sup = SessionSupervisor::new(dir.path(), Some(1));
         let rows = sup.list_bot_sessions("ws-m");
-        assert_eq!(rows.len(), 4);
-
-        let m_ready = rows.iter().find(|r| r.session_id == "s-m-ready").unwrap();
-        assert!(m_ready.matter_owner.is_some());
-        assert_eq!(m_ready.status, "result_ready");
-        assert_eq!(m_ready.result_confirmation_required, Some(false));
-        assert!(!m_ready.completion_review_required);
-
-        let m_dod = rows.iter().find(|r| r.session_id == "s-m-dod").unwrap();
-        assert!(m_dod.matter_owner.is_some());
-        assert!(!m_dod.completion_review_required);
-        assert_ne!(m_dod.result_confirmation_required, Some(true));
+        // Neither unregistered bound file can manufacture a session. The real
+        // v10 pair is covered by matter_owned_plans_suppress_legacy_confirm_and_completion_review_flags.
+        assert_eq!(rows.len(), 2);
+        assert!(!rows.iter().any(|r| r.session_id.starts_with("s-m-")));
 
         let p_ready = rows.iter().find(|r| r.session_id == "s-p-ready").unwrap();
         assert!(p_ready.matter_owner.is_none());

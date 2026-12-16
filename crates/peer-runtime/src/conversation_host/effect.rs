@@ -227,6 +227,7 @@ impl Host<'_> {
         };
         tokio::pin!(watch_dialog);
         let mut watching_dialog = click_target.is_some();
+        provider_call.foreground = self.store.foreground().cloned();
         provider_call.goal_runner = self.runner.as_ref().map(|runner| runner.lease.clone());
         let mut future: EffectFuture = if let Some(handle) = &primary {
             let record = handle_metadata.unwrap_or_else(|| {

@@ -63,7 +63,13 @@ pub(super) fn state(db: &Connection, c: ForegroundExecution) -> Result<Option<(i
         .map(|(rev, s)| Ok((rev, serde_json::from_str(&s)?)))
         .transpose()
 }
+fn pending_artifact(db: &Connection, c: ForegroundExecution) -> Result<bool> {
+    Ok(db.prepare("SELECT 1 FROM foreground_artifacts WHERE attempt_id=? AND turn_id=? AND commit_state IN ('pending','pending_revoked')")?.exists(params![c.attempt,c.turn])?)
+}
 pub(super) fn stopped(db: &Connection, c: ForegroundExecution) -> Result<bool> {
+    if pending_artifact(db, c)? {
+        return Ok(false);
+    }
     Ok(state(db, c)?.is_some_and(|(_, run)| {
         run.valid()
             && run.phase == Phase::Stopped
@@ -76,6 +82,9 @@ pub(super) fn stopped(db: &Connection, c: ForegroundExecution) -> Result<bool> {
     }))
 }
 pub(super) fn check_seal(db: &Connection, c: ForegroundExecution) -> Result<()> {
+    if pending_artifact(db, c)? {
+        return Err(Error::Fenced);
+    }
     if let Some((_, run)) = state(db, c)? {
         reply(&run)?;
         if !matches!(run.phase, Phase::Active | Phase::Stopped) {
@@ -533,3 +542,4 @@ impl MatterKernelV10 {
         )))
     }
 }
+mod artifacts;

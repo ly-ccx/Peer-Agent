@@ -3246,28 +3246,70 @@ mod tests {
             let reference = receipt["evidenceRef"].as_str().unwrap();
             let call_id = reference.strip_prefix("tool-result://mcp-").unwrap();
             uuid::Uuid::parse_str(call_id).unwrap();
-            let store = peer_store::ConversationStore::new(home.path());
-            assert!(store.owns_tool_references(&conv_a, &[reference]).unwrap());
-            let snapshot = store
-                .read_committed(&conv_a, None, 8 * 1024 * 1024)
-                .unwrap();
-            let result = snapshot
-                .history
-                .messages
-                .iter()
-                .filter_map(|row| row["segments"].as_array())
-                .flatten()
-                .map(|segment| &segment["result"])
-                .find(|result| {
-                    result["toolCallId"].as_str() == reference.strip_prefix("tool-result://")
-                })
-                .unwrap();
+            let db =
+                rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+                    .unwrap();
+            let raw:String=db.query_row("SELECT seg.value->'result' FROM foreground_execution_records x,json_each(x.record_json,'$.segments') seg WHERE logical_conversation_id=? AND seg.value->>'$.result.toolCallId'=?",rusqlite::params![conv_a,reference.strip_prefix("tool-result://").unwrap()],|r|r.get(0)).unwrap();
+            let result: Value = serde_json::from_str(&raw).unwrap();
+            assert!(
+                !home
+                    .path()
+                    .join(format!("conversations/{conv_a}.jsonl"))
+                    .exists()
+            );
             assert_eq!(result["output"]["kind"], "local_tool_result_ref");
             let artifact: peer_store::ToolArtifactRef =
                 serde_json::from_value(result["output"]["nativeContentRef"].clone()).unwrap();
-            let window = peer_store::ToolArtifactStore::new(home.path())
-                .read_window(&conv_a, &artifact, 0, artifact.bytes as usize, &|| false)
+            let window = ctx
+                .session
+                .read_artifact(&artifact, 0, artifact.bytes as usize, &|| false)
                 .unwrap();
+            let denied = || {
+                assert!(
+                    ctx.session
+                        .read_artifact(&artifact, 0, 1, &|| false)
+                        .is_err()
+                )
+            };
+            let digest = &artifact.sha256;
+            let id:String=db.query_row("SELECT artifact_id FROM foreground_artifacts WHERE content_digest=? ORDER BY rowid DESC LIMIT 1",[digest],|r|r.get(0)).unwrap();
+            let file = home
+                .path()
+                .join(format!("project-runtime/private-result-{id}/{digest}.json"));
+            let saved = std::fs::read(&file).unwrap();
+            let mut broken = saved.clone();
+            broken[0] ^= 1;
+            std::fs::write(&file, broken).unwrap();
+            denied();
+            let restored = file.with_extension("original");
+            std::fs::rename(&file, &restored).unwrap();
+            denied();
+            #[cfg(unix)]
+            {
+                let other = home.path().join("foreign-result");
+                std::fs::write(&other, &saved).unwrap();
+                std::os::unix::fs::symlink(&other, &file).unwrap();
+                denied();
+                std::fs::remove_file(&file).unwrap();
+            }
+            std::fs::rename(restored, &file).unwrap();
+            std::fs::write(&file, saved).unwrap();
+            db.execute(
+                "UPDATE foreground_artifacts SET commit_state='pending' WHERE content_digest=?",
+                [digest],
+            )
+            .unwrap();
+            denied();
+            db.execute("UPDATE foreground_artifacts SET commit_state='committed',generation=generation+1 WHERE content_digest=?",[digest]).unwrap();
+            denied();
+            db.execute("UPDATE foreground_artifacts SET generation=generation-1,tool_call_id='bad-'||tool_call_id WHERE content_digest=?",[digest]).unwrap();
+            denied();
+            db.execute("UPDATE foreground_artifacts SET tool_call_id=substr(tool_call_id,5) WHERE content_digest=?",[digest]).unwrap();
+            assert!(
+                ctx.session
+                    .read_artifact(&artifact, 0, 1, &|| false)
+                    .is_ok()
+            );
             assert!(window.complete);
             serde_json::from_slice::<Value>(&window.bytes).unwrap()
         };
@@ -3535,18 +3577,6 @@ mod tests {
                 let new_run_id = dispatch_out["runId"].as_str().unwrap().to_owned();
                 assert!(!new_run_id.is_empty());
 
-                // Install a frozen identity without launching an external process.
-                peer_store::matter::MatterStore::new(home.path()).write(
-                    &ws_a.workspace_id,
-                    |tx| {
-                        let mut run = tx.run(&new_matter_id, &new_run_id, 0)?;
-                        run["runtimeIdentity"] = json!({
-                            "manifestId":"codex", "model":"test-model", "effort":"high",
-                            "launchSpec":{"prompt":"x".repeat(2500)},
-                        });
-                        tx.link_run(&new_matter_id, &new_run_id, 0, &run)
-                    },
-                ).unwrap();
                 let compact = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{
                     "matter_id":new_matter_id,"after_seq":0,"limit":1}})).await;
                 let compact = parse_tool_payload(&compact)["output"].clone();
@@ -3558,12 +3588,12 @@ mod tests {
                 assert_eq!(projected["runId"], new_run_id);
                 assert_eq!(projected["sessionId"], new_run_id);
                 assert_eq!(projected["state"], run["state"]);
-                assert_eq!(projected["engine"], run["runtimeIdentity"]["manifestId"]);
+                assert_eq!(projected["engine"], "codex");
                 assert_eq!(projected["model"], run["runtimeIdentity"]["model"]);
                 assert_eq!(projected["effort"], run["runtimeIdentity"]["effort"]);
                 assert_eq!(projected["branch"], run["deliveryBinding"]["branch"]);
                 assert!(run["deliveryBinding"]["worktreePath"].is_string(), "{run}");
-                assert!(run["runtimeIdentity"].is_object(), "{run}");
+                assert!(run["runtimeIdentity"].is_null(), "reserved has not launched: {run}");
                 for field in ["worktreePath", "deliveryBinding", "runtimeIdentity", "launchSpec"] {
                     assert!(projected.get(field).is_none(), "{projected}");
                 }
@@ -3634,12 +3664,11 @@ mod tests {
                 let cancel_run_out = &cancel_run_env["output"];
                 assert_eq!(cancel_run_out["ok"], true, "{cancel_run_env:?}");
                 assert_eq!(cancel_run_out["scope"], "run_only");
-                // This fixture never starts a process. A v7 stop without proof
-                // must report the fence, never a confirmed live cancellation.
+                // A reserved worker has a cancellation receipt but no execution result.
                 assert_eq!(cancel_run_out["stoppedLive"], false, "{cancel_run_out}");
-                assert!(cancel_run_out["cancelledRunId"].is_null());
-                assert_eq!(cancel_run_out["worker"]["disposition"], "abandoned", "{cancel_run_out}");
-                assert_eq!(cancel_run_out["worker"]["fenced"], true);
+                assert_eq!(cancel_run_out["cancelledRunId"],new_run_id);
+                assert_eq!(cancel_run_out["worker"]["disposition"], "cancelled", "{cancel_run_out}");
+                assert_eq!(cancel_run_out["worker"]["fenced"], false);
                 assert_eq!(cancel_run_out["worker"]["sessionId"], new_run_id);
                 assert_ne!(cancel_run_out["status"], "cancelled");
                 assert_eq!(prompts.lock().unwrap().len(), 4);
@@ -3651,9 +3680,11 @@ mod tests {
                 .await;
                 let after_run_env = parse_tool_payload(&after_run_cancel);
                 let pending = &after_run_env["output"];
-                assert_eq!(pending["activeRunId"], new_run_id);
-                assert_eq!(pending["activeRun"]["state"], "unknown");
-                assert_eq!(pending["activeRun"]["hostStatus"], "awaiting_outcome");
+                assert!(pending["activeRunId"].is_null(),"{pending}");
+                assert_eq!(pending["latestRun"]["state"], "settled");
+                assert_eq!(pending["latestRun"]["hostStatus"], "cancelled");
+                let db=rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+                assert_eq!(db.query_row("SELECT count(*) FROM matter_results WHERE run_id=?",[&new_run_id],|r|r.get::<_,i64>(0)).unwrap(),0);
 
                 // 9. matter_cancel(scope = "matter") cancels the Matter cleanly (prompt #5).
                 let cancel_matter = mcp_rpc(
@@ -3813,7 +3844,7 @@ mod tests {
                     "matter_cancel(scope=matter) must clear activeRunId: {read_cancelled_env:?}"
                 );
                 assert_eq!(
-                    read_cancelled_env["output"]["latestRun"]["state"], "cancelled",
+                    read_cancelled_env["output"]["latestRun"]["state"], "settled",
                     "matter_cancel(scope=matter) must mark latestRun state cancelled: {read_cancelled_env:?}"
                 );
                 assert_eq!(
@@ -3891,22 +3922,7 @@ mod tests {
                 let branch = plan["deliveryBinding"]["branch"].as_str().unwrap();
                 assert!(supervisor.fail_session(scope, run, "write_scope_changed", "Worker ended.", true).unwrap());
                 service.pump(supervisor, scope, &conv_a).unwrap();
-                // Reproduce a stored Matter with a settled Run and no active pointer.
-                peer_store::matter::MatterStore::new(home.path()).write(
-                    scope, |tx| -> Result<(), peer_store::matter::MatterStoreError> {
-                        let mut doc = tx.get(matter)?;
-                        let revision = doc["revision"].as_u64().unwrap();
-                        let brief_revision = doc["briefRevision"].as_u64();
-                        doc["revision"] = json!(revision + 1);
-                        doc.as_object_mut().unwrap().remove("activeRunId");
-                        tx.replace(matter, peer_store::matter::MatterVersions { revision, brief_revision }, &doc)?;
-                        let mut row = tx.run(matter, run, 0)?;
-                        row.as_object_mut().unwrap().remove("worktreePath");
-                        tx.link_run(matter, run, 0, &row)?;
-                        assert!(tx.run(matter, run, 0)?["worktreePath"].is_null());
-                        Ok(())
-                    },
-                ).unwrap();
+                // The v10 stop receipt owns the terminal projection. Do not rewrite the frozen run.
                 let read = mcp_rpc("tools/call", json!({"name":"matter_read","arguments":{"matter_id":matter}})).await;
                 let read = parse_tool_payload(&read);
                 assert_eq!(read["output"]["activeRun"], Value::Null, "{read}");
@@ -3921,14 +3937,13 @@ mod tests {
                 }})).await;
                 let cancelled = parse_tool_payload(&cancelled);
                 assert_eq!(cancelled["output"]["status"], "cancelled", "{cancelled}");
-                let mut failed = supervisor.find_plan_by_session(scope, run).unwrap();
-                crate::matter::cancel_cleanup_tests::seed_native_scope_failure(&host, &mut failed, true);
+                std::fs::write(Path::new(path).join("unpublished"),"keep until authorized").unwrap();
                 let cleanup = |operation, force| mcp_rpc("tools/call", json!({"name":"matter_cancel","arguments":{
                     "matter_id":matter, "operation_id":operation, "reason":"Discard the ended Run.",
                     "cleanup_worktree":true, "force":force,
                 }}));
                 let kept = parse_tool_payload(&cleanup("op-mcp-ended-no-force", false).await);
-                assert_eq!(kept["output"]["worktreeCleanup"]["reason"], "worktree_cleanup_reconciliation_required", "{kept}");
+                assert_eq!(kept["output"]["worktreeCleanup"]["reason"], "dirty_worktree", "{kept}");
                 assert!(kept["output"]["worktreeCleanup"]["message"].as_str().unwrap().contains("force: true"));
                 assert!(Path::new(path).is_dir());
                 let forced = parse_tool_payload(&cleanup("op-mcp-ended-force", true).await);
@@ -4600,7 +4615,7 @@ mod tests {
                     .unwrap();
                 completed["delegationOrigin"]["workerConversationId"] = json!(worker_id);
                 host.supervisor().save_plan_json(&completed).unwrap();
-                crate::matter::tests::finish_fixture(&service,&ws.workspace_id,&matter_id,&handed_run,0,"completed");
+                crate::matter::tests::finish_fixture(&service,&ws.workspace_id,&matter_id,&handed_run,0,"finalized");
                 let revised = mcp_call(
                     "matter_post",
                     json!({

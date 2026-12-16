@@ -442,3 +442,19 @@ CREATE TABLE bus_quiet_sources(
 CREATE INDEX bus_quiet_window ON bus_quiet_sources(logical_conversation_id,occurred_at DESC,public_id);
 CREATE TRIGGER immutable_bus_quiet BEFORE UPDATE ON bus_quiet_sources
  BEGIN SELECT RAISE(ABORT,'immutable quiet source'); END;
+CREATE TABLE foreground_artifacts(
+ workspace_id TEXT NOT NULL,
+ logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
+ generation INTEGER NOT NULL CHECK(generation>=0),
+ attempt_id TEXT NOT NULL,
+ turn_id TEXT NOT NULL,
+ tool_call_id TEXT NOT NULL CHECK(length(tool_call_id)>0),
+ artifact_id TEXT PRIMARY KEY,
+ content_digest TEXT NOT NULL CHECK(length(content_digest)=64),
+ format TEXT NOT NULL CHECK(format IN ('json','utf8')),
+ byte_len INTEGER NOT NULL CHECK(byte_len>=0),
+ commit_state TEXT NOT NULL CHECK(commit_state IN ('pending','committed','revoked','pending_revoked')),
+ UNIQUE(attempt_id,turn_id,tool_call_id),
+ FOREIGN KEY(attempt_id,turn_id) REFERENCES foreground_execution_state(attempt_id,turn_id)
+) STRICT;
+CREATE INDEX foreground_artifact_lookup ON foreground_artifacts(logical_conversation_id,generation,content_digest);

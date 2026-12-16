@@ -60,7 +60,7 @@ pub(crate) fn finish_fixture(
     };
     let key = format!("finish-{session}");
     let op = db::Operation { key: &key, fence };
-    if matches!(outcome, "completed" | "rejected") {
+    if matches!(outcome, "completed" | "rejected" | "finalized") {
         let result = k
             .settle_run(
                 op,
@@ -91,6 +91,44 @@ pub(crate) fn finish_fixture(
             &json!({"revision":"candidate","deterministic_gate":{"state":"passed"}}),
         )
         .unwrap();
+        if outcome == "finalized" {
+            let r = db::Run { version: 3, ..r };
+            let claim = k
+                .claim_finalization(
+                    db::Operation {
+                        key: &format!("claim-{session}"),
+                        fence,
+                    },
+                    r,
+                    &result,
+                    2,
+                    now + 10000,
+                )
+                .unwrap();
+            let [seq, generation, version]: [i64; 3] = serde_json::from_str(&claim).unwrap();
+            k.commit_finalization(
+                db::Operation {
+                    key: &format!("close-{session}"),
+                    fence,
+                },
+                r,
+                &result,
+                3,
+                db::Lease {
+                    owner: fence.owner,
+                    seq,
+                    generation,
+                    version,
+                },
+                &db::Conclusion {
+                    status: "no_reply",
+                    summary: None,
+                    error: None,
+                    action: None,
+                },
+            )
+            .unwrap();
+        }
         result
     } else {
         let lease_token = lease.fencing_token;
@@ -1435,4 +1473,47 @@ fn join_relative(root: &std::path::Path, relative: &str) -> std::path::PathBuf {
     relative
         .split('/')
         .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
+pub(crate) fn reserved(
+    host: &crate::NativeProjectHost,
+    scope: &str,
+    workspace: &std::path::Path,
+    op: &str,
+) -> (String, String) {
+    host.ensure_lease(scope).unwrap();
+    let profile = host.profiles().read(scope).unwrap();
+    let parent = host.logical_main(&profile).unwrap();
+    let service = MatterService::new(host.data_home());
+    let opened=service.dispatch_supervised(host.supervisor(),&LiveDispatch{scope,workspace,conversation_id:&parent,anchors:&["input".into()],holds_lease:true},&json!({"operationId":op,"title":op,"goal":"Verify assigned work","doneMeans":"Evidence retained","deliveryContract":"research_report","specBody":"Check receipts.","isolation":"none"})).unwrap();
+    (
+        opened["matterId"].as_str().unwrap().into(),
+        opened["runId"].as_str().unwrap().into(),
+    )
+}
+
+pub(crate) fn frozen_review(
+    host: &crate::NativeProjectHost,
+    scope: &str,
+    workspace: &std::path::Path,
+    commit: &str,
+) -> (String, String) {
+    let service = MatterService::new(host.data_home());
+    let opened = service
+        .create_user(scope, "review-fixture", brief())
+        .unwrap();
+    let id = opened.receipt["matterId"].as_str().unwrap();
+    let mut state = crate::provider::TurnExecutionState {
+        holds_lease: true,
+        current_input_anchors: vec!["input".into()],
+        workspace_path: workspace.to_owned(),
+        conversation_id: host
+            .logical_main(&host.profiles().read(scope).unwrap())
+            .unwrap(),
+        ..Default::default()
+    };
+    let doc = service.store.read(scope, |r| r.unwrap().get(id)).unwrap();
+    let result=service.dispatch_run(host.supervisor(),&mut state,&Operation{scope,id:"original",actor:Actor::MainBot("input"),memory_refs:&[]},id,current_versions(&doc),parse(json!({"executionMode":"read_only_review","instruction":"Review baseline","reviewCommit":commit})).unwrap()).unwrap();
+    let session = result.receipt["run"]["sessionId"].as_str().unwrap();
+    (id.into(), session.into())
 }
