@@ -15,6 +15,7 @@ struct Turn {
     writer: db::WorkspaceWriterState,
     epoch: String,
     a: db::ClaimedTurnAttempt,
+    interrupted: Option<usize>,
 }
 type Outcome = Result<Option<String>, Option<FailureFacts>>;
 impl Turn {
@@ -146,6 +147,10 @@ impl Turn {
                 .map_err(|_| None)?;
             return match result.end {
                 TurnEndKind::ReplyCommitted { .. } => Ok(None),
+                TurnEndKind::Failed { code } if code == "model_stream_incomplete" => {
+                    self.interrupted = Some(result.tool_calls);
+                    Err(failure(Cause::Unknown))
+                }
                 TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen if result.tool_calls == 0 => {
                     Err(failure(Cause::HelperInvalidReply))
                 }
@@ -223,7 +228,10 @@ impl Turn {
                     op,
                     &self.a.attempt_id,
                     self.a.version,
-                    db::Transition::Failed(&failure),
+                    self.interrupted
+                        .map_or(db::Transition::Failed(&failure), |n| {
+                            db::Transition::Interrupted(&failure, n)
+                        }),
                 )?;
             }
             _ => {
@@ -271,6 +279,7 @@ pub(super) fn claim(
         item,
         writer,
         epoch,
+        interrupted: None,
         a,
     };
     let input = turn.read(k, now);

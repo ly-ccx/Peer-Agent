@@ -129,7 +129,7 @@ impl MatterKernelV10 {
             .exists([c.attempt])?;
         let mut diagnostic = Value::Null;
         let state=match end {
-            BackgroundEnd::Rejected{tool_count} if !sealed && closed && foreground_state::stopped(&tx,c).unwrap_or(false) && proven_rejection(&tx,c,tool_count).unwrap_or(false)=>{
+            BackgroundEnd::Rejected{tool_count} if !sealed && closed && foreground_state::stopped(&tx,c).unwrap_or(false) && proven_failure(&tx,c,tool_count,true).unwrap_or(false)=>{
                 use peer_protocol::projection::*;
                 let failure=FailureFacts::new(FailureStage::ModelLoad,CauseCode::ModelLoadFailed).bind(FailureSubjectV1::Attempt{attempt_id:c.attempt.into()},None,false,true).map_err(|_|Error::Invalid)?;
                 diagnostic=serde_json::to_value(failure)?;
@@ -247,16 +247,25 @@ impl MatterKernelV10 {
     }
 }
 
-fn proven_rejection(tx: &Connection, c: ForegroundExecution, tool_count: usize) -> Result<bool> {
+pub(super) fn proven_failure(
+    tx: &Connection,
+    c: ForegroundExecution,
+    tool_count: usize,
+    background: bool,
+) -> Result<bool> {
     let (raw,digest):(String,String)=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_id=turn_id",params![c.logical,c.generation,c.attempt,c.turn],|r|Ok((r.get(0)?,r.get(1)?)))?;
     if hash(raw.as_bytes()) != digest {
         return Err(Error::DigestConflict);
     }
     let m: Value = serde_json::from_str(&raw)?;
     if m["kind"] != "agent_turn"
-        || m["turnKind"] != "wake"
+        || m["turnKind"] != if background { "wake" } else { "user" }
         || m["meta"]["diagnosticTiming"]["outcome"] != "error"
-        || m["meta"]["modelRejected"] != true
+        || if background {
+            m["meta"]["modelRejected"] != true
+        } else {
+            m["meta"]["streamInterrupted"] != true || m["turnId"] != c.turn
+        }
     {
         return Ok(false);
     }

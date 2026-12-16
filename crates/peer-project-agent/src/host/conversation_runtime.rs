@@ -2253,13 +2253,14 @@ mod tests {
         assert_eq!(after.execution_depth, 0, "{after:?}");
         let retry = fg
             .kernel
-            .retry_attempt(
+            .retry_checked(
                 db::Operation {
                     key: "explicit",
                     fence: f,
                 },
                 &attempt,
                 2,
+                |_| true,
             )
             .unwrap();
         assert_ne!(retry, attempt);

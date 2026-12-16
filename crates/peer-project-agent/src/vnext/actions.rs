@@ -145,7 +145,9 @@ pub fn execute(
     };
     let receipt = match (&action.subject, kind) {
         (ActionSubject::Attempt { attempt_id }, "retry_attempt") => {
-            let attempt = k.retry_attempt(op, attempt_id, version)?;
+            let attempt = k.retry_checked(op, attempt_id, version, |a| {
+                host.revalidate_input(&q.workspace_id, a).is_ok()
+            })?;
             if let Some(receipt) = retry_receipt(k)? {
                 return Ok(receipt);
             }

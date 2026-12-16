@@ -392,3 +392,51 @@ impl MatterKernelV10 {
         Ok(proof)
     }
 }
+
+pub(super) fn can_retry_stream(
+    db: &Connection,
+    fence: Fence,
+    logical: &str,
+    attempt: &str,
+    count: usize,
+) -> Result<bool> {
+    let (bot,generation,turn,lease_generation):(String,i64,String,i64)=db.query_row("SELECT l.bot_id,i.generation,a.model_turn_id,a.lease_generation FROM turn_attempts a
+        JOIN input_admissions i USING(logical_conversation_id,input_id) JOIN logical_conversations l USING(logical_conversation_id)
+        WHERE a.logical_conversation_id=? AND a.attempt_id=? AND a.attempt_kind='foreground'",params![logical,attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let c = ForegroundExecution {
+        fence,
+        logical,
+        attempt,
+        bot: &bot,
+        generation,
+        turn: &turn,
+        lease_generation,
+    };
+    c.check(db, false)?;
+    Ok(foreground_state::stopped(db, c)? && background::proven_failure(db, c, count, false)?)
+}
+
+impl MatterKernelV10 {
+    pub fn prior_interrupted_turn(&self, c: ForegroundExecution) -> Result<Option<Value>> {
+        c.check(&self.db, false)?;
+        let row:Option<(String,String,String)>=self.db.query_row("SELECT r.record_json,r.digest,p.input_ref FROM turn_attempts a
+            JOIN turn_attempts p ON p.attempt_id=a.parent_attempt_id AND p.logical_conversation_id=a.logical_conversation_id
+              AND p.input_id=a.input_id AND p.input_ref=a.input_ref AND p.fingerprint=a.fingerprint
+            JOIN foreground_execution_records r ON r.logical_conversation_id=p.logical_conversation_id AND r.attempt_id=p.attempt_id
+              AND r.turn_id=p.model_turn_id AND r.record_id=r.turn_id
+            WHERE a.attempt_id=? AND r.generation=? AND p.state='failed' AND p.timeline_message_id IS NULL AND p.superseded_by_attempt_id=a.attempt_id",
+            params![c.attempt,c.generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let Some((raw, digest, anchor)) = row else {
+            return Ok(None);
+        };
+        if hash(raw.as_bytes()) != digest {
+            return Err(Error::DigestConflict);
+        }
+        let record: Value = serde_json::from_str(&raw)?;
+        Ok(
+            (record["meta"]["streamInterrupted"] == true
+                && record["userInputs"] == json!([anchor]))
+            .then_some(record),
+        )
+    }
+}

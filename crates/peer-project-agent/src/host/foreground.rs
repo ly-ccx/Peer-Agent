@@ -285,6 +285,20 @@ impl NativeProjectHost {
                             .transition_attempt(op, &attempt, v, db::Transition::EffectUnknown)
                             .map_err(error)?;
                     }
+                    Ok(out) if matches!(&out.end,TurnEndKind::Failed{code} if code=="model_stream_incomplete") =>
+                    {
+                        fg.kernel
+                            .transition_attempt(
+                                op,
+                                &attempt,
+                                claim.version,
+                                db::Transition::Interrupted(
+                                    &failed(CauseCode::Unknown)?,
+                                    out.tool_calls,
+                                ),
+                            )
+                            .map_err(error)?;
+                    }
                     Ok(out)
                         if out.tool_calls == 0
                             && matches!(

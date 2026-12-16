@@ -125,6 +125,11 @@ impl LogicalTurn {
         }
         Ok(())
     }
+    pub(super) fn previous_interruption(&self) -> Result<Option<Value>, ProjectError> {
+        self.kernel()?
+            .prior_interrupted_turn(self.token())
+            .map_err(|_| denied())
+    }
     pub(super) fn background_checkpoint(
         &self,
         prior: &str,

@@ -41,6 +41,7 @@ pub enum Transition<'a> {
     Running(&'a str),
     Answered,
     Failed(&'a FailureV1),
+    Interrupted(&'a FailureV1, usize),
     Cancelled,
     EffectUnknown,
 }
@@ -169,16 +170,31 @@ impl MatterKernelV10 {
         raw.map(|r| serde_json::from_str(&r).map_err(Into::into))
             .transpose()
     }
-    pub fn retry_attempt(&mut self, op: Operation, parent: &str, version: i64) -> Result<String> {
+    #[cfg(test)]
+    pub(super) fn retry_attempt(
+        &mut self,
+        op: Operation,
+        parent: &str,
+        version: i64,
+    ) -> Result<String> {
+        self.retry_checked(op, parent, version, |_| true)
+    }
+    pub fn retry_checked(
+        &mut self,
+        op: Operation,
+        parent: &str,
+        version: i64,
+        authorize: impl FnOnce(&InputAdmission) -> bool,
+    ) -> Result<String> {
         self.write_tx(op, "retry_input", None, (parent, version), |db| {
             let attempt = id();
-            let legacy:Option<String>=db.query_row("SELECT a.logical_conversation_id FROM turn_attempts a
+            let candidate:(String,Option<String>)=db.query_row("SELECT a.logical_conversation_id,i.binding_json FROM turn_attempts a
                 JOIN logical_conversations l USING(logical_conversation_id)
                 JOIN input_admissions i USING(logical_conversation_id,input_id)
-                JOIN legacy_map m ON m.workspace_id=l.workspace_id AND m.new_id=i.original_attempt_id AND m.kind='Queue' AND m.disposition='mapped'
-                WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND a.state='failed' AND a.retryable=1 AND i.binding_json IS NULL
-                AND a.superseded_by_attempt_id IS NULL",params![parent,version,op.fence.workspace],|r|r.get(0)).optional()?;
-            if let Some(l)=legacy {
+                WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND a.state='failed' AND a.retryable=1 AND a.attempt_kind='foreground'
+                AND a.superseded_by_attempt_id IS NULL",params![parent,version,op.fence.workspace],|r|Ok((r.get(0)?,r.get(1)?,))).optional()?.ok_or(Error::Conflict)?;
+            let (l,binding)=candidate;
+            if binding.as_deref().is_none_or(|raw| serde_json::from_str(raw).map_or(true, |a| !authorize(&a))) {
                 use peer_protocol::projection::{CauseCode,FailureFacts,FailureStage,FailureSubjectV1};
                 let diagnostic=json!(FailureFacts::new(FailureStage::Selection,CauseCode::BindingInvalid)
                     .bind(FailureSubjectV1::Attempt{attempt_id:attempt.clone()},None,false,true).map_err(|_|Error::Invalid)?);
@@ -304,7 +320,8 @@ impl MatterKernelV10 {
                         "running"
                     }
                     Transition::Answered if state == "running" || proof.is_some() => "answered",
-                    Transition::Failed(failure) => {
+                    Transition::Interrupted(_,count) if state!="running" || !foreground_records::can_retry_stream(db,op.fence,&l,attempt,count).unwrap_or(false) => "effect_unknown",
+                    Transition::Interrupted(failure,_) | Transition::Failed(failure) => {
                         diagnostic = serde_json::to_value(failure)?;
                         if diagnostic["subject"]["attemptId"] != attempt {
                             return Err(Error::Invalid);

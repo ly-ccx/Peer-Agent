@@ -477,7 +477,7 @@ fn v10_turn_attempts_lifecycle() -> Result<()> {
             )
             .unwrap()
     };
-    let a = k.enqueue_input(op("a"), &l, "i", "hi")?;
+    let a = k.enqueue_admitted_input(op("a"), &l, "i", "hi", None, Some(&test_admission()))?;
     assert!(
         k.transition_attempt(op("early"), &a, 1, Transition::Running("bad"))
             .is_err()
@@ -2728,10 +2728,26 @@ fn sealed_foreground_reply_has_one_effect_and_one_terminal_record() -> Result<()
 
 #[test]
 fn native_closure_rejects_second_dispatch_and_missing_stop_proof() -> Result<()> {
+    for case in ["second", "missing_stop"] {
+        exercise_native_closure(case)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_write_or_missing_evidence_keeps_effect_unknown() -> Result<()> {
+    for case in ["write", "missing_evidence", "readonly"] {
+        exercise_native_closure(case)?;
+    }
+    Ok(())
+}
+
+fn exercise_native_closure(case: &str) -> Result<()> {
     use peer_protocol::{
         ConversationDispatchPhase, ConversationPendingTool, NativeProcessRecorder,
     };
-    for second in [false, true] {
+    {
+        let second = case == "second";
         let home = tempfile::tempdir()?;
         let mut k = MatterKernelV10::open_live(home.path())?;
         let now = chrono::Utc::now().timestamp_millis();
@@ -2797,6 +2813,58 @@ fn native_closure_rejects_second_dispatch_and_missing_stop_proof() -> Result<()>
                 None,
             )
             .map_err(|_| Error::Fenced)?;
+        if matches!(case, "write" | "missing_evidence" | "readonly") {
+            store.stop_conversation_admission(&mut token, at).unwrap();
+            store
+                .finish_conversation_execution(
+                    &mut token,
+                    &peer_protocol::ConversationStopObservation {
+                        owner: recorder,
+                        observed_at: at.into(),
+                        runner_idle: true,
+                        admission_closed: true,
+                        handles_ended: true,
+                    },
+                    at,
+                )
+                .unwrap();
+            let row = json!({"kind":"agent_turn","id":"turn","turnId":"turn","turnKind":"user","meta":{"streamInterrupted":true,"diagnosticTiming":{"outcome":"error"}},"rounds":[{"toolCalls":[{
+              "toolCallId":"tool","capabilityId":if case=="write"{"local.file.write"}else{"local.file.read"},
+              "effectStatus":"success","evidenceRef":if case=="missing_evidence"{""}else{"evidence"}
+            }]}]});
+            k.record_foreground_execution(c, &row, &[])?;
+            let fail = FailureFacts::new(FailureStage::ModelLoad, CauseCode::Unknown)
+                .bind(
+                    FailureSubjectV1::Attempt {
+                        attempt_id: id.clone(),
+                    },
+                    None,
+                    true,
+                    true,
+                )
+                .unwrap();
+            k.transition_attempt(
+                op("interrupted"),
+                &id,
+                claim.version + 1,
+                Transition::Interrupted(&fail, 1),
+            )?;
+            let (state, retry): (String, bool) = k.db.query_row(
+                "SELECT state,retryable FROM turn_attempts WHERE attempt_id=?",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(
+                state,
+                if case == "readonly" {
+                    "failed"
+                } else {
+                    "effect_unknown"
+                }
+            );
+            assert_eq!(retry, case == "readonly");
+            return Ok(());
+        }
         let tool = ConversationPendingTool {
             tool_call_id: "reply".into(),
             dispatch_id: "dispatch".into(),
@@ -2938,7 +3006,14 @@ fn handoff_queue_requires_exact_snapshot_and_cancels_only_ordinary_inputs() -> R
                 k.admit_foreground_message(ForegroundSubmission{workspace:"w",bot:"bot",logical:&l,generation:0,input:"two",text:"yes",question:(kind=="question_answer").then_some("q"),admission:Some(&test_admission()),now:F.now},Some(&json!({"kind":"user_input","role":"user","inputId":"two","content":"yes","answerTo":if kind=="answerTo"{Some("question")}else{None}})))?;
             }
             "retry_input" => {
-                let parent = k.enqueue_input(op("two"), &l, "two", "second")?;
+                let parent = k.enqueue_admitted_input(
+                    op("two"),
+                    &l,
+                    "two",
+                    "second",
+                    None,
+                    Some(&test_admission()),
+                )?;
                 k.db.execute("UPDATE turn_attempts SET state='failed',failure_stage='load',failure_cause_code='model',user_safe_message='failed',retryable=1 WHERE attempt_id=?",[&parent])?;
                 k.retry_attempt(op("retry"), &parent, 1)?;
             }
@@ -3342,5 +3417,48 @@ fn review_leases_freeze_execution_and_fence_unknown() -> Result<()> {
         }
         assert_eq!(identity(&k)?, frozen);
     }
+    Ok(())
+}
+
+#[test]
+fn rejected_retry_binding_commits_one_failure_without_queuing() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let root = k.enqueue_admitted_input(
+        op("submit"),
+        &l,
+        "in",
+        "hello",
+        None,
+        Some(&test_admission()),
+    )?;
+    let failure = FailureFacts::new(FailureStage::ModelLoad, CauseCode::Unknown)
+        .bind(
+            FailureSubjectV1::Attempt {
+                attempt_id: root.clone(),
+            },
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+    k.transition_attempt(op("fail"), &root, 1, Transition::Failed(&failure))?;
+    let child = k.retry_checked(op("retry"), &root, 2, |a| {
+        a.locked.account_scope_fingerprint == "new-account"
+    })?;
+    assert_eq!(
+        child,
+        k.retry_checked(op("retry"), &root, 2, |_| panic!("duplicate authorization"))?
+    );
+    assert!(k.db.prepare("SELECT 1 FROM turn_attempts WHERE attempt_id=? AND state='failed' AND retryable=0 AND model_turn_id IS NULL")?.exists([&child])?);
+    assert!(
+        !k.db
+            .prepare("SELECT 1 FROM turn_attempts WHERE state='queued'")?
+            .exists([])?
+    );
+    let receipt = k
+        .legacy_retry_receipt("w", "bot", &l, "retry", &root, 2)?
+        .unwrap();
+    assert_eq!(receipt["attemptId"], child);
+    assert_eq!(receipt["causeCode"], json!(CauseCode::BindingInvalid));
     Ok(())
 }

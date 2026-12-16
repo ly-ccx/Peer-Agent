@@ -3795,13 +3795,31 @@ impl ProjectAgentRunner {
             .await
             .unwrap_or_default()
         };
-        let retry_continuity = read_retry_continuity_in(
-            Some(&self.data_home),
-            Some(opts.workspace_id),
-            &selected.retry_rows,
-            &current_input_anchors,
-            Some(&turn_id),
-        );
+        let interrupted = match &logical {
+            Some(t) if opts.kind == "user" => t.previous_interruption()?,
+            _ => None,
+        };
+        let explicit_retry_turn = interrupted
+            .as_ref()
+            .and_then(|m| m["turnId"].as_str())
+            .or(explicit_retry_turn);
+        let retry_continuity = if let Some(row) = &interrupted {
+            read_retry_continuity_in(
+                None,
+                None,
+                std::slice::from_ref(row),
+                &current_input_anchors,
+                Some(&turn_id),
+            )
+        } else {
+            read_retry_continuity_in(
+                Some(&self.data_home),
+                Some(opts.workspace_id),
+                &selected.retry_rows,
+                &current_input_anchors,
+                Some(&turn_id),
+            )
+        };
 
         let has_yielded_slice = yielded.is_some();
         let yield_count = yielded.map_or(0, |(_, count)| count);
@@ -3810,7 +3828,9 @@ impl ProjectAgentRunner {
         {
             t.background_checkpoint(previous)?
         } else {
-            None
+            interrupted
+                .as_ref()
+                .and_then(|m| serde_json::from_value(m["providerCheckpoint"].clone()).ok())
         };
         let resumed = (|| {
             let previous = if let Some((previous, _)) = yielded {
@@ -6500,8 +6520,14 @@ impl ProjectAgentRunner {
                 })
             });
         let recorded = if let Some(t) = &logical {
-            if opts.kind == "wake" && t.model_rejected.load(Ordering::Acquire) {
-                agent_turn_msg["meta"]["modelRejected"] = json!(true);
+            let interrupted = opts.kind == "user"
+                && matches!(&final_end,TurnEndKind::Failed{code} if code=="model_stream_incomplete");
+            if interrupted || (opts.kind == "wake" && t.model_rejected.load(Ordering::Acquire)) {
+                agent_turn_msg["meta"][if interrupted {
+                    "streamInterrupted"
+                } else {
+                    "modelRejected"
+                }] = json!(true);
                 if let Some(checkpoint) = provider_checkpoint.as_ref()
                     && checkpoint.canonical_messages().is_some()
                     && serde_json::to_vec(checkpoint)

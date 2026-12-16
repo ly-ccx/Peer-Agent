@@ -1915,13 +1915,14 @@ async fn logical_input_retry_rechecks_the_original_account_before_provider_io() 
         )
         .unwrap();
         let child = k
-            .retry_attempt(
+            .retry_checked(
                 Operation {
                     fence: f,
                     key: "retry",
                 },
                 &bound.attempt_id,
                 2,
+                |_| true,
             )
             .unwrap();
         if revoke {

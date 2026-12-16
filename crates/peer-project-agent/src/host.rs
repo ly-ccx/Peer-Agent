@@ -2880,13 +2880,14 @@ impl NativeProjectHost {
         };
         let fence = fg.fence(self, workspace_id)?;
         fg.kernel
-            .retry_attempt(
+            .retry_checked(
                 peer_store::matter::v10::Operation {
                     key: &format!("retry:{attempt}:{v}"),
                     fence,
                 },
                 &attempt,
                 v,
+                |a| self.revalidate_input(workspace_id, a).is_ok(),
             )
             .map_err(foreground::error)?;
         Ok(true)
