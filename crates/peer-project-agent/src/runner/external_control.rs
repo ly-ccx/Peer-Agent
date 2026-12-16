@@ -1777,7 +1777,7 @@ mod tests {
                     "title": "External",
                     "goal": "Collect the diff.",
                     "doneMeans": ["The diff is real."],
-                    "specBody": "Specification.\n",
+                    "deliveryContract":"research_report","specBody": "Specification.\n",
                 }),
             )
             .unwrap();
@@ -1870,7 +1870,7 @@ mod tests {
                     "title": "External auto",
                     "goal": "Synthesize the report.",
                     "doneMeans": ["The report is stored."],
-                    "specBody": "Specification.\n",
+                    "deliveryContract":"research_report","specBody": "Specification.\n",
                 }),
             )
             .unwrap();
@@ -2469,7 +2469,7 @@ mod tests {
                 host.supervisor(),
                 &turn,
                 &json!({"operationId":operation,"title":"Dispatch admission","goal":"Test admission.",
-                    "doneMeans":["Run is observable."],"specBody":"Admission test.",
+                    "doneMeans":["Run is observable."],"specBody":"Admission test.","deliveryContract":"research_report",
                     "isolation":isolation,"targetRepo":target}),
             )
         };
@@ -2736,7 +2736,7 @@ mod tests {
                 let dispatch = |operation_id, isolation, target_repo| {
                     let mut args = json!({"operation_id":operation_id,"title":"MCP admission",
                     "goal":"Check Git admission.","done_means":["Run is observable."],
-                    "spec_body":"MCP admission test.","isolation":isolation});
+                    "spec_body":"MCP admission test.","delivery_contract":"research_report","isolation":isolation});
                     if let Some(target) = target_repo {
                         args["target_repo"] = json!(target);
                     }
@@ -2857,7 +2857,7 @@ mod tests {
                     "title": "Workspace B secret matter",
                     "goal": "Must not be visible from workspace A.",
                     "doneMeans": ["Stay isolated."],
-                    "specBody": "Foreign spec.\n",
+                    "deliveryContract":"research_report","specBody": "Foreign spec.\n",
                 }),
             )
             .unwrap();
@@ -2881,7 +2881,7 @@ mod tests {
                     "title": "Ready to settle",
                     "goal": "Submit a report and settle done.",
                     "doneMeans": ["Report submitted."],
-                    "specBody": "Ready spec.\n",
+                    "deliveryContract":"research_report","specBody": "Ready spec.\n",
                 }),
             )
             .unwrap();
@@ -2909,7 +2909,7 @@ mod tests {
             .matter_dispatch(
                 &ws_a.workspace_id,
                 &json!({"operationId":"op-paged-a","title":"Paged delivery","goal":"Read both artifacts.",
-                    "doneMeans":["Read all pages."],"specBody":long_spec}),
+                    "doneMeans":["Read all pages."],"deliveryContract":"research_report","specBody":long_spec}),
             )
             .unwrap();
         let long_id = long["matterId"].as_str().unwrap();
@@ -2940,7 +2940,7 @@ mod tests {
         let closed = service.matter_dispatch(
             &ws_a.workspace_id,
             &json!({"operationId":"op-closed-a","title":"Closed","goal":"Check list timestamps.",
-                "doneMeans":["Closed."],"specBody":"Closed spec.\n"}),
+                "doneMeans":["Closed."],"deliveryContract":"research_report","specBody":"Closed spec.\n"}),
         ).unwrap();
         let closed_id = closed["matterId"].as_str().unwrap();
         service.matter_resolve(
@@ -4353,7 +4353,7 @@ mod tests {
                         "title": "External dispatch",
                         "goal": "Verify promotion after handoff and post",
                         "done_means": ["Verified"],
-                        "spec_body": "Spec body\n",
+                        "spec_body": "Spec body\n","delivery_contract":"research_report",
                         "isolation": "none",
                     }),
                 )

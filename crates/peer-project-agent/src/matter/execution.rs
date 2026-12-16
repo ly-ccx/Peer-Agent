@@ -374,6 +374,12 @@ impl ExecutionMode {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Dispatch {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::contract::required_delivery"
+    )]
+    delivery_contract: Option<peer_protocol::projection::DeliveryContract>,
     execution_mode: ExecutionMode,
     instruction: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -475,6 +481,11 @@ impl MatterService {
             artifact.sha256
         );
         let request = Dispatch {
+            delivery_contract: args
+                .get("deliveryContract")
+                .cloned()
+                .map(parse)
+                .transpose()?,
             execution_mode: ExecutionMode::Write,
             instruction,
             resource_tags: vec![],
@@ -558,6 +569,19 @@ impl MatterService {
         {
             return Err(invalid());
         }
+        if let (Some(session), Some(delivery)) = (&request.session_id, request.delivery_contract) {
+            let value = self
+                .store
+                .read(op.scope, |r| {
+                    r.ok_or(MatterStoreError::NotFound)?
+                        .execution_contract(session)
+                })?
+                .ok_or(MatterError::Rejected("contract_missing"))?;
+            let frozen: super::contract::ExecutionContract = parse(value)?;
+            if delivery != frozen.delivery() {
+                return Err(MatterError::Rejected("delivery_contract_frozen"));
+            }
+        }
         if request.session_id.is_some() && request.runtime_spec.is_some() {
             return Err(MatterError::Rejected("USE_RUNTIME_HANDOFF"));
         }
@@ -601,13 +625,6 @@ impl MatterService {
         let current = self.read(op.scope, |read| {
             Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
         })?;
-        let spec_path = match registered_spec {
-            Some(path) => path,
-            None => {
-                spec_files::publish_spec(&self.home, op.scope, &current, &request.instruction)?
-                    .relative_path
-            }
-        };
         // Preserve the admitted root in the reservation so foreground and
         // restart reconciliation freeze exactly the same successor ceiling.
         let contract = if request.session_id.is_none() {
@@ -617,6 +634,31 @@ impl MatterService {
                 request.isolation.as_deref().unwrap_or("auto"),
                 op.id,
             )?;
+            if request.delivery_contract.is_some() {
+                root.delivery_contract = request.delivery_contract;
+            }
+            root.validate_delivery(request.isolation.as_deref() != Some("none"))?;
+            if !root.read_only
+                && root.delivery() != super::contract::DeliveryContract::ResearchReport
+            {
+                match supervisor.admit_matter_dispatch(
+                    (op.scope, &state.workspace_path),
+                    request.isolation.as_deref().unwrap_or("auto"),
+                    false,
+                    (request.target_repo.as_deref(), request.base_ref.as_deref()),
+                    request.runtime_spec.as_ref(),
+                ) {
+                    Ok(Some(_)) => {}
+                    // Existing multi-repository selection creates a blocked reservation, never a running worker.
+                    Err(error) if error.code == "TARGET_REPO_REQUIRED" => {}
+                    Err(error) => return Err(MatterError::RuntimeRejected(error)),
+                    Ok(None) => {
+                        return Err(MatterError::Rejected(
+                            "delivery_requires_authorized_worktree",
+                        ));
+                    }
+                }
+            }
             root.capability_ceiling
                 .extend(request.required_capabilities.iter().cloned());
             Some(
@@ -626,6 +668,23 @@ impl MatterService {
             )
         } else {
             None
+        };
+        let instruction = if let Some(root) = &contract {
+            format!(
+                "deliveryContract={}\n{}\n{}",
+                json!(root.delivery()),
+                super::contract::REPORT_FORMAT,
+                request.instruction
+            )
+        } else {
+            request.instruction.clone()
+        };
+        let spec_path = match registered_spec {
+            Some(path) => path,
+            None => {
+                spec_files::publish_spec(&self.home, op.scope, &current, &instruction)?
+                    .relative_path
+            }
         };
         let mut criteria = Vec::new();
         let mut retry_blocked = false;
@@ -754,7 +813,7 @@ impl MatterService {
                         .collect(),
                     brief: worker_brief(
                         &doc,
-                        &request.instruction,
+                        &instruction,
                         Some(&spec_path),
                         spec_files::absolute_artifact(&self.home, id, &spec_path).as_deref(),
                     ),
@@ -868,9 +927,11 @@ impl MatterService {
                 let binding = &plan["deliveryBinding"];
                 frozen.target_repo = binding["repoKey"].as_str().map(str::to_owned);
                 frozen.base_ref = binding["baselineCommit"].as_str().map(str::to_owned);
-                if binding["executionIsolation"] == "worktree" {
-                    frozen.isolation = Isolation::Worktree;
-                }
+                frozen.isolation = if binding["worktreePath"].is_string() {
+                    Isolation::Worktree
+                } else {
+                    Isolation::None
+                };
                 tx.freeze_contract(session, &json!(frozen))?;
             }
             tx.link_run(id, session, epoch, run)?;
@@ -1538,6 +1599,7 @@ mod tests {
             memory_refs: &[],
         };
         let request = || Dispatch {
+            delivery_contract: Some(peer_protocol::projection::DeliveryContract::ResearchReport),
             execution_mode: ExecutionMode::Write,
             instruction: "Run the checks".into(),
             resource_tags: Vec::new(),
@@ -1904,6 +1966,7 @@ mod tests {
         }}));
         assert!(claimed["isolation"].is_null());
         let request = |mode, commit| Dispatch {
+            delivery_contract: None,
             execution_mode: mode,
             instruction: "Check changes".into(),
             resource_tags: Vec::new(),

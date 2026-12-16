@@ -139,7 +139,8 @@ async fn failure_modes_redact_secret_and_do_not_poison_later_requests() {
         ("version", CredentialError::ResponseInvalid),
         ("invalid", CredentialError::ResponseInvalid),
         ("error", CredentialError::SecureStorageUnavailable),
-        ("status", CredentialError::HelperRejected),
+        ("status", CredentialError::Nonzero),
+        ("denied", CredentialError::Denied),
         ("nodes", CredentialError::ResponseInvalid),
     ] {
         fs::write(root.path().join("mode"), mode).unwrap();
@@ -149,6 +150,7 @@ async fn failure_modes_redact_secret_and_do_not_poison_later_requests() {
             .err()
             .expect("must fail");
         assert_eq!(error, expected, "mode {mode}");
+        assert!(!format!("{error:?} {error}").contains("CANARY"));
         assert!(!format!("{error:?} {error}").contains("synthetic-secret"));
         assert_reaped(&pids(root.path())).await;
         fs::write(root.path().join("mode"), "good").unwrap();

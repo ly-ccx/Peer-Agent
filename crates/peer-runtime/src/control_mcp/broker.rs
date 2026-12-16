@@ -100,6 +100,7 @@ pub(crate) fn control_model_call(
             instruction,
             parallel_split,
             subgoal_id,
+            delivery_contract,
             workspace_mode,
             isolation,
             target_repo,
@@ -125,6 +126,9 @@ pub(crate) fn control_model_call(
             }
             if let Some(subgoal) = subgoal_id {
                 arguments["subgoalId"] = json!(subgoal);
+            }
+            if let Some(value) = delivery_contract {
+                arguments["deliveryContract"] = json!(value);
             }
             if let Some(workspace_mode) = workspace_mode {
                 arguments["workspaceMode"] = json!(workspace_mode);
@@ -248,6 +252,8 @@ pub(crate) fn control_model_call(
             matter_id,
             operation_id,
             brief,
+            delivery_contract,
+            upgrade_to_write,
             target_runtime,
         } => {
             let mut arguments = json!({
@@ -255,6 +261,12 @@ pub(crate) fn control_model_call(
                 "operationId": operation_id,
                 "brief": brief,
             });
+            if let Some(value) = delivery_contract {
+                arguments["deliveryContract"] = json!(value);
+            }
+            if let Some(value) = upgrade_to_write {
+                arguments["upgradeToWrite"] = value.clone();
+            }
             if let Some(target_runtime) = target_runtime {
                 arguments["targetRuntime"] = json!(target_runtime);
             }

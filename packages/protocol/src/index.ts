@@ -1281,3 +1281,4 @@ export * from "./decision-gate.ts";
 export * from "./event-wait.ts";
 export * from './runtime-manifest.ts';
 export * from './quiet-feed.js';
+export * from './projection.ts';

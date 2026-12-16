@@ -1702,7 +1702,7 @@ mod tests {
                     "title": "Audit README",
                     "goal": "Read README.md and verify its heading",
                     "doneMeans": ["README.md heading verified"],
-                    "specBody": "Read README.md and report the heading.",
+                    "deliveryContract":"research_report","specBody": "Read README.md and report the heading.",
                     "workspaceMode": "worktree",
                     "isolation": "none",
                 }),
@@ -1714,7 +1714,12 @@ mod tests {
         host.supervisor().promote_queued(&scope, true).unwrap();
         let worker_server = start_mock_server(vec![
             Box::new(|_| sse_tool_call("call-read-1", "read_file", &json!({"path": "README.md"}))),
-            Box::new(|_| sse_text("Verified README.md contains `# Peer Agent`.")),
+            Box::new(|_| {
+                sse_text(
+                    r##"Verified README.md contains `# Peer Agent`.
+{"scope":"README","method":"read_file","evidence":"README.md:1","counterexamples":"none","uncovered":"none"}"##,
+                )
+            }),
         ]);
         host.run_promoted_session(
             &scope,
@@ -1840,7 +1845,7 @@ mod tests {
                     "title": "Silent README check",
                     "goal": "Read README.md and stay quiet on delivery",
                     "doneMeans": ["README.md checked"],
-                    "specBody": "Read README.md.",
+                    "deliveryContract":"research_report","specBody": "Read README.md.",
                     "workspaceMode": "worktree",
                     "isolation": "none",
                 }),
@@ -1851,7 +1856,12 @@ mod tests {
         host.supervisor().promote_queued(&scope, true).unwrap();
         let worker_quiet = start_mock_server(vec![
             Box::new(|_| sse_tool_call("call-read-2", "read_file", &json!({"path": "README.md"}))),
-            Box::new(|_| sse_text("README.md checked cleanly.")),
+            Box::new(|_| {
+                sse_text(
+                    r##"README.md checked cleanly.
+{"scope":"README","method":"read_file","evidence":"README.md:1","counterexamples":"none","uncovered":"none"}"##,
+                )
+            }),
         ]);
         host.run_promoted_session(
             &scope,

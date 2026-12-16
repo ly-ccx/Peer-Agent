@@ -602,7 +602,7 @@ mod tests {
                         "title": title,
                         "goal": "Verify compact external summary injection.",
                         "doneMeans": ["Summary stays within budget."],
-                        "specBody": "Specification.\n",
+                        "deliveryContract":"research_report","specBody": "Specification.\n",
                     }),
                 )
                 .unwrap();
@@ -664,7 +664,7 @@ mod tests {
                     "title": "Card layout verification",
                     "goal": "Check launch capabilities.",
                     "doneMeans": ["Capabilities match role."],
-                    "specBody": "Spec.\n",
+                    "deliveryContract":"research_report","specBody": "Spec.\n",
                 }),
             )
             .unwrap();

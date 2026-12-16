@@ -111,11 +111,13 @@ for line in sys.stdin:
             pathlib.Path("handoff-canary.txt").write_text("Item 381 verified authoritative specification\n")
             subprocess.run(["git", "diff", "--check"], check=True, stdout=subprocess.DEVNULL)
             report = f"Verified the Matter handoff and edited the managed checkout on {branch}."
-            if "commit before submission" in prompt:
-                subprocess.run(["git", "add", "handoff-canary.txt"], check=True)
-                subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.test",
-                                "-c", "commit.gpgsign=false", "commit", "-m", "Unmerged canary"],
-                               check=True, stdout=subprocess.DEVNULL)
+            paths = ["handoff-canary.txt"] + (["reply-received.txt"] if resumed else [])
+            subprocess.run(["git", "add", *paths], check=True)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.test",
+                            "-c", "commit.gpgsign=false", "commit", "-m", "Unmerged canary"],
+                           check=True, stdout=subprocess.DEVNULL)
+            report += "\n" + json.dumps({"commit": subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], text=True).strip(), "tests": "git diff --check"})
             if "explicit scenario" in prompt:
                 invalid = tool("matter_submit", operation_id="fixture-invalid-submit",
                                short_summary="Invalid fixture", report_body="invalid\u0007body")

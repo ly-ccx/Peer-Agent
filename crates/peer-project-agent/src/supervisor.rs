@@ -1175,6 +1175,7 @@ fn authorizes_objective_auto_accept(raw: &str) -> bool {
 }
 
 struct WorkerFailure<'a> {
+    preparation: Option<peer_protocol::projection::FailureFacts>,
     code: &'a str,
     detail: &'a str,
     diagnostic: Option<&'a peer_protocol::project_matter::MatterRunFailure>,
@@ -3250,8 +3251,30 @@ impl SessionSupervisor {
             workspace_id,
             session_id,
             WorkerFailure {
+                preparation: None,
                 code,
                 detail,
+                diagnostic: None,
+            },
+            holds_lease,
+            None,
+        )
+    }
+
+    pub fn fail_worker_preparation(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        facts: peer_protocol::projection::FailureFacts,
+        holds_lease: bool,
+    ) -> Result<bool, ProjectError> {
+        self.fail_session_with_receipt(
+            workspace_id,
+            session_id,
+            WorkerFailure {
+                preparation: Some(facts),
+                code: "WORKER_MODEL_UNAVAILABLE",
+                detail: "Worker model unavailable",
                 diagnostic: None,
             },
             holds_lease,
@@ -3276,6 +3299,7 @@ impl SessionSupervisor {
             workspace_id,
             session_id,
             WorkerFailure {
+                preparation: None,
                 code: denied.code,
                 detail: if message.is_empty() {
                     denied.code
@@ -3300,6 +3324,7 @@ impl SessionSupervisor {
             workspace_id,
             session_id,
             WorkerFailure {
+                preparation: None,
                 code: failure.code,
                 detail: &failure.detail,
                 diagnostic: failure.matter_failure.as_deref(),
@@ -3330,6 +3355,7 @@ impl SessionSupervisor {
         self.fail_plan(
             &mut plan,
             WorkerFailure {
+                preparation: None,
                 code: failure.code,
                 detail: &failure.detail,
                 diagnostic: failure.matter_failure.as_deref(),
@@ -3386,6 +3412,15 @@ impl SessionSupervisor {
             "message": failure.detail,
             "at": at,
         });
+        use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage};
+        let preparation = failure.preparation.or_else(|| {
+            denied.map(|_| FailureFacts::new(FailureStage::Admission, CauseCode::AdmissionDenied))
+        });
+        if let Some(facts) = preparation
+            && let Some(diagnostic) = verification::attempt_failure(plan, facts)
+        {
+            plan["failure"]["failureV1"] = json!(diagnostic);
+        }
         if let Some(diagnostic) = failure.diagnostic {
             plan["failure"]["diagnostic"] = json!(diagnostic);
         } else if denied.is_some()
@@ -3451,6 +3486,7 @@ impl SessionSupervisor {
             self.fail_plan(
                 &mut plan,
                 WorkerFailure {
+                    preparation: None,
                     code: error.0,
                     detail: error
                         .failure_message()
@@ -3709,14 +3745,6 @@ impl SessionSupervisor {
         let (mut outcome, worker_conv_id) = if external_worker::external(&plan)
             && !is_legacy_coordinated
         {
-            if verifier_model.is_none()
-                && !matches!(
-                    self.configured_verifier_route(&plan)?,
-                    Some(peer_runtime::model_catalog::RoutedRoleTarget::External { .. })
-                )
-            {
-                return Err(ProjectError::code("VERIFIER_MODEL_UNAVAILABLE"));
-            }
             let outcome = Box::pin(self.run_external_worker(
                 &plan,
                 workspace_id,
@@ -4745,7 +4773,7 @@ impl SessionSupervisor {
                         &mut ev_refs,
                         &run_id,
                         None,
-                        verifier_model.or(worker_model),
+                        verifier_model,
                         verification.token(),
                     )
                     .await;
@@ -5932,6 +5960,7 @@ impl SessionSupervisor {
                 self.fail_plan(
                     &mut plan,
                     WorkerFailure {
+                        preparation: None,
                         code: error.code,
                         detail: &error.detail,
                         diagnostic: error.matter_failure.as_deref(),

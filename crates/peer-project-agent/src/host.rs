@@ -1971,13 +1971,14 @@ impl NativeProjectHost {
         workspace_id: &str,
         code: &'static str,
     ) -> Result<bool, ProjectError> {
-        self.record_host_input_failure_with_runtime(workspace_id, code, None)
+        self.record_host_input_failure_with_runtime(workspace_id, code, None, None)
     }
     pub fn record_host_input_failure_with_runtime(
         &self,
         workspace_id: &str,
         code: &'static str,
         denial: Option<&peer_runtime::harness::RuntimeDenied>,
+        facts: Option<peer_protocol::projection::FailureFacts>,
     ) -> Result<bool, ProjectError> {
         if !self.holds_lease(workspace_id) || !self.inputs.has_pending(workspace_id) {
             return Ok(false);
@@ -2033,6 +2034,19 @@ impl NativeProjectHost {
         };
         let at = now_iso();
         let mut meta = json!({"errorCode": code});
+        if let Some(facts) = facts {
+            use peer_protocol::projection::FailureSubjectV1;
+            if let Ok(failure) = facts.bind(
+                FailureSubjectV1::Attempt {
+                    attempt_id: turn_id.clone(),
+                },
+                None,
+                true,
+                true,
+            ) {
+                meta["failure"] = json!(failure);
+            }
+        }
         if let Some(denial) = denial {
             meta["runtimeAdmission"] = json!(denial);
         }

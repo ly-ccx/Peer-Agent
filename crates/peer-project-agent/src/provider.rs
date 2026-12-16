@@ -173,8 +173,8 @@ impl ProjectCapabilityProvider {
         self
     }
 
-    pub(crate) fn with_verifier_model(mut self, model: NativeModel) -> Self {
-        self.verifier_model = Some(model);
+    pub(crate) fn with_verifier_model(mut self, model: Option<NativeModel>) -> Self {
+        self.verifier_model = model;
         self
     }
 

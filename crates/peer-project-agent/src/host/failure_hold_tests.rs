@@ -507,7 +507,7 @@ async fn tick_foreground_promotes_queued_matter_run_even_when_user_turn_halts_fo
                 "title": "Background work",
                 "goal": "Ensure promotion survives halted user turn",
                 "doneMeans": "Promoted",
-                "specBody": "Spec\n",
+                "deliveryContract":"research_report","specBody": "Spec\n",
                 "isolation": "none",
             }),
         )

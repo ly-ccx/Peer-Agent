@@ -321,7 +321,7 @@ impl ControlTool {
                 "Read Matter lifecycle, waiting owner, events and latest Run state. Request bounded report or spec text with include_report or include_spec."
             }
             Self::MatterDispatch => {
-                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports selecting Peer, Codex, Claude Code, or ACP engine via runtime_spec)."
+                "Create a Matter, publish spec.md, and dispatch one background Worker Run (supports selecting Peer, Codex, Claude Code, or ACP engine via runtime_spec). Choose delivery_contract once. Use conditional_fix only for reproduce-and-fix-if-needed work."
             }
             Self::MatterPost => {
                 "Post a message on a Matter: lead replies, revision requests, needs_you, or progress; workers post progress or questions."
@@ -334,7 +334,7 @@ impl ControlTool {
                 "Accept and settle a Matter (outcome='done', requires report evidence) or cancel it (outcome='cancelled')."
             }
             Self::MatterHandoffRun => {
-                "Stop the active Run on a Matter and hand off to a new Run on the target engine/model."
+                "Stop the active Run on a Matter and hand off to a new Run on the target engine/model. Inherit the frozen delivery_contract. A write upgrade requires host authorization."
             }
         }
     }
@@ -487,7 +487,8 @@ impl ControlTool {
                     "instruction":{"type":"string","maxLength":8192},
                     "parallel_split":{"type":"boolean"},
                     "subgoal_id":{"type":"string","maxLength":160},
-                    "workspace_mode":{"type":"string","enum":["worktree","read_only"]},
+                    "delivery_contract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},
+                "workspace_mode":{"type":"string","enum":["worktree","read_only"]},
                     "isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."},
                     "target_repo":{"type":"string","maxLength":512,"description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},
                     "base_ref":{"type":"string","maxLength":256},
@@ -579,6 +580,8 @@ impl ControlTool {
                     "matter_id":{"type":"string","maxLength":128,"description":"Matter UUID or number (e.g. '4' or '#4')."},
                     "operation_id":{"type":"string","maxLength":160},
                     "brief":{"type":"string","maxLength":16384},
+                    "delivery_contract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},
+                    "upgrade_to_write":{"type":"object","additionalProperties":false,"properties":{"target_repo":{"type":"string","maxLength":512},"base_ref":{"type":"string","maxLength":256}}},
                     "target_runtime":runtime_spec_schema()
                 }),
                 json!(["matter_id", "operation_id", "brief"]),
@@ -676,6 +679,7 @@ pub enum ControlCall {
         instruction: Option<String>,
         parallel_split: Option<bool>,
         subgoal_id: Option<String>,
+        delivery_contract: Option<peer_protocol::projection::DeliveryContract>,
         workspace_mode: Option<String>,
         isolation: Option<String>,
         target_repo: Option<String>,
@@ -726,6 +730,8 @@ pub enum ControlCall {
         matter_id: String,
         operation_id: String,
         brief: String,
+        delivery_contract: Option<peer_protocol::projection::DeliveryContract>,
+        upgrade_to_write: Option<Value>,
         target_runtime: Option<WorkerRuntimeSpec>,
     },
 }
@@ -1331,6 +1337,7 @@ pub(super) fn call(
                     "instruction",
                     "parallel_split",
                     "subgoal_id",
+                    "delivery_contract",
                     "workspace_mode",
                     "isolation",
                     "target_repo",
@@ -1392,6 +1399,12 @@ pub(super) fn call(
                     .map(|v| v.as_bool().ok_or(ControlError::InvalidArguments))
                     .transpose()?,
                 subgoal_id: optional_text(&input, "subgoal_id", 160)?,
+                delivery_contract: input
+                    .get("delivery_contract")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| ControlError::InvalidArguments)?,
                 workspace_mode,
                 isolation,
                 target_repo,
@@ -1675,18 +1688,54 @@ pub(super) fn call(
             }
             check_allowed_keys(
                 &input,
-                &["matter_id", "operation_id", "brief", "target_runtime"],
+                &[
+                    "matter_id",
+                    "operation_id",
+                    "brief",
+                    "delivery_contract",
+                    "upgrade_to_write",
+                    "target_runtime",
+                ],
             )?;
             let matter_id = direct_matter_id(scope, &input)?;
             let operation_id = optional_text(&input, "operation_id", 160)?
                 .ok_or(ControlError::InvalidArguments)?;
             let brief =
                 optional_text(&input, "brief", 16384)?.ok_or(ControlError::InvalidArguments)?;
+            let upgrade_to_write = input
+                .get("upgrade_to_write")
+                .map(|v| {
+                    if !v.is_object() {
+                        return Err(ControlError::InvalidArguments);
+                    }
+                    check_allowed_keys(v, &["target_repo", "base_ref"])?;
+                    let mut request = json!({});
+                    for (name, key, limit) in [
+                        ("target_repo", "targetRepo", 512),
+                        ("base_ref", "baseRef", 256),
+                    ] {
+                        if v.get(name).is_some() {
+                            request[key] = json!(
+                                optional_text(v, name, limit)?
+                                    .ok_or(ControlError::InvalidArguments)?
+                            );
+                        }
+                    }
+                    Ok(request)
+                })
+                .transpose()?;
             let target_runtime = decode_runtime_spec(&input, "target_runtime")?;
             ControlCall::MatterHandoffRun {
                 matter_id,
                 operation_id,
                 brief,
+                delivery_contract: input
+                    .get("delivery_contract")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| ControlError::InvalidArguments)?,
+                upgrade_to_write,
                 target_runtime,
             }
         }
@@ -2187,6 +2236,44 @@ mod host_binding {
         }
     }
 
+    #[test]
+    fn delivery_contract_is_lead_only_and_strict() {
+        let mut direct = scope();
+        direct.role = crate::harness::HarnessRole::Direct;
+        direct.matter_id = None;
+        for (tool, mut args) in [
+            (
+                ControlTool::MatterDispatch,
+                json!({"title":"Check","goal":"Inspect","done_means":"Checked","spec_body":"Spec","operation_id":"op"}),
+            ),
+            (
+                ControlTool::MatterHandoffRun,
+                json!({"matter_id":"4","brief":"Continue","operation_id":"op","upgrade_to_write":{"target_repo":"."}}),
+            ),
+        ] {
+            for value in ["research_report", "conditional_fix", "code_patch"] {
+                args["delivery_contract"] = json!(value);
+                assert!(call(tool, &direct, args.clone()).is_ok());
+                assert!(matches!(
+                    call(tool, &scope(), args.clone()),
+                    Err(ControlError::ToolNotAllowed)
+                ));
+            }
+            for invalid in [json!("report"), json!(null), json!(true)] {
+                args["delivery_contract"] = invalid;
+                assert!(matches!(
+                    call(tool, &direct, args.clone()),
+                    Err(ControlError::InvalidArguments)
+                ));
+            }
+            args["delivery_contract"] = json!("code_patch");
+            args["extra"] = json!(true);
+            assert!(matches!(
+                call(tool, &direct, args),
+                Err(ControlError::InvalidArguments)
+            ));
+        }
+    }
     #[test]
     fn direct_and_worker_roles_enforce_matter_call_boundaries() {
         let worker = scope();

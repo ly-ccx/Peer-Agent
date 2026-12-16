@@ -14,11 +14,7 @@ pub(crate) mod presence;
 mod routines;
 use foreground_slice::{FOREGROUND_SLICE, ForegroundSlice, ParkedTurns};
 
-use crate::{
-    RpcPeer,
-    classic::{self, ModelLoader},
-    server::LocalBackgroundSpawner,
-};
+use crate::{RpcPeer, classic::ModelLoader, server::LocalBackgroundSpawner};
 use peer_project_agent::{
     BotProfile, InteractiveContentBridge, InteractiveValidationError, LeaseStatus,
     NativeProjectHost, PendingProbe, ProjectAgentActivity, ProjectError,
@@ -33,7 +29,7 @@ use peer_runtime::{
     diagnostics::stderr_line,
     model::NativeModel,
     model_catalog::{has_role_model_config, resolve_desktop_model, resolve_role_model},
-    model_config::load_model,
+    model_config::load_model_diagnosed,
     session_host::{LocalPermissionDecision, PermissionInput},
 };
 use peer_store::{
@@ -67,9 +63,10 @@ struct RpcInteractiveContentBridge {
     catalog_prompt: Arc<RwLock<Option<String>>>,
 }
 
+use peer_protocol::projection::{CauseCode as Cause, FailureFacts, FailureStage as Stage};
 #[derive(Debug)]
 enum RoleLoadFailure {
-    Model(String),
+    Model(FailureFacts),
     Runtime(peer_runtime::harness::RuntimeDenied),
 }
 impl RoleLoadFailure {
@@ -79,10 +76,18 @@ impl RoleLoadFailure {
             Self::Model(_) => "MODEL_UNAVAILABLE",
         }
     }
-}
-impl From<String> for RoleLoadFailure {
-    fn from(detail: String) -> Self {
-        Self::Model(detail)
+    fn at(stage: Stage, cause: Cause) -> Self {
+        Self::Model(FailureFacts::new(stage, cause))
+    }
+    fn selection(error: peer_runtime::model_catalog::ExecSelectionError) -> Self {
+        match error.kind {
+            peer_runtime::model_catalog::ExecSelectionErrorKind::ConfigurationUnavailable => {
+                Self::at(Stage::Config, Cause::ConfigReadFailed)
+            }
+            peer_runtime::model_catalog::ExecSelectionErrorKind::InvalidSelection => {
+                Self::at(Stage::Selection, Cause::BindingInvalid)
+            }
+        }
     }
 }
 impl RpcInteractiveContentBridge {
@@ -1630,6 +1635,7 @@ impl ProjectHostRuntime {
             presence: &self.presence,
         };
         self.presence.invalidate([workspace_id.to_owned()]);
+        let preparation_start = std::time::Instant::now();
         let model_result = tokio::select! {
             biased;
             _ = turn_cancel.cancelled() => return !loop_cancel.is_cancelled(),
@@ -1645,19 +1651,28 @@ impl ProjectHostRuntime {
             }
             result => {
                 turn_cancel.cancel();
+                let (code, denied, mut facts) = match &result {
+                    Err(_) => (
+                        "MODEL_PREPARATION_TIMEOUT",
+                        None,
+                        FailureFacts {
+                            duration_ms: MODEL_PREPARATION_TIMEOUT.as_millis() as u64,
+                            ..FailureFacts::new(Stage::ModelLoad, Cause::PreparationTimeout)
+                        },
+                    ),
+                    Ok(Err(RoleLoadFailure::Runtime(d))) => (
+                        d.code,
+                        Some(d),
+                        FailureFacts::new(Stage::Admission, Cause::AdmissionDenied),
+                    ),
+                    Ok(Err(RoleLoadFailure::Model(f))) => ("MODEL_UNAVAILABLE", None, *f),
+                    Ok(Ok(_)) => unreachable!(),
+                };
+                facts.duration_ms = preparation_start.elapsed().as_millis() as u64;
                 if prepared
                     .as_ref()
                     .is_some_and(|delivery| delivery.has_pending_execution())
                 {
-                    let denied = match &result {
-                        Ok(Err(RoleLoadFailure::Runtime(denied))) => Some(denied),
-                        _ => None,
-                    };
-                    let code = if result.is_err() {
-                        "MODEL_PREPARATION_TIMEOUT"
-                    } else {
-                        denied.map_or("MODEL_UNAVAILABLE", |d| d.code)
-                    };
                     stderr_line(format_args!(
                         "project-host tick failed for {workspace_id}: {code}"
                     ));
@@ -1665,7 +1680,12 @@ impl ProjectHostRuntime {
                     self.pause_after_failure(workspace_id);
                     if self
                         .host
-                        .record_host_input_failure_with_runtime(workspace_id, code, denied)
+                        .record_host_input_failure_with_runtime(
+                            workspace_id,
+                            code,
+                            denied,
+                            Some(facts),
+                        )
                         .unwrap_or(false)
                     {
                         self.emit_conversation_changed(workspace_id, conv_id.as_deref());
@@ -1677,11 +1697,6 @@ impl ProjectHostRuntime {
                     .as_ref()
                     .is_some_and(|delivery| delivery.has_fresh_input())
                 {
-                    let code = match &result {
-                        Err(_) => "MODEL_PREPARATION_TIMEOUT",
-                        Ok(Err(RoleLoadFailure::Runtime(denied))) => denied.code,
-                        _ => "MODEL_UNAVAILABLE",
-                    };
                     if let Err(error) = self.host.defer_coordination_after_model_failure(
                         workspace_id,
                         conv_id.as_deref(),
@@ -1716,11 +1731,11 @@ impl ProjectHostRuntime {
                     let verifier = if has_role_model_config(
                         &self.data_home, "verifier", profile.as_ref().and_then(|p| p.model_policy.as_ref()),
                     ) {
-                        self.load_model_for_role(workspace_id, "verifier", &turn_cancel).await.ok().map(|(model, _)| model)
-                    } else { None };
+                        self.verifier_model(workspace_id,&turn_cancel).await
+                    } else { Some(bot_model.clone()) };
                     (worker, verifier)
                 }) => match result {
-                    Ok((worker, verifier)) => (worker, Some(verifier.unwrap_or_else(|| bot_model.clone()))),
+                    Ok(pair) => pair,
                     Err(_) => {
                         turn_cancel.cancel();
                         self.block_delivery(workspace_id, InputDeliveryStage::Model, "MODEL_PREPARATION_TIMEOUT");
@@ -2004,7 +2019,7 @@ impl ProjectHostRuntime {
         let selected = self
             .host
             .resolve_conversation_runtime_selection(workspace_id, matter_id)
-            .map_err(|err| RoleLoadFailure::Model(err.code.to_owned()))?;
+            .map_err(|_| RoleLoadFailure::at(Stage::Selection, Cause::BindingInvalid))?;
         if matches!(
             selected.binding.kind,
             RuntimeKind::Codex | RuntimeKind::ClaudeCode | RuntimeKind::Acp
@@ -2038,14 +2053,11 @@ impl ProjectHostRuntime {
             "verifier",
             profile.as_ref().and_then(|p| p.model_policy.as_ref()),
         ) {
-            self.load_model_for_role(workspace_id, "verifier", cancel)
-                .await
-                .ok()
-                .map(|(model, _)| model)
+            self.verifier_model(workspace_id, cancel).await
         } else {
-            None
+            Some(bot_model.clone())
         };
-        let verifier_model = Some(verifier.unwrap_or_else(|| bot_model.clone()));
+        let verifier_model = verifier;
         Ok((Some(bot_model), verifier_model, worker_sel))
     }
 
@@ -2262,17 +2274,15 @@ impl ProjectHostRuntime {
             profile.as_ref().and_then(|p| p.model_policy.as_ref()),
         );
         let model = if configured {
-            self.load_model_for_role(workspace_id, "verifier", &cancel)
-                .await
-                .ok()
+            self.verifier_model(workspace_id, &cancel).await
         } else {
             Some(
                 self.prepare_role_model(workspace_id, "project_agent", None, false, &cancel)
                     .await
-                    .map_err(|_| ProjectError::code("MODEL_UNAVAILABLE"))?,
+                    .map_err(|_| ProjectError::code("MODEL_UNAVAILABLE"))?
+                    .0,
             )
         };
-        let model = model.map(|(model, _)| model);
         let host = Arc::clone(&self.host);
         let ws = workspace_id.to_owned();
         let focus_owned = focus.map(str::to_owned);
@@ -2331,11 +2341,7 @@ impl ProjectHostRuntime {
         };
         match loaded {
             Ok(worker_model) => {
-                let verifier_model = self
-                    .load_model_for_role(workspace_id, "verifier", cancel)
-                    .await
-                    .ok()
-                    .map(|(m, _)| m);
+                let verifier_model = self.verifier_model(workspace_id, cancel).await;
                 let rebound = plan["delegationOrigin"]["runtimeOverride"].is_object()
                     || self
                         .host
@@ -2453,11 +2459,10 @@ impl ProjectHostRuntime {
                             &denied,
                             lease,
                         ),
-                        RoleLoadFailure::Model(detail) => supervisor.fail_session(
+                        RoleLoadFailure::Model(facts) => supervisor.fail_worker_preparation(
                             workspace_id,
                             session_id,
-                            "WORKER_MODEL_UNAVAILABLE",
-                            &detail,
+                            facts,
                             lease,
                         ),
                     };
@@ -2474,15 +2479,16 @@ impl ProjectHostRuntime {
         cancel: &CancellationToken,
     ) -> Result<Option<NativeModel>, RoleLoadFailure> {
         use peer_protocol::runtime_harness::RuntimeKind;
-        let profile = self
-            .host
-            .profiles()
-            .read_strict(workspace)
-            .map_err(|e| e.code.to_owned())?;
+        let profile = self.host.profiles().read_strict(workspace).map_err(|_| {
+            RoleLoadFailure::Model(FailureFacts::new(Stage::Profile, Cause::ProfileMissing))
+        })?;
+        if profile.is_none() {
+            return Err(RoleLoadFailure::at(Stage::Profile, Cause::ProfileMissing));
+        }
         let frozen = if let (Some(delivery), Some(cid)) = (prepared, conversation) {
             delivery
                 .frozen_input_runtime(self.host.conversations(), cid)
-                .map_err(|error| error.code.to_owned())?
+                .map_err(|_| RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid))?
         } else {
             None
         };
@@ -2494,29 +2500,14 @@ impl ProjectHostRuntime {
                 return Ok(None);
             }
             if frozen.run_runtime_kind != RuntimeKind::Peer {
-                return Err(RoleLoadFailure::Model("frozen_runtime_unavailable".into()));
+                return Err(RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid));
             }
             let id = frozen
                 .model_provider_id
                 .clone()
-                .ok_or_else(|| RoleLoadFailure::Model("frozen_model_unavailable".into()))?;
+                .ok_or_else(|| RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid))?;
             let selection = json!({"modelProviderId":id,"modelId":frozen.model,"reasoningEffort":frozen.effort});
-            let model = if let Some(loader) = &self.model_loader {
-                loader(
-                    self.data_home.clone(),
-                    Some(id.clone()),
-                    frozen.effort.clone(),
-                    false,
-                    cancel.clone(),
-                )
-                .await
-                .map_err(|e| e.message)?
-                .model
-            } else {
-                load_model(&self.data_home, &selection, cancel)
-                    .await
-                    .map_err(|e| e.code.to_owned())?
-            };
+            let model = self.load_frozen(&selection, cancel).await?;
             return Ok(Some(model));
         }
         if let (Some(delivery), Some(profile)) = (prepared, profile.as_ref())
@@ -2599,9 +2590,9 @@ impl ProjectHostRuntime {
         let admission = &origin["runtimeAdmission"];
         let identity: peer_protocol::runtime_harness::RuntimeFrozenIdentity =
             serde_json::from_value(admission["identity"].clone())
-                .map_err(|_| RoleLoadFailure::Model("invalid_runtime_identity".into()))?;
+                .map_err(|_| RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid))?;
         if identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
-            return Err(RoleLoadFailure::Model("frozen_runtime_unavailable".into()));
+            return Err(RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid));
         }
         let raw = &origin["modelSelection"]["worker"];
         let mut selection = saved
@@ -2615,18 +2606,22 @@ impl ProjectHostRuntime {
         ] {
             if let Some(value) = value {
                 if !selection[key].is_null() && selection[key] != value {
-                    return Err(RoleLoadFailure::Model(
-                        "frozen_model_identity_mismatch".into(),
-                    ));
+                    return Err(RoleLoadFailure::at(Stage::Frozen, Cause::ModelMismatch));
                 }
                 selection[key] = value.into();
             }
         }
         if !selection["modelProviderId"].is_string() || !selection["modelId"].is_string() {
-            return Err(RoleLoadFailure::Model("invalid_runtime_identity".into()));
+            return Err(RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid));
         }
         peer_runtime::model_config::complete_frozen_selection(&self.data_home, &mut selection)
-            .map_err(|e| RoleLoadFailure::Model(e.code.to_owned()))?;
+            .map_err(|e| {
+                if e.code.starts_with("model_config_") {
+                    RoleLoadFailure::at(Stage::Config, Cause::ConfigReadFailed)
+                } else {
+                    RoleLoadFailure::at(Stage::Frozen, Cause::ModelMismatch)
+                }
+            })?;
         Ok(selection)
     }
 
@@ -2648,7 +2643,7 @@ impl ProjectHostRuntime {
             .get("runtimeOverride")
             .map(|v| serde_json::from_value(v.clone()))
             .transpose()
-            .map_err(|_| RoleLoadFailure::Model("invalid_runtime_binding".into()))?;
+            .map_err(|_| RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid))?;
         let saved = frozen_worker_selection(origin);
         let recovered = (!legacy && has_identity)
             .then(|| self.recover_worker_selection(origin, saved))
@@ -2659,7 +2654,7 @@ impl ProjectHostRuntime {
                 .host
                 .profiles()
                 .read_strict(workspace_id)
-                .map_err(|e| e.code.to_owned())?;
+                .map_err(|_| RoleLoadFailure::at(Stage::Profile, Cause::ProfileMissing))?;
             let binding = single
                 .as_ref()
                 .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()));
@@ -2676,23 +2671,73 @@ impl ProjectHostRuntime {
                 .await
                 .map(|(model, _)| model);
         };
-        if let Some(loader) = &self.model_loader {
-            return loader(
+        self.load_frozen(frozen, cancel).await
+    }
+    async fn load_frozen(
+        &self,
+        frozen: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<NativeModel, RoleLoadFailure> {
+        let id = frozen["modelProviderId"].as_str().ok_or_else(|| {
+            RoleLoadFailure::Model(FailureFacts::new(Stage::Frozen, Cause::BindingInvalid))
+        })?;
+        let (model, provider) = if let Some(loader) = &self.model_loader {
+            let loaded = loader(
                 self.data_home.clone(),
-                frozen["modelProviderId"].as_str().map(str::to_owned),
+                Some(id.to_owned()),
                 frozen["reasoningEffort"].as_str().map(str::to_owned),
                 frozen["fastMode"] == true,
                 cancel.clone(),
             )
             .await
-            .map(|loaded| loaded.model)
-            .map_err(|e| RoleLoadFailure::Model(e.message));
+            .map_err(|_| {
+                RoleLoadFailure::Model(FailureFacts::new(Stage::ModelLoad, Cause::ModelLoadFailed))
+            })?;
+            (loaded.model, loaded.provider_id)
+        } else {
+            let model = load_model_diagnosed(&self.data_home, frozen, cancel)
+                .await
+                .map_err(|mut facts| {
+                    if facts.stage == Stage::Selection {
+                        facts.stage = Stage::Frozen;
+                        facts.cause = Cause::ModelMismatch;
+                    }
+                    RoleLoadFailure::Model(facts)
+                })?;
+            let provider = model.provider_id().to_owned();
+            (model, provider)
+        };
+        if provider != id
+            || frozen["modelId"]
+                .as_str()
+                .is_some_and(|expected| model.model_id() != expected)
+        {
+            return Err(RoleLoadFailure::Model(FailureFacts::new(
+                Stage::Frozen,
+                Cause::ModelMismatch,
+            )));
         }
-        load_model(&self.data_home, frozen, cancel)
-            .await
-            .map_err(|e| RoleLoadFailure::Model(e.code.to_owned()))
+        Ok(model)
     }
-
+    async fn verifier_model(
+        &self,
+        workspace: &str,
+        cancel: &CancellationToken,
+    ) -> Option<NativeModel> {
+        match self
+            .load_model_for_role(workspace, "verifier", cancel)
+            .await
+        {
+            Ok((model, _)) => Some(model),
+            Err(_) => {
+                stderr_line(format_args!(
+                    "verification: {:?}",
+                    FailureFacts::new(Stage::Verification, Cause::VerifierUnavailable)
+                ));
+                None
+            }
+        }
+    }
     async fn load_model_for_role(
         &self,
         workspace_id: &str,
@@ -2715,7 +2760,9 @@ impl ProjectHostRuntime {
             .host
             .profiles()
             .read_strict(workspace_id)
-            .map_err(|err| err.code.to_owned())?;
+            .map_err(|_| {
+                RoleLoadFailure::Model(FailureFacts::new(Stage::Profile, Cause::ProfileMissing))
+            })?;
         let binding = single
             .or_else(|| profile.as_ref().and_then(|p| p.runtime_binding.as_ref()))
             .filter(|_| use_binding && matches!(role, "project_agent" | "session_worker"));
@@ -2732,22 +2779,34 @@ impl ProjectHostRuntime {
         let policy = profile.as_ref().and_then(|p| p.model_policy.as_ref());
         let requested = binding.filter(|b| b.model.is_some() || b.effort.is_some());
         let resolved_role = match requested {
-            Some(binding) => Ok(peer_runtime::model_catalog::resolve_harness_model(
+            Some(binding) => peer_runtime::model_catalog::resolve_harness_model(
                 &self.data_home,
                 role,
                 policy,
                 binding,
-            )
-            .map_err(|e| e.code.to_owned())?),
+            ),
             None => resolve_role_model(&self.data_home, role, policy, None, None, None, false),
+        };
+        let explicit = requested.is_some() || has_role_model_config(&self.data_home, role, policy);
+        let resolved_role = match resolved_role {
+            Ok(selection) => Some(selection),
+            Err(error) => {
+                use peer_runtime::model_catalog::ExecSelectionErrorKind;
+                let missing_config = error.kind == ExecSelectionErrorKind::ConfigurationUnavailable;
+                if explicit || (self.model_loader.is_none() && missing_config) {
+                    return Err(RoleLoadFailure::selection(error));
+                }
+                stderr_line(format_args!("model selection source=policy_default"));
+                None
+            }
         };
         if let Some(loader) = &self.model_loader {
             let (provider_id, effort) = match resolved_role {
-                Ok(sel) => (
+                Some(sel) => (
                     Some(sel.entry.provider_id.clone()),
                     sel.selection["reasoningEffort"].as_str().map(str::to_owned),
                 ),
-                Err(_) => (None, None),
+                None => (None, None),
             };
             let loaded = loader(
                 self.data_home.clone(),
@@ -2757,29 +2816,18 @@ impl ProjectHostRuntime {
                 cancel.clone(),
             )
             .await
-            .map_err(|e| e.message)?;
+            .map_err(|_| RoleLoadFailure::at(Stage::ModelLoad, Cause::ModelLoadFailed))?;
             return Ok((loaded.model, Some(loaded.provider_id)));
         }
-        match resolved_role {
-            Ok(sel) => {
-                let model = load_model(&self.data_home, &sel.selection, cancel)
-                    .await
-                    .map_err(|e| e.code.to_owned())?;
-                Ok((model, Some(sel.entry.provider_id)))
-            }
-            Err(_) => {
-                let resolved = classic::resolve_default_model(
-                    self.data_home.clone(),
-                    None,
-                    None,
-                    false,
-                    cancel.clone(),
-                )
-                .await
-                .map_err(|e| e.message)?;
-                Ok((resolved.model, Some(resolved.provider_id)))
-            }
-        }
+        let selection = match resolved_role {
+            Some(selection) => selection,
+            None => resolve_desktop_model(&self.data_home, None, None, false)
+                .map_err(RoleLoadFailure::selection)?,
+        };
+        let model = load_model_diagnosed(&self.data_home, &selection.selection, cancel)
+            .await
+            .map_err(RoleLoadFailure::Model)?;
+        Ok((model, Some(selection.entry.provider_id)))
     }
 
     async fn worker_selection_json(&self, workspace_id: &str, cancel: &CancellationToken) -> Value {
@@ -3463,6 +3511,24 @@ mod yielded_turn_tests {
             calls.lock().unwrap().last(),
             Some(&(Some("recovery-entry".into()), Some("low".into()), true))
         );
+        let calls_before = calls.lock().unwrap().len();
+        origin["runtimeAdmission"]["identity"]["model"] = json!("sk-CANARY-SECRET-999");
+        let error = engine
+            .project_host
+            .load_worker_model("worker-workspace", &origin, &cancel)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            RoleLoadFailure::Model(FailureFacts {
+                stage: Stage::Frozen,
+                cause: Cause::ModelMismatch,
+                ..
+            })
+        ));
+        assert!(!format!("{error:?}").contains("CANARY"));
+        assert_eq!(calls.lock().unwrap().len(), calls_before);
         let blocked = json!({"kind":"acp","acpProductId":"future"});
         let binding = serde_json::from_value(blocked.clone()).unwrap();
         for err in [
@@ -3684,7 +3750,7 @@ mod yielded_turn_tests {
                     "title": "Queued handoff",
                     "goal": "Promote even if tick returns Err",
                     "doneMeans": "Promoted",
-                    "specBody": "Spec\n",
+                    "specBody": "Spec\n","deliveryContract":"research_report",
                     "isolation": "none",
                 }),
             )

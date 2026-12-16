@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use peer_protocol::projection::DeliveryContract;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -38,6 +39,13 @@ fn unique<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExecutionContract {
+    #[serde(
+        default,
+        rename = "deliveryContract",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "required_delivery"
+    )]
+    pub delivery_contract: Option<DeliveryContract>,
     pub execution_mode: ExecutionMode,
     pub read_only: bool,
     pub kind: String,
@@ -50,7 +58,32 @@ pub(super) struct ExecutionContract {
     pub capability_ceiling: BTreeSet<String>,
     pub grant_origin: String,
 }
+pub(super) fn required_delivery<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<DeliveryContract>, D::Error> {
+    DeliveryContract::deserialize(d).map(Some)
+}
 impl ExecutionContract {
+    pub fn delivery(&self) -> DeliveryContract {
+        self.delivery_contract.unwrap_or(
+            if self.read_only && matches!(self.kind.as_str(), "research" | "review") {
+                DeliveryContract::ResearchReport
+            } else {
+                DeliveryContract::CodePatch
+            },
+        )
+    }
+    pub fn validate_delivery(&self, managed: bool) -> Result<()> {
+        match self.delivery() {
+            DeliveryContract::ResearchReport => Ok(()),
+            DeliveryContract::ConditionalFix if self.read_only => Ok(()),
+            _ if !self.read_only && managed && self.isolation != Isolation::None => Ok(()),
+            _ => Err(MatterError::Rejected(
+                "delivery_requires_authorized_worktree",
+            )),
+        }
+    }
+
     pub fn mode(&self) -> &'static str {
         if self.read_only {
             "read_only_research"
@@ -60,6 +93,11 @@ impl ExecutionContract {
     }
     pub fn root(read_only: bool, isolation: &str, operation: &str) -> Result<Self> {
         Ok(Self {
+            delivery_contract: Some(if read_only {
+                DeliveryContract::ResearchReport
+            } else {
+                DeliveryContract::CodePatch
+            }),
             execution_mode: if read_only {
                 ExecutionMode::ReadOnlyResearch
             } else {
@@ -149,4 +187,30 @@ fn readonly_inheritance() {
     let mut wire = json!(c);
     wire["capability_ceiling"] = json!(["write", "write"]);
     assert!(serde_json::from_value::<ExecutionContract>(wire).is_err());
+}
+
+pub(super) const REPORT_FORMAT: &str = "Include one JSON object on a single line in report.md. Use nonempty string fields. research_report requires scope, method, evidence, counterexamples and uncovered (explicit none or explain why). conditional_fix requires reproduction, environment, expected, actual, evidence and conclusion (no_defect, defect_fixed, defect_blocked with blocker and nextAction, or incomplete). For patches include commit and tests.";
+
+#[test]
+fn delivery_admission_matrix() {
+    for delivery in [
+        DeliveryContract::ResearchReport,
+        DeliveryContract::ConditionalFix,
+        DeliveryContract::CodePatch,
+    ] {
+        for read in [true, false] {
+            for managed in [true, false] {
+                let mut c =
+                    ExecutionContract::root(read, if managed { "worktree" } else { "none" }, "op")
+                        .unwrap();
+                c.delivery_contract = Some(delivery);
+                let allowed = match delivery {
+                    DeliveryContract::ResearchReport => true,
+                    DeliveryContract::ConditionalFix => read || managed,
+                    DeliveryContract::CodePatch => !read && managed,
+                };
+                assert_eq!(c.validate_delivery(managed).is_ok(), allowed);
+            }
+        }
+    }
 }

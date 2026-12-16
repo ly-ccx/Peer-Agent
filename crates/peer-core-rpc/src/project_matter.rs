@@ -309,6 +309,7 @@ fn dispatch(
                 string(&params, "matterId")?,
                 peer_project_agent::matter::RuntimeHandoffInput {
                     target_runtime: parse(&params["targetRuntime"])?,
+                    delivery_contract: params.get("deliveryContract").map(parse).transpose()?,
                     instruction: parse(&params["instruction"])?,
                     operation_id: parse(&params["operationId"])?,
                 },
@@ -489,7 +490,7 @@ mod collaboration_rpc {
                     "title": "RPC",
                     "goal": "Prove the collaboration methods.",
                     "doneMeans": ["The artifact reads back."],
-                    "specBody": "Full specification.\n",
+                    "deliveryContract":"research_report","specBody": "Full specification.\n",
                 }),
             )
             .unwrap();
@@ -582,7 +583,7 @@ mod collaboration_rpc {
                     "title": "Start the worker",
                     "goal": "Prove the session is real.",
                     "doneMeans": ["The session is observable."],
-                    "specBody": "UNIQUE_SPEC_SENTINEL_159\n",
+                    "deliveryContract":"research_report","specBody": "UNIQUE_SPEC_SENTINEL_159\n",
                     "isolation": "none",
                 }),
             )
@@ -693,7 +694,7 @@ mod collaboration_rpc {
                     "title": "Keep the unknown run",
                     "goal": "Refuse handoff.",
                     "doneMeans": ["The old run stays."],
-                    "specBody": "Unknown outcome stays put.\n",
+                    "deliveryContract":"research_report","specBody": "Unknown outcome stays put.\n",
                     "isolation": "none",
                 }),
             )

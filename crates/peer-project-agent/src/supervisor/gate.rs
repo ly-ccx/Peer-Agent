@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) fn error_envelope(body: &str) -> bool {
     let s = body.trim();
-    if s.len() > 512 || s.is_empty() {
+    if s.is_empty() {
         return false;
     }
     if let Some(warning) = s.strip_prefix("⚠").and_then(|w| w.strip_suffix(')'))
@@ -76,6 +76,7 @@ impl SessionSupervisor {
         let run = crate::matter::spec_files::canonical_matter_run_id(p).unwrap_or_default();
         let scope = o["workspaceId"].as_str().unwrap_or_default();
         let mut codes = vec![];
+        let mut manifest = None;
         let mut validity = DeliveryValidity::Missing;
         let rows = peer_store::matter::MatterStore::new(&self.data_home)
             .latest_matter_artifacts(scope, id)
@@ -99,6 +100,7 @@ impl SessionSupervisor {
                 && let Ok(body) = std::str::from_utf8(&file.bytes)
                 && !body.trim().is_empty()
             {
+                manifest = report_manifest(body);
                 validity = if error_envelope(body) {
                     DeliveryValidity::ErrorStubRejected
                 } else {
@@ -107,18 +109,91 @@ impl SessionSupervisor {
             }
         }
         let binding = &p["deliveryBinding"];
+        let frozen =
+            peer_store::matter::MatterStore::new(&self.data_home).read(scope, |read| match read {
+                Some(r) => r.execution_contract(run),
+                None => Ok(None),
+            });
+        let frozen = match frozen {
+            Ok(value) => value.unwrap_or_default(),
+            Err(_) => {
+                codes.push("contract_unavailable".into());
+                Value::Null
+            }
+        };
+        let read_only = frozen["read_only"]
+            .as_bool()
+            .unwrap_or(o["readOnly"] == true);
+        let delivery = match frozen.get("deliveryContract") {
+            Some(value) => serde_json::from_value(value.clone()).unwrap_or_else(|_| {
+                codes.push("invalid_contract".into());
+                DeliveryContract::CodePatch
+            }),
+            None if read_only => DeliveryContract::ResearchReport,
+            None => DeliveryContract::CodePatch,
+        };
+        if frozen["base_ref"].is_string()
+            && binding["worktreePath"].is_string()
+            && frozen["base_ref"] != binding["baselineCommit"]
+        {
+            codes.push("baseline_mismatch".into());
+        }
         let snapshot = if validity != DeliveryValidity::Valid {
             codes.push("invalid_report".into());
             None
-        } else if o["readOnly"] == true
-            || (binding["worktreePath"].is_null() && binding["effectiveIsolation"] == "none")
-        {
-            None
         } else {
-            crate::worktree::candidate_gate_head(binding)
-                .map_err(|code| codes.push(code.into()))
-                .ok()
+            let managed = binding["worktreePath"].is_string() || frozen["isolation"] == "worktree";
+            let head = if managed {
+                crate::worktree::candidate_gate_head(binding)
+            } else {
+                crate::worktree::report_checkout(binding, &frozen)
+            };
+            match delivery_gate(
+                delivery,
+                read_only,
+                manifest.as_ref().unwrap_or(&Value::Null),
+                head,
+            ) {
+                Ok(head) => head,
+                Err(code) => {
+                    codes.push(code.into());
+                    None
+                }
+            }
         };
+        if let Some(commit) = &snapshot {
+            if frozen["deliveryContract"].is_string()
+                && self.indexed_evidence_refs_for_plan(p).is_empty()
+            {
+                codes.push("patch_evidence_required".into());
+            }
+            let diff = rows
+                .iter()
+                .filter(|r| r.kind == "diff" && r.run_id == run)
+                .max_by_key(|r| r.version);
+            let matched =
+                diff.is_some_and(|row| {
+                    let Ok(file) = peer_store::MatterFiles::new(&self.data_home)
+                        .read_artifact_slice(id, &row.relative_path, 0, row.bytes as u64)
+                    else {
+                        return false;
+                    };
+                    file.total_bytes == row.bytes as u64
+                        && format!("{:x}", Sha256::digest(&file.bytes)) == row.sha256
+                        && serde_json::from_slice::<crate::worktree::StructuredWorktreeDiff>(
+                            &file.bytes,
+                        )
+                        .is_ok_and(|d| {
+                            d.diff_status == "ready"
+                                && d.head_sha == *commit
+                                && binding["baselineCommit"] == d.base_sha
+                                && d.files_changed > 0
+                        })
+                });
+            if !matched {
+                codes.push("host_diff_mismatch".into())
+            }
+        }
         let mut evidence = Vec::new();
         for criterion in p["criterionResults"]
             .as_array()
@@ -152,6 +227,7 @@ impl SessionSupervisor {
             o["matterBriefRevision"],
             binding["repoKey"],
             binding["baselineCommit"],
+            delivery,
             snapshot,
             report.map(|r| (r.version, &r.sha256)),
             p["successCriteria"],
@@ -237,7 +313,7 @@ fn index_only_and_empty_commits_are_not_candidates() {
     let path = tree(binding);
     std::fs::write(path.join("file"), "edit").unwrap();
     git(path, &["add", "file"]);
-    assert!(candidate_gate_head(binding).is_ok());
+    assert_eq!(candidate_gate_head(binding), Err("dirty_worktree"));
     std::fs::write(path.join("file"), "initial").unwrap();
     assert_eq!(candidate_gate_head(binding), Err("dirty_worktree"));
     git(path, &["restore", "--staged", "file"]);
@@ -262,11 +338,9 @@ fn small_candidate_l1() {
     for i in 0..10 {
         std::fs::write(path.join(format!("file-{i}")), "test").unwrap()
     }
-    assert!(sup.admit_review(&mut plan));
-    let before = plan["verificationV2"]["revision"].clone();
+    assert!(!sup.admit_review(&mut plan));
     std::fs::write(path.join("file-0"), "edit").unwrap();
-    assert!(sup.admit_review(&mut plan));
-    assert_ne!(plan["verificationV2"]["revision"], before);
+    assert!(!sup.admit_review(&mut plan));
     #[cfg(unix)]
     {
         let link = path.join("alias");
@@ -283,6 +357,12 @@ fn small_candidate_l1() {
     std::fs::remove_file(marker).unwrap();
     git(&path, &["add", "."]);
     commit(&path, "ten files");
+    let head = crate::worktree::candidate_gate_head(&plan["deliveryBinding"]).unwrap();
+    crate::matter::record_worker_delivery(
+        &sup.data_home,
+        &mut plan,
+        &json!({"commit":head,"tests":"ten files"}).to_string(),
+    );
     std::fs::write(path.join("untracked"), "dirty").unwrap();
     assert!(!sup.admit_review(&mut plan));
     std::fs::remove_file(path.join("untracked")).unwrap();
@@ -384,4 +464,121 @@ async fn blocked_candidates_never_send_verifier_http() {
         assert_eq!(err.code, "candidate_changed", "{case}");
         assert!(server.requests.lock().unwrap().is_empty());
     }
+}
+
+use peer_protocol::projection::DeliveryContract;
+fn report_manifest(body: &str) -> Option<Value> {
+    if let Ok(v @ Value::Object(_)) = serde_json::from_str(body) {
+        return Some(v);
+    }
+    let mut rows = body
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(Value::is_object);
+    let row = rows.next()?;
+    rows.next().is_none().then_some(row)
+}
+fn delivery_gate(
+    delivery: DeliveryContract,
+    read_only: bool,
+    m: &Value,
+    head: Result<String, &'static str>,
+) -> Result<Option<String>, &'static str> {
+    use worktree_gate::*;
+    let require = |fields: &[&str]| {
+        if fields
+            .iter()
+            .all(|k| m[*k].as_str().is_some_and(|v| !v.trim().is_empty()))
+        {
+            Ok(())
+        } else {
+            Err("incomplete_manifest")
+        }
+    };
+    let unchanged = || match &head {
+        Err(code) if *code == NO_CODE_CHANGES => Ok(None),
+        Err(code) => Err(*code),
+        Ok(_) => Err("unexpected_changes"),
+    };
+    match delivery {
+        DeliveryContract::ResearchReport => {
+            require(&[
+                "scope",
+                "method",
+                "evidence",
+                "counterexamples",
+                "uncovered",
+            ])?;
+            return unchanged();
+        }
+        DeliveryContract::ConditionalFix => {
+            require(&[
+                "reproduction",
+                "environment",
+                "expected",
+                "actual",
+                "evidence",
+                "conclusion",
+            ])?;
+            match m["conclusion"].as_str() {
+                Some("no_defect") => return unchanged(),
+                Some("defect_fixed") => {}
+                Some("defect_blocked") => {
+                    require(&["blocker", "nextAction"])?;
+                    return Err("defect_blocked");
+                }
+                _ => return Err("incomplete"),
+            }
+        }
+        DeliveryContract::CodePatch => {}
+    }
+    if read_only {
+        return Err("upgrade_required");
+    }
+    let commit = head?;
+    require(&["commit", "tests"])?;
+    if m["commit"] != commit {
+        return Err("commit_mismatch");
+    }
+    Ok(Some(commit))
+}
+#[test]
+fn conditional_branches_and_hidden_changes() {
+    let mut m = json!({"reproduction":"run","environment":"env","expected":"a","actual":"a","evidence":"log","conclusion":"no_defect","blocker":"permission","nextAction":"request","commit":"abc","tests":"suite"});
+    let check = |m: &Value, h| delivery_gate(DeliveryContract::ConditionalFix, false, m, h);
+    let clean = Err(worktree_gate::NO_CODE_CHANGES);
+    assert_eq!(check(&m, clean.clone()), Ok(None));
+    assert!(check(&m, Ok("abc".into())).is_err());
+    assert!(check(&m, Err(worktree_gate::DIRTY_WORKTREE)).is_err());
+    for reason in ["defect_blocked", "incomplete"] {
+        m["conclusion"] = json!(reason);
+        assert_eq!(check(&m, clean.clone()), Err(reason));
+    }
+    m["conclusion"] = json!("defect_fixed");
+    assert!(check(&m, clean).is_err());
+    assert!(check(&m, Ok("abc".into())).is_ok());
+}
+
+#[test]
+fn research_manifest_requires_counterevidence_and_unchanged_checkout() {
+    let mut report = json!({"scope":"src","method":"read_file","evidence":"src/lib.rs:1","counterexamples":"none","uncovered":"none"});
+    for read_only in [true, false] {
+        let check = |m: &Value, h| delivery_gate(DeliveryContract::ResearchReport, read_only, m, h);
+        assert_eq!(
+            check(&report, Err(worktree_gate::NO_CODE_CHANGES)),
+            Ok(None)
+        );
+        assert!(check(&report, Err(worktree_gate::DIRTY_WORKTREE)).is_err());
+        assert!(check(&report, Ok("unexpected".into())).is_err());
+    }
+    report["counterexamples"] = Value::Null;
+    assert_eq!(
+        delivery_gate(
+            DeliveryContract::ResearchReport,
+            true,
+            &report,
+            Err(worktree_gate::NO_CODE_CHANGES)
+        ),
+        Err("incomplete_manifest")
+    );
 }

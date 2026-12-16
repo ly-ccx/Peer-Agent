@@ -568,62 +568,35 @@ fn verify_worktree(
         && run_git(&canonical, &["merge-base", "--is-ancestor", base, "HEAD"]).is_ok()
 }
 
-/// Porcelain v2 includes the staged blob ids and modes. Bind the bytes
-/// missing from those records without invoking a subprocess for every file.
-fn checkout_fingerprint<'a>(
-    tree: &Path,
-    status: &str,
-    records: impl Iterator<Item = &'a str>,
-) -> Option<String> {
-    let mut digest = Sha256::new();
-    digest.update(Sha256::digest(status.as_bytes()));
-    let mut changed = false;
-    for record in records {
-        if record.starts_with("# ") {
-            continue;
-        }
-        let relative = if let Some(name) = record.strip_prefix("? ") {
-            name
-        } else {
-            // 1 XY sub mH mI mW hH hI path. Reject unmerged entries,
-            // symlinks and gitlinks, including staged type changes.
-            let fields: Vec<_> = record.splitn(9, ' ').collect();
-            if fields.len() != 9
-                || fields[0] != "1"
-                || fields[3..6]
-                    .iter()
-                    .any(|mode| !matches!(*mode, "000000" | "100644" | "100755"))
-            {
-                return None;
-            }
-            if fields[5] == "000000" {
-                changed |= fields[3] != "000000";
-                continue;
-            }
-            fields[8]
-        };
-        let path = tree.join(relative);
-        if !path.starts_with(tree)
-            || path.canonicalize().ok()? != path
-            || !fs::symlink_metadata(&path).ok()?.is_file()
+/// In-place reports cannot establish ownership of a patch. Reject observed checkout changes.
+pub(crate) fn report_checkout(binding: &Value, frozen: &Value) -> Result<String, &'static str> {
+    use peer_protocol::verification::worktree_gate::*;
+    if let Some(root) = binding["executionRoot"].as_str().map(Path::new)
+        && root
+            .join(".git")
+            .try_exists()
+            .map_err(|_| INVALID_BINDING)?
+    {
+        let head = resolve_commit(root, "HEAD").ok_or(INVALID_BINDING)?;
+        if frozen["base_ref"]
+            .as_str()
+            .or_else(|| binding["baselineCommit"].as_str())
+            .is_some_and(|base| base != head)
+            || !local_checkout_git(root, &["status", "--porcelain", "--untracked-files=all"])
+                .map_err(|_| INVALID_BINDING)?
+                .is_empty()
         {
-            return None;
+            return Err(DIRTY_WORKTREE);
         }
-        let mut file = fs::File::open(&path).ok()?;
-        let mut content = Sha256::new();
-        io::copy(&mut file, &mut content).ok()?;
-        digest.update(content.finalize());
-        changed = true;
     }
-    changed.then(|| format!("{:x}", digest.finalize()))
+    Err(NO_CODE_CHANGES)
 }
-
 /// Capture L1 identity without rendering the binary patch. The independent
 /// review and merge paths still require the full registered checkout snapshot.
 pub(crate) fn candidate_gate_head(binding: &Value) -> Result<String, &'static str> {
     use peer_protocol::verification::worktree_gate::*;
     let invalid = INVALID_BINDING;
-    let (tree, repo, oid, ancestor, status) = (|| {
+    let (_tree, repo, oid, ancestor, status) = (|| {
         let tree = Path::new(binding["worktreePath"].as_str()?);
         let root = Path::new(binding["targetWorkspacePath"].as_str()?);
         let common = Path::new(binding["repoCommonDir"].as_str()?);
@@ -704,33 +677,11 @@ pub(crate) fn candidate_gate_head(binding: &Value) -> Result<String, &'static st
     if lines.clone().any(|line| line.starts_with("u ")) {
         return Err(DIRTY_WORKTREE);
     }
-    if oid == ancestor {
-        if !dirty {
-            return Err(NO_CODE_CHANGES);
-        }
-        // A staged edit may have been undone in the checkout.
-        if !lines.clone().any(|line| line.starts_with("? "))
-            && local_checkout_git(
-                tree,
-                &[
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--name-only",
-                    "-z",
-                    "HEAD",
-                    "--",
-                ],
-            )
-            .map_err(|_| invalid)?
-            .is_empty()
-        {
-            return Err(DIRTY_WORKTREE);
-        }
-        return checkout_fingerprint(tree, &status, lines).ok_or(DIRTY_WORKTREE);
-    }
     if dirty {
         return Err(DIRTY_WORKTREE);
+    }
+    if oid == ancestor {
+        return Err(NO_CODE_CHANGES);
     }
     if repo.find_commit(oid).map_err(|_| failure)?.tree_id()
         == repo.find_commit(ancestor).map_err(|_| failure)?.tree_id()

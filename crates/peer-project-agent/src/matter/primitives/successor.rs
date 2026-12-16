@@ -187,6 +187,8 @@ impl MatterService {
             selection.binding
         ]));
         let mut root = ExecutionContract::root(false, "worktree", &digest)?;
+        root.delivery_contract = Some(parent.delivery());
+        root.validate_delivery(true)?;
         root.grant_origin = format!("upgrade:{digest}");
         root.target_repo = Some(repo);
         root.base_ref = Some(base);
@@ -314,7 +316,7 @@ impl MatterService {
         };
         let delegated = args.get("upgradeToWrite").is_some();
         let upgrade = owner || delegated;
-        let fingerprint = if delegated {
+        let mut fingerprint = if delegated {
             json!([
                 "handoff-write",
                 id,
@@ -341,6 +343,13 @@ impl MatterService {
                 args["narrow"]
             ])
         };
+        if let Some(value) = args.get("deliveryContract") {
+            fingerprint
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .push(value.clone());
+        }
+
         if let Some(receipt) = self.replay(turn.scope, operation, &fingerprint)? {
             return Ok(receipt);
         }
@@ -418,7 +427,7 @@ impl MatterService {
             pack["spec"]["sha256"].as_str().ok_or_else(invalid)?,
             None,
         );
-        let parent: ExecutionContract = serde_json::from_value(
+        let mut parent: ExecutionContract = serde_json::from_value(
             self.store
                 .read(turn.scope, |read| {
                     read.ok_or(MatterStoreError::NotFound)?
@@ -427,6 +436,13 @@ impl MatterService {
                 .ok_or(MatterError::Rejected("contract_missing"))?,
         )
         .map_err(|_| invalid())?;
+        parent.delivery_contract = Some(parent.delivery());
+        if args
+            .get("deliveryContract")
+            .is_some_and(|v| *v != json!(parent.delivery()))
+        {
+            return Err(MatterError::Rejected("delivery_contract_frozen"));
+        }
         let (contract, reference) = if upgrade {
             let (candidate, digest, reference) =
                 self.upgrade_contract(supervisor, turn, args, &previous_id, &parent)?;
@@ -467,6 +483,9 @@ impl MatterService {
         }
         let reference = reference.as_deref();
         let c = contract.get();
+        c.validate_delivery(
+            c.isolation == Isolation::Worktree && c.base_ref.is_some() && c.target_repo.is_some(),
+        )?;
         let mut payload = Value::Object(Default::default());
         for field in [
             "matterId",
@@ -476,6 +495,7 @@ impl MatterService {
             "narrow",
             "upgrade_request",
             "approvalDigest",
+            "deliveryContract",
             "upgradeToWrite",
         ] {
             if let Some(value) = args.get(field) {
