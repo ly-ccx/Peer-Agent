@@ -2598,6 +2598,12 @@ impl ProjectAgentRunner {
                                 return Err(ModelError::new("native_capability_inventory_changed"));
                             }
                         }
+                        if memory.matter.is_some() {
+                            logical::current(conversation_id)
+                                .ok_or_else(|| ModelError::new("MATTER_CONTEXT_UNAVAILABLE"))?
+                                .check()
+                                .map_err(|_| ModelError::new("MATTER_CONTEXT_UNAVAILABLE"))?;
+                        }
                         if let Some(id) = memory.matter.as_deref()
                             && crate::matter::MatterService::new(&self.data_home)
                                 .safe_item(workspace_id, id)
@@ -3318,16 +3324,12 @@ impl ProjectAgentRunner {
         let owned_conversation = conversation_metadata
             .as_ref()
             .filter(|meta| meta["workspaceId"] == opts.workspace_id);
-        let thread = owned_conversation
-            .filter(|meta| meta["role"] == "matter_thread")
-            .map(|_| opts.conversation_id.to_owned());
+        let bound = logical.as_ref().and_then(|t| t.task.as_ref());
+        let thread = bound.map(|(id, _)| id.clone());
         let matter = crate::matter::MatterService::new(&self.data_home);
-        let matter_context = thread
-            .as_deref()
-            .map(|id| {
-                matter
-                    .turn_context(opts.workspace_id, id)
-                    .map_err(|_| ProjectError::code("MATTER_CONTEXT_UNAVAILABLE"))
+        let matter_context = bound
+            .map(|(id, brief)| {
+                crate::vnext::input::task_context(&self.data_home, opts.workspace_id, id, *brief)
             })
             .transpose()?;
         let requested = opts
@@ -3671,9 +3673,13 @@ impl ProjectAgentRunner {
 
         let supervisor = Arc::clone(&self.supervisor);
         let workspace = opts.workspace_id.to_owned();
-        let sessions = read_context("roster", move || supervisor.list_sessions(&workspace))
-            .await
-            .unwrap_or_default();
+        let sessions = if thread.is_some() {
+            Vec::new()
+        } else {
+            read_context("roster", move || supervisor.list_sessions(&workspace))
+                .await
+                .unwrap_or_default()
+        };
         let unanswered_wake_anchors: Vec<String> = if opts.kind == "wake" {
             let wake_sids: HashSet<&str> = opts
                 .wake_events
@@ -3762,7 +3768,8 @@ impl ProjectAgentRunner {
         } else {
             Vec::new()
         };
-        let memory_enabled = crate::memory::proposal::available(&initial_memory);
+        let memory_enabled =
+            thread.is_none() && crate::memory::proposal::available(&initial_memory);
         let mut unreported_anchor_sessions = Vec::new();
         for s in &sessions {
             if s.status != "result_ready" {
@@ -3983,9 +3990,10 @@ impl ProjectAgentRunner {
                 has_working_context,
                 has_agent_messages: !agent_messages.is_empty(),
                 has_peer_bots: false,
-                has_legacy_matters: thread.is_some(),
+                has_legacy_matters: false,
                 wants_unbound_session: crate::matter::tools::explicitly_without_matter(&user_text),
-                wants_legacy_matter: crate::skill_packs::user_requests_legacy_matter(&user_text),
+                wants_legacy_matter: thread.is_none()
+                    && crate::skill_packs::user_requests_legacy_matter(&user_text),
                 wants_browser: crate::skill_packs::user_requests_browser(&user_text)
                     || attached_turn.is_some(),
             };
@@ -4065,7 +4073,18 @@ impl ProjectAgentRunner {
             let conversation = opts.conversation_id.to_owned();
             let workspace = opts.workspace_path.to_owned();
             let anchors = current_input_anchors.clone();
+            let scoped = thread.is_some();
             tokio::task::spawn_blocking(move || {
+                if scoped {
+                    return LoadedBotHistory {
+                        continuity_summary: None,
+                        continuity_memory_free: false,
+                        continuity_refs: Vec::new(),
+                        compaction_epoch: 0,
+                        committed_message_ids: Vec::new(),
+                        live_messages: Vec::new(),
+                    };
+                }
                 if !selected.foreign_runtime {
                     return load_bot_history(&home, &ws, &conversation, &msgs);
                 }
@@ -4223,7 +4242,7 @@ impl ProjectAgentRunner {
             .collect();
         let context_id = format!(
             "{}:{}:{}",
-            opts.conversation_id,
+            thread.as_deref().unwrap_or(opts.conversation_id),
             model.provider(),
             model.model_id()
         );
@@ -4238,6 +4257,7 @@ impl ProjectAgentRunner {
             .iter()
             .any(|input| input.surface == "remote");
         let build_context = |continuity: Option<&str>, epoch, include_memory: bool| {
+            let include_memory = include_memory && thread.is_none();
             let prior = self.context_tracker.prior(&context_id, epoch);
             crate::system_context::assemble_thread_context(
                 &ProjectAgentContextInput {
@@ -4253,7 +4273,11 @@ impl ProjectAgentRunner {
                     omitted_memories: if include_memory { omitted_memories } else { 0 },
                     memories: if include_memory { &memories } else { &[] },
                     sessions: if group_context { &[] } else { &sessions },
-                    objectives: if group_context { &[] } else { &objectives },
+                    objectives: if group_context || thread.is_some() {
+                        &[]
+                    } else {
+                        &objectives
+                    },
                     current_input_anchors: &current_input_anchors,
                     wake_events: opts.wake_events,
                     continuity_summary: continuity,
@@ -4318,7 +4342,7 @@ impl ProjectAgentRunner {
             compaction_epoch,
             continuity_memory_free,
         );
-        let catalog = if group_context {
+        let catalog = if group_context || thread.is_some() {
             Value::Null
         } else {
             matter
@@ -4623,6 +4647,9 @@ impl ProjectAgentRunner {
             }
             if group_context {
                 capabilities.push("local.interaction.request_user_input".into());
+            }
+            if thread.is_some() {
+                capabilities.retain(|id| crate::matter::tools::bound_capability(id));
             }
             capabilities
         };

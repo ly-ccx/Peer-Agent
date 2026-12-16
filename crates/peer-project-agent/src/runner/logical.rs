@@ -14,6 +14,8 @@ pub(crate) struct LogicalTurn {
     pub logical: String,
     pub turn: String,
     pub input_ref: String,
+    pub task: Option<(String, u64)>,
+    task_account: Option<(u64, String, peer_protocol::runtime_harness::RuntimeBinding)>,
     attempt: String,
     generation: i64,
     lease: i64,
@@ -46,6 +48,8 @@ impl LogicalTurn {
             logical: t.logical.into(),
             turn: t.turn.into(),
             input_ref: t.claim.input_ref.clone(),
+            task: None,
+            task_account: None,
             attempt: t.claim.attempt_id.clone(),
             generation,
             lease: t.claim.lease_generation,
@@ -100,6 +104,18 @@ impl LogicalTurn {
             .map_err(|_| "runtime_receipt_unconfirmed")
     }
     pub(crate) fn check(&self) -> Result<(), ProjectError> {
+        if self.task.is_some() {
+            let (revision, digest, binding) = self.task_account.as_ref().ok_or_else(denied)?;
+            crate::vnext::input::check_task_account(
+                &self.home,
+                &self.workspace,
+                &self.bot,
+                *revision,
+                digest,
+                binding,
+            )
+            .map_err(|_| denied())?;
+        }
         self.kernel()?
             .check_foreground_tool(self.token())
             .map_err(|_| denied())
@@ -149,7 +165,7 @@ impl LogicalTurn {
         )>,
         ProjectError,
     > {
-        if self.input_ref.is_empty() {
+        if self.task.is_some() || self.input_ref.is_empty() {
             return Ok(None);
         }
         self.kernel()?
@@ -157,6 +173,9 @@ impl LogicalTurn {
             .map_err(|_| denied())
     }
     pub(crate) fn handoff_prompt(&self) -> Result<Option<String>, ProjectError> {
+        if self.task.is_some() {
+            return Ok(None);
+        }
         self.kernel()?
             .first_handoff_pack(self.token())
             .map_err(|_| denied())?
@@ -170,6 +189,12 @@ impl LogicalTurn {
         let k = self.kernel()?;
         k.check_foreground_tool(self.token())
             .map_err(|_| denied())?;
+        if self.task.is_some() {
+            let row = row.ok_or_else(denied)?;
+            let mut current = row.conversation_message(row.attachments.as_deref())?;
+            current["id"] = json!(self.input_ref);
+            return Ok(vec![current]);
+        }
         let h = k
             .foreground_head(&self.workspace, &self.bot, &self.logical)
             .map_err(|_| denied())?;
@@ -325,6 +350,8 @@ impl crate::NativeProjectHost {
             logical: l.into(),
             turn,
             input_ref: String::new(),
+            task: None,
+            task_account: None,
             attempt,
             generation,
             lease: 1,
@@ -393,15 +420,23 @@ impl crate::NativeProjectHost {
         let checked = k
             .claimed_input(t.fence, t.bot, t.logical, t.claim)
             .map_err(|_| denied())?
-            .filter(|a| !a.isolated && a.matter.is_none())
+            .filter(|a| {
+                !a.isolated
+                    && (a.matter.is_none()
+                        || a.admission.binding.kind
+                            == peer_protocol::runtime_harness::RuntimeKind::Peer)
+            })
             .ok_or_else(denied)?;
         let a = &checked.admission;
         self.revalidate_input(w, a).map_err(|_| denied())?;
-        let row: ProjectInput = serde_json::from_value(
+        let row: ProjectInput = serde_json::from_value(if checked.matter.is_some() {
+            json!({"workspaceId":w,"inputId":t.claim.input_id,"createdAt":checked.created_at,
+            "surface":checked.surface,"text":checked.text,"lockedRuntime":a.locked,"runtimeOverride":a.binding})
+        } else {
             k.foreground_submission(w, t.bot, t.logical, &t.claim.input_id)
                 .map_err(|_| denied())?
-                .ok_or_else(denied)?,
-        )
+                .ok_or_else(denied)?
+        })
         .map_err(|_| denied())?;
         let _active = self
             .admit_conversation(w, t.logical, Some(w))?
@@ -413,7 +448,15 @@ impl crate::NativeProjectHost {
             &a.locked,
             Some(&a.binding),
         )?;
-        let ctx = LogicalTurn::for_input(self.data_home(), &t, a.generation)?;
+        let mut ctx = LogicalTurn::for_input(self.data_home(), &t, a.generation)?;
+        if let Some(id) = checked.matter {
+            ctx.task_account = Some((
+                a.policy_revision,
+                a.provider_digest.clone(),
+                a.binding.clone(),
+            ));
+            ctx.task = Some((id, checked.brief_revision.ok_or_else(denied)?));
+        }
         ctx.check()?;
         drop(k);
         let opts = RunTurnOptions {

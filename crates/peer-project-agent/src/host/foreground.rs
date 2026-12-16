@@ -206,7 +206,11 @@ impl NativeProjectHost {
                 )
                 .map_err(error)?;
             claim.version += 1;
-            if input.isolated || input.matter.is_some() {
+            if input.isolated
+                || (input.matter.is_some()
+                    && input.admission.binding.kind
+                        != peer_protocol::runtime_harness::RuntimeKind::Peer)
+            {
                 let token = db::InputTransport {
                     workspace: w.into(),
                     bot: fg.bot.clone(),

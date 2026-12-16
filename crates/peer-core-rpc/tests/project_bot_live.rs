@@ -4203,7 +4203,6 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
             "A first reply",
             "B first reply",
             "A second reply",
-            "NO_REPLY",
         ]
         .into_iter()
         .map(sse_text_response)
@@ -4256,10 +4255,9 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
     .enumerate()
     {
         let mut input = json!({"workspaceId":ws,"inputId":format!("thread-{n}"),"text":format!("Input marker {n}")});
-        let mut read = json!({"workspaceId":ws});
+        let read = json!({"workspaceId":ws});
         if let Some(target) = target {
             input["matterId"] = json!(target);
-            read["matterId"] = json!(target);
         }
         if n == 3 {
             let revised = client.call("project.matter.update",json!({
@@ -4312,35 +4310,9 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
         "answer":{"requestId":detail["matter"]["needsYouDecision"]["requestId"],"text":"Please keep the default"},
     })).await;
     assert_eq!(answered["ok"], true, "{answered}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    let store = peer_store::matter::MatterStore::new(&home);
-    loop {
-        let done = store
-            .read(
-                ws,
-                |read| -> Result<_, peer_store::matter::MatterStoreError> {
-                    Ok(read
-                        .unwrap()
-                        .outbox(10)?
-                        .iter()
-                        .all(|intent| intent.kind != "wake_matter_thread"))
-                },
-            )
-            .unwrap();
-        if done {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Matter quiet wake did not settle"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // An answer without a creating run records the fact but cannot start a model.
     let quiet = client
-        .call(
-            "project.bot.readConversation",
-            json!({"workspaceId":ws,"matterId":ids[1]}),
-        )
+        .call("project.bot.readConversation", json!({"workspaceId":ws}))
         .await;
     assert_eq!(
         quiet["messages"]
@@ -4349,10 +4321,22 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
             .iter()
             .filter(|row| row["kind"] == "agent_reply")
             .count(),
-        1
+        4,
+        "{quiet}"
     );
+    for id in &ids {
+        let archived = client
+            .call(
+                "project.bot.readConversation",
+                json!({"workspaceId":ws,"matterId":id}),
+            )
+            .await;
+        assert_eq!(archived["code"], "HistoricalSourceUnavailable");
+        let denied=client.call("project.bot.submitInput",json!({"workspaceId":ws,"inputId":"denied","conversationId":id,"matterId":id,"text":"blocked"})).await;
+        assert_eq!(denied["code"], "UPGRADE_REQUIRED", "{denied}");
+    }
     let rows = recorded.lock().await;
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 4);
     let systems: Vec<_> = rows
         .iter()
         .map(|request| {
@@ -4366,17 +4350,9 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
                 .unwrap()
         })
         .collect();
-    // ADR 145 shares the whole cache prefix. ADR 160 admits creation only
-    // on main chat, as the first command in the final control syntax source.
-    let syntax = "\n\nAvailable control syntax includes ";
-    let (base, direct) = systems[0].rsplit_once(syntax).unwrap();
-    let scoped = direct.strip_prefix("peer matter create --json, ").unwrap();
-    assert!(scoped.starts_with("peer matter ask --json, "));
-    assert!(!scoped.contains("peer matter create") && !scoped.contains("peer matter answer"));
     for system in &systems[1..] {
-        let (prefix, commands) = system.rsplit_once(syntax).unwrap();
-        assert_eq!(prefix.as_bytes(), base.as_bytes());
-        assert_eq!(commands.as_bytes(), scoped.as_bytes());
+        assert!(!system.contains("peer matter create"));
+        assert!(!system.contains("Shared handbook topic"));
     }
     assert!(systems[0].contains("Shared handbook topic"));
     let requests: Vec<_> = rows.iter().map(Value::to_string).collect();
@@ -4391,8 +4367,10 @@ async fn matter_threads_share_provider_system_bytes_and_isolate_interleaved_repl
     assert!(!requests[3].contains("B first reply"));
     assert!(requests[3].contains("Revised Alpha exclusive goal"));
     assert!(requests[3].contains("A-only comment marker"));
-    assert!(requests[4].contains("Please keep the default"));
-    assert!(!requests[4].contains("A-only comment marker"));
+    for request in &requests[1..] {
+        assert!(!request.contains("Root reply"));
+        assert!(!request.contains("Input marker 0"));
+    }
     drop(rows);
     client.shutdown(handle).await;
     stop.cancel();
@@ -4962,6 +4940,7 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
         )
         .await;
     let mut matters = Vec::new();
+    let mut logical = String::new();
     for (label, input) in [("Alpha", "alpha-input"), ("Beta", "beta-input")] {
         let matter = client.call("project.matter.create", json!({
             "workspaceId":ws,"operationId":format!("create-{input}"),
@@ -4972,8 +4951,40 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
             "workspaceId":ws,"matterId":matter,"inputId":input,"surface":"desktop","text":format!("Write {label}")
         })).await;
         assert_eq!(accepted["ok"], true, "{accepted}");
-        let card = direct_approval_card(&mut client, ws, &matter).await;
-        assert_eq!(card["refs"]["conversationId"], matter);
+        let l = accepted["input"]["logicalConversationId"].as_str().unwrap();
+        if logical.is_empty() {
+            logical = l.to_owned()
+        } else {
+            assert_eq!(logical, l)
+        }
+        let card = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let result = client
+                    .call(
+                        "project.bot.listApprovals",
+                        json!({"workspaceId":ws,"conversationId":logical,"directTurn":true}),
+                    )
+                    .await;
+                if let Some(card) =
+                    result["directCards"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|c| {
+                            c["approvalReview"].is_string()
+                                && !matters.iter().any(|(_, id): &(String, String)| {
+                                    c["refs"]["approvalId"] == *id
+                                })
+                        })
+                {
+                    break card.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("pending L approval");
+        assert_eq!(card["refs"]["conversationId"], logical);
         matters.push((
             matter,
             card["refs"]["approvalId"].as_str().unwrap().to_owned(),
@@ -4996,7 +5007,7 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
     );
     expect_thread_reply(
         &mut client,
-        json!({"workspaceId":ws,"matterId":second.0}),
+        json!({"workspaceId":ws}),
         "Beta completed first.",
     )
     .await;
@@ -5006,7 +5017,7 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
     );
     assert!(!checkout.path().join("alpha.txt").exists());
     assert_eq!(
-        direct_approval_card(&mut client, ws, &first.0).await["refs"]["approvalId"],
+        direct_approval_card(&mut client, ws, &logical).await["refs"]["approvalId"],
         first.1
     );
     let decision = client
@@ -5023,7 +5034,7 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
     );
     expect_thread_reply(
         &mut client,
-        json!({"workspaceId":ws,"matterId":first.0}),
+        json!({"workspaceId":ws}),
         "Alpha completed second.",
     )
     .await;
@@ -5031,13 +5042,8 @@ async fn adr145_parked_matter_lets_a_sibling_park_and_finish_first() {
         fs::read_to_string(checkout.path().join("alpha.txt")).unwrap(),
         "alpha"
     );
-    for (matter, target) in [(first, "alpha.txt"), (second, "beta.txt")] {
-        let reply = expect_direct_reply_step(
-            &mut client,
-            json!({"workspaceId":ws,"matterId":matter.0}),
-            target,
-        )
-        .await;
+    for (_, target) in [(first, "alpha.txt"), (second, "beta.txt")] {
+        let reply = expect_direct_reply_step(&mut client, json!({"workspaceId":ws}), target).await;
         assert_eq!(reply["directSteps"][0]["status"], "succeeded");
     }
     assert_eq!(observed.lock().await.len(), 4);
@@ -5096,11 +5102,15 @@ async fn adr145_takeover_reissues_only_the_prepared_call_with_a_new_decision() {
     })).await;
     assert_eq!(accepted["ok"], true, "{accepted}");
     let old_card = direct_approval_card(&mut first, ws, conversation).await;
-    let store = peer_store::ConversationStore::new(home.path());
-    let old_run = store
-        .read_conversation_execution(conversation)
-        .unwrap()
+    let owner = || {
+        let db = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
         .unwrap();
+        db.query_row("SELECT lease_owner FROM turn_attempts WHERE input_id='handoff-input' AND state='running'",[],|r|r.get::<_,String>(0)).unwrap()
+    };
+    let old_owner = owner();
     let requester =
         NativeProjectHost::new_for_surface(home.path(), HostSurface::Tui, "test", None).unwrap();
     assert!(requester.request_takeover(ws).unwrap());
@@ -5131,11 +5141,7 @@ async fn adr145_takeover_reissues_only_the_prepared_call_with_a_new_decision() {
         new_card["refs"]["approvalId"],
         old_card["refs"]["approvalId"]
     );
-    let new_run = store
-        .read_conversation_execution(conversation)
-        .unwrap()
-        .unwrap();
-    assert_ne!(old_run.owner.host_id, new_run.owner.host_id);
+    assert_ne!(old_owner, owner());
     assert_eq!(observed.lock().await.len(), 1);
     assert!(!checkout.path().join("handoff.txt").exists());
     let decision = second.call("project.bot.decideApproval", json!({

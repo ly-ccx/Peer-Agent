@@ -1006,6 +1006,11 @@ impl CapabilityProvider for ProjectCapabilityProvider {
         {
             t.check()
                 .map_err(|_| HostError("foreground_attempt_fenced"))?;
+            if let Some((id, _)) = &t.task
+                && !crate::matter::tools::bound_arguments(id, capability, &args)
+            {
+                return Err(HostError("MATTER_TARGET_FROZEN"));
+            }
         }
         if crate::routine_tools::CAPABILITIES.contains(&capability) {
             return crate::routine_tools::RoutineEffect::prepare(

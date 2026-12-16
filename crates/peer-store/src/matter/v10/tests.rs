@@ -1104,6 +1104,7 @@ fn v10_settled_authority_is_read_only() -> Result<()> {
 fn scoped_input_pins_task_in_l_and_rejects_cross_task_replay() -> Result<()> {
     let (_dir, mut k, l) = fixture()?;
     let task = TaskInput {
+        surface: "tui",
         bot: "bot",
         matter: "m",
         expected_version: Some(1),
@@ -2996,6 +2997,7 @@ fn handoff_queue_requires_exact_snapshot_and_cancels_only_ordinary_inputs() -> R
                     "two",
                     "command",
                     Some(TaskInput {
+                        surface: "tui",
                         bot: "bot",
                         matter: "m",
                         expected_version: None,

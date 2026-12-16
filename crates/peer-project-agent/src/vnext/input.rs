@@ -77,7 +77,9 @@ impl NativeProjectHost {
         let fence = acquire_fence(self, &mut k, main, None)
             .map_err(|_| ProjectError::code("LEASE_REQUIRED"))?;
         crate::verifier::delegated_access(self.data_home(), w)?;
-        let admission = self.freeze_input(&k, main).ok();
+        let admission = self
+            .freeze_input(&k, main)
+            .map_err(|_| ProjectError::code("BINDING_INVALID"))?;
         let key = format!("input:{}", req.input_id);
         let attempt_id = k
             .enqueue_admitted_input(
@@ -86,11 +88,12 @@ impl NativeProjectHost {
                 req.input_id,
                 req.text,
                 Some(db::TaskInput {
+                    surface: req.surface,
                     bot: &bot,
                     matter: matter_id,
                     expected_version: expected,
                 }),
-                admission.as_ref(),
+                Some(&admission),
             )
             .map_err(|err| {
                 ProjectError::code(match err {
@@ -124,48 +127,14 @@ impl NativeProjectHost {
         w: &str,
         bot: &str,
     ) -> Result<(BotProfile, u64), CauseCode> {
-        let profile = self
-            .profiles()
-            .read_strict(w)
-            .map_err(|_| CauseCode::ProfileMissing)?
-            .filter(|p| p.is_active() && p.registration_id.as_deref() == Some(bot))
-            .ok_or(CauseCode::AdmissionDenied)?;
-        let policy = PolicyStore::new(self.data_home())
-            .read_existing(w)
-            .map_err(|_| CauseCode::AdmissionDenied)?;
-        if profile.agent_conversation_id.as_ref() != Some(&policy.conversation_id)
-            || policy.workspace_id != w
-        {
-            return Err(CauseCode::AdmissionDenied);
-        }
-        Ok((profile, policy.revision))
+        input_principal(self.data_home(), w, bot)
     }
     pub(crate) fn provider_identity(
         &self,
         p: &BotProfile,
         binding: &RuntimeBinding,
     ) -> Result<String, CauseCode> {
-        let role = if binding.kind == RuntimeKind::Peer {
-            let sel = peer_runtime::model_catalog::resolve_harness_model(
-                self.data_home(),
-                "project_agent",
-                p.model_policy.as_ref(),
-                binding,
-            )
-            .map_err(|_| CauseCode::ModelMismatch)?;
-            Some(serde_json::json!([
-                sel.entry.provider_id,
-                sel.entry.model_id,
-                sel.selection
-            ]))
-        } else {
-            None
-        };
-        let accounts = peer_store::usage_accounts::UsageAccounts::source_revision(self.data_home())
-            .map_err(|_| CauseCode::BindingInvalid)?;
-        Ok(crate::sha256_json(&serde_json::json!([
-            binding, role, accounts
-        ])))
+        provider_identity(self.data_home(), p, binding)
     }
     fn freeze_input(
         &self,
@@ -228,6 +197,85 @@ impl NativeProjectHost {
     }
 }
 
+fn input_principal(
+    home: &std::path::Path,
+    w: &str,
+    bot: &str,
+) -> Result<(BotProfile, u64), CauseCode> {
+    let profile = crate::BotProfileStore::new(home)
+        .read_strict(w)
+        .map_err(|_| CauseCode::ProfileMissing)?
+        .filter(|p| p.is_active() && p.registration_id.as_deref() == Some(bot))
+        .ok_or(CauseCode::AdmissionDenied)?;
+    let policy = PolicyStore::new(home)
+        .read_existing(w)
+        .map_err(|_| CauseCode::AdmissionDenied)?;
+    if profile.agent_conversation_id.as_ref() != Some(&policy.conversation_id)
+        || policy.workspace_id != w
+    {
+        return Err(CauseCode::AdmissionDenied);
+    }
+    Ok((profile, policy.revision))
+}
+fn provider_identity(
+    home: &std::path::Path,
+    p: &BotProfile,
+    binding: &RuntimeBinding,
+) -> Result<String, CauseCode> {
+    let role = if binding.kind == RuntimeKind::Peer {
+        let sel = peer_runtime::model_catalog::resolve_harness_model(
+            home,
+            "project_agent",
+            p.model_policy.as_ref(),
+            binding,
+        )
+        .map_err(|_| CauseCode::ModelMismatch)?;
+        Some(serde_json::json!([
+            sel.entry.provider_id,
+            sel.entry.model_id,
+            sel.selection
+        ]))
+    } else {
+        None
+    };
+    let accounts = peer_store::usage_accounts::UsageAccounts::source_revision(home)
+        .map_err(|_| CauseCode::BindingInvalid)?;
+    Ok(crate::sha256_json(&serde_json::json!([
+        binding, role, accounts
+    ])))
+}
+
+pub(crate) fn check_task_account(
+    home: &std::path::Path,
+    w: &str,
+    bot: &str,
+    revision: u64,
+    digest: &str,
+    binding: &RuntimeBinding,
+) -> Result<(), CauseCode> {
+    let (profile, policy) = input_principal(home, w, bot)?;
+    if policy != revision || provider_identity(home, &profile, binding)? != digest {
+        return Err(CauseCode::AdmissionDenied);
+    }
+    Ok(())
+}
+
+pub(crate) fn task_context(
+    home: &std::path::Path,
+    w: &str,
+    id: &str,
+    brief: u64,
+) -> Result<serde_json::Value, ProjectError> {
+    let mut facts = crate::matter::MatterService::new(home)
+        .turn_context(w, id)
+        .map_err(|_| ProjectError::code("MATTER_CONTEXT_UNAVAILABLE"))?;
+    if facts["briefRevision"] != brief || facts["historyWithheld"] == true {
+        return Err(ProjectError::code("MATTER_TARGET_FROZEN"));
+    }
+    facts["matterId"] = serde_json::json!(id);
+    Ok(facts)
+}
+
 /// Both the embedded host and RPC scheduler use the same one-shot transport.
 /// The caller owns the running CAS and must recheck the fence at commit.
 pub async fn execute_isolated(
@@ -244,7 +292,24 @@ pub async fn execute_isolated(
         return Err(Some(CauseCode::AdmissionDenied));
     }
     let rules = crate::system_context::isolated_input_rules();
-    let history = serde_json::json!({"messages":[{"role":"user","content":input.text}]});
+    if claim.matter != input.matter || claim.bot != input.admission.bot {
+        return Err(Some(CauseCode::AdmissionDenied));
+    }
+    let mut messages = Vec::new();
+    if let Some(id) = &input.matter {
+        let facts = task_context(
+            home,
+            &claim.workspace,
+            id,
+            input
+                .brief_revision
+                .ok_or(Some(CauseCode::AdmissionDenied))?,
+        )
+        .map_err(|_| Some(CauseCode::AdmissionDenied))?;
+        messages.push(serde_json::json!({"role":"user","content":serde_json::json!({"matter":facts}).to_string()}));
+    }
+    messages.push(serde_json::json!({"role":"user","content":input.text}));
+    let history = serde_json::json!({"messages":messages});
     if input.admission.binding.kind == RuntimeKind::Peer {
         let model = peer.ok_or(Some(CauseCode::ModelLoadFailed))?;
         let response = tokio::time::timeout(

@@ -121,7 +121,7 @@ impl Turn {
         }
         let turn = uuid::Uuid::new_v4().to_string();
         let checked = self.start(&turn).map_err(failure)?;
-        if checked.matter.is_none() && !checked.isolated {
+        if !checked.isolated && (checked.matter.is_none() || peer.is_some()) {
             use peer_project_agent::runner::{LogicalInputTurn, TurnEndKind};
             let worker_selection = self
                 .rt

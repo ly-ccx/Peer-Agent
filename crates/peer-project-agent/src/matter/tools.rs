@@ -6,6 +6,47 @@ pub(crate) const CANCEL_CAPABILITY: &str = "local.matter.matter_cancel";
 pub(crate) const FORCE_CLEANUP_REVIEW: &str =
     "Force-delete the managed worktree and discard its uncommitted changes.";
 
+pub(crate) fn bound_capability(id: &str) -> bool {
+    matches!(
+        id,
+        "local.file.read"
+            | "local.file.list"
+            | "local.file.search"
+            | "local.file.write"
+            | "local.file.edit"
+            | "local.git.query"
+            | "local.shell.exec"
+            | "local.shell.stop"
+            | "local.web.fetch"
+            | "local.web.search"
+            | "local.delegation.post_reply"
+            | "local.matter.matter_read"
+            | "local.matter.matter_post"
+            | "local.matter.matter_submit"
+            | "local.matter.matter_resolve"
+            | "local.matter.matter_ask"
+            | "local.matter.matter_spec_write"
+            | "local.matter.handoff_run"
+            | CANCEL_CAPABILITY
+    )
+}
+
+pub(crate) fn bound_arguments(id: &str, capability: &str, args: &Value) -> bool {
+    fn matches_target(id: &str, v: &Value) -> bool {
+        match v {
+            Value::Object(o) => o.iter().all(|(k, x)| match k.as_str() {
+                "matterId" | "matter_id" => x == id,
+                _ => matches_target(id, x),
+            }),
+            Value::Array(a) => a.iter().all(|x| matches_target(id, x)),
+            _ => true,
+        }
+    }
+    bound_capability(capability)
+        && (!capability.starts_with("local.matter.") || args["matterId"] == id)
+        && matches_target(id, args)
+}
+
 pub(crate) const CAPABILITIES: [&str; 14] = [
     "local.matter.create_matter",
     "local.matter.update_matter",
@@ -232,6 +273,11 @@ impl MatterService {
         args: &Value,
         control_key: Option<&str>,
     ) -> Result<Value> {
+        if let Some((id, _)) = state.logical.as_ref().and_then(|t| t.task.as_ref())
+            && !bound_arguments(id, capability, args)
+        {
+            return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+        }
         let string = |name| args[name].as_str().ok_or_else(invalid);
         if matches!(
             capability,
@@ -496,5 +542,32 @@ impl MatterService {
             &input,
             Some(key),
         )
+    }
+}
+
+#[test]
+fn single_matter_authority_denies_unscoped_legacy_and_cross_target_calls() {
+    for capability in [
+        "local.matter.create_matter",
+        "local.matter.matter_create",
+        "local.matter.matter_dispatch",
+        "local.matter.read_matter",
+        "local.matter.list_matters",
+    ] {
+        assert!(!bound_arguments("m", capability, &json!({"matterId":"m"})));
+    }
+    for capability in [
+        "local.matter.matter_read",
+        "local.matter.matter_post",
+        "local.matter.handoff_run",
+    ] {
+        assert!(bound_arguments("m", capability, &json!({"matterId":"m"})));
+        for args in [
+            json!({}),
+            json!({"matterId":"other"}),
+            json!({"matterId":"m","refs":[{"matter_id":"other"}]}),
+        ] {
+            assert!(!bound_arguments("m", capability, &args));
+        }
     }
 }

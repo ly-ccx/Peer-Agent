@@ -1613,6 +1613,7 @@ mod tests {
         use std::collections::HashMap;
 
         let (data, _workspace, host, profile) = bind();
+        crate::test_model::seed_injected_model(data.path());
         historical_root(&host, &profile);
         let root = profile.agent_conversation_id.clone().unwrap();
         let workspace = profile.workspace_id.clone();

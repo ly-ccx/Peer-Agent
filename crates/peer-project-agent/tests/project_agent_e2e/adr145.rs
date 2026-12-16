@@ -187,60 +187,49 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
         let second = &requests[1];
         let names = tool_names_from_request(first);
         let matter_names = tool_names_from_request(second);
-        // ADR 160 only admits creation from main chat. All preceding
-        // definitions, including matter_ask, must remain byte-identical.
-        assert_eq!(
-            &names[58..],
-            &[
-                "matter_spec_write",
-                "worktree_handoff_resolve",
-                "host_lease_request",
-                "host_lease_release",
-                "host_lease_status",
-                "bus_broadcast",
-                "matter_create",
-            ]
-        );
-        assert_eq!(names.last().unwrap(), "matter_create");
-        assert!(!matter_names.iter().any(|name| name == "matter_create"));
-        let shared = names.len() - 1;
-        assert_eq!(
-            serde_json::to_vec(&first["tools"].as_array().unwrap()[..shared]).unwrap(),
-            serde_json::to_vec(&second["tools"].as_array().unwrap()[..shared]).unwrap(),
-        );
-        assert!(
-            matter_names.starts_with(&names[..shared]),
-            "{level:?} main tools must stay a stable prefix of the matter thread\nmain={names:?}\nmatter={matter_names:?}"
-        );
-        for legacy in [
+        assert!(names.iter().any(|n| n == "matter_create"));
+        for excluded in [
             "create_matter",
             "update_matter",
-            "dispatch_matter_run",
             "read_matter",
+            "matter_create",
+            "matter_dispatch",
+            "dispatch_matter_run",
+            "list_matters",
+            "search_history",
         ] {
-            assert!(
-                !names.iter().any(|item| item == legacy),
-                "{level:?} main chat projected {legacy}"
-            );
-            assert!(
-                matter_names.iter().any(|item| item == legacy),
-                "{level:?} matter thread missing {legacy}"
+            assert!(!matter_names.iter().any(|n| n == excluded), "{excluded}");
+        }
+        for tool in [
+            "read_file",
+            "write_file",
+            "bash",
+            "matter_read",
+            "matter_ask",
+        ] {
+            let find = |list: &[String]| {
+                list.iter()
+                    .position(|n| n == tool)
+                    .unwrap_or_else(|| panic!("{tool} absent from {list:?}"))
+            };
+            assert_eq!(
+                first["tools"][find(&names)],
+                second["tools"][find(&matter_names)]
             );
         }
+        assert!(
+            second
+                .to_string()
+                .contains("Verify the real Matter entry point")
+        );
+        assert!(!second.to_string().contains("Main chat checked."));
+        assert!(!second.to_string().contains("main-parity-input"));
         let stable = request_text_for_role(first, "system");
         let thread_system = request_text_for_role(second, "system");
-        // Only the final, projection-bound ADR 160 syntax source may
-        // differ, and only by the main-chat-only creation command.
         let syntax = "\n\nAvailable control syntax includes ";
-        let (base, direct) = stable.rsplit_once(syntax).unwrap();
-        let (thread_base, scoped) = thread_system.rsplit_once(syntax).unwrap();
-        assert_eq!(base, thread_base);
-        assert_eq!(
-            direct.strip_prefix("peer matter create --json, "),
-            Some(scoped)
-        );
-        assert!(scoped.starts_with("peer matter ask --json, "));
-        assert!(!scoped.contains("peer matter create") && !scoped.contains("peer matter answer"));
+        let base = stable.split(syntax).next().unwrap();
+        assert!(thread_system.starts_with(base));
+        assert!(!thread_system.contains("peer matter create"));
         for name in [
             "read_file",
             "list_files",

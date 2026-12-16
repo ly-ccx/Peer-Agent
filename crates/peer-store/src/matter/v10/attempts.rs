@@ -23,6 +23,9 @@ pub struct ClaimedInput {
     pub isolated: bool,
     pub text: String,
     pub matter: Option<String>,
+    pub brief_revision: Option<u64>,
+    pub surface: String,
+    pub created_at: String,
 }
 pub(super) fn save_admission(
     db: &Connection,
@@ -53,6 +56,7 @@ pub struct Reconciliation<'a> {
 }
 #[derive(Clone, Copy, Serialize)]
 pub struct TaskInput<'a> {
+    pub surface: &'a str,
     pub bot: &'a str,
     pub matter: &'a str,
     pub expected_version: Option<i64>,
@@ -119,6 +123,7 @@ impl MatterKernelV10 {
                     return Err(Error::Conflict);
                 }
                 body["matterId"] = json!(task.matter);
+                body["surface"]=json!(task.surface);
                 body["matterVersion"] = json!(revision);
                 body["briefRevision"] = json!(brief);
             }
@@ -443,6 +448,9 @@ impl MatterKernelV10 {
             admission,
             isolated: current != generation,
             text: text.to_owned(),
+            brief_revision: body["briefRevision"].as_u64(),
+            surface: body["surface"].as_str().unwrap_or("remote").to_owned(),
+            created_at: body["createdAt"].as_str().unwrap_or_default().to_owned(),
             matter: body["matterId"].as_str().map(str::to_owned),
         }))
     }
