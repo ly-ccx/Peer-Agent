@@ -2281,10 +2281,13 @@ impl NativeProjectHost {
             return Ok(report);
         }
 
+        let epoch = self
+            .lease_epoch(workspace_id)
+            .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
         let promoted = self.supervisor.promote_queued(workspace_id, true)?;
         report.promoted_session_ids = promoted.start;
 
-        if let Some(outcome) = self
+        let wake = self
             .maybe_run_wake_turn(
                 workspace_id,
                 &ws_path,
@@ -2293,12 +2296,42 @@ impl NativeProjectHost {
                 worker_model_selection,
                 cancel,
             )
-            .await?
-        {
+            .await;
+        // Promotion has committed queued -> running. Never drop the only start
+        // notification when the independent inbox claim fails. The inbox keeps
+        // its own cursor and retry budget and no wake is counted on failure.
+        let keep_starts = |error: ProjectError| {
+            if report.promoted_session_ids.is_empty()
+                || cancel.is_cancelled()
+                || self.takeover_requested(workspace_id)
+                || !self.holds_lease_generation(workspace_id, &epoch)
+            {
+                return Err(error);
+            }
+            peer_runtime::diagnostics::stderr_line(format_args!(
+                "project-host tick failed after Worker promotion: {}",
+                error.code
+            ));
+            Ok(())
+        };
+        let outcome = match wake {
+            Err(error) => {
+                keep_starts(error)?;
+                return Ok(report);
+            }
+            Ok(outcome) => outcome,
+        };
+        if let Some(outcome) = outcome {
             report.wake_turns_run += 1;
             report.last_turn = Some(outcome);
-            if !cancel.is_cancelled() && self.holds_lease(workspace_id) {
-                let starts = self.supervisor.promote_queued(workspace_id, true)?.start;
+            if !cancel.is_cancelled() && self.holds_lease_generation(workspace_id, &epoch) {
+                let starts = match self.supervisor.promote_queued(workspace_id, true) {
+                    Err(error) => {
+                        keep_starts(error)?;
+                        return Ok(report);
+                    }
+                    Ok(promoted) => promoted.start,
+                };
                 for id in starts {
                     if !report.promoted_session_ids.contains(&id) {
                         report.promoted_session_ids.push(id);

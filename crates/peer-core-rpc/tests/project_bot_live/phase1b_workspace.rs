@@ -684,12 +684,21 @@ async fn phase1b_daemon_group_approval_matter_and_pins() {
     };
     assert_eq!(approval_ref["authorBotId"], bot);
     assert_eq!(approval_ref["turnId"], sent["turnId"]);
-    let presence = daemon
-        .rpc(
-            "presence.snapshot",
-            json!({"entityKind":"group","entityIds":[group_id]}),
-        )
-        .await;
+    // The group log and presence publish independently. Only tolerate the
+    // preceding working snapshot within the original approval deadline.
+    let presence = loop {
+        let snapshot = daemon
+            .rpc(
+                "presence.snapshot",
+                json!({"entityKind":"group","entityIds":[group_id]}),
+            )
+            .await;
+        if snapshot["snapshots"][0]["state"] != "working" {
+            break snapshot;
+        }
+        assert!(tokio::time::Instant::now() < until, "{snapshot}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     assert_eq!(presence["snapshots"][0]["state"], "needs_you", "{presence}");
     assert_eq!(presence["snapshots"][0]["pendingApprovalCount"], 1);
     let card = wait_scoped_approval(

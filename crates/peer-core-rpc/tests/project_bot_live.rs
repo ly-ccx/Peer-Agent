@@ -843,10 +843,7 @@ async fn yielded_response_resumes_automatically_and_original_turn_id_stops_it() 
     let mock = tokio::spawn(async move {
         let mut resumed = Some((resumed_tx, disconnected_tx));
         loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let raw = read_http_request(&mut socket).await;
-            let request: Value =
-                serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let (mut socket, _, request) = accept_foreground_model_request(&listener).await;
             let idx = count.fetch_add(1, Ordering::SeqCst);
             if idx < 14 {
                 write_sse_reply(
