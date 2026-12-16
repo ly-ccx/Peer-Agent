@@ -39,6 +39,26 @@ pub(super) fn close(
         return Ok(false);
     }
     if stop {
+        let anchor: String = db.query_row(
+            "SELECT input_ref FROM turn_attempts WHERE attempt_id=?",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        let content = "已停止本轮回复。";
+        let card = json!({"role":"assistant","kind":"system_card","card":"agent_stopped","turnId":turn,
+            "replyTo":[anchor],"content":content,"actions":["retry"],"cards":[{"cardId":format!("card:agent_stopped:{turn}"),
+            "kind":"agent_stopped","content":content,"actions":[{"id":"retry","channel":"project-agent:retry",
+            "payload":{"workspaceId":f.workspace,"turnId":turn}}]}]});
+        let id = v10_timeline::enqueue(
+            db,
+            f,
+            l,
+            "attempt",
+            attempt,
+            "stopped",
+            &json!({"message":card,"text":content,"replyTo":[anchor]}),
+        )?;
+        one(db.execute("INSERT INTO foreground_user_stops VALUES(?1,?2,?3,coalesce((SELECT original_turn_id FROM foreground_slices WHERE attempt_id=?3 ORDER BY lease_generation LIMIT 1),?4),?4,?5)",params![l,input,attempt,turn,id])?)?;
         return Ok(true);
     }
     let raw:String=db.query_row("SELECT record_json FROM foreground_execution_records WHERE attempt_id=? AND turn_id=? AND record_id=turn_id",params![attempt,turn],|r|r.get(0))?;

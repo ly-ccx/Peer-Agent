@@ -333,7 +333,7 @@ pub(super) fn proven_read_only(
         || m["turnKind"] != if background { "wake" } else { "user" }
         || m["meta"]["diagnosticTiming"]["outcome"] != outcome
         || if outcome == "stopped" {
-            m["turnId"] != c.turn
+            m["turnId"] != c.turn || m["meta"]["userStopped"] != true
         } else if outcome == "yielded" {
             m["turnId"] != c.turn || m["meta"]["yieldCount"].as_u64().unwrap_or(0) == 0
         } else if background {
@@ -347,10 +347,25 @@ pub(super) fn proven_read_only(
     let mut seen = std::collections::HashSet::new();
     for round in m["rounds"].as_array().ok_or(Error::Invalid)? {
         for call in round["toolCalls"].as_array().into_iter().flatten() {
-            if !matches!(
-                call["capabilityId"].as_str(),
-                Some("local.delegation.get_session" | "local.file.read") | Some("local.file.list") if !background && outcome!="error" || call["capabilityId"]!="local.file.list"
-            ) || call["evidenceRef"].as_str().is_none_or(str::is_empty)
+            let denied_read = outcome == "stopped"
+                && !background
+                && call["capabilityId"] == "unknown"
+                && call["name"] == "list_objectives"
+                && call["effectStatus"] == "denied"
+                && call["dispatchOutcome"] == "not_dispatched"
+                && call["result"]["error"] == "tool_not_projected";
+            if !denied_read
+                && !matches!(
+                    call["capabilityId"].as_str(),
+                    Some("local.delegation.get_session" | "local.file.read")
+                )
+                && !(!background
+                    && matches!(outcome, "yielded" | "stopped")
+                    && matches!(
+                        call["capabilityId"].as_str(),
+                        Some("local.file.list" | "local.objective.list")
+                    ))
+                || call["evidenceRef"].as_str().is_none_or(str::is_empty)
                 || !matches!(
                     call["effectStatus"].as_str(),
                     Some("success" | "error" | "denied" | "failed")

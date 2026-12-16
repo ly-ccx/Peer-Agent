@@ -252,9 +252,19 @@ async fn full_bot_delegate_worker_evidence_verify_reply_and_policy_acceptance_lo
     let mut perm = AutoAllowPermission;
     let tick = host
         .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
-        .await
-        .unwrap();
-
+        .await;
+    let tick = tick.unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let paired:i64=db.query_row("SELECT count(*) FROM child_replies cr JOIN turn_attempts a ON a.attempt_id=cr.parent
+        JOIN turn_attempts b ON b.attempt_id=cr.background JOIN timeline_outbox t ON t.deterministic_message_id=cr.message_id
+        WHERE a.state='answered' AND b.state='answered' AND a.timeline_message_id=cr.message_id AND b.timeline_message_id=cr.message_id
+        AND a.input_id=? AND t.payload_json->>'$.replyTo[0]'=a.input_ref",[input_id],|r|r.get(0)).unwrap();
+    assert_eq!(paired, 1);
+    drop(db);
     assert!(tick.held_lease);
     assert_eq!(tick.inputs_consumed, 1);
     assert_eq!(tick.bot_turns_run, 1);
@@ -2492,7 +2502,7 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("StopBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     let cancel1 = CancellationToken::new();
     let cancel1_hook = cancel1.clone();
@@ -2583,32 +2593,33 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
     );
 
     let messages = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        .directory()
+        .read_interactions(&entry.workspace_id, 50, None)
         .unwrap()
-        .history
         .messages;
+    let private = private_records(home.path(), &conv_id);
     let stopped_card = messages
         .iter()
         .find(|m| m["kind"] == "system_card" && m["card"] == "agent_stopped")
         .expect("agent_stopped system_card persisted");
-    assert_eq!(stopped_card["replyTo"], json!(["input-in-stop-1"]));
+    let anchors = private.iter().find(|m| m["kind"] == "agent_turn").unwrap()["userInputs"].clone();
+    assert_eq!(stopped_card["replyTo"], anchors);
     assert!(
         stopped_card["partialReply"].is_null(),
         "tool-round prose stays out of the stop card"
     );
-    let mut trace = messages
+    let trace = private
         .iter()
         .find(|message| {
             message["kind"] == "agent_turn" && message["turnId"] == stopped_card["turnId"]
         })
         .unwrap()
         .clone();
-    hydrate_agent_turn_record(home.path(), &entry.workspace_id, &mut trace);
+
     assert_eq!(trace["rounds"][0]["text"], "Partial work before stop");
     assert_eq!(trace["publicUpdates"], json!([]));
 
-    let continuity = read_retry_continuity(&messages, &["input-in-stop-1".into()], None)
+    let continuity = read_retry_continuity(&private, &[anchors[0].as_str().unwrap().into()], None)
         .expect("read_retry_continuity reconstructs stopped turn");
     assert_eq!(continuity["outcome"], "stopped");
     assert_eq!(continuity["completedTools"][0]["name"], "list_objectives");
@@ -12044,7 +12055,7 @@ async fn adr152_g04_wake_times_out_but_interactive_turn_can_continue() {
         .bind_workspace(ws.path(), Some("Wake deadline"))
         .unwrap();
     let workspace = &entry.workspace_id;
-    let conversation = profile.agent_conversation_id.unwrap();
+    let conversation = host.logical_main(&profile).unwrap();
     completed_delivery_fixture(&host, workspace, &conversation, ws.path()).await;
     host.runner().set_wake_timeout(Duration::from_millis(100));
     let slow = || {
@@ -12081,6 +12092,21 @@ async fn adr152_g04_wake_times_out_but_interactive_turn_can_continue() {
             .unwrap()["content"],
         "Interactive result."
     );
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let states:(i64,i64,i64)=db.query_row("SELECT count(*),count(*) FILTER(WHERE attempt_kind='background' AND state='effect_unknown' AND lease_owner IS NULL AND timeline_message_id IS NULL),count(*) FILTER(WHERE attempt_kind='foreground' AND state='answered') FROM turn_attempts WHERE logical_conversation_id=? AND (attempt_kind='background' OR input_id='after-deadline')",[&conversation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(states, (2, 1, 1));
+    let before = server.requests.lock().unwrap().len();
+    assert!(matches!(before, 1 | 2));
+    let check = host
+        .tick_foreground(workspace, &model, json!({}), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(check.wake_turns_run, 0);
+    assert_eq!(server.requests.lock().unwrap().len(), before);
 }
 
 #[test]

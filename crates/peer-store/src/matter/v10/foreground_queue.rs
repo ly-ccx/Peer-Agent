@@ -205,8 +205,8 @@ impl MatterKernelV10 {
         key: &str,
     ) -> Result<Option<(String, i64)>> {
         let mut q=self.db.prepare("SELECT a.attempt_id,a.version FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
-         WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND a.attempt_kind='foreground' AND a.state='failed' AND a.retryable=1
-         AND a.superseded_by_attempt_id IS NULL AND ?4 IN (a.model_turn_id,a.input_ref,a.attempt_id,a.input_id)
+         WHERE c.workspace_id=?1 AND c.bot_id=?2 AND c.logical_conversation_id=?3 AND a.attempt_kind='foreground' AND (a.state='failed' OR (a.state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id AND s.turn_id=a.model_turn_id))) AND a.retryable=1
+         AND a.superseded_by_attempt_id IS NULL AND ?4 IN (a.model_turn_id,a.input_ref,a.attempt_id,a.input_id,'input-'||a.input_id,(SELECT original_turn_id FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id))
          AND NOT EXISTS(SELECT 1 FROM turn_attempts n WHERE n.parent_attempt_id=a.attempt_id) LIMIT 2")?;
         let mut rows = q.query(params![w, b, l, key])?;
         let found = rows
@@ -228,7 +228,7 @@ impl MatterKernelV10 {
         super::super::erasure::check_pending(&self.db).map_err(|_| Error::Fenced)?;
         let row=self.db.query_row("SELECT t.payload_json,t.payload_digest,t.deterministic_message_id FROM turn_attempts a
         JOIN logical_conversations c USING(logical_conversation_id)
-        JOIN timeline_outbox t ON t.target_logical_conversation_id=c.logical_conversation_id AND t.deterministic_message_id=a.timeline_message_id AND t.entity_id=a.attempt_id
+        JOIN timeline_outbox t ON t.target_logical_conversation_id=c.logical_conversation_id AND t.deterministic_message_id=a.timeline_message_id AND (t.entity_id=a.attempt_id OR EXISTS(SELECT 1 FROM child_replies cr WHERE cr.parent=a.attempt_id AND cr.background=t.entity_id AND cr.message_id=a.timeline_message_id))
         JOIN message_index i ON i.message_id=t.deterministic_message_id AND i.payload_digest=t.payload_digest
         WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.input_id=? AND a.state='answered'
         AND t.entity_kind='attempt' AND t.purpose='answer' AND t.state IN ('acked','committed')",

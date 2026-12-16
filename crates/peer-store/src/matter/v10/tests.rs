@@ -2747,6 +2747,10 @@ fn interrupted_write_or_missing_evidence_keeps_effect_unknown() -> Result<()> {
 #[test]
 fn suspended_requires_closed_readonly_slice_and_intact_checkpoint() -> Result<()> {
     for case in [
+        "slice_stop_write",
+        "slice_stop_missing",
+        "slice_stop_ok",
+        "slice_child_missing",
         "slice_write",
         "slice_no_evidence",
         "slice_corrupt",
@@ -2848,6 +2852,56 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                     )
                     .unwrap();
             }
+            if case == "slice_child_missing" {
+                assert!(matches!(
+                    k.wait_for_children(c, 2, &["worker".into()]),
+                    Err(Error::Unknown)
+                ));
+                assert_eq!(
+                    count(
+                        &k.db,
+                        "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown'"
+                    ),
+                    1
+                );
+                assert_eq!(count(&k.db, "SELECT count(*) FROM foreground_children"), 0);
+                assert!(!k.handoff_queue("w", "bot", &l)?.blockers.is_empty());
+                assert!(k.erase_workspace(f, false).is_err());
+                return Ok(());
+            }
+            if case.starts_with("slice_stop_") {
+                let row = json!({"kind":"agent_turn","id":"turn","turnId":"turn","turnKind":"user","userInputs":[claim.input_ref],
+                "meta":{"userStopped":true,"diagnosticTiming":{"outcome":"stopped"}},"rounds":[{"toolCalls":[{
+                "toolCallId":"tool","capabilityId":if case=="slice_stop_write"{"local.file.write"}else{"local.objective.list"},
+                "effectStatus":"success","evidenceRef":if case=="slice_stop_missing"{""}else{"proof"}}]}]});
+                k.record_foreground_execution(c, &row, &[])?;
+                k.transition_attempt(op("stop"), &id, claim.version + 1, Transition::Stopped(1))?;
+                let ok = case == "slice_stop_ok";
+                assert_eq!(
+                    count(&k.db, "SELECT count(*) FROM foreground_user_stops"),
+                    i64::from(ok)
+                );
+                assert_eq!(
+                    count(
+                        &k.db,
+                        "SELECT count(*) FROM timeline_outbox WHERE purpose='stopped'"
+                    ),
+                    i64::from(ok)
+                );
+                assert_eq!(
+                    count(
+                        &k.db,
+                        "SELECT count(*) FROM turn_attempts WHERE state='effect_unknown'"
+                    ),
+                    i64::from(!ok)
+                );
+                assert_eq!(
+                    k.retry_attempt(op("explicit"), &id, claim.version + 2)
+                        .is_ok(),
+                    ok
+                );
+                return Ok(());
+            }
             if case.starts_with("slice_") {
                 let row = json!({"kind":"agent_turn","id":"turn","turnId":"turn","turnKind":"user","meta":{"yieldCount":1,"diagnosticTiming":{"outcome":"yielded"}},"providerCheckpoint":{"messages":["private"]},"rounds":[{"toolCalls":[{
                     "toolCallId":"tool","capabilityId":if case=="slice_write"{"local.file.write"}else{"local.file.list"},
@@ -2873,6 +2927,10 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                 assert!(k.erase_workspace(f, false).is_err());
                 if case == "slice_cancel" {
                     assert_eq!(k.cancel_suspended(f, &l, "turn")?.as_deref(), Some("turn"));
+                    assert!(
+                        k.retry_attempt(op("invalid"), &id, claim.version + 3)
+                            .is_err()
+                    );
                     assert!(
                         k.claim_next_due_input(op("next"), &l, now + 40000)?
                             .is_none()
@@ -3260,6 +3318,18 @@ fn background_admission_is_private_idempotent_and_fenced() -> Result<()> {
             assert_eq!(count(&k.db, &format!("SELECT count(*) FROM {t}")), 0);
         }
         let maintenance = MaintenanceWriter::open_live(home.path())?;
+        for table in [
+            "foreground_user_stops",
+            "foreground_children",
+            "child_replies",
+        ] {
+            assert!(
+                maintenance
+                    .0
+                    .prepare(&format!("SELECT * FROM {table}"))
+                    .is_err()
+            );
+        }
         assert!(
             maintenance
                 .0

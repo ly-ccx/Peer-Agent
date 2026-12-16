@@ -3816,7 +3816,10 @@ impl ProjectAgentRunner {
             .unwrap_or_default()
         };
         let interrupted = match &logical {
-            Some(t) if opts.kind == "user" => t.previous_interruption()?,
+            Some(t) if opts.kind == "user" => t.previous_interruption()?.filter(|row| {
+                row["meta"]["userStopped"] != true
+                    || row["meta"]["stoppedRoute"] == json!(model.checkpoint_route())
+            }),
             _ => None,
         };
         let explicit_retry_turn = interrupted
@@ -6556,6 +6559,13 @@ impl ProjectAgentRunner {
             }
             if cooperative_yield && outcome_label == "yielded" {
                 agent_turn_msg["providerCheckpoint"] = json!(provider_checkpoint);
+            }
+            if matches!(final_end, TurnEndKind::UserStopped) {
+                agent_turn_msg["meta"]["userStopped"] = json!(true);
+                agent_turn_msg["meta"]["stoppedRoute"] = json!(model.checkpoint_route());
+            }
+            if let TurnEndKind::AwaitingChildren { session_ids } = &final_end {
+                agent_turn_msg["meta"]["waitingChildren"] = json!(session_ids);
             }
             t.private(&agent_turn_msg)?;
             true

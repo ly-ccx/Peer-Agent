@@ -158,6 +158,7 @@ impl Turn {
             return match result.end {
                 TurnEndKind::ReplyCommitted { .. }
                 | TurnEndKind::Yielded
+                | TurnEndKind::AwaitingChildren { .. }
                 | TurnEndKind::UserStopped => Ok(None),
                 TurnEndKind::Failed { code } if code == "model_stream_incomplete" => {
                     self.interrupted = Some(result.tool_calls);

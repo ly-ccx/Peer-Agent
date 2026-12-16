@@ -330,6 +330,7 @@ impl NativeProjectHost {
                             out.end,
                             TurnEndKind::ReplyCommitted { .. }
                                 | TurnEndKind::Yielded
+                                | TurnEndKind::AwaitingChildren { .. }
                                 | TurnEndKind::UserStopped
                         ) => {}
                     _ if let Some(v) = fg

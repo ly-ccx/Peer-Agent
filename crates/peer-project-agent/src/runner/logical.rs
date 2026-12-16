@@ -384,8 +384,13 @@ impl crate::NativeProjectHost {
                 }
                 Ok(count)
             })
-            .map_err(|_| ProjectError::code("background_claim"))?
-        {
+            .map_err(|e| {
+                ProjectError::code(if matches!(e, db::Error::Unknown) {
+                    "background_effect_unknown"
+                } else {
+                    "background_claim"
+                })
+            })? {
             db::BackgroundClaim::New { attempt, turn } => (attempt, turn),
             db::BackgroundClaim::Completed { turn, message } => {
                 return Ok(AgentTurnOutcome {
@@ -477,7 +482,13 @@ impl crate::NativeProjectHost {
                 },
                 _ => db::BackgroundEnd::Unknown,
             };
-            k.end_background(ctx.token(), end).map_err(|_| denied())?;
+            match k.end_background(ctx.token(), end) {
+                Ok(()) => (),
+                Err(db::Error::Unknown) if matches!(&result,Ok(o) if matches!(&o.end,TurnEndKind::Failed{code} if code=="WAKE_TIMEOUT")) => {
+                    ()
+                }
+                _ => return Err(denied()),
+            }
         } else {
             for _ in 0..64 {
                 if k.commit_next_timeline_item(ctx.token().fence, l)
@@ -573,6 +584,11 @@ impl crate::NativeProjectHost {
             ),
         );
         let result = self.drive_logical(&ctx, &running, runner).await?;
+        if let TurnEndKind::AwaitingChildren { session_ids } = &result.end {
+            ctx.kernel()?
+                .wait_for_children(ctx.token(), result.tool_calls, session_ids)
+                .map_err(|_| denied())?;
+        }
         if matches!(result.end, TurnEndKind::Yielded | TurnEndKind::UserStopped) {
             let stop = matches!(result.end, TurnEndKind::UserStopped);
             let transition = if stop {

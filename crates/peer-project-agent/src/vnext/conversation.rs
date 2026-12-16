@@ -16,7 +16,7 @@ pub(crate) fn message(workspace: &str, row: Value) -> Option<Value> {
         ("input", "input") => {
             json!({"kind":"user_input","role":"user","inputId":p["input"],"content":p["text"],"matterId":p["matterId"]})
         }
-        ("attempt", "answer") if p["message"].is_object() => p["message"].clone(),
+        ("attempt", "answer" | "stopped") if p["message"].is_object() => p["message"].clone(),
         ("attempt", "answer") => {
             json!({"kind":"agent_reply","role":"assistant","attemptId":p["attemptId"],"replyTo":p["replyTo"],"content":p["text"]})
         }

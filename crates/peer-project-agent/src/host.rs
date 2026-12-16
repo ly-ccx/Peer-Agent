@@ -2064,6 +2064,7 @@ impl NativeProjectHost {
         .await;
         let outcome = match outcome {
             Ok(outcome) => outcome,
+            Err(error) if error.code == "background_effect_unknown" => return Ok(None),
             Err(error) => {
                 self.supervisor.settle_coordination_wakes(
                     workspace_id,
@@ -2086,6 +2087,9 @@ impl NativeProjectHost {
         };
         if !self.holds_lease_generation(workspace_id, &epoch) {
             return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        if matches!(&outcome.end,TurnEndKind::Failed{code} if code=="WAKE_TIMEOUT") {
+            return Ok(Some(outcome));
         }
         self.record_failure_hold(
             &hold_key,

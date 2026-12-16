@@ -459,7 +459,7 @@ pub fn read(
         let id = &a.attempt_id;
         // Private execution-slot phases are still one unfinished user turn in V1.
         let st = match a.state.as_str() {
-            "suspended" | "parked" => AttemptState::Running,
+            "waiting_children" | "suspended" | "parked" => AttemptState::Running,
             other => state(other)?,
         };
         let mut ids = vec![];
@@ -467,12 +467,14 @@ pub fn read(
             .superseded_by_attempt_id
             .as_ref()
             .and_then(|id| s.attempts.iter().find(|x| x.attempt_id == *id));
-        if replacement.is_none() && matches!(st, AttemptState::Failed | AttemptState::EffectUnknown)
+        if replacement.is_none()
+            && (matches!(st, AttemptState::Failed | AttemptState::EffectUnknown)
+                || (st == AttemptState::Cancelled && a.retryable != 0))
         {
             let subject = ActionSubject::Attempt {
                 attempt_id: id.clone(),
             };
-            let mut act = if st == AttemptState::Failed {
+            let mut act = if st != AttemptState::EffectUnknown {
                 action(
                     subject,
                     id,
@@ -503,7 +505,7 @@ pub fn read(
             parent_attempt_id: a.parent_attempt_id.clone(),
             superseded_by_attempt_id: a.superseded_by_attempt_id.clone(),
             replacement_state: replacement.map(|x| match x.state.as_str() {
-                "suspended" | "parked" => "running".into(),
+                "waiting_children" | "suspended" | "parked" => "running".into(),
                 _ => x.state.clone(),
             }),
             state: st,

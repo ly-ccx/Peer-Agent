@@ -111,7 +111,7 @@ CREATE TABLE turn_attempts(
  attempt_kind TEXT NOT NULL DEFAULT 'foreground' CHECK(attempt_kind IN ('foreground','background')),
  input_id TEXT, input_ref TEXT, idempotency_key TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
  parent_attempt_id TEXT UNIQUE, superseded_by_attempt_id TEXT UNIQUE,
- state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','parked','suspended','answered','failed','cancelled','effect_unknown','deferred')),
+ state TEXT NOT NULL CHECK(state IN ('queued','preparing','running','parked','suspended','waiting_children','answered','failed','cancelled','effect_unknown','deferred')),
  failure_stage TEXT, failure_cause_code TEXT, diagnostic_json TEXT CHECK(json_valid(diagnostic_json)),
  user_safe_message TEXT, retryable INTEGER NOT NULL DEFAULT 0 CHECK(retryable IN (0,1)),
  timeline_message_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
@@ -124,7 +124,7 @@ CREATE TABLE turn_attempts(
     OR (attempt_kind='background' AND input_id IS NULL AND input_ref IS NULL AND parent_attempt_id IS NULL
         AND superseded_by_attempt_id IS NULL AND retryable=0 AND state IN ('running','answered','effect_unknown','cancelled','failed','deferred')
         AND (state!='failed' OR (timeline_message_id IS NULL AND diagnostic_json IS NOT NULL AND json_extract(diagnostic_json,'$.retryable') IS 0)))),
- CHECK(state!='suspended' OR (attempt_kind='foreground' AND timeline_message_id IS NULL AND lease_owner IS NULL AND lease_until IS NULL AND model_turn_id IS NOT NULL AND retryable=0)),
+ CHECK(state NOT IN ('suspended','waiting_children') OR (attempt_kind='foreground' AND timeline_message_id IS NULL AND lease_owner IS NULL AND lease_until IS NULL AND model_turn_id IS NOT NULL AND retryable=0)),
  CHECK(state!='deferred' OR (attempt_kind='background' AND timeline_message_id IS NULL AND diagnostic_json IS NULL AND failure_stage IS NULL AND failure_cause_code IS NULL AND user_safe_message IS NULL AND retryable=0)),
  CHECK(state!='effect_unknown' OR retryable=0)) STRICT;
 CREATE TABLE background_admissions(
@@ -352,6 +352,31 @@ CREATE TABLE foreground_execution_state(
  PRIMARY KEY(logical_conversation_id,generation,attempt_no,turn_id)
 ) STRICT;
 
+CREATE TABLE foreground_children(
+ logical_conversation_id TEXT NOT NULL, input_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
+ generation INTEGER NOT NULL, session_id TEXT NOT NULL, epoch INTEGER NOT NULL CHECK(epoch>=0),
+ worker_id TEXT NOT NULL, plan_id TEXT NOT NULL,
+ PRIMARY KEY(attempt_id,session_id), UNIQUE(logical_conversation_id,session_id,epoch),
+ FOREIGN KEY(logical_conversation_id,input_id,attempt_id) REFERENCES turn_attempts(logical_conversation_id,input_id,attempt_id)
+) STRICT;
+CREATE TRIGGER immutable_child BEFORE UPDATE ON foreground_children
+ BEGIN SELECT RAISE(ABORT,'immutable_child'); END;
+CREATE TABLE child_replies(
+ parent TEXT PRIMARY KEY REFERENCES turn_attempts(attempt_id),
+ background TEXT NOT NULL REFERENCES background_admissions(attempt_id),
+ message_id TEXT NOT NULL
+) STRICT;
+CREATE TRIGGER immutable_child_reply BEFORE UPDATE ON child_replies
+ BEGIN SELECT RAISE(ABORT,'immutable_child_reply'); END;
+CREATE TABLE foreground_user_stops(
+ logical_conversation_id TEXT NOT NULL, input_id TEXT NOT NULL, attempt_id TEXT PRIMARY KEY,
+ original_turn_id TEXT NOT NULL, turn_id TEXT NOT NULL UNIQUE, card_id TEXT NOT NULL UNIQUE,
+ FOREIGN KEY(logical_conversation_id,input_id,attempt_id) REFERENCES turn_attempts(logical_conversation_id,input_id,attempt_id),
+ FOREIGN KEY(attempt_id,original_turn_id) REFERENCES execution_turns(attempt_id,turn_id),
+ FOREIGN KEY(attempt_id,turn_id) REFERENCES foreground_execution_state(attempt_id,turn_id)
+) STRICT;
+CREATE TRIGGER immutable_user_stop BEFORE UPDATE ON foreground_user_stops
+ BEGIN SELECT RAISE(ABORT,'immutable_user_stop'); END;
 CREATE TABLE foreground_slices(
  logical_conversation_id TEXT NOT NULL, input_id TEXT NOT NULL, attempt_id TEXT NOT NULL,
  lease_generation INTEGER NOT NULL CHECK(lease_generation>0),

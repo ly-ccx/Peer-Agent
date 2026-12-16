@@ -200,7 +200,7 @@ impl MatterKernelV10 {
             let candidate:(String,Option<String>)=db.query_row("SELECT a.logical_conversation_id,i.binding_json FROM turn_attempts a
                 JOIN logical_conversations l USING(logical_conversation_id)
                 JOIN input_admissions i USING(logical_conversation_id,input_id)
-                WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND a.state='failed' AND a.retryable=1 AND a.attempt_kind='foreground'
+                WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND (a.state='failed' OR (a.state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id AND s.turn_id=a.model_turn_id))) AND a.retryable=1 AND a.attempt_kind='foreground'
                 AND a.superseded_by_attempt_id IS NULL",params![parent,version,op.fence.workspace],|r|Ok((r.get(0)?,r.get(1)?,))).optional()?.ok_or(Error::Conflict)?;
             let (l,binding)=candidate;
             if binding.as_deref().is_none_or(|raw| serde_json::from_str(raw).map_or(true, |a| !authorize(&a))) {
@@ -227,7 +227,7 @@ impl MatterKernelV10 {
                   turn_attempts(attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at,parent_attempt_id)
                   SELECT ?,logical_conversation_id,input_id,input_ref,?,fingerprint,'queued',?,?,attempt_id FROM
                   turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE attempt_id=? AND
-                  turn_attempts.version=? AND workspace_id=? AND attempt_kind='foreground' AND state='failed' AND retryable=1 AND
+                  turn_attempts.version=? AND workspace_id=? AND attempt_kind='foreground' AND (state='failed' OR (state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=turn_attempts.attempt_id AND s.turn_id=turn_attempts.model_turn_id))) AND retryable=1 AND
                   superseded_by_attempt_id IS NULL",
                 params![
                     attempt,
@@ -330,7 +330,7 @@ impl MatterKernelV10 {
                         } else {model=Some(turn);"running"}
                     }
                     Transition::Suspend(n) if state=="running"=>if slices::close(db,op.fence,&l,attempt,n,false).unwrap_or(false){"suspended"}else{"effect_unknown"},
-                    Transition::Stopped(n) if state=="running"=>if slices::close(db,op.fence,&l,attempt,n,true).unwrap_or(false){"cancelled"}else{"effect_unknown"},
+                    Transition::Stopped(n) if state=="running"=>if slices::close(db,op.fence,&l,attempt,n,true)?{"cancelled"}else{"effect_unknown"},
                     Transition::Answered if state == "running" || proof.is_some() => "answered",
                     Transition::Interrupted(_,count) if state!="running" || !foreground_records::can_retry_stream(db,op.fence,&l,attempt,count).unwrap_or(false) => "effect_unknown",
                     Transition::Interrupted(failure,_) | Transition::Failed(failure) => {
@@ -355,7 +355,7 @@ impl MatterKernelV10 {
                 };
                 one(db.execute(
                     "UPDATE turn_attempts SET
-                      state=?,lease_owner=CASE WHEN ?1 IN ('preparing','running') THEN lease_owner END,lease_until=CASE WHEN ?1 IN ('preparing','running') THEN lease_until END,model_turn_id=coalesce(?,model_turn_id),failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=?,retryable=?,updated_at=?,version=version+1
+                      state=?,lease_owner=CASE WHEN ?1 IN ('preparing','running') THEN lease_owner END,lease_until=CASE WHEN ?1 IN ('preparing','running') THEN lease_until END,model_turn_id=coalesce(?,model_turn_id),failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=?,retryable=CASE WHEN ?1='cancelled' THEN EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=turn_attempts.attempt_id) ELSE ? END,updated_at=?,version=version+1
                       WHERE attempt_id=? AND version=? AND state=?",
                     params![
                         to,
@@ -375,7 +375,7 @@ impl MatterKernelV10 {
                     && matches!(to, "running" | "answered" | "cancelled")
                 {
                     db.execute("UPDATE turn_attempts SET superseded_by_attempt_id=?,version=version+1,updated_at=? WHERE
-                      attempt_id=? AND state='failed' AND superseded_by_attempt_id IS NULL", params![attempt, op.fence.now, parent])?;
+                      attempt_id=? AND state IN ('failed','cancelled') AND superseded_by_attempt_id IS NULL", params![attempt, op.fence.now, parent])?;
                 }
                 Ok(attempt.into())
             },

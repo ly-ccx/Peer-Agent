@@ -174,6 +174,7 @@ impl MatterKernelV10 {
     AND digest=? AND record_json IS NOT NULL AND memory_tokens=?")?.exists(params![c.logical,c.generation,c.attempt,c.turn,id,digest,tokens])?{return Err(Error::OperationConflict)}
         if terminal {
             super::foreground_state::close(&tx, c, record, &tokens)?;
+            children::finish(&tx, c)?;
             one(tx.execute("UPDATE turn_attempts SET state='answered',version=version+1,updated_at=?,lease_owner=NULL,lease_until=NULL
                 WHERE attempt_id=? AND state='running' AND timeline_message_id IS NOT NULL AND lease_generation=? AND model_turn_id=?
                 AND EXISTS(SELECT 1 FROM control_operations o JOIN timeline_outbox t ON t.deterministic_message_id=turn_attempts.timeline_message_id
@@ -241,7 +242,11 @@ impl MatterKernelV10 {
                 meta.remove("runtimeIdentity");
             }
         }
-        public["replyTo"] = json!(input.iter().collect::<Vec<_>>());
+        if let Some(anchor) = input {
+            public["replyTo"] = json!([anchor]);
+        } else {
+            children::authorize(&tx, &self.root, c, &mut public)?;
+        }
         public["turnId"] = json!(c.turn);
         public["createdAt"] = json!(at);
         public["id"] = json!(deterministic_message_id(
@@ -435,7 +440,7 @@ impl MatterKernelV10 {
               AND p.input_id=a.input_id AND p.input_ref=a.input_ref AND p.fingerprint=a.fingerprint
             JOIN foreground_execution_records r ON r.logical_conversation_id=p.logical_conversation_id AND r.attempt_id=p.attempt_id
               AND r.turn_id=p.model_turn_id AND r.record_id=r.turn_id
-            WHERE a.attempt_id=? AND r.generation=? AND p.state='failed' AND p.timeline_message_id IS NULL AND p.superseded_by_attempt_id=a.attempt_id",
+            WHERE a.attempt_id=? AND r.generation=? AND (p.state='failed' OR (p.state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=p.attempt_id AND s.turn_id=p.model_turn_id))) AND p.timeline_message_id IS NULL AND p.superseded_by_attempt_id=a.attempt_id",
             params![c.attempt,c.generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let Some((raw, digest, anchor)) = row else {
             return Ok(None);
@@ -445,7 +450,8 @@ impl MatterKernelV10 {
         }
         let record: Value = serde_json::from_str(&raw)?;
         Ok(
-            (record["meta"]["streamInterrupted"] == true
+            ((record["meta"]["streamInterrupted"] == true
+                || record["meta"]["userStopped"] == true)
                 && record["userInputs"] == json!([anchor]))
             .then_some(record),
         )

@@ -1257,23 +1257,24 @@ async fn stop_response_aborts_slow_turn_and_retry_completes() {
     assert_eq!(stop_res["ok"], true, "stopResponse failed: {stop_res}");
     assert_eq!(stop_res["stopping"], true);
 
-    // Wait until turn finishes (activity becomes idle / finishedAt set)
+    // Activity can become idle before the private terminal record has been committed.
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let st = client
-            .call("project.bot.hostStatus", json!({ "workspaceId": ws_id }))
-            .await;
-        if st["agentStatuses"][&ws_id].as_str() == Some("idle")
-            || st["activities"][&ws_id]["finishedAt"].is_string()
-        {
+        let (state,n):(String,i64)=db.query_row("SELECT state,(SELECT count(*) FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id AND s.turn_id=a.model_turn_id) FROM turn_attempts a WHERE a.model_turn_id=?",[&turn_id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        if state == "cancelled" {
+            assert_eq!(n, 1);
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for stopped turn to settle: {st}"
-        );
+        assert_eq!(state, "running");
+        assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+    drop(db);
 
     let ret = client
         .call(
