@@ -836,3 +836,224 @@ fn v10_timeline_o1_sealed_segments() -> Result<()> {
     assert_eq!(fs::metadata(active)?.len(), size - 1);
     Ok(())
 }
+#[test]
+fn v10_scheduler_leases_projection_and_context() -> Result<()> {
+    let (_tmp, mut k, l) = fixture()?;
+    let filter = DueScheduleFilter::default();
+    let empty = k.peek_next_due_work(100, &filter)?;
+    assert!(empty.ready_items.is_empty());
+    assert_eq!(empty.next_wakeup_at_ms, Some(10100));
+    let id = k.enqueue_input(op("input"), &l, "input", "hi")?;
+    k.post_question(op("ask"), R, 1, &json!({"q":"hi"}))?;
+    let context = k.read_task_turn_context("w", "m", "r", 0, Some(1), 8)?;
+    assert_eq!(context.target.unwrap().seq, 1);
+    assert!(k.read_task_turn_context("w", "m", "r", 1, None, 8).is_err());
+    assert!(k.resolve_run_authority("w", "s", 0, 1)?.is_some());
+    assert!(k.resolve_run_authority("other", "s", 0, 1)?.is_none());
+    assert!(k.resolve_run_authority("w", "s", 1, 1)?.is_none());
+    assert!(
+        k.read_bot_projection_snapshot("w", "other", &l, None, 10)
+            .is_err()
+    );
+    let p = k.read_bot_projection_snapshot("w", "bot", &l, None, 10)?;
+    assert_eq!(p.attempts[0].attempt_id, id);
+    assert_eq!(p.mailbox.len(), 1);
+    let mut busy = DueScheduleFilter::default();
+    busy.busy_background_bots.insert(("w".into(), "bot".into()));
+    busy.busy_foreground_bots.insert(("w".into(), "bot".into()));
+    let schedule = k.peek_next_due_work(100, &busy)?;
+    assert!(
+        schedule
+            .ready_items
+            .iter()
+            .all(|i| i.kind == DueKind::Timeline)
+    );
+    assert!(schedule.next_wakeup_at_ms.is_none_or(|t| t > 100));
+    let claimed = k.claim_next_due_input(op("claim"), &l, 150)?.unwrap();
+    assert_eq!(claimed.attempt_id, id);
+    assert_eq!(
+        k.reclaim_expired_leases_batch(
+            Operation {
+                fence: Fence { now: 160, ..F },
+                key: "reclaim"
+            },
+            100
+        )?
+        .inputs,
+        1
+    );
+    k.set_workspace_mode("w", "host", 1, 160, WorkspaceMode::Paused)?;
+    assert!(k.enqueue_input(op("denied"), &l, "other", "hi").is_err());
+    assert!(
+        k.acquire_or_renew_workspace_lease("w", "new", None, 170, 500)
+            .is_err()
+    );
+    assert_eq!(
+        k.acquire_or_renew_workspace_lease("w", "new", Some(1), 170, 500)?
+            .generation,
+        2
+    );
+    Ok(())
+}
+#[test]
+fn v10_scheduler_empty_and_model_breakers() -> Result<()> {
+    use ModelBreakerDecision::*;
+    let tmp = tempfile::tempdir()?;
+    let mut k = MatterKernelV10::open_isolated(tmp.path())?;
+    k.initialize_workspace(F, 100000, "bot")?;
+    assert_eq!(
+        k.peek_next_due_work(100, &Default::default())?
+            .next_wakeup_at_ms,
+        None
+    );
+    k.record_model_breaker_failure(op("config"), "p", "config", 1, true)?;
+    assert_eq!(k.is_model_breaker_open("w", "p", "config", 1, 99999)?, Open);
+    assert_eq!(
+        k.is_model_breaker_open("w", "p", "config", 2, 99999)?,
+        Closed
+    );
+    k.record_model_breaker_failure(op("first"), "p", "network", 1, false)?;
+    assert_eq!(
+        k.peek_next_due_work(100, &Default::default())?
+            .next_wakeup_at_ms,
+        Some(60100)
+    );
+    assert_eq!(
+        k.is_model_breaker_open("w", "p", "network", 1, 60100)?,
+        ProbeDue
+    );
+    let later = |key| Operation {
+        key,
+        fence: Fence { now: 60100, ..F },
+    };
+    assert!(k.claim_model_breaker_probe(later("probe"), "p", "network", 1)?);
+    assert!(!k.claim_model_breaker_probe(later("other"), "p", "network", 1)?);
+    assert_eq!(
+        k.record_model_breaker_failure(later("second"), "p", "network", 1, false)?
+            .probe_at,
+        None
+    );
+    k.reset_model_breaker_on_success(later("reset"), "p", "network", 1)?;
+    assert_eq!(
+        k.is_model_breaker_open("w", "p", "network", 1, 60101)?,
+        Closed
+    );
+    Ok(())
+}
+#[test]
+fn v10_scheduler_six_sources_gate_and_wait_cas() -> Result<()> {
+    let (_tmp, mut k, l) = fixture()?;
+    k.enqueue_input(op("q"), &l, "in", "hi")?;
+    k.post_notice(op("n"), R, &json!({"message":"ready"}))?;
+    k.record_model_breaker_failure(op("b"), "provider", "network", 1, false)?;
+    k.db.execute_batch("INSERT INTO decision_gates VALUES('g','w','m',1,'','[{}]','open',NULL,'r','t','t',1);
+INSERT INTO event_waits VALUES('wait','w','w','m',NULL,'timer_once',1,'{}','s','{}','t',103,'armed',NULL,'t','t',1);
+INSERT INTO event_waits VALUES('other','w','w',NULL,'c','timer_once',1,'{}','s','{}','t',104,'armed',NULL,'t','t',1);
+INSERT INTO matter_orphan_epochs VALUES('w','m',1,100,102,NULL,'pending');
+UPDATE model_breakers SET probe_at=101;")?;
+    let schedule = k.peek_next_due_work(105, &Default::default())?;
+    assert_eq!(schedule.ready_items.len(), 6);
+    assert!(
+        schedule
+            .ready_items
+            .windows(2)
+            .all(|p| p[0].due_at_ms <= p[1].due_at_ms)
+    );
+    k.answer_decision_gate(op("gate"), "g", 1, &json!(["yes"]))?;
+    assert!(
+        k.answer_decision_gate(op("stale"), "g", 1, &json!(["no"]))
+            .is_err()
+    );
+    k.settle_bound_event_wait_with_notice(op("wait"), "wait", R, &json!({}))?;
+    assert!(
+        k.settle_bound_event_wait_with_notice(op("late"), "wait", R, &json!({}))
+            .is_err()
+    );
+    assert!(
+        k.settle_bound_event_wait_with_notice(op("other"), "other", R, &json!({}))
+            .is_err()
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM event_waits WHERE status='armed'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE kind='notice'"
+        ),
+        2
+    );
+    Ok(())
+}
+#[test]
+fn v10_independent_foreground_and_background() -> Result<()> {
+    let (_tmp, mut k, l) = fixture()?;
+    k.enqueue_input(op("input"), &l, "in", "hello")?;
+    k.post_notice(op("mail"), R, &json!({}))?;
+    for lane in 0..3 {
+        let mut f = DueScheduleFilter::default();
+        let blocked = match lane {
+            0 => &mut f.busy_foreground_bots,
+            1 => &mut f.busy_background_bots,
+            _ => &mut f.open_breaker_bots,
+        };
+        blocked.insert(("w".into(), "bot".into()));
+        let ready = k.peek_next_due_work(100, &f)?.ready_items;
+        assert_eq!(ready.iter().any(|i| i.kind == DueKind::Input), lane != 0);
+        assert_eq!(ready.iter().any(|i| i.kind == DueKind::Mail), lane == 0);
+    }
+    Ok(())
+}
+#[test]
+fn v10_committed_unleased_head_recovers_before_pending() -> Result<()> {
+    let (_tmp, mut k, l) = fixture()?;
+    for key in ["first", "next"] {
+        k.enqueue_input(op(key), &l, key, key)?;
+    }
+    let first = k.commit_next_timeline_item(F, &l)?.unwrap();
+    // Preserve the durable index and bytes, removing only the final ack.
+    k.db.execute(
+        "UPDATE timeline_outbox SET state='committed',lease_until=NULL WHERE seq=1",
+        [],
+    )?;
+    let ready = k.peek_next_due_work(100, &Default::default())?.ready_items;
+    assert!(
+        ready
+            .iter()
+            .any(|i| i.kind == DueKind::TimelineExpiry && i.key == l)
+    );
+    assert!(!ready.iter().any(|i| i.kind == DueKind::Timeline));
+    assert_eq!(k.commit_next_timeline_item(F, &l)?, Some(first));
+    assert!(
+        k.peek_next_due_work(100, &Default::default())?
+            .ready_items
+            .iter()
+            .any(|i| i.kind == DueKind::Timeline)
+    );
+    assert!(k.commit_next_timeline_item(F, &l)?.is_some());
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM timeline_outbox WHERE state='acked'"
+        ),
+        2
+    );
+    Ok(())
+}
+#[test]
+fn v10_settled_authority_is_read_only() -> Result<()> {
+    let (_tmp, mut k, _) = fixture()?;
+    assert!(k.resolve_active_run_authority("w", "s", 0, 1)?.is_some());
+    k.settle_run(op("end"), R, evidence("report"))?;
+    let rec = k.resolve_run_authority("w", "s", 0, 1)?.unwrap();
+    assert!(!rec.is_active_run);
+    assert_eq!(rec.run.state, "settled");
+    assert!(k.resolve_active_run_authority("w", "s", 0, 1)?.is_none());
+    assert!(k.resolve_run_authority("other", "s", 0, 1)?.is_none());
+    assert!(k.resolve_run_authority("w", "s", 1, 1)?.is_none());
+    Ok(())
+}

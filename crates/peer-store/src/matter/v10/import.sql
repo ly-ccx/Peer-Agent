@@ -1,8 +1,8 @@
--- Existing Matter scope is the bot key. Imported workspaces stay paused pending binding proof.
+-- Only proven bindings can own a logical conversation.
 INSERT INTO workspace_writer(workspace_id,generation,owner,lease_until,mode)
- SELECT DISTINCT scope,1,'migration',0,'paused' FROM legacy.matters;
+ SELECT DISTINCT workspace,1,'migration',0,'paused' FROM bindings;
 INSERT INTO logical_conversations(logical_conversation_id,workspace_id,bot_id)
- SELECT lower(hex(randomblob(16))),workspace_id,workspace_id FROM workspace_writer;
+ SELECT DISTINCT sha256(json_array('logical',workspace,bot)),workspace,bot FROM bindings WHERE bot IS NOT NULL;
 INSERT INTO legacy_map
  SELECT workspace_id,'conversation',bot_id,logical_conversation_id,sha256(bot_id),'{}','mapped' FROM logical_conversations;
 INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,
@@ -20,7 +20,7 @@ INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,
  round(unixepoch(m.last_effective_change_at,'subsec')*1000),round(unixepoch(m.created_at,'subsec')*1000),
  m.activity_seq,json_extract(document,'$.waiting'),json_extract(document,'$.delivery'),
  json_object('reason',cancel_reason,'settling',cancel_settling)
- FROM legacy.matters m JOIN logical_conversations l ON l.workspace_id=m.scope;
+ FROM legacy.matters m JOIN bindings b USING(matter_id) JOIN logical_conversations l ON l.workspace_id=b.workspace AND l.bot_id=b.bot;
 INSERT INTO matter_view_meta(matter_id,title) SELECT matter_id,title FROM legacy.matters;
 INSERT INTO legacy_map SELECT scope,'matter',matter_id,matter_id,sha256(document),document,'mapped' FROM legacy.matters;
 INSERT INTO legacy_map SELECT m.scope,'wake',cast(o.id AS TEXT),NULL,sha256(o.payload_json),

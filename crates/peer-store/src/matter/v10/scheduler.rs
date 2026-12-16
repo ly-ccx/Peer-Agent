@@ -1,0 +1,455 @@
+use super::*;
+use std::collections::HashSet;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WorkspaceMode {
+    Active,
+    Paused,
+}
+#[derive(Debug)]
+pub struct WorkspaceWriterState {
+    pub generation: i64,
+    pub owner: String,
+    pub lease_until: i64,
+    pub mode: WorkspaceMode,
+    pub projection_seq: i64,
+}
+pub(super) fn writer(db: &Connection, w: &str) -> Result<Option<WorkspaceWriterState>> {
+    Ok(db
+        .query_row("SELECT generation,owner,lease_until,mode,projection_seq FROM workspace_writer WHERE workspace_id=?", [w], |r| {
+            Ok(WorkspaceWriterState {
+                generation: r.get(0)?,
+                owner: r.get(1)?,
+                lease_until: r.get(2)?,
+                mode: if r.get::<_, String>(3)? == "active" {
+                    WorkspaceMode::Active
+                } else {
+                    WorkspaceMode::Paused
+                },
+                projection_seq: r.get(4)?,
+            })
+        })
+        .optional()?)
+}
+#[derive(Default)]
+pub struct DueScheduleFilter {
+    pub busy_foreground_bots: HashSet<(String, String)>,
+    pub busy_background_bots: HashSet<(String, String)>,
+    pub open_breaker_bots: HashSet<(String, String)>,
+}
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DueKind {
+    Input,
+    InputExpiry,
+    Mail,
+    MailExpiry,
+    Timeline,
+    TimelineExpiry,
+    Wait,
+    Orphan,
+    Probe,
+    RunExpiry,
+}
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DueItem {
+    pub due_at_ms: i64,
+    pub workspace_id: String,
+    pub bot_id: String,
+    pub kind: DueKind,
+    pub key: String,
+}
+#[derive(Default)]
+pub struct DueScheduleSnapshot {
+    pub ready_items: Vec<DueItem>,
+    pub next_wakeup_at_ms: Option<i64>,
+}
+#[derive(Debug, Serialize, serde::Deserialize)]
+pub struct ClaimedTurnAttempt {
+    pub attempt_id: String,
+    pub input_id: String,
+    pub input_ref: String,
+    pub lease_generation: i64,
+    pub version: i64,
+}
+#[derive(Default, Serialize, serde::Deserialize)]
+pub struct ReclaimedLeaseSummary {
+    pub mail: usize,
+    pub inputs: usize,
+    pub runs: usize,
+}
+
+impl MatterKernelV10 {
+    pub fn workspace_writer_state(&self, w: &str) -> Result<Option<WorkspaceWriterState>> {
+        writer(&self.db, w)
+    }
+    pub fn acquire_or_renew_workspace_lease(
+        &mut self,
+        w: &str,
+        owner: &str,
+        expected: Option<i64>,
+        now: i64,
+        ttl: i64,
+    ) -> Result<WorkspaceWriterState> {
+        if w.is_empty() || owner.is_empty() || ttl <= 0 {
+            return Err(Error::Invalid);
+        }
+        let until = now.checked_add(ttl).ok_or(Error::Invalid)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        version(&tx)?;
+        match writer(&tx, w)? {
+            None if expected.is_none() => {
+                tx.execute(
+                    "INSERT INTO workspace_writer VALUES(?,1,?,?,'paused',0)",
+                    params![w, owner, until],
+                )?;
+            }
+            Some(s) => {
+                let takeover = s.owner != owner || s.lease_until <= now;
+                if (takeover || expected.is_some()) && expected != Some(s.generation) {
+                    return Err(Error::Fenced);
+                }
+                one(tx.execute("UPDATE workspace_writer SET owner=?,lease_until=?,generation=generation+? WHERE workspace_id=? AND
+            generation=?", params![owner, until, takeover, w, s.generation])?)?;
+            }
+            _ => return Err(Error::Fenced),
+        }
+        let s = writer(&tx, w)?.ok_or(Error::Corrupt)?;
+        tx.commit()?;
+        Ok(s)
+    }
+    pub fn set_workspace_mode(
+        &mut self,
+        w: &str,
+        owner: &str,
+        g: i64,
+        now: i64,
+        mode: WorkspaceMode,
+    ) -> Result<WorkspaceWriterState> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        version(&tx)?;
+        let name = match mode {
+            WorkspaceMode::Active => {
+                if tx.prepare("SELECT 1 FROM data_migration_markers WHERE workspace_id=? AND state IN ('copying','quarantined')")?.exists([w])? || tx.prepare("SELECT 1 FROM legacy_map WHERE workspace_id=? AND disposition='unknown'")?.exists([w])? {
+                    return Err(Error::Unknown);
+                }
+                if tx.prepare("SELECT 1 FROM legacy_map WHERE workspace_id=?1 AND NOT EXISTS(SELECT 1 FROM data_migration_markers
+            WHERE workspace_id=?1 AND migration=10)")?.exists([w])? {
+                    return Err(Error::Unknown);
+                }
+                tx.execute("UPDATE data_migration_markers SET state='active',updated_at=?,revision=revision+1 WHERE
+            workspace_id=? AND state='verified'", params![now, w])?;
+                "active"
+            }
+            WorkspaceMode::Paused => "paused",
+        };
+        one(tx.execute("UPDATE workspace_writer SET generation=generation+(mode='paused' AND
+            ?1='active'),mode=?1,projection_seq=projection_seq+1 WHERE workspace_id=?2 AND owner=?3 AND
+            generation=?4 AND lease_until>?5", params![name, w, owner, g, now])?)?;
+        let s = writer(&tx, w)?.ok_or(Error::Corrupt)?;
+        tx.commit()?;
+        Ok(s)
+    }
+    pub fn claim_next_due_input(
+        &mut self,
+        op: Operation,
+        l: &str,
+        until: i64,
+    ) -> Result<Option<ClaimedTurnAttempt>> {
+        let f = op.fence;
+        if until <= f.now {
+            return Err(Error::Invalid);
+        }
+        let receipt = self.write_tx(op, "claim_input", None, (l, until), |db| {
+            let item = db
+                .query_row(
+                    "UPDATE turn_attempts SET
+            state='preparing',lease_owner=?1,lease_until=?2,lease_generation=lease_generation+1,version=version+1,updated_at=?3
+            WHERE attempt_id=(SELECT attempt_id FROM turn_attempts JOIN logical_conversations
+            USING(logical_conversation_id) WHERE workspace_id=?4 AND logical_conversation_id=?5 AND
+            state='queued' AND created_at<=?3 ORDER BY created_at,attempt_id LIMIT 1) AND state='queued'
+            RETURNING attempt_id,input_id,input_ref,lease_generation,version",
+                    params![f.owner, until, f.now, f.workspace, l],
+                    |r| {
+                        Ok(ClaimedTurnAttempt {
+                            attempt_id: r.get(0)?,
+                            input_id: r.get(1)?,
+                            input_ref: r.get(2)?,
+                            lease_generation: r.get(3)?,
+                            version: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(serde_json::to_string(&item)?)
+        })?;
+        Ok(serde_json::from_str(&receipt)?)
+    }
+    pub fn reclaim_expired_leases_batch(
+        &mut self,
+        op: Operation,
+        limit: usize,
+    ) -> Result<ReclaimedLeaseSummary> {
+        let f = op.fence;
+        let receipt = self.write_tx(op, "reclaim", None, limit, |db| {
+            let mut left = limit.min(32);
+            let mail = db.execute("UPDATE worker_mailbox SET state='unknown',version=version+1 WHERE rowid IN (SELECT b.rowid FROM
+            worker_mailbox b JOIN matter_runs r USING(run_id) WHERE b.state='leased' AND lease_until<=? AND
+            scope=? ORDER BY lease_until LIMIT ?)", params![f.now, f.workspace, left])?;
+            left -= mail;
+            let inputs = db.execute("UPDATE turn_attempts SET state='effect_unknown',retryable=0,version=version+1,updated_at=?1 WHERE
+            rowid IN (SELECT t.rowid FROM turn_attempts t JOIN logical_conversations
+            USING(logical_conversation_id) WHERE state IN ('running','preparing') AND lease_until<=?1 AND
+            workspace_id=?2 ORDER BY lease_until LIMIT ?3)", params![f.now, f.workspace, left])?;
+            left -= inputs;
+            let runs = db.execute(
+                "UPDATE matter_run_leases SET state='expired',updated_at=? WHERE run_id IN (SELECT b.run_id FROM
+            matter_run_leases b JOIN matters m USING(matter_id) WHERE b.state='active' AND
+            heartbeat_at_ms+ttl_ms<=? AND scope=? ORDER BY heartbeat_at_ms+ttl_ms LIMIT ?)",
+                params![
+                    crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?,
+                    f.now,
+                    f.workspace,
+                    left
+                ],
+            )?;
+            Ok(serde_json::to_string(&ReclaimedLeaseSummary {
+                mail,
+                inputs,
+                runs,
+            })?)
+        })?;
+        Ok(serde_json::from_str(&receipt)?)
+    }
+    pub fn answer_decision_gate(
+        &mut self,
+        op: Operation,
+        gate: &str,
+        version: i64,
+        answers: &Value,
+    ) -> Result<String> {
+        self.write_tx(op, "answer_gate", None, (gate, version, answers), |db| {
+            one(db.execute(
+                "UPDATE decision_gates SET status='answered',answers_json=?,updated_at=?,version=version+1 WHERE
+            scope=? AND gate_id=? AND version=? AND status='open' AND EXISTS(SELECT 1 FROM matters m WHERE
+            m.matter_id=decision_gates.matter_id AND m.status NOT IN ('delivered','cancelled') AND
+            m.revision=expected_matter_version)",
+                params![
+                    answers.to_string(),
+                    crate::lease::stamp(op.fence.now).map_err(|_| Error::Invalid)?,
+                    op.fence.workspace,
+                    gate,
+                    version
+                ],
+            )?)?;
+            Ok(gate.into())
+        })
+    }
+    pub fn settle_bound_event_wait_with_notice(
+        &mut self,
+        op: Operation,
+        wait: &str,
+        r: Run,
+        payload: &Value,
+    ) -> Result<String> {
+        self.write_tx(
+            op,
+            "wait_notice",
+            Some(r.matter),
+            (wait, r, payload),
+            |db| {
+                if !matches!(
+                    r.check(db, op.fence.workspace)?.as_str(),
+                    "running" | "waiting"
+                ) {
+                    return Err(Error::Conflict);
+                }
+                one(db.execute(
+                    "UPDATE event_waits SET status='fired',outcome_json=?,updated_at=?,version=version+1 WHERE scope=?
+            AND wait_id=? AND matter_id=? AND status='armed'",
+                    params![
+                        payload.to_string(),
+                        crate::lease::stamp(op.fence.now).map_err(|_| Error::Invalid)?,
+                        op.fence.workspace,
+                        wait,
+                        r.matter
+                    ],
+                )?)?;
+                r.mail(db, op, "notice", None, payload)
+            },
+        )
+    }
+}
+
+impl MatterKernelV10 {
+    pub fn peek_next_due_work(
+        &self,
+        now: i64,
+        filter: &DueScheduleFilter,
+    ) -> Result<DueScheduleSnapshot> {
+        use DueKind::*;
+        let tx = self.db.unchecked_transaction()?;
+        let mut out = DueScheduleSnapshot::default();
+        let foreground = json!(filter.busy_foreground_bots).to_string();
+        let background = json!(
+            filter
+                .busy_background_bots
+                .union(&filter.open_breaker_bots)
+                .collect::<Vec<_>>()
+        )
+        .to_string();
+        let input = "JOIN logical_conversations l USING(logical_conversation_id)";
+        let timeline = "JOIN logical_conversations l ON l.logical_conversation_id=x.target_logical_conversation_id";
+        let task = "JOIN matters l ON l.matter_id=x.matter_id";
+        let ordered = "AND NOT EXISTS(SELECT 1 FROM timeline_outbox prev WHERE prev.target_logical_conversation_id=x.target_logical_conversation_id AND prev.seq<x.seq AND prev.state!='acked')";
+        for (kind, table, index, condition, due, join, key) in [
+            (
+                Input,
+                "turn_attempts",
+                "input_due",
+                "x.state='queued'",
+                "x.created_at",
+                input,
+                "x.logical_conversation_id",
+            ),
+            (
+                InputExpiry,
+                "turn_attempts",
+                "input_lease",
+                "x.state='preparing'",
+                "x.lease_until",
+                input,
+                "x.attempt_id",
+            ),
+            (
+                InputExpiry,
+                "turn_attempts",
+                "input_lease",
+                "x.state='running'",
+                "x.lease_until",
+                input,
+                "x.attempt_id",
+            ),
+            (
+                Mail,
+                "worker_mailbox",
+                "mail_due",
+                "x.state='pending'",
+                "x.next_due_at",
+                task,
+                "json_array(x.run_id,x.epoch,x.seq)",
+            ),
+            (
+                MailExpiry,
+                "worker_mailbox",
+                "mail_expiry",
+                "x.state='leased'",
+                "x.lease_until",
+                task,
+                "json_array(x.run_id,x.epoch,x.seq)",
+            ),
+            (
+                Timeline,
+                "timeline_outbox",
+                "timeline_due",
+                "x.state='pending'",
+                "x.next_due_at",
+                timeline,
+                "x.target_logical_conversation_id",
+            ),
+            (
+                TimelineExpiry,
+                "timeline_outbox",
+                "timeline_expiry",
+                "x.state='committed'",
+                "x.lease_until",
+                timeline,
+                "x.target_logical_conversation_id",
+            ),
+            (
+                Wait,
+                "event_waits",
+                "wait_due",
+                "x.status='armed'",
+                "x.deadline_at_ms",
+                task,
+                "x.wait_id",
+            ),
+            (
+                Orphan,
+                "matter_orphan_epochs",
+                "orphan_due",
+                "x.state='pending'",
+                "x.due_at_ms",
+                task,
+                "json_array(x.matter_id,x.epoch)",
+            ),
+            (
+                RunExpiry,
+                "matter_run_leases",
+                "run_expiry",
+                "x.state='active'",
+                "x.heartbeat_at_ms+x.ttl_ms",
+                task,
+                "x.run_id",
+            ),
+            (
+                Probe,
+                "model_breakers",
+                "probe_due",
+                "1",
+                "x.probe_at",
+                "",
+                "json_array(x.provider_ref,x.cause_code,x.generation)",
+            ),
+        ] {
+            let (w, b) = if join == task {
+                ("l.scope", "l.owner_bot_id")
+            } else if join.is_empty() {
+                ("x.scope", "''")
+            } else {
+                ("l.workspace_id", "l.bot_id")
+            };
+            let extra = if join == timeline { ordered } else { "" };
+            // SQLite sorts NULL first. An indexed committed head without a
+            // lease is immediately recoverable after a crash before ack.
+            let deadline = if kind == TimelineExpiry {
+                String::new()
+            } else {
+                format!("AND {due} IS NOT NULL")
+            };
+            let sql = format!("SELECT {due},{w},{b},{key} FROM {table} x INDEXED BY {index} {join} JOIN workspace_writer s ON
+            s.workspace_id={w} WHERE {condition} {deadline} AND s.mode='active' {extra} AND
+            json_array({w},{b}) NOT IN (SELECT value FROM json_each(?)) ORDER BY {due} LIMIT 1");
+            let skip = match kind {
+                Input => foreground.as_str(),
+                Mail => background.as_str(),
+                _ => "[]",
+            };
+            if let Some(item) = tx
+                .prepare_cached(&sql)?
+                .query_row([skip], |r| {
+                    Ok(DueItem {
+                        due_at_ms: r.get::<_, Option<i64>>(0)?.unwrap_or(now),
+                        workspace_id: r.get(1)?,
+                        bot_id: r.get(2)?,
+                        kind,
+                        key: r.get(3)?,
+                    })
+                })
+                .optional()?
+            {
+                let t = item.due_at_ms;
+                if t <= now {
+                    out.ready_items.push(item)
+                } else {
+                    out.next_wakeup_at_ms = Some(out.next_wakeup_at_ms.unwrap_or(t).min(t))
+                }
+            }
+        }
+        out.ready_items.sort();
+        Ok(out)
+    }
+}

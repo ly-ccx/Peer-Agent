@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 mod attempts;
+mod bindings;
 mod mailbox;
 mod maintenance;
 mod results;
@@ -117,10 +118,12 @@ impl Operation<'_> {
 pub struct MatterKernelV10 {
     db: Connection,
     root: PathBuf,
+    _guard: std::fs::File,
 }
 impl MatterKernelV10 {
     /// A dedicated directory owns both the candidate and its timeline files.
     pub fn open_isolated(root: &Path) -> Result<Self> {
+        let guard = cutover::writer_guard(root)?;
         let path = root.join("candidate.sqlite");
         if !path.try_exists()? {
             upgrade_v9_to_v10_candidate(None, &path)?;
@@ -141,6 +144,7 @@ impl MatterKernelV10 {
         Ok(Self {
             db,
             root: root.to_owned(),
+            _guard: guard,
         })
     }
     /// Isolated fixture admission only. Never replace an existing owner.
@@ -311,3 +315,17 @@ impl MatterKernelV10 {
         )
     }
 }
+
+mod breakers;
+mod projection;
+mod scheduler;
+pub use breakers::*;
+pub use projection::*;
+pub use scheduler::*;
+pub mod alias_proof;
+pub mod cutover;
+pub mod importer;
+pub mod legacy_archive;
+pub mod shadow_verifier;
+#[cfg(test)]
+mod wave3_tests;

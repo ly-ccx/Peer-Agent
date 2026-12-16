@@ -1,0 +1,506 @@
+use super::*;
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+};
+
+trait Record: Sized {
+    fn read(r: &rusqlite::Row) -> rusqlite::Result<Self>;
+}
+macro_rules! record{
+($name:ident {$($field:ident:$ty:ty),*})=>{
+#[derive(Debug,Serialize)]
+pub struct $name{$(pub $field:$ty),*}
+impl Record for $name{fn read(r:&rusqlite::Row)->rusqlite::Result<Self>{Ok(Self{$($field:r.get(stringify!($field))?),*})}}
+}}
+fn rows<T: Record>(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<T>> {
+    Ok(db
+        .prepare(sql)?
+        .query_map(args, T::read)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+record!(MatterRecord {
+matter_id:String,
+scope:String,
+owner_bot_id:String,
+logical_conversation_id:String,
+number:i64,
+brief_revision:i64,
+brief_json:String,
+status:String,
+delivery_contract:String,
+retry_total:i64,
+retry_idle:i64,
+revision:i64,
+changed_at:i64,
+created_at:i64,
+activity_seq:i64,
+waiting_json:Option<String>,
+delivery_json:Option<String>,
+cancel_json:Option<String>,
+active_run_id:Option<String>});
+record!(RunRecord {
+run_id:String,
+scope:String,
+matter_id:String,
+brief_revision:i64,
+session_id:String,
+epoch:i64,
+attempt_no:i64,
+execution_mode:String,
+isolation:String,
+delivery_contract:String,
+contract_json:String,
+contract_digest:String,
+state:String,
+version:i64,
+started_at:Option<i64>,
+ended_at:Option<i64>});
+record!(ResultRecord {
+result_id:String,
+workspace_id:String,
+matter_id:String,
+brief_revision:i64,
+run_id:String,
+session_id:String,
+epoch:i64,
+attempt_no:i64,
+evidence_digest:String,
+ended_at:i64,
+execution_outcome:String,
+verification_status:String,
+verification_json:String,
+review_revision:i64,
+finalization_status:String,
+finalization_reply_message_id:Option<String>,
+finalization_summary:Option<String>,
+finalization_error_json:Option<String>,
+timeline_delivery_status:String,
+timeline_message_id:Option<String>,
+needs_user_action_kind:Option<String>,
+needs_user_action_json:Option<String>,
+version:i64});
+record!(ResourceRecord {
+run_id:String,
+resource_revision:i64,
+worktree_cleanup_state:String,
+receipt_ref:Option<String>,
+resource_json:String});
+record!(ViewRecord {
+    matter_id: String,
+    title: String,
+    read_cursor: i64,
+    revision: i64
+});
+record!(MailRecord {
+matter_id:String,
+run_id:String,
+epoch:i64,
+seq:i64,
+kind:String,
+reply_to_seq:Option<i64>,
+idempotency_key:String,
+fingerprint:String,
+state:String,
+lease_owner:Option<String>,
+lease_until:Option<i64>,
+lease_generation:i64,
+ack_at:Option<i64>,
+next_due_at:i64,
+attempts:i64,
+version:i64,
+payload_json:String,
+created_at:i64});
+record!(GateRecord {
+gate_id:String,
+scope:String,
+matter_id:String,
+expected_matter_version:i64,
+context_md:String,
+questions_json:String,
+status:String,
+answers_json:Option<String>,
+created_by_run_id:Option<String>,
+created_at:String,
+updated_at:String,
+version:i64});
+record!(AttemptRecord {
+model_turn_id:Option<String>,
+attempt_id:String,
+logical_conversation_id:String,
+input_id:String,
+input_ref:String,
+idempotency_key:String,
+fingerprint:String,
+parent_attempt_id:Option<String>,
+superseded_by_attempt_id:Option<String>,
+state:String,
+failure_stage:Option<String>,
+failure_cause_code:Option<String>,
+diagnostic_json:Option<String>,
+user_safe_message:Option<String>,
+retryable:i64,
+timeline_message_id:Option<String>,
+created_at:i64,
+updated_at:i64,
+version:i64,
+lease_owner:Option<String>,
+lease_until:Option<i64>,
+lease_generation:i64});
+record!(ActivityRecord {
+activity_id:String,
+matter_id:String,
+seq:i64,
+kind:String,
+actor_kind:String,
+body:String,
+payload_json:String,
+operation_id:String,
+created_at:String,
+projection_kind:Option<String>});
+record!(TimelineRecord {
+deterministic_message_id:String,
+entity_kind:String,
+entity_id:String,
+purpose:String,
+target_logical_conversation_id:String,
+seq:i64,
+payload_json:String,
+payload_digest:String,
+state:String,
+attempts:i64,
+next_due_at:i64,
+last_error_json:Option<String>,
+lease_owner:Option<String>,
+lease_until:Option<i64>,
+lease_generation:i64,
+version:i64});
+pub struct RunAuthorityRecord {
+    pub is_active_run: bool,
+    pub run: RunRecord,
+    pub matter: MatterRecord,
+}
+pub struct TaskTurnContextSnapshot {
+    pub generation: i64,
+    pub authority: RunAuthorityRecord,
+    pub result: Option<ResultRecord>,
+    pub resources: Option<ResourceRecord>,
+    pub view: Option<ViewRecord>,
+    pub target: Option<MailRecord>,
+    pub history: Vec<MailRecord>,
+    pub next_before_seq: Option<i64>,
+    pub gates: Vec<GateRecord>,
+}
+pub struct BotProjectionDbSnapshot {
+    pub generation: i64,
+    pub snapshot_seq: i64,
+    pub writer_mode: WorkspaceMode,
+    pub quarantine_reasons: Vec<String>,
+    pub segment_no: Option<i64>,
+    pub reset_required: bool,
+    pub matters: Vec<MatterRecord>,
+    pub runs: Vec<RunRecord>,
+    pub results: Vec<ResultRecord>,
+    pub resources: Vec<ResourceRecord>,
+    pub views: Vec<ViewRecord>,
+    pub attempts: Vec<AttemptRecord>,
+    pub gates: Vec<GateRecord>,
+    pub mailbox: Vec<MailRecord>,
+    pub activities: Vec<ActivityRecord>,
+    pub timeline: Vec<TimelineRecord>,
+}
+fn authority(db: &Connection, run: RunRecord) -> Result<RunAuthorityRecord> {
+    let matter = db.query_row(
+        "SELECT m.* FROM matters m JOIN logical_conversations l ON
+            (m.scope,m.owner_bot_id,m.logical_conversation_id)=(l.workspace_id,l.bot_id,l.logical_conversation_id)
+            WHERE m.scope=? AND matter_id=?",
+        params![run.scope, run.matter_id],
+        MatterRecord::read,
+    )?;
+    let is_active_run = matter.active_run_id.as_deref() == Some(run.run_id.as_str())
+        && matter.brief_revision == run.brief_revision
+        && matches!(run.state.as_str(), "reserved" | "running" | "waiting")
+        && matches!(matter.status.as_str(), "in_progress" | "waiting");
+    Ok(RunAuthorityRecord {
+        run,
+        matter,
+        is_active_run,
+    })
+}
+impl MatterKernelV10 {
+    pub fn resolve_run_authority(
+        &self,
+        w: &str,
+        s: &str,
+        e: i64,
+        a: i64,
+    ) -> Result<Option<RunAuthorityRecord>> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.query_row(
+            "SELECT * FROM matter_runs WHERE scope=? AND session_id=? AND epoch=? AND attempt_no=?",
+            params![w, s, e, a],
+            RunRecord::read,
+        )
+        .optional()?
+        .map(|r| authority(&tx, r))
+        .transpose()
+    }
+    pub fn resolve_active_run_authority(
+        &self,
+        workspace: &str,
+        session_id: &str,
+        epoch: i64,
+        attempt_no: i64,
+    ) -> Result<Option<RunAuthorityRecord>> {
+        Ok(self
+            .resolve_run_authority(workspace, session_id, epoch, attempt_no)?
+            .filter(|r| r.is_active_run))
+    }
+    pub fn read_task_turn_context(
+        &self,
+        w: &str,
+        m: &str,
+        r: &str,
+        e: i64,
+        mail: Option<i64>,
+        max: usize,
+    ) -> Result<TaskTurnContextSnapshot> {
+        let tx = self.db.unchecked_transaction()?;
+        let generation = scheduler::writer(&tx, w)?.ok_or(Error::Fenced)?.generation;
+        let run = tx.query_row(
+            "SELECT * FROM matter_runs WHERE scope=? AND matter_id=? AND run_id=? AND epoch=?",
+            params![w, m, r, e],
+            RunRecord::read,
+        )?;
+        let target = mail
+            .map(|seq| {
+                tx.query_row(
+                    "SELECT * FROM worker_mailbox WHERE run_id=? AND epoch=? AND seq=?",
+                    params![r, e, seq],
+                    MailRecord::read,
+                )
+            })
+            .transpose()?;
+        let n = max.min(8);
+        let mut questions = tx
+            .prepare("SELECT seq FROM worker_mailbox WHERE run_id=? AND epoch=? AND kind='question' AND seq<? ORDER BY
+            seq DESC LIMIT ?")?
+            .query_map(params![r, e, mail.unwrap_or(i64::MAX), n + 1], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next_before_seq = if questions.len() > n {
+            questions.pop();
+            questions.last().copied().or(mail).or(Some(i64::MAX))
+        } else {
+            None
+        };
+        Ok(TaskTurnContextSnapshot {
+            generation,
+            authority: authority(&tx, run)?,
+            target,
+            next_before_seq,
+            history: rows(&tx, "SELECT * FROM worker_mailbox WHERE run_id=? AND epoch=? AND coalesce(reply_to_seq,seq) IN (SELECT
+            value FROM json_each(?)) AND kind IN ('question','answer') ORDER BY seq", params![r, e, json!(questions).to_string()])?,
+            result: tx.query_row("SELECT * FROM matter_results WHERE run_id=?", [r], ResultRecord::read).optional()?,
+            resources: tx
+                .query_row("SELECT * FROM run_resources WHERE run_id=?", [r], ResourceRecord::read)
+                .optional()?,
+            view: tx.query_row("SELECT * FROM matter_view_meta WHERE matter_id=?", [m], ViewRecord::read).optional()?,
+            gates: rows(&tx, "SELECT * FROM decision_gates WHERE matter_id=? AND status='open'", [m])?,
+        })
+    }
+    pub fn read_bot_projection_snapshot(
+        &self,
+        w: &str,
+        b: &str,
+        l: &str,
+        after: Option<i64>,
+        limit: usize,
+    ) -> Result<BotProjectionDbSnapshot> {
+        let tx = self.db.unchecked_transaction()?;
+        if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w, b, l])? {
+            return Err(Error::Fenced);
+        }
+        let s = scheduler::writer(&tx, w)?.ok_or(Error::Fenced)?;
+        let n = limit.clamp(1, 512);
+        let quarantine_reasons = tx
+            .prepare("SELECT source FROM data_migration_markers WHERE workspace_id=?1 AND state='quarantined' UNION ALL
+            SELECT kind||':'||count(*) FROM legacy_map WHERE workspace_id=?1 AND disposition='unknown' GROUP BY
+            kind")?
+            .query_map([w], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(BotProjectionDbSnapshot {
+            generation: s.generation,
+            snapshot_seq: s.projection_seq,
+            writer_mode: s.mode,
+            quarantine_reasons,
+            reset_required: after.is_some_and(|a| a != s.projection_seq),
+            segment_no: tx.query_row("SELECT segment_no FROM conversation_segments WHERE logical_conversation_id=? AND state='active'", [l], |r| r.get(0)).optional()?,
+            matters: rows(&tx, "SELECT * FROM matters WHERE logical_conversation_id=? ORDER BY number", [l])?,
+            runs: rows(&tx, "SELECT r.* FROM matter_runs r JOIN matters USING(matter_id) WHERE logical_conversation_id=? ORDER
+            BY matter_id,started_at DESC,run_id", [l])?,
+            results: rows(&tx, "SELECT r.* FROM matter_results r JOIN matters USING(matter_id) WHERE logical_conversation_id=?
+            ORDER BY ended_at DESC,result_id", [l])?,
+            resources: rows(&tx, "SELECT x.* FROM run_resources x JOIN matter_runs USING(run_id) JOIN matters USING(matter_id) WHERE
+            logical_conversation_id=? ORDER BY run_id", [l])?,
+            views: rows(&tx, "SELECT x.* FROM matter_view_meta x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
+            ORDER BY matter_id", [l])?,
+            attempts: rows(&tx, "SELECT * FROM turn_attempts WHERE logical_conversation_id=? ORDER BY created_at DESC,attempt_id", [l])?,
+            gates: rows(&tx, "SELECT g.* FROM decision_gates g JOIN matters USING(matter_id) WHERE logical_conversation_id=? AND
+            g.status IN ('open','answered') ORDER BY g.status DESC,g.updated_at DESC,gate_id", [l])?,
+            mailbox: rows(&tx, "SELECT x.* FROM worker_mailbox x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
+            ORDER BY x.created_at DESC,run_id,seq DESC LIMIT ?", params![l, n])?,
+            activities: rows(&tx, "SELECT x.* FROM matter_activities x JOIN matters USING(matter_id) WHERE logical_conversation_id=?
+            AND NOT EXISTS(SELECT 1 FROM legacy_map a WHERE a.workspace_id=matters.scope AND a.kind='activity'
+            AND a.old_key=x.activity_id AND a.disposition='alias') ORDER BY x.created_at DESC,x.seq DESC,x.activity_id DESC LIMIT ?", params![l, n])?,
+            timeline: rows(&tx, "SELECT * FROM timeline_outbox WHERE target_logical_conversation_id=?1 AND state!='acked' UNION ALL
+            SELECT * FROM (SELECT * FROM timeline_outbox WHERE target_logical_conversation_id=?1 AND
+            state='acked' ORDER BY seq DESC LIMIT ?2) ORDER BY seq", params![l, n])?,
+        })
+    }
+}
+#[derive(Debug, Default)]
+pub struct LogicalTimelinePage {
+    pub messages: Vec<Value>,
+    pub segments_opened_count: usize,
+    pub bytes_read: u64,
+    pub has_more: bool,
+    pub next_before_seq: Option<i64>,
+}
+#[derive(Debug, PartialEq)]
+pub enum LegacyAnchorResolution {
+    NotFound,
+    QuarantinedUnknown,
+    Resolved {
+        logical_conversation_id: String,
+        seq: i64,
+        deterministic_message_id: String,
+        segment_no: i64,
+        source_provenance: Value,
+    },
+}
+impl MatterKernelV10 {
+    pub fn resolve_legacy_anchor(
+        &self,
+        w: &str,
+        b: &str,
+        source: &str,
+        message: &str,
+        ordinal: Option<i64>,
+    ) -> Result<LegacyAnchorResolution> {
+        use LegacyAnchorResolution::*;
+        let mut q=self.db.prepare("SELECT
+            l.logical_conversation_id,t.seq,t.deterministic_message_id,s.segment_no,a.proof_json,a.disposition
+            FROM legacy_map a LEFT JOIN timeline_outbox t ON a.new_id=t.deterministic_message_id LEFT JOIN
+            logical_conversations l ON l.logical_conversation_id=t.target_logical_conversation_id AND
+            l.workspace_id=a.workspace_id AND l.bot_id=?2 LEFT JOIN message_index i ON i.message_id=a.new_id
+            LEFT JOIN conversation_segments s USING(segment_id) WHERE a.workspace_id=?1 AND a.kind='message' AND
+            a.proof_json->>'bot_id'=?2 AND a.proof_json->>'source_legacy_conversation_id'=?3 AND
+            a.proof_json->>'original_message_id'=?4 AND (?5 IS NULL OR a.proof_json->>'original_ordinal'=?5)
+            LIMIT 2")?;
+        let mut rows = q.query(params![w, b, source, message, ordinal])?;
+        let Some(r) = rows.next()? else {
+            let unknown = self.db.prepare("SELECT 1 FROM legacy_map WHERE workspace_id=? AND kind='source' AND disposition='unknown' AND
+            json_extract(proof_json,'$[0].scope.bot_id')=? AND json_extract(proof_json,'$[0].conversation')=?")?.exists(params![w, b, source])?;
+            return Ok(if unknown {
+                QuarantinedUnknown
+            } else {
+                NotFound
+            });
+        };
+        if r.get::<_, String>(5)? != "mapped" || r.get::<_, Option<String>>(0)?.is_none() {
+            return Ok(QuarantinedUnknown);
+        }
+        let found = Resolved {
+            logical_conversation_id: r.get(0)?,
+            seq: r.get(1)?,
+            deterministic_message_id: r.get(2)?,
+            segment_no: r.get(3)?,
+            source_provenance: serde_json::from_str(&r.get::<_, String>(4)?)?,
+        };
+        Ok(if rows.next()?.is_some() {
+            QuarantinedUnknown
+        } else {
+            found
+        })
+    }
+    pub fn read_logical_timeline_page(
+        &self,
+        w: &str,
+        l: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<LogicalTimelinePage> {
+        let _tx = self.db.unchecked_transaction()?;
+        self.timeline_page_inner(w, l, before, limit)
+    }
+    pub(super) fn timeline_page_inner(
+        &self,
+        w: &str,
+        l: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<LogicalTimelinePage> {
+        let tx = &self.db;
+        if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND logical_conversation_id=?")?.exists(params![w, l])? {
+            return Err(Error::Fenced);
+        }
+        let mut out = LogicalTimelinePage::default();
+        let mut q = tx.prepare("SELECT t.seq,t.deterministic_message_id,t.payload_digest,s.segment_no,i.end_offset,coalesce((SELECT
+            max(end_offset) FROM message_index p WHERE p.segment_id=i.segment_id AND
+            p.end_offset<i.end_offset),0) FROM timeline_outbox t INDEXED BY timeline_durable LEFT JOIN
+            message_index i ON i.message_id=t.deterministic_message_id LEFT JOIN conversation_segments s ON
+            s.segment_id=i.segment_id AND s.logical_conversation_id=t.target_logical_conversation_id WHERE
+            target_logical_conversation_id=? AND seq<? AND t.state IN ('acked','committed') ORDER BY seq DESC
+            LIMIT ?")?;
+        let n = limit.clamp(1, 1024);
+        let mut rows = q.query(params![l, before.unwrap_or(i64::MAX), n + 1])?;
+        let mut current = None;
+        let mut first = None;
+        while let Some(r) = rows.next()? {
+            if out.messages.len() == n {
+                out.has_more = true;
+                out.next_before_seq = first;
+                break;
+            }
+            let seq: i64 = r.get(0)?;
+            let number: i64 = r.get(3)?;
+            let end: u64 = r.get(4)?;
+            let start: u64 = r.get(5)?;
+            if !matches!(current,Some((old,_)) if old==number) {
+                current = Some((
+                    number,
+                    File::open(
+                        self.root
+                            .join(hash(l.as_bytes()))
+                            .join(format!("{number}.jsonl")),
+                    )?,
+                ));
+                out.segments_opened_count += 1;
+            }
+            let file = &mut current.as_mut().ok_or(Error::Corrupt)?.1;
+            file.seek(SeekFrom::Start(start))?;
+            let mut bytes = Vec::new();
+            file.take(end - start).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != end - start || bytes.last() != Some(&b'\n') {
+                return Err(Error::Corrupt);
+            }
+            out.bytes_read += end - start;
+            let msg: Value = serde_json::from_slice(&bytes)?;
+            let digest: String = r.get(2)?;
+            if msg["id"] != r.get::<_, String>(1)?
+                || msg["seq"] != seq
+                || msg["conversation"] != l
+                || msg["digest"] != digest
+                || hash(msg["payload"].to_string().as_bytes()) != digest
+            {
+                return Err(Error::DigestConflict);
+            }
+            out.messages.push(msg);
+            first = Some(seq);
+        }
+        out.messages.reverse();
+        Ok(out)
+    }
+}

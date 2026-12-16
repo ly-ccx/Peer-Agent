@@ -1,10 +1,10 @@
 -- Freeze legacy identities and evidence without manufacturing terminal results.
 INSERT INTO legacy_map
- SELECT scope,'run',json_array(session_id,follow_up_epoch),sha256(json_array(scope,session_id,follow_up_epoch)),
+ SELECT scope,'run',json_array(session_id,follow_up_epoch),sha256(json_array(scope,session_id,follow_up_epoch,coalesce(document->>'attemptNo',1))),
  sha256(document),document,'mapped' FROM legacy.matter_runs;
 INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,execution_mode,isolation,
  delivery_contract,contract_json,contract_digest,state,started_at,ended_at)
- SELECT l.new_id,r.scope,r.matter_id,coalesce(r.document->>'briefRevision',m.brief_revision),r.session_id,r.follow_up_epoch,1,
+ SELECT l.new_id,r.scope,r.matter_id,coalesce(r.document->>'briefRevision',m.brief_revision),r.session_id,r.follow_up_epoch,coalesce(r.document->>'attemptNo',1),
  CASE r.execution_mode WHEN 'write' THEN 'write' ELSE 'read_only' END,
  CASE r.git_isolation WHEN 'worktree' THEN 'worktree' ELSE 'none' END,
  CASE
