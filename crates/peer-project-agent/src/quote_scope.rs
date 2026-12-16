@@ -283,14 +283,9 @@ pub(crate) fn visible_session(
     let origin = &plan["delegationOrigin"];
     origin["workspaceId"] == workspace
         && origin["sessionId"] == session_id
-        && if origin["matterId"].is_string()
-            || !origin["matterThreadConversationId"].is_null()
-            || !origin["matterBriefRevision"].is_null()
-        {
-            origin["matterId"].is_string() && origin["matterThreadConversationId"] == conversation
-        } else {
-            origin["parentConversationId"] == conversation
-        }
+        && origin["matterId"].is_null()
+        && origin["matterBriefRevision"].is_null()
+        && origin["parentConversationId"] == conversation
 }
 
 pub(crate) fn diagnostic_id(id: &str) -> Option<&str> {
@@ -368,7 +363,7 @@ mod tests {
         let origin = &mut plan["delegationOrigin"];
         origin["matterId"] = json!("matter");
         origin["matterThreadConversationId"] = json!("thread");
-        assert!(visible_session(&plan, "workspace", "thread", "session-id"));
+        assert!(!visible_session(&plan, "workspace", "thread", "session-id"));
         assert!(!visible_session(&plan, "workspace", "bot", "session-id"));
         assert!(!visible_session(
             &plan,

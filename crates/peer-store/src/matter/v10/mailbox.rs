@@ -301,3 +301,51 @@ impl MatterKernelV10 {
         })
     }
 }
+
+impl crate::matter::MatterRead<'_> {
+    /// Independent workers have no row here. Use the registered owner, never a
+    /// plan filename or caller-supplied conversation, to select the reader.
+    pub fn coordination_matter(
+        &self,
+        session: &str,
+    ) -> crate::matter::MatterStoreResult<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT matter_id FROM matter_runs WHERE scope=? AND session_id=? LIMIT 1",
+                params![self.scope, session],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub fn coordination_count(
+        &self,
+        bot: &str,
+        matter: &str,
+        session: Option<&str>,
+        epoch: Option<u64>,
+    ) -> crate::matter::MatterStoreResult<u64> {
+        self.matter_logical_parent(bot, matter)?;
+        Ok(self.db.query_row("SELECT count(*) FROM worker_mailbox b JOIN matter_runs r USING(matter_id,run_id,epoch) WHERE r.scope=?1 AND r.matter_id=?2 AND (?3 IS NULL OR r.session_id=?3) AND (?4 IS NULL OR b.epoch=?4) AND b.kind!='settled'",params![self.scope,matter,session,epoch],|r|r.get(0))?)
+    }
+    pub fn coordination_page(
+        &self,
+        bot: &str,
+        matter: &str,
+        session: Option<&str>,
+        epoch: Option<u64>,
+        before: u64,
+        limit: u16,
+    ) -> crate::matter::MatterStoreResult<Vec<Value>> {
+        self.matter_logical_parent(bot, matter)?;
+        let mut q=self.db.prepare("WITH mail AS (
+           SELECT row_number() OVER (ORDER BY b.rowid) position,r.session_id,b.* FROM worker_mailbox b JOIN matter_runs r USING(matter_id,run_id,epoch)
+           WHERE r.scope=?1 AND r.matter_id=?2 AND (?3 IS NULL OR r.session_id=?3) AND (?4 IS NULL OR b.epoch=?4) AND b.kind!='settled')
+           SELECT position,run_id,session_id,epoch,seq,kind,reply_to_seq,created_at,payload_json,state FROM mail WHERE position<?5 ORDER BY position DESC LIMIT ?6")?;
+        let rows=q.query_map(params![self.scope,matter,session,epoch,before,limit.min(51)],|r|{
+            let raw:String=r.get(8)?;
+            Ok(json!({"position":r.get::<_,u64>(0)?,"run":r.get::<_,String>(1)?,"session":r.get::<_,String>(2)?,"epoch":r.get::<_,u64>(3)?,"seq":r.get::<_,i64>(4)?,"kind":r.get::<_,String>(5)?,"reply":r.get::<_,Option<i64>>(6)?,"at":r.get::<_,i64>(7)?,"body":serde_json::from_str::<Value>(&raw).unwrap_or_default(),"state":r.get::<_,String>(9)?}))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}

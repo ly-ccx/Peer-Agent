@@ -658,30 +658,6 @@ impl MatterRead<'_> {
             .collect::<Result<_, _>>()?)
     }
 
-    pub fn activity_sources(
-        &self,
-        target: Option<&str>,
-    ) -> MatterStoreResult<Vec<(String, u64, u64, bool)>> {
-        let predicate = if target.is_some() {
-            "m.matter_id=?2"
-        } else {
-            "?2 IS NULL"
-        };
-        let mut stmt=self.db.prepare(&format!(
-            "SELECT m.matter_id,
-             COALESCE((SELECT MAX(ordinal) FROM matter_activity_admissions WHERE matter_id=m.matter_id AND stream='thread'),0),
-             COALESCE((SELECT MAX(ordinal) FROM matter_activity_admissions WHERE matter_id=m.matter_id AND stream='coordination'),0),
-             EXISTS(SELECT 1 FROM run_documents r WHERE r.scope=m.scope AND r.matter_id=m.matter_id)
-             FROM matter_documents m WHERE m.scope=?1 AND {predicate}
-             AND m.status!='cancelled' AND m.cancel_settling=0 AND json_extract(m.document,'$.historyWithheld') IS NOT 1
-             ORDER BY m.number"))?;
-        Ok(stmt
-            .query_map(params![self.scope, target], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?
-            .collect::<Result<_, _>>()?)
-    }
-
     pub fn activity_targets(
         &self,
         after_number: u64,

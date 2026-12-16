@@ -222,6 +222,40 @@ impl Fixture {
 }
 
 #[test]
+fn bound_log_ignores_unavailable_shared_chain_and_uses_parked_mailbox() {
+    let f = Fixture::new();
+    f.question("journal-bound");
+    f.waiting(&f.run);
+    let runtime = f.home.path().join("project-runtime").join(&f.scope);
+    let marker = runtime.join(peer_store::CoordinationStore::ERASURE_INTENT);
+    std::fs::write(&marker, b"independent journal unavailable").unwrap();
+    for session in [false, true] {
+        let page = crate::coordination_log(
+            f.home.path(),
+            &peer_protocol::CoordinationLogQuery {
+                workspace_id: f.scope.clone(),
+                session_id: session.then(|| f.run.clone()),
+                matter_id: (!session).then(|| f.matter.clone()),
+                limit: Some(1),
+                before_cursor: None,
+                follow_up_epoch: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.high_watermark, "1");
+        assert_eq!(
+            page.items[0].kind,
+            peer_protocol::CoordinationExchangeKind::Question
+        );
+        assert_eq!(page.items[0].matter_id.as_ref(), Some(&f.matter));
+    }
+    assert_eq!(
+        std::fs::read(&marker).unwrap(),
+        b"independent journal unavailable"
+    );
+}
+
+#[test]
 fn handoff_clears_worker_wait_without_a_reply() {
     let fixture = Fixture::new();
     let question = fixture.question("source-question");

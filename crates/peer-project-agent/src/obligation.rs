@@ -2123,23 +2123,6 @@ pub fn read_coordination_read_model_buckets(
     read_coordination_buckets(data_home, workspace_id, buckets, None)
 }
 
-pub(crate) fn read_published_coordination_snapshot(
-    data_home: &Path,
-    workspace_id: &str,
-    buckets: &[&str],
-    generation: &str,
-) -> Result<CoordinationBuckets, ProjectError> {
-    let read = || read_coordination_buckets(data_home, workspace_id, buckets, Some(generation));
-    // Publication can retire the old database after we read its pointer.
-    for _ in 0..2 {
-        match read() {
-            Err((_, "coordination_index_missing")) => continue,
-            result => return result.map_err(|(_, cause)| ProjectError::code(cause)),
-        }
-    }
-    read().map_err(|(_, cause)| ProjectError::code(cause))
-}
-
 fn read_coordination_buckets(
     data_home: &Path,
     workspace_id: &str,
@@ -2242,9 +2225,11 @@ fn read_coordination_buckets(
         let raw_val: String = row
             .get(2)
             .map_err(|_| ("obligation_store_unreadable", "obligation_store_unreadable"))?;
-        let parsed: Value = serde_json::from_str(&raw_val)
+        let mut parsed: Value = serde_json::from_str(&raw_val)
             .map_err(|_| ("obligation_store_unreadable", "obligation_store_unreadable"))?;
-        out.entry(bucket).or_default().insert(id, parsed);
+        if peer_store::retain_independent_coordination(&bucket, &id, &mut parsed) {
+            out.entry(bucket).or_default().insert(id, parsed);
+        }
     }
     Ok(out)
 }

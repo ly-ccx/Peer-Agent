@@ -19,6 +19,9 @@ pub struct WorkerLaunch {
     checkpoint_version: i64,
 }
 impl MatterRead<'_> {
+    pub fn is_registered_parent(&self, bot: &str, parent: &str) -> Stored<bool> {
+        Ok(self.db.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![self.scope,bot,parent])?)
+    }
     pub fn matter_logical_parent(&self, bot: &str, matter: &str) -> Stored<String> {
         Ok(self.db.query_row("SELECT m.logical_conversation_id FROM matters m JOIN logical_conversations l
            ON l.workspace_id=m.scope AND l.logical_conversation_id=m.logical_conversation_id AND l.bot_id=m.owner_bot_id

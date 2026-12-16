@@ -1,4 +1,5 @@
 //! Local offline installer. No RPC payload can select files, identities or owners.
+mod journal;
 mod resources;
 use crate::{
     BotProfile, BotProfileStore, ProjectError,
@@ -236,7 +237,8 @@ pub(crate) fn snapshot(offline: &OfflineIsolation) -> Result<SnapshotSource> {
 }
 
 pub fn migrate(offline: &OfflineIsolation) -> Result<()> {
-    let src = snapshot(offline)?;
+    let mut src = snapshot(offline)?;
+    let _journal = journal::collect(offline, &mut src)?;
     let now = chrono::Utc::now().timestamp_millis();
     let proofs = resources::collect_resources(offline, &src)?;
     match offline.migrate_with_resources(&src, now, &proofs) {

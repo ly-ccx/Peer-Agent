@@ -74,8 +74,7 @@ fn idle_matter_scale() {
         pass.read(scope, |read| Ok(read.unwrap().pending_handoffs()?))
             .unwrap();
         let start = Instant::now();
-        pass.reconcile_active_activity(host.supervisor(), scope, None)
-            .unwrap();
+        assert!(!pass.has_work(scope));
         let elapsed = start.elapsed();
         println!("activity {elapsed:?}");
         assert!(elapsed < Duration::from_millis(5));

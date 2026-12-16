@@ -778,6 +778,11 @@ impl CoordinationHub {
         &self,
         transaction: peer_runtime::parent_coordination::journal::Transaction,
     ) -> Result<Value, ProjectError> {
+        if transaction.binding.matter_id.is_some()
+            || transaction.binding.target_conversation_id.is_some()
+        {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let mut guard = self
             .stores
             .lock()

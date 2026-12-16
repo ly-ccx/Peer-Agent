@@ -18,6 +18,31 @@ impl MatterService {
             .then(|| chat.to_owned())
     }
 
+    pub(super) fn archived_message(&self, scope: &str, id: &str, message: &str) -> Option<Value> {
+        use peer_store::matter::v10::legacy_archive::{ArchiveScope, LegacyArchiveReader};
+        let bot_id = crate::BotProfileStore::new(&self.home)
+            .read(scope)
+            .filter(|p| p.is_active() && p.workspace_id == scope)?
+            .registration_id?;
+        let reader =
+            LegacyArchiveReader::open_read_only(&self.home.join("project-runtime/legacy_archive"))
+                .ok()?;
+        reader
+            .read_legacy_matter_thread(
+                &ArchiveScope {
+                    workspace_id: scope.into(),
+                    bot_id,
+                },
+                id,
+                Some(message),
+                None,
+                1,
+            )
+            .ok()?
+            .messages
+            .into_iter()
+            .find(|m| m["id"] == message)
+    }
     pub fn thread_history(
         &self,
         scope: &str,

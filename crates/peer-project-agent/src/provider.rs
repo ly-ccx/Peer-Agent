@@ -3505,7 +3505,6 @@ fn execute_project_capability(
         && let Some(session) = args["sessionId"].as_str()
         && let Some(plan) = supervisor.find_plan_by_session(&state.workspace_id, session)
         && plan["delegationOrigin"]["matterBriefRevision"].is_number()
-        && plan["delegationOrigin"]["matterThreadConversationId"] != state.conversation_id
     {
         check_quote_scope(&state, supervisor, session)?;
         return Err(ProjectError::code("out_of_scope").into());
@@ -3623,10 +3622,9 @@ fn execute_project_capability(
                 let plan =
                     supervisor.plan_for_bot(&state.workspace_id, &state.conversation_id, sid)?;
                 let origin = &plan["delegationOrigin"];
-                if origin["matterThreadConversationId"]
-                    .as_str()
-                    .or_else(|| origin["parentConversationId"].as_str())
-                    != Some(state.conversation_id.as_str())
+                if !origin["matterId"].is_null()
+                    || origin["parentConversationId"].as_str()
+                        != Some(state.conversation_id.as_str())
                 {
                     return Err(ProjectError::code("out_of_scope").into());
                 }

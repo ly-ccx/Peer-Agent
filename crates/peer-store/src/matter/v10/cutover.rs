@@ -314,6 +314,14 @@ impl OfflineIsolation {
         })
     }
 
+    pub fn legacy_journal_source(&self) -> Result<Connection> {
+        let path = self.cutover.live();
+        checkpoint(&path, false)?;
+        Ok(Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?)
+    }
     pub fn migrate(&self, src: &importer::SnapshotSource, now: i64) -> Result<Phase> {
         self.migrate_with_resources(src, now, &[])
     }

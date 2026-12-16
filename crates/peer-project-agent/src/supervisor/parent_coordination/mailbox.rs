@@ -101,9 +101,8 @@ fn bound_worker_retries_one_question_without_materializing_a_thread_or_journal()
     let l = k.register_bot(w, &bot).unwrap();
     host.ensure_lease(w).unwrap();
     let now = chrono::Utc::now().timestamp_millis();
-    let state = k
-        .acquire_or_renew_workspace_lease(w, host.host_id(), Some(1), now, 60000)
-        .unwrap();
+    let state = k.workspace_writer_state(w).unwrap().unwrap();
+    assert_eq!(state.owner, host.host_id());
     let fence = Fence {
         workspace: w,
         owner: host.host_id(),

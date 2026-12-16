@@ -608,7 +608,7 @@ impl SessionSupervisor {
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("out_of_scope"))?;
         if !crate::runtime_binding::authorized_main_conversation(
-            &self.conversations,
+            &self.data_home,
             &profile,
             &stored.parent_conversation_id,
         )? {
@@ -1568,8 +1568,9 @@ mod tests {
             }
         }
         profile.active_conversation_id = Some("tail".into());
-        let allowed =
-            |id| crate::runtime_binding::authorized_main_conversation(store, &profile, id).unwrap();
+        let allowed = |id| {
+            crate::runtime_binding::authorized_main_conversation(home.path(), &profile, id).unwrap()
+        };
         for id in [&root, "middle", "tail"] {
             assert!(allowed(id));
         }

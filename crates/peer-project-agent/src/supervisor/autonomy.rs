@@ -40,8 +40,6 @@ impl SessionSupervisor {
             .filter(|p| {
                 let origin = &p["delegationOrigin"];
                 origin["parentConversationId"] == parent_id
-                    || origin["matterId"].is_string()
-                        && origin["matterThreadConversationId"] == parent_id
             })
             .ok_or_else(|| ProjectError::code("out_of_scope"))
     }

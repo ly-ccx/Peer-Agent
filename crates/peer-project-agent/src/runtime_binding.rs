@@ -297,10 +297,27 @@ pub(crate) fn resolve_active_direct_conversation_id(
 
 /// A stored active pointer alone cannot authorize a delegated session.
 pub(crate) fn authorized_main_conversation(
-    conversations: &peer_store::ConversationStore,
+    home: &Path,
     profile: &BotProfile,
     candidate: &str,
 ) -> Result<bool, ProjectError> {
+    if let Some(bot) = profile.registration_id.as_deref()
+        && home
+            .join(peer_store::matter::MATTER_DATABASE)
+            .try_exists()
+            .map_err(|_| ProjectError::code("coordination_read_recovering"))?
+    {
+        let valid = peer_store::matter::MatterStore::new(home)
+            .read::<_, peer_store::matter::MatterStoreError>(&profile.workspace_id, |read| {
+                read.ok_or(peer_store::matter::MatterStoreError::NotFound)?
+                    .is_registered_parent(bot, candidate)
+            })
+            .map_err(|_| ProjectError::code("coordination_read_recovering"))?;
+        if valid {
+            return Ok(true);
+        }
+    }
+    let conversations = peer_store::ConversationStore::new(home);
     let Some(root) = profile.agent_conversation_id.as_deref() else {
         return Ok(false);
     };

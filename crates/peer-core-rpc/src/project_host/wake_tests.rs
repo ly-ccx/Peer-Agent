@@ -628,7 +628,7 @@ async fn paused_after_user_failure_admits_background_wakes_and_runtime_switch_cl
         )
         .unwrap();
     let thread = matter.receipt["matterId"].as_str().unwrap();
-    super::handoff_recovery_tests::fixture::seed_active_run(
+    super::handoff_recovery_tests::legacy_run::seed_active_run(
         home.path(),
         &workspace,
         thread,

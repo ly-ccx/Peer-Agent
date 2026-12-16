@@ -7,6 +7,9 @@ use std::fs;
 #[path = "../../../peer-project-agent/tests/support/project_agent_model.rs"]
 pub(super) mod fixture;
 use fixture::*;
+#[path = "../../../peer-project-agent/tests/support/legacy_run.rs"]
+pub(super) mod legacy_run;
+use legacy_run::seed_active_run;
 
 #[tokio::test]
 async fn handoff_matter_question_recovers_once_and_resumes_frozen_worker() {

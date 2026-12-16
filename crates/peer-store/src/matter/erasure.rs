@@ -22,12 +22,49 @@ const BARRIER: &str = "archive-erasure.required";
 pub(super) fn archive_blocked(root: &Path) -> bool {
     !matches!(fs::symlink_metadata(root.join(BARRIER)), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
 }
-fn protect_copies(connection: &Connection) -> MatterStoreResult<()> {
+// The mixed source chain remains immutable during an online purge. If a
+// referenced Matter shares a workspace with historical segments, absence of
+// its token cannot be certified without an authorized offline reconstruction.
+fn shared_chain(
+    connection: &Connection,
+    root: &Path,
+    key: Option<&[u8]>,
+) -> MatterStoreResult<bool> {
+    let mut q=connection.prepare("SELECT DISTINCT m.scope FROM matter_memory_refs r JOIN matters m USING(matter_id)
+        WHERE r.memory_token=?1 OR EXISTS(SELECT 1 FROM matter_memory_erasures e WHERE e.memory_token=r.memory_token AND e.state!='settled')")?;
+    for workspace in q.query_map([key], |r| r.get::<_, String>(0))? {
+        let w = workspace?;
+        if !crate::valid_id(&w, true) {
+            return Ok(true);
+        }
+        let dir = root.join(w);
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_symlink()) {
+            return Ok(true);
+        }
+        for name in [
+            "coordination-v2/baseline.jsonl",
+            "coordination-v2/segments",
+            "coordination-v2/blobs",
+            "coordination.jsonl",
+        ] {
+            let path = dir.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() && m.len() == 0 => (),
+                Ok(m) if m.is_dir() && fs::read_dir(path).is_ok_and(|mut d| d.next().is_none()) => {
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Ok(true),
+            }
+        }
+    }
+    Ok(false)
+}
+fn protect_copies(connection: &Connection, key: Option<&[u8]>) -> MatterStoreResult<()> {
     let root = connection
         .path()
         .and_then(|p| Path::new(p).parent())
         .ok_or(MatterStoreError::Unavailable)?;
-    let possible=["v9.backup","legacy_archive","cutover-manifest.json"].iter().any(|name|
+    let possible=shared_chain(connection,root,key)? || ["v9.backup","legacy_archive","cutover-manifest.json"].iter().any(|name|
         !matches!(fs::symlink_metadata(root.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
         || connection.prepare("SELECT 1 FROM conversation_segments WHERE state<>'active' OR legacy_conversation_id IS NOT NULL UNION ALL SELECT 1 FROM legacy_map WHERE kind IN ('message','source','matter')")?.exists([])?;
     if possible && !archive_blocked(root) {
@@ -168,7 +205,7 @@ impl MatterStore {
 }
 
 fn begin_erasure(connection: &mut Connection, key: &[u8]) -> MatterStoreResult<()> {
-    protect_copies(connection)?;
+    protect_copies(connection, Some(key))?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     v10::version(&tx).map_err(|_| MatterStoreError::Unavailable)?;
     tx.execute(
@@ -180,7 +217,7 @@ fn begin_erasure(connection: &mut Connection, key: &[u8]) -> MatterStoreResult<(
 }
 
 fn finish_erasures(db: &mut Connection) -> MatterStoreResult<()> {
-    protect_copies(db)?;
+    protect_copies(db, None)?;
     let root = db
         .path()
         .and_then(|p| Path::new(p).parent())
@@ -430,6 +467,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shared_chain_erasure_does_not_claim_coverage_or_change_history() {
+        let home = tempfile::tempdir().unwrap();
+        let store = super::super::tests::live(home.path(), &["test"]);
+        let root = store.path.parent().unwrap();
+        let chain = root.join("test/coordination-v2/segments");
+        fs::create_dir_all(&chain).unwrap();
+        let file = chain.join("000000000001.jsonl");
+        let bytes = br#"{"matterId":"matter","memoryId":"topic-1"}"#;
+        fs::write(&file, bytes).unwrap();
+        let scope = MemoryScopeKey::project("test").unwrap();
+        let reference = MemoryRef {
+            scope_key: scope.clone(),
+            id: "topic-1".into(),
+            revision: MemoryRevision::from_bytes(b"v1"),
+        };
+        store
+            .write("test", |tx| -> MatterStoreResult<()> {
+                tx.create("matter", super::super::tests::document("private-marker"))?;
+                tx.link_memory("matter", std::slice::from_ref(&reference))
+            })
+            .unwrap();
+        let receipt = store.erase_memory(&scope, &reference.id).unwrap();
+        assert!(!receipt.covered);
+        assert_eq!(
+            receipt.blocked_reason,
+            Some("offline_archive_erasure_required")
+        );
+        assert!(archive_blocked(root));
+        assert_eq!(fs::read(file).unwrap(), bytes);
     }
 
     #[test]

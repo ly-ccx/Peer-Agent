@@ -4,7 +4,9 @@ mod approvals;
 pub mod bot_bus_store;
 mod coordination;
 mod coordination_fence;
-pub use coordination::{CoordinationError, CoordinationSnapshot, CoordinationStore};
+pub use coordination::{
+    CoordinationError, CoordinationSnapshot, CoordinationStore, retain_independent_coordination,
+};
 mod durable_jsonl;
 pub mod group_chat;
 pub mod routine;

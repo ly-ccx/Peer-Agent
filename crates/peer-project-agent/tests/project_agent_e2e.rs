@@ -13,6 +13,9 @@ mod quoted_scope;
 #[path = "support/project_agent_model.rs"]
 mod test_model;
 use test_model::*;
+#[path = "support/legacy_run.rs"]
+mod legacy_run;
+use legacy_run::seed_active_run;
 
 use peer_project_agent::{
     CircuitBreakerStore, CreateObjectiveRequest, LeaseStatus, MemoryEpisode, MemoryFilter,
