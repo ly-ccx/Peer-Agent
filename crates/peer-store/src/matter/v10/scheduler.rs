@@ -202,22 +202,6 @@ impl MatterKernelV10 {
             return Err(Error::Invalid);
         }
         let receipt = self.write_tx(op, "claim_input", None, (l, until,expected), |db| {
-            // A prepared embedded tick has one current foreground model. Only the
-            // full RPC host can admit a scoped command or an isolated retry.
-            if let Some(id) = expected {
-                let scoped: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM turn_attempts a
-                     JOIN logical_conversations c USING(logical_conversation_id)
-                     JOIN input_admissions i USING(logical_conversation_id,input_id)
-                     JOIN timeline_outbox o ON o.deterministic_message_id=a.input_ref
-                       AND o.target_logical_conversation_id=c.logical_conversation_id
-                     WHERE a.attempt_id=? AND c.workspace_id=? AND c.logical_conversation_id=?
-                       AND a.state='queued' AND (json_type(o.payload_json,'$.matterId') IS NOT NULL
-                         OR i.generation<>coalesce((SELECT max(generation) FROM foreground_boundaries
-                             WHERE logical_conversation_id=c.logical_conversation_id),0)))",
-                    params![id, f.workspace, l], |r| r.get(0))?;
-                if scoped {return Err(Error::Fenced);}
-            }
             let item = db
                 .query_row(
                     "UPDATE turn_attempts SET

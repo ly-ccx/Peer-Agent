@@ -131,8 +131,11 @@ impl NativeProjectHost {
             .map_err(error)?
             .ok_or_else(|| ProjectError::code("ADMISSION_DENIED"))?;
         let check = || {
-            if input.isolated || input.matter.is_some() {
-                return Err(CauseCode::AdmissionDenied);
+            if admission.binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer {
+                peer_store::ModelConfigStore::new(self.data_home())
+                    .begin(std::time::Duration::ZERO, None)
+                    .and_then(|lock| lock.finish())
+                    .map_err(|_| CauseCode::ConfigReadFailed)?;
             }
             self.revalidate_input(w, &admission)?;
             if admission.binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer {
@@ -193,68 +196,129 @@ impl NativeProjectHost {
                 )
                 .map_err(error)?;
             claim.version += 1;
-            let result = Box::pin(self.run_logical_input(
-                crate::runner::LogicalInputTurn {
-                    fence: f,
-                    bot: &fg.bot,
-                    logical: &fg.logical,
-                    claim: &claim,
-                    turn: &turn,
-                    worker_selection: worker.clone(),
-                },
-                models.0,
-                models.1,
-                cancel,
-            ))
-            .await;
-            let fence = fg.fence(self, w)?;
-            let op = db::Operation {
-                fence,
-                key: &uuid::Uuid::new_v4().to_string(),
-            };
-            match &result {
-                Ok(out) if matches!(out.end, TurnEndKind::ReplyCommitted { .. }) => {}
-                _ if let Some(v) = fg
-                    .kernel
-                    .sealed_attempt_version(fence, &fg.logical, &claim)
-                    .map_err(error)? =>
-                {
-                    fg.kernel
-                        .transition_attempt(op, &attempt, v, db::Transition::EffectUnknown)
-                        .map_err(error)?;
+            if input.isolated || input.matter.is_some() {
+                let token = db::InputTransport {
+                    workspace: w.into(),
+                    bot: fg.bot.clone(),
+                    logical: fg.logical.clone(),
+                    matter: input.matter.clone(),
+                    attempt: claim.attempt_id.clone(),
+                    turn,
+                    version: claim.version,
+                    generation: f.generation,
+                    lease_generation: claim.lease_generation,
+                };
+                let authority = || {
+                    self.holds_lease_generation(w, &prepared.epoch)
+                        && self.revalidate_input(w, &input.admission).is_ok()
+                };
+                let outcome = crate::vnext::input::execute_isolated(
+                    self.data_home(),
+                    &input,
+                    token,
+                    models.0,
+                    &authority,
+                    cancel,
+                )
+                .await;
+                let op = db::Operation {
+                    fence: fg.fence(self, w)?,
+                    key: &format!("input-finish:{attempt}"),
+                };
+                match outcome {
+                    Ok(text) if authority() => {
+                        fg.kernel
+                            .commit_turn_answer(op, &fg.bot, &fg.logical, &claim, &text)
+                            .map_err(error)?;
+                    }
+                    Err(Some(cause)) => {
+                        fg.kernel
+                            .transition_attempt(
+                                op,
+                                &attempt,
+                                claim.version,
+                                db::Transition::Failed(&failed(cause)?),
+                            )
+                            .map_err(error)?;
+                    }
+                    _ => {
+                        fg.kernel
+                            .transition_attempt(
+                                op,
+                                &attempt,
+                                claim.version,
+                                db::Transition::EffectUnknown,
+                            )
+                            .map_err(error)?;
+                    }
                 }
-                Ok(out)
-                    if out.tool_calls == 0
-                        && matches!(
-                            out.end,
-                            TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen
-                        ) =>
-                {
-                    fg.kernel
-                        .transition_attempt(
-                            op,
-                            &attempt,
-                            claim.version,
-                            db::Transition::Failed(&failed(CauseCode::HelperInvalidReply)?),
-                        )
-                        .map_err(error)?;
+                report.bot_turns_run = 1;
+                report.continue_user_inputs = true;
+            } else {
+                let result = Box::pin(self.run_logical_input(
+                    crate::runner::LogicalInputTurn {
+                        fence: f,
+                        bot: &fg.bot,
+                        logical: &fg.logical,
+                        claim: &claim,
+                        turn: &turn,
+                        worker_selection: worker.clone(),
+                    },
+                    models.0,
+                    models.1,
+                    cancel,
+                ))
+                .await;
+                let fence = fg.fence(self, w)?;
+                let op = db::Operation {
+                    fence,
+                    key: &uuid::Uuid::new_v4().to_string(),
+                };
+                match &result {
+                    Ok(out) if matches!(out.end, TurnEndKind::ReplyCommitted { .. }) => {}
+                    _ if let Some(v) = fg
+                        .kernel
+                        .sealed_attempt_version(fence, &fg.logical, &claim)
+                        .map_err(error)? =>
+                    {
+                        fg.kernel
+                            .transition_attempt(op, &attempt, v, db::Transition::EffectUnknown)
+                            .map_err(error)?;
+                    }
+                    Ok(out)
+                        if out.tool_calls == 0
+                            && matches!(
+                                out.end,
+                                TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen
+                            ) =>
+                    {
+                        fg.kernel
+                            .transition_attempt(
+                                op,
+                                &attempt,
+                                claim.version,
+                                db::Transition::Failed(&failed(CauseCode::HelperInvalidReply)?),
+                            )
+                            .map_err(error)?;
+                    }
+                    _ => {
+                        fg.kernel
+                            .transition_attempt(
+                                op,
+                                &attempt,
+                                claim.version,
+                                db::Transition::EffectUnknown,
+                            )
+                            .map_err(error)?;
+                    }
                 }
-                _ => {
-                    fg.kernel
-                        .transition_attempt(
-                            op,
-                            &attempt,
-                            claim.version,
-                            db::Transition::EffectUnknown,
-                        )
-                        .map_err(error)?;
-                }
+                report.bot_turns_run = 1;
+                let outcome = result?;
+                self.record_failure_hold(w, &outcome, fence.now);
+                report.delivery_commit_failed = outcome.delivery_commit_failed;
+                report.continue_user_inputs = true;
+                report.last_turn = Some(outcome);
             }
-            report.bot_turns_run = 1;
-            let outcome = result?;
-            report.delivery_commit_failed = outcome.delivery_commit_failed;
-            report.continue_user_inputs = !outcome.halt_foreground;
-            report.last_turn = Some(outcome);
         }
         let fence = fg.fence(self, w)?;
         for _ in 0..64 {

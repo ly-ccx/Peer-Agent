@@ -3230,3 +3230,41 @@ fn foreground_resume_requires_both_matching_private_receipts() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rejected_background_without_stopped_recorder_stays_unknown() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut k = MatterKernelV10::open_live(home.path())?;
+    let l = k.initialize_workspace(F, 10000, "bot")?;
+    let events = ["wake:failure".to_owned()];
+    let BackgroundClaim::New { attempt, turn } = k.admit_background(F, "bot", &l, 0, &events)?
+    else {
+        panic!()
+    };
+    let c = ForegroundExecution {
+        fence: F,
+        bot: "bot",
+        logical: &l,
+        generation: 0,
+        attempt: &attempt,
+        turn: &turn,
+        lease_generation: 1,
+    };
+    k.record_foreground_execution(
+        c,
+        &json!({"id":turn,"turnId":turn,"kind":"agent_turn","turnKind":"wake",
+        "meta":{"diagnosticTiming":{"outcome":"error"},"modelRejected":true},"rounds":[]}),
+        &[],
+    )?;
+    assert!(matches!(
+        k.end_background(c, BackgroundEnd::Rejected { tool_count: 0 }),
+        Err(Error::Unknown)
+    ));
+    assert!(matches!(
+        k.claim_background(F, "bot", &l, 0, &events, &hash(b"fixture"), Some(&turn)),
+        Err(Error::Unknown)
+    ));
+    assert!(k.claim_next_due_input(op("claim"), &l, 200)?.is_none());
+    assert!(k.erase_workspace(F, false).is_err());
+    Ok(())
+}

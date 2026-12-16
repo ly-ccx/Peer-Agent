@@ -1239,6 +1239,7 @@ impl NativeProjectHost {
         )
         .await?;
         let stopped = report.continue_user_inputs
+            || report.last_turn.as_ref().is_some_and(|o| o.halt_foreground)
             || cancel.is_cancelled()
             || self.takeover_requested(workspace_id);
         Ok(Some((conv_id, ws_path, report, stopped)))
@@ -2265,6 +2266,7 @@ impl NativeProjectHost {
             fence,
             &fg.bot,
             fg.head.generation,
+            failed.as_ref().map(|f| f.turn_id.as_str()),
             &RunTurnOptions {
                 workspace_id,
                 workspace_path: ws_path,
@@ -4540,15 +4542,23 @@ impl NativeProjectHost {
             return Err(ProjectError::code("INVALID_INPUT"));
         }
         self.require_held_or_acquire_lease(workspace_id)?;
-        if let Some(conv_id) = profile.agent_conversation_id.as_deref()
-            && self
-                .inbox
-                .request_wake_retry(workspace_id, conv_id, trimmed)?
+        let conv_id = self.logical_main(&profile)?;
+        if self
+            .inbox
+            .request_wake_retry(workspace_id, &conv_id, trimmed)?
         {
             self.runner
                 .reset_circuit_breaker_for_thread(workspace_id, None);
             self.clear_failure_hold(workspace_id);
             return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 0 }));
+        }
+        let fg = foreground::Foreground::open(self, &profile)?;
+        if fg
+            .kernel
+            .background_retry_completed(workspace_id, &fg.bot, &fg.logical, trimmed)
+            .map_err(foreground::error)?
+        {
+            return Ok(json!({"ok":true,"turnId":trimmed,"requeued":0}));
         }
         if self.retry_stopped_input(workspace_id, trimmed)? {
             return Ok(json!({ "ok": true, "turnId": trimmed, "requeued": 1 }));

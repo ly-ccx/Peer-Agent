@@ -19,6 +19,7 @@ pub(crate) struct LogicalTurn {
     lease: i64,
     pub(super) session: db::ForegroundSession,
     phase: Arc<AtomicU8>,
+    pub(super) model_rejected: Arc<AtomicBool>,
 }
 pub(crate) fn current(id: &str) -> Option<LogicalTurn> {
     LOGICAL
@@ -62,6 +63,7 @@ impl LogicalTurn {
             )
             .map_err(|_| denied())?,
             phase: Arc::new(AtomicU8::new(0)),
+            model_rejected: Arc::new(AtomicBool::new(false)),
         };
         Ok(ctx)
     }
@@ -122,6 +124,16 @@ impl LogicalTurn {
                 .map_err(|_| denied())?;
         }
         Ok(())
+    }
+    pub(super) fn background_checkpoint(
+        &self,
+        prior: &str,
+    ) -> Result<Option<ProviderCheckpoint>, ProjectError> {
+        let record = self
+            .kernel()?
+            .previous_background_checkpoint(self.token(), prior)
+            .map_err(|_| denied())?;
+        Ok(record.and_then(|v| serde_json::from_value(v).ok()))
     }
     pub(crate) fn previous_session(
         &self,
@@ -218,6 +230,7 @@ impl crate::NativeProjectHost {
         fence: db::Fence<'_>,
         bot: &str,
         generation: i64,
+        prior: Option<&str>,
         opts: &RunTurnOptions<'_>,
         model: Option<&NativeModel>,
         verifier: Option<&NativeModel>,
@@ -232,9 +245,33 @@ impl crate::NativeProjectHost {
         }
         let events = crate::inbox::wake_event_ids(opts.wake_events).ok_or_else(denied)?;
         let mut k = db::MatterKernelV10::open_live(self.data_home()).map_err(|_| denied())?;
+        crate::verifier::delegated_access(self.data_home(), w)?;
+        let (profile, policy) = self
+            .input_principal(w, bot)
+            .map_err(|_| ProjectError::code("background_principal"))?;
+        let accounts = peer_store::usage_accounts::UsageAccounts::source_revision(self.data_home())
+            .map_err(|_| ProjectError::code("background_account"))?;
+        let route = |m: &NativeModel| {
+            json!([
+                m.provider(),
+                m.provider_id(),
+                m.model_id(),
+                m.checkpoint_route()
+            ])
+        };
+        let binding = crate::sha256_json(&json!([
+            bot,
+            policy,
+            profile.model_policy,
+            accounts,
+            selection.exact_binding(),
+            selection.account_fingerprint(opts.workspace_path),
+            model.map(route),
+            verifier.map(route)
+        ]));
         let (attempt, turn) = match k
-            .admit_background(fence, bot, l, generation, &events)
-            .map_err(|_| denied())?
+            .claim_background(fence, bot, l, generation, &events, &binding, prior)
+            .map_err(|_| ProjectError::code("background_claim"))?
         {
             db::BackgroundClaim::New { attempt, turn } => (attempt, turn),
             db::BackgroundClaim::Completed { turn, message } => {
@@ -273,7 +310,7 @@ impl crate::NativeProjectHost {
                 lease_generation: 1,
             },
         )
-        .map_err(|_| denied())?;
+        .map_err(|_| ProjectError::code("background_session"))?;
         let ctx = LogicalTurn {
             home: self.data_home().into(),
             workspace: w.into(),
@@ -288,6 +325,7 @@ impl crate::NativeProjectHost {
             lease: 1,
             session,
             phase: Arc::new(AtomicU8::new(0)),
+            model_rejected: Arc::new(AtomicBool::new(false)),
         };
         let running = cancel.child_token();
         let runner = LOGICAL.scope(
@@ -314,6 +352,11 @@ impl crate::NativeProjectHost {
                         && matches!(o.end, TurnEndKind::Preempted | TurnEndKind::CircuitOpen) =>
                 {
                     db::BackgroundEnd::Undispatched
+                }
+                Ok(o) if matches!(&o.end,TurnEndKind::Failed{code} if code=="model_http_rejected") => {
+                    db::BackgroundEnd::Rejected {
+                        tool_count: o.tool_calls,
+                    }
                 }
                 _ => db::BackgroundEnd::Unknown,
             };

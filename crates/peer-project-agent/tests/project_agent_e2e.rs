@@ -13690,9 +13690,3 @@ mod execution_concurrency;
 
 #[path = "../../peer-store/tests/support/pending.rs"]
 mod pending;
-
-fn seed_injected_model(home: &std::path::Path) {
-    std::fs::write(home.join("llm-providers.json"),serde_json::json!({"version":2,
-    "channels":[{"id":"openai","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],
-    "models":[{"id":"mock-entry","model":"mock-e2e-model","groupId":"openai","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
-}

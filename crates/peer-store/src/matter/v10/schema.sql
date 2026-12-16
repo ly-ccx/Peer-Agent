@@ -122,11 +122,13 @@ CREATE TABLE turn_attempts(
  CHECK(state!='failed' OR (failure_stage IS NOT NULL AND failure_cause_code IS NOT NULL AND user_safe_message IS NOT NULL)),
  CHECK((attempt_kind='foreground' AND input_id IS NOT NULL AND input_ref IS NOT NULL)
     OR (attempt_kind='background' AND input_id IS NULL AND input_ref IS NULL AND parent_attempt_id IS NULL
-        AND superseded_by_attempt_id IS NULL AND retryable=0 AND state IN ('running','answered','effect_unknown','cancelled'))),
+        AND superseded_by_attempt_id IS NULL AND retryable=0 AND state IN ('running','answered','effect_unknown','cancelled','failed')
+        AND (state!='failed' OR (timeline_message_id IS NULL AND diagnostic_json IS NOT NULL AND json_extract(diagnostic_json,'$.retryable') IS 0)))),
  CHECK(state!='effect_unknown' OR retryable=0)) STRICT;
 CREATE TABLE background_admissions(
  logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations, generation INTEGER NOT NULL CHECK(generation>=0),
  source_event_batch_digest TEXT NOT NULL CHECK(length(source_event_batch_digest)=64),
+ binding_digest TEXT NOT NULL CHECK(length(binding_digest)=64),
  attempt_no INTEGER NOT NULL CHECK(attempt_no>0), attempt_id TEXT NOT NULL UNIQUE REFERENCES turn_attempts,
  PRIMARY KEY(logical_conversation_id,generation,source_event_batch_digest,attempt_no)
 ) STRICT;

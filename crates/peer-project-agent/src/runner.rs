@@ -985,7 +985,15 @@ impl ProjectAgentRunner {
             meta["inputAutoRetryHeld"] = json!(true);
         }
         let at = now_iso();
-        if logical::current(ctx.conversation_id).is_some() {
+        if let Some(t) = logical::current(ctx.conversation_id) {
+            t.model_rejected.store(
+                code == "model_http_rejected"
+                    && matches!(
+                        http_status,
+                        Some(400 | 401 | 403 | 404 | 409 | 413 | 422 | 429 | 500 | 502 | 503 | 504)
+                    ),
+                Ordering::Release,
+            );
             return TurnEndKind::Failed {
                 code: code.to_owned(),
             };
@@ -3797,6 +3805,13 @@ impl ProjectAgentRunner {
 
         let has_yielded_slice = yielded.is_some();
         let yield_count = yielded.map_or(0, |(_, count)| count);
+        let private_checkpoint = if let (Some(t), Some(previous)) = (&logical, explicit_retry_turn)
+            && opts.kind == "wake"
+        {
+            t.background_checkpoint(previous)?
+        } else {
+            None
+        };
         let resumed = (|| {
             let previous = if let Some((previous, _)) = yielded {
                 previous
@@ -3812,8 +3827,11 @@ impl ProjectAgentRunner {
                 explicit_retry_turn
                     .filter(|target| !wake_event_ids.is_empty() && !target.is_empty())?
             };
-            let checkpoint =
-                read_provider_checkpoint(&self.data_home, opts.workspace_id, previous)?;
+            let checkpoint = if logical.is_some() {
+                private_checkpoint?
+            } else {
+                read_provider_checkpoint(&self.data_home, opts.workspace_id, previous)?
+            };
             if !checkpoint.matches(model, opts.conversation_id, &current_input_anchors)
                 || checkpoint.wake_event_ids != wake_event_ids
             {
@@ -6482,6 +6500,27 @@ impl ProjectAgentRunner {
                 })
             });
         let recorded = if let Some(t) = &logical {
+            if opts.kind == "wake" && t.model_rejected.load(Ordering::Acquire) {
+                agent_turn_msg["meta"]["modelRejected"] = json!(true);
+                if let Some(checkpoint) = provider_checkpoint.as_ref()
+                    && checkpoint.canonical_messages().is_some()
+                    && serde_json::to_vec(checkpoint)
+                        .is_ok_and(|bytes| bytes.len() as u64 <= provider_checkpoint::MAX_BYTES)
+                    && agent_turn_msg["rounds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|r| r["toolCalls"].as_array().into_iter().flatten())
+                        .all(|c| {
+                            matches!(
+                                c["capabilityId"].as_str(),
+                                Some("local.delegation.get_session" | "local.file.read")
+                            ) && c["dispatchOutcome"] != "unknown"
+                        })
+                {
+                    agent_turn_msg["providerCheckpoint"] = json!(checkpoint);
+                }
+            }
             t.private(&agent_turn_msg)?;
             true
         } else {

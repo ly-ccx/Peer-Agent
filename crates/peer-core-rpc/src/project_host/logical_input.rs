@@ -1,16 +1,12 @@
 //! A failed input retains its original provider even after a context reset.
 //! Native sessions, tools, history and drafts never cross the admission boundary.
 use super::*;
-use peer_project_agent::{
-    system_context,
-    vnext::{
-        self, VNextError as Error,
-        host::{fault, prepare},
-        scheduler::{Commit, Job},
-    },
+use peer_project_agent::vnext::{
+    self, VNextError as Error,
+    host::{fault, prepare},
+    scheduler::{Commit, Job},
 };
 use peer_protocol::{projection::FailureSubjectV1, runtime_harness::RuntimeKind};
-use peer_runtime::harness::task::{TaskFailure, TaskRequest};
 use peer_store::matter::v10 as db;
 
 struct Turn {
@@ -156,27 +152,11 @@ impl Turn {
                 _ => Err(None),
             };
         }
-        let rules = system_context::isolated_input_rules();
-        let history = json!({"messages":[{"role":"user","content":checked.text}]});
-        if let Some(model) = peer {
-            let response = tokio::time::timeout(
-                Duration::from_secs(60),
-                model.turn(rules, &history, &json!([]), cancel),
-            )
-            .await
-            .map_err(|_| None)?
-            .map_err(|_| failure(Cause::ModelLoadFailed))?;
-            let text = response.content.trim();
-            if !response.calls.is_empty() || text.is_empty() || text.len() > 200_000 {
-                return Err(failure(Cause::HelperInvalidReply));
-            }
-            return Ok(Some(text.to_owned()));
-        }
         let claim = db::InputTransport {
             workspace: self.item.workspace_id.clone(),
             bot: self.item.bot_id.clone(),
             logical: self.item.key.clone(),
-            matter: checked.matter,
+            matter: checked.matter.clone(),
             attempt: self.a.attempt_id.clone(),
             turn,
             version: self.a.version,
@@ -191,26 +171,17 @@ impl Turn {
                     .revalidate_input(&self.item.workspace_id, &input.admission)
                     .is_ok()
         };
-        let prompt = system_context::external_task_prompt(rules, &history);
-        let req = TaskRequest {
-            home: &self.rt.data_home,
-            logical: &self.item.key,
-            claim: db::TransportClaim::Input(claim),
-            binding,
-            model_selection: None,
-            prompt: &prompt,
-            authority: &authority,
-        };
-        let local = cancel.child_token();
-        match tokio::time::timeout(Duration::from_secs(85), req.execute(&local)).await {
-            Ok(Ok(text)) => Ok(Some(text)),
-            Ok(Err(TaskFailure::Unavailable)) => Err(failure(Cause::AdmissionDenied)),
-            Ok(Err(TaskFailure::Failed)) => Err(failure(Cause::HelperInvalidReply)),
-            _ => {
-                local.cancel();
-                Err(None)
-            }
-        }
+        vnext::input::execute_isolated(
+            &self.rt.data_home,
+            &checked,
+            claim,
+            peer.as_ref(),
+            &authority,
+            cancel,
+        )
+        .await
+        .map(Some)
+        .map_err(|cause| cause.map(|c| fault(c, ())))
     }
     fn finish(self, k: &mut db::MatterKernelV10, now: i64, outcome: Outcome) -> vnext::Result<()> {
         if !self.current() {

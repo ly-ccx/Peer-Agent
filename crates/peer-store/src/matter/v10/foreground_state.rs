@@ -62,6 +62,18 @@ fn state(db: &Connection, c: ForegroundExecution) -> Result<Option<(i64, Run)>> 
         .map(|(rev, s)| Ok((rev, serde_json::from_str(&s)?)))
         .transpose()
 }
+pub(super) fn stopped(db: &Connection, c: ForegroundExecution) -> Result<bool> {
+    Ok(state(db, c)?.is_some_and(|(_, run)| {
+        run.valid()
+            && run.phase == Phase::Stopped
+            && run.permits_new_run()
+            && run.handles.is_empty()
+            && run.pending_tools.is_empty()
+            && run.stop.as_ref().is_some_and(|s| {
+                s.handles_ended && s.runner_idle && s.admission_closed && s.owner == run.owner
+            })
+    }))
+}
 pub(super) fn check_seal(db: &Connection, c: ForegroundExecution) -> Result<()> {
     if let Some((_, run)) = state(db, c)? {
         reply(&run)?;

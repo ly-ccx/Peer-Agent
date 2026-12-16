@@ -15,11 +15,13 @@ async fn retry_persisted_wake(mode: Checkpoint) {
     let home = tempdir().unwrap();
     let project = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "wake-test", Some(1)).unwrap();
+    host.runner()
+        .set_projection_mode(crate::ToolProjectionMode::Full);
     let (entry, profile) = host
         .bind_workspace(project.path(), Some("Wake retry"))
         .unwrap();
     let workspace_id = &entry.workspace_id;
-    let conversation_id = profile.agent_conversation_id.unwrap();
+    let conversation_id = host.logical_main(&profile).unwrap();
     let cancel = CancellationToken::new();
     let original_event = json!({"eventId":"wake-to-retry", "kind":"objective_signal"});
     host.inbox()
@@ -66,7 +68,15 @@ async fn retry_persisted_wake(mode: Checkpoint) {
     let trace_path = runtime_dir
         .join("turns")
         .join(format!("{}.json", failed.turn_id));
-    let mut trace: Value = serde_json::from_slice(&fs::read(&trace_path).unwrap()).unwrap();
+    assert!(!trace_path.exists());
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let read = |id: &str| -> Value {
+        let raw:String=db.query_row("SELECT record_json FROM foreground_execution_records WHERE logical_conversation_id=? AND turn_id=? AND record_id=turn_id",rusqlite::params![conversation_id,id],|r|r.get(0)).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+    let mut trace = read(&failed.turn_id);
+    assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE model_turn_id=? AND attempt_kind='background' AND state='failed' AND retryable=0 AND timeline_message_id IS NULL").unwrap().exists([&failed.turn_id]).unwrap());
     let checkpoint = &trace["providerCheckpoint"];
     assert_eq!(checkpoint["anchors"], json!([]));
     assert_eq!(checkpoint["conversationId"], conversation_id);
@@ -77,11 +87,18 @@ async fn retry_persisted_wake(mode: Checkpoint) {
     assert_eq!(pair[1]["tool_call_id"], "wake-tool");
     match mode {
         Checkpoint::Compatible => {}
-        Checkpoint::Missing => fs::remove_file(trace_path).unwrap(),
+        Checkpoint::Missing => {
+            trace.as_object_mut().unwrap().remove("providerCheckpoint");
+        }
         Checkpoint::IncompatibleRoute => {
             trace["providerCheckpoint"]["route"] = json!("not-the-original-route");
-            fs::write(trace_path, serde_json::to_vec(&trace).unwrap()).unwrap();
         }
+    }
+    if !matches!(mode, Checkpoint::Compatible) {
+        use sha2::{Digest, Sha256};
+        let raw = trace.to_string();
+        let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        assert_eq!(db.execute("UPDATE foreground_execution_records SET record_json=?,digest=? WHERE turn_id=? AND record_id=turn_id",rusqlite::params![raw,digest,failed.turn_id]).unwrap(),1);
     }
     host.inbox()
         .append(
@@ -145,13 +162,13 @@ async fn retry_persisted_wake(mode: Checkpoint) {
             assert_eq!(messages.last().unwrap(), &pair[1]);
         }
     }
-    let messages =
-        crate::read_full_conversation_messages(host.conversations(), &conversation_id).unwrap();
-    let failed_turn = messages.iter().find(|m| m["id"] == failed.turn_id).unwrap();
-    let completed_turn = messages
-        .iter()
-        .find(|m| m["id"] == recovered.turn_id)
-        .unwrap();
+    let failed_turn = read(&failed.turn_id);
+    let completed_turn = read(&recovered.turn_id);
+    let public = host
+        .directory()
+        .read_conversation(workspace_id, &Default::default());
+    assert!(!public.to_string().contains("providerCheckpoint"));
+    assert!(!public.to_string().contains("wake-tool"));
     assert_eq!(completed_turn["userInputs"], json!([]));
     assert_eq!(
         completed_turn["meta"]["workId"],

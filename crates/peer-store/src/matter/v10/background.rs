@@ -15,11 +15,13 @@ pub enum BackgroundClaim {
 #[derive(Clone, Copy)]
 pub enum BackgroundEnd {
     Silent,
+    Rejected { tool_count: usize },
     Undispatched,
     Unknown,
 }
 
 impl MatterKernelV10 {
+    #[cfg(test)]
     pub fn admit_background(
         &mut self,
         f: Fence,
@@ -27,6 +29,20 @@ impl MatterKernelV10 {
         l: &str,
         generation: i64,
         events: &[String],
+    ) -> Result<BackgroundClaim> {
+        self.claim_background(f, bot, l, generation, events, &hash(b"fixture"), None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_background(
+        &mut self,
+        f: Fence,
+        bot: &str,
+        l: &str,
+        generation: i64,
+        events: &[String],
+        binding: &str,
+        previous_turn: Option<&str>,
     ) -> Result<BackgroundClaim> {
         if events.is_empty() || events.iter().any(|v| v.trim().is_empty()) {
             return Err(Error::Invalid);
@@ -42,20 +58,43 @@ impl MatterKernelV10 {
         if foreground::head(&tx, f.workspace, bot, l)?.generation != generation {
             return Err(Error::Fenced);
         }
-        let previous=tx.query_row("SELECT b.attempt_no,a.state,a.model_turn_id,a.timeline_message_id FROM background_admissions b
+        if binding.len() != 64 || !binding.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Invalid);
+        }
+        let previous=tx.query_row("SELECT b.attempt_no,a.state,a.model_turn_id,a.timeline_message_id,b.binding_digest FROM background_admissions b
             JOIN turn_attempts a USING(attempt_id,logical_conversation_id)
             WHERE b.logical_conversation_id=? AND b.generation=? AND b.source_event_batch_digest=?
             AND a.attempt_kind='background' ORDER BY b.attempt_no DESC LIMIT 1",params![l,generation,digest],
-            |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
+            |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?))).optional()?;
         let n = match previous {
-            Some((_, state, turn, message)) if state == "answered" => {
+            Some((_, state, turn, message, _)) if state == "answered" => {
                 return Ok(BackgroundClaim::Completed { turn, message });
             }
-            Some((n, state, _, _)) if state == "cancelled" => {
+            Some((n, state, _, _, _)) if matches!(state.as_str(), "failed" | "cancelled") => {
+                // A preemption can interrupt an explicit retry. Skip only proven
+                // cancellations and require the last failed admission, if any.
+                let failed = tx.query_row("SELECT a.model_turn_id,b.binding_digest,r.record_json,r.digest
+                    FROM background_admissions b JOIN turn_attempts a USING(attempt_id,logical_conversation_id)
+                    LEFT JOIN foreground_execution_records r ON r.attempt_id=b.attempt_id
+                      AND r.logical_conversation_id=b.logical_conversation_id AND r.generation=b.generation
+                      AND r.turn_id=a.model_turn_id AND r.record_id=a.model_turn_id
+                    WHERE b.logical_conversation_id=? AND b.generation=? AND b.source_event_batch_digest=?
+                      AND a.state='failed' ORDER BY b.attempt_no DESC LIMIT 1",
+                    params![l,generation,digest],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+                    r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
+                match failed {
+                    Some((turn, prior, Some(raw), Some(check)))
+                        if previous_turn == Some(&turn)
+                            && prior == binding
+                            && hash(raw.as_bytes()) == check => {}
+                    None if previous_turn.is_none() && state == "cancelled" => {}
+                    _ => return Err(Error::Fenced),
+                }
                 n.checked_add(1).ok_or(Error::Invalid)?
             }
             Some(_) => return Err(Error::Unknown),
-            None => 1,
+            None if previous_turn.is_none() => 1,
+            None => return Err(Error::Fenced),
         };
         if tx.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND state IN ('queued','preparing','running','effect_unknown')")?.exists([l])?{return Err(Error::Conflict)}
         let attempt = id();
@@ -70,8 +109,8 @@ impl MatterKernelV10 {
         tx.execute("INSERT INTO turn_attempts(model_turn_id,attempt_id,logical_conversation_id,attempt_kind,idempotency_key,fingerprint,state,created_at,updated_at,lease_owner,lease_until,lease_generation)
             VALUES(?,?,?,'background',?,?,'running',?,?,?,?,1)",params![turn,attempt,l,key,digest,f.now,f.now,f.owner,f.now.checked_add(120000).ok_or(Error::Invalid)?])?;
         tx.execute(
-            "INSERT INTO background_admissions VALUES(?,?,?,?,?)",
-            params![l, generation, digest, n, attempt],
+            "INSERT INTO background_admissions VALUES(?,?,?,?,?,?)",
+            params![l, generation, digest, binding, n, attempt],
         )?;
         tx.commit()?;
         Ok(BackgroundClaim::New { attempt, turn })
@@ -88,12 +127,19 @@ impl MatterKernelV10 {
                 "SELECT 1 FROM foreground_execution_state WHERE attempt_id=? AND phase!='closed'",
             )?
             .exists([c.attempt])?;
+        let mut diagnostic = Value::Null;
         let state=match end {
+            BackgroundEnd::Rejected{tool_count} if !sealed && closed && foreground_state::stopped(&tx,c).unwrap_or(false) && proven_rejection(&tx,c,tool_count).unwrap_or(false)=>{
+                use peer_protocol::projection::*;
+                let failure=FailureFacts::new(FailureStage::ModelLoad,CauseCode::ModelLoadFailed).bind(FailureSubjectV1::Attempt{attempt_id:c.attempt.into()},None,false,true).map_err(|_|Error::Invalid)?;
+                diagnostic=serde_json::to_value(failure)?;
+                "failed"
+            },
             BackgroundEnd::Silent if !sealed && closed && tx.prepare("SELECT 1 FROM foreground_execution_records WHERE attempt_id=? AND turn_id=? AND record_json->>'kind'='agent_turn'")?.exists(params![c.attempt,c.turn])?=>"answered",
-            BackgroundEnd::Undispatched if !sealed && closed && !tx.prepare("SELECT 1 FROM foreground_execution_records WHERE attempt_id=? AND (record_json IS NULL OR record_json->>'kind'!='agent_turn')")?.exists([c.attempt])?=>"cancelled",
+            BackgroundEnd::Undispatched if !sealed && closed && !tx.prepare("SELECT 1 FROM foreground_execution_records WHERE attempt_id=? AND (record_json IS NULL OR NOT (record_json->>'kind'='agent_turn' OR (record_id='direct-intake-'||turn_id AND record_json->>'kind'='direct_tool_step' AND json_type(record_json,'$.directIntakeDigest')='text')))")?.exists([c.attempt])?=>"cancelled",
             _=>"effect_unknown",
         };
-        one(tx.execute("UPDATE turn_attempts SET state=?,lease_owner=NULL,lease_until=NULL,updated_at=?,version=version+1 WHERE attempt_id=? AND state='running' AND attempt_kind='background'",params![state,c.fence.now,c.attempt])?)?;
+        one(tx.execute("UPDATE turn_attempts SET state=?,failure_stage=?,failure_cause_code=?,user_safe_message=?,diagnostic_json=?,lease_owner=NULL,lease_until=NULL,updated_at=?,version=version+1 WHERE attempt_id=? AND state='running' AND attempt_kind='background'",params![state,diagnostic["failureStage"].as_str(),diagnostic["causeCode"].as_str(),diagnostic["userSafeMessage"].as_str(),(!diagnostic.is_null()).then(||diagnostic.to_string()),c.fence.now,c.attempt])?)?;
         if state == "effect_unknown" {
             tx.execute("UPDATE foreground_execution_state SET phase='unknown',revision=revision+1 WHERE attempt_id=? AND phase='running'",[c.attempt])?;
         }
@@ -102,6 +148,45 @@ impl MatterKernelV10 {
             return Err(Error::Unknown);
         }
         Ok(())
+    }
+
+    pub fn background_retry_completed(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        prior: &str,
+    ) -> Result<bool> {
+        let tx = self.db.unchecked_transaction()?;
+        let head = foreground::head(&tx, w, bot, l)?;
+        Ok(tx.prepare("SELECT 1 FROM background_admissions b JOIN turn_attempts a USING(logical_conversation_id,attempt_id)
+          JOIN background_admissions n USING(logical_conversation_id,generation,source_event_batch_digest,binding_digest)
+          JOIN turn_attempts next ON next.attempt_id=n.attempt_id AND next.logical_conversation_id=n.logical_conversation_id
+          WHERE b.logical_conversation_id=? AND b.generation=? AND a.model_turn_id=? AND a.state='failed'
+          AND n.attempt_no>b.attempt_no AND next.state='answered'")?.exists(params![l,head.generation,prior])?)
+    }
+
+    pub fn previous_background_checkpoint(
+        &self,
+        c: ForegroundExecution,
+        prior: &str,
+    ) -> Result<Option<Value>> {
+        let tx = self.db.unchecked_transaction()?;
+        c.check(&tx, false)?;
+        let record=tx.query_row("SELECT r.record_json,r.digest FROM background_admissions n JOIN background_admissions b
+          USING(logical_conversation_id,generation,source_event_batch_digest,binding_digest)
+          JOIN turn_attempts a ON a.attempt_id=b.attempt_id AND a.logical_conversation_id=b.logical_conversation_id
+          JOIN foreground_execution_records r ON r.attempt_id=a.attempt_id AND r.logical_conversation_id=b.logical_conversation_id AND r.generation=b.generation AND r.turn_id=a.model_turn_id
+          WHERE n.attempt_id=? AND n.attempt_no>b.attempt_no AND NOT EXISTS(SELECT 1 FROM background_admissions x JOIN turn_attempts y USING(attempt_id,logical_conversation_id) WHERE x.logical_conversation_id=n.logical_conversation_id AND x.generation=n.generation AND x.source_event_batch_digest=n.source_event_batch_digest AND x.attempt_no>b.attempt_no AND x.attempt_no<n.attempt_no AND y.state!='cancelled') AND a.model_turn_id=? AND a.state='failed' AND r.record_id=a.model_turn_id AND r.record_json IS NOT NULL",
+          params![c.attempt,prior],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+        let Some((raw, digest)) = record else {
+            return Err(Error::Fenced);
+        };
+        if hash(raw.as_bytes()) != digest {
+            return Err(Error::DigestConflict);
+        }
+        let mut m: Value = serde_json::from_str(&raw)?;
+        Ok(m.get_mut("providerCheckpoint").map(Value::take))
     }
 
     pub fn quiet_background_turns(&self, w: &str, bot: &str, l: &str) -> Result<Vec<Value>> {
@@ -160,4 +245,38 @@ impl MatterKernelV10 {
         tx.commit()?;
         Ok(message)
     }
+}
+
+fn proven_rejection(tx: &Connection, c: ForegroundExecution, tool_count: usize) -> Result<bool> {
+    let (raw,digest):(String,String)=tx.query_row("SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_id=turn_id",params![c.logical,c.generation,c.attempt,c.turn],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    if hash(raw.as_bytes()) != digest {
+        return Err(Error::DigestConflict);
+    }
+    let m: Value = serde_json::from_str(&raw)?;
+    if m["kind"] != "agent_turn"
+        || m["turnKind"] != "wake"
+        || m["meta"]["diagnosticTiming"]["outcome"] != "error"
+        || m["meta"]["modelRejected"] != true
+    {
+        return Ok(false);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for round in m["rounds"].as_array().ok_or(Error::Invalid)? {
+        for call in round["toolCalls"].as_array().into_iter().flatten() {
+            if !matches!(
+                call["capabilityId"].as_str(),
+                Some("local.delegation.get_session" | "local.file.read")
+            ) || call["evidenceRef"].as_str().is_none_or(str::is_empty)
+                || !matches!(
+                    call["effectStatus"].as_str(),
+                    Some("success" | "error" | "denied" | "failed")
+                )
+                || call["dispatchOutcome"] == "unknown"
+                || !seen.insert(call["toolCallId"].as_str().ok_or(Error::Invalid)?)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(seen.len() == tool_count)
 }

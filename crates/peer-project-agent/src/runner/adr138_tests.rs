@@ -478,6 +478,7 @@ async fn preempting_active_wake_yields_immediately_without_stop_card_or_advancin
     use tokio::net::TcpListener;
 
     let home = tempdir().unwrap();
+    crate::test_model::seed_injected_model(home.path());
     let ws = tempdir().unwrap();
     let host = Arc::new(NativeProjectHost::new(home.path(), "test", Some(1)).unwrap());
     let (entry, profile) = host.bind_workspace(ws.path(), Some("Preempt")).unwrap();

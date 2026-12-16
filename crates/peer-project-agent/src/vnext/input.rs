@@ -76,6 +76,7 @@ impl NativeProjectHost {
         };
         let fence = acquire_fence(self, &mut k, main, None)
             .map_err(|_| ProjectError::code("LEASE_REQUIRED"))?;
+        crate::verifier::delegated_access(self.data_home(), w)?;
         let admission = self.freeze_input(&k, main).ok();
         let key = format!("input:{}", req.input_id);
         let attempt_id = k
@@ -224,5 +225,60 @@ impl NativeProjectHost {
             return Err(CauseCode::ModelMismatch);
         }
         Ok(())
+    }
+}
+
+/// Both the embedded host and RPC scheduler use the same one-shot transport.
+/// The caller owns the running CAS and must recheck the fence at commit.
+pub async fn execute_isolated(
+    home: &std::path::Path,
+    input: &db::ClaimedInput,
+    claim: db::InputTransport,
+    peer: Option<&peer_runtime::model::NativeModel>,
+    authority: &(dyn Fn() -> bool + Send + Sync),
+    cancel: &peer_runtime::CancellationToken,
+) -> Result<String, Option<CauseCode>> {
+    use peer_runtime::harness::task::{TaskFailure, TaskRequest};
+    use std::time::Duration;
+    if !authority() || cancel.is_cancelled() {
+        return Err(Some(CauseCode::AdmissionDenied));
+    }
+    let rules = crate::system_context::isolated_input_rules();
+    let history = serde_json::json!({"messages":[{"role":"user","content":input.text}]});
+    if input.admission.binding.kind == RuntimeKind::Peer {
+        let model = peer.ok_or(Some(CauseCode::ModelLoadFailed))?;
+        let response = tokio::time::timeout(
+            Duration::from_secs(60),
+            model.turn(rules, &history, &serde_json::json!([]), cancel),
+        )
+        .await
+        .map_err(|_| None)?
+        .map_err(|e| e.http_status.map(|_| CauseCode::ModelLoadFailed))?;
+        let text = response.content.trim();
+        if !response.calls.is_empty() || text.is_empty() || text.len() > 200_000 {
+            return Err(Some(CauseCode::HelperInvalidReply));
+        }
+        return Ok(text.to_owned());
+    }
+    let prompt = crate::system_context::external_task_prompt(rules, &history);
+    let logical = claim.logical.clone();
+    let req = TaskRequest {
+        home,
+        logical: &logical,
+        claim: db::TransportClaim::Input(claim),
+        binding: &input.admission.binding,
+        model_selection: None,
+        prompt: &prompt,
+        authority,
+    };
+    let local = cancel.child_token();
+    match tokio::time::timeout(Duration::from_secs(85), req.execute(&local)).await {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(TaskFailure::Unavailable)) => Err(Some(CauseCode::AdmissionDenied)),
+        Ok(Err(TaskFailure::Failed)) => Err(Some(CauseCode::HelperInvalidReply)),
+        _ => {
+            local.cancel();
+            Err(None)
+        }
     }
 }

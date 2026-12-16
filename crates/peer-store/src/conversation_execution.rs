@@ -555,7 +555,19 @@ impl ConversationStore {
             {
                 return Err(StoreError::ExecutionChanged);
             }
+            // The native usage acknowledgement can be a no-op after a proven
+            // stop. Never reopen a closed private recorder just to bump revision.
+            let stopped = run.permits_new_run().then(|| run.clone());
             change(&mut run, &before)?;
+            if stopped.as_ref() == Some(&run) {
+                return Ok(ConversationMetadataPublication {
+                    conversation: id.clone(),
+                    content_revision: before.history.content_revision,
+                    after: f.view(id)?.0,
+                    before,
+                });
+            }
+
             run.revision += 1;
             run.updated_at = at.into();
             let after = f.publish(&run, &before)?;
@@ -1100,12 +1112,19 @@ impl ConversationStore {
             Ok(())
         })
     }
+    fn usage_directory(&self) -> Result<std::path::PathBuf, StoreError> {
+        if self.foreground.is_some() {
+            Ok(self.directory.clone())
+        } else {
+            self.write_directory()
+        }
+    }
     pub fn commit_conversation_usage(
         &self,
         token: &ConversationExecutionToken,
     ) -> Result<ConversationUsageReceipt, StoreError> {
         token.check_recovery_directory()?;
-        if self.write_directory()? != token.directory {
+        if self.usage_directory()? != token.directory {
             return Err(StoreError::ExecutionChanged);
         }
         let (run, meta) =
@@ -1154,7 +1173,7 @@ impl ConversationStore {
         at: &str,
     ) -> Result<ConversationMetadataPublication, StoreError> {
         self.mutate_execution(token, at, None, |run, _| {
-            if self.write_directory()? != receipt.directory
+            if self.usage_directory()? != receipt.directory
                 || run.owner != receipt.owner
                 || run.identity != receipt.identity
                 || run.usage != receipt.usage
