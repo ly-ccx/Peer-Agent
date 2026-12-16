@@ -111,50 +111,9 @@ pub(crate) fn project(home: &Path, workspace: &str, row: Value) -> InteractionRe
     }
 }
 
-pub(crate) fn host_failure_window_key(row: &Value) -> Option<String> {
-    if row["kind"] != "system_card"
-        || row["card"] != "agent_unavailable"
-        || !row["turnKind"].is_null()
-    {
-        return None;
-    }
-    let [card] = row["cards"].as_array()?.as_slice() else {
-        return None;
-    };
-    if card["kind"] != "agent_unavailable" {
-        return None;
-    }
-    let [anchor] = row["replyTo"].as_array()?.as_slice() else {
-        return None;
-    };
-    let anchor = anchor.as_str().filter(|anchor| !anchor.trim().is_empty())?;
-    let code = row["meta"]["errorCode"]
-        .as_str()
-        .filter(|code| !code.trim().is_empty())?;
-    Some(json!([anchor, "agent_unavailable", code]).to_string())
-}
-
-pub(crate) fn breaks_host_failure_run(row: &Value) -> bool {
-    // The legacy host wrote a synthetic 0 ms error turn after each
-    // fallback card. An actual user attempt can end a run even if it
-    // finishes without a public reply.
-    row["kind"] == "agent_turn"
-        && row["turnKind"] == "user"
-        && (row["runtimeIdentity"].is_object()
-            || row["traceRef"].is_string()
-            || row["rounds"]
-                .as_array()
-                .is_some_and(|rounds| !rounds.is_empty())
-            || row["publicUpdates"]
-                .as_array()
-                .is_some_and(|updates| !updates.is_empty())
-            || row["meta"]["diagnosticTiming"]["outcome"]
-                .as_str()
-                .is_some_and(|outcome| outcome != "error")
-            || row["meta"]["diagnosticTiming"]["durationMs"]
-                .as_u64()
-                .is_some_and(|duration| duration > 0))
-}
+pub(crate) use peer_store::matter::v10::legacy_window::{
+    breaks_host_failure_run, host_failure_window_key,
+};
 
 fn card_fact(row: &Value) -> Option<Value> {
     let kind = message_kind(row);

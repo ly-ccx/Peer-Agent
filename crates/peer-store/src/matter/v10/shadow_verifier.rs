@@ -78,9 +78,12 @@ impl MatterKernelV10 {
             let w = w?;
             let count =
                 |sql: &str| -> rusqlite::Result<i64> { tx.query_row(sql, [&w], |r| r.get(0)) };
+            // Range locators and worktree proofs describe existing sources.
+            // Verify them separately so they never inflate source cardinality.
+            super::legacy_window::verify_ranges(tx, &w)?;
             let dispositions = pairs::<i64>(
                 tx,
-                "SELECT disposition,count(*) FROM legacy_map WHERE workspace_id=? AND kind!='worktree_resource' GROUP BY disposition",
+                "SELECT disposition,count(*) FROM legacy_map WHERE workspace_id=? AND kind NOT IN ('worktree_resource','failure_range') GROUP BY disposition",
                 &w,
             )?;
             let n = |k: &str| dispositions.get(k).copied().unwrap_or(0);

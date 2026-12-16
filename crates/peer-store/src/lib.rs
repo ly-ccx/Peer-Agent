@@ -108,7 +108,7 @@ mod interaction_model;
 pub use interaction_model::{
     DirectoryInteractionFacts, InteractionChange, InteractionModelSubscription, InteractionQuery,
     InteractionReader, InteractionRecord, InteractionWindow, QuietWindow, interaction_model_epoch,
-    subscribe_interaction_model_published, wait_for_interaction_model,
+    public_content_fragment, subscribe_interaction_model_published, wait_for_interaction_model,
 };
 mod hook_config;
 pub use hook_config::{HookConfig, HookDefinition, HookPhase};

@@ -476,6 +476,7 @@ impl MatterKernelV10 {
 }
 
 mod breakers;
+pub mod legacy_window;
 mod projection;
 mod scheduler;
 pub use breakers::*;

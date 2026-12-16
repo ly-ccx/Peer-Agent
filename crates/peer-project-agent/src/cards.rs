@@ -998,7 +998,12 @@ pub fn project_workspace_cards(
     let has_waiting_user_session = sessions
         .iter()
         .any(|row| row["status"].as_str() == Some("waiting_user"));
-    let queued = if has_open_reply_question || has_waiting_user_session {
+    let queued = if profile
+        .as_ref()
+        .and_then(|p| p.registration_id.as_ref())
+        .is_none()
+        && (has_open_reply_question || has_waiting_user_session)
+    {
         InputQueue::new(data_home)
             .list_unconsumed_meta(workspace_id)
             .unwrap_or_default()

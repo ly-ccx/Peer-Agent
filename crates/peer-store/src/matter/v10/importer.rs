@@ -579,6 +579,7 @@ pub(super) fn import_guarded(
                 tx.execute("INSERT INTO
             conversation_segments(logical_conversation_id,segment_no,segment_id,manifest_ref,first_seq,state)
             VALUES(?,?,?,'manifest',?,'active')", params![l, no, id(), first])?;
+                super::legacy_window::seal_ranges(&tx, w, &l)?;
                 import_facts(&tx, s, &archive, src, &entries)?;
                 receipts::reconcile(&tx, s, &l, opt.now_ms)?;
             } else {
