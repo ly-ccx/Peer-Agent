@@ -607,6 +607,7 @@ pub(super) fn import_guarded(
 }
 mod facts;
 mod physical;
+mod queue;
 mod receipts;
 use facts::import_facts;
 pub use physical::{conversation_index, conversation_sources};

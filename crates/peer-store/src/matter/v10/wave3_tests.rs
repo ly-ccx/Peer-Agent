@@ -1014,3 +1014,59 @@ fn r08_indexed_question_survives_long_history_and_queued_answer() -> Result<()> 
     ));
     Ok(())
 }
+
+#[test]
+fn r08_real_queue_cursor_never_proves_delivery_or_authorizes_hidden_input() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut src = sample(dir.path(), "w", 1)?;
+    let mut body = String::new();
+    for id in ["executed", "retry", "hidden", "abandoned", "pending"] {
+        let mut v = json!({"workspaceId":"w","inputId":id,"surface":"desktop","text":"private-fixture-body","createdAt":"2026-12-02T00:00:00Z"});
+        if id == "hidden" {
+            v["threadTarget"] = json!({"kind":"matter","matterId":"m"});
+        }
+        body.push_str(&format!("{v}\n"));
+    }
+    let cursor = json!({"inputId":"executed","executedInputId":"executed","abandonedInputIds":["abandoned"],"explicitRetries":{"retry":"explicit"}});
+    for (kind, key, data) in [
+        (ArchiveRecordKind::Queue, "input-queue.jsonl", body),
+        (
+            ArchiveRecordKind::Cursor,
+            "input-cursor.json",
+            cursor.to_string(),
+        ),
+    ] {
+        let mut f = src.files[0].clone();
+        f.kind = kind;
+        f.path = dir.path().join(key);
+        f.legacy_key = key.into();
+        f.physical_id = key.into();
+        fs::write(&f.path, data)?;
+        src.files.push(f);
+    }
+    let root = dir.path().join("candidate");
+    import_snapshot(&src, &root, &options())?;
+    let k = MatterKernelV10::open_isolated(&root)?;
+    let report = k.verify_shadow(&src)?;
+    assert!(report[0].quarantined());
+    assert_eq!(report[0].unknown, 3);
+    let count = |sql: &str| k.db.query_row(sql, [], |r| r.get::<_, i64>(0));
+    assert_eq!(count("SELECT count(*) FROM turn_attempts")?, 2);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM turn_attempts WHERE input_id='abandoned' AND state='cancelled'"
+        )?,
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM turn_attempts WHERE input_id='pending' AND state='failed' AND retryable=1"
+        )?,
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM legacy_map WHERE proof_json LIKE '%private-fixture-body%'")?,
+        0
+    );
+    Ok(())
+}

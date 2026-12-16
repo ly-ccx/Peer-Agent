@@ -1230,119 +1230,6 @@ impl NativeProjectHost {
         Ok(Some((conv_id, ws_path, report, stopped)))
     }
 
-    #[cfg(test)]
-    fn settled_user_inputs(
-        &self,
-        workspace_id: &str,
-        conversation_id: &str,
-        pending: &[ProjectInput],
-    ) -> Result<Vec<String>, ProjectError> {
-        let mut attempts = HashMap::new();
-        for input in pending {
-            let retry = self
-                .inputs
-                .explicit_retry_turn(workspace_id, &input.input_id)?;
-            attempts.insert(
-                format!("input-{}", input.input_id),
-                retry.as_deref().map(|token| {
-                    crate::runner::user_attempt_turn_id(
-                        conversation_id,
-                        &input.input_id,
-                        Some(token),
-                    )
-                }),
-            );
-        }
-        let mut settled = HashSet::new();
-        let mut legacy_cards = HashSet::new();
-        let mut failed_turns = HashMap::new();
-        let mut visit = |message: serde_json::Value| {
-            let terminal = match (message["kind"].as_str(), message["card"].as_str()) {
-                (Some("agent_turn"), _) => {
-                    message["turnKind"] == "user"
-                        && matches!(
-                            message["meta"]["diagnosticTiming"]["outcome"].as_str(),
-                            Some("stopped" | "done")
-                        )
-                }
-                (Some("system_card"), Some("agent_stopped")) => message["turnKind"] != "wake",
-                (Some("system_card"), Some("agent_unavailable")) => {
-                    let eligible = message["meta"]["inputAdmissionHeld"] != true
-                        && message["meta"]["inputAutoRetryHeld"] != true
-                        && message["meta"]["httpStatus"] != 429
-                        && !message["meta"]["errorCode"].as_str().is_some_and(|code| {
-                            matches!(
-                                code,
-                                "model_auth_rejected"
-                                    | "codex_unauthorized"
-                                    | "claude_unauthorized"
-                                    | "runtime_acp_auth_required"
-                                    | "codex_usage_limit"
-                                    | "claude_usage_limit"
-                            ) || code.contains("rate_limit")
-                        })
-                        && message["meta"]["errorCode"]
-                            .as_str()
-                            .and_then(crate::input_delivery::account_admission_code)
-                            .is_none();
-                    // Older failure cards had no replyTo. Only a matching
-                    // terminal user turn can supply their missing anchor.
-                    if eligible
-                        && message["turnKind"].is_null()
-                        && message["replyTo"].as_array().is_none_or(Vec::is_empty)
-                        && let Some(id) = message["turnId"].as_str().filter(|id| !id.is_empty())
-                    {
-                        legacy_cards.insert(id.to_owned());
-                    }
-                    eligible && message["turnKind"] == "user"
-                }
-                _ => false,
-            };
-            if let Some([anchor]) = message["replyTo"].as_array().map(Vec::as_slice)
-                && let Some(anchor) = anchor.as_str()
-                && let Some(attempt) = attempts.get(anchor)
-                && attempt.as_deref().is_none_or(|id| message["turnId"] == id)
-            {
-                if terminal {
-                    settled.insert(anchor.to_owned());
-                } else if message["kind"] == "agent_turn"
-                    && message["turnKind"] == "user"
-                    && message["meta"]["diagnosticTiming"]["outcome"] == "error"
-                    && let Some(id) = message["turnId"].as_str()
-                {
-                    failed_turns.insert(id.to_owned(), anchor.to_owned());
-                }
-            }
-        };
-        match self
-            .conversations
-            .input_receipts(conversation_id, &attempts)
-        {
-            Ok(rows) => rows.into_iter().for_each(visit),
-            Err(_) => {
-                self.conversations.fold_committed(
-                    conversation_id,
-                    || (),
-                    |_, row, _| {
-                        visit(row);
-                        Ok(())
-                    },
-                )?;
-            }
-        }
-        settled.extend(
-            failed_turns
-                .into_iter()
-                .filter_map(|(id, anchor)| legacy_cards.contains(&id).then_some(anchor)),
-        );
-        let settled = pending
-            .iter()
-            .filter(|input| settled.contains(&format!("input-{}", input.input_id)))
-            .map(|input| input.input_id.clone())
-            .collect();
-        Ok(settled)
-    }
-
     /// Preempt any in-flight background `wake` turn for `workspace_id` so fresh user input
     /// takes priority immediately without emitting a user-stopped card or advancing inbox cursor.
     /// Independent `matter_id` candidate reviews run off the workspace serial slot and are not
@@ -1519,125 +1406,6 @@ impl NativeProjectHost {
             cancel,
             preempted,
         })
-    }
-
-    /// Persist a visible `agent_unavailable` card when host-level setup (e.g. model loading or
-    /// foreground tick error) fails while pending user inputs are waiting for a reply.
-    #[cfg(test)]
-    pub fn record_host_input_failure(
-        &self,
-        workspace_id: &str,
-        code: &'static str,
-    ) -> Result<bool, ProjectError> {
-        self.record_host_input_failure_with_runtime(workspace_id, code, None, None)
-    }
-    #[cfg(test)]
-    pub fn record_host_input_failure_with_runtime(
-        &self,
-        workspace_id: &str,
-        code: &'static str,
-        denial: Option<&peer_runtime::harness::RuntimeDenied>,
-        facts: Option<peer_protocol::projection::FailureFacts>,
-    ) -> Result<bool, ProjectError> {
-        if !self.holds_lease(workspace_id) || !self.inputs.has_pending(workspace_id) {
-            return Ok(false);
-        }
-        let Some(profile) = self
-            .profiles
-            .read(workspace_id)
-            .filter(BotProfile::is_active)
-        else {
-            return Ok(false);
-        };
-        let Some(conv_id) = profile.agent_conversation_id else {
-            return Ok(false);
-        };
-        let pending = self.inputs.pending_execution(workspace_id)?;
-        let Some(first) = pending.first() else {
-            return Ok(false);
-        };
-        let conv_id = first.thread_target.conversation(&conv_id);
-        let Some(_admission) = self.admit_conversation(workspace_id, conv_id, None)? else {
-            return Ok(false);
-        };
-        let (reported, _) =
-            self.conversations
-                .fold_committed(conv_id, HashSet::new, |reported, row, _| {
-                    if row["card"] == "agent_unavailable"
-                        && row["turnKind"].is_null()
-                        && row["meta"]["errorCode"] == code
-                        && let Some(anchors) = row["replyTo"].as_array()
-                    {
-                        reported
-                            .extend(anchors.iter().filter_map(Value::as_str).map(str::to_owned));
-                    }
-                    Ok(())
-                })?;
-        let anchors: Vec<_> = pending
-            .iter()
-            .filter(|input| input.thread_target == first.thread_target)
-            .map(|input| format!("input-{}", input.input_id))
-            .filter(|anchor| !reported.contains(anchor))
-            .collect();
-        let Some(first_anchor) = anchors.first() else {
-            return Ok(false);
-        };
-        let key = crate::sha256_json(&json!([conv_id, first_anchor, code]));
-        let turn_id = format!("turn-host-failure-{key}");
-        let card_id = format!("{turn_id}-card");
-        // Host and loader details may contain provider response bodies or private endpoints.
-        let content = if code == "MODEL_UNAVAILABLE" {
-            "代理暂时无法加载模型，请检查模型配置后重试。"
-        } else {
-            "代理暂时无法处理这条消息，请重试。"
-        };
-        let at = now_iso();
-        let mut meta = json!({"errorCode": code});
-        if let Some(facts) = facts {
-            let retry = self.inputs.explicit_retry_turn(
-                workspace_id,
-                first_anchor.strip_prefix("input-").unwrap_or(first_anchor),
-            )?;
-            meta["failure"] = json!(bind_attempt_failure(
-                facts,
-                retry.as_deref().unwrap_or(&turn_id)
-            ));
-        }
-        if let Some(denial) = denial {
-            meta["runtimeAdmission"] = json!(denial);
-        }
-        self.conversations.append_message_idempotent(
-            conv_id,
-            &json!({
-                "id": card_id,
-                "role": "assistant",
-                "kind": "system_card",
-                "card": "agent_unavailable",
-                "turnId": turn_id,
-                "replyTo": anchors,
-                "content": content,
-                "actions": ["retry"],
-                "meta": meta,
-                "cards": [{
-                    "cardId": format!("card:agent_unavailable:{turn_id}"),
-                    "kind": "agent_unavailable",
-                    "content": content,
-                    "actions": [{
-                        "id": "retry",
-                        "channel": "project-agent:retry",
-                        "payload": {
-                            "workspaceId": workspace_id,
-                            "turnId": turn_id,
-                        }
-                    }]
-                }],
-                "createdAt": at,
-            }),
-            &at,
-            None,
-        )?;
-        self.runner.set_error_status(workspace_id);
-        Ok(true)
     }
 
     fn thread_hold_key<'a>(
@@ -4136,11 +3904,15 @@ impl NativeProjectHost {
             .safe_item(workspace, id)
             .map_err(|_| ProjectError::code("MATTER_NOT_AVAILABLE"))?;
         assert!(
-            peer_store::ConversationStore::new(&self.data_home)
-                .read_metadata(id)?
-                .metadata
-                .is_none()
+            !self
+                .data_home
+                .join("conversations")
+                .join(format!("{id}.jsonl"))
+                .exists()
         );
+        if self.data_home.join("conversations/index.jsonl").exists() {
+            assert!(self.conversations.read_metadata(id)?.metadata.is_none());
+        }
         Ok(())
     }
 
@@ -4641,152 +4413,6 @@ mod kxt_history;
 mod tests {
     use super::*;
     use tempfile::tempdir;
-
-    #[test]
-    fn kxt_backlog_replays_by_original_id_and_recovers_terminal_receipts() {
-        use super::kxt_history::{self, AT, EXECUTED_INPUT, PENDING, TAIL_INPUT};
-        let home = tempdir().unwrap();
-        let workspace = tempdir().unwrap();
-        let host = NativeProjectHost::new(home.path(), "0.1.0-test", None).unwrap();
-        let (entry, profile) = host
-            .bind_workspace(workspace.path(), Some("Kxt mirror"))
-            .unwrap();
-        let ws = &entry.workspace_id;
-        let id = profile.agent_conversation_id.unwrap();
-        let metadata = host
-            .conversations
-            .read_metadata(&id)
-            .unwrap()
-            .metadata
-            .unwrap();
-        host.close();
-        drop(host);
-        kxt_history::seed_conversation(home.path(), &id, metadata);
-        kxt_history::seed_input_queue(home.path(), ws);
-        let host = NativeProjectHost::new(home.path(), "0.1.0-test", None).unwrap();
-        assert!(matches!(
-            host.ensure_lease(ws).unwrap(),
-            LeaseStatus::Acquired { .. }
-        ));
-
-        let consume = || {
-            host.inputs
-                .consume_with_route(ws, &host.conversations, true, |_| Ok(id.clone()))
-                .unwrap()
-        };
-        let first = consume();
-        assert_eq!(
-            first
-                .consumed
-                .iter()
-                .map(|item| item.input_id.as_str())
-                .collect::<Vec<_>>(),
-            PENDING
-        );
-        assert!(consume().consumed.is_empty());
-        let cursor_file = home
-            .path()
-            .join("project-runtime")
-            .join(ws)
-            .join("input-cursor.json");
-        let cursor: Value = serde_json::from_slice(&fs::read(&cursor_file).unwrap()).unwrap();
-        assert_eq!(cursor["inputId"], PENDING[5]);
-        assert_eq!(cursor["executedInputId"], EXECUTED_INPUT);
-        assert_eq!(cursor["completedInputIds"].as_array().unwrap().len(), 15);
-        let history_file = home
-            .path()
-            .join("conversations")
-            .join(format!("{id}.jsonl"));
-        let saved_body = fs::read(&history_file).unwrap();
-        let mut rewound = cursor;
-        rewound["inputId"] = json!(TAIL_INPUT);
-        fs::write(&cursor_file, rewound.to_string()).unwrap();
-        let projection = host
-            .directory()
-            .pending_input_projection(ws, &ConversationThreadTarget::MainChat);
-        assert_eq!(
-            projection["pendingInputs"],
-            json!([]),
-            "durable originals must win while the cursor lags {projection:?}"
-        );
-        assert_eq!(consume().consumed.len(), PENDING.len());
-        assert_eq!(fs::read(&history_file).unwrap(), saved_body);
-        for input in PENDING {
-            let snapshot = host
-                .conversations
-                .read_committed_message(&id, &format!("input-{input}"))
-                .unwrap();
-            assert_eq!(snapshot.history.messages[0]["inputId"], input);
-        }
-
-        assert!(
-            host.record_host_input_failure(ws, "MODEL_UNAVAILABLE")
-                .unwrap()
-        );
-        assert!(
-            !host
-                .record_host_input_failure(ws, "MODEL_UNAVAILABLE")
-                .unwrap()
-        );
-        let ((fallback_cards, fallback_turns), _) = host
-            .conversations
-            .fold_committed(
-                &id,
-                || (0, 0),
-                |(cards, turns), row, _| {
-                    *cards += usize::from(row["meta"]["errorCode"] == "MODEL_UNAVAILABLE");
-                    *turns += usize::from(
-                        row["kind"] == "agent_turn"
-                            && row["id"]
-                                .as_str()
-                                .is_some_and(|id| id.starts_with("turn-host-failure-")),
-                    );
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!((fallback_cards, fallback_turns), (1, 0));
-        let first_pending = first
-            .pending_execution
-            .iter()
-            .find(|input| input.input_id == PENDING[0])
-            .unwrap();
-        let anchor = format!("input-{}", first_pending.input_id);
-        let stopped = host.conversations.append_message_idempotent(&id, &json!({
-            "id":"turn-stopped-fixture","role":"assistant","kind":"agent_turn","turnId":"turn-stopped-fixture",
-            "turnKind":"user","meta":{"diagnosticTiming":{"outcome":"running"}}, "replyTo":[anchor],"createdAt":AT
-        }), AT, None).unwrap();
-        host.conversations
-            .commit_terminal_message(
-                &stopped.snapshot,
-                "turn-stopped-fixture",
-                &json!({
-                    "meta":{"diagnosticTiming":{"outcome":"stopped"}}
-                }),
-                AT,
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            host.settled_user_inputs(ws, &id, &first.pending_execution)
-                .unwrap(),
-            [PENDING[0]]
-        );
-        let first_page = host.directory().read_interactions(ws, 2, None).unwrap();
-        assert!(
-            first_page
-                .messages
-                .iter()
-                .any(|row| row["card"] == "agent_unavailable")
-        );
-        let next = first_page.next_cursor.as_deref().unwrap();
-        let next_page = host
-            .directory()
-            .read_interactions(ws, 2, Some(next))
-            .unwrap();
-        assert_eq!(first_page.source_version, next_page.source_version);
-        assert_ne!(first_page.messages[0]["id"], next_page.messages[0]["id"]);
-    }
 
     #[test]
     fn start_familiarize_spawns_readonly_research_session_and_is_idempotent() {
@@ -5418,3 +5044,6 @@ mod tests {
 mod failure_hold_tests;
 #[cfg(test)]
 mod wake_retry_tests;
+
+#[cfg(test)]
+mod legacy_inputs;

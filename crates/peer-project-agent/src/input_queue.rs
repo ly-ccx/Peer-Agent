@@ -915,23 +915,6 @@ impl InputQueue {
         Ok(false)
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_execution(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Vec<ProjectInput>, ProjectError> {
-        let (inputs, cursor, delivered, executed) = self.delivery_snapshot(workspace_id)?;
-        Ok(inputs
-            .into_iter()
-            .take(delivered)
-            .skip(executed)
-            .filter(|input| {
-                !input.answer_to.as_deref().is_some_and(is_handoff_answer)
-                    && !cursor_skips(&cursor, &input.input_id)
-            })
-            .collect())
-    }
-
     pub fn read_cursor(&self, workspace_id: &str) -> Result<Option<String>, ProjectError> {
         let state = self.read_cursor_state(workspace_id)?;
         Ok(state.input_id.filter(|s| !s.trim().is_empty()))
@@ -1216,18 +1199,6 @@ impl InputQueue {
         holds_lease: bool,
     ) -> Result<bool, ProjectError> {
         self.requeue_for_retry(workspace_id, input_id, holds_lease, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn explicit_retry_turn(
-        &self,
-        workspace_id: &str,
-        input_id: &str,
-    ) -> Result<Option<String>, ProjectError> {
-        Ok(self
-            .read_cursor_state(workspace_id)?
-            .explicit_retries
-            .remove(input_id))
     }
 
     pub(crate) fn requeue_for_retry(

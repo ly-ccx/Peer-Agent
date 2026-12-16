@@ -211,6 +211,14 @@ impl MatterKernelV10 {
     }
 }
 impl InteractionSnapshot<'_> {
+    /// Stable across cursors. The window validator remains query-specific.
+    pub fn source_revision(&self) -> Result<String> {
+        let revision:String=self.tx.query_row("SELECT json_array(l.logical_conversation_id,l.revision,l.next_seq,w.generation,w.projection_seq)
+          FROM logical_conversations l JOIN workspace_writer w USING(workspace_id)
+          WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=?",params![self.workspace,self.bot,self.logical],|r|r.get(0))?;
+        Ok(hash(revision.as_bytes()))
+    }
+
     pub fn message(&self, id: &str) -> Result<Value> {
         let mut q=self.tx.prepare_cached("SELECT t.seq,t.entity_kind,t.entity_id,t.purpose,t.payload_json,t.payload_digest,i.payload_digest
             FROM timeline_outbox t JOIN message_index i ON i.message_id=t.deterministic_message_id

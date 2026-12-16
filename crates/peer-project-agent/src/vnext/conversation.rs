@@ -249,12 +249,15 @@ pub(crate) fn interactions(
             .turns
             .extend(k.quiet_background_turns(main.workspace, main.bot, main.logical)?);
         let messages = crate::directory::present_interactions(&selected, &turns);
+        let revision = snapshot.source_revision()?;
         let version = crate::sha256_json(&json!([main.logical, before, messages, cursor]));
         if opts.source_version.as_deref() == Some(&version) {
-            return Ok(json!({"ok":true,"status":"unchanged","sourceVersion":version}));
+            return Ok(
+                json!({"ok":true,"status":"unchanged","sourceVersion":version,"sourceRevision":revision}),
+            );
         }
         Ok(
-            json!({"ok":true,"conversationId":main.logical,"logicalConversationId":main.logical,"messages":messages,"nextCursor":cursor,"hasMore":more,"sourceVersion":version}),
+            json!({"ok":true,"conversationId":main.logical,"logicalConversationId":main.logical,"messages":messages,"nextCursor":cursor,"hasMore":more,"sourceVersion":version,"sourceRevision":revision}),
         )
     };
     match read() {

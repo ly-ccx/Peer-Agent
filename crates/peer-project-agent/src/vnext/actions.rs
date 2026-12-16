@@ -50,6 +50,25 @@ pub fn execute(
         },
         vec![],
     )?;
+    let retry_receipt = |k: &db::MatterKernelV10| -> Result<Option<Value>> {
+        if kind == "retry_attempt"
+            && let Some(id) = q.action_id.strip_prefix("retry_attempt-")
+            && let Some(receipt) = k.legacy_retry_receipt(
+                main.workspace,
+                main.bot,
+                main.logical,
+                &q.operation_id,
+                id,
+                q.expected_version,
+            )?
+        {
+            return Ok(Some(json!({"status":"committed","receipt":receipt})));
+        }
+        Ok(None)
+    };
+    if let Some(receipt) = retry_receipt(k)? {
+        return Ok(receipt);
+    }
     let action = view
         .actions
         .iter()
@@ -126,7 +145,11 @@ pub fn execute(
     };
     let receipt = match (&action.subject, kind) {
         (ActionSubject::Attempt { attempt_id }, "retry_attempt") => {
-            k.retry_attempt(op, attempt_id, version)?
+            let attempt = k.retry_attempt(op, attempt_id, version)?;
+            if let Some(receipt) = retry_receipt(k)? {
+                return Ok(receipt);
+            }
+            attempt
         }
         (ActionSubject::Gate { gate_id }, "decision_gate") => {
             let gate = snap

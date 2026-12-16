@@ -1655,15 +1655,24 @@ fn seed_matter_conflict_plan(
     matter_state: &str,
     prior_run_state: &str,
 ) -> (String, WorkSessionSummary, Value) {
+    init(f.workspace.path());
+    seed_bound_worktree(f, matter_state, prior_run_state, None)
+}
+
+fn seed_bound_worktree(
+    f: &Fixture,
+    matter_state: &str,
+    prior_run_state: &str,
+    base: Option<&str>,
+) -> (String, WorkSessionSummary, Value) {
     let repo = f.workspace.path();
-    init(repo);
     use peer_store::matter::v10 as db;
     let supervisor = f.host.supervisor();
     let service = crate::matter::MatterService::new(&supervisor.data_home);
     let parent = f.request("worktree", None, None).parent_conversation_id;
     let opened=service.dispatch_supervised(supervisor,&crate::matter::LiveDispatch{
         scope:&f.scope,workspace:repo,conversation_id:&parent,anchors:&["anchor-1".to_owned()],holds_lease:true
-    },&json!({"operationId":"dispatch-repair","title":"Conflict handoff matter","goal":"Repair merge conflict","doneMeans":"Verify the merge",
+    },&json!({"operationId":"dispatch-repair","baseRef":base,"title":"Conflict handoff matter","goal":"Repair merge conflict","doneMeans":"Verify the merge",
         "specBody":"Resolve the reported conflict and verify the worktree.",
         "deliveryContract":"code_patch","workspaceMode":"worktree","isolation":"worktree"})).unwrap();
     let matter_id = opened["matterId"].as_str().unwrap().to_owned();
@@ -1750,8 +1759,10 @@ fn seed_matter_conflict_plan(
     }
     let mut plan = supervisor.find_plan_by_session(&f.scope, session).unwrap();
     supervisor.load_worktree_state(&mut plan).unwrap();
-    plan["deliveryHandoff"] = json!({"status":"stopped","stoppedReason":"merge_conflict","updatedAt":crate::now_iso_offset_ms(2)});
-    supervisor.persist_worktree_state(&mut plan, None).unwrap();
+    if base.is_none() {
+        plan["deliveryHandoff"] = json!({"status":"stopped","stoppedReason":"merge_conflict","updatedAt":crate::now_iso_offset_ms(2)});
+        supervisor.persist_worktree_state(&mut plan, None).unwrap();
+    }
     let summary = supervisor.summarize(&plan);
     store
         .write(
@@ -2161,12 +2172,11 @@ fn cleanup_preview_accepts_closed_external_already_landed_worktree() {
         git(repo, &["add", "other.txt"]);
         commit(repo, "other work");
 
-        let (summary, mut plan) = f.spawn("worktree", None, Some("origin/train"));
-        let task_head = worker_commit(&plan);
+        let (matter_id, summary, plan) =
+            seed_bound_worktree(&f, "in_progress", "settled", Some("origin/train"));
         let worktree = tree(&plan["deliveryBinding"]).to_owned();
-        reviewed(&f, &mut plan);
+        let task_head = git(&worktree, &["rev-parse", "HEAD"]);
         setup_ignored_target(&worktree, "debug/build.out");
-
         let sup = f.host.supervisor();
         let ws = &f.scope;
         crate::verifier::delegated_access(&sup.data_home, ws).unwrap();
@@ -2174,23 +2184,6 @@ fn cleanup_preview_accepts_closed_external_already_landed_worktree() {
             .read_existing(ws)
             .unwrap()
             .revision;
-        let service = crate::matter::MatterService::new(&sup.data_home);
-        let opened = service
-            .create_user(
-                ws,
-                &format!("create-closed-{landing_kind}"),
-                serde_json::from_value(json!({
-                    "title": "Already landed matter",
-                    "goal": "Verify closed_external cleanup preview",
-                    "doneMeans": "Cleanable",
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
-        plan["delegationOrigin"]["matterId"] = json!(&matter_id);
-        sup.save_plan_json(&plan).unwrap();
-
         if landing_kind == "ancestor" {
             git(
                 repo,
@@ -2260,7 +2253,6 @@ fn cleanup_preview_accepts_closed_external_already_landed_worktree() {
             .as_object_mut()
             .unwrap()
             .remove("alreadyLanded");
-        sup.save_plan_json(&legacy).unwrap();
         let legacy_preview = sup.cleanup_snapshot(&legacy).unwrap();
         assert_eq!(
             legacy_preview["decision"], "remove",

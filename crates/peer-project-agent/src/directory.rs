@@ -2158,7 +2158,7 @@ impl BotDirectory {
             #[cfg(test)]
             interleave_read();
             snapshot.check()?;
-            let source_version = page["sourceVersion"]
+            let window_source_version = page["sourceVersion"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("HistoricalSourceUnavailable"))?
                 .to_owned();
@@ -2176,8 +2176,11 @@ impl BotDirectory {
                     .map(std::mem::take)
                     .unwrap_or_default(),
                 next_cursor: page["nextCursor"].as_str().map(str::to_owned),
-                window_source_version: source_version.clone(),
-                source_version,
+                source_version: page["sourceRevision"]
+                    .as_str()
+                    .ok_or_else(|| ProjectError::code("HistoricalSourceUnavailable"))?
+                    .to_owned(),
+                window_source_version,
                 change,
                 familiarize_offer,
             });

@@ -1046,6 +1046,26 @@ mod tests {
         (data, workspace, host, profile)
     }
 
+    // Only these historical source tests need a v9 root on disk.
+    fn historical_root(host: &NativeProjectHost, profile: &BotProfile) {
+        host.conversations
+            .create_project_conversation(
+                &NewProjectConversation {
+                    id: profile.agent_conversation_id.as_deref(),
+                    title: "Legacy",
+                    workspace_id: &profile.workspace_id,
+                    workspace_path: None,
+                    role: "project_agent",
+                    mode: "project_agent",
+                    parent_conversation_id: None,
+                    created_at: &now_iso(),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
     fn input<'a>(workspace: &'a str, id: &'a str, text: &'a str) -> SubmitInputRequest<'a> {
         SubmitInputRequest {
             workspace_id: workspace,
@@ -1251,6 +1271,7 @@ mod tests {
     #[test]
     fn legacy_physical_intakes_are_read_only_and_cannot_choose_the_logical_runtime() {
         let (data, directory, host, profile) = bind();
+        historical_root(&host, &profile);
         install(data.path(), None);
         let id = profile.agent_conversation_id.as_deref().unwrap();
         let path = directory.path().canonicalize().unwrap();
@@ -1348,6 +1369,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _runtime = runtime.enter();
         let (data, directory, host, profile) = bind();
+        historical_root(&host, &profile);
         let binary = data.path().join("codex");
         fs::write(
             &binary,
@@ -1568,6 +1590,7 @@ mod tests {
     #[test]
     fn seed_legacy_sibling_persists_the_active_conversation_without_moving_the_root() {
         let (data, _workspace, host, profile) = bind();
+        historical_root(&host, &profile);
         let root = profile.agent_conversation_id.clone().unwrap();
         let workspace = profile.workspace_id.clone();
         let created = host.seed_legacy_sibling(&workspace, None).unwrap();
@@ -1590,6 +1613,7 @@ mod tests {
         use std::collections::HashMap;
 
         let (data, _workspace, host, profile) = bind();
+        historical_root(&host, &profile);
         let root = profile.agent_conversation_id.clone().unwrap();
         let workspace = profile.workspace_id.clone();
         let at = now_iso();
@@ -1851,7 +1875,8 @@ mod tests {
                 instance: settings,
             })
             .unwrap();
-        let index = fs::read(data.path().join("conversations/index.jsonl")).unwrap();
+        let index = data.path().join("conversations/index.jsonl");
+        assert!(!index.exists());
         let projected = host
             .direct_thread_projection(&workspace, Some(&conversation))
             .unwrap();
@@ -1860,10 +1885,7 @@ mod tests {
             projected["runtimeDiagnostic"],
             "runtime_account_generation_changed"
         );
-        assert_eq!(
-            fs::read(data.path().join("conversations/index.jsonl")).unwrap(),
-            index
-        );
+        assert!(!index.exists());
         assert!(
             host.set_direct_thread_runtime(&workspace, None, &binding)
                 .is_err()

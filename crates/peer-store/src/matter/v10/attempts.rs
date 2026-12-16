@@ -151,9 +151,52 @@ impl MatterKernelV10 {
             Ok(attempt)
         })
     }
+    pub fn legacy_retry_receipt(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        key: &str,
+        parent: &str,
+        version: i64,
+    ) -> Result<Option<Value>> {
+        let fingerprint = hash(json!([l, parent, version]).to_string().as_bytes());
+        let raw:Option<String>=self.db.query_row("SELECT o.receipt_json FROM control_operations o JOIN logical_conversations c ON c.workspace_id=o.scope
+            JOIN turn_attempts a ON a.logical_conversation_id=c.logical_conversation_id AND a.attempt_id=o.subject_id
+            WHERE o.scope=? AND c.bot_id=? AND c.logical_conversation_id=? AND o.operation_id=? AND o.principal='legacy-input-retry'
+            AND o.method='retry_attempt' AND o.state='committed' AND o.subject_id=? AND o.fingerprint=?",
+            params![w,bot,l,key,parent,fingerprint],|r|r.get(0)).optional()?;
+        raw.map(|r| serde_json::from_str(&r).map_err(Into::into))
+            .transpose()
+    }
     pub fn retry_attempt(&mut self, op: Operation, parent: &str, version: i64) -> Result<String> {
         self.write_tx(op, "retry_input", None, (parent, version), |db| {
             let attempt = id();
+            let legacy:Option<String>=db.query_row("SELECT a.logical_conversation_id FROM turn_attempts a
+                JOIN logical_conversations l USING(logical_conversation_id)
+                JOIN input_admissions i USING(logical_conversation_id,input_id)
+                JOIN legacy_map m ON m.workspace_id=l.workspace_id AND m.new_id=i.original_attempt_id AND m.kind='Queue' AND m.disposition='mapped'
+                WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND a.state='failed' AND a.retryable=1 AND i.binding_json IS NULL
+                AND a.superseded_by_attempt_id IS NULL",params![parent,version,op.fence.workspace],|r|r.get(0)).optional()?;
+            if let Some(l)=legacy {
+                use peer_protocol::projection::{CauseCode,FailureFacts,FailureStage,FailureSubjectV1};
+                let diagnostic=json!(FailureFacts::new(FailureStage::Selection,CauseCode::BindingInvalid)
+                    .bind(FailureSubjectV1::Attempt{attempt_id:attempt.clone()},None,false,true).map_err(|_|Error::Invalid)?);
+                one(db.execute("INSERT INTO turn_attempts(attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,
+                    created_at,updated_at,parent_attempt_id,failure_stage,failure_cause_code,diagnostic_json,user_safe_message)
+                    SELECT ?,logical_conversation_id,input_id,input_ref,?,fingerprint,'failed',?,?,attempt_id,?,?,?,?
+                    FROM turn_attempts WHERE attempt_id=? AND version=?",
+                    params![attempt,op.scoped(),op.fence.now,op.fence.now,diagnostic["failureStage"].as_str(),diagnostic["causeCode"].as_str(),
+                    diagnostic.to_string(),diagnostic["userSafeMessage"].as_str(),parent,version])?)?;
+                one(db.execute("UPDATE turn_attempts SET retryable=0,version=version+1,updated_at=? WHERE attempt_id=? AND version=? AND retryable=1",
+                    params![op.fence.now,parent,version])?)?;
+                let message=v10_timeline::enqueue(db,op.fence,&l,"attempt",&attempt,"failure",&diagnostic)?;
+                let receipt=json!({"attemptId":attempt,"originalAttemptId":parent,"expectedVersion":version,"logicalConversationId":l,
+                    "messageId":message,"causeCode":diagnostic["causeCode"],"retryable":false,"recommendedNextAction":"resubmit_with_new_input_id"});
+                db.execute("INSERT INTO control_operations VALUES(?,'legacy-input-retry',?,'retry_attempt',?,'committed',?,?,?)",
+                    params![op.fence.workspace,op.key,hash(json!([l,parent,version]).to_string().as_bytes()),parent,receipt.to_string(),op.fence.now])?;
+                return Ok(attempt)
+            }
             one(db.execute(
                 "INSERT INTO
                   turn_attempts(attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at,parent_attempt_id)
