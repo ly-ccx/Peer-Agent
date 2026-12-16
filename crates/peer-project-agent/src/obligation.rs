@@ -2598,7 +2598,7 @@ pub fn list_persisted_obligation_grants_enriched(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{NativeProjectHost, SpawnCriterion, SpawnSessionRequest, input_message_id};
+    use crate::{NativeProjectHost, SpawnCriterion, SpawnSessionRequest};
     use tempfile::tempdir;
 
     #[test]
@@ -2690,12 +2690,20 @@ mod tests {
         let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         let (entry, prof) = host.bind_workspace(ws.path(), Some("OblBot")).unwrap();
         host.ensure_lease(&entry.workspace_id).unwrap();
-        let conv_id = prof.agent_conversation_id.unwrap();
+        let conv_id = host.logical_main(&prof).unwrap();
         host.submit_user_input(&entry.workspace_id, "in-o1", "Run write task", None)
             .unwrap();
-        host.inputs()
-            .consume(&entry.workspace_id, &conv_id, host.conversations(), true)
-            .unwrap();
+        let anchor: String = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE logical_conversation_id=? AND input_id=?",
+            [&conv_id, "in-o1"],
+            |r| r.get(0),
+        )
+        .unwrap();
 
         let spawned = host
             .supervisor()
@@ -2704,7 +2712,7 @@ mod tests {
                     workspace_id: entry.workspace_id.clone(),
                     workspace_path: ws.path().to_path_buf(),
                     parent_conversation_id: conv_id.clone(),
-                    anchor_message_ids: vec![input_message_id("in-o1").unwrap()],
+                    anchor_message_ids: vec![anchor],
                     input_id: "in-o1".into(),
                     surface: "tui".into(),
                     title: "Obligation Test".into(),
@@ -2928,13 +2936,21 @@ mod tests {
         let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
         let (entry, prof) = host.bind_workspace(ws.path(), Some("ReadOblBot")).unwrap();
         let ws_id = entry.workspace_id.clone();
-        let conv_id = prof.agent_conversation_id.unwrap();
+        let conv_id = host.logical_main(&prof).unwrap();
         host.ensure_lease(&ws_id).unwrap();
         host.submit_user_input(&ws_id, "in-ro1", "Run confined file task", None)
             .unwrap();
-        host.inputs()
-            .consume(&ws_id, &conv_id, host.conversations(), true)
-            .unwrap();
+        let anchor: String = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE logical_conversation_id=? AND input_id=?",
+            [&conv_id, "in-ro1"],
+            |r| r.get(0),
+        )
+        .unwrap();
 
         let spawned = host
             .supervisor()
@@ -2943,7 +2959,7 @@ mod tests {
                     workspace_id: ws_id.clone(),
                     workspace_path: ws.path().to_path_buf(),
                     parent_conversation_id: conv_id.clone(),
-                    anchor_message_ids: vec![input_message_id("in-ro1").unwrap()],
+                    anchor_message_ids: vec![anchor],
                     input_id: "in-ro1".into(),
                     surface: "tui".into(),
                     title: "Clean up temp files".into(),

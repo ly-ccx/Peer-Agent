@@ -4831,28 +4831,42 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "owner", Some(1)).unwrap();
-        let (entry, _) = host.bind_workspace(repo.path(), None).unwrap();
+        let (entry, profile) = host.bind_workspace(repo.path(), None).unwrap();
         let scope = &entry.workspace_id;
         host.ensure_lease(scope).unwrap();
         let service = MatterService::new(home.path());
-        let opened = service
-            .matter_dispatch(scope, &args("stub-check", "Spec."))
-            .unwrap();
+        let opened=service.dispatch_supervised(host.supervisor(),&LiveDispatch{
+            scope,workspace:repo.path(),conversation_id:&host.logical_main(&profile).unwrap(),anchors:&["input".to_owned()],holds_lease:true
+        },&json!({"operationId":"stub-check","title":"Verify external report","goal":"Check the protocol","doneMeans":"Checked",
+            "deliveryContract":"research_report","specBody":"Spec.","isolation":"none"})).unwrap();
         let id = opened["matterId"].as_str().unwrap();
         let run = opened["runId"].as_str().unwrap();
-        let token = opened["leaseToken"].as_i64().unwrap();
-        service
+        host.supervisor().promote_queued(scope, true).unwrap();
+        let plan = host.supervisor().find_plan_by_session(scope, run).unwrap();
+        let launch = service
             .store
-            .write(scope, |tx| {
-                tx.link_run(
+            .read(scope, |r| {
+                r.unwrap().preflight_worker(
+                    profile.registration_id.as_deref().unwrap(),
                     id,
+                    plan["planId"].as_str().unwrap(),
                     run,
                     0,
-                    &run_document("write", "running", "running", run, run),
+                    1,
                 )
             })
             .unwrap();
-        let plan = json!({"sessionId":run,"delegationOrigin":{"matterId":id,"workspaceId":scope}});
+        let token = admit_external_run(
+            home.path(),
+            scope,
+            id,
+            run,
+            repo.path(),
+            None,
+            Some(&launch),
+        )
+        .unwrap()
+        .unwrap();
         let mut stub = String::from("⚠ NOT_FOUND (code 404)");
         stub.push_str(&" ".repeat(59 - stub.len()));
         let publish =

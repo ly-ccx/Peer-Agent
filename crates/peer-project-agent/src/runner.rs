@@ -439,10 +439,8 @@ impl ProjectAgentRunner {
             .ok()
             .and_then(|slot| slot.clone())
             .is_some_and(|factory| factory(workspace).supports_project_creation_review());
-        let main_conversation_id = BotProfileStore::new(&self.data_home)
-            .read(workspace)
-            .and_then(|profile| profile.agent_conversation_id)
-            .unwrap_or_default();
+        let main_conversation_id =
+            global_tools::registered_main(&self.data_home, workspace).unwrap_or_default();
         let routine_hooks = self
             .routine_hooks
             .lock()
@@ -4572,10 +4570,10 @@ impl ProjectAgentRunner {
                 .iter()
                 .all(|input| matches!(input.surface.as_str(), "desktop" | "tui" | "quick_chat"))
             && direct_reissue.is_none()
-            && let Some(main_conversation_id) = profile
-                .as_ref()
-                .and_then(|profile| profile.agent_conversation_id.clone())
-            && (main_conversation_id == opts.conversation_id || thread.is_some())
+            && logical.as_ref().is_some_and(|t| t.task.is_none())
+            && let Some(main_conversation_id) =
+                global_tools::registered_main(&self.data_home, opts.workspace_id)
+            && main_conversation_id == opts.conversation_id
         {
             providers.push(Box::new(global_tools::GlobalTools {
                 home: self.data_home.clone(),

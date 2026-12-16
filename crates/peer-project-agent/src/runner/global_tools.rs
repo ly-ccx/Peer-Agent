@@ -58,15 +58,22 @@ pub(crate) struct GlobalTools {
     pub(crate) review_available: bool,
 }
 
+pub(super) fn registered_main(home: &std::path::Path, workspace: &str) -> Option<String> {
+    let profile = BotProfileStore::new(home).read(workspace)?;
+    if !profile.is_global() || !profile.is_active() {
+        return None;
+    }
+    peer_store::matter::v10::MatterKernelV10::open_live(home)
+        .ok()?
+        .logical_for_bot(workspace, profile.registration_id.as_deref()?)
+        .ok()?
+}
 impl GlobalTools {
     fn check(&self) -> Result<(), HostError> {
-        let profile = BotProfileStore::new(&self.home).read(&self.workspace_id);
-        if !profile.is_some_and(|profile| {
-            profile.is_global()
-                && profile.is_active()
-                && profile.agent_conversation_id.as_deref() == Some(&self.main_conversation_id)
-        }) || crate::global_bot::validate_published(&self.home, &self.workspace_id, None)
-            .is_err()
+        if self.conversation_id != self.main_conversation_id
+            || registered_main(&self.home, &self.workspace_id).as_deref()
+                != Some(self.main_conversation_id.as_str())
+            || crate::global_bot::validate_published(&self.home, &self.workspace_id, None).is_err()
             || !self
                 .coordination
                 .holds_generation(&self.workspace_id, &self.epoch)
@@ -1152,7 +1159,7 @@ mod tests {
         model::ModelToolCall,
         session_host::{LocalPermissionDecision, PermissionInput},
     };
-    use peer_store::{ConversationStore, PolicyStore};
+    use peer_store::PolicyStore;
     use std::{future::Future, pin::Pin, sync::Mutex};
 
     struct Review {
@@ -1179,7 +1186,7 @@ mod tests {
     fn setup(host: &NativeProjectHost, review_available: bool) -> GlobalTools {
         let global = host.ensure_global_bot().unwrap();
         host.ensure_lease(&global.workspace_id).unwrap();
-        let main = global.profile.agent_conversation_id.unwrap();
+        let main = host.logical_main(&global.profile).unwrap();
         GlobalTools {
             home: host.data_home().into(),
             conversation_id: main.clone(),
@@ -1201,6 +1208,7 @@ mod tests {
     fn global_tools_list_cursor_and_inspect_use_bounded_public_facts() {
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let tools = setup(&host, false);
         assert_eq!(tools.manifests().len(), 2);
@@ -1253,19 +1261,38 @@ mod tests {
                 .unwrap()["code"],
             "NOT_FOUND"
         );
-        let conversation = profile.agent_conversation_id.unwrap();
-        let store = ConversationStore::new(home.path());
+        let conversation = host.logical_main(&profile).unwrap();
+        host.ensure_lease(&first.workspace_id).unwrap();
         for index in 0..12 {
             let content = match index {
                 10 => "```rust\nSOURCE_SENTINEL\n```".into(),
                 11 => "apiKey=sk-123456789012abcdef".into(),
                 _ => format!("Review note {index} {}", "é".repeat(200)),
             };
-            let at = now_iso();
-            store.append_message_idempotent(&conversation,&json!({
-                "id":format!("inspect-message-{index}"),"createdAt":at,"role":"user","kind":"user_input","content":content
-            }),&at,None).unwrap();
+            host.submit_user_input(
+                &first.workspace_id,
+                &format!("inspect-message-{index}"),
+                &content,
+                None,
+            )
+            .unwrap();
         }
+        let mut kernel = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+        let writer = kernel
+            .workspace_writer_state(&first.workspace_id)
+            .unwrap()
+            .unwrap();
+        let f = peer_store::matter::v10::Fence {
+            workspace: &first.workspace_id,
+            owner: host.host_id(),
+            generation: writer.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        while kernel
+            .commit_next_timeline_item(f, &conversation)
+            .unwrap()
+            .is_some()
+        {}
         let result = tools
             .inspect(decode(json!({"workspaceId":first.workspace_id})).unwrap())
             .unwrap();
@@ -1386,6 +1413,7 @@ mod tests {
     fn adr152_g06_live_project_summary_admits_technical_prose_and_rejects_sensitive_blocks() {
         let home = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let (entry, profile) = host
             .bind_workspace(folder.path(), Some("Cargo Project"))
@@ -1393,7 +1421,7 @@ mod tests {
         let mut tools = setup(&host, false);
         tools.activities = Arc::clone(&host.runner().activities);
         let workspace = entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         let write_summary = |text: &str| {
             let mut activities = tools.activities.lock().unwrap();
             activities
@@ -1451,6 +1479,7 @@ mod tests {
         use crate::test_model::*;
         let home = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let global = host.ensure_global_bot().unwrap();
         let (ordinary, _) = host
@@ -1556,23 +1585,39 @@ mod tests {
                 .unwrap()
                 .contains("Project observation sentinel")
         );
-        let main = global.profile.agent_conversation_id.unwrap();
-        let path = home
-            .path()
-            .join("conversations")
-            .join(format!("{main}.jsonl"));
-        let raw = std::fs::read_to_string(path).unwrap();
-        assert!(raw.contains("cross_project_observation"));
-        let committed_replies = raw
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|row| {
-                row["kind"] == "agent_reply"
-                    && row["content"] == "Project observation sentinel is active."
-            })
-            .count();
-        assert_eq!(committed_replies, 1, "{raw}");
-        assert!(!raw.contains(r#""displayName":"Project observation sentinel""#));
+        let main = host.logical_main(&global.profile).unwrap();
+        assert!(
+            !home
+                .path()
+                .join("conversations")
+                .join(format!("{main}.jsonl"))
+                .exists()
+        );
+        let db = rusqlite::Connection::open_with_flags(
+            home.path().join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let private:String=db.query_row("SELECT group_concat(record_json) FROM foreground_execution_records WHERE logical_conversation_id=?",[&main],|r|r.get(0)).unwrap();
+        assert!(private.contains("cross_project_observation"));
+        let visible = host
+            .directory()
+            .read_interactions(workspace, 50, None)
+            .unwrap()
+            .messages;
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|m| m["kind"] == "agent_reply"
+                    && m["content"] == "Project observation sentinel is active.")
+                .count(),
+            1
+        );
+        assert!(
+            !json!(visible)
+                .to_string()
+                .contains(r#""displayName":"Project observation sentinel""#)
+        );
         assert!(!home.path().join("memory/episodes.jsonl").exists());
         assert!(
             !home
@@ -1627,6 +1672,7 @@ mod tests {
     async fn global_tools_create_requires_once_and_records_real_evidence() {
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let tools = setup(&host, true);
         let sandbox = home.path().join("global-workspace");
@@ -1673,6 +1719,9 @@ mod tests {
             let lease = || host.holds_lease(&tools.workspace_id);
             let allowlist = [CREATE, LIST, INSPECT, "local.file.read"].map(str::to_owned);
             let cancel = CancellationToken::new();
+            let ctx =
+                super::super::logical::LogicalTurn::fixture(&host, &tools.workspace_id, &turn);
+            let runtime = runtime.with_foreground_session(Some(ctx.session.clone()));
             let mut native = runtime
                 .begin_direct_turn_with_providers(
                     DirectTurnOptions {
@@ -1730,6 +1779,7 @@ mod tests {
                 .await
                 .unwrap();
             native.finish().await.unwrap();
+            ctx.close_fixture();
             let prompts = prompts.lock().unwrap();
             assert_eq!(prompts.len(), if index == 0 { 2 } else { 1 });
             assert_eq!(prompts.last().unwrap()["approval"]["planId"], Value::Null);
@@ -1804,6 +1854,7 @@ mod tests {
     fn global_tools_bind_rejects_protected_paths_and_rechecks_approval_target() {
         let home = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
+        crate::test_model::seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
         let tools = setup(&host, true);
         let sandbox = home.path().join("global-workspace");

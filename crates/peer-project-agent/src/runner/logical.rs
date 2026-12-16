@@ -642,3 +642,77 @@ pub(super) fn record(
     store.append_message_idempotent(id, m, at, None)?;
     Ok(())
 }
+
+#[cfg(test)]
+impl LogicalTurn {
+    /// Exercise the same fenced input and execution records as the native runner.
+    pub(super) fn fixture(host: &crate::NativeProjectHost, w: &str, turn: &str) -> Self {
+        let profile = host.profiles().read(w).unwrap();
+        let l = host.logical_main(&profile).unwrap();
+        let bot = profile.registration_id.as_deref().unwrap();
+        host.ensure_lease(w).unwrap();
+        host.submit_user_input(w, turn, "Inspect project", None)
+            .unwrap();
+        let mut k = db::MatterKernelV10::open_live(host.data_home()).unwrap();
+        let writer = k.workspace_writer_state(w).unwrap().unwrap();
+        let fence = db::Fence {
+            workspace: w,
+            owner: host.host_id(),
+            generation: writer.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        let mut claim = k
+            .claim_next_due_input(
+                db::Operation {
+                    fence,
+                    key: &format!("claim-{turn}"),
+                },
+                &l,
+                fence.now + 120000,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.input_id, turn);
+        k.transition_attempt(
+            db::Operation {
+                fence,
+                key: &format!("start-{turn}"),
+            },
+            &claim.attempt_id,
+            claim.version,
+            db::Transition::Running(turn),
+        )
+        .unwrap();
+        claim.version += 1;
+        let head = k.foreground_head(w, bot, &l).unwrap();
+        Self::for_input(
+            host.data_home(),
+            &LogicalInputTurn {
+                fence,
+                bot,
+                logical: &l,
+                claim: &claim,
+                turn,
+                worker_selection: Value::Null,
+            },
+            head.generation,
+        )
+        .unwrap()
+    }
+    pub(super) fn close_fixture(&self) {
+        let mut k = self.kernel().unwrap();
+        let token = self.token();
+        let id = k.foreground_execution(token, &self.turn).unwrap();
+        assert!(id.is_none());
+        k.transition_attempt(
+            db::Operation {
+                fence: token.fence,
+                key: &format!("finish-{}", &self.turn),
+            },
+            &self.attempt,
+            3,
+            db::Transition::EffectUnknown,
+        )
+        .unwrap();
+    }
+}
