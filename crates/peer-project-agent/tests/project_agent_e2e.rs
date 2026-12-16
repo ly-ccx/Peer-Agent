@@ -1583,11 +1583,19 @@ async fn priced_usage_model(
             "models":[{"id":"mock::usage","groupId":"mock","model":"usage","enabled":true,
                 "pricingSource":"manual","inputPrice":10,"outputPrice":20}]}).to_string(),
     ).unwrap();
-    peer_runtime::model_config::load_model(
+    let model=peer_runtime::model_config::load_model(
         home,
         &json!({"modelProviderId":"mock::usage","providerId":"mock","family":"openai","modelId":"usage"}),
         cancel,
-    ).await.unwrap()
+    ).await.unwrap();
+    // The injected localhost model has no secret. Expose the mock route to
+    // catalog admission before freezing any input, without a credential helper.
+    let path = home.join("llm-providers.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["channels"][0]["apiKeyConfigured"] = json!(true);
+    config["models"][0]["apiKeyConfigured"] = json!(true);
+    fs::write(path, config.to_string()).unwrap();
+    model
 }
 
 #[tokio::test]
@@ -1596,12 +1604,10 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("UsageBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     let input_id = "in-usage-1";
-    let anchor = input_message_id(input_id).unwrap();
-    host.submit_user_input(&entry.workspace_id, input_id, "Check usage logging", None)
-        .unwrap();
+    let anchor = input_id;
 
     let server = start_mock_server(vec![Box::new(move |_req| {
         sse_streamed_text_then_tool_call(
@@ -1616,6 +1622,8 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
     })]);
     let cancel = CancellationToken::new();
     let model = priced_usage_model(home.path(), &server.endpoint, &cancel).await;
+    host.submit_user_input(&entry.workspace_id, input_id, "Check usage logging", None)
+        .unwrap();
     let budget = peer_store::channel_budget::channel_budget(home.path(), "mock", None).unwrap();
     assert_eq!(budget.local_budget.unwrap().percent_used, Some(125.0));
     let mut perm = AutoAllowPermission;
@@ -1663,25 +1671,13 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
     assert_eq!(replay["ledgerRow"], *bot_row);
     assert_eq!(pending::pending_rows(home.path()), ledger_raw);
 
-    let raw = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
-        .unwrap()
-        .history
-        .messages;
+    let raw = private_records(home.path(), &conv_id);
     let turn_rec = raw
         .iter()
         .find(|m| m["id"] == turn_id && m["kind"] == "agent_turn")
         .expect("durable agent_turn message persisted");
-    assert_eq!(turn_rec["traceRef"].as_str(), Some(turn_id.as_str()));
-    assert!(
-        turn_rec.get("rounds").is_none(),
-        "compact agent_turn stub in JSONL must offload rounds to sidecar file"
-    );
-    assert!(
-        turn_rec.get("publicUpdates").is_none(),
-        "compact agent_turn stub in JSONL must offload publicUpdates to sidecar file"
-    );
+    assert!(turn_rec["traceRef"].is_null());
+    assert!(turn_rec["rounds"].is_array());
     assert!(turn_rec["meta"]["diagnosticTiming"]["startedAt"].is_string());
     assert!(turn_rec["meta"]["diagnosticTiming"]["finishedAt"].is_string());
 
@@ -1691,12 +1687,7 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
         .join(&entry.workspace_id)
         .join("turns")
         .join(format!("{turn_id}.json"));
-    assert!(
-        trace_file.is_file(),
-        "offloaded agent_turn trace file must exist at {}",
-        trace_file.display()
-    );
-
+    assert!(!trace_file.exists());
     let dir_read = host.directory().read_conversation(
         &entry.workspace_id,
         &ReadConversationOptions {
@@ -1704,10 +1695,8 @@ async fn bot_turn_records_canonical_usage_ledger_and_durable_agent_turn_with_str
             ..Default::default()
         },
     );
-    let hydrated = dir_read["messages"]
-        .as_array()
-        .and_then(|arr| arr.iter().find(|m| m["id"] == turn_id))
-        .expect("hydrated agent_turn from directory");
+    assert!(!dir_read.to_string().contains("Preparing reply"));
+    let hydrated = turn_rec;
     assert!(hydrated["rounds"].as_array().is_some_and(|r| {
         r.iter().any(|round| {
             round["text"]
@@ -1956,57 +1945,37 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     host.runner().set_retry_delays_ms(vec![5, 10]);
     let (entry, profile) = host.bind_workspace(ws.path(), Some("CompactBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
-
+    let conv_id = host.logical_main(&profile).unwrap();
+    let seed = start_mock_server(vec![Box::new(|_| {
+        sse_text("OLD_UNCOMPACTED_DETAIL_SHOULD_BE_SUMMARIZED")
+    })]);
     host.submit_user_input(&entry.workspace_id, "old-1", "Earlier topic", None)
         .unwrap();
-    let metadata = host
-        .conversations()
-        .read_metadata(&conv_id)
-        .unwrap()
-        .metadata
-        .unwrap();
-    host.close();
-    drop(host);
-    kxt_history::seed_conversation(home.path(), &conv_id, metadata);
-    let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-    host.runner().set_retry_delays_ms(vec![5, 10]);
-
-    assert!(matches!(
-        host.ensure_lease(&entry.workspace_id).unwrap(),
-        LeaseStatus::Acquired { .. }
-    ));
-    host.inputs()
-        .consume(
-            &entry.workspace_id,
-            &conv_id,
-            host.conversations(),
-            host.holds_lease(&entry.workspace_id),
-        )
-        .unwrap();
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "reply-old-1",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "OLD_UNCOMPACTED_DETAIL_SHOULD_BE_SUMMARIZED",
-                "createdAt": "2026-11-20T01:01:00.000Z"
-            }),
-            "2026-11-20T01:01:00.000Z",
-            None,
-        )
-        .unwrap();
-    host.inputs()
-        .mark_executed(&entry.workspace_id, &["old-1".into()], &[], true)
-        .unwrap();
-
+    host.tick_foreground(
+        &entry.workspace_id,
+        &mock_model(&seed.endpoint),
+        json!({}),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
     let input_id = "in-compact-2";
-    let anchor = input_message_id(input_id).unwrap();
+
     host.submit_user_input(&entry.workspace_id, input_id, "Continue now", None)
         .unwrap();
 
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let anchor: String = db
+        .query_row(
+            "SELECT input_ref FROM turn_attempts WHERE input_id=?",
+            [input_id],
+            |r| r.get(0),
+        )
+        .unwrap();
     let anchor_clone = anchor.clone();
     let server = start_http_mock_server(vec![
         // 1. Primary call triggers 413 context overflow
@@ -2070,12 +2039,7 @@ async fn bot_context_overflow_commits_compaction_marker_and_retries_cleanly() {
         Some(TurnEndKind::ReplyCommitted { .. })
     ));
 
-    let raw = host
-        .conversations()
-        .read_execution_history(&conv_id)
-        .unwrap()
-        .history
-        .messages;
+    let raw = private_records(home.path(), &conv_id);
     assert!(
         raw.iter()
             .any(|m| m.get("_compaction").is_some_and(Value::is_object)),
@@ -2498,13 +2462,14 @@ async fn failed_bot_reply_bills_observed_usage_once() {
     let ws = tempdir().unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, _) = host.bind_workspace(ws.path(), Some("PricedBot")).unwrap();
-    host.submit_user_input(&entry.workspace_id, "empty", "Check usage on failure", None)
-        .unwrap();
+
     let (server, cancel) = (
         start_mock_server(vec![Box::new(|_| sse_text(""))]),
         CancellationToken::new(),
     );
     let model = priced_usage_model(home.path(), &server.endpoint, &cancel).await;
+    host.submit_user_input(&entry.workspace_id, "empty", "Check usage on failure", None)
+        .unwrap();
     let mut perm = AutoAllowPermission;
     let tick = host
         .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel)
@@ -2528,9 +2493,6 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("StopBot")).unwrap();
     let conv_id = profile.agent_conversation_id.unwrap();
-
-    host.submit_user_input(&entry.workspace_id, "in-stop-1", "Run stoppable task", None)
-        .unwrap();
 
     let cancel1 = CancellationToken::new();
     let cancel1_hook = cancel1.clone();
@@ -2593,6 +2555,8 @@ async fn stopped_turn_persists_agent_stopped_card_and_retry_carries_retry_contin
     ]);
 
     let model = priced_usage_model(home.path(), &server.endpoint, &cancel1).await;
+    host.submit_user_input(&entry.workspace_id, "in-stop-1", "Run stoppable task", None)
+        .unwrap();
     let mut perm = AutoAllowPermission;
     let tick1 = host
         .tick(&entry.workspace_id, &model, json!({}), &mut perm, &cancel1)
@@ -6821,23 +6785,19 @@ async fn adr152_g03_direct_compacts_more_than_once_and_keeps_current_intent_and_
         .tick_foreground(workspace_id, &model, json!({}), &cancel)
         .await
         .unwrap();
-    assert!(matches!(
-        second.last_turn.unwrap().end,
-        TurnEndKind::ReplyCommitted { .. }
-    ));
+    assert!(
+        matches!(
+            second.last_turn.as_ref().unwrap().end,
+            TurnEndKind::ReplyCommitted { .. }
+        ),
+        "{:?} after {} requests",
+        second.last_turn,
+        server.requests.lock().unwrap().len()
+    );
     assert_eq!(server.requests.lock().unwrap().len(), 26);
-    let history = host
-        .conversations()
-        .read_committed(
-            &profile.agent_conversation_id.unwrap(),
-            None,
-            8 * 1024 * 1024,
-        )
-        .unwrap();
+    let history = private_records(home.path(), &host.logical_main(&profile).unwrap());
     assert!(
         history
-            .history
-            .messages
             .iter()
             .filter(|row| row["_compaction"].is_object())
             .count()

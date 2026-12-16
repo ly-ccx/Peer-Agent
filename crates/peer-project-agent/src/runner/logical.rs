@@ -247,13 +247,27 @@ impl LogicalTurn {
             )
             .map_err(|_| denied())?;
         let mut history = Vec::new();
+        let marker = if row.is_some() {
+            k.prior_compaction(self.token()).map_err(|_| denied())?
+        } else {
+            None
+        };
         for item in page.messages {
             if item["seq"].as_i64().is_none_or(|seq| seq < h.first_seq) {
                 continue;
             }
+            let seq = item["seq"].as_i64();
             let message =
                 crate::vnext::conversation::message(&self.workspace, item).ok_or_else(denied)?;
             history.push(message);
+            if let Some((at, marker)) = &marker
+                && seq == Some(*at)
+            {
+                history.push(marker.clone())
+            }
+        }
+        if let Some((0, marker)) = marker {
+            history.push(marker);
         }
         let Some(row) = row else { return Ok(history) };
         let mut current = row.conversation_message(row.attachments.as_deref())?;

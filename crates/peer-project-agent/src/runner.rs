@@ -2950,22 +2950,29 @@ impl ProjectAgentRunner {
         } else {
             json!({"memoryFree":false,"memoryEpoch":memory.epoch,"refs":memory.memory_refs})
         };
-        conv_store
-            .append_message_idempotent(
-                conversation_id,
-                &json!({
-                    "id": compact_id,
-                    "role": "user",
-                    "content": summary,
-                    "createdAt": at,
-                    "_compaction": marker,
-                    "meta":{"compactionSource":source},
-                }),
-                &at,
-                None,
+        if let Some(t) = logical::current(conversation_id) {
+            t.private(
+                &json!({"id":compact_id,"kind":"context_compaction","turnId":t.turn,"createdAt":at,
+                "_compaction":marker,"meta":{"compactionSource":source}}),
             )
             .map_err(|_| ModelError::new("compaction_marker_unsettled"))?;
-
+        } else {
+            conv_store
+                .append_message_idempotent(
+                    conversation_id,
+                    &json!({
+                        "id": compact_id,
+                        "role": "user",
+                        "content": summary,
+                        "createdAt": at,
+                        "_compaction": marker,
+                        "meta":{"compactionSource":source},
+                    }),
+                    &at,
+                    None,
+                )
+                .map_err(|_| ModelError::new("compaction_marker_unsettled"))?;
+        }
         *compaction_epoch = next_epoch;
         live_messages.drain(compact.clone());
         committed_ids.drain(compact);

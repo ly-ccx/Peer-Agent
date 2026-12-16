@@ -147,7 +147,9 @@ impl MatterKernelV10 {
         if record["turnId"] != c.turn
             || !matches!(
                 record["kind"].as_str(),
-                Some("direct_tool_step" | "execution_progress" | "agent_turn")
+                Some(
+                    "direct_tool_step" | "execution_progress" | "agent_turn" | "context_compaction"
+                )
             )
             || record["content"].as_str().is_some_and(|s| !s.is_empty())
         {
@@ -447,5 +449,37 @@ impl MatterKernelV10 {
                 && record["userInputs"] == json!([anchor]))
             .then_some(record),
         )
+    }
+}
+
+impl MatterKernelV10 {
+    /// Only a proven slice or answered turn in the same L and account can
+    /// contribute continuity. The caller revalidates memory references at send.
+    pub fn prior_compaction(&self, c: ForegroundExecution) -> Result<Option<(i64, Value)>> {
+        let db = self.db.unchecked_transaction()?;
+        c.check(&db, false)?;
+        let found=db.query_row("SELECT CASE WHEN a.attempt_id=?1 THEN 0 ELSE t.seq END,r.record_json,r.digest FROM foreground_execution_records r
+            JOIN turn_attempts a USING(attempt_id,logical_conversation_id)
+            JOIN input_admissions i USING(logical_conversation_id,input_id)
+            JOIN timeline_outbox t ON t.deterministic_message_id=i.input_ref AND t.target_logical_conversation_id=i.logical_conversation_id
+            JOIN turn_attempts current ON current.attempt_id=?1 AND current.logical_conversation_id=r.logical_conversation_id
+            JOIN input_admissions active ON active.input_id=current.input_id AND active.logical_conversation_id=r.logical_conversation_id
+            JOIN timeline_outbox head ON head.deterministic_message_id=active.input_ref AND head.target_logical_conversation_id=active.logical_conversation_id
+            WHERE r.logical_conversation_id=?2 AND r.generation=?3 AND r.generation=i.generation AND i.generation=active.generation
+            AND ((a.state='answered' AND t.seq<head.seq) OR (a.attempt_id=?1 AND EXISTS(SELECT 1 FROM foreground_slices s WHERE s.attempt_id=?1 AND s.turn_id=r.turn_id)))
+            AND json_type(t.payload_json,'$.matterId') IS NULL AND json_type(head.payload_json,'$.matterId') IS NULL
+            AND i.binding_json->>'binding'=active.binding_json->>'binding' AND i.binding_json->>'providerDigest'=active.binding_json->>'providerDigest'
+            AND i.binding_json->>'policyRevision'=active.binding_json->>'policyRevision'
+            AND i.binding_json->>'$.locked.accountScopeFingerprint'=active.binding_json->>'$.locked.accountScopeFingerprint'
+            AND r.record_json->>'kind'='context_compaction' ORDER BY t.seq DESC,r.rowid DESC LIMIT 1",
+            params![c.attempt,c.logical,c.generation],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+        found
+            .map(|(seq, raw, digest)| {
+                if hash(raw.as_bytes()) != digest {
+                    return Err(Error::DigestConflict);
+                }
+                Ok((seq, serde_json::from_str(&raw)?))
+            })
+            .transpose()
     }
 }

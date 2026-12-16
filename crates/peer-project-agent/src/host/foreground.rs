@@ -182,9 +182,11 @@ impl NativeProjectHost {
                 )
                 .map_err(|_| CauseCode::ModelMismatch)?;
                 let model = models.0.ok_or(CauseCode::ModelLoadFailed)?;
-                if model.model_id() != selected.entry.model_id
-                    || model.provider_id() != selected.entry.provider_id
-                {
+                if !model.matches_catalog_route(
+                    &selected.entry.provider_id,
+                    selected.entry.entry_id.as_deref(),
+                    &selected.entry.model_id,
+                ) {
                     return Err(CauseCode::ModelMismatch);
                 }
             }
