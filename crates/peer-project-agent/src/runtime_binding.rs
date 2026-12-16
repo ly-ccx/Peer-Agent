@@ -759,12 +759,28 @@ pub(crate) fn prepare_external_direct_turn(
         for row in rows {
             facts.observe(&row);
         }
-        let prompt = build_silent_bridge_prompt(workspace_path, facts, None, &input.text)
-            .unwrap_or_else(|| input.text.clone());
-        return Ok(ExternalDirectTurnContext {
-            resume_session_id: None,
-            prompt,
-            fallback_bridge_prompt: None,
+        let bridge = build_silent_bridge_prompt(workspace_path, facts, None, &input.text);
+        let resume = t
+            .previous_session()?
+            .filter(|(id, session)| {
+                same_instance(id)
+                    && id.manifest_id.as_deref() == Some(target_manifest_id)
+                    && (mode == ExternalResumeMode::DispatchSession
+                        || uuid::Uuid::parse_str(session).is_ok())
+            })
+            .map(|(_, session)| session);
+        return Ok(if resume.is_some() {
+            ExternalDirectTurnContext {
+                resume_session_id: resume,
+                prompt: input.text.clone(),
+                fallback_bridge_prompt: bridge,
+            }
+        } else {
+            ExternalDirectTurnContext {
+                resume_session_id: None,
+                prompt: bridge.unwrap_or_else(|| input.text.clone()),
+                fallback_bridge_prompt: None,
+            }
         });
     }
     let current_anchor = format!("input-{}", input.input_id);

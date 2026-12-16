@@ -1024,7 +1024,7 @@ fn handoff_receipt(l: &str, h: db::ForegroundHead) -> Result<Value, ProjectError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peer_protocol::runtime_harness::RuntimeFrozenIdentity;
+
     #[cfg(unix)]
     use peer_protocol::runtime_manifest::RuntimeInstanceMutationInput;
     use peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput;
@@ -1684,10 +1684,13 @@ mod tests {
         );
         assert_eq!(
             row.profile.active_conversation_id.as_deref(),
-            Some("conv-3")
+            Some(Foreground::open(&host, &profile).unwrap().logical.as_str())
         );
-        assert_eq!(row.preview, "LIVE TAIL");
-        assert_eq!(row.state.unread, 1);
+        assert_eq!(
+            row.preview, "",
+            "physical handoff tails are not live history"
+        );
+        assert_eq!(row.state.unread, 0);
         let explicit = host
             .conversations
             .read_committed(&root, None, 1024 * 1024)
@@ -2610,7 +2613,7 @@ mod tests {
     }
 
     #[test]
-    fn seamless_switch_updates_active_runtime_and_isolates_sessions_with_silent_context_bridge() {
+    fn explicit_runtime_rotation_isolates_history_and_resume_requires_a_proven_predecessor() {
         let (data, directory, host, profile) = bind();
         let codex = install(data.path(), None);
         let store = RuntimeInstanceStore::new(data.path());
@@ -2647,264 +2650,120 @@ mod tests {
             )
             .unwrap();
         assert_eq!(peer_turn.locked_runtime.unwrap().kind, RuntimeKind::Peer);
-        host.inputs
-            .consume(&workspace, &conv, &host.conversations, true)
-            .unwrap();
-        let at = now_iso();
-        for row in [
-            json!({
-                "id": "peer-reply-1", "kind": "agent_reply", "role": "assistant",
-                "content": "Understood, Peer Core checked notes.rs.", "replyTo": ["input-t1-peer"],
-                "createdAt": at,
-                "runtimeIdentity": {
-                    "runRuntimeKind": "peer", "runtimeInstanceId": "local:peer", "manifestId": "peer",
-                    "runId": "turn-peer-1", "turnId": "turn-peer-1", "attemptId": "turn-peer-1",
-                },
-            }),
-            json!({
-                "id": "peer-secret", "kind": "agent_reply", "role": "assistant",
-                "content": "Authorization: Bearer super-secret-token-xyz", "replyTo": ["input-t1-peer"],
-                "createdAt": at,
-            }),
-            json!({
-                "id": "peer-grant", "kind": "agent_reply", "role": "assistant",
-                "content": "PermissionGrant grant-999", "replyTo": ["input-t1-peer"],
-                "createdAt": at,
-            }),
-        ] {
-            host.conversations
-                .append_message_idempotent(&conv, &row, &at, None)
-                .unwrap();
-        }
-
         assert_eq!(
             host.set_direct_thread_runtime(&workspace, Some(&conv), &acp)
                 .unwrap_err()
                 .code,
             "BOT_TURN_IN_FLIGHT"
         );
-        host.inputs
-            .mark_executed(&workspace, &["t1-peer".into()], &[], true)
-            .unwrap();
-        // Explicit in-place switch persists across projection reads before any new message is sent.
-        let persisted = host
-            .set_direct_thread_runtime(&workspace, Some(&conv), &acp)
-            .unwrap();
-        assert_eq!(persisted["ok"], true);
-        assert_eq!(
-            persisted["threadRuntime"]["lockedRuntime"]["instanceId"],
-            "antigravity-acp-default"
+        finish_input(
+            &host,
+            &profile,
+            Some("Peer Core checked notes.rs. Authorization: Bearer super-secret-token-xyz"),
         );
-        assert_eq!(
-            persisted["threadRuntime"]["runtimeCandidate"]["model"],
-            "gemini-4-neon"
-        );
-
-        // 2. Submit directly on Codex (External Engine A) — no CONVERSATION_RUNTIME_LOCKED.
-        let turn_a1 = host
-            .submit_user_input_with_runtime(
-                &input(&workspace, "t2-codex", "Implement backend switch."),
-                Some(&codex),
-            )
-            .unwrap();
-        assert_eq!(
-            turn_a1.locked_runtime.as_ref().unwrap().kind,
-            RuntimeKind::Codex
-        );
-        host.inputs
-            .consume(&workspace, &conv, &host.conversations, true)
-            .unwrap();
-        let codex_sel =
-            DirectRuntimeSelection::explicit(data.path(), "codex-default", None, None).unwrap();
-        let codex_fp =
-            crate::runtime_binding::instance_account_fingerprint(&codex_sel.instance, &ws_path);
-        let is_codex = |id: &RuntimeFrozenIdentity| {
-            id.run_runtime_kind == RuntimeKind::Codex
-                && matches!(
-                    id.runtime_instance_id.as_str(),
-                    "local:codex" | "codex-default"
+        let logical = host.logical_main(&profile).unwrap();
+        for (idx, engine, session, want) in [
+            (1, &codex, "codex-sess-1", None),
+            (2, &codex, "codex-sess-1", Some("codex-sess-1")),
+            (3, &acp, "acp-sess-1", None),
+            (4, &codex, "codex-sess-2", None),
+        ] {
+            let persisted = host
+                .set_direct_thread_runtime(&workspace, Some(&conv), engine)
+                .unwrap();
+            assert_eq!(persisted["conversationId"], logical);
+            assert_eq!(
+                persisted["threadRuntime"]["lockedRuntime"]["instanceId"],
+                engine.instance_id.as_deref().unwrap()
+            );
+            if engine.kind == RuntimeKind::Acp {
+                assert_eq!(
+                    persisted["threadRuntime"]["runtimeCandidate"]["model"],
+                    "gemini-4-neon"
+                );
+            }
+            let turn = format!("external-{idx}");
+            let input = host
+                .submit_user_input_with_runtime(
+                    &input(&workspace, &turn, "Continue review."),
+                    Some(engine),
                 )
-                && id.instance_config_fingerprint.as_deref() == Some(codex_fp.as_str())
-        };
-        let prep_a1 = crate::runtime_binding::prepare_external_direct_turn(
-            &host.conversations,
-            &ws_path,
-            &conv,
-            &turn_a1,
-            "codex",
-            is_codex,
-            crate::runtime_binding::ExternalResumeMode::DispatchSession,
-        )
-        .unwrap();
-        assert_eq!(prep_a1.resume_session_id, None);
-        assert!(
-            prep_a1
-                .prompt
-                .contains("[Previous conversation context in this thread")
-        );
-        assert!(prep_a1.prompt.contains("Keep one thread."));
-        assert!(prep_a1.prompt.contains("Peer Core checked notes.rs."));
-        assert!(!prep_a1.prompt.contains("super-secret-token-xyz"));
-        assert!(!prep_a1.prompt.contains("grant-999"));
-        assert!(prep_a1.prompt.ends_with("Implement backend switch."));
-        let bridge_len = prep_a1.prompt.len() - "Implement backend switch.".len();
-        assert!(bridge_len <= peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES + 4);
-
-        // Record Codex A1 dispatch + reply with session "codex-sess-1".
-        let codex_identity = json!({
-            "runRuntimeKind": "codex", "runtimeInstanceId": "local:codex", "manifestId": "codex",
-            "instanceConfigFingerprint": codex_fp,
-            "runId": "turn-a1", "turnId": "turn-a1", "attemptId": "turn-a1",
-        });
-        for row in [
-            json!({
-                "id": "a1-dispatch", "kind": "direct_tool_step", "role": "assistant", "content": "",
-                "createdAt": at, "runtimeIdentity": codex_identity,
-                "runtimeProtocol": {"phase": "dispatch", "status": "dispatched", "sessionId": "codex-sess-1"},
-            }),
-            json!({
-                "id": "a1-reply", "kind": "agent_reply", "role": "assistant",
-                "content": "Codex completed step A1.", "replyTo": ["input-t2-codex"],
-                "createdAt": at, "runtimeIdentity": codex_identity,
-            }),
-        ] {
-            host.conversations
-                .append_message_idempotent(&conv, &row, &at, None)
                 .unwrap();
+            let lock = input.locked_runtime.as_ref().unwrap();
+            let mut fg = Foreground::open(&host, &profile).unwrap();
+            let fence = fg.fence(&host, &workspace).unwrap();
+            let keys: [String; 3] = std::array::from_fn(|_| uuid::Uuid::new_v4().to_string());
+            let op = |n: usize| db::Operation {
+                key: &keys[n],
+                fence,
+            };
+            let mut claim = fg
+                .kernel
+                .claim_next_due_input(op(0), &logical, fence.now + 90000)
+                .unwrap()
+                .unwrap();
+            fg.kernel
+                .transition_attempt(
+                    op(1),
+                    &claim.attempt_id,
+                    claim.version,
+                    db::Transition::Running(&turn),
+                )
+                .unwrap();
+            claim.version += 1;
+            let ctx = crate::runner::logical::LogicalTurn::for_input(
+                data.path(),
+                &crate::runner::LogicalInputTurn {
+                    fence,
+                    bot: &fg.bot,
+                    logical: &logical,
+                    claim: &claim,
+                    turn: &turn,
+                    worker_selection: json!({}),
+                },
+                fg.head.generation,
+            )
+            .unwrap();
+            let prep = ctx
+                .scoped(|| {
+                    crate::runtime_binding::prepare_external_direct_turn(
+                        &host.conversations,
+                        &ws_path,
+                        &logical,
+                        &input,
+                        &lock.manifest_id,
+                        |id| id.runtime_instance_id == lock.instance_id,
+                        crate::runtime_binding::ExternalResumeMode::DispatchSession,
+                    )
+                })
+                .unwrap();
+            assert_eq!(prep.resume_session_id.as_deref(), want);
+            assert_eq!(prep.prompt, input.text);
+            assert!(!prep.prompt.contains("notes.rs"));
+            assert!(!prep.prompt.contains("super-secret-token-xyz"));
+            let c = db::ForegroundExecution {
+                fence,
+                bot: &fg.bot,
+                logical: &logical,
+                generation: fg.head.generation,
+                attempt: &claim.attempt_id,
+                turn: &turn,
+                lease_generation: claim.lease_generation,
+            };
+            for (phase, status) in [("dispatch", "dispatched"), ("terminal", "completed")] {
+                fg.kernel.record_foreground_transport(c,&json!({"kind":"direct_tool_step","turnId":turn,"id":phase,"runtimeIdentity":{"runRuntimeKind":lock.kind,"runtimeInstanceId":lock.instance_id,"manifestId":lock.manifest_id,"instanceConfigFingerprint":lock.account_scope_fingerprint,"runId":turn,"turnId":turn,"attemptId":turn},"runtimeProtocol":{"phase":phase,"sessionId":session,"status":status}})).unwrap();
+            }
+            fg.kernel
+                .commit_turn_answer(op(2), &fg.bot, &logical, &claim, "Review complete.")
+                .unwrap();
+            while fg
+                .kernel
+                .commit_next_timeline_item(fence, &logical)
+                .unwrap()
+                .is_some()
+            {}
         }
-
-        // 3. Consecutive turn on same Codex (A -> A): MUST resume "codex-sess-1" and NOT inject summary.
-        let turn_a2 = host
-            .submit_user_input_with_runtime(
-                &input(&workspace, "t3-codex-same", "Now run cargo test."),
-                Some(&codex),
-            )
-            .unwrap();
-        host.inputs
-            .consume(&workspace, &conv, &host.conversations, true)
-            .unwrap();
-        let prep_a2 = crate::runtime_binding::prepare_external_direct_turn(
-            &host.conversations,
-            &ws_path,
-            &conv,
-            &turn_a2,
-            "codex",
-            is_codex,
-            crate::runtime_binding::ExternalResumeMode::DispatchSession,
-        )
-        .unwrap();
-        assert_eq!(prep_a2.resume_session_id.as_deref(), Some("codex-sess-1"));
-        assert_eq!(prep_a2.prompt, "Now run cargo test.");
-        assert!(!prep_a2.prompt.contains("[Previous conversation context"));
-
-        // 4. Switch external A -> external B (Codex -> Antigravity ACP):
-        // B must NOT reuse "codex-sess-1" and MUST receive silent context bridge with A's reply.
-        let turn_b1 = host
-            .submit_user_input_with_runtime(
-                &input(&workspace, "t4-acp", "Review Codex changes."),
-                Some(&acp),
-            )
-            .unwrap();
-        assert_eq!(
-            turn_b1.locked_runtime.as_ref().unwrap().instance_id,
-            "antigravity-acp-default"
-        );
-        host.inputs
-            .consume(&workspace, &conv, &host.conversations, true)
-            .unwrap();
-        let acp_sel =
-            DirectRuntimeSelection::explicit(data.path(), "antigravity-acp-default", None, None)
-                .unwrap();
-        let acp_fp =
-            crate::runtime_binding::instance_account_fingerprint(&acp_sel.instance, &ws_path);
-        let is_acp = |id: &RuntimeFrozenIdentity| {
-            id.run_runtime_kind == RuntimeKind::Acp
-                && id.runtime_instance_id == "antigravity-acp-default"
-                && id.instance_config_fingerprint.as_deref() == Some(acp_fp.as_str())
-        };
-        let prep_b1 = crate::runtime_binding::prepare_external_direct_turn(
-            &host.conversations,
-            &ws_path,
-            &conv,
-            &turn_b1,
-            "antigravity_acp",
-            is_acp,
-            crate::runtime_binding::ExternalResumeMode::DispatchSession,
-        )
-        .unwrap();
-        assert_eq!(prep_b1.resume_session_id, None);
-        assert!(
-            prep_b1
-                .prompt
-                .contains("[Previous conversation context in this thread")
-        );
-        assert!(prep_b1.prompt.contains("Codex completed step A1."));
-        assert!(prep_b1.prompt.ends_with("Review Codex changes."));
-
-        // Record ACP B1 dispatch + reply with session "acp-sess-1".
-        let acp_identity = json!({
-            "runRuntimeKind": "acp", "runtimeInstanceId": "antigravity-acp-default", "manifestId": "antigravity_acp",
-            "instanceConfigFingerprint": acp_fp,
-            "runId": "turn-b1", "turnId": "turn-b1", "attemptId": "turn-b1",
-        });
-        for row in [
-            json!({
-                "id": "b1-dispatch", "kind": "direct_tool_step", "role": "assistant", "content": "",
-                "createdAt": at, "runtimeIdentity": acp_identity,
-                "runtimeProtocol": {"phase": "dispatch", "status": "dispatched", "sessionId": "acp-sess-1"},
-            }),
-            json!({
-                "id": "b1-reply", "kind": "agent_reply", "role": "assistant",
-                "content": "Antigravity spotted an edge case in notes.rs.", "replyTo": ["input-t4-acp"],
-                "createdAt": at, "runtimeIdentity": acp_identity,
-            }),
-        ] {
-            host.conversations
-                .append_message_idempotent(&conv, &row, &at, None)
-                .unwrap();
-        }
-
-        // 5. Round-trip A -> B -> A: returning to Codex MUST NOT resume stale "codex-sess-1",
-        // and MUST open a fresh session with a summary that includes B's reply!
-        let turn_a3 = host
-            .submit_user_input_with_runtime(
-                &input(
-                    &workspace,
-                    "t5-codex-return",
-                    "Fix the edge case Antigravity found.",
-                ),
-                Some(&codex),
-            )
-            .unwrap();
-        host.inputs
-            .consume(&workspace, &conv, &host.conversations, true)
-            .unwrap();
-        let prep_a3 = crate::runtime_binding::prepare_external_direct_turn(
-            &host.conversations,
-            &ws_path,
-            &conv,
-            &turn_a3,
-            "codex",
-            is_codex,
-            crate::runtime_binding::ExternalResumeMode::DispatchSession,
-        )
-        .unwrap();
-        assert_eq!(prep_a3.resume_session_id, None);
-        assert!(
-            prep_a3
-                .prompt
-                .contains("[Previous conversation context in this thread")
-        );
-        assert!(
-            prep_a3
-                .prompt
-                .contains("Antigravity spotted an edge case in notes.rs.")
-        );
-        assert!(
-            prep_a3
-                .prompt
-                .ends_with("Fix the edge case Antigravity found.")
-        );
+        assert_eq!(host.logical_main(&profile).unwrap(), logical);
     }
 
     #[test]

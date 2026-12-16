@@ -293,3 +293,102 @@ pub(super) fn memory_tokens(tx: &Connection, record: &Value, refs: &[MemoryRef])
     let tokens = serde_json::to_string(&tokens)?;
     Ok(tokens)
 }
+
+impl MatterKernelV10 {
+    /// Return only the single previous ordinary execution's verified private
+    /// session identity. A failed/missing predecessor is never skipped.
+    pub fn previous_foreground_session(
+        &self,
+        c: ForegroundExecution,
+    ) -> Result<
+        Option<(
+            peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+            String,
+        )>,
+    > {
+        let tx = self.db.unchecked_transaction()?;
+        c.check(&tx, false)?;
+        let previous=tx.query_row("WITH current AS (
+           SELECT i.binding_json,t.seq FROM input_admissions i JOIN timeline_outbox t ON t.deterministic_message_id=i.input_ref
+           WHERE i.logical_conversation_id=?1 AND i.original_attempt_id=?2 AND i.generation=?3
+           AND t.target_logical_conversation_id=?1 AND json_type(t.payload_json,'$.matterId') IS NULL
+        ), previous AS (
+           SELECT p.original_attempt_id,p.binding_json,t.payload_json,current.binding_json AS active
+           FROM current JOIN timeline_outbox t ON t.target_logical_conversation_id=?1 AND t.seq<current.seq
+           JOIN input_admissions p ON p.input_ref=t.deterministic_message_id AND p.logical_conversation_id=?1
+           WHERE p.generation=?3 ORDER BY t.seq DESC LIMIT 1
+        )
+        SELECT a.attempt_id,a.model_turn_id,p.binding_json,p.active FROM previous p JOIN turn_attempts a ON a.attempt_id=p.original_attempt_id
+           WHERE a.logical_conversation_id=?1 AND a.attempt_kind='foreground' AND a.state='answered'
+           AND a.parent_attempt_id IS NULL AND a.superseded_by_attempt_id IS NULL AND a.timeline_message_id IS NOT NULL
+           AND json_type(p.payload_json,'$.matterId') IS NULL",
+           params![c.logical,c.attempt,c.generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?;
+        let Some((a, turn, old, active)) = previous else {
+            return Ok(None);
+        };
+        let (Ok(old), Ok(active)) = (
+            serde_json::from_str::<InputAdmission>(&old),
+            serde_json::from_str::<InputAdmission>(&active),
+        ) else {
+            return Ok(None);
+        };
+        if old.bot != c.bot
+            || active.bot != c.bot
+            || old.generation != c.generation
+            || active.generation != c.generation
+            || old.binding != active.binding
+            || old.provider_digest != active.provider_digest
+            || old.policy_revision != active.policy_revision
+            || old.locked.kind != active.locked.kind
+            || old.locked.instance_id != active.locked.instance_id
+            || old.locked.manifest_id != active.locked.manifest_id
+            || old.locked.account_scope_fingerprint != active.locked.account_scope_fingerprint
+        {
+            return Ok(None);
+        }
+        let mut q=tx.prepare("SELECT record_json,digest FROM foreground_execution_records WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND turn_id=? AND record_json->>'kind'='direct_tool_step' AND record_json->>'$.runtimeProtocol.phase' IN ('dispatch','terminal') ORDER BY rowid LIMIT 3")?;
+        let mut rows = q.query(params![c.logical, c.generation, a, turn])?;
+        let mut proof = None;
+        for (phase, status) in [("dispatch", "dispatched"), ("terminal", "completed")] {
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let raw: String = row.get(0)?;
+            if hash(raw.as_bytes()) != row.get::<_, String>(1)? {
+                return Ok(None);
+            }
+            let m: Value = serde_json::from_str(&raw)?;
+            let p = &m["runtimeProtocol"];
+            let Some(session) = p["sessionId"].as_str().filter(|v| !v.trim().is_empty()) else {
+                return Ok(None);
+            };
+            let Ok(id) = serde_json::from_value::<
+                peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+            >(m["runtimeIdentity"].clone()) else {
+                return Ok(None);
+            };
+            if p["phase"] != phase
+                || p["status"] != status
+                || m["turnId"] != turn
+                || id.turn_id != turn
+                || id.attempt_id != turn
+                || id.run_id != turn
+                || id.run_runtime_kind != old.locked.kind
+                || id.manifest_id.as_deref() != Some(&old.locked.manifest_id)
+                || id.instance_config_fingerprint.as_deref()
+                    != Some(&old.locked.account_scope_fingerprint)
+            {
+                return Ok(None);
+            }
+            let pair = (id, session.to_owned());
+            if proof.as_ref().is_some_and(|first| first != &pair) {
+                return Ok(None);
+            }
+            proof = Some(pair);
+        }
+        if rows.next()?.is_some() {
+            return Ok(None);
+        }
+        Ok(proof)
+    }
+}

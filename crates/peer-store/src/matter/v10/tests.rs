@@ -3133,3 +3133,100 @@ fn background_digest_replay_keeps_original_timestamp_and_anchor() -> Result<()> 
     assert_eq!(count(&k.db, "SELECT count(*) FROM timeline_outbox"), 1);
     Ok(())
 }
+
+#[test]
+fn foreground_resume_requires_both_matching_private_receipts() -> Result<()> {
+    use peer_protocol::runtime_harness::RuntimeKind;
+    for case in [
+        "matching",
+        "missing",
+        "wrong_session",
+        "different_account",
+        "not_completed",
+        "tampered",
+        "failed",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut k = MatterKernelV10::open_live(dir.path())?;
+        let l = k.initialize_workspace(F, 10000, "bot")?;
+        let mut admission = test_admission();
+        admission.locked.kind = RuntimeKind::Codex;
+        admission.locked.manifest_id = "codex".into();
+        admission.binding.kind = RuntimeKind::Codex;
+        admission.binding.instance_id = Some("original".into());
+        for input in ["one", "two"] {
+            let attempt = k.admit_foreground(ForegroundSubmission {
+                workspace: "w",
+                bot: "bot",
+                logical: &l,
+                generation: 0,
+                input,
+                text: "hello",
+                question: None,
+                admission: Some(&admission),
+                now: F.now,
+            })?;
+            let mut a = k
+                .claim_next_due_input(op(&format!("claim-{input}")), &l, 200)?
+                .unwrap();
+            k.transition_attempt(
+                op(&format!("run-{input}")),
+                &attempt,
+                a.version,
+                Transition::Running(input),
+            )?;
+            a.version += 1;
+            let c = ForegroundExecution {
+                fence: F,
+                bot: "bot",
+                logical: &l,
+                generation: 0,
+                attempt: &attempt,
+                turn: input,
+                lease_generation: a.lease_generation,
+            };
+            if input == "two" {
+                assert_eq!(
+                    k.previous_foreground_session(c)?.map(|(_, s)| s),
+                    (case == "matching").then(|| "session".to_owned()),
+                    "{case}"
+                );
+                continue;
+            }
+            let identity = json!({"runRuntimeKind":"codex","runtimeInstanceId":"original","manifestId":"codex","instanceConfigFingerprint":if case=="different_account"{"other"}else{"old-account"},"runId":input,"turnId":input,"attemptId":input});
+            for (phase, status) in [
+                ("dispatch", "dispatched"),
+                (
+                    "terminal",
+                    if case == "not_completed" {
+                        "failed"
+                    } else {
+                        "completed"
+                    },
+                ),
+            ] {
+                if case == "missing" && phase == "terminal" {
+                    continue;
+                }
+                let session = if case == "wrong_session" && phase == "terminal" {
+                    "other"
+                } else {
+                    "session"
+                };
+                k.record_foreground_transport(c,&json!({"kind":"direct_tool_step","turnId":input,"id":phase,"runtimeIdentity":identity,"runtimeProtocol":{"phase":phase,"sessionId":session,"status":status}}))?;
+            }
+            if case == "tampered" {
+                k.db.execute(
+                    "UPDATE foreground_execution_records SET digest=lower(hex(randomblob(32)))",
+                    [],
+                )?;
+            }
+            if case == "failed" {
+                k.transition_attempt(op("stop"), &attempt, a.version, Transition::Cancelled)?;
+            } else {
+                k.commit_turn_answer(op("answered"), "bot", &l, &a, "done")?;
+            }
+        }
+    }
+    Ok(())
+}

@@ -143,6 +143,11 @@ CREATE TABLE timeline_outbox(
  attempts INTEGER NOT NULL DEFAULT 0, next_due_at INTEGER NOT NULL, last_error_json TEXT CHECK(json_valid(last_error_json)),
  lease_owner TEXT, lease_until INTEGER, lease_generation INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 1,
  UNIQUE(entity_kind,entity_id,purpose), UNIQUE(target_logical_conversation_id,seq)) STRICT;
+CREATE INDEX timeline_attention ON timeline_outbox(target_logical_conversation_id,seq DESC)
+ WHERE (entity_kind='boundary' OR (entity_kind='input' AND purpose='input' AND json_type(payload_json,'$.matterId') IS NULL)
+ OR (entity_kind='attempt' AND purpose='answer') OR entity_kind='digest'
+ OR (entity_kind='legacy' AND (payload_json->>'$.message.kind' IN ('agent_reply','user_input','context_boundary')
+ OR json_type(payload_json,'$.message.question')='object' OR json_type(payload_json,'$.message.answerTo')='text')));
 CREATE INDEX timeline_due ON timeline_outbox(state,next_due_at,target_logical_conversation_id,seq);
 CREATE INDEX timeline_expiry ON timeline_outbox(state,lease_until);
 CREATE TABLE model_breakers(scope TEXT NOT NULL, provider_ref TEXT NOT NULL, cause_code TEXT NOT NULL,

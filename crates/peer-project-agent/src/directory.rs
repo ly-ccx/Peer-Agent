@@ -1412,6 +1412,12 @@ impl BotDirectory {
     }
 
     fn resolve_summary_conversation(&self, profile: &BotProfile) -> Option<String> {
+        if let Some(bot) = profile.registration_id.as_deref() {
+            return peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                .ok()?
+                .logical_for_bot(&profile.workspace_id, bot)
+                .ok()?;
+        }
         crate::runtime_binding::resolve_active_direct_conversation_id(profile, |id| {
             self.conversations
                 .read_metadata(id)
@@ -1433,6 +1439,16 @@ impl BotDirectory {
     /// candidate. Peer is returned as peer so the sidebar does not fall back
     /// to the bot's default engine.
     fn active_runtime_binding(&self, profile: &BotProfile) -> Option<RuntimeBinding> {
+        if let Some(bot) = profile.registration_id.as_deref() {
+            let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home).ok()?;
+            let w = &profile.workspace_id;
+            let l = k.logical_for_bot(w, bot).ok()??;
+            return k
+                .foreground_head(w, bot, &l)
+                .ok()?
+                .runtime
+                .map(|f| f.binding);
+        }
         let id = Self::summary_conversation_id(profile)?;
         let metadata = self.conversations.read_metadata(id).ok()?.metadata?;
         binding_from_thread_metadata(&metadata)
@@ -1531,7 +1547,7 @@ impl BotDirectory {
         // The directory only needs the tail. Historical pages are loaded
         // through an explicit cursor, never by walking every sealed segment.
         let page = k
-            .read_conversation_window(w, bot, &l, None, 100)
+            .read_directory_window(w, bot, &l)
             .map_err(|_| unavailable())?;
         #[cfg(test)]
         interleave_read();
@@ -1696,7 +1712,9 @@ impl BotDirectory {
         let has_open_reply_question = project_reply_questions(messages, now_ms)
             .values()
             .any(|st| st.state == QuestionState::Open);
-        let queued = if has_open_reply_question || !waiting_sessions.is_empty() {
+        let queued = if profile.registration_id.is_none()
+            && (has_open_reply_question || !waiting_sessions.is_empty())
+        {
             InputQueue::new(&self.data_home)
                 .list_unconsumed_meta(&workspace_id)
                 .unwrap_or_default()
@@ -2567,9 +2585,8 @@ impl BotDirectory {
             };
             let requested = opts.conversation_id.as_deref();
             if requested == Some(&l)
-                || ((requested.is_none() || requested == profile.agent_conversation_id.as_deref())
-                    && k.foreground_head(workspace_id, bot, &l)
-                        .is_ok_and(|h| h.next_seq > 1))
+                || requested.is_none()
+                || requested == profile.agent_conversation_id.as_deref()
             {
                 return crate::vnext::conversation::window(
                     &k,
@@ -3127,45 +3144,15 @@ impl BotDirectory {
         let bot = profile.registration_id?;
         let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home).ok()?;
         let l = k.logical_for_bot(workspace_id, &bot).ok()??;
-        if k.foreground_answer(workspace_id, &bot, &l, question_id)
+        let facts = k
+            .read_question_facts(workspace_id, &bot, &l, question_id)
             .ok()?
-            .is_some()
-        {
-            return Some(QuestionState::Answered);
-        }
-        let head = k.foreground_head(workspace_id, &bot, &l).ok()?;
-        let mut cursor = None;
-        let mut facts = Vec::new();
-        loop {
-            let page = k
-                .read_conversation_window(workspace_id, &bot, &l, cursor.as_deref(), 100)
-                .ok()?;
-            cursor = page
-                .messages
-                .first()?
-                .get("id")?
-                .as_str()
-                .map(str::to_owned);
-            for row in page.messages.into_iter().rev() {
-                if row["seq"].as_i64()? < head.first_seq {
-                    return None;
-                }
-                let message = crate::vnext::conversation::message(workspace_id, row)?;
-                let target = message["id"] == question_id;
-                if matches!(message_kind(&message), "user_input" | "agent_reply") {
-                    facts.push(json!({"kind":message["kind"],"id":message["id"],"answerTo":message["answerTo"],"question":message["question"],"createdAt":message["createdAt"]}));
-                }
-                if target {
-                    facts.reverse();
-                    return project_reply_questions(&facts, parse_iso_ms(&now_iso())?)
-                        .get(question_id)
-                        .map(|s| s.state);
-                }
-            }
-            if !page.has_more {
-                return None;
-            }
-        }
+            .into_iter()
+            .map(|row| crate::vnext::conversation::message(workspace_id, row))
+            .collect::<Option<Vec<_>>>()?;
+        project_reply_questions(&facts, parse_iso_ms(&now_iso())?)
+            .get(question_id)
+            .map(|s| s.state)
     }
 }
 
@@ -3234,12 +3221,10 @@ mod tests {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
         let host = crate::NativeProjectHost::new(home.path(), "test", None).unwrap();
-        let (entry, profile) = host
+        let (entry, _) = host
             .bind_workspace(workspace.path(), Some("Preview"))
             .unwrap();
         let scope = &entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
-        let store = ConversationStore::new(home.path());
         let directory = BotDirectory::new(home.path());
         let inputs = [
             (
@@ -3287,6 +3272,7 @@ mod tests {
         ];
         let empty = directory.get_bot(scope, &HashMap::new()).unwrap().item;
         assert!(empty.preview.is_empty());
+        let mut history = Vec::new();
         for (index, (mut row, expected, unread, last)) in inputs.into_iter().enumerate() {
             let at = format!("2026-12-11T00:00:0{}.000Z", index + 1);
             row["createdAt"] = json!(at);
@@ -3294,9 +3280,10 @@ mod tests {
             if row["role"].is_null() {
                 row["role"] = json!("assistant");
             }
-            store
-                .append_message_idempotent(&conversation, &row, &at, None)
-                .unwrap();
+            history.push(row);
+            let snapshot = tempdir().unwrap();
+            let profile = legacy_history(snapshot.path(), scope, &history);
+            let directory = BotDirectory::new(snapshot.path());
             let list = directory
                 .list(&HashMap::new())
                 .into_iter()
@@ -3837,6 +3824,93 @@ mod tests {
         assert!(settled(&once), "{once}");
     }
 
+    fn legacy_history(home: &std::path::Path, w: &str, messages: &[Value]) -> BotProfile {
+        let store = ConversationStore::new(home);
+        store
+            .create_project_conversation(
+                &NewProjectConversation {
+                    id: Some("root"),
+                    title: "History",
+                    workspace_id: w,
+                    workspace_path: Some("/tmp/history"),
+                    role: "project_agent",
+                    parent_conversation_id: None,
+                    mode: "project_agent",
+                    created_at: "2026-11-19T01:00:00.000Z",
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let profiles = BotProfileStore::new(home);
+        profiles
+            .create(&CreateBotProfile {
+                workspace_id: w,
+                display_name: "Preview",
+                managed: false,
+                agent_conversation_id: "root",
+                avatar_salt: "",
+            })
+            .unwrap();
+        for m in messages {
+            store.append_classic_message("root", m).unwrap();
+        }
+        import_history(home, w);
+        profiles.read(w).unwrap()
+    }
+
+    fn import_history(home: &std::path::Path, w: &str) -> (String, String, String) {
+        use peer_store::matter::{
+            MatterStore,
+            v10::{MatterKernelV10, cutover::OfflineIsolation},
+        };
+        MatterStore::new(home).create_legacy_fixture().unwrap();
+        let offline = OfflineIsolation::acquire(home, true, true, true).unwrap();
+        crate::vnext::offline::migrate(&offline).unwrap();
+        drop(offline);
+        let k = MatterKernelV10::open_live(home).unwrap();
+        let bot = BotProfileStore::new(home)
+            .read(w)
+            .unwrap()
+            .registration_id
+            .unwrap();
+        let l = k.logical_for_bot(w, &bot).unwrap().unwrap();
+        let page = k.read_conversation_window(w, &bot, &l, None, 100).unwrap();
+        (
+            bot,
+            l,
+            page.messages.last().unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    }
+
+    fn append_digest(home: &std::path::Path, w: &str, bot: &str, l: &str) -> String {
+        let host = crate::NativeProjectHost::new(home, "test", None).unwrap();
+        let mut k = peer_store::matter::v10::MatterKernelV10::open_live(home).unwrap();
+        let f = crate::vnext::actions::acquire_fence(
+            &host,
+            &mut k,
+            crate::vnext::projection::Main {
+                workspace: w,
+                bot,
+                logical: l,
+            },
+            None,
+        )
+        .unwrap();
+        let date = "2026-11-19";
+        k.enqueue_digest(f,bot,l,&json!({"id":format!("digest:{w}:{date}"),"kind":"agent_reply","role":"assistant","content":"Second reply","createdAt":"2026-11-19T02:02:00.000Z","meta":{"surfacing":"digest","digestDate":date}})).unwrap();
+        k.commit_next_timeline_item(f, l).unwrap().unwrap();
+        k.read_conversation_window(w, bot, l, None, 1)
+            .unwrap()
+            .messages[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
     #[test]
     fn bot_directory_lists_active_bots_with_unread_and_attention() {
         let dir = tempdir().unwrap();
@@ -3885,6 +3959,7 @@ mod tests {
             )
             .unwrap();
 
+        let (_, _, reply) = import_history(dir.path(), "ws-alpha");
         let directory = BotDirectory::new(dir.path());
         let listed = directory.list(&HashMap::new());
         assert_eq!(listed.len(), 1);
@@ -3900,7 +3975,7 @@ mod tests {
         );
         assert_eq!(rows[0].attention.len(), 1);
         assert_eq!(histories[0].0, "ws-alpha");
-        assert_eq!(histories[0].1[0]["id"], "reply-1");
+        assert_eq!(histories[0].1[0]["id"], reply);
 
         directory
             .mark_read("ws-alpha", Some("2026-11-19T01:06:00.000Z"))
@@ -4024,6 +4099,63 @@ mod tests {
         cursor_profile.active_conversation_id = Some("conv-cursor-live".to_owned());
         profiles.save(cursor_profile).unwrap();
 
+        use peer_store::matter::v10::{Fence, FrozenRuntime, MatterKernelV10, Operation};
+        let mut k = MatterKernelV10::open_live(dir.path()).unwrap();
+        let mut bind = |workspace: &str,
+                        kind: RuntimeKind,
+                        instance: &str,
+                        manifest: &str,
+                        binding: RuntimeBinding| {
+            let bot = profiles.read(workspace).unwrap().registration_id.unwrap();
+            let fence = Fence {
+                workspace,
+                owner: "test",
+                generation: 1,
+                now: 100,
+            };
+            let l = k.initialize_workspace(fence, 10000, &bot).unwrap();
+            let h = k.foreground_head(workspace, &bot, &l).unwrap();
+            let locked=serde_json::from_value(json!({"kind":kind,"instanceId":instance,"manifestId":manifest,"accountScopeFingerprint":"abc","lockedAt":at})).unwrap();
+            k.rotate_foreground(
+                Operation { key: "set", fence },
+                &bot,
+                &l,
+                h.revision,
+                "binding",
+                Some(&FrozenRuntime {
+                    locked,
+                    binding,
+                    pack: None,
+                }),
+            )
+            .unwrap();
+            l
+        };
+        let codex_l = bind(
+            "ws-engine-codex",
+            RuntimeKind::Codex,
+            "codex-default",
+            "codex",
+            RuntimeBinding {
+                kind: RuntimeKind::Codex,
+                instance_id: Some("codex-default".into()),
+                ..Default::default()
+            },
+        );
+        bind(
+            "ws-engine-peer",
+            RuntimeKind::Peer,
+            "peer-builtin",
+            "peer",
+            RuntimeBinding::default(),
+        );
+        bind(
+            "ws-engine-cursor",
+            RuntimeKind::Acp,
+            "cursor-default",
+            "cursor",
+            cursor,
+        );
         let directory = BotDirectory::new(dir.path());
         let sessions = HashMap::new();
         let listed = directory.list(&sessions);
@@ -4037,7 +4169,7 @@ mod tests {
         let codex = item("ws-engine-codex");
         assert_eq!(
             codex.profile.active_conversation_id.as_deref(),
-            Some("conv-codex-tail")
+            Some(codex_l.as_str())
         );
         assert_eq!(
             codex
@@ -4257,6 +4389,21 @@ mod tests {
             })
             .unwrap();
 
+        use peer_store::matter::v10::{Fence, MatterKernelV10};
+        let bot = profiles.read("ws-fresh").unwrap().registration_id.unwrap();
+        let l = MatterKernelV10::open_live(dir.path())
+            .unwrap()
+            .initialize_workspace(
+                Fence {
+                    workspace: "ws-fresh",
+                    owner: "host",
+                    generation: 1,
+                    now: 100,
+                },
+                10000,
+                &bot,
+            )
+            .unwrap();
         let directory = BotDirectory::new(dir.path());
         let first_page = directory.read_interactions("ws-fresh", 50, None).unwrap();
         assert_eq!(
@@ -4264,8 +4411,9 @@ mod tests {
             Some(default_familiarize_offer())
         );
 
+        let cursor = append_digest(dir.path(), "ws-fresh", &bot, &l);
         let paged = directory
-            .read_interactions("ws-fresh", 50, Some("cursor-1"))
+            .read_interactions("ws-fresh", 50, Some(&cursor))
             .unwrap();
         assert_eq!(paged.familiarize_offer, None);
 
@@ -4400,13 +4548,14 @@ mod tests {
             )
             .unwrap();
 
+        let (bot, l, first_id) = import_history(dir.path(), "ws-mr");
         let directory = BotDirectory::new(dir.path());
         let first = directory.mark_read_bot("ws-mr").unwrap();
         assert_eq!(
             first,
             MarkReadResult {
                 at: "2026-11-19T02:01:00.000Z".into(),
-                message_id: Some("msg-1".into()),
+                message_id: Some(first_id.clone()),
                 changed: true,
             }
         );
@@ -4414,24 +4563,13 @@ mod tests {
         let second = directory.mark_read_bot("ws-mr").unwrap();
         assert!(!second.changed);
         assert_eq!(second.at, "2026-11-19T02:01:00.000Z");
-        assert_eq!(second.message_id.as_deref(), Some("msg-1"));
+        assert_eq!(second.message_id, Some(first_id));
 
-        convs
-            .append_classic_message(
-                conv_id,
-                &json!({
-                    "id": "msg-2",
-                    "role": "assistant",
-                    "kind": "agent_reply",
-                    "content": "Second reply",
-                    "createdAt": "2026-11-19T02:02:00.000Z"
-                }),
-            )
-            .unwrap();
+        let second_id = append_digest(dir.path(), "ws-mr", &bot, &l);
         let third = directory.mark_read_bot("ws-mr").unwrap();
         assert!(third.changed);
         assert_eq!(third.at, "2026-11-19T02:02:00.000Z");
-        assert_eq!(third.message_id.as_deref(), Some("msg-2"));
+        assert_eq!(third.message_id, Some(second_id));
 
         assert_eq!(
             directory.mark_read_bot("missing").unwrap_err().code,
@@ -4587,6 +4725,8 @@ mod tests {
             ],
         );
 
+        let (_, _, reply) = import_history(dir.path(), &ws_id);
+        let card_id = format!("card:question:reply:{reply}");
         let directory = BotDirectory::new(dir.path());
         // Session title matching in `query_items`
         let matched = directory.query_items(&sessions_by_ws, Some("uniquemig"), false);
@@ -4618,10 +4758,7 @@ mod tests {
             .list_attention(Some(&ws_id), &sessions_by_ws)
             .unwrap();
         assert_eq!(attn.len(), 4);
-        assert!(
-            attn.iter()
-                .any(|a| a.id == "card:question:reply:m-reply-q" && a.card.is_some())
-        );
+        assert!(attn.iter().any(|a| a.id == card_id && a.card.is_some()));
         assert!(
             attn.iter()
                 .any(|a| a.id == "card:question:sess-wait:q-1" && a.card.is_some())
@@ -4640,18 +4777,14 @@ mod tests {
         fs::create_dir_all(&rt_dir).unwrap();
         fs::write(
             rt_dir.join("cards.jsonl"),
-            "{\"cardId\":\"card:question:reply:m-reply-q\",\"resolvedState\":\"resolved\",\"at\":\"2026-11-22T01:07:00.000Z\"}\n",
+            "{\"cardId\":\"card:question:reply:m-reply-q\",\"resolvedState\":\"resolved\",\"at\":\"2026-11-22T01:07:00.000Z\"}\n".replace("card:question:reply:m-reply-q",&card_id),
         )
         .unwrap();
         let attn_after = directory
             .list_attention(Some(&ws_id), &sessions_by_ws)
             .unwrap();
         assert_eq!(attn_after.len(), 3);
-        assert!(
-            !attn_after
-                .iter()
-                .any(|a| a.id == "card:question:reply:m-reply-q")
-        );
+        assert!(!attn_after.iter().any(|a| a.id == card_id));
 
         assert_eq!(
             directory
@@ -5060,6 +5193,7 @@ mod tests {
             )
             .unwrap();
 
+        let (bot, l, reply) = import_history(dir.path(), "ws-queued");
         let directory = BotDirectory::new(dir.path());
         assert_eq!(directory.list(&HashMap::new())[0].state.needs_you, 1);
         assert_eq!(
@@ -5070,27 +5204,23 @@ mod tests {
             1
         );
         assert_eq!(
-            directory.question_state("ws-queued", "reply-q-open"),
+            directory.question_state("ws-queued", &reply),
             Some(QuestionState::Open)
         );
 
-        // Submit answer to InputQueue WITHOUT calling consume() (simulating a long wake turn holding lock).
-        let queue = InputQueue::new(dir.path());
-        queue
-            .submit_input(&crate::SubmitInputRequest {
-                workspace_id: "ws-queued",
-                input_id: "in-queued-ans-1",
-                surface: "desktop",
+        use peer_store::matter::v10::{ForegroundSubmission, MatterKernelV10};
+        MatterKernelV10::open_live(dir.path())
+            .unwrap()
+            .admit_foreground(ForegroundSubmission {
+                workspace: "ws-queued",
+                bot: &bot,
+                logical: &l,
+                generation: 0,
+                input: "in-queued-ans-1",
                 text: "Option A",
-                anchor_refs: vec![],
-                quote_refs: vec![],
-                task_refs: vec![],
-                attachment_refs: vec![],
-                attachments: vec![],
-                answer_to: Some("card:question:reply:reply-q-open".into()),
-                history_ref: None,
-                history_snapshot_id: None,
-                history_confirmed: None,
+                question: Some(&reply),
+                admission: None,
+                now: 1000,
             })
             .unwrap();
 
@@ -5105,7 +5235,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            directory.question_state("ws-queued", "reply-q-open"),
+            directory.question_state("ws-queued", &reply),
             Some(QuestionState::Answered)
         );
     }

@@ -30,6 +30,46 @@ fn denied() -> ProjectError {
     ProjectError::code("foreground_attempt_fenced")
 }
 impl LogicalTurn {
+    pub(crate) fn for_input(
+        home: &Path,
+        t: &LogicalInputTurn<'_>,
+        generation: i64,
+    ) -> Result<Self, ProjectError> {
+        let w = t.fence.workspace;
+        let ctx = LogicalTurn {
+            home: home.into(),
+            workspace: w.into(),
+            owner: t.fence.owner.into(),
+            writer: t.fence.generation,
+            bot: t.bot.into(),
+            logical: t.logical.into(),
+            turn: t.turn.into(),
+            input_ref: t.claim.input_ref.clone(),
+            attempt: t.claim.attempt_id.clone(),
+            generation,
+            lease: t.claim.lease_generation,
+            session: db::ForegroundSession::new(
+                home,
+                db::ForegroundExecution {
+                    fence: t.fence,
+                    bot: t.bot,
+                    logical: t.logical,
+                    generation,
+                    attempt: &t.claim.attempt_id,
+                    turn: t.turn,
+                    lease_generation: t.claim.lease_generation,
+                },
+            )
+            .map_err(|_| denied())?,
+            phase: Arc::new(AtomicU8::new(0)),
+        };
+        Ok(ctx)
+    }
+    #[cfg(test)]
+    pub(crate) fn scoped<T>(self, run: impl FnOnce() -> T) -> T {
+        LOGICAL.sync_scope(self, run)
+    }
+
     fn token(&self) -> db::ForegroundExecution<'_> {
         db::ForegroundExecution {
             fence: db::Fence {
@@ -82,6 +122,22 @@ impl LogicalTurn {
                 .map_err(|_| denied())?;
         }
         Ok(())
+    }
+    pub(crate) fn previous_session(
+        &self,
+    ) -> Result<
+        Option<(
+            peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+            String,
+        )>,
+        ProjectError,
+    > {
+        if self.input_ref.is_empty() {
+            return Ok(None);
+        }
+        self.kernel()?
+            .previous_foreground_session(self.token())
+            .map_err(|_| denied())
     }
     pub(crate) fn handoff_prompt(&self) -> Result<Option<String>, ProjectError> {
         self.kernel()?
@@ -309,33 +365,7 @@ impl crate::NativeProjectHost {
             &a.locked,
             Some(&a.binding),
         )?;
-        let ctx = LogicalTurn {
-            home: self.data_home().into(),
-            workspace: w.into(),
-            owner: t.fence.owner.into(),
-            writer: t.fence.generation,
-            bot: t.bot.into(),
-            logical: t.logical.into(),
-            turn: t.turn.into(),
-            input_ref: t.claim.input_ref.clone(),
-            attempt: t.claim.attempt_id.clone(),
-            generation: a.generation,
-            lease: t.claim.lease_generation,
-            session: db::ForegroundSession::new(
-                self.data_home(),
-                db::ForegroundExecution {
-                    fence: t.fence,
-                    bot: t.bot,
-                    logical: t.logical,
-                    generation: a.generation,
-                    attempt: &t.claim.attempt_id,
-                    turn: t.turn,
-                    lease_generation: t.claim.lease_generation,
-                },
-            )
-            .map_err(|_| denied())?,
-            phase: Arc::new(AtomicU8::new(0)),
-        };
+        let ctx = LogicalTurn::for_input(self.data_home(), &t, a.generation)?;
         ctx.check()?;
         drop(k);
         let opts = RunTurnOptions {

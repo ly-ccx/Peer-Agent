@@ -564,6 +564,116 @@ impl MatterKernelV10 {
         limit: usize,
     ) -> Result<LogicalTimelinePage> {
         let tx = self.db.unchecked_transaction()?;
+        self.conversation_window_in(&tx, w, bot, l, before, limit)
+    }
+
+    /// Question lifetime depends only on the last public reply, ordinary input,
+    /// targeted answer and context boundary. Seek those rows in this snapshot,
+    /// without walking sealed segments or consuming the old input cursor.
+    pub fn read_directory_window(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+    ) -> Result<LogicalTimelinePage> {
+        let tx = self.db.unchecked_transaction()?;
+        let mut page = self.conversation_window_in(&tx, w, bot, l, None, 100)?;
+        let facts = Self::question_facts(&tx, l, None)?;
+        if let Some(question) = facts.first() {
+            if let Some(existing) = page.messages.iter_mut().find(|m| m["id"] == question["id"]) {
+                *existing = question.clone();
+            } else if question["payload"]["message"]["question"]["answered"] != true {
+                page.messages.insert(0, question.clone());
+            }
+        }
+        Ok(page)
+    }
+
+    pub fn read_question_facts(&self, w: &str, bot: &str, l: &str, id: &str) -> Result<Vec<Value>> {
+        let tx = self.db.unchecked_transaction()?;
+        super::foreground::head(&tx, w, bot, l)?;
+        Self::question_facts(&tx, l, Some(id))
+    }
+
+    fn question_facts(
+        tx: &rusqlite::Transaction<'_>,
+        l: &str,
+        wanted: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut q=tx.prepare("SELECT seq,deterministic_message_id,entity_kind,entity_id,purpose,payload_json,payload_digest
+          FROM timeline_outbox INDEXED BY timeline_attention WHERE target_logical_conversation_id=? AND
+          (state IN ('acked','committed') OR (entity_kind='input' AND state='pending')) AND (entity_kind='boundary' OR (entity_kind='input' AND purpose='input' AND json_type(payload_json,'$.matterId') IS NULL)
+ OR (entity_kind='attempt' AND purpose='answer') OR entity_kind='digest'
+ OR (entity_kind='legacy' AND (payload_json->>'$.message.kind' IN ('agent_reply','user_input','context_boundary')
+ OR json_type(payload_json,'$.message.question')='object' OR json_type(payload_json,'$.message.answerTo')='text')))
+          ORDER BY seq DESC")?;
+        let mut rows = q.query([l])?;
+        let mut targets = std::collections::HashSet::new();
+        let mut successor = None;
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(5)?;
+            if hash(raw.as_bytes()) != row.get::<_, String>(6)? {
+                return Err(Error::DigestConflict);
+            }
+            let mut p: Value = serde_json::from_str(&raw)?;
+            let m = &p["message"];
+            let kind: String = row.get(2)?;
+            if kind == "boundary" || m["kind"] == "context_boundary" {
+                break;
+            }
+            if m["compaction"].is_object() || m["_compaction"].is_object() {
+                continue;
+            }
+            let source = p["source"]["source_legacy_conversation_id"]
+                .as_str()
+                .unwrap_or_default();
+            if let Some(target) = m["answerTo"].as_str().or_else(|| p["questionId"].as_str()) {
+                targets.insert((
+                    source.to_owned(),
+                    target
+                        .strip_prefix("card:question:reply:")
+                        .unwrap_or(target)
+                        .to_owned(),
+                ));
+                continue;
+            }
+            let id: String = row.get(1)?;
+            let item = |p: &Value| -> Result<Value> {
+                Ok(
+                    json!({"seq":row.get::<_,i64>(0)?,"id":id,"conversation":l,"entityKind":kind,"entityId":row.get::<_,String>(3)?,"purpose":row.get::<_,String>(4)?,"payload":p}),
+                )
+            };
+            if wanted.is_none_or(|v| v == id)
+                && m["question"].is_object()
+                && matches!(kind.as_str(), "legacy" | "attempt" | "digest")
+            {
+                let original = m["id"].as_str().unwrap_or(&id);
+                if targets.contains(&(String::new(),id.clone())) || targets.contains(&(source.to_owned(),original.to_owned())) || tx.prepare("SELECT 1 FROM foreground_answers WHERE logical_conversation_id=? AND question_id=?")?.exists(params![l,id])? {
+                    p["message"]["question"]["answered"]=json!(true);
+                }
+                let mut facts = vec![item(&p)?];
+                facts.extend(successor);
+                return Ok(facts);
+            }
+            if wanted.is_none() {
+                break;
+            }
+            if successor.is_none() {
+                successor = Some(item(&p)?);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn conversation_window_in(
+        &self,
+        tx: &Connection,
+        w: &str,
+        bot: &str,
+        l: &str,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<LogicalTimelinePage> {
         if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w,bot,l])?{
             return Err(Error::Fenced)
         }

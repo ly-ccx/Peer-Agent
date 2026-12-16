@@ -958,3 +958,59 @@ fn late_legacy_opener_can_commit_after_last_clean_check() -> Result<()> {
     assert!(live.with_extension("sqlite-wal").is_file());
     Ok(())
 }
+
+#[test]
+fn r08_indexed_question_survives_long_history_and_queued_answer() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("isolated");
+    let src = sample(tmp.path(), "w", 1)?;
+    let l = &src.registrations[0].logical_conversation_id;
+    let mut file = fs::File::create(&src.files[0].path)?;
+    for n in 0..125 {
+        let mut m = json!({"id":format!("msg-{n}"),"message_created_at_utc_ms":200+n,"original_ordinal":n,"kind":"system_card","role":"assistant","content":"background"});
+        if n == 0 {
+            m["kind"] = json!("agent_reply");
+            m["question"] = json!({"text":"Confirm?"});
+        }
+        writeln!(file, "{m}")?;
+    }
+    drop(file);
+    let mut opt = options();
+    opt.max_segment_messages = 20;
+    import_snapshot(&src, &root, &opt)?;
+    let mut k = MatterKernelV10::open_isolated(&root)?;
+    let page = k.read_directory_window("w", "w", l)?;
+    assert_eq!(page.messages.len(), 101);
+    assert_eq!(
+        page.messages[0]["payload"]["message"]["question"]["text"],
+        "Confirm?"
+    );
+    assert!(page.segments_opened_count <= 6);
+    let q = page.messages[0]["id"].as_str().unwrap();
+    assert!(k.read_directory_window("w", "other", l).is_err());
+    k.db.execute(
+        "UPDATE workspace_writer SET mode='active' WHERE workspace_id='w'",
+        [],
+    )?;
+    k.admit_foreground(ForegroundSubmission {
+        workspace: "w",
+        bot: "w",
+        logical: l,
+        generation: 0,
+        input: "answer",
+        text: "yes",
+        question: Some(q),
+        admission: None,
+        now: 1000,
+    })?;
+    assert_eq!(k.read_directory_window("w", "w", l)?.messages.len(), 100);
+    k.db.execute(
+        "UPDATE timeline_outbox SET payload_digest='bad' WHERE deterministic_message_id=?",
+        [q],
+    )?;
+    assert!(matches!(
+        k.read_directory_window("w", "w", l),
+        Err(Error::DigestConflict)
+    ));
+    Ok(())
+}
