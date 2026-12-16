@@ -8,6 +8,7 @@
 
 mod activity;
 mod bot_bus;
+mod due;
 mod foreground_slice;
 mod groups;
 pub(crate) mod presence;
@@ -405,6 +406,7 @@ pub struct ProjectHostRuntime {
     active_workers: Mutex<HashMap<String, ActiveWorkerEntry>>,
     active_maintenance: Mutex<HashMap<String, CancellationToken>>,
     candidate_reviews_changed: Arc<Notify>,
+    due_work: Arc<Notify>,
     live_approvals: Arc<Mutex<HashMap<String, LiveApprovalWaiter>>>,
     recovery_status: Mutex<HashMap<String, Value>>,
     input_delivery_blockers: Mutex<HashMap<String, InputDeliveryBlocker>>,
@@ -495,6 +497,7 @@ impl ProjectHostRuntime {
             active_workers: Mutex::new(HashMap::new()),
             active_maintenance: Mutex::new(HashMap::new()),
             candidate_reviews_changed: Arc::new(Notify::new()),
+            due_work: Arc::new(Notify::new()),
             live_approvals,
             recovery_status: Mutex::new(HashMap::new()),
             input_delivery_blockers: Mutex::new(HashMap::new()),
@@ -776,6 +779,7 @@ impl ProjectHostRuntime {
     }
 
     pub fn emit_changed(&self, workspace_ids: Vec<String>) {
+        self.due_work.notify_one();
         self.emit_workspace_changes(workspace_ids, false);
     }
 
@@ -1042,7 +1046,7 @@ impl ProjectHostRuntime {
                 if let Some(runtime) = rt_matter.upgrade() {
                     runtime.emit_matter_changed(workspace, matter, revision);
                     runtime.emit_changed(vec![workspace.to_owned()]);
-                    runtime.emit_conversation_changed(workspace, Some(matter));
+                    runtime.due_work.notify_one();
                     runtime.emit_conversation_changed(workspace, None);
                 }
             },
@@ -1070,6 +1074,7 @@ impl ProjectHostRuntime {
             },
         )));
         self.install_matter_listener();
+        self.start_due_work(cancel.clone());
         // Heartbeat / yield monitor + periodic maintenance loop
         let rt_hb = Arc::clone(self);
         let cancel_hb = cancel;

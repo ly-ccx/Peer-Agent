@@ -73,6 +73,10 @@ pub fn open_breakers(
 }
 /// Claims are synchronous. Jobs own no store reference and return a fenced CAS.
 pub trait Dispatcher {
+    fn schedule_filter(&self) -> db::DueScheduleFilter {
+        db::DueScheduleFilter::default()
+    }
+
     /// Active bindings come from the current runtime configuration, never from the renderer.
     fn bindings(&self) -> &[BreakerBinding] {
         &[]
@@ -117,7 +121,10 @@ impl UnifiedScheduler {
         stop: CancellationToken,
     ) -> Result<()> {
         use db::DueKind::*;
-        let mut flight = InFlight::default();
+        let mut flight = InFlight {
+            slots: d.schedule_filter(),
+            ..Default::default()
+        };
         let mut woke = false;
         let mut last = None;
         loop {

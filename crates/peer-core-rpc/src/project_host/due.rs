@@ -1,0 +1,118 @@
+//! One reactor per enabled project host. Discovery and commit both check
+//! the writer lease. A takeover cannot inherit a previously selected job.
+use super::*;
+use peer_project_agent::vnext::{
+    self, VNextError,
+    scheduler::{Commit, Dispatcher, Job, SystemClock, UnifiedScheduler},
+};
+use peer_store::matter::v10::{self as db, DueKind::*};
+
+struct LiveDispatcher(Arc<ProjectHostRuntime>);
+impl Dispatcher for LiveDispatcher {
+    fn schedule_filter(&self) -> db::DueScheduleFilter {
+        db::DueScheduleFilter {
+            writer_owner: Some(self.0.host.host_id().to_owned()),
+            sources: Some(vec![
+                Timeline,
+                TimelineExpiry,
+                MailExpiry,
+                InputExpiry,
+                RunExpiry,
+            ]),
+            ..Default::default()
+        }
+    }
+    fn claim(
+        &mut self,
+        k: &mut db::MatterKernelV10,
+        item: db::DueItem,
+        _now: i64,
+        cancel: CancellationToken,
+    ) -> vnext::Result<Job> {
+        let rt = self.0.clone();
+        let workspace = item.workspace_id;
+        let writer = k
+            .workspace_writer_state(&workspace)?
+            .ok_or(VNextError::StaleEpoch)?;
+        let epoch = rt
+            .host
+            .lease_epoch(&workspace)
+            .ok_or(VNextError::StaleEpoch)?;
+        let commit: Commit = Box::new(move |k, now| {
+            if cancel.is_cancelled()
+                || !rt.is_enabled()
+                || !rt.host.holds_lease_generation(&workspace, &epoch)
+            {
+                return Err(VNextError::StaleEpoch);
+            }
+            let f = db::Fence {
+                workspace: &workspace,
+                owner: rt.host.host_id(),
+                generation: writer.generation,
+                now,
+            };
+            match item.kind {
+                Timeline | TimelineExpiry => {
+                    if !rt.host.profiles().read(&workspace).is_some_and(|p| {
+                        p.is_active() && p.registration_id.as_deref() == Some(&item.bot_id)
+                    }) || k.logical_for_bot(&workspace, &item.bot_id)?.as_deref()
+                        != Some(&item.key)
+                    {
+                        return Err(VNextError::PermissionDenied);
+                    }
+                    if k.commit_next_timeline_item(f, &item.key)?.is_some() {
+                        rt.emit_conversation_changed(&workspace, None);
+                    }
+                }
+                MailExpiry | InputExpiry | RunExpiry => {
+                    let key = format!("reclaim:{}", uuid::Uuid::new_v4());
+                    k.reclaim_expired_leases_batch(
+                        db::Operation {
+                            fence: f,
+                            key: &key,
+                        },
+                        32,
+                    )?;
+                    rt.emit_changed(vec![workspace]);
+                }
+                _ => return Err(VNextError::Incompatible),
+            }
+            Ok(())
+        });
+        Ok(Box::pin(async move { commit }))
+    }
+}
+
+impl ProjectHostRuntime {
+    pub(super) fn start_due_work(self: &Arc<Self>, cancel: CancellationToken) {
+        let mut dispatcher = LiveDispatcher(self.clone());
+        let mut scheduler = UnifiedScheduler {
+            notify: self.due_work.clone(),
+            ..Default::default()
+        };
+        self.spawner.spawn_send(async move {
+            loop {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let outcome = match db::MatterKernelV10::open_live(&dispatcher.0.data_home) {
+                    Ok(mut k) => {
+                        scheduler
+                            .run(&mut k, &SystemClock, &mut dispatcher, cancel.clone())
+                            .await
+                    }
+                    Err(e) => Err(e.into()),
+                };
+                if outcome.is_ok() {
+                    break;
+                }
+                // A damaged or revoked head must never spin, and cancellation
+                // must still interrupt a delayed retry.
+                tokio::select! {
+                    _=cancel.cancelled()=>break,
+                    _=tokio::time::sleep(Duration::from_secs(1))=>{}
+                }
+            }
+        });
+    }
+}

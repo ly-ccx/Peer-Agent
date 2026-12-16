@@ -1516,3 +1516,24 @@ fn termination_proof_cannot_release_a_changed_lease() -> Result<()> {
     assert_eq!(count(&k.db, "SELECT count(*) FROM matter_results"), 0);
     Ok(())
 }
+
+#[test]
+fn scheduler_only_discovers_the_live_owners_unexpired_work() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    k.enqueue_input(op("queue"), &l, "i", "hello")?;
+    let mut filter = DueScheduleFilter {
+        writer_owner: Some("other".into()),
+        sources: Some(vec![DueKind::Timeline]),
+        ..Default::default()
+    };
+    assert!(k.peek_next_due_work(100, &filter)?.ready_items.is_empty());
+    filter.writer_owner = Some(F.owner.into());
+    let ready = k.peek_next_due_work(100, &filter)?.ready_items;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].kind, DueKind::Timeline);
+    assert_eq!(ready[0].key, l);
+    assert!(k.peek_next_due_work(10001, &filter)?.ready_items.is_empty());
+    assert!(k.commit_next_timeline_item(F, &l)?.is_some());
+    assert!(k.peek_next_due_work(100, &filter)?.ready_items.is_empty());
+    Ok(())
+}

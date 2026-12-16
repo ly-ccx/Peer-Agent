@@ -32,6 +32,9 @@ pub(super) fn writer(db: &Connection, w: &str) -> Result<Option<WorkspaceWriterS
 }
 #[derive(Default)]
 pub struct DueScheduleFilter {
+    /// A live actor may only discover work for its own unexpired writer.
+    pub writer_owner: Option<String>,
+    pub sources: Option<Vec<DueKind>>,
     pub busy_foreground_bots: HashSet<(String, String)>,
     pub busy_background_bots: HashSet<(String, String)>,
     pub open_breaker_bots: HashSet<(String, String)>,
@@ -204,10 +207,14 @@ impl MatterKernelV10 {
             USING(logical_conversation_id) WHERE state IN ('running','preparing') AND lease_until<=?1 AND
             workspace_id=?2 ORDER BY lease_until LIMIT ?3)", params![f.now, f.workspace, left])?;
             left -= inputs;
+            db.execute("UPDATE matter_runs SET state='effect_unknown',version=version+1 WHERE
+                state IN ('running','waiting','stopping') AND (run_id,epoch) IN (
+                SELECT b.run_id,b.follow_up_epoch FROM matter_run_leases b JOIN matters m USING(matter_id) WHERE b.state='active' AND
+                heartbeat_at_ms+ttl_ms<=? AND scope=? ORDER BY heartbeat_at_ms+ttl_ms,b.run_id LIMIT ?)",params![f.now,f.workspace,left])?;
             let runs = db.execute(
                 "UPDATE matter_run_leases SET state='expired',updated_at=? WHERE run_id IN (SELECT b.run_id FROM
             matter_run_leases b JOIN matters m USING(matter_id) WHERE b.state='active' AND
-            heartbeat_at_ms+ttl_ms<=? AND scope=? ORDER BY heartbeat_at_ms+ttl_ms LIMIT ?)",
+            heartbeat_at_ms+ttl_ms<=? AND scope=? ORDER BY heartbeat_at_ms+ttl_ms,b.run_id LIMIT ?)",
                 params![
                     crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?,
                     f.now,
@@ -405,6 +412,13 @@ impl MatterKernelV10 {
                 "json_array(x.provider_ref,x.cause_code,x.generation)",
             ),
         ] {
+            if filter
+                .sources
+                .as_ref()
+                .is_some_and(|sources| !sources.contains(&kind))
+            {
+                continue;
+            }
             let (w, b) = if join == task {
                 ("l.scope", "l.owner_bot_id")
             } else if join.is_empty() {
@@ -421,8 +435,8 @@ impl MatterKernelV10 {
                 format!("AND {due} IS NOT NULL")
             };
             let sql = format!("SELECT {due},{w},{b},{key} FROM {table} x INDEXED BY {index} {join} JOIN workspace_writer s ON
-            s.workspace_id={w} WHERE {condition} {deadline} AND s.mode='active' {extra} AND
-            json_array({w},{b}) NOT IN (SELECT value FROM json_each(?)) ORDER BY {due} LIMIT 1");
+            s.workspace_id={w} WHERE {condition} {deadline} AND s.mode='active' AND (?2 IS NULL OR (s.owner=?2 AND s.lease_until>?3)) {extra} AND
+            json_array({w},{b}) NOT IN (SELECT value FROM json_each(?1)) ORDER BY {due} LIMIT 1");
             let skip = match kind {
                 Input => foreground.as_str(),
                 Mail => background.as_str(),
@@ -430,7 +444,7 @@ impl MatterKernelV10 {
             };
             if let Some(item) = tx
                 .prepare_cached(&sql)?
-                .query_row([skip], |r| {
+                .query_row(params![skip, filter.writer_owner, now], |r| {
                     Ok(DueItem {
                         due_at_ms: r.get::<_, Option<i64>>(0)?.unwrap_or(now),
                         workspace_id: r.get(1)?,
