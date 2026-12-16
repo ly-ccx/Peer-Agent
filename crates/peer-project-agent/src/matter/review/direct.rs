@@ -16,13 +16,48 @@ impl MatterService {
         id: &str,
         refs: &[String],
     ) -> Result<Vec<Observation>> {
+        let doc = tx.get(id)?;
+        self.foreground_observations(
+            tx,
+            doc["workspaceId"].as_str().ok_or_else(invalid)?,
+            Some(id),
+            refs,
+        )
+    }
+
+    pub fn foreground_evidence(
+        &self,
+        scope: &str,
+        id: Option<&str>,
+        refs: &[String],
+    ) -> Result<Vec<Value>> {
+        self.read(scope, |read| {
+            let tx = read.ok_or_else(unknown_evidence)?;
+            if let Some(id) = id {
+                tx.get(id)?;
+            }
+            Ok(self
+                .foreground_observations(tx, scope, id, refs)?
+                .into_iter()
+                .map(|o| o.row)
+                .collect())
+        })
+    }
+
+    fn foreground_observations(
+        &self,
+        tx: &MatterRead<'_>,
+        scope: &str,
+        id: Option<&str>,
+        refs: &[String],
+    ) -> Result<Vec<Observation>> {
         let mut indexed = BTreeMap::new();
         if refs.is_empty() {
             return Ok(vec![]);
         }
-        let doc = tx.get(id)?;
+
         for (logical, generation, digest, message) in tx
-            .task_tool_steps(id, refs)
+            .foreground_tool_steps(id, refs)
             .map_err(|_| unknown_evidence())?
         {
             let turn = message["turnId"].as_str().ok_or_else(unknown_evidence)?;
@@ -84,7 +119,7 @@ impl MatterService {
                     }
                     if !self.project_browser_row(
                         &mut row,
-                        &json!({"workspaceId":doc["workspaceId"],"matterId":id,"turnId":turn}),
+                        &json!({"workspaceId":scope,"matterId":id,"turnId":turn}),
                     ) {
                         return Err(unknown_evidence());
                     }

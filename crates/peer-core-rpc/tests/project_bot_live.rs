@@ -5905,9 +5905,9 @@ async fn adr160_only_owner_closure_releases_a_reaped_worker_after_restart() {
 
     let host = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
         .unwrap();
-    let (entry, prof) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
+    let (entry, _) = host.bind_workspace(&ws_dir, Some("Obl Bot")).unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = prof.agent_conversation_id.unwrap();
+    let conv_id = anchor_main(&home, &ws_id);
     let policies = PolicyStore::new(&home);
     let at = "2026-11-20T10:00:00.000Z";
     policies
@@ -5997,12 +5997,11 @@ fn anchor_main(home: &Path, w: &str) -> String {
     let profile = peer_project_agent::BotProfileStore::new(home)
         .read(w)
         .unwrap();
-    let logical = peer_store::matter::v10::MatterKernelV10::open_live(home)
+    peer_store::matter::v10::MatterKernelV10::open_live(home)
         .unwrap()
         .logical_for_bot(w, &profile.registration_id.unwrap())
         .unwrap()
-        .unwrap();
-    logical
+        .unwrap()
 }
 #[cfg(unix)]
 fn anchor(home: &Path, w: &str, input: &str) -> String {

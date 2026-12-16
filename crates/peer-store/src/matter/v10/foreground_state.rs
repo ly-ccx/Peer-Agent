@@ -166,6 +166,33 @@ pub(super) fn close(
     one(db.execute("UPDATE foreground_execution_state SET phase='closed',revision=revision+1,coordination_json=? WHERE attempt_id=? AND turn_id=? AND revision=? AND phase IN ('running','closed')",
         params![coordination(&run)?,c.attempt,c.turn,rev])?)
 }
+// A foreground shell can outlive its last completed command. After a
+// sealed reply admit only the existing driver's exact owned stop observation.
+fn shell_completion(prior: &Run, next: &Run, handle: &Value) -> bool {
+    use peer_protocol::{NativeProcessState, NativeProcessStop, NativeShellSession};
+    if next.phase != Phase::Stopping
+        || prior.phase != Phase::Stopping
+        || next.owner != prior.owner
+        || next.identity != prior.identity
+    {
+        return false;
+    }
+    prior.handles.iter().any(|old| {
+        let Some(mut shell) = NativeShellSession::from_handle(old) else {
+            return false;
+        };
+        if shell.command.is_some()
+            || shell.process.owner != prior.owner
+            || shell.process.state != NativeProcessState::Running
+            || !shell.process.valid_conversation(&prior.identity)
+        {
+            return false;
+        }
+        shell.process.state = NativeProcessState::Ended;
+        shell.process.stop_observation = Some(NativeProcessStop::OwnedCompletion);
+        shell.handle() == *handle
+    })
+}
 impl Session {
     fn token(&self) -> ForegroundExecution<'_> {
         ForegroundExecution {
@@ -222,7 +249,10 @@ impl Session {
         let raw = coordination(run)?;
         if self.sealed {
             let prior = self.run.as_ref().ok_or(Error::Fenced)?;
-            if run.handles.iter().any(|h| !prior.handles.contains(h))
+            if run
+                .handles
+                .iter()
+                .any(|h| !prior.handles.contains(h) && !shell_completion(prior, run, h))
                 || run
                     .pending_tools
                     .iter()

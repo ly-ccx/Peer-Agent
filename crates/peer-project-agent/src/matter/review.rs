@@ -200,16 +200,16 @@ impl MatterService {
             });
             doc["review"] = review.clone();
             let activity = op.record(tx, &doc, "matter_reviewed", "", review)?;
+            // Only an explicit completed review may apply the session policy.
+            // The receipt and the review share the same frozen result and transaction.
             if let MatterReviewCandidate::Run(version) = &request.candidate
-                && self.complete_review(supervisor, tx, &doc, None).is_ok()
+                && let Some(plan)=facts.plan.as_ref()
+                && self.complete_review(supervisor, tx, &doc, Some(plan)).is_ok()
+                && let Some(acceptance)=supervisor.reviewed_acceptance(op.scope,&version.session_id,plan)
             {
-                let status = facts.plan.as_ref().map(|plan| supervisor.summarize(plan).status)
-                    .unwrap_or_default();
-                tx.notify_task(id, &activity.activity_id, &json!({
-                    "wakeKind": if status == "accepted" { "matter_run_accepted" } else { "result_ready" },
-                    "sessionId":version.session_id, "followUpEpoch":version.follow_up_epoch,
-                    "deliveryRevision":version.result_revision, "status":status,
-                }))?;
+                let run=plan["checkpointRun"].as_str().ok_or_else(stale)?;
+                tx.accept_worker_result(run,&acceptance)?;
+                op.record(tx,&doc,"run_accepted","",json!({"runId":run,"sessionId":version.session_id,"followUpEpoch":version.follow_up_epoch,"resultRevision":version.result_revision,"acceptance":acceptance}))?;
             }
             bump(&mut doc, true);
             tx.replace(id, versions, &doc)?;
@@ -279,6 +279,9 @@ impl MatterService {
                     return Err(stale());
                 }
                 let git_version = execution::candidate_git_version(&plan)?;
+                let mut run = run;
+                run["workerConversationId"] = origin["workerConversationId"].clone();
+                run["worktreeIdentity"] = git_version["worktreeIdentity"].clone();
                 let refs = result_evidence(&plan);
                 let mut rows = self.plan_tool_rows(&plan, &refs)?;
                 self.retain_positive_run_evidence(&plan, version, &mut rows)?;
@@ -684,10 +687,15 @@ impl MatterService {
             "acceptance":plan["resultAcceptance"], "trust":"verified",
         });
         let id = matter_id(doc)?;
-        if let Some(diff) =
-            crate::worktree::matter_worktree_diff(&plan["deliveryBinding"], &facts.version["git"])
+        if facts.version["git"]["clean"] != true
+            && let Some(worker) = facts.run["workerConversationId"].as_str()
+            && let Some(diff) = crate::worktree::matter_worktree_diff(
+                &plan["deliveryBinding"],
+                &facts.version["git"],
+            )
             && let Ok(artifact) =
-                peer_store::ToolArtifactStore::new(&self.home).publish_utf8(id, &diff, &|| false)
+                peer_store::ToolArtifactStore::new(&self.home)
+                    .publish_utf8(worker, &diff, &|| false)
         {
             snapshot["diffArtifact"] = json!(artifact);
         }

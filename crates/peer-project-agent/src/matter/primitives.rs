@@ -4005,7 +4005,7 @@ mod tests {
         let (workspace, profile) = host.bind_workspace(repo.path(), None).unwrap();
         let scope = &workspace.workspace_id;
         host.ensure_lease(scope).unwrap();
-        let parent = profile.agent_conversation_id.unwrap();
+        let parent = host.logical_main(&profile).unwrap();
         let supervisor = host.supervisor();
         let service = MatterService::fixture(home.path(), SCOPE);
         for scenario in ["retry", "direct", "orphan", "main", "external", "symlink"] {

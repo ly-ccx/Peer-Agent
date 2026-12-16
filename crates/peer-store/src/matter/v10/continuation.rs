@@ -114,6 +114,18 @@ impl MatterWrite<'_> {
         if self.db.execute("UPDATE matter_runs SET state='waiting',version=version+1 WHERE run_id=? AND state='running' AND version=?",params![run,version])?!=1 ||
            self.db.execute("UPDATE matters SET status='waiting',revision=revision+1,waiting_json=? WHERE scope=? AND matter_id=? AND status='in_progress'",
               params![json!({"run":run,"seq":seq,"releasedToken":token,"checkpointVersion":checkpoint.version+1,"reason":"Worker question","source":{"kind":"worker_coordination","ref":session}}).to_string(),self.scope,matter])?!=1{return Err(E::OperationConflict)}
+        let seq = seq.parse::<i64>().map_err(|_| E::Invalid)?;
+        let item = hash(json!([run, epoch, seq]).to_string().as_bytes());
+        let position: i64 = self.db.query_row(
+            "SELECT count(*) FROM worker_mailbox WHERE matter_id=? AND kind!='settled'",
+            [&matter],
+            |row| row.get(0),
+        )?;
+        self.activity(&matter,&mut crate::matter::Activity{
+            activity_id:id(),seq:0,kind:"worker_coordination".into(),actor_kind:"worker".into(),body:String::new(),
+            payload:json!({"itemId":item,"sourceSeq":position.to_string(),"sessionId":session,"runId":run,"followUpEpoch":epoch}),
+            operation_id:key,created_at:crate::lease::stamp(f.now).map_err(|_|E::Invalid)?,
+        })?;
         Ok(())
     }
 }

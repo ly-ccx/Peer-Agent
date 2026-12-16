@@ -60,6 +60,9 @@ const BRANCH: &str = "PeerAgent/settings-connection-strip-text-row-only";
 const BASE: &str = "PeerAgent/rc-55-train";
 
 fn fixture(conflict: bool) -> (TempDir, PathBuf, PathBuf, String) {
+    fixture_base(conflict, false)
+}
+fn fixture_base(conflict: bool, bound: bool) -> (TempDir, PathBuf, PathBuf, String) {
     let temp = TempDir::new().unwrap();
     let home = temp.path().join("home");
     let repo = temp.path().join("checkout");
@@ -81,19 +84,39 @@ fn fixture(conflict: bool) -> (TempDir, PathBuf, PathBuf, String) {
     git(&repo, &["commit", "--allow-empty", "-m", "train"]);
     git(&repo, &["checkout", branch]);
     git(&repo, &["commit", "--allow-empty", "-m", "settings"]);
+    seed_live_catalog(&home, &Some(make_test_loader(String::new())));
     let seed = NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
         .unwrap();
     let (entry, profile) = seed.bind_workspace(&repo, Some("Card actions")).unwrap();
     let ws = entry.workspace_id;
     seed.ensure_lease(&ws).unwrap();
+    let parent = seed.logical_main(&profile).unwrap();
+    let policy = PolicyStore::new(&home);
+    let at = peer_project_agent::now_iso();
+    policy
+        .initialize(LocalAccessLevel::FullLocal, &at, None)
+        .unwrap();
+    policy.read_or_register(&ws, &at).unwrap();
+    logical_fixture::seed_reply(
+        &seed,
+        &ws,
+        "seed",
+        "Update the task file",
+        json!({"role":"assistant","kind":"agent_reply","content":"Ready."}),
+    );
+    let anchor = logical_fixture::admitted_anchor(&home, &parent, "seed");
+    if bound {
+        seed.release_all_leases();
+        return (temp, home, repo, ws);
+    }
     let summary = seed
         .supervisor()
         .spawn_session(
             SpawnSessionRequest {
                 workspace_id: ws.clone(),
                 workspace_path: repo.clone(),
-                parent_conversation_id: profile.agent_conversation_id.unwrap(),
-                anchor_message_ids: vec!["anchor".into()],
+                parent_conversation_id: parent,
+                anchor_message_ids: vec![anchor],
                 input_id: "seed".into(),
                 surface: "desktop".into(),
                 title: "Handoff fixture".into(),
@@ -253,9 +276,23 @@ async fn handoff_rpc_never_enqueues_or_runs_a_foreground_turn_and_replays_after_
             .as_array()
             .unwrap()
             .iter()
-            .all(|m| m["role"] != "user")
+            .all(|m| m["role"] != "user" || m["content"] == "Update the task file")
     );
-    assert!(!queue.exists() || fs::read(&queue).unwrap().is_empty());
+    let inputs = || {
+        rusqlite::Connection::open_with_flags(
+            home.join(peer_store::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM input_admissions WHERE input_id!='seed'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert!(!queue.exists());
+    assert_eq!(inputs(), 0);
     assert!(posts.lock().await.is_empty());
     assert_eq!(git(&repo, &["show-ref"]), refs);
     assert_eq!(git(&repo, &["status", "--porcelain"]), before);
@@ -286,7 +323,8 @@ async fn handoff_rpc_never_enqueues_or_runs_a_foreground_turn_and_replays_after_
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    assert_eq!(fs::read_to_string(queue).unwrap().lines().count(), 1);
+    assert!(!queue.exists());
+    assert_eq!(inputs(), 1);
     stop.cancel();
     client.shutdown(handle).await;
 }
@@ -353,6 +391,8 @@ fn assert_repair_request(post: &Value, session: &Value, target: &str, home: &Pat
                 | "search_files"
                 | "write_file"
                 | "edit_file"
+                | "batch_search"
+                | "read_image"
                 | "git_query"
                 | "read_tool_result"
                 | "commit_task_changes"
@@ -412,7 +452,7 @@ async fn handoff_rpc_conflict_actions_are_scoped_and_discard_requires_confirmati
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|m| m["role"] != "user")
+                .all(|m| m["role"] != "user" || m["content"] == "Update the task file")
         );
         assert!(
             peer_project_agent::InputQueue::new(&home)
@@ -752,104 +792,153 @@ fn attach_matter_to_conflict_fixture(
     home: &Path,
     ws: &str,
     matter_state: &str,
-    extra_live_writer: bool,
+    running: bool,
 ) -> (String, String, String) {
+    use peer_store::matter::v10 as db;
     let seed =
         NativeProjectHost::new_for_surface(home, HostSurface::Desktop, "0.1.0-test", None).unwrap();
-    let supervisor = seed.supervisor();
-    let mut plan = supervisor.list_workspace_plans(ws).pop().unwrap();
-    let plan_id = plan["planId"].as_str().unwrap().to_owned();
-    let session_id = plan["delegationOrigin"]["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
+    seed.ensure_lease(ws).unwrap();
+    let parent = anchor_main(home, ws);
+    let repo = home.parent().unwrap().join("checkout");
     let service = peer_project_agent::matter::MatterService::new(home);
-    let opened = service
-        .create_user(
-            ws,
-            &format!("create-rpc-handoff-matter-{matter_state}-{extra_live_writer}"),
-            serde_json::from_value(json!({
-                "title": "RPC handoff matter",
-                "goal": "Verify live handoff card repair with Matter lifecycle",
-                "doneMeans": "Verified",
-            }))
-            .unwrap(),
+    let supervisor = seed.supervisor();
+    let anchor = logical_fixture::admitted_anchor(home, &parent, "seed");
+    let opened=service.dispatch_supervised(supervisor,&peer_project_agent::matter::LiveDispatch{
+        scope:ws,workspace:&repo,conversation_id:&parent,anchors:&[anchor],holds_lease:true
+    },&json!({"operationId":"dispatch-repair","title":"Conflict handoff matter","goal":"Repair merge conflict","doneMeans":"Verify the merge",
+        "specBody":"Resolve the reported conflict and verify the worktree.","deliveryContract":"code_patch","workspaceMode":"worktree","isolation":"worktree"})).unwrap();
+    let matter_id = opened["matterId"].as_str().unwrap().to_owned();
+    let session = opened["runId"].as_str().unwrap();
+    let plan = supervisor.find_plan_by_session(ws, session).unwrap();
+    let tree = Path::new(plan["deliveryBinding"]["worktreePath"].as_str().unwrap());
+    fs::write(tree.join("file0"), "worker").unwrap();
+    git(tree, &["add", "file0"]);
+    git(tree, &["commit", "-m", "Worker change"]);
+    let commit_id = git(tree, &["rev-parse", "HEAD"]);
+    let store = peer_store::matter::MatterStore::new(home).with_registration(|h, w| {
+        peer_project_agent::BotProfileStore::new(h)
+            .read(w)?
+            .registration_id
+    });
+    let now = chrono::Utc::now().timestamp_millis();
+    let lease = store
+        .acquire_worker_run_lease(ws, &matter_id, session, 0, now)
+        .unwrap();
+    let mut k = db::MatterKernelV10::open_live(home).unwrap();
+    let writer = k.workspace_writer_state(ws).unwrap().unwrap();
+    let fence = db::Fence {
+        workspace: ws,
+        owner: &writer.owner,
+        generation: writer.generation,
+        now,
+    };
+    let op = |key| db::Operation { key, fence };
+    let r = db::Run {
+        matter: &matter_id,
+        run: &lease.run_id,
+        epoch: 0,
+        version: 2,
+    };
+    if !running {
+        let result = k
+            .settle_run(
+                op("settle"),
+                r,
+                db::Evidence {
+                    report_digest: "verified-report",
+                    commit: Some(&commit_id),
+                    evidence_refs: vec!["review".into()],
+                    outcome: "completed",
+                    lease_token: lease.fencing_token,
+                },
+            )
+            .unwrap();
+        let r = db::Run { version: 3, ..r };
+        k.record_verification(
+            op("verify"),
+            r,
+            &result,
+            1,
+            "passed",
+            &json!({"commit":commit_id}),
         )
         .unwrap();
-    let matter_id = opened.receipt["matterId"].as_str().unwrap().to_owned();
-    let brief_revision = opened.receipt["briefRevision"].as_u64().unwrap();
-
-    plan["delegationOrigin"]["matterId"] = json!(&matter_id);
-    plan["delegationOrigin"]["matterBriefRevision"] = json!(brief_revision);
-    plan["delegationOrigin"]["matterExecutionMode"] = json!("write");
-    supervisor.save_plan_json(&plan).unwrap();
-
-    let store = peer_store::matter::MatterStore::new(home);
-    store
-        .write(ws, |tx| -> peer_store::matter::MatterStoreResult<()> {
-            tx.link_run(
-                &matter_id,
-                &session_id,
-                0,
-                &json!({
-                    "sessionId": session_id,
-                    "followUpEpoch": 0,
-                    "workspaceId": ws,
-                    "planId": plan_id,
-                    "role": "worker",
-                    "executionMode": "write",
-                    "state": "settled",
-                    "hostStatus": "accepted",
-                    // Epoch 0 was already accepted. Recovery must not rediscover it
-                    // as a new acceptance and send a foreground Matter wake.
-                    "acceptance": plan["resultAcceptance"],
-                    "resultRevision": plan["resultAcceptance"].get("resultRevision").unwrap_or(&plan["updatedAt"]),
-                    "git": { "isolation": "worktree" },
-                    "briefRevision": brief_revision,
-                }),
-            )?;
-            if extra_live_writer {
-                tx.link_run(
-                    &matter_id,
-                    "other-live-writer",
-                    0,
-                    &json!({
-                        "sessionId": "other-live-writer",
-                        "followUpEpoch": 0,
-                        "workspaceId": ws,
-                        "planId": "plan-other-live-writer",
-                        "role": "worker",
-                        "executionMode": "write",
-                        "state": "running",
-                        "hostStatus": "running",
-                        "git": { "isolation": "worktree" },
-                        "briefRevision": brief_revision,
-                    }),
-                )?;
-            }
-            if matter_state == "delivered" {
-                let mut doc = tx.get(&matter_id)?;
-                let versions = peer_store::matter::MatterVersions {
-                    revision: doc["revision"].as_u64().unwrap_or_default(),
-                    brief_revision: doc["briefRevision"].as_u64(),
-                };
-                doc["status"] = json!("delivered");
-                doc["lifecycleState"] = json!("done");
-                doc["revision"] = json!(versions.revision + 1);
-                tx.replace(&matter_id, versions, &doc)?;
-            }
-            tx.cancel_pending_notices(&matter_id)?;
-            Ok(())
-        })
+        let claim = k
+            .claim_finalization(op("finalize"), r, &result, 2, now + 10000)
+            .unwrap();
+        let [seq, generation, version]: [i64; 3] = serde_json::from_str(&claim).unwrap();
+        k.commit_finalization(
+            op("closed"),
+            r,
+            &result,
+            3,
+            db::Lease {
+                owner: &writer.owner,
+                seq,
+                generation,
+                version,
+            },
+            &db::Conclusion {
+                status: "no_reply",
+                summary: None,
+                error: None,
+                action: None,
+            },
+        )
         .unwrap();
-    drop(seed);
-    (matter_id, plan_id, session_id)
+        store
+            .write(ws, |tx| {
+                tx.accept_worker_result(
+                    &lease.run_id,
+                    &json!({"acceptedAt":peer_project_agent::now_iso(),"acceptedBy":"user","resultRevision":result}),
+                )
+            })
+            .unwrap();
+    }
+    let plan = supervisor.find_plan_by_session(ws, session).unwrap();
+    let origin = &plan["delegationOrigin"];
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (revision, raw): (i64, String) = db
+        .query_row(
+            "SELECT resource_revision,resource_json FROM run_resources WHERE run_id=?",
+            [&lease.run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let mut data: Value = serde_json::from_str(&raw).unwrap();
+    data["worktreeLifecycle"] = json!({"generation":[origin["executionGeneration"],origin["followUpEpoch"],origin["workerConversationId"]],
+      "binding":peer_project_agent::sha256_json(&plan["deliveryBinding"]),
+      "deliveryHandoff":{"status":"stopped","stoppedReason":"merge_conflict","updatedAt":peer_project_agent::now_iso()}});
+    db::MaintenanceWriter::open_live(home)
+        .unwrap()
+        .update_run_resource(&lease.run_id, revision, "live", "conflict", &data)
+        .unwrap();
+    if matter_state == "delivered" {
+        store.write(ws,|tx|->peer_store::matter::MatterStoreResult<()>{
+            let mut doc=tx.get(&matter_id)?;
+            let versions=peer_store::matter::MatterVersions{revision:doc["revision"].as_u64().unwrap(),brief_revision:doc["briefRevision"].as_u64()};
+            doc["status"]=json!("delivered");
+            doc["delivery"]=json!({"deliveredAt":peer_project_agent::now_iso(),"summary":"Conflict reviewed"});
+            doc["revision"]=json!(versions.revision+1);
+            tx.replace(&matter_id,versions,&doc)?;
+            Ok(())
+        }).unwrap();
+    }
+    seed.release_all_leases();
+    (
+        matter_id,
+        plan["planId"].as_str().unwrap().into(),
+        session.into(),
+    )
 }
 
 #[tokio::test]
 async fn handoff_rpc_terminal_matter_blocks_repair_without_spawning_worker() {
-    let (_temp, home, _repo, ws) = fixture(true);
+    let (_temp, home, _repo, ws) = fixture_base(true, true);
     let (_matter_id, plan_id, _session_id) =
         attach_matter_to_conflict_fixture(&home, &ws, "delivered", false);
     let (endpoint, posts, stop) = spawn_mock_sse_queue(vec![], "Should never spawn").await;
@@ -886,7 +975,7 @@ async fn handoff_rpc_terminal_matter_blocks_repair_without_spawning_worker() {
         .unwrap();
     let plan = host.supervisor().read_plan(&plan_id).unwrap();
     assert_eq!(plan["status"], "completed");
-    assert_eq!(plan["delegationOrigin"]["phase"], "completed");
+    assert_eq!(plan["delegationOrigin"]["phase"], "accepted");
     assert_eq!(
         plan["delegationOrigin"]["followUpEpoch"]
             .as_u64()
@@ -900,7 +989,7 @@ async fn handoff_rpc_terminal_matter_blocks_repair_without_spawning_worker() {
 async fn handoff_rpc_active_matter_repair_spawns_worker_only_when_promoted() {
     // Case A: Active Matter with no conflicting writer -> registers epoch 1, promotes to running, and spawns worker.
     {
-        let (_temp, home, repo, ws) = fixture(true);
+        let (_temp, home, repo, ws) = fixture_base(true, true);
         let before = git(&repo, &["rev-parse", "HEAD"]);
         let (matter_id, _plan_id, session_id) =
             attach_matter_to_conflict_fixture(&home, &ws, "active", false);
@@ -925,7 +1014,20 @@ async fn handoff_rpc_active_matter_repair_spawns_worker_only_when_promoted() {
         assert_eq!(result["status"], "repairing", "{result}");
         assert_eq!(result["promoted"], true, "{result}");
 
-        wait_for_repair_delivery(&home, &ws, &json!(&session_id)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let detail = client
+                .call(
+                    "project.matter.get",
+                    json!({"workspaceId":ws,"matterId":matter_id}),
+                )
+                .await;
+            if detail["runs"][0]["followUpEpoch"] == 1 && detail["runs"][0]["state"] == "settled" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{detail}");
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
         client.shutdown(handle).await;
         stop.cancel();
 
@@ -952,16 +1054,27 @@ async fn handoff_rpc_active_matter_repair_spawns_worker_only_when_promoted() {
         assert_eq!(epoch1["followUpEpoch"], 1);
     }
 
-    // Case B: Active Matter with another live writer -> registers epoch 1 as queued, does NOT promote, and handle_handoff_card does NOT spawn worker.
+    // An unconfirmed predecessor cannot be promoted or replaced.
     {
-        let (_temp, home, _repo, ws) = fixture(true);
+        let (_temp, home, _repo, ws) = fixture_base(true, true);
         let (matter_id, plan_id, session_id) =
             attach_matter_to_conflict_fixture(&home, &ws, "active", true);
         let (endpoint, posts, stop) =
             spawn_mock_sse_queue(vec![], "Must not spawn while queued").await;
         let (mut client, handle) = start(&home, &endpoint, &ws).await;
 
-        let current = card(&mut client, &ws).await;
+        let cards = client
+            .call(
+                "project.bot.readConversation",
+                json!({"workspaceId":ws,"view":"cards"}),
+            )
+            .await;
+        assert!(cards["cards"].as_array().unwrap().iter().all(|c| {
+            !c["handoff"]["actions"]
+                .as_array()
+                .is_some_and(|a| a.contains(&json!("resolve_conflict_in_task")))
+        }));
+        let current = json!({"refs":{"sessionId":session_id,"questionId":"stale-question"},"cardId":"stale-card","handoff":{"targetBranch":"main","targetTip":git(&_repo,&["rev-parse","HEAD"])}});
         let rpc = "project.bot.actHandoffCard";
         let result = client
             .call(
@@ -969,27 +1082,21 @@ async fn handoff_rpc_active_matter_repair_spawns_worker_only_when_promoted() {
                 action(&ws, &current, "resolve_conflict_in_task", "queued-repair"),
             )
             .await;
-        assert_eq!(result["status"], "repairing", "{result}");
-        assert_eq!(result["promoted"], false, "{result}");
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_ne!(result["ok"], true, "{result}");
         client.shutdown(handle).await;
         stop.cancel();
-
-        assert!(
-            posts.lock().await.is_empty(),
-            "handle_handoff_card must not spawn worker when promote_queued did not advance to running"
-        );
-        let host =
-            NativeProjectHost::new_for_surface(&home, HostSurface::Desktop, "0.1.0-test", None)
-                .unwrap();
-        let plan = host.supervisor().read_plan(&plan_id).unwrap();
-        assert_eq!(plan["delegationOrigin"]["phase"], "queued");
-        assert_eq!(plan["delegationOrigin"]["followUpEpoch"], 1);
+        assert!(posts.lock().await.is_empty());
         let store = peer_store::matter::MatterStore::new(&home);
-        let epoch1 = store
-            .read(&ws, |r| r.unwrap().run(&matter_id, &session_id, 1))
+        let rows = store
+            .read(&ws, |r| r.unwrap().runs(&matter_id, 0, 10, false))
             .unwrap();
-        assert_eq!(epoch1["state"], "queued");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["sessionId"], session_id);
+        assert_eq!(rows[0]["planId"], plan_id);
+        assert_eq!(rows[0]["followUpEpoch"], 0);
+        assert!(matches!(
+            rows[0]["state"].as_str(),
+            Some("running" | "unknown")
+        ));
     }
 }

@@ -90,7 +90,7 @@ pub fn claim<T>(
             .unwrap()
             .generation,
         attempt: &a.attempt_id,
-        turn: turn,
+        turn,
         lease_generation: a.lease_generation,
     };
     use_claim(k, c)

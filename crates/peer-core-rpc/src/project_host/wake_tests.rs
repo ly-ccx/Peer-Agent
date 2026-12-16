@@ -70,7 +70,7 @@ pub(super) async fn wait_for_pump_exit(runtime: &ProjectHostRuntime, workspace: 
 }
 
 #[tokio::test]
-async fn panicking_pump_retries_on_heartbeat_and_leaves_other_workspaces_running() {
+async fn heartbeat_fences_panicked_attempt_and_keeps_other_workspaces_running() {
     let home = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
@@ -121,11 +121,19 @@ async fn panicking_pump_retries_on_heartbeat_and_leaves_other_workspaces_running
     assert_eq!(attempts.load(Ordering::SeqCst), 2, "no immediate retry");
     assert_eq!(attempt(home.path(), "independent").0, "failed");
     rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap().execute("UPDATE turn_attempts SET lease_until=1 WHERE input_id='interrupted' AND state='preparing'",[]).unwrap();
+    submit(runtime, second, "after-heartbeat");
     runtime.heartbeat_and_check_takeovers().await;
     runtime.due_work.notify_one();
-    wait_terminal(home.path(), "coalesced").await;
+    wait_terminal(home.path(), "interrupted").await;
+    wait_terminal(home.path(), "after-heartbeat").await;
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    assert_eq!(attempt(home.path(), "coalesced").0, "failed");
+    assert_eq!(attempt(home.path(), "after-heartbeat").0, "failed");
+    // A panic is not a receipt proving rejection. Keep subsequent input durable
+    // behind this conversation’s unknown attempt until reconciliation.
+    assert_eq!(
+        attempt(home.path(), "coalesced"),
+        ("queued".into(), None, 0)
+    );
     assert_eq!(attempt(home.path(), "interrupted").0, "effect_unknown");
     engine.shutdown_and_drain().await;
 }
@@ -1051,7 +1059,7 @@ for raw in sys.stdin:
             runtime
                 .host
                 .inbox()
-                .append(workspace, &[event.clone()])
+                .append(workspace, std::slice::from_ref(&event))
                 .unwrap();
         }
         runtime.heartbeat_and_check_takeovers().await;

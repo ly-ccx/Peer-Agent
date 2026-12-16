@@ -5317,6 +5317,130 @@ impl SessionSupervisor {
         )
     }
 
+    fn evaluate_result_policy(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        plan: &mut Value,
+        reported: bool,
+        user_confirm: bool,
+        independent_verifier: Option<&str>,
+    ) -> (AcceptanceDecision, String) {
+        let evidence = self.indexed_evidence_refs_for_plan(plan);
+        let profile = self.profiles.read(workspace_id);
+        let policy = if let Some(oid) = plan["delegationOrigin"]["objectiveId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            self.objective_acceptance_policy(workspace_id, oid)
+        } else if profile
+            .as_ref()
+            .is_some_and(|p| p.acceptance_policy_str() == "confirm")
+        {
+            "confirm"
+        } else {
+            "auto"
+        };
+        let read_only = plan["delegationOrigin"]["readOnly"] == true;
+        let changed_files = self.session_changed_files(plan);
+        let anchor_text = self.resolve_plan_anchor_text(plan, None);
+        let pending_manual_ids: Vec<String> = plan["successCriteria"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let cid = c["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+                (c["kind"].as_str() == Some("manual") && !is_manual_criterion_approved(plan, cid))
+                    .then(|| cid.to_owned())
+            })
+            .collect();
+        let manual_pending = !pending_manual_ids.is_empty();
+        let verifier_state = independent_verifier
+            .map(str::to_owned)
+            .or_else(|| {
+                plan["delegationOrigin"]["independentVerifier"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                if read_only {
+                    "not_required".to_owned()
+                } else {
+                    "missing".to_owned()
+                }
+            });
+
+        // Explicit local-user confirmation of a result_ready session also confirms any
+        // pending `manual` DoD criteria once all mechanical/verifier gates have passed.
+        if user_confirm
+            && manual_pending
+            && verifier_state != "failed"
+            && crate::acceptance::evaluate_mechanical_close_gate(plan, &evidence).0
+        {
+            let confirmed_at = now_iso();
+            let mut confirmations = plan["manualConfirmations"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            confirmations.push(json!({
+                "confirmationId": format!("confirm-result:{session_id}:{confirmed_at}"),
+                "kind": "manual_dod",
+                "decision": "approve",
+                "criterionIds": pending_manual_ids,
+                "confirmedBy": "user",
+                "decidedAt": confirmed_at,
+            }));
+            plan["manualConfirmations"] = Value::Array(confirmations);
+        }
+
+        let decision = decide_session_acceptance(
+            &AcceptanceFacts {
+                plan,
+                session_id,
+                evidence_index: &evidence,
+                host_authority: HostAuthorityFacts {
+                    independent_verifier: Some(verifier_state.clone()),
+                    verifier_model: plan["delegationOrigin"]["verifierModel"]
+                        .as_str()
+                        .map(str::to_owned),
+                    same_family_as_worker: plan["delegationOrigin"]["sameFamilyAsWorker"].as_bool(),
+                },
+                policy,
+                reported,
+                read_only,
+                changed_files,
+                manual_criteria_pending: manual_pending,
+                external_side_effects: false,
+                irreversible: false,
+                out_of_scope_write: false,
+                anchor_text: &anchor_text,
+                verification_below_floor: false,
+            },
+            user_confirm,
+        );
+
+        (decision, verifier_state)
+    }
+
+    pub(crate) fn reviewed_acceptance(
+        &self,
+        workspace: &str,
+        session: &str,
+        plan: &Value,
+    ) -> Option<Value> {
+        if derive_session_status(plan) != "result_ready"
+            || !plan["workerResultRevision"].is_string()
+        {
+            return None;
+        }
+        let (decision, _) =
+            self.evaluate_result_policy(workspace, session, &mut plan.clone(), true, false, None);
+        let by = decision.accepted_by?;
+        Some(
+            json!({"acceptedAt":now_iso(),"acceptedBy":by,"verdictRef":decision.verdict_ref,"mode":decision.mode,"resultRevision":plan["workerResultRevision"]}),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn settle_session_inner(
         &self,
@@ -5354,99 +5478,14 @@ impl SessionSupervisor {
         {
             self.bind_browser_review(&mut plan, &worker)?;
         }
-        let evidence = self.indexed_evidence_refs_for_plan(&plan);
-        let profile = self.profiles.read(workspace_id);
-        let policy = if let Some(oid) = plan["delegationOrigin"]["objectiveId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-        {
-            self.objective_acceptance_policy(workspace_id, oid)
-        } else if profile
-            .as_ref()
-            .is_some_and(|p| p.acceptance_policy_str() == "confirm")
-        {
-            "confirm"
-        } else {
-            "auto"
-        };
-        let read_only = plan["delegationOrigin"]["readOnly"] == true;
-        let changed_files = self.session_changed_files(&plan);
-        let anchor_text = self.resolve_plan_anchor_text(&plan, None);
-        let pending_manual_ids: Vec<String> = plan["successCriteria"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| {
-                let cid = c["id"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
-                (c["kind"].as_str() == Some("manual") && !is_manual_criterion_approved(&plan, cid))
-                    .then(|| cid.to_owned())
-            })
-            .collect();
-        let manual_pending = !pending_manual_ids.is_empty();
-        let verifier_state = independent_verifier
-            .map(str::to_owned)
-            .or_else(|| {
-                plan["delegationOrigin"]["independentVerifier"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| {
-                if read_only {
-                    "not_required".to_owned()
-                } else {
-                    "missing".to_owned()
-                }
-            });
-
-        // Explicit local-user confirmation of a result_ready session also confirms any
-        // pending `manual` DoD criteria once all mechanical/verifier gates have passed.
-        if user_confirm
-            && manual_pending
-            && verifier_state != "failed"
-            && crate::acceptance::evaluate_mechanical_close_gate(&plan, &evidence).0
-        {
-            let confirmed_at = now_iso();
-            let mut confirmations = plan["manualConfirmations"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            confirmations.push(json!({
-                "confirmationId": format!("confirm-result:{session_id}:{confirmed_at}"),
-                "kind": "manual_dod",
-                "decision": "approve",
-                "criterionIds": pending_manual_ids,
-                "confirmedBy": "user",
-                "decidedAt": confirmed_at,
-            }));
-            plan["manualConfirmations"] = Value::Array(confirmations);
-        }
-
-        let mut decision = decide_session_acceptance(
-            &AcceptanceFacts {
-                plan: &plan,
-                session_id,
-                evidence_index: &evidence,
-                host_authority: HostAuthorityFacts {
-                    independent_verifier: Some(verifier_state.clone()),
-                    verifier_model: plan["delegationOrigin"]["verifierModel"]
-                        .as_str()
-                        .map(str::to_owned),
-                    same_family_as_worker: plan["delegationOrigin"]["sameFamilyAsWorker"].as_bool(),
-                },
-                policy,
-                reported,
-                read_only,
-                changed_files,
-                manual_criteria_pending: manual_pending,
-                external_side_effects: false,
-                irreversible: false,
-                out_of_scope_write: false,
-                anchor_text: &anchor_text,
-                verification_below_floor: false,
-            },
+        let (mut decision, verifier_state) = self.evaluate_result_policy(
+            workspace_id,
+            session_id,
+            &mut plan,
+            reported,
             user_confirm,
+            independent_verifier,
         );
-
         let already_accepted = plan["resultAcceptance"]["acceptedAt"].as_str().is_some();
         if !already_accepted
             && derive_session_status(&plan) == "result_ready"

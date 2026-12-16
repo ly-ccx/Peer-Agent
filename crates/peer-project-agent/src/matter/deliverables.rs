@@ -50,7 +50,20 @@ impl MatterService {
                     ));
                 }
                 if let Some(commit) = commit {
-                    let source = json!({"repoKey":binding["repoKey"],"commit":commit,"baseSha":run["git"]["baseSha"]});
+                    let frozen = &delivery["review"]["candidateVersion"];
+                    let matched = frozen["result"]["resultRevision"] == version
+                        && version.is_string()
+                        && frozen["result"]["sessionId"] == run["sessionId"]
+                        && frozen["result"]["followUpEpoch"] == run["followUpEpoch"]
+                        && frozen["git"]["commit"] == commit
+                        && frozen["git"]["baseSha"] == binding["baselineCommit"];
+                    let base = if matched {
+                        &frozen["git"]["baseSha"]
+                    } else {
+                        &run["git"]["baseSha"]
+                    };
+                    let source =
+                        json!({"repoKey":binding["repoKey"],"commit":commit,"baseSha":base});
                     let (state, reason) =
                         crate::worktree::matter_git_validity(binding, Some(commit), false);
                     values.push(resource(
@@ -67,14 +80,19 @@ impl MatterService {
                     ) && delivery["sessionId"] == run["sessionId"]
                         && delivery["followUpEpoch"] == run["followUpEpoch"]
                     {
-                        let available = peer_store::ToolArtifactStore::new(&self.home)
-                            .read_window(id, &diff, 0, 1, &|| false)
-                            .is_ok();
+                        let available = matched
+                            && run["workerConversationId"].as_str().is_some_and(|worker| {
+                                peer_store::ToolArtifactStore::new(&self.home)
+                                    .read_window(worker, &diff, 0, 1, &|| false)
+                                    .is_ok()
+                            });
                         values.push(resource("diff", "Frozen candidate diff",
                             json!({"toolArtifact":diff,"baseSha":source["baseSha"],"commit":commit}),
                             &version,&run_ref,if available { "available" } else { "unavailable" },
                             (!available).then_some("DIFF_SOURCE_UNAVAILABLE")));
-                    } else if run["resultClean"] == true {
+                    } else if (matched && frozen["git"]["clean"] == true)
+                        || run["resultClean"] == true
+                    {
                         values.push(resource(
                             "diff",
                             "Commit diff",
@@ -317,7 +335,7 @@ impl MatterService {
                 if let Ok(reference) = serde_json::from_value::<peer_store::ToolArtifactRef>(
                     source["toolArtifact"].clone(),
                 ) {
-                    let id = item["runRef"]["matterId"]
+                    let id = run.ok_or_else(unavailable)?["workerConversationId"]
                         .as_str()
                         .ok_or_else(unavailable)?;
                     let window = peer_store::ToolArtifactStore::new(&self.home)

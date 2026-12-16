@@ -1668,7 +1668,7 @@ fn scoped_tool_rows(
     let Some(workspace) = context["workspaceId"].as_str().filter(|id| is_scope_id(id)) else {
         return Err(StoreError::OutOfScope);
     };
-    let Some(profile) = BotProfileStore::new(home).read(workspace) else {
+    let Some(_profile) = BotProfileStore::new(home).read(workspace) else {
         return Err(StoreError::OutOfScope);
     };
     let provenance = ToolProvenance::new(home);
@@ -1680,15 +1680,9 @@ fn scoped_tool_rows(
         if !is_scope_id(plan_id) || !is_scope_id(session) {
             return Err(StoreError::OutOfScope);
         }
-        let plan = match peer_store::GoalSourceStore::new(home).read_raw_fields(
-            plan_id,
-            16 * 1024 * 1024,
-            None,
-        ) {
-            Ok(source) => source.raw_plan,
-            Err(StoreError::NotFound) => return Err(StoreError::OutOfScope),
-            Err(error) => return Err(error),
-        };
+        let plan = SessionSupervisor::new(home, None)
+            .read_plan(plan_id)
+            .map_err(|_| StoreError::OutOfScope)?;
         let origin = &plan["delegationOrigin"];
         if origin["workspaceId"] != workspace
             || origin["sessionId"] != session
@@ -1698,26 +1692,13 @@ fn scoped_tool_rows(
         }
         provenance.list_for_plan_record(&plan, None)?
     } else {
-        let Some(bot_conversation) = profile.agent_conversation_id else {
+        if !context["matterId"].is_null() && !context["matterId"].as_str().is_some_and(is_scope_id)
+        {
             return Err(StoreError::OutOfScope);
-        };
-        let conversation = if let Some(matter) = context["matterId"].as_str() {
-            if !is_scope_id(matter) {
-                return Err(StoreError::OutOfScope);
-            }
-            let metadata = ConversationStore::new(home).read_metadata(matter)?.metadata;
-            if !metadata.is_some_and(|row| {
-                row["workspaceId"] == workspace
-                    && row["role"] == "matter_thread"
-                    && row["parentConversationId"] == bot_conversation
-            }) {
-                return Err(StoreError::OutOfScope);
-            }
-            matter.to_owned()
-        } else {
-            bot_conversation
-        };
-        provenance.list_for_conversation(&conversation, None)?
+        }
+        peer_project_agent::matter::MatterService::new(home)
+            .foreground_evidence(workspace, context["matterId"].as_str(), refs)
+            .map_err(|_| StoreError::OutOfScope)?
     };
     rows.retain(|row| {
         row["evidenceRef"]

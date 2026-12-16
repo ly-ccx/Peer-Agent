@@ -130,6 +130,7 @@ impl MatterService {
                 activity.payload = json!({"sourceUnavailable":true});
             }
             let projected_kind = match activity.kind.as_str() {
+                "settle" | "settle_without_report" => "run_settled",
                 "created" => "matter_created",
                 "delivered" => "matter_delivered",
                 "reopened" => "matter_reopened",

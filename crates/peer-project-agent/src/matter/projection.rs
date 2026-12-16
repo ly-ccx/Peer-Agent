@@ -89,7 +89,49 @@ pub(super) fn run_plan_snapshot(read: &MatterRead<'_>, scope: &str, run: &Value)
         .then_some(plan)
 }
 
+// Only a live approval for this exact attempt can decorate a running Worker.
+fn project_worker_approval(home: &std::path::Path, scope: &str, run: &mut Value) {
+    if run["state"] != "running" || !run["attemptId"].is_string() {
+        return;
+    }
+    let Ok(rows) = peer_store::ApprovalStore::new(home).list(Some(scope), None) else {
+        return;
+    };
+    let now = crate::now_iso();
+    if let Some(row) = rows.iter().find(|row| {
+        let a = &row["runtimeWorker"];
+        row["state"] == "open"
+            && row["approvalId"].is_string()
+            && a["leaseId"].is_string()
+            && row["deadlineAt"].as_str().is_none_or(|d| d > now.as_str())
+            && a["sessionId"] == run["sessionId"]
+            && a["runId"] == run["planId"]
+            && a["attemptId"] == run["attemptId"]
+            && a["paramHash"].is_string()
+            && a["paramHash"] == row["argsDigest"]
+    }) {
+        run["hostStatus"] = json!("awaiting_approval");
+        run["approvalId"] = row["approvalId"].clone();
+        if let Some(events) = run["workerEvents"].as_array_mut() {
+            events.push(json!({"kind":"approval","approvalId":row["approvalId"]}));
+        }
+    }
+}
+
 fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) {
+    if let Some(checkpoint) = run_plan_snapshot(read, scope, run)
+        && let Some(identity) = crate::session_projection::frozen_runtime_identity(&checkpoint)
+    {
+        run["attemptId"] = identity["attemptId"].clone();
+        run["runtimeIdentity"] = identity.clone();
+    }
+    if run["hostStatus"] == "result_ready"
+        && run["resultRevision"].is_string()
+        && run["acceptance"]["resultRevision"] == run["resultRevision"]
+        && run["acceptance"]["acceptedAt"].is_string()
+    {
+        run["hostStatus"] = json!("accepted");
+    }
     if run["git"]["clean"] == true
         && run["git"]["filesChanged"] == 0
         && run["git"]["baseSha"]
@@ -539,6 +581,7 @@ impl MatterService {
             for run in &mut runs {
                 execution::retain_human_timeline_evidence(run);
                 project_run_host_status(read, scope, run);
+                project_worker_approval(&self.home, scope, run);
             }
             if offset == 0
                 && let Some(run) = runs.first_mut()
@@ -948,13 +991,15 @@ impl MatterService {
             for run in &mut runs {
                 execution::retain_human_timeline_evidence(run);
                 project_run_host_status(read, scope, run);
+                project_worker_approval(&self.home,scope,run);
                 let checkpoint=run_plan_snapshot(read,scope,run);
+                let worker=checkpoint.as_ref().and_then(|p|p["delegationOrigin"]["workerConversationId"].as_str());
+                let verifier=checkpoint.as_ref().filter(|p|p["verificationReport"]["passed"]==true && p["delegationOrigin"]["independentVerifier"]=="passed").and_then(|p|p["delegationOrigin"]["verifierConversationId"].as_str());
                 let indexed=checkpoint.as_ref().and_then(|p|provenance.list_for_plan_record(p,None).ok()).unwrap_or_default();
                 let accepted=checkpoint.as_ref().map(review::result_evidence).unwrap_or_default();
                 run["evidenceCatalog"] = json!(indexed.iter()
                     .filter(|row| (row["planId"].is_string() && row["planId"] == run["planId"]
-                            || row["planId"].is_null() && run["workerConversationId"].is_string()
-                                && row["conversationId"] == run["workerConversationId"])
+                            || row["planId"].is_null() && row["conversationId"].as_str().is_some_and(|c| Some(c)==worker || Some(c)==verifier))
                         && row["evidenceRef"].as_str().is_some_and(|reference| accepted.iter().any(|kept| kept == reference)))
                     .map(|row| json!({"evidenceRef":row["evidenceRef"],"toolName":row["toolName"]}))
                     .collect::<Vec<_>>());

@@ -297,37 +297,37 @@ fn collect(ctx: &Arc<ServerContext>, now: u64) -> Result<BTreeMap<String, D3Enti
             .runner()
             .activity_for(workspace)
             .filter(|active| active.finished_at.is_none());
-        if let Some(id) = conversation.as_deref() {
-            if let Ok(thread) = host.direct_thread_projection(workspace, Some(id)) {
-                insert(D3Entity::Conversation(ConversationProjection {
-                    workspace_id: workspace.into(),
-                    conversation_id: id.into(),
-                    title: text(&profile["displayName"]).to_owned(),
-                    runtime_state: text(&thread["runtimeState"]).to_owned(),
-                    locked_runtime: serde_json::from_value(thread["lockedRuntime"].clone()).ok(),
-                    handoff_destination_id: owned_text(&thread["handoffDestinationId"]),
-                    active_turn_id: activity
-                        .as_ref()
-                        .filter(|active| active.conversation_id == id)
-                        .map(|active| active.turn_id.clone()),
-                    active_run_id: activity
-                        .as_ref()
-                        .filter(|active| active.conversation_id == id)
-                        .map(|active| {
-                            active
-                                .work_id
-                                .clone()
-                                .unwrap_or_else(|| active.turn_id.clone())
-                        }),
-                }));
-                let page = host
-                    .directory()
-                    .read_interactions(workspace, 500, None)
-                    .map_err(|_| Error::Offline)?;
-                for row in page.messages.iter().filter(|r| r["conversationId"] == id) {
-                    if let Some(message) = public_message(row, id, workspace) {
-                        insert(D3Entity::Message(message));
-                    }
+        if let Some(id) = conversation.as_deref()
+            && let Ok(thread) = host.direct_thread_projection(workspace, Some(id))
+        {
+            insert(D3Entity::Conversation(ConversationProjection {
+                workspace_id: workspace.into(),
+                conversation_id: id.into(),
+                title: text(&profile["displayName"]).to_owned(),
+                runtime_state: text(&thread["runtimeState"]).to_owned(),
+                locked_runtime: serde_json::from_value(thread["lockedRuntime"].clone()).ok(),
+                handoff_destination_id: owned_text(&thread["handoffDestinationId"]),
+                active_turn_id: activity
+                    .as_ref()
+                    .filter(|active| active.conversation_id == id)
+                    .map(|active| active.turn_id.clone()),
+                active_run_id: activity
+                    .as_ref()
+                    .filter(|active| active.conversation_id == id)
+                    .map(|active| {
+                        active
+                            .work_id
+                            .clone()
+                            .unwrap_or_else(|| active.turn_id.clone())
+                    }),
+            }));
+            let page = host
+                .directory()
+                .read_interactions(workspace, 500, None)
+                .map_err(|_| Error::Offline)?;
+            for row in page.messages.iter().filter(|r| r["conversationId"] == id) {
+                if let Some(message) = public_message(row, id, workspace) {
+                    insert(D3Entity::Message(message));
                 }
             }
         }

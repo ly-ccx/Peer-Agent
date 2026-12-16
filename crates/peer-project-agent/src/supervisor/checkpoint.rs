@@ -182,6 +182,12 @@ pub(crate) fn project(row: Value) -> Value {
         "successCriteria":resume["successCriteria"],"evidenceRefs":progress["evidenceRefs"],"version":row["version"],
         "tasks":[{"taskId":"task-1","title":row["title"],"status":progress["taskStatus"],"evidenceRefs":progress["evidenceRefs"]}],
         "preparationAttempt":row["attempt"],"checkpointVersion":row["version"],"checkpointRun":row["runId"]});
+    if run["state"] == "settled"
+        && run["executionOutcome"] == "completed"
+        && run["resultId"].is_string()
+    {
+        plan["tasks"][0]["status"] = json!("completed");
+    }
     plan["workerResultRevision"] = run["resultRevision"].clone();
     plan["workerResultAt"] = run["resultAt"].clone();
     if run["state"] == "settled"

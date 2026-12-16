@@ -53,6 +53,11 @@ impl MatterKernelV10 {
                 )?;
                 return Err(Error::EvidenceConflict);
             }
+            // Freeze the exact indexed references covered by the result digest
+            // before closing this run. A failed lease or slot CAS rolls both back.
+            db.execute("UPDATE worker_checkpoints SET progress_json=json_set(progress_json,'$.evidenceRefs',json(?)),version=version+1,updated_at=?
+                WHERE run_id=? AND EXISTS(SELECT 1 FROM worker_plan_heads h WHERE h.run_id=worker_checkpoints.run_id AND h.plan_id=worker_checkpoints.plan_id)",
+                params![json!(evidence.evidence_refs).to_string(),f.now,r.run])?;
             r.settle(db,op,&digest,evidence.outcome,evidence.lease_token,"pending")
         });
         match result {
