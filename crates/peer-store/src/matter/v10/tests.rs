@@ -1384,3 +1384,135 @@ fn exhausted_finalization_retains_errors_and_fences_stale_manual_retries() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn termination_proof_distinguishes_unstarted_and_executed_runs() -> Result<()> {
+    use TerminationKind::*;
+    for kind in [
+        ApprovalDenied,
+        QueueCancelled,
+        LaunchFailed,
+        WorkerCancelled { lease_token: 1 },
+        WorkerFailed { lease_token: 1 },
+    ] {
+        let (_dir, mut k, l) = fixture()?;
+        let executed = matches!(kind, WorkerCancelled { .. } | WorkerFailed { .. });
+        let digest = hash(b"host decision");
+        let proof = HostTermination {
+            session: "s",
+            attempt: 1,
+            kind,
+            receipt_digest: &digest,
+        };
+        if !executed {
+            assert!(k.record_termination(op("proof"), R, proof).is_err());
+            k.db.execute_batch("DELETE FROM matter_run_leases; UPDATE matter_runs SET state='reserved',started_at=NULL")?;
+        }
+        assert!(
+            k.terminate_without_report(op("finish"), R, "proof", proof)
+                .is_err()
+        );
+        assert!(
+            k.record_termination(
+                op("proof"),
+                R,
+                HostTermination {
+                    attempt: 2,
+                    ..proof
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            k.record_termination(
+                op("proof"),
+                R,
+                HostTermination {
+                    session: "foreign",
+                    ..proof
+                }
+            )
+            .is_err()
+        );
+        k.record_termination(op("proof"), R, proof)?;
+        assert!(
+            k.terminate_without_report(op("finish"), R, "foreign", proof)
+                .is_err()
+        );
+        let key = k.terminate_without_report(op("finish"), R, "proof", proof)?;
+        assert_eq!(
+            k.terminate_without_report(op("finish"), R, "proof", proof)?,
+            key
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM matter_activities WHERE operation_id='finish'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(&k.db, "SELECT count(*) FROM matter_results"),
+            i64::from(executed)
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM matter_results WHERE verification_status='skipped' AND execution_outcome IN ('failed','cancelled')"
+            ),
+            i64::from(executed)
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM worker_mailbox WHERE kind='settled'"
+            ),
+            i64::from(executed)
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM matter_run_leases WHERE state='released'"
+            ),
+            i64::from(executed)
+        );
+        assert_eq!(k.commit_next_timeline_item(F, &l)?.is_some(), !executed);
+        assert!(k.commit_next_timeline_item(F, &l)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn termination_proof_cannot_release_a_changed_lease() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    let digest = hash(b"host decision");
+    let proof = HostTermination {
+        session: "s",
+        attempt: 1,
+        kind: TerminationKind::WorkerFailed { lease_token: 1 },
+        receipt_digest: &digest,
+    };
+    k.record_termination(op("proof"), R, proof)?;
+    k.db.execute_batch("UPDATE matter_run_leases SET fencing_token=2")?;
+    assert!(
+        k.terminate_without_report(op("finish"), R, "proof", proof)
+            .is_err()
+    );
+    k.retain_unknown_execution(op("unconfirmed"), R)?;
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_runs WHERE state='effect_unknown'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_run_leases WHERE state='active'"
+        ),
+        1
+    );
+    assert_eq!(count(&k.db, "SELECT count(*) FROM matter_results"), 0);
+    Ok(())
+}

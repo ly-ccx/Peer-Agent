@@ -41,12 +41,13 @@ impl SessionSupervisor {
     pub(super) async fn run_external_worker(
         &self,
         plan: &Value,
-        workspace: &str,
-        session: &str,
+        binding_ids: (&str, &str),
+        held_lease: &mut Option<WorkerRunLease>,
         permission: &mut impl PermissionInput,
         cancel: &CancellationToken,
         owns: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<EpisodeOutcome, ProjectError> {
+        let (workspace, session) = binding_ids;
         let origin = &plan["delegationOrigin"];
         let plan_id = plan["planId"]
             .as_str()
@@ -112,11 +113,23 @@ impl SessionSupervisor {
                         _ => WorkerCheckoutFailure::LeaseChanged.into(),
                     })?
                     .ok_or(WorkerCheckoutFailure::LeaseChanged)?;
+                    let run = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+                        .and_then(|k| {
+                            k.resolve_active_run_authority(
+                                workspace,
+                                session,
+                                epoch as i64,
+                                origin["attemptNo"].as_i64().unwrap_or(1),
+                            )
+                        })
+                        .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?
+                        .filter(|r| r.run.matter_id == matter)
+                        .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
                     Ok::<_, ProjectError>(WorkerRunLease::new(
                         &self.data_home,
                         workspace,
                         matter,
-                        session,
+                        &run.run.run_id,
                         token,
                         &local_cancel,
                     ))
@@ -125,6 +138,7 @@ impl SessionSupervisor {
         };
         let lost_lease = lease.as_ref().map(|lease| lease.lost.clone());
         let lease_token = lease.as_ref().map(|lease| lease.token);
+        let lease_run = lease.as_ref().map(|l| l.run.clone());
         let lease_lost = || {
             lost_lease
                 .as_ref()
@@ -193,7 +207,7 @@ impl SessionSupervisor {
                     &self.data_home,
                     workspace,
                     matter,
-                    session,
+                    lease_run.as_deref().ok_or("runtime_authority_changed")?,
                     token,
                 )
                 .is_err()
@@ -667,6 +681,7 @@ impl SessionSupervisor {
                     Some("The worker's delivery could not be published by the host.".into());
             }
         }
+        *held_lease = lease;
         Ok(result)
     }
 
@@ -714,7 +729,7 @@ fn cancelled_start(lease_lost: bool) -> ProjectError {
     }
 }
 
-struct WorkerRunLease {
+pub(super) struct WorkerRunLease {
     home: std::path::PathBuf,
     scope: String,
     run: String,
@@ -725,7 +740,10 @@ struct WorkerRunLease {
 }
 
 impl WorkerRunLease {
-    fn new(
+    pub(super) fn token(&self) -> Option<i64> {
+        (!self.lost.is_cancelled()).then_some(self.token)
+    }
+    pub(super) fn new(
         home: &Path,
         scope: &str,
         matter: &str,

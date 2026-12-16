@@ -53,22 +53,7 @@ impl MatterKernelV10 {
                 )?;
                 return Err(Error::EvidenceConflict);
             }
-            let state = r.check(db, f.workspace)?;
-            if !matches!(state.as_str(), "running" | "waiting" | "stopping") {
-                return Err(Error::Conflict);
-            }
-            one(db.execute(
-                "UPDATE matter_run_leases SET state='released',updated_at=? WHERE run_id=? AND matter_id=? AND
-                  follow_up_epoch=? AND fencing_token=? AND state='active' AND heartbeat_at_ms+ttl_ms>?",
-                params![f.now, r.run, r.matter, r.epoch, evidence.lease_token, f.now],
-            )?)?;
-            one(db.execute("UPDATE matter_runs SET state='settled',ended_at=?,version=version+1 WHERE run_id=? AND version=?
-              AND state=?", params![f.now, r.run, r.version, state])?)?;
-            let result = id();
-            db.execute("INSERT INTO matter_results(result_id,workspace_id,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,evidence_digest,ended_at,execution_outcome,verification_status,verification_json,finalization_status,timeline_delivery_status)
- SELECT ?,scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,?,ended_at,?,'pending','{}','pending','none' FROM matter_runs WHERE run_id=?", params![result, digest, evidence.outcome, r.run])?;
-            r.mail(db, op, "settled", None, &json!({"result":result}))?;
-            Ok(result)
+            r.settle(db,op,&digest,evidence.outcome,evidence.lease_token,"pending")
         });
         match result {
             Err(Error::Replay(original)) => Ok(original),
@@ -271,5 +256,36 @@ impl MatterKernelV10 {
                 &json!({"anchor":anchor,"summary":summary}),
             )
         })
+    }
+}
+
+impl Run<'_> {
+    pub(super) fn settle(
+        self,
+        db: &Connection,
+        op: Operation,
+        digest: &str,
+        outcome: &str,
+        lease_token: i64,
+        verification: &str,
+    ) -> Result<String> {
+        let f = op.fence;
+        let r = self;
+        let state = r.check(db, f.workspace)?;
+        if !matches!(state.as_str(), "running" | "waiting" | "stopping") {
+            return Err(Error::Conflict);
+        }
+        one(db.execute(
+                "UPDATE matter_run_leases SET state='released',updated_at=? WHERE run_id=? AND matter_id=? AND
+                  follow_up_epoch=? AND fencing_token=? AND state='active' AND heartbeat_at_ms+ttl_ms>?",
+                params![f.now, r.run, r.matter, r.epoch, lease_token, f.now],
+            )?)?;
+        one(db.execute("UPDATE matter_runs SET state='settled',ended_at=?,version=version+1 WHERE run_id=? AND version=?
+              AND state=?", params![f.now, r.run, r.version, state])?)?;
+        let result = id();
+        db.execute("INSERT INTO matter_results(result_id,workspace_id,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,evidence_digest,ended_at,execution_outcome,verification_status,verification_json,finalization_status,timeline_delivery_status)
+ SELECT ?,scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,?,ended_at,?,?,'{}','pending','none' FROM matter_runs WHERE run_id=?", params![result, digest, outcome, verification, r.run])?;
+        r.mail(db, op, "settled", None, &json!({"result":result}))?;
+        Ok(result)
     }
 }

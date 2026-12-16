@@ -302,19 +302,16 @@ impl MatterStore {
         }
         self.write(scope, |tx| {
             require_matter(&tx.read, matter_id)?;
-            let existing = load_lease(tx.read.db, run_id)?;
+            let session=run_id;
+            let bound=worker_epoch.map(|epoch|tx.run(matter_id,session,epoch)).transpose()?;
+            let run_id=bound.as_ref().and_then(|r|r["runId"].as_str()).unwrap_or(session);
+            let existing=load_lease(tx.read.db,run_id)?;
             if let Some(epoch) = worker_epoch {
-                let run = tx.run(matter_id, run_id, epoch)?;
-                let current: u64 = tx.read.db.query_row(
-                    "SELECT MAX(epoch) FROM matter_runs
-                     WHERE matter_id=?1 AND scope=?2 AND session_id=?3",
-                    params![matter_id, scope, run_id],
-                    |row| row.get(0),
-                )?;
-                if epoch != current || !matches!(run["state"].as_str(), Some("queued" | "running"))
-                {
-                    return Err(MatterStoreError::Invalid);
-                }
+                let updated=tx.read.db.execute("UPDATE matter_runs SET state='running',version=version+(state='reserved'),started_at=coalesce(started_at,?1)
+                    WHERE scope=?2 AND matter_id=?3 AND session_id=?4 AND epoch=?5 AND run_id=?6 AND state IN ('reserved','running')
+                    AND EXISTS(SELECT 1 FROM matters m WHERE m.matter_id=?3 AND m.active_run_id=?6 AND m.brief_revision=matter_runs.brief_revision)",
+                    params![now_ms,scope,matter_id,session,epoch,run_id])?;
+                if updated!=1 {return Err(MatterStoreError::Invalid)}
                 if let Some(lease) = &existing {
                     if lease.matter_id != matter_id {
                         return Err(MatterStoreError::Invalid);
@@ -405,7 +402,8 @@ impl MatterStore {
                 return Err(MatterStoreError::Invalid);
             }
             tx.read.db.execute(
-                "UPDATE matter_run_leases SET state='released', updated_at=?1 WHERE run_id=?2",
+                "UPDATE matter_run_leases SET state='released', updated_at=?1 WHERE run_id=?2 AND state='active'
+                 AND NOT EXISTS(SELECT 1 FROM matter_runs WHERE run_id=?2 AND state='effect_unknown')",
                 params![now_ms.to_string(), run_id],
             )?;
             Ok(())
@@ -802,13 +800,19 @@ impl MatterRead<'_> {
         now_ms: i64,
     ) -> MatterStoreResult<bool> {
         require_matter(self, matter)?;
-        Ok(load_lease(self.db, run)?.is_some_and(|lease| {
-            lease.matter_id == matter
-                && lease.follow_up_epoch == epoch
-                && lease.fencing_token == token
-                && lease.state == "active"
-                && lease.heartbeat_at_ms.saturating_add(lease.ttl_ms) > now_ms
-        }))
+        let bound:Option<String>=self.db.query_row(
+            "SELECT r.run_id FROM matter_runs r JOIN matters m USING(matter_id)
+              WHERE r.scope=? AND r.matter_id=? AND r.session_id=? AND r.epoch=? AND m.active_run_id=r.run_id",
+            params![self.scope,matter,run,epoch],|r|r.get(0)).optional()?;
+        Ok(
+            load_lease(self.db, bound.as_deref().unwrap_or(run))?.is_some_and(|lease| {
+                lease.matter_id == matter
+                    && lease.follow_up_epoch == epoch
+                    && lease.fencing_token == token
+                    && lease.state == "active"
+                    && lease.heartbeat_at_ms.saturating_add(lease.ttl_ms) > now_ms
+            }),
+        )
     }
 
     pub fn worker_submission(

@@ -1,0 +1,290 @@
+//! Bound worker exits enter the local receipt ledger directly. The compatibility
+//! session file remains readable but is never scanned to infer a result.
+use super::*;
+use peer_protocol::verification::{DeterministicGate, SemanticVerification, VerificationV2};
+use peer_store::matter::{MatterStore, v10 as db};
+
+fn unconfirmed() -> ProjectError {
+    ProjectError::code("OUTCOME_UNKNOWN")
+}
+fn required(value: &Value) -> Result<&str, ProjectError> {
+    value
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(unconfirmed)
+}
+
+impl SessionSupervisor {
+    pub(super) fn start_bound_worker_lease(
+        &self,
+        plan: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<Option<external_worker::WorkerRunLease>, ProjectError> {
+        let origin = &plan["delegationOrigin"];
+        let Some(matter) = origin["matterId"].as_str() else {
+            return Ok(None);
+        };
+        let workspace = required(&origin["workspaceId"])?;
+        let session = required(&origin["sessionId"])?;
+        let lease = MatterStore::new(&self.data_home)
+            .acquire_worker_run_lease(
+                workspace,
+                matter,
+                session,
+                origin["followUpEpoch"].as_u64().unwrap_or(0),
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .map_err(|_| unconfirmed())?;
+        Ok(Some(external_worker::WorkerRunLease::new(
+            &self.data_home,
+            workspace,
+            matter,
+            &lease.run_id,
+            lease.fencing_token,
+            cancel,
+        )))
+    }
+
+    pub(super) fn persist_matter_terminal(
+        &self,
+        plan: &mut Value,
+        token: Option<i64>,
+    ) -> Result<(), ProjectError> {
+        use db::TerminationKind::*;
+        let origin = &plan["delegationOrigin"];
+        let workspace = required(&origin["workspaceId"])?;
+        let session = required(&origin["sessionId"])?;
+        let epoch = origin["followUpEpoch"].as_i64().unwrap_or(0);
+        let attempt = origin["attemptNo"].as_i64().unwrap_or(1);
+        let matter = required(&origin["matterId"])?;
+        let bot = self
+            .profiles
+            .read_strict(workspace)?
+            .filter(|p| p.is_active() && p.workspace_id == workspace)
+            .and_then(|p| p.registration_id)
+            .ok_or_else(unconfirmed)?;
+        let mut k = db::MatterKernelV10::open_live(&self.data_home).map_err(|_| unconfirmed())?;
+        let authority = k
+            .resolve_run_authority(workspace, session, epoch, attempt)
+            .map_err(|_| unconfirmed())?
+            .ok_or_else(unconfirmed)?;
+        let row = &authority.run;
+        if row.matter_id != matter
+            || authority.matter.owner_bot_id != bot
+            || row.brief_revision != origin["matterBriefRevision"]
+            || authority.matter.active_run_id.as_deref() != Some(&row.run_id)
+            || row.brief_revision != authority.matter.brief_revision
+        {
+            return Err(ProjectError::code("session_state_changed"));
+        }
+        let host = peer_store::HostLeaseStore::new(&self.data_home)
+            .inspect(workspace)
+            .map_err(|_| unconfirmed())?
+            .filter(|l| l.pid == std::process::id())
+            .ok_or_else(unconfirmed)?;
+        let writer = k
+            .workspace_writer_state(workspace)
+            .map_err(|_| unconfirmed())?
+            .ok_or_else(unconfirmed)?;
+        let fence = db::Fence {
+            workspace,
+            owner: &host.host_id,
+            generation: writer.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        let run = db::Run {
+            matter,
+            run: &row.run_id,
+            epoch,
+            version: row.version,
+        };
+        let outcome = required(&plan["status"])?;
+        let key = format!("worker-exit:{}:{epoch}:{attempt}", row.run_id);
+        let op = db::Operation { fence, key: &key };
+        let uncertain = origin["runtimeOutcome"] == "unknown";
+        let cancellation = &origin["cancellation"];
+        let kind = match (row.state.as_str(), outcome, token) {
+            ("reserved", "cancelled", None)
+                if cancellation["phase"] == "completed"
+                    && cancellation["operationId"].is_string() =>
+            {
+                Some(if cancellation["reason"] == "plan_approval_denied" {
+                    ApprovalDenied
+                } else {
+                    QueueCancelled
+                })
+            }
+            ("reserved", "failed", None)
+                if plan["failure"]["failureV1"].is_object()
+                    || plan["failure"]["runtimeAdmission"].is_object() =>
+            {
+                Some(LaunchFailed)
+            }
+            ("running" | "waiting" | "stopping", "failed", Some(lease_token))
+                if plan["failure"]["code"].is_string() =>
+            {
+                Some(WorkerFailed { lease_token })
+            }
+            ("running" | "waiting" | "stopping", "cancelled", Some(lease_token)) => {
+                Some(WorkerCancelled { lease_token })
+            }
+            _ => None,
+        };
+        let report = if !uncertain
+            && token.is_some()
+            && origin["reportVersion"].is_i64()
+            && origin["reportRegisterError"].is_null()
+        {
+            MatterStore::new(&self.data_home)
+                .latest_matter_artifacts(workspace, matter)
+                .map_err(|_| unconfirmed())?
+                .into_iter()
+                .find(|a| {
+                    a.kind == "report"
+                        && a.run_id == session
+                        && a.version == origin["reportVersion"]
+                        && a.relative_path == origin["reportPath"]
+                        && a.bytes > 0
+                })
+        } else {
+            None
+        };
+        if let (Some(report), Some(lease_token)) = (report, token) {
+            let mut refs = self.indexed_evidence_refs_for_plan(plan);
+            refs.insert(format!("artifact:sha256:{}", report.sha256));
+            let result = k
+                .settle_run(
+                    op,
+                    run,
+                    db::Evidence {
+                        report_digest: &report.sha256,
+                        commit: plan["matterResultGit"]["commit"].as_str(),
+                        evidence_refs: refs.into_iter().collect(),
+                        outcome,
+                        lease_token,
+                    },
+                )
+                .map_err(|_| unconfirmed())?;
+            let review = &plan["verificationV2"];
+            let status = if outcome != "completed"
+                || crate::acceptance::independent_verifier_not_required(plan) && review.is_null()
+            {
+                "skipped"
+            } else if let Ok(check) = serde_json::from_value::<VerificationV2>(review.clone()) {
+                if check.deterministic_gate != DeterministicGate::Passed {
+                    "blocked"
+                } else {
+                    match check.semantic_verification {
+                        Some(SemanticVerification::Passed) => "passed",
+                        Some(SemanticVerification::Rejected { .. }) => "rejected",
+                        Some(SemanticVerification::Skipped { .. }) => "skipped",
+                        _ => "infra_unavailable",
+                    }
+                }
+            } else {
+                "infra_unavailable"
+            };
+            k.record_verification(
+                db::Operation {
+                    fence,
+                    key: &format!("review:{result}"),
+                },
+                db::Run {
+                    version: run.version + 1,
+                    ..run
+                },
+                &result,
+                1,
+                status,
+                review,
+            )
+            .map_err(|_| unconfirmed())?;
+        } else if let Some(kind) = kind.filter(|_| {
+            !uncertain && origin["reportPath"].is_null() && origin["reportRegisterError"].is_null()
+        }) {
+            let digest = sha256_json(&json!([
+                workspace,
+                matter,
+                session,
+                epoch,
+                attempt,
+                origin["executionGeneration"],
+                outcome,
+                cancellation,
+                plan["failure"]["code"],
+                plan["failure"]["failureV1"],
+                token
+            ]));
+            let proof = db::HostTermination {
+                session,
+                attempt,
+                kind,
+                receipt_digest: &digest,
+            };
+            let receipt = format!("proof:{key}");
+            k.record_termination(
+                db::Operation {
+                    fence,
+                    key: &receipt,
+                },
+                run,
+                proof,
+            )
+            .map_err(|_| unconfirmed())?;
+            k.terminate_without_report(op, run, &receipt, proof)
+                .map_err(|_| unconfirmed())?;
+        } else {
+            k.retain_unknown_execution(
+                db::Operation {
+                    fence,
+                    key: &format!("unknown:{key}"),
+                },
+                run,
+            )
+            .map_err(|_| unconfirmed())?;
+            plan["delegationOrigin"]["runtimeOutcome"] = json!("unknown");
+        }
+        self.write_plan(plan)
+    }
+}
+
+#[test]
+fn host_failure_without_report_records_real_exit_or_retains_fence() {
+    for confirmed in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(project.path(), Some("Bot")).unwrap();
+        let w = &entry.workspace_id;
+        host.ensure_lease(w).unwrap();
+        let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let l = k
+            .register_bot(w, &profile.registration_id.unwrap())
+            .unwrap();
+        let generation = k.workspace_writer_state(w).unwrap().unwrap().generation;
+        let fence = db::Fence {
+            workspace: w,
+            owner: host.host_id(),
+            generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        k.initialize_run(db::Operation{fence,key:"create"},&l,db::Run{matter:"m",run:"r",version:1,epoch:0},"s",&json!({"deliveryContract":"research_report","executionMode":"read_only","isolation":"none"}),60000).unwrap();
+        let mut plan = json!({"planId":"task","status":"failed","failure":{"code":"WORKER_FAILED"},"delegationOrigin":{"workspaceId":w,"sessionId":"s","matterId":"m","matterBriefRevision":1,"followUpEpoch":0,"executionGeneration":"gen"}});
+        host.supervisor()
+            .persist_matter_terminal(&mut plan, confirmed.then_some(1))
+            .unwrap();
+        let context = k
+            .read_task_turn_context(w, "m", "r", 0, confirmed.then_some(1), 1)
+            .unwrap();
+        if confirmed {
+            let result = context.result.unwrap();
+            assert_eq!(result.execution_outcome, "failed");
+            assert_eq!(result.verification_status, "skipped");
+            assert_eq!(context.target.unwrap().kind, "settled");
+        } else {
+            assert_eq!(context.authority.run.state, "effect_unknown");
+            assert!(context.result.is_none());
+        }
+        assert!(plan["delegationOrigin"]["terminalEvent"].is_null());
+    }
+}

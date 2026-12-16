@@ -16,6 +16,8 @@ mod maintenance;
 mod memory;
 pub use memory::MemoryDelivery;
 mod results;
+mod termination;
+pub use termination::{HostTermination, TerminationKind};
 #[cfg(test)]
 mod tests;
 mod upgrade;
@@ -323,10 +325,11 @@ impl MatterKernelV10 {
                   SELECT ?,matter_id,activity_seq,?,'host','',?,?,?,? FROM matters WHERE matter_id=?",
                 params![
                     id(),
-                    if method == "settle" {
-                        "run_settled"
-                    } else {
-                        "comment"
+                    match method {
+                        "settle" | "settle_without_report" => "run_settled",
+                        "reservation_cancelled" => "cancelled",
+                        "reservation_failed" | "execution_unknown" => "status_changed",
+                        _ => "comment",
                     },
                     json!({"ref":receipt}).to_string(),
                     op.key,

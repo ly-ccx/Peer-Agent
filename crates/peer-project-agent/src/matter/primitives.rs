@@ -3188,9 +3188,12 @@ pub(crate) fn admit_external_run(
         }
         meta["epoch"] = json!(epoch);
         if let Err(error) = write_binding(&mut meta, Some(lease.fencing_token)) {
-            let _ = service
-                .store
-                .release_run_lease(scope, run_id, lease.fencing_token, now_ms());
+            let _ = service.store.release_run_lease(
+                scope,
+                &lease.run_id,
+                lease.fencing_token,
+                now_ms(),
+            );
             return Err(error);
         }
         return Ok(Some(lease.fencing_token));

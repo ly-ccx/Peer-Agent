@@ -65,6 +65,7 @@ mod external_verifier;
 mod external_worker;
 pub(crate) mod gate;
 mod runtime_identity;
+mod terminal;
 mod verification;
 mod worker_fence;
 mod worktree_lifecycle;
@@ -2493,6 +2494,9 @@ impl SessionSupervisor {
         plan: &mut Value,
         initiated_by: &str,
     ) -> Result<(), ProjectError> {
+        if plan["delegationOrigin"]["matterId"].is_string() {
+            return self.persist_matter_terminal(plan, None);
+        }
         let origin = &plan["delegationOrigin"];
         let workspace = origin["workspaceId"]
             .as_str()
@@ -3738,13 +3742,14 @@ impl SessionSupervisor {
             return Err(error.into());
         }
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
+        let mut worker_lease = None;
         let (mut outcome, worker_conv_id) = if external_worker::external(&plan)
             && !is_legacy_coordinated
         {
             let outcome = Box::pin(self.run_external_worker(
                 &plan,
-                workspace_id,
-                session_id,
+                (workspace_id, session_id),
+                &mut worker_lease,
                 permission,
                 cancel,
                 &owns_lease,
@@ -4346,6 +4351,7 @@ impl SessionSupervisor {
                     }
                 }
             }
+            worker_lease = self.start_bound_worker_lease(&plan, cancel)?;
             let conv_res = Box::pin(
                 runtime.execute_leased_worker(
                     &ConversationOptions {
@@ -4877,7 +4883,14 @@ impl SessionSupervisor {
                 }
             }
             let _transition = transition;
-            self.persist_terminal_transition(&mut updated, "worker")?;
+            if updated["delegationOrigin"]["matterId"].is_string() {
+                let token = worker_lease
+                    .as_ref()
+                    .and_then(external_worker::WorkerRunLease::token);
+                self.persist_matter_terminal(&mut updated, token)?;
+            } else {
+                self.persist_terminal_transition(&mut updated, "worker")?;
+            }
         }
         Ok(outcome)
     }

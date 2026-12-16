@@ -223,18 +223,22 @@ impl MatterWrite<'_> {
                     return Err(E::OperationConflict);
                 }
                 self.db.execute(
-                    "UPDATE matter_runs SET state=?,version=version+1 WHERE run_id=? AND state=?",
-                    params![state, key, old],
+                    "UPDATE matter_runs SET state=?1,started_at=CASE WHEN ?1='running' THEN coalesce(started_at,?4) ELSE started_at END,version=version+1 WHERE run_id=?2 AND state=?3",
+                    params![state, key, old,self.fence.ok_or(E::Unavailable)?.now],
                 )?;
             }
             key
         } else {
-            let key = run["runId"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(super::id);
-            let started = run["startedAt"]
-                .as_str()
+            let key = run["runId"].as_str().map(str::to_owned).unwrap_or_else(|| {
+                if epoch == 0 && attempt == 1 {
+                    session.to_owned()
+                } else {
+                    super::id()
+                }
+            });
+            let started = (state != "reserved")
+                .then(|| &run["startedAt"])
+                .and_then(Value::as_str)
                 .map(|_| ms(run, "startedAt"))
                 .transpose()?;
             self.db.execute(
