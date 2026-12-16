@@ -1,6 +1,6 @@
 use super::*;
-use peer_project_agent::{RunTurnOptions, SubmitInputRequest, WorkSessionSummary, now_iso};
-use std::path::Path;
+use peer_project_agent::{SubmitInputRequest, WorkSessionSummary, now_iso};
+
 use tempfile::TempDir;
 
 struct QuoteFixture {
@@ -15,17 +15,19 @@ impl QuoteFixture {
     fn new() -> Self {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
+        seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, profile) = host
             .bind_workspace(workspace.path(), Some("peer-dev"))
             .unwrap();
         host.ensure_lease(&entry.workspace_id).unwrap();
+        let parent = host.logical_main(&profile).unwrap();
         Self {
             home,
             workspace,
             host,
             workspace_id: entry.workspace_id,
-            parent: profile.agent_conversation_id.unwrap(),
+            parent,
         }
     }
 
@@ -91,7 +93,7 @@ impl QuoteFixture {
         );
     }
 
-    async fn run(&self, inputs: &[(&str, &[&str])], script: Vec<ScriptHandler>) {
+    async fn run(&self, inputs: &[(&str, &[&str])], mut script: Vec<ScriptHandler>) {
         for (id, refs) in inputs {
             self.host
                 .submit_user_input_full(&SubmitInputRequest {
@@ -111,57 +113,38 @@ impl QuoteFixture {
                 })
                 .unwrap();
         }
-        let pending = self
-            .host
-            .inputs()
-            .consume(
-                &self.workspace_id,
-                &self.parent,
-                self.host.conversations(),
-                true,
-            )
-            .unwrap()
-            .pending_execution;
-        assert_eq!(pending.len(), inputs.len());
         let request_count = script.len();
+        script.push(Box::new(|_| sse_text("NO_REPLY")));
         let server = start_mock_server(script);
-        let outcome = self
+        let result = self
             .host
-            .runner()
-            .run_turn(
-                &RunTurnOptions {
-                    workspace_id: &self.workspace_id,
-                    workspace_path: self.workspace.path(),
-                    conversation_id: &self.parent,
-                    kind: "user",
-                    user_inputs: &pending,
-                    wake_events: &[],
-                    worker_model_selection: json!({}),
-                    holds_lease: true,
-                    manual_trial: true,
-                },
+            .tick_foreground(
+                &self.workspace_id,
                 &mock_model(&server.endpoint),
+                json!({}),
                 &CancellationToken::new(),
             )
             .await
             .unwrap();
         assert!(
-            matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }),
-            "{outcome:?}"
+            self.host
+                .find_reply_for_input(&self.workspace_id, inputs[0].0)
+                .unwrap()
+                .is_some(),
+            "{result:?}"
         );
-        assert_eq!(server.requests.lock().unwrap().len(), request_count);
-        self.host
-            .inputs()
-            .mark_executed(
-                &self.workspace_id,
-                &pending
-                    .into_iter()
-                    .map(|input| input.input_id)
-                    .collect::<Vec<_>>(),
-                &[],
-                true,
-            )
-            .unwrap();
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            request_count + result.wake_turns_run
+        );
+        for (id, _) in inputs.iter().skip(1) {
+            assert!(
+                self.host
+                    .find_reply_for_input(&self.workspace_id, id)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }
 
@@ -192,20 +175,25 @@ fn assert_quote_denial(
 
 #[tokio::test]
 async fn quoted_proactive_reply_routes_followup_and_replacement_without_parallel_authority() {
-    const REPLY: &str = "reply-turn-43be5beb-b133-44ab-ac58-5528974150db";
     const EXCERPT: &str = "「未认领旧会话」卡片这次仍未改完。执行中断后，我尝试恢复，但没能继续。";
     for tool in ["message_session", "spawn_session"] {
         let fixture = QuoteFixture::new();
         let target = fixture.session("input-refine", "refine", "精简未认领旧会话卡片");
         let parallel = fixture.session("input-button", "button", "修复工作现场按钮常亮");
         fixture.fail(&target);
-        fixture.append(&fixture.parent, json!({
-            "id":REPLY, "kind":"agent_reply", "role":"assistant", "content":EXCERPT,
-            "proactive":true, "sources":[target.session_id], "meta":{"sources":[target.session_id],
-                "sessionStates":[{"sessionId":target.session_id, "status":"failed"}]},
-            "marks":[{"sessionId":target.session_id}],
-        }));
+        let reply = seed_reply(
+            &fixture.host,
+            &fixture.workspace_id,
+            "seed-reply",
+            "Status?",
+            json!({ "kind":"agent_reply", "role":"assistant", "content":EXCERPT,
+                "proactive":true, "sources":[target.session_id], "meta":{"sources":[target.session_id],
+                    "sessionStates":[{"sessionId":target.session_id, "status":"failed"}]},
+                "marks":[{"sessionId":target.session_id}],
+            }),
+        );
 
+        let expected_reply = reply.clone();
         let correct = target.session_id.clone();
         let wrong = parallel.session_id;
         let args = if tool == "spawn_session" {
@@ -215,7 +203,7 @@ async fn quoted_proactive_reply_routes_followup_and_replacement_without_parallel
         };
         fixture
             .run(
-                &[("quoted-1509", &[REPLY, EXCERPT])],
+                &[("quoted-1509", &[&reply, EXCERPT])],
                 vec![
                     Box::new({
                         let wrong = wrong.clone();
@@ -241,7 +229,7 @@ async fn quoted_proactive_reply_routes_followup_and_replacement_without_parallel
                     Box::new(move |req| {
                         assert_quote_denial(
                             req,
-                            REPLY,
+                            &expected_reply,
                             Some(&wrong),
                             &[&correct],
                             "outside_quoted_scope",
@@ -274,36 +262,14 @@ async fn quoted_user_message_includes_only_anchored_work_and_verified_successors
     let fixture = QuoteFixture::new();
     let input_id = format!("migrate.v1:{}", "a".repeat(117));
     assert_eq!(input_id.len(), 128);
-    let anchor = input_message_id(&input_id).unwrap();
-    fixture
-        .host
-        .submit_user_input(
-            &fixture.workspace_id,
-            &input_id,
-            "Do the original task.",
-            None,
-        )
-        .unwrap();
-    fixture
-        .host
-        .inputs()
-        .consume(
-            &fixture.workspace_id,
-            &fixture.parent,
-            fixture.host.conversations(),
-            true,
-        )
-        .unwrap();
-    fixture
-        .host
-        .inputs()
-        .mark_executed(
-            &fixture.workspace_id,
-            std::slice::from_ref(&input_id),
-            &[],
-            true,
-        )
-        .unwrap();
+    seed_reply(
+        &fixture.host,
+        &fixture.workspace_id,
+        &input_id,
+        "Do the original task.",
+        json!({"role":"assistant","kind":"agent_reply","content":"Received."}),
+    );
+    let anchor = admitted_anchor(fixture.home.path(), &fixture.parent, &input_id);
     let original = fixture.session(&anchor, &input_id, "Original work");
     let successor = fixture.session("input-retry", "retry", "Replacement work");
     // inputId carries the first input of a Rust batch, even when this task
@@ -386,19 +352,29 @@ async fn invalid_or_empty_quotes_keep_existing_task_control_closed() {
     // Cancelled/dead cleanup is autonomous on wake, but a quote in a user
     // turn cannot use that exception to clean up a different session.
     fixture.fail(&existing);
-    fixture.append(&fixture.parent, json!({
-        "id":"reply-empty","kind":"agent_reply","role":"assistant","content":"A general answer.",
-    }));
+    let empty = seed_reply(
+        &fixture.host,
+        &fixture.workspace_id,
+        "empty",
+        "Status?",
+        json!({"kind":"agent_reply","role":"assistant","content":"A general answer.",
+        }),
+    );
 
     let foreign_workspace = tempdir().unwrap();
-    let (_, foreign) = fixture
+    let (foreign, _) = fixture
         .host
         .bind_workspace(foreign_workspace.path(), Some("Foreign"))
         .unwrap();
-    fixture.append(&foreign.agent_conversation_id.unwrap(), json!({
-        "id":"reply-foreign", "kind":"agent_reply", "role":"assistant", "content":"Other workspace",
-        "sources":[existing.session_id],
-    }));
+    let foreign_id = seed_reply(
+        &fixture.host,
+        &foreign.workspace_id,
+        "foreign",
+        "Status?",
+        json!({ "kind":"agent_reply", "role":"assistant", "content":"Other workspace",
+            "sources":[existing.session_id],
+        }),
+    );
 
     let matter_thread = fixture
         .host
@@ -427,9 +403,9 @@ async fn invalid_or_empty_quotes_keep_existing_task_control_closed() {
     );
 
     for (quote, reason) in [
-        ("reply-empty", "quoted_message_has_no_sessions"),
+        (empty.as_str(), "quoted_message_has_no_sessions"),
         ("reply-missing", "quoted_message_not_found"),
-        ("reply-foreign", "quoted_message_not_found"),
+        (foreign_id.as_str(), "quoted_message_not_found"),
         ("reply-matter", "quoted_message_not_found"),
     ] {
         let sid = existing.session_id.clone();
@@ -447,15 +423,17 @@ async fn invalid_or_empty_quotes_keep_existing_task_control_closed() {
         let mut handlers: Vec<ScriptHandler> = Vec::new();
         for (index, (tool, args)) in script.into_iter().enumerate() {
             let sid = sid.clone();
+            let quoted = quote.to_owned();
             handlers.push(Box::new(move |req| {
                 if index > 0 {
-                    assert_quote_denial(req, quote, Some(&sid), &[], reason);
+                    assert_quote_denial(req, &quoted, Some(&sid), &[], reason);
                 }
                 sse_tool_call(&format!("denied-{index}"), tool, &args)
             }));
         }
+        let quoted = quote.to_owned();
         handlers.push(Box::new(move |req| {
-            assert_quote_denial(req, quote, Some(&sid), &[], reason);
+            assert_quote_denial(req, &quoted, Some(&sid), &[], reason);
             sse_text("Which task should I change?")
         }));
         // Put a canonical session ID in the excerpt slot to prove even a valid
@@ -572,29 +550,31 @@ async fn legacy_direct_quote_only_accepts_the_first_canonical_session_id() {
 async fn quoted_history_lookup_streams_beyond_the_snapshot_budget() {
     let fixture = QuoteFixture::new();
     let target = fixture.session("input-old", "old", "Historical work");
-    let mut history = vec![json!({
-        "id":"reply-old","kind":"assistant","role":"assistant","content":"The older work remains open.",
-        "meta":{"sessionStates":[{"sessionId":target.session_id}]},
-    })];
-    let payload = "x".repeat(190_000);
-    history.extend((0..45).map(|i| {
-        json!({
-            "id":format!("history-{i}"), "kind":"agent_turn", "role":"assistant", "content":"",
-            "rounds":[{"toolCalls":[{"result":{"blob":payload}}]}],
-        })
-    }));
-    fixture
-        .host
-        .conversations()
-        .replace_messages(&fixture.parent, &history, false)
-        .unwrap()
-        .unwrap();
-    assert_large_history(
-        fixture.home.path(),
-        &fixture.parent,
-        fixture.host.conversations(),
+    let old = seed_reply(
+        &fixture.host,
+        &fixture.workspace_id,
+        "old",
+        "Earlier work?",
+        json!({"role":"assistant","kind":"agent_reply","content":"The older work remains open.","meta":{"sessionStates":[{"sessionId":target.session_id}]}}),
     );
-    fixture.run(&[("historical-quote", &["reply-old", "The older work remains open."])], vec![
+    let payload = "x".repeat(90000);
+    for i in 0..101 {
+        seed_reply(
+            &fixture.host,
+            &fixture.workspace_id,
+            &format!("new-{i}"),
+            "History",
+            json!({"kind":"agent_reply","role":"assistant","content":payload}),
+        );
+    }
+    assert!(
+        !fixture
+            .home
+            .path()
+            .join(format!("conversations/{}.jsonl", fixture.parent))
+            .exists()
+    );
+    fixture.run(&[("historical-quote", &[&old, "The older work remains open."])], vec![
         Box::new(move |_| sse_tool_call("amend-old", "message_session", &json!({
             "sessionId":target.session_id, "text":"Update the old work", "intent":"amend",
         }))),
@@ -604,22 +584,4 @@ async fn quoted_history_lookup_streams_beyond_the_snapshot_budget() {
             sse_text("I updated the historical work.")
         }),
     ]).await;
-}
-
-fn assert_large_history(home: &Path, conversation: &str, store: &peer_store::ConversationStore) {
-    assert!(
-        fs::metadata(
-            home.join("conversations")
-                .join(format!("{conversation}.jsonl"))
-        )
-        .unwrap()
-        .len()
-            > 8 * 1024 * 1024
-    );
-    assert_eq!(
-        store
-            .read_committed(conversation, None, 8 * 1024 * 1024)
-            .unwrap_err(),
-        peer_store::StoreError::HistoryLimit
-    );
 }

@@ -1790,11 +1790,14 @@ impl SessionSupervisor {
     }
 
     pub fn read_plan(&self, plan_id: &str) -> Result<Value, ProjectError> {
+        Self::load_current_plan(&self.data_home, plan_id, &self.plan_file(plan_id))
+    }
+
+    fn load_current_plan(home: &Path, plan_id: &str, path: &Path) -> Result<Value, ProjectError> {
         if plan_id.starts_with("plan-matter-") {
-            return checkpoint::worker_projection(&self.data_home, plan_id);
+            return checkpoint::worker_projection(home, plan_id);
         }
-        let path = self.plan_file(plan_id);
-        let raw = fs::read_to_string(&path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
+        let raw = fs::read_to_string(path).map_err(|_| ProjectError::code("NOT_FOUND"))?;
         let plan: Value =
             serde_json::from_str(&raw).map_err(|_| ProjectError::code("GOAL_SOURCE_INVALID"))?;
         if !plan["delegationOrigin"]["matterId"].is_null() {
@@ -4214,7 +4217,22 @@ impl SessionSupervisor {
             };
             let mailbox = ConversationStore::new(&self.data_home);
             let plan_path = self.plan_file(&plan_id);
-            let scoped_plan_path = plan_path.clone();
+            let plan_home = self.data_home.clone();
+            let current_id = plan_id.clone();
+            let expected_run = plan["checkpointRun"].clone();
+            let read_current = move || {
+                let current = Self::load_current_plan(&plan_home, &current_id, &plan_path)
+                    .map_err(|_| {
+                        peer_runtime::capability::CapabilityError("delegation_plan_unavailable")
+                    })?;
+                if current["checkpointRun"] != expected_run {
+                    return Err(peer_runtime::capability::CapabilityError(
+                        "session_state_changed",
+                    ));
+                }
+                Ok(current)
+            };
+            let read_inputs = read_current.clone();
             let mailbox_id = plan["conversationId"]
                 .as_str()
                 .unwrap_or(session_id)
@@ -4296,12 +4314,7 @@ impl SessionSupervisor {
                     )
                 })
                 .with_delegated_inputs(move |after| {
-                    let plan: Value = fs::read(&plan_path)
-                        .ok()
-                        .and_then(|data| serde_json::from_slice(&data).ok())
-                        .ok_or(peer_runtime::capability::CapabilityError(
-                            "delegation_plan_unavailable",
-                        ))?;
+                    let plan = read_inputs()?;
                     let origin = &plan["delegationOrigin"];
                     if origin["followUpEpoch"].as_u64().unwrap_or(0) != epoch
                         || origin["executionGeneration"] != input_generation
@@ -4367,10 +4380,7 @@ impl SessionSupervisor {
                 }
                 runtime = runtime.with_delegated_action_gate(move || {
                     use peer_runtime::capability::CapabilityError;
-                    let current: Value = fs::read(&scoped_plan_path)
-                        .ok()
-                        .and_then(|data| serde_json::from_slice(&data).ok())
-                        .ok_or(CapabilityError("delegation_plan_unavailable"))?;
+                    let current = read_current()?;
                     let origin = &current["delegationOrigin"];
                     if current["deliveryBinding"] != binding
                         || origin["executionGeneration"] != generation

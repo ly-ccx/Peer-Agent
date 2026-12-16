@@ -164,7 +164,10 @@ impl Turn {
                 | TurnEndKind::Yielded
                 | TurnEndKind::AwaitingChildren { .. }
                 | TurnEndKind::UserStopped => Ok(None),
-                TurnEndKind::Failed { code } if code == "model_stream_incomplete" => {
+                TurnEndKind::Failed { code }
+                    if code == "model_stream_incomplete"
+                        || (result.tool_calls > 0 && code == "model_http_rejected") =>
+                {
                     self.interrupted = Some(result.tool_calls);
                     Err(failure(Cause::Unknown))
                 }

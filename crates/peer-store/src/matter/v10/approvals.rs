@@ -144,6 +144,7 @@ impl MatterKernelV10 {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         f.check(&tx)?;
+        secondary_reads::revoke(&tx, f.workspace, f.now)?;
         let rows=tx.prepare("SELECT a.attempt_id,a.model_turn_id,a.lease_generation,l.bot_id,l.logical_conversation_id,s.generation,p.tool_call_id,p.approval_id
           FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
           JOIN foreground_approvals p USING(attempt_id) JOIN foreground_execution_state s ON s.attempt_id=p.attempt_id AND s.turn_id=p.turn_id
@@ -172,6 +173,13 @@ impl MatterKernelV10 {
         Ok(())
     }
     pub fn approval_live(&self, w: &str, l: &str, turn: &str, id: &str, now: i64) -> Result<bool> {
+        if self.db.prepare("SELECT 1 FROM secondary_read_approvals p JOIN turn_attempts a USING(attempt_id,logical_conversation_id)
+          JOIN logical_conversations l USING(logical_conversation_id,workspace_id,bot_id) JOIN workspace_writer w USING(workspace_id)
+          JOIN foreground_execution_state s USING(attempt_id,turn_id,logical_conversation_id)
+          WHERE p.workspace_id=?1 AND p.logical_conversation_id=?2 AND p.turn_id=?3 AND p.approval_id=?4 AND p.phase='open'
+          AND a.state='running' AND a.model_turn_id=p.turn_id AND a.timeline_message_id IS NULL AND a.lease_owner=p.host_owner AND a.lease_generation=p.lease_epoch
+          AND w.mode='active' AND w.owner=p.host_owner AND w.generation=p.writer_generation AND w.lease_until>?5 AND a.lease_until>?5
+          AND s.phase='running' AND s.generation=p.generation")?.exists(params![w,l,turn,id,now])?{return Ok(true)}
         Ok(self.db.prepare("SELECT 1 FROM foreground_approvals p JOIN turn_attempts a USING(attempt_id)
           JOIN logical_conversations l USING(logical_conversation_id) JOIN workspace_writer w USING(workspace_id)
           WHERE l.workspace_id=? AND l.logical_conversation_id=? AND p.turn_id=? AND p.approval_id=? AND w.mode='active'
@@ -179,6 +187,7 @@ impl MatterKernelV10 {
     }
 }
 pub(super) fn transfer(db: &Connection, w: &str, owner: &str, now: i64) -> Result<()> {
+    secondary_reads::revoke(db, w, now)?;
     // Unclean takeover cannot establish non-dispatch. Only a deliberate
     // surrender can re-enter admission with the same attempt and model turn.
     db.execute("UPDATE turn_attempts SET state='effect_unknown',version=version+1,updated_at=?2,retryable=0

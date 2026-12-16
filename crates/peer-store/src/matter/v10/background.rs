@@ -339,7 +339,8 @@ pub(super) fn proven_read_only(
         } else if background {
             m["meta"]["modelRejected"] != true
         } else {
-            m["meta"]["streamInterrupted"] != true || m["turnId"] != c.turn
+            (m["meta"]["streamInterrupted"] != true && m["meta"]["modelRejected"] != true)
+                || m["turnId"] != c.turn
         }
     {
         return Ok(false);
@@ -360,7 +361,7 @@ pub(super) fn proven_read_only(
                     Some("local.delegation.get_session" | "local.file.read")
                 )
                 && !(!background
-                    && matches!(outcome, "yielded" | "stopped")
+                    && matches!(outcome, "yielded" | "stopped" | "error")
                     && matches!(
                         call["capabilityId"].as_str(),
                         Some("local.file.list" | "local.objective.list")

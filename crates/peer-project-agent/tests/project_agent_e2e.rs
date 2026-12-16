@@ -15,6 +15,81 @@ mod test_model;
 use test_model::*;
 /// Inspect private recorder facts in the isolated test home. These records
 /// must never be discoverable through the public conversation projection.
+fn seed_reply(
+    host: &NativeProjectHost,
+    workspace_id: &str,
+    input: &str,
+    text: &str,
+    reply: Value,
+) -> String {
+    use peer_store::matter::v10 as db;
+    let profile = host.profiles().read(workspace_id).unwrap();
+    let logical = host.logical_main(&profile).unwrap();
+    host.ensure_lease(workspace_id).unwrap();
+    host.submit_user_input(workspace_id, input, text, None)
+        .unwrap();
+    let mut k = db::MatterKernelV10::open_live(host.data_home()).unwrap();
+    let writer = k.workspace_writer_state(workspace_id).unwrap().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let fence = db::Fence {
+        workspace: workspace_id,
+        owner: host.host_id(),
+        generation: writer.generation,
+        now,
+    };
+    let a = k
+        .claim_next_due_input(
+            db::Operation {
+                fence,
+                key: &format!("claim-{input}"),
+            },
+            &logical,
+            now + 120000,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.input_id, input);
+    let turn = uuid::Uuid::new_v4().to_string();
+    k.transition_attempt(
+        db::Operation {
+            fence,
+            key: &format!("run-{input}"),
+        },
+        &a.attempt_id,
+        a.version,
+        db::Transition::Running(&turn),
+    )
+    .unwrap();
+    let c = db::ForegroundExecution {
+        fence,
+        bot: profile.registration_id.as_deref().unwrap(),
+        logical: &logical,
+        generation: k
+            .foreground_head(
+                workspace_id,
+                profile.registration_id.as_deref().unwrap(),
+                &logical,
+            )
+            .unwrap()
+            .generation,
+        attempt: &a.attempt_id,
+        turn: &turn,
+        lease_generation: a.lease_generation,
+    };
+    let id = k.seal_foreground_reply(c, &reply).unwrap();
+    k.finish_foreground_reply(
+        c,
+        &json!({"id":turn,"turnId":turn,"kind":"agent_turn"}),
+        &[],
+    )
+    .unwrap();
+    while k
+        .commit_next_timeline_item(fence, &logical)
+        .unwrap()
+        .is_some()
+    {}
+    id
+}
 fn admitted_anchor(home: &std::path::Path, logical: &str, input: &str) -> String {
     let db = rusqlite::Connection::open_with_flags(
         home.join(peer_store::matter::MATTER_DATABASE),
@@ -40,10 +115,6 @@ fn private_records(home: &std::path::Path, logical: &str) -> Vec<Value> {
         .map(|s| serde_json::from_str(&s.unwrap()).unwrap())
         .collect()
 }
-
-#[path = "support/legacy_run.rs"]
-mod legacy_run;
-use legacy_run::seed_active_run;
 
 use peer_project_agent::{
     CircuitBreakerStore, CreateObjectiveRequest, LeaseStatus, MemoryEpisode, MemoryFilter,
@@ -1072,12 +1143,13 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
     for stopped in [false, true] {
         let home = tempdir().unwrap();
         let workspace = tempdir().unwrap();
+        seed_injected_model(home.path());
         let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
         let (entry, profile) = host
             .bind_workspace(workspace.path(), Some("Recovery"))
             .unwrap();
         let ws = &entry.workspace_id;
-        let conversation = profile.agent_conversation_id.unwrap();
+        let conversation = host.logical_main(&profile).unwrap();
         host.ensure_lease(ws).unwrap();
         for (id, text) in [
             ("old", "Previous input"),
@@ -1086,36 +1158,41 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
         ] {
             host.submit_user_input(ws, id, text, None).unwrap();
         }
-        host.inputs()
-            .consume(ws, &conversation, host.conversations(), true)
-            .unwrap();
         let at = peer_project_agent::now_iso();
-        let card = if stopped {
-            "agent_stopped"
+        let cancel = CancellationToken::new();
+        let interrupt = cancel.clone();
+        let server = start_http_mock_server(vec![Box::new(move |_| {
+            if stopped {
+                interrupt.cancel();
+            }
+            (
+                400,
+                "application/json",
+                json!({"error":{"message":"previous request rejected"}}).to_string(),
+            )
+        })]);
+        let report = host
+            .tick_foreground(ws, &mock_model(&server.endpoint), json!({}), &cancel)
+            .await
+            .unwrap();
+        let old = report.last_turn.unwrap();
+        if stopped {
+            assert_eq!(old.end, TurnEndKind::UserStopped)
         } else {
-            "agent_unavailable"
-        };
-        host.conversations().append_message_idempotent(&conversation, &json!({
-            "id": "old-card", "kind": "system_card", "role": "assistant", "card": card,
-            "turnId": "old-turn", "replyTo": if stopped { json!(["input-old"]) } else { json!([]) },
-            "content": "Interrupted",
-        }), &at, None).unwrap();
-        // The old failure card omitted anchors. The terminal turn carried them.
-        // The stopped case models a crash after the card but before writing the turn.
-        if !stopped {
-            host.conversations().append_message_idempotent(&conversation, &json!({
-                "id": "old-turn", "kind": "agent_turn", "role": "assistant", "turnKind": "user",
-                "turnId": "old-turn", "replyTo": ["input-old"],
-                "meta": {"diagnosticTiming": {"outcome": "error"}},
-            }), &at, None).unwrap();
+            assert!(matches!(old.end, TurnEndKind::Failed { .. }))
         }
-        assert_eq!(
-            host.inputs()
-                .diagnostic_snapshot(ws)
+        let pending = || {
+            peer_store::matter::v10::MatterKernelV10::open_live(home.path())
                 .unwrap()
-                .execution_depth,
-            3
-        );
+                .pending_foreground_count(
+                    ws,
+                    profile.registration_id.as_deref().unwrap(),
+                    &conversation,
+                    None,
+                )
+                .unwrap()
+        };
+        assert_eq!(pending(), 2);
         host.close();
 
         let fresh = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
@@ -1142,8 +1219,14 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
             .tick_foreground(ws, &mock_model(&replies.endpoint), json!({}), &cancel)
             .await
             .unwrap();
-        assert_eq!(report.bot_turns_run, 2);
-        assert!(!fresh.inputs().has_pending(ws));
+        assert_eq!(report.bot_turns_run, 1);
+        assert_eq!(pending(), 1);
+        fresh
+            .tick_foreground(ws, &mock_model(&replies.endpoint), json!({}), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(pending(), 0);
+        assert_eq!(pending(), 0);
         assert!(fresh.find_reply_for_input(ws, "old").unwrap().is_none());
         for (id, text) in [
             ("next", "First follow-up answered"),
@@ -1151,9 +1234,12 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
         ] {
             let reply = fresh.find_reply_for_input(ws, id).unwrap().unwrap();
             assert_eq!(reply["content"], text);
-            assert_eq!(reply["replyTo"], json!([format!("input-{id}")]));
+            assert_eq!(
+                reply["replyTo"],
+                json!([admitted_anchor(home.path(), &conversation, id)])
+            );
         }
-        assert_eq!(fresh.retry_turn(ws, "old-turn").unwrap()["requeued"], 1);
+        assert_eq!(fresh.retry_turn(ws, &old.turn_id).unwrap()["requeued"], 1);
         let retry = start_mock_server(vec![Box::new(|_| sse_text("Explicit retry answered"))]);
         fresh
             .tick_foreground(ws, &mock_model(&retry.endpoint), json!({}), &cancel)
@@ -1163,7 +1249,7 @@ async fn restart_reconciles_terminal_input_before_dispatching_durable_followups(
             fresh.find_reply_for_input(ws, "old").unwrap().unwrap()["content"],
             "Explicit retry answered"
         );
-        assert!(!fresh.inputs().has_pending(ws));
+        assert_eq!(pending(), 0);
         fresh.close();
     }
 }
@@ -1175,14 +1261,15 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
     fs::write(ws.path().join("README.md"), "# Retry repo\n").unwrap();
     seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-    let (entry, _) = host.bind_workspace(ws.path(), Some("RetryBot")).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("RetryBot")).unwrap();
 
     let input_id = "in-retry-1";
-    let anchor = input_message_id(input_id).unwrap();
+    let logical = host.logical_main(&profile).unwrap();
     host.submit_user_input(&entry.workspace_id, input_id, "Check project", None)
         .unwrap();
     assert!(host.has_pending_work(&entry.workspace_id));
 
+    host.runner().set_retry_delays_ms(vec![]);
     let server_fail = start_http_mock_server(vec![
         Box::new(|_req| {
             (
@@ -1223,10 +1310,19 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
     );
     let ws = &entry.workspace_id;
     assert!(!host.has_pending_work(ws));
-    let saved = host.inputs().list(ws).unwrap();
-    assert_eq!(saved.len(), 1);
-    assert_eq!(saved[0].input_id, input_id);
-    assert_eq!(saved[0].text, "Check project");
+    let anchor = admitted_anchor(home.path(), &logical, input_id);
+    let saved = host
+        .directory()
+        .read_interactions(ws, 50, None)
+        .unwrap()
+        .messages;
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|m| m["id"] == anchor && m["content"] == "Check project")
+            .count(),
+        1
+    );
     let turn = tick1.last_turn.unwrap();
     assert_eq!(host.retry_turn(ws, &turn.turn_id).unwrap()["requeued"], 1);
     assert!(host.has_pending_work(ws));
@@ -1254,7 +1350,7 @@ async fn failed_bot_user_turn_preserves_unexecuted_input_and_recovers_on_retry()
         .await
         .unwrap();
     assert_ne!(tick2.last_turn.as_ref().unwrap().turn_id, turn.turn_id);
-    assert_eq!(host.inputs().list(ws).unwrap().len(), 1);
+    assert_eq!(admitted_anchor(home.path(), &logical, input_id), anchor);
     assert_eq!(tick2.bot_turns_run, 1);
     assert!(
         !host.has_pending_work(&entry.workspace_id),
@@ -1400,7 +1496,7 @@ async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_
     let (entry, profile) = host
         .bind_workspace(ws.path(), Some("RetryBreaker"))
         .unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     // 1. Transient HTTP 503 -> retry -> 200 post_reply succeeds cleanly without tripping circuit.
     let input_ok = "in-transient-1";
@@ -1488,7 +1584,8 @@ async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_
         .messages;
     assert!(
         visible.iter().any(|m| {
-            m["id"] == format!("{auth_turn_id}-card")
+            m["meta"]["attemptId"].is_string()
+                && m["meta"]["diagnostic"].is_object()
                 && m["kind"] == "system_card"
                 && m["card"] == "agent_unavailable"
         }),
@@ -1498,12 +1595,7 @@ async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_
         !visible.iter().any(|m| m["kind"] == "agent_turn"),
         "agent_turn must remain hidden from visible interactions"
     );
-    let raw = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
-        .unwrap()
-        .history
-        .messages;
+    let raw = private_records(home.path(), &conv_id);
     assert!(
         raw.iter()
             .any(|m| m["id"] == auth_turn_id && m["kind"] == "agent_turn"),
@@ -1557,13 +1649,17 @@ async fn transient_retry_recovers_without_tripping_breaker_and_auth_error_never_
             })],
         )
         .unwrap();
-    // Clear pending user inputs to isolate wake-turn circuit block on fresh_host.
-    let mut all_inputs = vec![input_auth.to_owned()];
-    all_inputs.extend(trial_ids);
-    fresh_host
-        .inputs()
-        .mark_executed(&entry.workspace_id, &all_inputs, &[], true)
-        .unwrap();
+    assert_eq!(
+        fresh_host
+            .directory()
+            .read_interactions(&entry.workspace_id, 50, None)
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|m| m["card"] == "agent_unavailable")
+            .count(),
+        5
+    );
     let tick_blocked = fresh_host
         .tick(
             &entry.workspace_id,
@@ -1801,11 +1897,11 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
     seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("DraftBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let input_id = "in-draft";
-    let anchor = input_message_id(input_id).unwrap();
     host.submit_user_input(&entry.workspace_id, input_id, "Explain the project", None)
         .unwrap();
+    let anchor = admitted_anchor(home.path(), &conv_id, input_id);
 
     let (activity_tx, mut activities) = tokio::sync::mpsc::unbounded_channel();
     host.runner()
@@ -1857,10 +1953,9 @@ async fn structured_reply_draft_streams_redacted_then_retracts_or_hands_off() {
     };
 
     let replies = || {
-        host.conversations()
-            .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        host.directory()
+            .read_interactions(&entry.workspace_id, 100, None)
             .unwrap()
-            .history
             .messages
             .into_iter()
             .filter(|m| m["kind"] == "agent_reply")
@@ -2085,7 +2180,7 @@ async fn reply_question_card_lifecycle_and_canonical_card_id_answer() {
     seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("QuestionBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     let input_id = "in-q-1";
     let anchor = input_message_id(input_id).unwrap();
@@ -2137,10 +2232,22 @@ async fn reply_question_card_lifecycle_and_canonical_card_id_answer() {
         Some(canonical_card_id),
     )
     .unwrap();
-    host.inputs()
-        .consume(&entry.workspace_id, &conv_id, host.conversations(), true)
+    let mut k = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    let writer = k
+        .workspace_writer_state(&entry.workspace_id)
+        .unwrap()
         .unwrap();
-
+    let fence = peer_store::matter::v10::Fence {
+        workspace: &entry.workspace_id,
+        owner: host.host_id(),
+        generation: writer.generation,
+        now: chrono::Utc::now().timestamp_millis(),
+    };
+    while k
+        .commit_next_timeline_item(fence, &conv_id)
+        .unwrap()
+        .is_some()
+    {}
     let page_answered = host
         .directory()
         .read_interactions(&entry.workspace_id, 50, None)
@@ -2356,7 +2463,7 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
     fs::write(ws.path().join("demo.txt"), "ok\n").unwrap();
     seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
-    let (entry, _) = host.bind_workspace(ws.path(), Some("RepairBot")).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("RepairBot")).unwrap();
 
     host.submit_user_input(
         &entry.workspace_id,
@@ -2365,7 +2472,13 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
         None,
     )
     .unwrap();
-    let anchor = input_message_id("in-repair-1").unwrap();
+    let expected = admitted_anchor(
+        home.path(),
+        &host.logical_main(&profile).unwrap(),
+        "in-repair-1",
+    );
+    let anchor = expected.clone();
+    let diagnostic = expected.clone();
 
     let server = start_mock_server(vec![
         // 1. User round 1: spawn read-only check session
@@ -2415,7 +2528,7 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
             )
         }),
         // 6. Wake round 2: inspect anchor_not_found diagnostic, emit plain text (no tool call) to trigger delivery_repair
-        Box::new(|req| {
+        Box::new(move |req| {
             let err_out = last_tool_result_json(req).expect("post_reply error output");
             assert_eq!(err_out["ok"], false);
             assert_eq!(err_out["error"], "anchor_not_found");
@@ -2423,7 +2536,7 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
                 .as_array()
                 .expect("availableReplyAnchors diagnostics");
             assert!(
-                avail.iter().any(|a| a["messageId"] == "input-in-repair-1"),
+                avail.iter().any(|a| a["messageId"] == diagnostic),
                 "expected availableReplyAnchors to include input-in-repair-1: {avail:?}"
             );
             sse_text("Plain prose without post_reply should trigger delivery_repair.")
@@ -2464,7 +2577,7 @@ async fn post_reply_anchor_resolution_verdict_marks_and_delivery_repair_after_re
         .find_reply_for_input(&entry.workspace_id, "in-repair-1")
         .unwrap()
         .expect("committed reply after delivery repair");
-    assert_eq!(reply["replyTo"], json!(["input-in-repair-1"]));
+    assert_eq!(reply["replyTo"], json!([expected]));
     let marks = reply["marks"].as_array().expect("verdict marks");
     assert!(!marks.is_empty());
     assert!(marks[0]["verdictRef"].as_str().is_some());
@@ -4230,8 +4343,9 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
     fs::write(ws.path().join("hello.txt"), "hello\n").unwrap();
+    seed_injected_model(home.path());
     let host = Arc::new(NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap());
-    let (entry, _) = host.bind_workspace(ws.path(), Some("PreemptBot")).unwrap();
+    let (entry, profile) = host.bind_workspace(ws.path(), Some("PreemptBot")).unwrap();
 
     // Part A: tick_foreground promotes queued session without running/blocking on worker model calls.
     host.submit_user_input(
@@ -4241,7 +4355,8 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
         None,
     )
     .unwrap();
-    let anchor1 = input_message_id("in-fg-1").unwrap();
+    let logical = host.logical_main(&profile).unwrap();
+    let anchor1 = admitted_anchor(home.path(), &logical, "in-fg-1");
     let server1 = start_mock_server(vec![
         Box::new(move |_| {
             sse_tool_call(
@@ -4375,7 +4490,18 @@ async fn user_input_preempts_pending_wake_events_and_foreground_tick_never_block
     assert_eq!(fg2.bot_turns_run, 1);
     assert_eq!(fg2.wake_turns_run, 0);
     assert!(host.inbox().has_pending(&entry.workspace_id));
-    assert!(host.inputs().has_pending(&entry.workspace_id));
+    assert_eq!(
+        peer_store::matter::v10::MatterKernelV10::open_live(home.path())
+            .unwrap()
+            .pending_foreground_count(
+                &entry.workspace_id,
+                profile.registration_id.as_deref().unwrap(),
+                &logical,
+                None
+            )
+            .unwrap(),
+        1
+    );
 
     let fg3 = host
         .tick_foreground(&entry.workspace_id, &model2, json!({}), &cancel)
@@ -5576,7 +5702,7 @@ async fn interactive_result_capture_publish_reconcile_inspect_tool_and_cleanup_t
         .bind_workspace(ws.path(), Some("InteractiveBot"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let cancel = CancellationToken::new();
 
     assert!(matches!(
@@ -6185,7 +6311,7 @@ async fn interactive_result_slash_result_lookup_from_task_evidence_refs() {
         .bind_workspace(ws.path(), Some("TaskResultBot"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     let cancel = CancellationToken::new();
 
     assert!(matches!(
@@ -6323,7 +6449,7 @@ async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("FailSafeBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     assert!(matches!(
         host.ensure_lease(&ws_id).unwrap(),
         LeaseStatus::Acquired { .. }
@@ -6334,47 +6460,34 @@ async fn fallback_reply_store_failure_reports_failed_and_preserves_pending_input
     host.submit_user_input(&ws_id, input_id, "Reply cleanly", None)
         .unwrap();
 
-    let store = peer_store::ConversationStore::new(home.path());
-    let conv_id_clone = conv_id.clone();
-    let server = start_mock_server(vec![Box::new(move |_req| {
-        // Sabotage the index after consumption so the missing canonical rows
-        // block fallback publication and leave the pending input unsettled.
-        store
-            .fixture_edit_metadata(&conv_id_clone, |row| row["messageCount"] = json!(999))
-            .unwrap();
+    let path = home.path().join(peer_store::matter::MATTER_DATABASE);
+    let server = start_mock_server(vec![Box::new(move |_| {
+        rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TRIGGER reject_answer BEFORE INSERT ON timeline_outbox WHEN NEW.purpose='answer' BEGIN SELECT RAISE(ABORT,'simulated storage failure'); END;").unwrap();
         sse_text("Fallback reply that cannot be persisted")
     })]);
 
     let model = mock_model(&server.endpoint);
     let report = host
         .tick_foreground(&ws_id, &model, json!({}), &cancel)
-        .await
-        .unwrap();
-    assert_eq!(report.inputs_consumed, 1);
-    assert_eq!(report.bot_turns_run, 1);
+        .await;
     assert!(
-        matches!(
-            report.last_turn.as_ref().map(|t| &t.end),
-            Some(TurnEndKind::Failed { code }) if code == "BACKGROUND_HISTORY_MISSING"
-        ),
-        "expected Failed(BACKGROUND_HISTORY_MISSING), got {:?}",
-        report.last_turn
+        report.is_err()
+            || matches!(
+                report.as_ref().unwrap().last_turn.as_ref().map(|t| &t.end),
+                Some(TurnEndKind::Failed { .. })
+            ),
+        "{report:?}"
     );
-
-    let cursor_path = home
-        .path()
-        .join(format!("project-runtime/{ws_id}/input-cursor.json"));
-    let cursor: Value = serde_json::from_slice(&fs::read(&cursor_path).unwrap()).unwrap();
-    assert_eq!(cursor["inputId"], input_id);
-    assert!(cursor.get("executedInputId").is_none_or(Value::is_null));
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    db.execute_batch("DROP TRIGGER reject_answer").unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM turn_attempts WHERE logical_conversation_id=? AND input_id=? AND state IN ('running','effect_unknown','failed') AND timeline_message_id IS NULL", [&conv_id,&input_id.to_string()], |r|r.get::<_,i64>(0)).unwrap(),1);
     assert!(
-        !cursor["completedInputIds"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|v| v == input_id)
+        host.find_reply_for_input(&ws_id, input_id)
+            .unwrap()
+            .is_none()
     );
-
+    assert!(!admitted_anchor(home.path(), &conv_id, input_id).is_empty());
     host.close();
 }
 
@@ -6863,13 +6976,8 @@ async fn adr152_g03_direct_warns_then_settles_stall_diagnostic() {
         }
     );
     assert_eq!(server.requests.lock().unwrap().len(), 4);
-    let history = host
-        .conversations()
-        .read_committed(&profile.agent_conversation_id.unwrap(), None, 1024 * 1024)
-        .unwrap();
+    let history = private_records(home.path(), &host.logical_main(&profile).unwrap());
     let diagnostics: Vec<_> = history
-        .history
-        .messages
         .iter()
         .filter(|row| row["kind"] == "execution_progress" && row["diagnostic"].is_object())
         .map(|row| &row["diagnostic"])
@@ -6954,7 +7062,7 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("HistoryBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     assert!(matches!(
         host.ensure_lease(&ws_id).unwrap(),
         LeaseStatus::Acquired { .. }
@@ -6979,50 +7087,25 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
         .await
         .unwrap();
 
-    // Push conversation JSONL cleanly past the 4 MiB boundary using large agent_turn rows.
-    let conv_store = peer_store::ConversationStore::new(home.path());
-    let big_payload = "X".repeat(190_000);
-    for idx in 0..24 {
-        let turn_id = format!("turn-bloat-{idx}");
-        conv_store
-            .append_message_idempotent(
-                &conv_id,
-                &json!({
-                    "id": turn_id,
-                    "role": "assistant",
-                    "kind": "agent_turn",
-                    "turnId": turn_id,
-                    "content": "",
-                    "rounds": [{
-                        "text": "",
-                        "toolCalls": [{
-                            "name": "read_file",
-                            "input": { "path": "README.md" },
-                            "result": { "ok": true, "blob": big_payload }
-                        }]
-                    }],
-                    "createdAt": "2026-11-22T12:00:00.000Z"
-                }),
-                "2026-11-22T12:00:00.000Z",
-                None,
-            )
-            .unwrap();
+    let payload = "X".repeat(90000);
+    for i in 0..48 {
+        seed_reply(
+            &host,
+            &ws_id,
+            &format!("bulk-{i}"),
+            "history",
+            json!({"role":"assistant","kind":"agent_reply","content":payload}),
+        );
     }
-    let jsonl_bytes = fs::metadata(home.path().join(format!("conversations/{conv_id}.jsonl")))
-        .unwrap()
-        .len();
-    assert!(
-        jsonl_bytes > 4 * 1024 * 1024,
-        "expected conversation JSONL > 4 MiB, got {jsonl_bytes} bytes"
-    );
-
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let bytes:i64=db.query_row("SELECT sum(length(payload_json)) FROM timeline_outbox WHERE target_logical_conversation_id=? AND state='acked'",[&conv_id],|r|r.get(0)).unwrap();
+    assert!(bytes > 4 * 1024 * 1024);
     let rerun_id = "in-rerun-4mb";
-    let rerun_anchor = input_message_id(rerun_id).unwrap();
-    let rerun_anchor_spawn = rerun_anchor.clone();
-    let rerun_anchor_reply = rerun_anchor.clone();
     host.submit_user_input(&ws_id, rerun_id, "重跑\n无需立单", None)
         .unwrap();
-
+    let rerun_anchor_spawn = admitted_anchor(home.path(), &conv_id, rerun_id);
+    let rerun_anchor_reply = rerun_anchor_spawn.clone();
     let server = start_mock_server(vec![
         Box::new(move |req| {
             let msgs = req["messages"].as_array().expect("messages array");
@@ -7097,6 +7180,8 @@ async fn user_turn_succeeds_and_spawns_session_when_history_exceeds_four_megabyt
     host.close();
 }
 
+#[path = "project_agent_e2e/secondary_read.rs"]
+mod secondary_read;
 #[tokio::test]
 async fn project_agent_runner_executes_git_query_without_native_process_owner_unknown() {
     let home = tempdir().unwrap();
@@ -7126,13 +7211,20 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         LeaseStatus::Acquired { .. }
     ));
 
+    let root = home.path().to_owned();
     host.runner()
-        .set_direct_permission_factory(Arc::new(|_| Box::new(AutoAllowPermission)));
+        .set_direct_permission_factory(Arc::new(move |_| {
+            Box::new(secondary_read::InspectRead(root.clone()))
+        }));
     let cancel = CancellationToken::new();
     let input_id = "in-git-query-1";
-    let anchor = input_message_id(input_id).unwrap();
     host.submit_user_input(&ws_id, input_id, "Check git repository status", None)
         .unwrap();
+    let anchor = admitted_anchor(
+        home.path(),
+        &host.logical_main(&_profile).unwrap(),
+        input_id,
+    );
 
     let server = start_mock_server(vec![
         Box::new(|_| {
@@ -7182,6 +7274,45 @@ async fn project_agent_runner_executes_git_query_without_native_process_owner_un
         report.last_turn
     );
 
+    let db =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    assert!(
+        db.query_row(
+            "SELECT count(*) FROM secondary_read_approvals WHERE phase='closed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap()
+            > 0
+    );
+    assert!(
+        !home
+            .path()
+            .join(format!(
+                "conversations/{}.jsonl",
+                host.logical_main(&_profile).unwrap()
+            ))
+            .exists()
+    );
+    host.runner()
+        .set_direct_permission_factory(Arc::new(|_| Box::new(secondary_read::DenyRead)));
+    host.submit_user_input(&ws_id, "deny-git", "Check git again", None)
+        .unwrap();
+    let denied = start_mock_server(vec![Box::new(|_| {
+        sse_tool_call(
+            "deny-git",
+            "git_query",
+            &json!({"operation":"snapshot","path":"."}),
+        )
+    })]);
+    let report = host
+        .tick_foreground(&ws_id, &mock_model(&denied.endpoint), json!({}), &cancel)
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.last_turn.unwrap().end,TurnEndKind::Failed{code} if code=="git_read_permission_denied")
+    );
+    assert_eq!(db.query_row("SELECT count(*) FROM secondary_read_approvals JOIN turn_attempts USING(attempt_id) WHERE input_id='deny-git' AND phase='closed'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     host.close();
 }
 
@@ -7351,12 +7482,11 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("ErgoBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     // Turn 1: omit anchorMessageIds & requiredCapabilities in spawn_session (use capabilityPreset),
     // then cite "session:<sid>" without statusClaims and >2000-char text in post_reply.
     let input_id = "in-ergo-1";
-    let anchor = input_message_id(input_id).unwrap();
     host.submit_user_input(
         &ws_id,
         input_id,
@@ -7364,6 +7494,7 @@ async fn phase1_ergonomics_auto_anchor_spawn_preset_and_post_reply_session_prefi
         None,
     )
     .unwrap();
+    let anchor = admitted_anchor(home.path(), &conv_id, input_id);
 
     let sid_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sid_writer = Arc::clone(&sid_slot);
@@ -7547,30 +7678,21 @@ async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("WakeFailBot")).unwrap();
     let ws_id = entry.workspace_id.clone();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
     assert!(matches!(
         host.ensure_lease(&ws_id).unwrap(),
         LeaseStatus::Acquired { .. }
     ));
 
     let input_id = "in-wake-fail-1";
-    let anchor = input_message_id(input_id).unwrap();
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": anchor.clone(),
-                "role": "user",
-                "kind": "user_input",
-                "inputId": input_id,
-                "content": "Run UI patch",
-                "createdAt": "2026-11-22T00:00:00.000Z"
-            }),
-            "2026-11-22T00:00:00.000Z",
-            None,
-        )
-        .unwrap();
-    // Mark user input handled by spawning directly and failing it so the wake turn runs alone.
+    seed_reply(
+        &host,
+        &ws_id,
+        input_id,
+        "Run UI patch",
+        json!({"role":"assistant","kind":"agent_reply","content":"I will inspect this."}),
+    );
+    let anchor = admitted_anchor(home.path(), &conv_id, input_id);
     let spawned = host
         .supervisor()
         .spawn_session(
@@ -7608,23 +7730,6 @@ async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_
             true,
         )
         .unwrap();
-    // Drain the initial user input by posting a quick ack, then fail the session to enqueue wake event.
-    host.conversations()
-        .append_message_idempotent(
-            &conv_id,
-            &json!({
-                "id": "reply-ack-1",
-                "role": "assistant",
-                "kind": "agent_reply",
-                "content": "已派发任务。",
-                "replyTo": [anchor.clone()],
-                "createdAt": "2026-11-22T00:00:01.000Z"
-            }),
-            "2026-11-22T00:00:01.000Z",
-            None,
-        )
-        .unwrap();
-    // Drain user_inputs via inbox consume or simply fail session and run runner directly for wake turn.
     assert!(
         host.supervisor()
             .fail_session(
@@ -7650,37 +7755,22 @@ async fn wake_turn_host_fallback_reports_unreported_failure_when_model_tries_to_
             "error": "provider_502"
         }
     })];
+    host.inbox().append(&ws_id, &wake_events).unwrap();
     let outcome = host
-        .runner()
-        .run_turn(
-            &peer_project_agent::RunTurnOptions {
-                workspace_id: &ws_id,
-                workspace_path: ws.path(),
-                conversation_id: &conv_id,
-                kind: "wake",
-                user_inputs: &[],
-                wake_events: &wake_events,
-                worker_model_selection: json!({}),
-                holds_lease: true,
-                manual_trial: false,
-            },
-            &model,
-            &cancel,
-        )
+        .tick_foreground(&ws_id, &model, json!({}), &cancel)
         .await
         .unwrap();
-
     assert!(
-        matches!(outcome.end, TurnEndKind::ReplyCommitted { .. }),
-        "host-side wake fallback must commit visible failure notification, got {:?}",
-        outcome.end
+        matches!(
+            outcome.last_turn.as_ref().map(|t| &t.end),
+            Some(TurnEndKind::ReplyCommitted { .. })
+        ),
+        "{outcome:?}"
     );
-
     let msgs = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        .directory()
+        .read_interactions(&ws_id, 50, None)
         .unwrap()
-        .history
         .messages;
     let fallback = msgs
         .iter()
@@ -7837,9 +7927,13 @@ async fn spawn_omitting_criterion_description_wait_keeps_live_activity_and_wake_
     let ws_id = entry.workspace_id.clone();
 
     let input_id = "in-wait-vis-1";
-    let anchor = input_message_id(input_id).unwrap();
     host.submit_user_input(&ws_id, input_id, "跑检查\n无需立单", None)
         .unwrap();
+    let anchor = admitted_anchor(
+        home.path(),
+        &host.logical_main(&_profile).unwrap(),
+        input_id,
+    );
 
     let sid_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sid_writer = Arc::clone(&sid_slot);
@@ -8001,8 +8095,9 @@ async fn spawn_omitting_criterion_description_wait_keeps_live_activity_and_wake_
 
     let captured = wake_activities.lock().unwrap().clone();
     assert!(
-        captured.iter().any(|(phase, reply_to)| phase == "thinking"
-            && reply_to.contains(&input_message_id(input_id).unwrap())),
+        captured
+            .iter()
+            .any(|(phase, reply_to)| phase == "thinking" && reply_to.contains(&anchor)),
         "wake turn answering an unanswered user input must emit visible live activity anchored to that input, got {:?}",
         captured
     );
@@ -9326,31 +9421,29 @@ fn latest_autonomy_tool_result(req: &Value) -> &str {
 fn spawn_shell_diagnostic_worker(
     host: &NativeProjectHost,
     workspace_id: &str,
-    parent: &str,
+    _parent: &str,
     workspace: &std::path::Path,
 ) -> peer_project_agent::WorkSessionSummary {
     fs::write(workspace.join("README.md"), "Shell checks fixture.\n").unwrap();
-    host.submit_user_input(
+    let logical = host
+        .logical_main(&host.profiles().read(workspace_id).unwrap())
+        .unwrap();
+    seed_reply(
+        host,
         workspace_id,
         "shell-diagnostic",
         "Check the shell workflow",
-        None,
-    )
-    .unwrap();
-    host.inputs()
-        .consume(workspace_id, parent, host.conversations(), true)
-        .unwrap();
-    host.inputs()
-        .mark_executed(workspace_id, &["shell-diagnostic".into()], &[], true)
-        .unwrap();
+        json!({"role":"assistant","kind":"agent_reply","content":"Checking the shell workflow."}),
+    );
+    let anchor = admitted_anchor(host.data_home(), &logical, "shell-diagnostic");
     let worker = host
         .supervisor()
         .spawn_session(
             SpawnSessionRequest {
                 workspace_id: workspace_id.into(),
                 workspace_path: workspace.into(),
-                parent_conversation_id: parent.into(),
-                anchor_message_ids: vec![input_message_id("shell-diagnostic").unwrap()],
+                parent_conversation_id: logical,
+                anchor_message_ids: vec![anchor],
                 input_id: "shell-diagnostic".into(),
                 surface: "desktop".into(),
                 title: "Check the shell workflow".into(),
@@ -10951,15 +11044,17 @@ async fn gemini_main_bot_uses_parameters_json_schema_thinking_level_and_coalesce
  {
     let home = tempdir().unwrap();
     let ws = tempdir().unwrap();
+    fs::write(home.path().join("llm-providers.json"),json!({"version":2,"channels":[{"id":"google-ai","provider":"google-ai","channelId":"google-ai","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1beta"}],"models":[{"id":"gemini","model":"gemini-4-hydrogen","groupId":"google-ai","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("GeminiBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     let input_id = "in-gemini-1";
-    let anchor = input_message_id(input_id).unwrap();
+
     host.submit_user_input(&entry.workspace_id, input_id, "Write a Gemini plan", None)
         .unwrap();
 
+    let anchor = admitted_anchor(home.path(), &conv_id, input_id);
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
     let captured_ref = Arc::clone(&captured);
     let anchor_for_reply = anchor.clone();
@@ -11091,7 +11186,7 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
     seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(1)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("BreakerBot")).unwrap();
-    let conv_id = profile.agent_conversation_id.unwrap();
+    let conv_id = host.logical_main(&profile).unwrap();
 
     host.submit_user_input(&entry.workspace_id, "in-400-1", "Trigger 400", None)
         .unwrap();
@@ -11158,33 +11253,36 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
             .all(|scope| scope.status == "closed" && scope.failures == 0)
     );
     let msgs_before = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        .directory()
+        .read_interactions(ws, 50, None)
         .unwrap()
-        .history
         .messages;
     let first_card = msgs_before
         .iter()
         .find(|m| m["card"] == "agent_unavailable")
         .expect("agent_unavailable card");
     let card_content = first_card["content"].as_str().unwrap_or("");
+    assert!(!card_content.is_empty() && !card_content.contains("additionalProperties"));
+    assert!(first_card["meta"]["diagnostic"].is_object());
+    let private = private_records(home.path(), &conv_id);
     assert!(
-        card_content.contains("HTTP 400 (model_http_rejected): INVALID_ARGUMENT:"),
-        "expected HTTP 400 diagnostic detail in card content, got: {card_content}"
+        private
+            .iter()
+            .any(|m| m.to_string().contains("additionalProperties"))
     );
-    assert_eq!(first_card["meta"]["httpStatus"], 400);
-
     let cards_before = msgs_before
         .iter()
         .filter(|m| m["card"] == "agent_unavailable")
         .count();
     assert_eq!(cards_before, 5);
 
-    assert!(
-        card_content.contains("additionalProperties"),
-        "{card_content}"
+    assert_eq!(
+        msgs_before
+            .iter()
+            .filter(|m| m["kind"] == "user_input")
+            .count(),
+        1
     );
-    assert_eq!(host.inputs().list(ws).unwrap().len(), 1);
     // Simulate independent transient provider failures opening the circuit.
     // A heartbeat has no runnable item, and cannot take the half-open trial.
     let now = peer_project_agent::parse_iso_ms(&peer_project_agent::now_iso()).unwrap();
@@ -11216,10 +11314,9 @@ async fn open_circuit_blocks_stale_user_input_repolls_and_surfaces_http_400_deta
         "open"
     );
     let msgs_after = host
-        .conversations()
-        .read_committed(&conv_id, None, 4 * 1024 * 1024)
+        .directory()
+        .read_interactions(ws, 50, None)
         .unwrap()
-        .history
         .messages;
     let cards_after = msgs_after
         .iter()
@@ -11281,11 +11378,10 @@ async fn wake_envelope_delivers_natural_completion_in_one_model_request() {
     fs::write(ws.path().join("README.md"), "# Demo").unwrap();
     seed_injected_model(home.path());
     let host = NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-    let (entry, profile) = host
+    let (entry, _profile) = host
         .bind_workspace(ws.path(), Some("Wake Delivery"))
         .unwrap();
     let ws_id = entry.workspace_id;
-    let conv_id = profile.agent_conversation_id.unwrap();
     host.submit_user_input(
         &ws_id,
         "inline-wake",
@@ -11335,10 +11431,9 @@ async fn wake_envelope_delivers_natural_completion_in_one_model_request() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].status, "accepted");
     let mut replies: Vec<_> = host
-        .conversations()
-        .read_committed(&conv_id, None, 1024 * 1024)
+        .directory()
+        .read_interactions(&ws_id, 100, None)
         .unwrap()
-        .history
         .messages
         .into_iter()
         .filter(|m| m["kind"] == "agent_reply")
@@ -11817,7 +11912,7 @@ async fn adr152_g03_wake_crosses_old_round_and_tool_limits_and_delivers() {
         .bind_workspace(workspace.path(), Some("Wake Budget"))
         .unwrap();
     let ws = entry.workspace_id;
-    let conv = profile.agent_conversation_id.unwrap();
+    let conv = host.logical_main(&profile).unwrap();
     let session = completed_delivery_fixture(&host, &ws, &conv, workspace.path()).await;
 
     let mut requests = progressing_wake_requests(workspace.path());
@@ -11836,10 +11931,9 @@ async fn adr152_g03_wake_crosses_old_round_and_tool_limits_and_delivers() {
     let plan = host.supervisor().read_plan(&session.plan_id).unwrap();
     assert_eq!(plan["resultAcceptance"]["acceptedBy"], "policy");
     let messages = host
-        .conversations()
-        .read_committed(&conv, None, 1024 * 1024)
+        .directory()
+        .read_interactions(&ws, 100, None)
         .unwrap()
-        .history
         .messages;
     let reply = messages
         .iter()
@@ -12008,7 +12102,7 @@ async fn natural_reply_to_continue_only_cites_result_revision_read_during_that_t
         .bind_workspace(workspace.path(), Some("Cross Anchor"))
         .unwrap();
     let ws = entry.workspace_id;
-    let conv = profile.agent_conversation_id.unwrap();
+    let conv = host.logical_main(&profile).unwrap();
     let intended = completed_delivery_fixture(&host, &ws, &conv, workspace.path()).await;
     let unrelated = completed_delivery_fixture(&host, &ws, &conv, workspace.path()).await;
     let target = intended.session_id.clone();
@@ -12037,16 +12131,18 @@ async fn natural_reply_to_continue_only_cites_result_revision_read_during_that_t
     .await
     .unwrap();
     let messages = host
-        .conversations()
-        .read_committed(&conv, None, 1024 * 1024)
+        .directory()
+        .read_interactions(&ws, 100, None)
         .unwrap()
-        .history
         .messages;
     let reply = messages
         .iter()
         .find(|msg| msg["content"] == "The README check is complete.")
         .unwrap();
-    assert_eq!(reply["replyTo"], json!(["input-continue-in"]));
+    assert_eq!(
+        reply["replyTo"],
+        json!([admitted_anchor(home.path(), &conv, "continue-in")])
+    );
     assert_eq!(reply["sources"], json!([intended.session_id]));
     assert_eq!(
         host.supervisor().read_plan(&intended.plan_id).unwrap()["resultAcceptance"]["acceptedBy"],
@@ -12382,7 +12478,7 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (entry, profile) = host.bind_workspace(ws.path(), Some("NoticeBot")).unwrap();
     let workspace = entry.workspace_id;
-    let parent = profile.agent_conversation_id.unwrap();
+    let parent = host.logical_main(&profile).unwrap();
     host.ensure_lease(&workspace).unwrap();
     let cancel = CancellationToken::new();
     // Start the live worker only after startup recovery has reconciled the queue.
@@ -12391,10 +12487,9 @@ async fn adr143_notice_continues_the_worker_and_allows_a_wake_steer_and_dispatch
         .unwrap();
     let session = spawn_autonomy_fixture(&host, &workspace, &parent, ws.path());
     let visible_messages = || {
-        host.conversations()
-            .read_committed(&parent, None, 8 * 1024 * 1024)
+        host.directory()
+            .read_interactions(&workspace, 100, None)
             .unwrap()
-            .history
             .messages
             .into_iter()
             .filter(peer_project_agent::is_visible_bot_message)
@@ -13384,61 +13479,28 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     let host = NativeProjectHost::new(home.path(), "0.1.0-test", Some(2)).unwrap();
     let (registry, profile) = host.bind_workspace(ws.path(), Some("MatterBot")).unwrap();
     let workspace = registry.workspace_id;
-    let parent = profile.agent_conversation_id.unwrap();
+    use peer_project_agent::{
+        matter::{LiveDispatch, MatterService},
+        vnext::{
+            self, authority as auth,
+            context::{Source, Target},
+            host::TaskTurn,
+        },
+    };
+    use peer_store::matter::v10 as db;
+    let parent = host.logical_main(&profile).unwrap();
     host.ensure_lease(&workspace).unwrap();
-    let session = spawn_autonomy_fixture(&host, &workspace, &parent, ws.path());
-    let at = peer_project_agent::now_iso();
-    let matter = peer_project_agent::matter::MatterService::new(home.path())
-        .create_user(
-            &workspace,
-            "adr143-matter-test",
-            serde_json::from_value(json!({
-                "title":"Worker question",
-                "goal":"Resolve the path for this Matter",
-                "doneMeans":"The Worker receives an answer",
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    let thread = matter.receipt["matterId"].as_str().unwrap();
-    host.conversations()
-        .create_project_conversation(
-            &peer_store::NewProjectConversation {
-                id: Some(thread),
-                title: "Matter thread",
-                workspace_id: &workspace,
-                workspace_path: None,
-                role: "matter_thread",
-                parent_conversation_id: Some(&parent),
-                mode: "project_agent",
-                created_at: &at,
-            },
-            None,
-            None,
-        )
-        .unwrap();
-    host.conversations()
-        .append_message_idempotent(
-            thread,
-            &json!({
-                "id":"matter-thread-anchor","role":"user","kind":"user_input",
-                "content":"Matter thread context only","createdAt":at,
-            }),
-            &at,
-            None,
-        )
-        .unwrap();
-    seed_active_run(
-        home.path(),
+    seed_reply(
+        &host,
         &workspace,
-        thread,
-        &session.session_id,
-        &session.plan_id,
+        "other",
+        "Check the project readme.",
+        json!({"role":"assistant","kind":"agent_reply","content":"Checking."}),
     );
-    let mut plan = host.supervisor().read_plan(&session.plan_id).unwrap();
-    plan["delegationOrigin"]["matterId"] = json!(thread);
-    plan["delegationOrigin"]["matterThreadConversationId"] = json!(thread);
-    host.supervisor().save_plan_json(&plan).unwrap();
+    let dispatch=MatterService::new(home.path()).dispatch_supervised(host.supervisor(),&LiveDispatch{scope:&workspace,workspace:ws.path(),conversation_id:&parent,anchors:&[admitted_anchor(home.path(),&parent,"other")],holds_lease:true},
+        &json!({"operationId":"adr143-worker","title":"Worker question","goal":"Resolve the path for this Matter","instruction":"Ask which path to inspect","doneMeans":["The Worker receives an answer"],"isolation":"none","deliveryContract":"research_report","workspaceMode":"read_only","specBody":"Which repository path should we inspect?"})).unwrap();
+    let thread = dispatch["matterId"].as_str().unwrap();
+    let session_id = dispatch["sessionId"].as_str().unwrap();
     host.supervisor().promote_queued(&workspace, true).unwrap();
     let cancel = CancellationToken::new();
     let mut permission = AutoAllowPermission;
@@ -13454,7 +13516,7 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     let episode = host
         .run_promoted_session(
             &workspace,
-            &session.session_id,
+            session_id,
             &mock_model(&worker.endpoint),
             None,
             &mut permission,
@@ -13477,43 +13539,136 @@ async fn adr143_matter_question_and_answer_stay_on_the_frozen_thread() {
     )
     .unwrap();
     assert_eq!(page.items[0].matter_id.as_deref(), Some(thread));
-    assert!(host.has_pending_wake_work(&workspace));
-    assert!(host.has_pending_foreground_work(&workspace));
-    let target = session.session_id.clone();
-    let bot = start_mock_server(vec![
-        Box::new(|req| {
-            let prompt = req["messages"].to_string();
-            assert!(prompt.contains("<worker_question>{"));
-            assert!(prompt.contains("Matter thread context only"));
-            assert!(!prompt.contains("Check the project readme."));
-            sse_tool_call("ops", "activate_skill_pack", &json!({"pack":"session_ops"}))
-        }),
-        Box::new(move |_| {
-            sse_tool_call(
-                "answer-matter",
-                "message_session",
-                &json!({
-                    "sessionId":target,"intent":"answer","text":"Use the root readme for this Matter."
-                }),
-            )
-        }),
-        Box::new(|req| {
-            assert!(latest_autonomy_tool_result(req).contains(r#""ok":true"#));
-            sse_text("NO_REPLY")
-        }),
-    ]);
-    let model = mock_model(&bot.endpoint);
-    for _ in 0..3 {
-        let tick = host
-            .tick_foreground(&workspace, &model, json!({}), &cancel)
-            .await
-            .unwrap();
-        if !tick.promoted_session_ids.is_empty() {
-            assert_eq!(tick.promoted_session_ids, vec![session.session_id.clone()]);
-            break;
+    struct TestSource(std::path::PathBuf);
+    let source = TestSource(home.path().to_owned());
+    impl Source for TestSource {
+        fn runtime_policy(&self, _: Target<'_>, _: &Value) -> vnext::Result<(String, u64)> {
+            Ok(("mock-runtime".into(), 1))
+        }
+        fn read(&self, t: Target<'_>, id: &str) -> vnext::Result<Vec<u8>> {
+            peer_store::MatterFiles::new(self.0.clone())
+                .read_artifact_slice(t.run.matter, id, 0, peer_store::MAX_MATTER_ARTIFACT_BYTES)
+                .map(|slice| slice.bytes)
+                .map_err(|_| vnext::VNextError::SourceMissing)
         }
     }
-    let after = adr143_page(home.path(), &workspace, &session.session_id);
+    let conn =
+        rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let key:String=conn.query_row("SELECT json_array(run_id,epoch,seq) FROM worker_mailbox WHERE matter_id=? AND kind='question' AND state='pending'",[thread],|r|r.get(0)).unwrap();
+    let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+    let bot = profile.registration_id.as_deref().unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    let writer = k.workspace_writer_state(&workspace).unwrap().unwrap();
+    let fence = db::Fence {
+        workspace: &workspace,
+        owner: &writer.owner,
+        generation: writer.generation,
+        now,
+    };
+    let snap = k
+        .claim_task_turn(
+            db::Operation {
+                fence,
+                key: "ask-lease",
+            },
+            bot,
+            &key,
+            now + 30000,
+        )
+        .unwrap();
+    let mail = snap.target.unwrap();
+    let r = snap.authority.run;
+    let run = db::Run {
+        matter: thread,
+        run: &r.run_id,
+        epoch: r.epoch,
+        version: r.version,
+    };
+    let request = |action: auth::Action, claim| auth::AuthorizationRequest {
+        new_worktree: false,
+        principal_workspace_id: &workspace,
+        principal_bot_id: bot,
+        caller_kind: auth::CallerKind::BackgroundTaskTurn {
+            frozen_matter_id: thread,
+            frozen_run_id: &r.run_id,
+            frozen_epoch: r.epoch,
+        },
+        action,
+        grant: auth::Grant {
+            capability: action.capability(),
+            resource_scope: thread,
+            expires_at_ms: now + 30000,
+            revoked: false,
+            access: auth::Access::SessionLocal,
+        },
+        policy_allowed: true,
+        now_ms: now,
+        target: run,
+        session_id,
+        attempt_no: r.attempt_no,
+        claim,
+    };
+    let turn = TaskTurn::freeze(
+        &k,
+        request(auth::Action::ReadMatter, None),
+        Target {
+            workspace: &workspace,
+            run,
+            mail_seq: Some(mail.seq),
+        },
+        &source,
+        peer_project_agent::system_context::task_turn_rules(true),
+        32768,
+        |a| assert!(a.allowed),
+    )
+    .unwrap();
+    let facts = turn.context().untrusted_facts.join(" ");
+    assert!(facts.contains("Which path is in this Matter?"));
+    assert!(!facts.contains("Check the project readme."));
+    let lease = db::Lease {
+        seq: mail.seq,
+        owner: &writer.owner,
+        generation: mail.lease_generation,
+        version: mail.version,
+    };
+    let answer = |key| {
+        request(
+            auth::Action::AnswerWorker {
+                question_seq: mail.seq,
+            },
+            Some(auth::Claim {
+                lease,
+                operation_key: key,
+            }),
+        )
+    };
+    let response = json!({"answer":"Use the root readme for this Matter."});
+    turn.answer(&mut k, answer("answer-one"), &source, &response, |a| {
+        assert!(a.allowed)
+    })
+    .unwrap();
+    assert!(
+        turn.answer(&mut k, answer("answer-two"), &source, &response, |_| {})
+            .is_err()
+    );
+    assert!(
+        !home
+            .path()
+            .join(format!("conversations/{thread}.jsonl"))
+            .exists()
+    );
+    let after = peer_project_agent::coordination_log(
+        home.path(),
+        &peer_protocol::CoordinationLogQuery {
+            workspace_id: workspace.clone(),
+            session_id: None,
+            follow_up_epoch: None,
+            matter_id: Some(thread.into()),
+            before_cursor: None,
+            limit: None,
+        },
+    )
+    .unwrap();
     assert_eq!(
         after.items.iter().map(|item| item.kind).collect::<Vec<_>>(),
         [

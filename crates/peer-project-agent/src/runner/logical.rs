@@ -159,6 +159,19 @@ impl LogicalTurn {
             })
             .map_err(|_| "runtime_receipt_unconfirmed")
     }
+    pub(super) fn secondary_read(
+        &self,
+        approval: &Value,
+        decision: Option<bool>,
+    ) -> Result<(), ProjectError> {
+        self.account()?;
+        let mut k = self.kernel()?;
+        match decision {
+            None => k.open_secondary_read(self.token(), approval),
+            Some(approved) => k.consume_secondary_read(self.token(), approval, approved),
+        }
+        .map_err(|_| denied())
+    }
     pub(super) fn park(&self, approval: &Value) -> Result<(), ProjectError> {
         self.account()?;
         self.kernel()?
@@ -307,6 +320,30 @@ impl LogicalTurn {
         }
         messages.reverse();
         Ok(messages)
+    }
+    pub(super) fn quoted_fact(&self, id: &str) -> Result<Option<Value>, ProjectError> {
+        if self.task.is_some() || id.len() > 512 {
+            return Ok(None);
+        }
+        let k = self.kernel()?;
+        k.check_foreground_tool(self.token())
+            .map_err(|_| denied())?;
+        let h = k
+            .foreground_head(&self.workspace, &self.bot, &self.logical)
+            .map_err(|_| denied())?;
+        if h.generation != self.generation {
+            return Ok(None);
+        }
+        let snap = k
+            .interaction_snapshot(&self.workspace, &self.bot, &self.logical, None)
+            .map_err(|_| denied())?;
+        match snap.message(id) {
+            Ok(row) if row["seq"].as_i64().is_some_and(|seq| seq >= h.first_seq) => {
+                Ok(crate::vnext::conversation::message(&self.workspace, row))
+            }
+            Ok(_) | Err(db::Error::Fenced) => Ok(None),
+            Err(_) => Err(denied()),
+        }
     }
     pub(crate) fn history(&self, row: Option<&ProjectInput>) -> Result<Vec<Value>, ProjectError> {
         let k = self.kernel()?;
@@ -546,9 +583,8 @@ impl crate::NativeProjectHost {
             };
             match k.end_background(ctx.token(), end) {
                 Ok(()) => (),
-                Err(db::Error::Unknown) if matches!(&result,Ok(o) if matches!(&o.end,TurnEndKind::Failed{code} if code=="WAKE_TIMEOUT")) => {
-                    ()
-                }
+                Err(db::Error::Unknown) if matches!(&result,Ok(o) if matches!(&o.end,TurnEndKind::Failed{code} if code=="WAKE_TIMEOUT")) =>
+                    {}
                 _ => return Err(denied()),
             }
         } else {
@@ -890,7 +926,7 @@ impl LogicalTurn {
         k.transition_attempt(
             db::Operation {
                 fence: token.fence,
-                key: &format!("finish-{}", &self.turn),
+                key: &format!("finish-{}", self.turn),
             },
             &self.attempt,
             3,

@@ -1112,6 +1112,11 @@ impl Host<'_> {
                 .iter()
                 .find(|pending| pending.tool_call_id == call)
                 .ok_or(HostError("conversation_execution_changed"))?;
+            if pending.phase == peer_protocol::ConversationDispatchPhase::Dispatching
+                && ctx.reason_code == "outside_workspace_read"
+            {
+                prompt["secondaryRead"] = json!(true);
+            }
             prompt["preparedMessageId"] = json!(pending.message_id);
         }
         let result=self.wait_owned(async {

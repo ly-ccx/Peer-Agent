@@ -298,7 +298,7 @@ pub(crate) fn spawn_readme_session(
         .unwrap();
     let mut k = db::MatterKernelV10::open_live(host.data_home()).unwrap();
     let writer = k.workspace_writer_state(workspace_id).unwrap().unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = peer_project_agent::parse_iso_ms(&peer_project_agent::now_iso()).unwrap();
     let fence = db::Fence {
         workspace: workspace_id,
         owner: host.host_id(),

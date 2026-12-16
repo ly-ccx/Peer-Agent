@@ -187,10 +187,10 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
         let second = &requests[1];
         let names = tool_names_from_request(first);
         let matter_names = tool_names_from_request(second);
+        assert!(matter_names.iter().any(|n| n == "update_matter"));
         assert!(names.iter().any(|n| n == "matter_create"));
         for excluded in [
             "create_matter",
-            "update_matter",
             "read_matter",
             "matter_create",
             "matter_dispatch",

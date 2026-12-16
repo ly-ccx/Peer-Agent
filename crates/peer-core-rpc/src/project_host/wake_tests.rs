@@ -1850,6 +1850,9 @@ async fn logical_input_retry_rechecks_the_original_account_before_provider_io() 
         let task=MatterService::new(home.path()).create_user(ws,"create",serde_json::from_value(json!({
             "title":"Account check","goal":"Keep the scope","doneMeans":"No provider leakage"
         })).unwrap()).unwrap();
+        MatterService::new(home.path()).create_user(ws,"unrelated",serde_json::from_value(json!({
+            "title":"Sibling","goal":"Not part of the command","doneMeans":"unrelated-secret-canary"
+        })).unwrap()).unwrap();
         let matter = task.receipt["matterId"].as_str().unwrap();
         let bound = rt
             .host
@@ -1945,7 +1948,8 @@ async fn logical_input_retry_rechecks_the_original_account_before_provider_io() 
                 .unwrap();
             let body = read_http_request_body(&mut stream).await;
             assert!(body.contains("original-input-canary"));
-            assert!(!body.contains("No provider leakage"));
+            assert!(body.contains("No provider leakage"));
+            assert!(!body.contains("unrelated-secret-canary"));
             write_sse_reply(&mut stream, "Confirmed answer").await;
         }
         timeout(Duration::from_secs(6), async {

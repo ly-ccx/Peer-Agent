@@ -64,6 +64,21 @@ impl PermissionInput for ContinuationPermission {
                 return self.port.decide(prompt, cancel).await;
             };
             let approval = prompt["approval"].clone();
+            if prompt["secondaryRead"] == true {
+                if turn.secondary_read(&approval, None).is_err() {
+                    return LocalPermissionDecision::Unavailable;
+                }
+                let decision = self.port.decide(prompt, cancel).await;
+                let allowed = matches!(decision, LocalPermissionDecision::Approve);
+                if turn.secondary_read(&approval, Some(allowed)).is_err() {
+                    return LocalPermissionDecision::Cancel;
+                }
+                return if allowed {
+                    decision
+                } else {
+                    LocalPermissionDecision::Deny
+                };
+            }
             if turn.park(&approval).is_err() {
                 return LocalPermissionDecision::Unavailable;
             }

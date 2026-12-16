@@ -185,6 +185,15 @@ pub(super) fn authorize(
           WHERE a.logical_conversation_id=?1 AND a.state='waiting_children' AND ?2 IN (a.input_id,a.input_ref,'input-'||a.input_id)",
           params![c.logical,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
         let Some((parent, input, anchor)) = row else {
+            // A failure notice may cite a previously acknowledged Classic
+            // delegation. It must not settle any attempt or claim a new answer.
+            if m["meta"]["fallback"]==true && m["meta"]["sessionStates"].as_array().is_some_and(|states|!states.is_empty() && states.iter().all(|s|s["status"]=="failed"))
+              && let Some(anchor)=tx.query_row("SELECT a.input_ref FROM turn_attempts a JOIN input_admissions i USING(logical_conversation_id,input_id)
+                JOIN timeline_outbox o ON o.target_logical_conversation_id=a.logical_conversation_id AND o.deterministic_message_id=a.input_ref
+                WHERE a.logical_conversation_id=?1 AND i.generation=?2 AND a.state='answered' AND a.attempt_kind='foreground' AND a.input_ref=?3
+                AND o.entity_kind='input' AND json_type(o.payload_json,'$.matterId') IS NULL",params![c.logical,c.generation,key],|r|r.get::<_,String>(0)).optional()? {
+                anchors.insert(anchor);
+            }
             continue;
         };
         let mut stmt=tx.prepare("SELECT session_id,epoch,worker_id,plan_id FROM foreground_children WHERE attempt_id=? AND generation=? AND logical_conversation_id=?")?;

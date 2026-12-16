@@ -1270,6 +1270,21 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
                 {
                     continue;
                 }
+                if private.is_some()
+                    && !peer_store::matter::v10::MatterKernelV10::open_live(home)
+                        .and_then(|k| {
+                            k.approval_live(
+                                workspace,
+                                conversation,
+                                &run.identity.stream_id,
+                                approval["approvalId"].as_str().unwrap_or_default(),
+                                chrono::Utc::now().timestamp_millis(),
+                            )
+                        })
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
                 let Some(pending) = run.pending_tools.iter().find(|pending| {
                     let browser =
                         peer_protocol::browser::BrowserCapability::from_id(&pending.capability_id)
@@ -1282,8 +1297,10 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
                             approval["argsDigest"] == pending.args_digest
                         }
                         peer_protocol::ConversationDispatchPhase::Dispatching => {
-                            pending.capability_id == "local.git.query"
-                                && approval["approvalScope"].is_object()
+                            matches!(
+                                pending.capability_id.as_str(),
+                                "local.git.query" | "local.search.aggregate"
+                            ) && approval["approvalScope"].is_object()
                                 && approval["argsDigest"] != pending.args_digest
                         }
                         _ => false,

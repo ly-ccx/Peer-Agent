@@ -329,7 +329,17 @@ pub(super) fn logical_history(
         ..TurnHistory::new(inputs)
     };
     let deferred = HashSet::new();
-    for m in t.history(inputs.first())? {
+    let rows = t.history(inputs.first())?;
+    // Resolve only the quoted fact outside the model window, never its surrounding history.
+    if let Some(id) = inputs.first().and_then(|i| i.quote_refs.first())
+        && !rows.iter().any(|m| m["id"] == *id)
+        && let Some(m) = t.quoted_fact(id)?
+    {
+        history.quoted_messages.observe(&m, || {
+            m["meta"]["crossProjectObservation"] != true && !anchors.contains(id)
+        });
+    }
+    for m in rows {
         let bytes = m.to_string().len();
         history.observe(m, bytes, anchors, &deferred);
     }

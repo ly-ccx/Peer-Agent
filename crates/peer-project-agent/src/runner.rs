@@ -979,6 +979,9 @@ impl ProjectAgentRunner {
         }
         let at = now_iso();
         if let Some(t) = logical::current(ctx.conversation_id) {
+            if http_status.is_some() {
+                let _=t.private(&json!({"kind":"execution_progress","id":format!("provider-failure-{}",ctx.turn_id),"turnId":ctx.turn_id,"diagnostic":meta}));
+            }
             t.model_rejected.store(
                 code == "model_http_rejected"
                     && matches!(
@@ -6538,7 +6541,10 @@ impl ProjectAgentRunner {
         let recorded = if let Some(t) = &logical {
             let interrupted = opts.kind == "user"
                 && matches!(&final_end,TurnEndKind::Failed{code} if code=="model_stream_incomplete");
-            if interrupted || (opts.kind == "wake" && t.model_rejected.load(Ordering::Acquire)) {
+            if interrupted
+                || (matches!(opts.kind, "wake" | "user")
+                    && t.model_rejected.load(Ordering::Acquire))
+            {
                 agent_turn_msg["meta"][if interrupted {
                     "streamInterrupted"
                 } else {

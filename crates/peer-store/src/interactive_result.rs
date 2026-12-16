@@ -64,8 +64,20 @@ fn profile_identity(home: &Path, owner: &InteractiveOwner) -> Option<files::File
     let before = files::identity(&path).ok()??;
     let body = files::read(&path, 1_048_576).ok()??;
     let profile = decode(&body, 1_048_576)?;
+    let bound = match profile.get("registrationId") {
+        None | Some(Value::Null) => profile["agentConversationId"] == owner.conversation_id,
+        Some(id) => {
+            let bot = id.as_str().filter(|id| !id.is_empty())?;
+            crate::matter::MatterStore::new(home)
+                .read(&owner.workspace_id, |read| {
+                    read.ok_or(crate::matter::MatterStoreError::NotFound)?
+                        .is_registered_parent(bot, &owner.conversation_id)
+                })
+                .ok()?
+        }
+    };
     if profile["workspaceId"] != owner.workspace_id
-        || profile["agentConversationId"] != owner.conversation_id
+        || !bound
         || profile["status"] != "active"
         || profile["displayName"].as_str().is_none_or(str::is_empty)
         || !(profile["avatar"].is_object() || profile["avatar"].is_array())

@@ -345,7 +345,7 @@ impl NativeProjectHost {
                             .transition_attempt(op, &attempt, v, db::Transition::EffectUnknown)
                             .map_err(error)?;
                     }
-                    Ok(out) if matches!(&out.end,TurnEndKind::Failed{code} if code=="model_stream_incomplete") =>
+                    Ok(out) if matches!(&out.end,TurnEndKind::Failed{code} if code=="model_stream_incomplete" || (out.tool_calls>0 && code=="model_http_rejected")) =>
                     {
                         fg.kernel
                             .transition_attempt(

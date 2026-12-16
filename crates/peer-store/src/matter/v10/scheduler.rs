@@ -145,6 +145,7 @@ impl MatterKernelV10 {
             && current.mode == WorkspaceMode::Active
             && current.owner == token.record().host_id
         {
+            secondary_reads::revoke(&tx, w, chrono::Utc::now().timestamp_millis())?;
             one(tx.execute("UPDATE workspace_writer SET lease_until=0 WHERE workspace_id=? AND owner=? AND generation=? AND mode='active'",
                 params![w,current.owner,current.generation])?)?;
         }
@@ -177,7 +178,10 @@ impl MatterKernelV10 {
             workspace_id=? AND state='verified'", params![now, w])?;
                 "active"
             }
-            WorkspaceMode::Paused => "paused",
+            WorkspaceMode::Paused => {
+                secondary_reads::revoke(&tx, w, now)?;
+                "paused"
+            }
         };
         one(tx.execute("UPDATE workspace_writer SET generation=generation+(mode='paused' AND
             ?1='active'),mode=?1,projection_seq=projection_seq+1 WHERE workspace_id=?2 AND owner=?3 AND

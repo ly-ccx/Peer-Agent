@@ -459,3 +459,22 @@ CREATE TABLE foreground_artifacts(
  FOREIGN KEY(attempt_id,turn_id) REFERENCES foreground_execution_state(attempt_id,turn_id)
 ) STRICT;
 CREATE INDEX foreground_artifact_lookup ON foreground_artifacts(logical_conversation_id,generation,content_digest);
+
+CREATE TABLE secondary_read_approvals(
+ workspace_id TEXT NOT NULL, bot_id TEXT NOT NULL, logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
+ generation INTEGER NOT NULL CHECK(generation>=0), attempt_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+ tool_call_id TEXT NOT NULL, dispatch_id TEXT NOT NULL, scope_digest TEXT NOT NULL CHECK(length(scope_digest)=64),
+ approval_id TEXT PRIMARY KEY CHECK(length(approval_id)>0), host_owner TEXT NOT NULL,
+ writer_generation INTEGER NOT NULL, lease_epoch INTEGER NOT NULL,
+ phase TEXT NOT NULL CHECK(phase IN ('open','approved','denied','closed','unknown')),
+ FOREIGN KEY(attempt_id,turn_id) REFERENCES foreground_execution_state(attempt_id,turn_id),
+ UNIQUE(attempt_id,turn_id,tool_call_id,dispatch_id,scope_digest)
+) STRICT;
+CREATE UNIQUE INDEX secondary_read_open ON secondary_read_approvals(attempt_id) WHERE phase='open';
+CREATE INDEX secondary_read_unresolved ON secondary_read_approvals(workspace_id,attempt_id) WHERE phase!='closed';
+CREATE TRIGGER revoke_unconfirmed_read AFTER UPDATE OF state ON turn_attempts
+ WHEN NEW.state='effect_unknown' AND EXISTS(SELECT 1 FROM secondary_read_approvals WHERE attempt_id=NEW.attempt_id AND phase!='closed')
+ BEGIN
+ UPDATE secondary_read_approvals SET phase='unknown' WHERE attempt_id=NEW.attempt_id AND phase!='closed';
+ UPDATE foreground_execution_state SET phase='unknown' WHERE attempt_id=NEW.attempt_id AND phase='running';
+ END;

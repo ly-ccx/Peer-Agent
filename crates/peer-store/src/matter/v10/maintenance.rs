@@ -24,7 +24,8 @@ impl MaintenanceWriter {
             if matches!(
                 ctx.action,
                 Read {
-                    table_name: "foreground_approvals"
+                    table_name: "secondary_read_approvals"
+                        | "foreground_approvals"
                         | "foreground_execution_state"
                         | "foreground_artifacts"
                         | "foreground_slices"
@@ -178,6 +179,7 @@ impl MatterKernelV10 {
           EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND state='unknown')  OR EXISTS(SELECT 1
           FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?1
           AND state IN ('effect_unknown','preparing','running','parked','suspended','waiting_children')) OR EXISTS(
+          SELECT 1 FROM secondary_read_approvals WHERE workspace_id=?1 AND phase!='closed') OR EXISTS(
           SELECT 1 FROM foreground_approvals p JOIN turn_attempts a USING(attempt_id) JOIN logical_conversations l USING(logical_conversation_id)
           WHERE l.workspace_id=?1 AND p.phase!='closed') OR EXISTS(
           SELECT 1 FROM foreground_execution_state r JOIN logical_conversations l USING(logical_conversation_id)

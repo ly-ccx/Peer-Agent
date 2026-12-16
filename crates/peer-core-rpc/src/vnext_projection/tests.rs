@@ -358,6 +358,7 @@ async fn bound_submit_uses_one_logical_timeline_and_rejects_physical_writes() {
     use peer_store::matter::v10::{Fence, Operation, Run};
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("llm-providers.json"),json!({"version":2,"channels":[{"id":"mock","provider":"openai","channelId":"openai-compatible","apiKeyConfigured":true,"authMethod":"api_key","baseUrl":"http://127.0.0.1:1/v1"}],"models":[{"id":"mock-model","model":"mock","groupId":"mock","enabled":true,"apiKeyConfigured":true}]}).to_string()).unwrap();
     let engine = crate::CoreEngine::new(
         crate::CoreServerConfig::new("test", home.path().into()),
         peer_runtime::CancellationToken::new(),

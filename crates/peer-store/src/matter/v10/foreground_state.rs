@@ -230,6 +230,8 @@ impl Session {
                         .iter()
                         .find(|n| n.tool_call_id == p.tool_call_id);
                     if next.is_none() {
+                        if db.prepare("SELECT 1 FROM secondary_read_approvals WHERE attempt_id=? AND phase='open'")?.exists([&self.attempt])? {return Err(Error::Fenced)}
+                        db.execute("UPDATE secondary_read_approvals SET phase='closed' WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND dispatch_id=? AND phase IN ('approved','denied')",params![self.attempt,self.turn,p.tool_call_id,p.dispatch_id])?;
                         db.execute("UPDATE foreground_approvals SET phase='closed',version=version+1 WHERE attempt_id=? AND turn_id=? AND tool_call_id=? AND phase IN ('resumed','dispatched')",params![self.attempt,self.turn,p.tool_call_id])?;
                     } else if p.phase == Dispatch::Prepared
                         && next.is_some_and(|n| n.phase == Dispatch::Dispatching)
@@ -511,13 +513,13 @@ impl MatterKernelV10 {
         Ok(result)
     }
     /// Only the legacy process/details reader may project settled tool facts.
-    pub fn settled_foreground_rounds(
+    pub fn settled_foreground_process(
         &self,
         w: &str,
         b: &str,
         l: &str,
         message: &str,
-    ) -> Result<Option<(String, Vec<Value>)>> {
+    ) -> Result<Option<SettledForegroundProcess>> {
         super::super::erasure::check_pending(&self.db).map_err(|_| Error::Fenced)?;
         let row=self.db.query_row("SELECT r.turn_id,r.record_json,r.digest FROM turn_attempts a
           JOIN logical_conversations c USING(logical_conversation_id)
@@ -534,10 +536,25 @@ impl MatterKernelV10 {
         if m["kind"] != "agent_turn" || m["turnId"] != turn {
             return Err(Error::Corrupt);
         }
-        Ok(Some((
+        let mut spans: Vec<peer_protocol::reply_trace::ReplyTraceModelSpan> =
+            serde_json::from_value(m["meta"]["diagnosticTiming"]["modelSpans"].clone())
+                .unwrap_or_default();
+        for span in &mut spans {
+            span.text = None;
+        }
+        Ok(Some(SettledForegroundProcess {
             turn,
-            m["rounds"].as_array().cloned().unwrap_or_default(),
-        )))
+            rounds: m["rounds"].as_array().cloned().unwrap_or_default(),
+            spans,
+            summary: serde_json::from_value(m["meta"]["traceSummary"].clone()).ok(),
+        }))
     }
 }
 mod artifacts;
+
+pub struct SettledForegroundProcess {
+    pub turn: String,
+    pub rounds: Vec<Value>,
+    pub spans: Vec<peer_protocol::reply_trace::ReplyTraceModelSpan>,
+    pub summary: Option<peer_protocol::reply_trace::ReplyTraceSummary>,
+}

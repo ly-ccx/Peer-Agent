@@ -6,6 +6,8 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
     let temp = tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap().join(".peer-agent");
     let managed = home.join("projects/managed");
+    fs::create_dir_all(&home).unwrap();
+    seed_injected_model(&home);
     let host = NativeProjectHost::new(&home, "test", Some(1)).unwrap();
     let bot = host.create_managed_bot(Some(&managed), "技术调研").unwrap();
     let sibling = host.create_managed_bot(Some(&managed), "other").unwrap();
@@ -29,7 +31,9 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
     let turn = LiveDispatch {
         scope,
         workspace,
-        conversation_id: bot["profile"]["agentConversationId"].as_str().unwrap(),
+        conversation_id: &host
+            .logical_main(&host.profiles().read(scope).unwrap())
+            .unwrap(),
         anchors: &["input-test".into()],
         holds_lease: true,
     };
@@ -87,7 +91,11 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
         )
         .await
         .unwrap();
-    assert_eq!(outcome.status, "completed", "{:?}", outcome.failure_detail);
+    assert_eq!(
+        outcome.status, "completed",
+        "{} {:?}",
+        outcome.stop, outcome.failure_detail
+    );
     let plan = host
         .supervisor()
         .find_plan_by_session(scope, session)
@@ -210,6 +218,7 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
             "base",
         ],
     );
+    seed_injected_model(&home);
     let host = NativeProjectHost::new(&home, "test", Some(1)).unwrap();
     if child {
         git_cmd(&origin, &["clone", "-q", "src", "other"]);
@@ -233,7 +242,7 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
     let turn = LiveDispatch {
         scope,
         workspace: &origin,
-        conversation_id: profile.agent_conversation_id.as_deref().unwrap(),
+        conversation_id: &host.logical_main(&profile).unwrap(),
         anchors: &["worker-test".into()],
         holds_lease: true,
     };
@@ -320,6 +329,12 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
         .await
         .unwrap();
     let requests = server.requests.lock().unwrap();
+    assert!(
+        !requests.is_empty(),
+        "{} {:?}",
+        outcome.stop,
+        outcome.failure_detail
+    );
     let names: Vec<_> = requests[0]["tools"]
         .as_array()
         .unwrap()
@@ -356,17 +371,27 @@ async fn check_worker_projection(read_only: bool, required: Value, child: bool) 
     if !read_only {
         return;
     }
-    assert_eq!(outcome.status, "completed", "{:?}", outcome.failure_detail);
+    assert_eq!(
+        outcome.status, "completed",
+        "{} {:?}",
+        outcome.stop, outcome.failure_detail
+    );
     assert!(!workspace.join("probe.txt").exists());
     let plan = host
         .supervisor()
         .find_plan_by_session(scope, session)
         .unwrap();
-    let report = plan["delegationOrigin"]["reportPath"].as_str().unwrap();
+    let report = service
+        .matter_read(
+            scope,
+            &json!({"matterId":dispatch["matterId"],"includeReport":true}),
+        )
+        .unwrap();
     assert!(
-        fs::read_to_string(spec.parent().unwrap().join(report))
-            .unwrap()
-            .contains("Inspected the repository.")
+        report["reportContent"]
+            .as_str()
+            .is_some_and(|s| s.contains("Inspected the repository.")),
+        "{report}"
     );
     let worker = plan["delegationOrigin"]["workerConversationId"]
         .as_str()

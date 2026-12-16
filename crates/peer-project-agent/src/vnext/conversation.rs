@@ -95,9 +95,10 @@ pub fn window(
     opts: &ReadConversationOptions,
     quiet: &mut QuietWindow,
 ) -> Value {
-    let rounds = |id: &str| k.settled_foreground_rounds(main.workspace, main.bot, main.logical, id);
+    let rounds =
+        |id: &str| k.settled_foreground_process(main.workspace, main.bot, main.logical, id);
     if let Some(id) = opts.process_for.as_deref() {
-        let Ok(Some((turn, rows))) = rounds(id) else {
+        let Ok(Some(process)) = rounds(id) else {
             if let Ok(snap) = k.interaction_snapshot(main.workspace, main.bot, main.logical, None)
                 && let Ok(row) = snap.message(id)
                 && row["entityKind"] == "legacy"
@@ -110,11 +111,11 @@ pub fn window(
             }
             return json!({"ok":false,"code":"NOT_FOUND"});
         };
-        let safe:Vec<_>=rows.iter().map(|r|{
+        let safe:Vec<_>=process.rounds.iter().map(|r|{
             let calls:Vec<_>=r["toolCalls"].as_array().into_iter().flatten().map(|c|json!({"toolCallId":c["toolCallId"],"name":c["name"],"evidenceRef":c["evidenceRef"],"status":c["status"]})).collect();
             json!({"toolCalls":calls})
         }).collect();
-        return json!({"ok":true,"conversationId":main.logical,"messages":[{"kind":"agent_turn","id":turn,"turnId":turn,"rounds":safe}]});
+        return json!({"ok":true,"conversationId":main.logical,"messages":[{"kind":"agent_turn","id":process.turn,"turnId":process.turn,"rounds":safe,"traceModelSpans":process.spans,"meta":{"traceSummary":process.summary}}]});
     }
     let before = opts.before.as_deref().filter(|id| !id.is_empty());
     let limit = opts.limit.unwrap_or(50).clamp(1, 100);
@@ -156,9 +157,9 @@ pub fn window(
         }
         if m["kind"] == "agent_reply"
             && let Some(id) = m["id"].as_str()
-            && let Ok(Some((_, rows))) = rounds(id)
+            && let Ok(Some(process)) = rounds(id)
         {
-            let steps = crate::direct_steps::project(&rows);
+            let steps = crate::direct_steps::project(&process.rounds);
             if !steps.is_empty() {
                 m["directSteps"] = json!(steps);
             }
@@ -230,10 +231,10 @@ pub(crate) fn interactions(
             }
             if m["kind"] == "agent_reply"
                 && let Some(id) = m["id"].as_str()
-                && let Some((_, rows)) =
-                    k.settled_foreground_rounds(main.workspace, main.bot, main.logical, id)?
+                && let Some(process) =
+                    k.settled_foreground_process(main.workspace, main.bot, main.logical, id)?
             {
-                let steps = crate::direct_steps::project(&rows);
+                let steps = crate::direct_steps::project(&process.rounds);
                 if !steps.is_empty() {
                     m["directSteps"] = json!(steps);
                 }

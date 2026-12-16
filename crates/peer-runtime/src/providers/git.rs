@@ -129,7 +129,6 @@ impl PreparedEffect for ReadGit {
             .port
             .take()
             .ok_or(HostError("execution_admission_closed"))?;
-        let conversation = call.conversation_id().to_owned();
         let limit = crate::git_read::input(&self.args)
             .map_err(|e| HostError(e.code))?
             .limit;
@@ -182,7 +181,7 @@ impl PreparedEffect for ReadGit {
             let guard = port.blocking_guard();
             let task = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                presentation::save(&self.home, &conversation, observation, limit, &guard)
+                presentation::save(&self.home, &call, observation, limit, &guard)
             });
             task.await
                 .unwrap_or_else(|_| EffectOutcome::failed("execution_outcome_unknown"))
