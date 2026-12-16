@@ -18,9 +18,7 @@ mod collaboration;
 mod erasure;
 mod execution;
 pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifact};
-pub use collaboration::{
-    MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease, RunLeaseExpiry,
-};
+pub use collaboration::{MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease};
 pub use erasure::MatterErasureReceipt;
 
 const MATTER_CLOCK_INDEX: &str = "CREATE INDEX IF NOT EXISTS matter_active_clock ON matters(scope, needs_you, last_effective_change_at DESC, number DESC) WHERE status NOT IN ('delivered','cancelled');";

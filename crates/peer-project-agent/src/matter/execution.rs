@@ -965,7 +965,10 @@ impl MatterService {
             };
             let replaced_worker_wait =
                 new_run && worker_wait_run(&doc).is_some_and(|waiting| waiting != session);
-            let running_without_gate = run["state"] == "running"
+            let running_without_gate = (run["state"] == "running"
+                || (run["state"] == "queued"
+                    && doc["status"] == "pending"
+                    && plan["checkpointRun"].is_string()))
                 && doc["waiting"]["source"]["kind"] != "user_decision"
                 && (!new_run || doc["status"] != "waiting");
             if doc["cancelSettling"] != true && (replaced_worker_wait || running_without_gate) {

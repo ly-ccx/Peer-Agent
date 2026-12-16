@@ -183,14 +183,6 @@ impl MatterWrite<'_> {
     }
 }
 
-/// Host evidence used when reclaiming an expired execution lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunLeaseExpiry {
-    Live,
-    Unstarted,
-    Interrupted,
-}
-
 impl MatterStore {
     pub fn append_matter_event(
         &self,
@@ -460,116 +452,30 @@ impl MatterStore {
         })
     }
 
-    /// Expires this database's active run leases only. It never opens
-    /// `execution-resources.sqlite`.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn reclaim_expired_run_leases(&self, now_ms: i64) -> MatterStoreResult<u64> {
-        let ended_at = epoch_ms_to_iso(now_ms);
-        Ok(self
-            .reclaim_expired_run_leases_with_filter(None, now_ms, &ended_at, |_| {
-                RunLeaseExpiry::Interrupted
-            })?
-            .len() as u64)
-    }
-
-    /// Expiry fences the precise epoch. Without authoritative evidence the
-    /// operation stays unknown and cannot be dispatched or finalized again.
-    pub fn reclaim_expired_run_leases_with_filter(
-        &self,
-        scope: Option<&str>,
-        now_ms: i64,
-        ended_at: &str,
-        mut classify: impl FnMut(&MatterRunLease) -> RunLeaseExpiry,
-    ) -> MatterStoreResult<Vec<MatterRunLease>> {
-        let Some(workspace) = scope else {
-            let scopes=self.read("",|read|->MatterStoreResult<Vec<String>>{
-                let Some(r)=read else{return Ok(Vec::new())};
-                let mut query=r.db.prepare("SELECT DISTINCT m.scope FROM matter_run_leases l JOIN matters m USING(matter_id) WHERE l.state='active' AND l.heartbeat_at_ms+l.ttl_ms<=?")?;
-                Ok(query.query_map([now_ms],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        let scopes=self.read("",|read|->MatterStoreResult<Vec<String>>{
+            let Some(r)=read else{return Ok(Vec::new())};
+            let mut query=r.db.prepare("SELECT DISTINCT m.scope FROM matter_run_leases l JOIN matters m USING(matter_id) WHERE l.state='active' AND l.heartbeat_at_ms+l.ttl_ms<=?")?;
+            Ok(query.query_map([now_ms],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let mut expired = 0;
+        for workspace in scopes {
+            expired += self.write(&workspace, |tx| -> MatterStoreResult<usize> {
+                super::v10::expire_runs(
+                    tx.read.db,
+                    super::v10::Fence {
+                        workspace: &workspace,
+                        owner: "fixture",
+                        generation: 0,
+                        now: now_ms,
+                    },
+                    32,
+                )
+                .map_err(|_| MatterStoreError::Unavailable)
             })?;
-            let mut expired = Vec::new();
-            for ws in scopes {
-                expired.extend(self.reclaim_in_workspace(&ws, now_ms, ended_at, &mut classify)?);
-            }
-            return Ok(expired);
-        };
-        self.reclaim_in_workspace(workspace, now_ms, ended_at, &mut classify)
-    }
-    fn reclaim_in_workspace(
-        &self,
-        workspace: &str,
-        now_ms: i64,
-        ended_at: &str,
-        classify: &mut dyn FnMut(&MatterRunLease) -> RunLeaseExpiry,
-    ) -> MatterStoreResult<Vec<MatterRunLease>> {
-        self.write(workspace, |tx| {
-
-            let candidates = {
-                let mut stmt = tx.read.db.prepare(
-                    "SELECT l.run_id, l.matter_id, l.fencing_token, l.heartbeat_at_ms, l.ttl_ms, l.state, m.scope, l.follow_up_epoch
-                     FROM matter_run_leases l
-                     LEFT JOIN matters m ON m.matter_id = l.matter_id
-                     WHERE l.state='active' AND l.heartbeat_at_ms + l.ttl_ms <= ?1
-                       AND m.scope = ?2",
-                )?;
-                let rows = stmt.query_map(params![now_ms, workspace], |row| {
-                    Ok((
-                        MatterRunLease {
-                            run_id: row.get(0)?,
-                            matter_id: row.get(1)?,
-                            fencing_token: row.get(2)?,
-                            heartbeat_at_ms: row.get(3)?,
-                            ttl_ms: row.get(4)?,
-                            state: row.get(5)?,
-                            follow_up_epoch: row.get(7)?,
-                        },
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                })?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
-
-            let mut reclaimed = Vec::new();
-            for (mut lease, _) in candidates {
-                let expiry = classify(&lease);
-                if expiry == RunLeaseExpiry::Live {
-                    continue;
-                }
-                let updated_lease = tx.read.db.execute(
-                    "UPDATE matter_run_leases
-                     SET state='expired', updated_at=?1
-                     WHERE run_id=?2 AND state='active'",
-                    params![now_ms.to_string(), lease.run_id],
-                )?;
-                if updated_lease == 0 {
-                    continue;
-                }
-                lease.state = "expired".to_owned();
-                if expiry == RunLeaseExpiry::Unstarted {
-                    reclaimed.push(lease);
-                    continue;
-                }
-
-                let changed=tx.db.execute("UPDATE matter_runs SET state='effect_unknown',version=version+1
-                    WHERE scope=? AND matter_id=? AND (run_id=? OR session_id=?) AND epoch=? AND state IN ('running','waiting','stopping')
-                    AND run_id IN (SELECT run_id FROM authorized_run_slots WHERE matter_id=?)",
-                    params![workspace,lease.matter_id,lease.run_id,lease.run_id,lease.follow_up_epoch,lease.matter_id])?;
-                if changed==1 {
-                    let key=format!("lease-expired:{}:{}:{}",lease.run_id,lease.follow_up_epoch,lease.fencing_token);
-                    let payload=json!({"reason":"run_lease_expired","runId":lease.run_id,"fencingToken":lease.fencing_token,"endedAt":ended_at});
-                    tx.append_matter_event(&lease.matter_id,MatterEventDraft{
-                        event_id:key.clone(),kind:"progress".into(),author_role:"host".into(),author_id:"host".into(),
-                        run_id:Some(lease.run_id.clone()),reply_to_event_id:None,blocking:false,body:"Worker lease expired; reconciliation required.".into(),
-                        payload_json:payload.to_string(),artifact_path:None,artifact_sha256:None,created_at:ended_at.into(),
-                    })?;
-                    tx.activity(&lease.matter_id,&mut super::Activity{
-                        activity_id:key.clone(),seq:0,kind:"status_changed".into(),actor_kind:"host".into(),body:String::new(),
-                        payload,operation_id:key,created_at:ended_at.into()
-                    })?;
-                }
-                reclaimed.push(lease);
-            }
-            Ok(reclaimed)
-        })
+        }
+        Ok(expired as u64)
     }
 }
 
@@ -973,12 +879,6 @@ fn valid_token(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
-}
-
-fn epoch_ms_to_iso(now_ms: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-        .unwrap_or_else(|| now_ms.to_string())
 }
 
 fn posix_relative(path: &str) -> bool {

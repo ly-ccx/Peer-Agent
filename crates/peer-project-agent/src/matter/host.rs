@@ -4,7 +4,7 @@ use super::*;
 use crate::{ProjectError, SessionSupervisor};
 #[cfg(test)]
 use peer_store::ConversationStore;
-use peer_store::matter::{OutboxIntent, RunLeaseExpiry};
+use peer_store::matter::OutboxIntent;
 
 #[cfg(all(test, unix))]
 mod external_checkout_tests;
@@ -39,99 +39,6 @@ impl MatterError {
         };
         ProjectError::code(code)
     }
-}
-
-fn classify_expired_lease(home: &Path, plan: &Value, meta: &Value) -> RunLeaseExpiry {
-    let origin = &plan["delegationOrigin"];
-    let external = matches!(
-        origin["workerRuntimeSelection"]["binding"]["kind"].as_str(),
-        Some("codex" | "claude_code" | "acp")
-    );
-    let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
-    let admission = &origin["runtimeAdmission"];
-    let admitted = !admission.is_null() && admission["epoch"].as_u64().is_none_or(|at| at == epoch);
-    let external_session = (meta["externalSessionRef"].is_string()
-        || meta["externalSessionAlive"] == true)
-        && meta["externalSessionEpoch"]
-            .as_u64()
-            .or_else(|| meta["epoch"].as_u64())
-            .is_none_or(|at| at == epoch);
-    let mut unstarted = external
-        && origin["runtimeOutcome"] != "unknown"
-        && !admitted
-        && !external_session
-        && meta["unknownOutcome"] != true;
-    if let Some(host_plan) = crate::host_resource_plan_from_plan(plan) {
-        let resources = home.join("project-runtime/execution-resources.sqlite");
-        match resources.try_exists() {
-            Ok(false) => {}
-            Ok(true) => {
-                let Ok(store) = peer_store::ExecutionResourceStore::open_existing(home) else {
-                    return RunLeaseExpiry::Interrupted;
-                };
-                let Ok(claims) = store.claims_for(&host_plan) else {
-                    return RunLeaseExpiry::Interrupted;
-                };
-                let Ok(holds_checkout) = store.has_worker_checkout(
-                    origin["workspaceId"].as_str().unwrap_or_default(),
-                    origin["sessionId"].as_str().unwrap_or_default(),
-                ) else {
-                    return RunLeaseExpiry::Interrupted;
-                };
-                unstarted &= claims.is_empty() && !holds_checkout;
-                if claims.iter().any(|claim| {
-                    claim["state"] == "active"
-                        && claim["claimId"]
-                            .as_str()
-                            .and_then(|id| store.owner_status(id).ok().flatten())
-                            .is_none_or(|status| status.live)
-                }) {
-                    return RunLeaseExpiry::Live;
-                }
-            }
-            Err(_) => return RunLeaseExpiry::Interrupted,
-        }
-    } else {
-        unstarted = false;
-    }
-    if unstarted {
-        RunLeaseExpiry::Unstarted
-    } else {
-        RunLeaseExpiry::Interrupted
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn expiry_classifies_transport_evidence_for_the_current_follow_up_epoch() {
-    let home = tempfile::tempdir().unwrap();
-    let mut plan = json!({
-        "planId":"plan",
-        "delegationOrigin":{
-            "sessionId":"session","workspaceId":"scope","followUpEpoch":1,
-            "workerRuntimeSelection":{"binding":{"kind":"acp"}},
-            "runtimeAdmission":{"epoch":0}
-        },
-    });
-    let mut meta = json!({
-        "epoch":1,"externalSessionEpoch":0,
-        "externalSessionRef":"resumable","externalSessionAlive":false,
-    });
-    assert_eq!(
-        classify_expired_lease(home.path(), &plan, &meta),
-        RunLeaseExpiry::Unstarted
-    );
-    plan["delegationOrigin"]["runtimeAdmission"]["epoch"] = json!(1);
-    assert_eq!(
-        classify_expired_lease(home.path(), &plan, &meta),
-        RunLeaseExpiry::Interrupted
-    );
-    plan["delegationOrigin"]["runtimeAdmission"] = Value::Null;
-    meta["externalSessionEpoch"] = json!(1);
-    assert_eq!(
-        classify_expired_lease(home.path(), &plan, &meta),
-        RunLeaseExpiry::Interrupted
-    );
 }
 
 impl MatterService {
@@ -306,69 +213,6 @@ impl MatterService {
                             .unwrap_or(false)
             })
         })
-    }
-
-    pub(crate) fn reclaim_expired_runs(
-        &self,
-        supervisor: &SessionSupervisor,
-        scope: &str,
-    ) -> Result<usize> {
-        let now_iso = now();
-        let now_ms = crate::parse_iso_ms(&now_iso).unwrap_or_default();
-        self.reclaim_expired_runs_at(supervisor, scope, now_ms, &now_iso)
-    }
-
-    pub(crate) fn reclaim_expired_runs_at(
-        &self,
-        supervisor: &SessionSupervisor,
-        scope: &str,
-        now_ms: i64,
-        ended_at: &str,
-    ) -> Result<usize> {
-        if !self
-            .home
-            .join(peer_store::matter::MATTER_DATABASE)
-            .is_file()
-        {
-            return Ok(0);
-        }
-        let _transition = supervisor.transition_lock_for_matter()?;
-        let mut episodes = std::collections::HashMap::new();
-        let reclaimed = self.store.reclaim_expired_run_leases_with_filter(
-            Some(scope),
-            now_ms,
-            ended_at,
-            |lease| {
-                let Some(plan) = supervisor.find_plan_by_session(scope, &lease.run_id) else {
-                    return RunLeaseExpiry::Interrupted;
-                };
-                if plan["delegationOrigin"]["followUpEpoch"]
-                    .as_u64()
-                    .unwrap_or_default()
-                    != lease.follow_up_epoch
-                {
-                    return RunLeaseExpiry::Unstarted;
-                }
-                if plan["delegationOrigin"]["phase"] != "running" {
-                    return RunLeaseExpiry::Unstarted;
-                }
-                let expiry = classify_expired_lease(
-                    &self.home,
-                    &plan,
-                    &self.meta(&lease.matter_id, &lease.run_id),
-                );
-                episodes.insert(lease.run_id.clone(), (plan, expiry));
-                expiry
-            },
-        )?;
-        for lease in &reclaimed {
-            if let Some((plan, expiry)) = episodes.remove(&lease.run_id) {
-                supervisor
-                    .settle_expired_matter_lease(plan, expiry)
-                    .map_err(MatterError::RuntimeRejected)?;
-            }
-        }
-        Ok(reclaimed.len())
     }
 
     /// Only control intents may execute here. Worker outcomes enter through
@@ -824,150 +668,103 @@ mod fair_delivery_tests {
 
     #[test]
     fn expired_run_lease_reclaims_zombie_without_false_settlement() {
+        check_unknown(true)
+    }
+    #[test]
+    fn unknown_worker_never_emits_a_settled_mail() {
+        check_unknown(false)
+    }
+    fn check_unknown(expire: bool) {
+        use crate::NativeProjectHost;
+        use peer_store::matter::v10 as db;
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-        let (entry, profile) = host
-            .bind_workspace(workspace.path(), Some("LeaseBot"))
-            .unwrap();
-        let scope = &entry.workspace_id;
-        let main = profile.agent_conversation_id.as_deref().unwrap();
+        let host = NativeProjectHost::new(home.path(), "supersession", Some(1)).unwrap();
+        let (entry, profile) = host.bind_workspace(workspace.path(), None).unwrap();
+        let scope = entry.workspace_id;
+        host.ensure_lease(&scope).unwrap();
+        let parent = profile.agent_conversation_id.unwrap();
         let service = MatterService::new(home.path());
         let opened = service
-            .create_user(
-                scope,
-                "create-lease-matter",
-                Brief {
-                    title: "Lease expiry recovery".into(),
-                    goal: "Ensure crashed worker stops showing Working".into(),
-                    constraints: vec![],
-                    done_means: DoneMeans::Text("Recover cleanly".into()),
+            .dispatch_supervised(
+                host.supervisor(),
+                &LiveDispatch {
+                    scope: &scope,
+                    workspace: workspace.path(),
+                    conversation_id: &parent,
+                    anchors: &["input".to_owned()],
+                    holds_lease: true,
                 },
+                &json!({"operationId":"dispatch", "title":"Check the specification",
+                "goal":"Verify the assigned work", "doneMeans":"Verification complete",
+                "deliveryContract":"research_report","specBody":"The specification is available here.", "isolation":"none"}),
             )
             .unwrap();
-        let matter = matter_id(&opened.receipt).unwrap();
-        let session_id = "run-expired-1";
-        let plan_id = "plan-expired-1";
-        let started_at = "2026-12-10T01:00:00.000Z";
-        let plan = json!({
-            "planId": plan_id,
-            "title": "Worker run",
-            "status": "executing",
-            "createdAt": started_at,
-            "updatedAt": started_at,
-            "tasks": [],
-            "runner": { "status": "running" },
-            "delegationOrigin": {
-                "workspaceId": scope,
-                "sessionId": session_id,
-                "parentConversationId": main,
-                "phase": "running",
-                "matterId": matter,
-                "matterExecutionMode": "write",
-                "matterBriefRevision": 1,
-                "followUpEpoch": 0,
-                "workerRuntimeSelection": {"binding":{"kind":"acp"}},
-                "runtimeAdmission": {"epoch":0,"identity":{"runId":plan_id}},
-            }
-        });
-        host.supervisor().save_plan_json(&plan).unwrap();
-        let running_run = json!({
-            "sessionId": session_id,
-            "followUpEpoch": 0,
-            "workspaceId": scope,
-            "planId": plan_id,
-            "role": "worker",
-            "executionMode": "write",
-            "state": "running",
-            "hostStatus": "running",
-            "startedAt": started_at,
-            "endedAt": null,
-            "git": { "isolation": "worktree" },
-            "briefRevision": 1,
-        });
-        service
-            .store
-            .write(scope, |tx| -> Result<()> {
-                let mut doc = tx.get(matter)?;
-                let versions = current_versions(&doc);
-                set_state(&mut doc, Status::InProgress, None)?;
-                doc["activeRunId"] = json!(session_id);
-                bump(&mut doc, true);
-                tx.replace(matter, versions, &doc)?;
-                tx.link_run(matter, session_id, 0, &running_run)?;
-                Ok(())
-            })
-            .unwrap();
-        let start_ms = 1_765_328_400_000_i64;
+
+        let matter = opened["matterId"].as_str().unwrap();
+        let session = opened["runId"].as_str().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
         let lease = service
             .store
-            .acquire_run_lease(scope, matter, session_id, start_ms)
-            .unwrap();
-        assert_eq!(lease.state, "active");
-
-        // Before TTL expires, nothing is reclaimed.
-        assert_eq!(
-            service
-                .reclaim_expired_runs_at(
-                    host.supervisor(),
-                    scope,
-                    start_ms + 30_000,
-                    "2026-12-10T01:00:30.000Z",
-                )
-                .unwrap(),
-            0
-        );
-
-        // After TTL expires with no live OS process, lease + run + plan exit running and wake parent.
-        let ended_at = "2026-12-10T01:02:00.000Z";
-        assert_eq!(
-            service
-                .reclaim_expired_runs_at(host.supervisor(), scope, start_ms + 120_000, ended_at)
-                .unwrap(),
-            1
-        );
-        let detail = service.get(scope, matter, &DetailPage::default()).unwrap();
-        assert!(
-            detail["matter"]["activeRunId"].is_null(),
-            "expired run lease must clear stale activeRunId, got {}",
-            detail["matter"]["activeRunId"]
-        );
-        let run = &detail["runs"][0];
-        assert_eq!(run["state"], "unknown");
-        assert_eq!(run["hostStatus"], "interrupted");
-        assert_eq!(run["endedAt"], ended_at);
-
-        let (lifecycle, _) = peer_protocol::project_matter::derive_matter_lifecycle(
-            &detail["matter"],
-            detail["runs"].as_array().unwrap(),
-            &[],
-        );
-        assert_ne!(
-            lifecycle,
-            peer_protocol::project_matter::MatterLifecycleState::Working
-        );
-
-        let events = service
-            .store
-            .list_matter_events(scope, matter, 0, 20)
-            .unwrap();
-        assert!(
-            events
-                .iter()
-                .any(|ev| ev.run_id.as_deref() == Some(session_id) && ev.kind == "progress")
-        );
-
-        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
-            .unwrap();
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM worker_mailbox WHERE matter_id=? AND kind='settled'",
-                [matter],
-                |r| r.get::<_, usize>(0)
+            .acquire_worker_run_lease(
+                &scope,
+                matter,
+                session,
+                0,
+                if expire { now - 60000 } else { now },
             )
-            .unwrap(),
-            0
-        );
+            .unwrap();
+        let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+        let w = k.workspace_writer_state(&scope).unwrap().unwrap();
+        let fence = db::Fence {
+            workspace: &scope,
+            owner: &w.owner,
+            generation: w.generation,
+            now,
+        };
+        for _ in 0..2 {
+            let op = db::Operation {
+                fence,
+                key: "unknown-execution",
+            };
+            if expire {
+                assert_eq!(k.reclaim_expired_leases_batch(op, 32).unwrap().runs, 1);
+            } else {
+                k.retain_unknown_execution(
+                    op,
+                    db::Run {
+                        matter,
+                        run: &lease.run_id,
+                        epoch: 0,
+                        version: 2,
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let conn =
+            rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+                .unwrap();
+        for (table, count) in [
+            ("worker_mailbox WHERE kind='settled'", 0),
+            ("matter_results", 0),
+            (
+                "timeline_outbox WHERE entity_kind='execution_unknown' AND payload_json->>'transition'='outcome_unknown'",
+                1,
+            ),
+            (
+                "matter_activities WHERE projection_kind='execution_unknown'",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                count,
+                "{table}"
+            );
+        }
         assert!(
             host.conversations()
                 .read_metadata(matter)
@@ -975,10 +772,18 @@ mod fair_delivery_tests {
                 .metadata
                 .is_none()
         );
-
-        // Reconciliation preserves the recorded interruption and timer even
-        // though the effects of the interrupted plan are still unknown.
-        service.pump(host.supervisor(), scope, main).unwrap();
+        let detail = service.get(&scope, matter, &DetailPage::default()).unwrap();
+        let run = &detail["runs"][0];
+        assert_eq!(run["state"], "unknown");
+        assert_eq!(run["hostStatus"], "awaiting_outcome");
+        assert!(run["endedAt"].is_null());
+        assert_eq!(run["failureStage"], "outcome_unknown");
+        let plan = host
+            .supervisor()
+            .find_plan_by_session(&scope, session)
+            .unwrap();
+        assert_eq!(plan["delegationOrigin"]["runtimeOutcome"], "unknown");
+        assert_eq!(plan["delegationOrigin"]["phase"], "awaiting_outcome");
         let error =
             ProjectError::from(peer_protocol::project_matter::WorkerCheckoutFailure::LeaseChanged);
         assert!(
@@ -990,143 +795,10 @@ mod fair_delivery_tests {
         assert!(
             !host
                 .supervisor()
-                .fail_worker_session(scope, session_id, &error, true)
+                .fail_worker_session(&scope, session, &error, true)
                 .unwrap()
         );
-        service.pump(host.supervisor(), scope, main).unwrap();
-        let receipts: Vec<_> = host
-            .conversations()
-            .read_execution_history(main)
-            .unwrap()
-            .history
-            .messages
-            .into_iter()
-            .filter(|row| row["card"] == "matter_run_failure")
-            .collect();
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(receipts[0]["cards"][0]["transition"], "outcome_unknown");
-        let plan = host
-            .supervisor()
-            .find_plan_by_session(scope, session_id)
-            .unwrap();
-        assert_eq!(plan["delegationOrigin"]["runtimeOutcome"], "unknown");
-        assert_eq!(plan["delegationOrigin"]["phase"], "awaiting_outcome");
-        let after_pump = service.get(scope, matter, &DetailPage::default()).unwrap();
-        assert_eq!(after_pump["runs"][0]["state"], "unknown");
-        assert_eq!(after_pump["runs"][0]["hostStatus"], "interrupted");
-        assert_eq!(after_pump["runs"][0]["endedAt"], ended_at);
     }
-
-    #[test]
-    fn unknown_worker_never_emits_a_settled_mail() {
-        let home = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
-        let (entry, profile) = host
-            .bind_workspace(workspace.path(), Some("TransitionBot"))
-            .unwrap();
-        let scope = &entry.workspace_id;
-        let main = profile.agent_conversation_id.as_deref().unwrap();
-        let service = MatterService::new(home.path());
-        let opened = service
-            .create_user(
-                scope,
-                "create-transition",
-                Brief {
-                    title: "Abnormal transition wake".into(),
-                    goal: "Notify parent when worker crashes into unknown".into(),
-                    constraints: vec![],
-                    done_means: DoneMeans::Text("Deliver the scheduled notice".into()),
-                },
-            )
-            .unwrap();
-        let matter = matter_id(&opened.receipt).unwrap();
-        let session_id = "run-crash-1";
-        let plan_id = "plan-crash-1";
-        let t0 = "2026-12-10T03:00:00.000Z";
-        let t1 = "2026-12-10T03:05:00.000Z";
-        let running_run = json!({
-            "sessionId": session_id,
-            "followUpEpoch": 0,
-            "workspaceId": scope,
-            "planId": plan_id,
-            "role": "worker",
-            "executionMode": "write",
-            "state": "running",
-            "hostStatus": "running",
-            "startedAt": t0,
-            "endedAt": null,
-            "git": { "isolation": "worktree" },
-            "briefRevision": 1,
-        });
-        service
-            .store
-            .write(scope, |tx| -> Result<()> {
-                tx.link_run(matter, session_id, 0, &running_run)?;
-                Ok(())
-            })
-            .unwrap();
-
-        // Plan transitions to awaiting_outcome / unknown.
-        let crashed_plan = json!({
-            "planId": plan_id,
-            "title": "Crashed worker",
-            "status": "paused",
-            "createdAt": t0,
-            "updatedAt": t1,
-            "tasks": [],
-            "runner": {
-                "status": "blocked",
-                "blockedReason": "execution_outcome_unknown",
-            },
-            "delegationOrigin": {
-                "workspaceId": scope,
-                "sessionId": session_id,
-                "parentConversationId": main,
-                "phase": "awaiting_outcome",
-                "runtimeOutcome": "unknown",
-                "matterId": matter,
-                "matterExecutionMode": "write",
-                "matterBriefRevision": 1,
-                "followUpEpoch": 0,
-            }
-        });
-        host.supervisor().save_plan_json(&crashed_plan).unwrap();
-
-        service.pump(host.supervisor(), scope, main).unwrap();
-        let detail = service.get(scope, matter, &DetailPage::default()).unwrap();
-        assert_eq!(detail["runs"][0]["state"], "unknown");
-        assert_eq!(detail["runs"][0]["endedAt"], t1);
-        assert_eq!(detail["runs"][0]["failureStage"], "outcome_unknown");
-        let history = host.conversations().read_execution_history(main).unwrap();
-        let failures: Vec<_> = history
-            .history
-            .messages
-            .iter()
-            .filter(|row| row["card"] == "matter_run_failure")
-            .collect();
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0]["cards"][0]["transition"], "outcome_unknown");
-        let db = rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
-            .unwrap();
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM worker_mailbox WHERE matter_id=? AND kind='settled'",
-                [matter],
-                |r| r.get::<_, usize>(0)
-            )
-            .unwrap(),
-            0
-        );
-        assert!(
-            host.conversations()
-                .read_metadata(matter)
-                .unwrap()
-                .metadata
-                .is_none()
-        );
-    }
-
     #[test]
     fn reconcile_runs_keeps_prior_settlement_across_auto_gc_while_successor_waits() {
         let home = tempfile::tempdir().unwrap();

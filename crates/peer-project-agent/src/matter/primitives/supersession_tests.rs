@@ -1,6 +1,5 @@
 use super::*;
 use crate::{NativeProjectHost, SessionSupervisor};
-use peer_store::ConversationStore;
 use tempfile::TempDir;
 
 struct Fixture {
@@ -1370,7 +1369,7 @@ fn ambiguous_upgrade_leaves_old_lease_meta_and_plan_untouched() {
 }
 
 #[test]
-fn thread_handoff_uses_direct_tail() {
+fn thread_handoff_uses_registered_logical_parent_after_legacy_tail() {
     let f = Fixture::new();
     let turn = LiveDispatch {
         scope: &f.scope,
@@ -1394,11 +1393,15 @@ fn thread_handoff_uses_direct_tail() {
     let next = handoff().unwrap();
     let plan = f.plan(next["runId"].as_str().unwrap());
     crate::supervisor::parent_coordination::assert_matter_target(&plan, &f.matter);
-    assert_eq!(plan["delegationOrigin"]["parentConversationId"], tail);
+    let parent = &plan["delegationOrigin"]["parentConversationId"];
+    assert_ne!(parent, tail);
     assert_eq!(
-        plan["delegationOrigin"]["matterThreadConversationId"],
-        f.matter
+        *parent,
+        f.supervisor()
+            .matter_parent(&f.scope, &f.matter, &f.parent)
+            .unwrap()
     );
+    assert!(plan["delegationOrigin"]["matterThreadConversationId"].is_null());
 }
 
 #[test]
@@ -1409,9 +1412,11 @@ fn thread_handoff_refuses_invalid_parent_before_stopping() {
     let report = peer_store::MatterFiles::new(f.home.path())
         .write_run_report(&f.matter, &f.run, 1, "Original report")
         .unwrap();
-    ConversationStore::new(f.home.path())
-        .fixture_edit_metadata(&f.parent, |row| row["workspaceId"] = json!("foreign"))
-        .unwrap();
+    let path = crate::BotProfileStore::new(f.home.path()).profile_file(&f.scope);
+    let original = std::fs::read(&path).unwrap();
+    let mut profile: Value = serde_json::from_slice(&original).unwrap();
+    profile["registrationId"] = json!(uuid::Uuid::new_v4().to_string());
+    std::fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
     let turn = LiveDispatch {
         scope: &f.scope,
         workspace: f.workspace.path(),
@@ -1427,6 +1432,8 @@ fn thread_handoff_refuses_invalid_parent_before_stopping() {
     assert!(
         matches!(result,Err(MatterError::RuntimeRejected(e)) if e.code=="coordination_binding_invalid")
     );
+    assert!(f.supervisor().list_workspace_plans(&f.scope).is_empty());
+    std::fs::write(&path, original).unwrap();
     assert_eq!(f.document(), doc);
     assert_eq!(f.plan(&f.run), plan);
     assert_eq!(f.supervisor().list_workspace_plans(&f.scope).len(), 1);

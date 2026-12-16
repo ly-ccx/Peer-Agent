@@ -175,7 +175,15 @@ impl MatterKernelV10 {
                 return Err(Error::Conflict)
             }
             one(db.execute("UPDATE matter_runs SET state='effect_unknown',version=version+1 WHERE run_id=? AND version=?",params![r.run,r.version])?)?;
+            notify_unknown(db,op.fence,r.matter,r.run)?;
             Ok(r.run.to_owned())
         })
     }
+}
+
+pub(super) fn notify_unknown(db: &Connection, f: Fence, matter: &str, run: &str) -> Result<()> {
+    let l:String=db.query_row("UPDATE matters SET revision=revision+1,changed_at=? WHERE scope=? AND matter_id=? RETURNING logical_conversation_id",params![f.now,f.workspace,matter],|row|row.get(0))?;
+    let payload = json!({"kind":"outcome_unknown","matterId":matter,"runId":run,"transition":"outcome_unknown"});
+    v10_timeline::enqueue(db, f, &l, "execution_unknown", run, "notice", &payload)?;
+    Ok(())
 }

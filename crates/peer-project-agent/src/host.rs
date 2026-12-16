@@ -3984,6 +3984,9 @@ impl NativeProjectHost {
         use peer_store::matter::v10::{Error, MatterKernelV10};
         let mut k = MatterKernelV10::open_live(&self.data_home).map_err(|err| match err {
             Error::Version(0..=9) => ProjectError::code("offline_cutover_required"),
+            #[cfg(test)]
+            other => ProjectError::new("MATTER_STORE_UNAVAILABLE", format!("{other:?}")),
+            #[cfg(not(test))]
             _ => ProjectError::code("MATTER_STORE_UNAVAILABLE"),
         })?;
         let w = &profile.workspace_id;

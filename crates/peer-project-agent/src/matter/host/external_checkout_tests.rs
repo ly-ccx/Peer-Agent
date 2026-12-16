@@ -270,15 +270,6 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             )
             .unwrap();
         assert_eq!(count, 0, "{operation} queued without a lease");
-        let future = crate::parse_iso_ms(&now()).unwrap() + 120_000;
-        if operation != "launch-race" {
-            assert_eq!(
-                service
-                    .reclaim_expired_runs_at(host.supervisor(), scope, future, &now())
-                    .unwrap(),
-                0
-            );
-        }
         assert_eq!(
             service.get(scope, matter, &DetailPage::default()).unwrap()["runs"][0]["state"],
             "queued"

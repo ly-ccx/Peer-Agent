@@ -89,6 +89,12 @@ impl Cutover {
             _guard: guard,
         })
     }
+    /// Release the initialization lock explicitly before opening the shared
+    /// writer. A concurrent fork may briefly hold a duplicate until exec.
+    pub(super) fn finish_initialization(self) -> Result<()> {
+        fs2::FileExt::unlock(&self._guard)?;
+        Ok(())
+    }
     fn live(&self) -> PathBuf {
         self.root.join("matters.sqlite")
     }

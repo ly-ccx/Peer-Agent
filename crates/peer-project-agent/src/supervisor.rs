@@ -6021,42 +6021,6 @@ impl SessionSupervisor {
         Ok(self.summarize(&plan))
     }
 
-    /// The caller holds the supervisor transition lock across lease reclamation
-    /// and passes the current plan used to classify the expired lease.
-    pub(crate) fn settle_expired_matter_lease(
-        &self,
-        mut plan: Value,
-        expiry: peer_store::matter::RunLeaseExpiry,
-    ) -> Result<(), ProjectError> {
-        use peer_store::matter::RunLeaseExpiry;
-        if plan["delegationOrigin"]["phase"] != "running" {
-            return Ok(());
-        }
-        match expiry {
-            RunLeaseExpiry::Unstarted => {
-                let error = ProjectError::from(
-                    peer_protocol::project_matter::WorkerCheckoutFailure::LeaseChanged,
-                );
-                self.fail_plan(
-                    &mut plan,
-                    WorkerFailure {
-                        preparation: None,
-                        code: error.code,
-                        detail: &error.detail,
-                        diagnostic: error.matter_failure.as_deref(),
-                    },
-                    None,
-                )?;
-            }
-            RunLeaseExpiry::Interrupted => {
-                external_worker::mark_unknown(&mut plan);
-                self.write_plan(&plan)?;
-            }
-            RunLeaseExpiry::Live => {}
-        }
-        Ok(())
-    }
-
     /// Startup recovery for an owned workspace: marks orphaned `open` approvals as `stale`/`expired`,
     /// reconciles scheduler queue, and runs native plan recovery on interrupted delegated plans.
     pub async fn recover_workspace(
@@ -6068,8 +6032,6 @@ impl SessionSupervisor {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
-        let matter_service = crate::matter::MatterService::new(&self.data_home);
-        let _ = matter_service.reclaim_expired_runs(self, workspace_id);
         let at = now_iso();
         let summaries = self.list_sessions(workspace_id);
         let mut plans = Vec::new();

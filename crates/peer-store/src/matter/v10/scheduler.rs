@@ -261,21 +261,7 @@ impl MatterKernelV10 {
             USING(logical_conversation_id) WHERE state IN ('running','preparing') AND lease_until<=?1 AND
             workspace_id=?2 ORDER BY lease_until LIMIT ?3)", params![f.now, f.workspace, left])?;
             left -= inputs;
-            db.execute("UPDATE matter_runs SET state='effect_unknown',version=version+1 WHERE
-                state IN ('running','waiting','stopping') AND (run_id,epoch) IN (
-                SELECT b.run_id,b.follow_up_epoch FROM matter_run_leases b JOIN matters m USING(matter_id) WHERE b.state='active' AND
-                heartbeat_at_ms+ttl_ms<=? AND scope=? ORDER BY heartbeat_at_ms+ttl_ms,b.run_id LIMIT ?)",params![f.now,f.workspace,left])?;
-            let runs = db.execute(
-                "UPDATE matter_run_leases SET state='expired',updated_at=? WHERE run_id IN (SELECT b.run_id FROM
-            matter_run_leases b JOIN matters m USING(matter_id) WHERE b.state='active' AND
-            heartbeat_at_ms+ttl_ms<=? AND scope=? ORDER BY heartbeat_at_ms+ttl_ms,b.run_id LIMIT ?)",
-                params![
-                    crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?,
-                    f.now,
-                    f.workspace,
-                    left
-                ],
-            )?;
+            let runs = expire_runs(db,f,left)?;
             Ok(serde_json::to_string(&ReclaimedLeaseSummary {
                 mail,
                 inputs,
@@ -574,4 +560,40 @@ impl MatterKernelV10 {
         })?;
         self.read_task_turn_context(f.workspace, &matter, &run, epoch, Some(seq), 0)
     }
+}
+
+pub(crate) fn expire_runs(db: &Connection, f: Fence, limit: usize) -> Result<usize> {
+    let stamp = crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?;
+    let expired = db
+        .prepare(
+            "UPDATE matter_run_leases SET state='expired',updated_at=? WHERE run_id IN (
+        SELECT b.run_id FROM matter_run_leases b JOIN matters m USING(matter_id)
+        WHERE b.state='active' AND b.heartbeat_at_ms+b.ttl_ms<=? AND m.scope=?
+        ORDER BY b.heartbeat_at_ms+b.ttl_ms,b.run_id LIMIT ?)
+        RETURNING run_id,matter_id,follow_up_epoch,fencing_token",
+        )?
+        .query_map(params![stamp, f.now, f.workspace, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (run, matter, epoch, token) in &expired {
+        if db.execute("UPDATE matter_runs SET state='effect_unknown',version=version+1
+            WHERE scope=? AND matter_id=? AND run_id=? AND epoch=? AND state IN ('running','waiting','stopping')",params![f.workspace,matter,run,epoch])?==0 {continue}
+        termination::notify_unknown(db, f, matter, run)?;
+        one(db.execute(
+            "UPDATE matters SET activity_seq=activity_seq+1 WHERE matter_id=? AND scope=?",
+            params![matter, f.workspace],
+        )?)?;
+        let key = format!("lease-expired:{run}:{epoch}:{token}");
+        let payload = json!({"reason":"run_lease_expired","runId":run,"fencingToken":token});
+        one(db.execute("INSERT INTO matter_activities(activity_id,matter_id,seq,kind,actor_kind,body,payload_json,operation_id,created_at,projection_kind)
+            SELECT ?,matter_id,activity_seq,'status_changed','host','',?,?,?,'execution_unknown' FROM matters WHERE matter_id=?",
+            params![id(),payload.to_string(),key,stamp,matter])?)?;
+    }
+    Ok(expired.len())
 }

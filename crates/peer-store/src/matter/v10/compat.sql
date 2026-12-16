@@ -38,7 +38,7 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
       FROM control_operations c WHERE c.scope=r.scope AND c.principal='worker-terminal' AND c.method='termination'
       AND c.subject_id=r.matter_id AND c.state='committed' AND c.receipt_json->>'$[0].run'=r.run_id
       AND c.receipt_json->>'$[0].version'=r.version-1) END,
-   '$.failureStage',CASE WHEN r.state='settled' THEN (SELECT CASE WHEN c.receipt_json->>'$[1].checkout_failure' IS NOT NULL THEN 'preflight' END
+   '$.failureStage',CASE WHEN r.state='effect_unknown' THEN 'outcome_unknown' WHEN r.state='settled' THEN (SELECT CASE WHEN c.receipt_json->>'$[1].checkout_failure' IS NOT NULL THEN 'preflight' END
       FROM control_operations c WHERE c.scope=r.scope AND c.principal='worker-terminal' AND c.method='termination'
       AND c.subject_id=r.matter_id AND c.state='committed' AND c.receipt_json->>'$[0].run'=r.run_id
       AND c.receipt_json->>'$[0].version'=r.version-1) END,

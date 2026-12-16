@@ -198,7 +198,7 @@ impl MatterKernelV10 {
         } else {
             let _initializing = INITIALIZING.write().map_err(|_| Error::Fenced)?;
             if !path.try_exists()? {
-                let _exclusive = cutover::Cutover::acquire(root)?;
+                let exclusive = cutover::Cutover::acquire(root)?;
                 if path.try_exists()? {
                     return Err(Error::Conflict);
                 }
@@ -209,6 +209,7 @@ impl MatterKernelV10 {
                     return Err(Error::Conflict);
                 }
                 upgrade_v9_to_v10_candidate(None, &path)?;
+                exclusive.finish_initialization()?;
             }
         }
         let guard = cutover::writer_guard(root)?;
