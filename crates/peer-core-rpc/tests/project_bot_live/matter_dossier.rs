@@ -2341,7 +2341,8 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
             "surface":"desktop","text":format!("Handoff {scenario} now.")
         })).await;
         assert_eq!(handoff["ok"], true, "{handoff}");
-        let result = wait_for_matter(&mut client, scope, id, |d| {
+        // Includes a fresh checkout, ACP process, Git commit and independent verifier.
+        let result = wait_for_matter_with_limit(&mut client, scope, id, 60, |d| {
             d["runs"][0]["sessionId"]
                 .as_str()
                 .is_some_and(|run| run != old)

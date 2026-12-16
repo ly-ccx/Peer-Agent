@@ -235,6 +235,46 @@ impl InteractionSnapshot<'_> {
         super::projection::attach_failure_origin(&self.tx, &self.logical, &mut item)?;
         Ok(item)
     }
+    /// Read-only references from an imported main conversation. Never use
+    /// these as live worker, task-delivery or memory-promotion credentials.
+    pub fn legacy_query_turns(&self, refs: &[String]) -> Result<Vec<Value>> {
+        if refs.is_empty() || refs.len() > 100 {
+            return Err(Error::Invalid);
+        }
+        let mut q=self.tx.prepare_cached("SELECT t.deterministic_message_id,m.source_digest,m.proof_json
+          FROM timeline_outbox t JOIN legacy_map m ON m.new_id=t.deterministic_message_id AND m.kind='message'
+          AND m.workspace_id=?1 AND m.disposition='mapped' AND m.old_key=t.entity_id
+          WHERE t.target_logical_conversation_id=?2 AND t.entity_kind='legacy' AND t.purpose='history'
+          AND m.proof_json->>'bot_id'=?3 AND t.payload_json->>'$.message.kind'='agent_turn'
+          AND EXISTS (SELECT 1 FROM legacy_map s WHERE s.workspace_id=?1 AND s.kind='source' AND s.new_id=?2
+          AND s.disposition='mapped' AND s.proof_json->>'$[0].scope.bot_id'=?3
+          AND s.proof_json->>'$[0].conversation'=m.proof_json->>'source_legacy_conversation_id'
+          AND s.proof_json->>'$[0].kind' IN ('Root','H') AND s.proof_json->>'$[1].digest'=s.source_digest)
+          AND EXISTS (SELECT 1 FROM json_each(t.payload_json,'$.message.segments') seg
+          JOIN json_each(?4) r ON r.value='tool-result://'||(seg.value->>'toolCallId')
+          WHERE seg.value->>'type'='tool-call') LIMIT 101")?;
+        let mut rows = q.query(params![
+            self.workspace,
+            self.logical,
+            self.bot,
+            json!(refs).to_string()
+        ])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let item = self.message(&r.get::<_, String>(0)?)?;
+            let payload = &item["payload"];
+            let message = &payload["message"];
+            if out.len() == 100
+                || payload["source"] != serde_json::from_str::<Value>(&r.get::<_, String>(2)?)?
+                || message["id"] != payload["source"]["original_message_id"]
+                || hash(message.to_string().as_bytes()) != r.get::<_, String>(1)?
+            {
+                return Err(Error::DigestConflict);
+            }
+            out.push(message.clone());
+        }
+        Ok(out)
+    }
     fn range(&self, row: &Value) -> Result<Option<Range>> {
         if row["entityKind"] != "legacy" {
             return Ok(None);

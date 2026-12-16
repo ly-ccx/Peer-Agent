@@ -184,6 +184,7 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
         ),
         ("launch-race", handoff, None),
     ] {
+        host.ensure_lease(scope).unwrap();
         let receipt = service
             .dispatch_supervised(
                 host.supervisor(),

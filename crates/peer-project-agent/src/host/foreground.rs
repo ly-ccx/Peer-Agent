@@ -61,6 +61,20 @@ impl Foreground {
             now: f.now,
         })
     }
+    fn flush_timeline(&mut self, host: &NativeProjectHost, w: &str) -> Result<(), ProjectError> {
+        let fence = self.fence(host, w)?;
+        for _ in 0..64 {
+            if self
+                .kernel
+                .commit_next_timeline_item(fence, &self.logical)
+                .map_err(error)?
+                .is_none()
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn rotate(
         &mut self,
         host: &NativeProjectHost,
@@ -155,7 +169,7 @@ impl NativeProjectHost {
             fg.kernel
                 .configuration_hold(f, &fg.bot, &fg.logical, &attempt)
                 .map_err(error)?;
-            return Ok(());
+            return fg.flush_timeline(self, w);
         }
         let mut claim = match fg
             .kernel
@@ -407,17 +421,7 @@ impl NativeProjectHost {
                 report.last_turn = Some(outcome);
             }
         }
-        let fence = fg.fence(self, w)?;
-        for _ in 0..64 {
-            if fg
-                .kernel
-                .commit_next_timeline_item(fence, &fg.logical)
-                .map_err(error)?
-                .is_none()
-            {
-                break;
-            }
-        }
+        fg.flush_timeline(self, w)?;
         report.continue_user_inputs &= fg
             .kernel
             .queued_foreground(w, &fg.bot, &fg.logical)

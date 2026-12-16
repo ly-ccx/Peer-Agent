@@ -463,19 +463,44 @@ async fn account_config_contention_keeps_one_receipt_and_executes_the_saved_inpu
     assert_eq!(
         blocked
             .iter()
-            .filter(|row| row["meta"]["diagnostic"]["causeCode"] == "CONFIG_READ_FAILED")
+            .filter(|row| row["meta"]["errorCode"] == "config_lock_busy"
+                && row["meta"]["inputAdmissionHeld"] == true)
             .count(),
-        1
+        1,
+        "blocked rows: {blocked:?}"
     );
     assert!(!blocked.iter().any(|m| m["kind"] == "agent_turn"));
     lock.finish().unwrap();
-    assert!(host.retry_stopped_input(workspace, "saved-input").unwrap());
+    // No execution was claimed while the model configuration was locked.
+    // The original queued attempt must resume without creating a retry.
+    let db = rusqlite::Connection::open_with_flags(
+        home.path().join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let state: String = db
+        .query_row(
+            "SELECT state FROM turn_attempts WHERE input_id='saved-input'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "queued");
     assert!(host.has_pending_work(workspace));
     let report = host
         .tick_foreground(workspace, &model, json!({}), &cancel)
         .await
         .unwrap();
     assert_eq!(report.bot_turns_run, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM turn_attempts WHERE input_id='saved-input'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
     assert!(!host.has_pending_work(workspace));
     assert_eq!(server.requests.lock().unwrap().len(), 1);
     let history = read_history();
@@ -489,7 +514,8 @@ async fn account_config_contention_keeps_one_receipt_and_executes_the_saved_inpu
     assert_eq!(
         history
             .iter()
-            .filter(|row| row["meta"]["diagnostic"]["causeCode"] == "CONFIG_READ_FAILED")
+            .filter(|row| row["meta"]["errorCode"] == "config_lock_busy"
+                && row["meta"]["inputAdmissionHeld"] == true)
             .count(),
         1
     );

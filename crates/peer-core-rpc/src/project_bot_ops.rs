@@ -1140,6 +1140,14 @@ fn evidence_body_from_history(
     }) else {
         return Ok(None);
     };
+    query_preview(message, tool_name, evidence_ref)
+}
+
+fn query_preview(
+    message: &Value,
+    tool_name: &str,
+    evidence_ref: &str,
+) -> Result<Option<EvidenceBody>, ()> {
     let Some(rounds) = message.get("rounds").and_then(Value::as_array) else {
         return Ok(None);
     };
@@ -1458,21 +1466,17 @@ fn project_deliveries(
         else {
             return denied();
         };
-        let bot_conv = profiles
+        let logical = profiles
             .read(ws)
-            .and_then(|p| p.agent_conversation_id)
-            .unwrap_or_default();
-        let direct_matter = context["matterId"] == rec_conv
-            && ConversationStore::new(data_home)
-                .read_metadata(rec_conv)
-                .ok()
-                .and_then(|snapshot| snapshot.metadata)
-                .is_some_and(|row| {
-                    row["workspaceId"] == ws
-                        && row["role"] == "matter_thread"
-                        && row["parentConversationId"] == bot_conv
-                });
-        if rec_conv != bot_conv && !direct_matter {
+            .and_then(|p| p.registration_id)
+            .and_then(|bot| {
+                peer_store::matter::v10::MatterKernelV10::open_live(data_home)
+                    .ok()?
+                    .logical_for_bot(ws, &bot)
+                    .ok()
+                    .flatten()
+            });
+        if logical.as_deref() != Some(rec_conv) {
             return denied();
         }
     }
@@ -1657,6 +1661,80 @@ fn frozen_browser_preview(home: &Path, capsule: &Value) -> Option<Value> {
     }))
 }
 
+// A migrated query is only a display source. Its parent and tool proof are
+// verified here, separately from live delivery and attachment authorizations.
+fn archived_queries(
+    home: &Path,
+    w: &str,
+    bot: &str,
+    refs: &[String],
+) -> Result<Vec<Value>, StoreError> {
+    let denied = |_| StoreError::OutOfScope;
+    let k = peer_store::matter::v10::MatterKernelV10::open_live(home).map_err(denied)?;
+    let l = k
+        .logical_for_bot(w, bot)
+        .map_err(denied)?
+        .ok_or(StoreError::OutOfScope)?;
+    let snap = k.interaction_snapshot(w, bot, &l, None).map_err(denied)?;
+    let mut rows = Vec::new();
+    for message in snap.legacy_query_turns(refs).map_err(denied)? {
+        for seg in message["segments"].as_array().into_iter().flatten() {
+            let Some(name) = seg["tool"]
+                .as_str()
+                .filter(|n| EVIDENCE_QUERY_TOOLS.contains(n))
+            else {
+                continue;
+            };
+            let Some(call) = seg["toolCallId"].as_str() else {
+                continue;
+            };
+            let reference = format!("tool-result://{call}");
+            if !refs.contains(&reference)
+                || seg["type"] != "tool-call"
+                || seg["result"]["status"] != "success"
+            {
+                continue;
+            }
+            let mut grants = message["permissionGrants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|g| g["toolCallId"] == call);
+            let grant = grants.next().ok_or(StoreError::OutOfScope)?;
+            if grants.next().is_some()
+                || grant["granted"] != true
+                || seg["result"]["evidence"]["hostPlanId"].is_string()
+            {
+                return Err(StoreError::OutOfScope);
+            }
+            let Some(body) =
+                query_preview(&message, name, &reference).map_err(|_| StoreError::OutOfScope)?
+            else {
+                continue;
+            };
+            let proof = peer_store::HostToolEvidence {
+                conversation_id: &l,
+                plan_id: None,
+                stream_id: message["id"].as_str(),
+                tool_name: name,
+                capability_id: &format!("local.delegation.{name}"),
+                tool_call_id: call,
+                grant,
+                result: &seg["result"],
+            };
+            for mut row in proof.project(home, None)? {
+                if row["evidenceRef"] == reference {
+                    row["bodyPreview"] =
+                        json!({"kind":body.kind,"text":body.text,"truncated":body.truncated});
+                    row["userArtifacts"] = json!([]);
+                    rows.push(row);
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
 fn scoped_tool_rows(
     home: &Path,
     context: Option<&Value>,
@@ -1668,7 +1746,7 @@ fn scoped_tool_rows(
     let Some(workspace) = context["workspaceId"].as_str().filter(|id| is_scope_id(id)) else {
         return Err(StoreError::OutOfScope);
     };
-    let Some(_profile) = BotProfileStore::new(home).read(workspace) else {
+    let Some(profile) = BotProfileStore::new(home).read(workspace) else {
         return Err(StoreError::OutOfScope);
     };
     let provenance = ToolProvenance::new(home);
@@ -1696,9 +1774,28 @@ fn scoped_tool_rows(
         {
             return Err(StoreError::OutOfScope);
         }
-        peer_project_agent::matter::MatterService::new(home)
+        let mut found = peer_project_agent::matter::MatterService::new(home)
             .foreground_evidence(workspace, context["matterId"].as_str(), refs)
-            .map_err(|_| StoreError::OutOfScope)?
+            .map_err(|_| StoreError::OutOfScope)?;
+        if context["matterId"].is_null() && refs.iter().any(|r| r.starts_with("tool-result://")) {
+            found.extend(archived_queries(
+                home,
+                workspace,
+                profile
+                    .registration_id
+                    .as_deref()
+                    .ok_or(StoreError::OutOfScope)?,
+                refs,
+            )?);
+            let mut seen = HashSet::new();
+            if found
+                .iter()
+                .any(|row| !seen.insert(row["evidenceRef"].as_str()))
+            {
+                return Err(StoreError::OutOfScope);
+            }
+        }
+        found
     };
     rows.retain(|row| {
         row["evidenceRef"]

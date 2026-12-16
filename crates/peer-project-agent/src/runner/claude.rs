@@ -890,7 +890,16 @@ for raw in sys.stdin:
         .unwrap();
         assert!(db.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND input_id='heal-1' AND retryable=0 AND state='effect_unknown'").unwrap().exists([&conversation_id]).unwrap());
 
-        // Part B: Stop mid-turn preserves TurnEndKind::UserStopped and finishes activity cleanly
+        // An unknown attempt fences this L. Exercise stop on a clean registration.
+        let stop_ws = tempfile::tempdir().unwrap();
+        let (entry, profile) = host
+            .bind_workspace(stop_ws.path(), Some("Stop Bot"))
+            .unwrap();
+        let workspace_id = entry.workspace_id;
+        let conversation_id = host.logical_main(&profile).unwrap();
+        host.ensure_lease(&workspace_id).unwrap();
+        host.set_direct_thread_runtime(&workspace_id, None, &binding)
+            .unwrap();
         host.submit_user_input(&workspace_id, "stop-1", "HANG_FOR_STOP", None)
             .unwrap();
         let stop_cancel = CancellationToken::new();

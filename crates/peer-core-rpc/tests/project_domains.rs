@@ -1479,7 +1479,7 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
         .set_archive_status(&archived_hist_id, true)
         .unwrap();
 
-    let (profile, _) = BotProfileStore::new(&home)
+    BotProfileStore::new(&home)
         .create(&CreateBotProfile {
             workspace_id: &ws_id,
             display_name: "Ops Bot",
@@ -1489,11 +1489,7 @@ async fn project_bot_diagnostics_history_drafts_and_evidence_roundtrip() {
         })
         .unwrap();
 
-    peer_store::matter::v10::MatterKernelV10::open_live(&home)
-        .unwrap()
-        .register_bot(&ws_id, profile.registration_id.as_deref().unwrap())
-        .unwrap();
-
+    migrate_profile_history(&home);
     // Seed Lease, InputQueue, Inbox, Approval, Objective + WatchState
     let lease_store = HostLeaseStore::new(&home);
     let host_ident = HostIdentity::new("host-ops-1", HostSurface::Desktop, 4242, "0.1.0").unwrap();

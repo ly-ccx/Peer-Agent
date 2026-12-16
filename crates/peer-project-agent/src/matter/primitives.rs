@@ -4009,6 +4009,7 @@ mod tests {
         let supervisor = host.supervisor();
         let service = MatterService::fixture(home.path(), SCOPE);
         for scenario in ["retry", "direct", "orphan", "main", "external", "symlink"] {
+            host.ensure_lease(scope).unwrap();
             let mut request = args(scenario, "Specification.\n");
             request["isolation"] = json!("worktree");
             let opened = service
@@ -4023,7 +4024,7 @@ mod tests {
                     },
                     &request,
                 )
-                .unwrap();
+                .unwrap_or_else(|e| panic!("{scenario}: {e:?}"));
             let matter = opened["matterId"].as_str().unwrap();
             let session = opened["runId"].as_str().unwrap();
             let mut plan = supervisor.find_plan_by_session(scope, session).unwrap();

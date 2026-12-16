@@ -1666,9 +1666,15 @@ mod tests {
             "ordinary non-hold external failure must not halt queued inputs"
         );
 
-        // Auth failure produces AuthRejected hold and halts foreground
+        // The unconfirmed exit fences this conversation. Test the independent
+        // AuthRejected signal on a fresh Bot with no unresolved effects.
+        let ws = tempfile::tempdir().unwrap();
+        let (entry, profile) = host.bind_workspace(ws.path(), Some("Auth Bot")).unwrap();
+        let workspace_id = entry.workspace_id;
+        let conversation_id = host.logical_main(&profile).unwrap();
         let mut auth_input = input.clone();
         auth_input.input_id = "in-3".into();
+        auth_input.workspace_id = workspace_id.clone();
         let auth_opts = RunTurnOptions {
             workspace_id: &workspace_id,
             workspace_path: ws.path(),

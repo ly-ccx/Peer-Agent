@@ -2773,6 +2773,7 @@ mod tests {
         .await;
         assert!((200..300).contains(&status), "{body}");
         let talk = |name, arguments| {
+            host.heartbeat_logical_input(scope, &epoch).unwrap();
             let token = mount.bearer_token().to_owned();
             let address = mount.local_addr();
             async move {
@@ -3216,6 +3217,8 @@ mod tests {
             .unwrap();
 
         let mcp_rpc = |method: &'static str, params: Value| {
+            host.heartbeat_logical_input(&ws_a.workspace_id, &epoch_a)
+                .unwrap();
             let token = token.clone();
             async move {
                 let (status, body) = http_post_json(

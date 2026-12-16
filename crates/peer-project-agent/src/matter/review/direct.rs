@@ -140,6 +140,9 @@ impl MatterService {
                 }
             }
         }
+        if id.is_none() {
+            return Ok(indexed.into_values().collect());
+        }
         refs.iter()
             .map(|r| indexed.remove(r).ok_or_else(unknown_evidence))
             .collect()

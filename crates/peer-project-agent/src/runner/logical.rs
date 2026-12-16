@@ -963,14 +963,21 @@ impl LogicalTurn {
         let token = self.token();
         let id = k.foreground_execution(token, &self.turn).unwrap();
         assert!(id.is_none());
-        k.transition_attempt(
+        k.commit_turn_answer(
             db::Operation {
                 fence: token.fence,
                 key: &format!("finish-{}", self.turn),
             },
-            &self.attempt,
-            3,
-            db::Transition::EffectUnknown,
+            &self.bot,
+            &self.logical,
+            &db::ClaimedTurnAttempt {
+                attempt_id: self.attempt.clone(),
+                input_id: self.turn.clone(),
+                input_ref: self.input_ref.clone(),
+                version: 3,
+                lease_generation: self.lease,
+            },
+            "Fixture tool processing completed.",
         )
         .unwrap();
     }
