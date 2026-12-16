@@ -1,5 +1,35 @@
 use super::*;
-use peer_protocol::projection::FailureV1;
+use peer_protocol::{
+    projection::FailureV1,
+    runtime_harness::{LockedConversationRuntime, RuntimeBinding},
+};
+
+#[derive(Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputAdmission {
+    pub bot: String,
+    pub generation: i64,
+    pub locked: LockedConversationRuntime,
+    pub binding: RuntimeBinding,
+    pub policy_revision: u64,
+    pub provider_digest: String,
+}
+pub struct ClaimedInput {
+    pub admission: InputAdmission,
+    pub isolated: bool,
+    pub text: String,
+    pub matter: Option<String>,
+}
+pub(super) fn save_admission(
+    db: &Connection,
+    id: &str,
+    value: Option<&InputAdmission>,
+) -> Result<()> {
+    let binding = value.map(serde_json::to_string).transpose()?;
+    one(db.execute("INSERT INTO input_admissions(logical_conversation_id,input_id,original_attempt_id,input_ref,generation,binding_json)
+        SELECT logical_conversation_id,input_id,attempt_id,input_ref,?,? FROM turn_attempts WHERE attempt_id=? AND parent_attempt_id IS NULL",
+        params![value.map_or(0,|a|a.generation),binding,id])?)
+}
 
 #[derive(Serialize)]
 pub enum Transition<'a> {
@@ -42,6 +72,18 @@ impl MatterKernelV10 {
         text: &str,
         task: Option<TaskInput<'_>>,
     ) -> Result<String> {
+        self.enqueue_admitted_input(op, l, input, text, task, None)
+    }
+    pub fn enqueue_admitted_input(
+        &mut self,
+        op: Operation,
+        l: &str,
+        input: &str,
+        text: &str,
+        task: Option<TaskInput<'_>>,
+        admission: Option<&InputAdmission>,
+    ) -> Result<String> {
+        // A duplicate submission must find its original receipt even after a model change.
         let args = match task {
             Some(t) => json!([l, input, text, t]),
             None => json!([l, input, text]),
@@ -50,7 +92,15 @@ impl MatterKernelV10 {
             if input.is_empty() || text.trim().is_empty() {
                 return Err(Error::Invalid);
             }
-            let mut body = json!({"text":text,"input":input});
+            let at=crate::lease::stamp(op.fence.now).map_err(|_|Error::Invalid)?;
+            let mut body = json!({"text":text,"input":input,"createdAt":at});
+            if let Some(a)=admission
+                && (task.is_some_and(|t| t.bot!=a.bot) || !db.prepare("SELECT 1 FROM logical_conversations c
+                  WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=? AND
+                  coalesce((SELECT max(generation) FROM foreground_boundaries b WHERE b.logical_conversation_id=c.logical_conversation_id),0)=?")?
+                  .exists(params![op.fence.workspace,a.bot,l,a.generation])?) {
+                    return Err(Error::Conflict)
+            }
             if let Some(task) = task {
                 // Resolve the current brief under the writer lock. Retries return the
                 // original receipt before consulting any later version of the task.
@@ -93,6 +143,7 @@ impl MatterKernelV10 {
                     op.fence.now
                 ],
             )?;
+            save_admission(db,&attempt,admission)?;
             Ok(attempt)
         })
     }
@@ -266,5 +317,89 @@ impl MatterKernelV10 {
             AND o.method='turn_answer' AND o.receipt_json->>'messageId'=i.message_id AND o.receipt_json->>'digest'=i.payload_digest")?
             .exists(params![w,bot,l,attempt.attempt_id,attempt.version,attempt.idempotency_key,message])?;
         Ok(durable.then_some(message))
+    }
+}
+
+impl MatterKernelV10 {
+    /// Return the body only for the current claim. The same query revalidates the
+    /// Bot, original task and brief before any input can reach a provider.
+    pub fn claimed_input(
+        &self,
+        f: Fence,
+        bot: &str,
+        l: &str,
+        a: &ClaimedTurnAttempt,
+    ) -> Result<Option<ClaimedInput>> {
+        f.check(&self.db)?;
+        let row=self.db.query_row(
+          "SELECT i.binding_json,i.generation,t.payload_json,t.payload_digest,a.fingerprint,
+            coalesce((SELECT max(generation) FROM foreground_boundaries b WHERE b.logical_conversation_id=c.logical_conversation_id),0)
+           FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
+           JOIN input_admissions i USING(logical_conversation_id,input_id)
+           JOIN timeline_outbox t ON t.deterministic_message_id=i.input_ref AND t.target_logical_conversation_id=c.logical_conversation_id
+           WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.attempt_id=?
+             AND a.version=? AND a.state IN ('preparing','running') AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?
+             AND a.input_id=? AND a.input_ref=? AND i.input_ref=a.input_ref AND i.binding_json IS NOT NULL
+             AND t.entity_kind='input' AND t.purpose='input'
+             AND (json_type(t.payload_json,'$.matterId') IS NULL OR EXISTS(
+               SELECT 1 FROM matters m WHERE m.scope=c.workspace_id AND m.owner_bot_id=c.bot_id
+               AND m.logical_conversation_id=c.logical_conversation_id AND m.matter_id=t.payload_json->>'matterId'
+               AND m.brief_revision=t.payload_json->>'briefRevision' AND m.status IN ('pending','waiting','in_progress')))",
+          params![f.workspace,bot,l,a.attempt_id,a.version,f.owner,a.lease_generation,f.now,a.input_id,a.input_ref],
+          |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?))).optional()?;
+        let Some((binding, generation, payload, digest, fp, current)) = row else {
+            return Ok(None);
+        };
+        let admission: InputAdmission = serde_json::from_str(&binding)?;
+        let body: Value = serde_json::from_str(&payload)?;
+        let text = body["text"].as_str().ok_or(Error::Corrupt)?;
+        if admission.bot != bot
+            || admission.generation != generation
+            || current < generation
+            || hash(payload.as_bytes()) != digest
+            || body["input"] != a.input_id
+            || hash(text.as_bytes()) != fp
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(ClaimedInput {
+            admission,
+            isolated: current != generation,
+            text: text.to_owned(),
+            matter: body["matterId"].as_str().map(str::to_owned),
+        }))
+    }
+
+    /// A successful model answer and its effect receipt are inseparable.
+    pub fn commit_turn_answer(
+        &mut self,
+        op: Operation,
+        bot: &str,
+        l: &str,
+        a: &ClaimedTurnAttempt,
+        text: &str,
+    ) -> Result<String> {
+        if text.trim().is_empty() || text.len() > 200_000 {
+            return Err(Error::Invalid);
+        }
+        let f = op.fence;
+        self.write_tx(op,"turn_answer",None,(bot,l,a,text),|db|{
+            let operation:String=db.query_row("UPDATE turn_attempts SET state='answered',version=version+1,updated_at=?,
+               lease_owner=NULL,lease_until=NULL WHERE attempt_id=? AND version=? AND input_id=? AND input_ref=?
+               AND lease_owner=? AND lease_generation=? AND lease_until>? AND state='running' AND model_turn_id IS NOT NULL
+               AND logical_conversation_id=? AND EXISTS(SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=?
+               AND logical_conversation_id=?) RETURNING idempotency_key",
+               params![f.now,a.attempt_id,a.version,a.input_id,a.input_ref,f.owner,a.lease_generation,f.now,l,f.workspace,bot,l],
+               |r|r.get(0)).optional()?.ok_or(Error::Conflict)?;
+            let at=crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?;
+            let body=json!({"text":text,"replyTo":[a.input_ref],"attemptId":a.attempt_id,"createdAt":at});
+            let message=v10_timeline::enqueue(db,f,l,"attempt",&a.attempt_id,"answer",&body)?;
+            let digest=hash(body.to_string().as_bytes());
+            db.execute("INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+                VALUES(?,?,?,'turn_answer',?,'committed',?,?,?)",
+                params![f.workspace,bot,operation,digest,a.attempt_id,json!({"messageId":message,"digest":digest}).to_string(),f.now])?;
+            one(db.execute("UPDATE turn_attempts SET timeline_message_id=? WHERE attempt_id=?",params![message,a.attempt_id])?)?;
+            Ok(message)
+        })
     }
 }

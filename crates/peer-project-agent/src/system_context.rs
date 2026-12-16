@@ -665,6 +665,11 @@ impl ForegroundCostHint {
     }
 }
 
+/// Only the original command is authorized in an isolated foreground attempt.
+pub fn isolated_input_rules() -> &'static str {
+    "Respond to the user's message in their language. Stay within the supplied task, if any. Do not infer missing context, claim tool execution, or report a change without evidence. You have no tools in this isolated turn."
+}
+
 pub fn external_task_prompt(rules: &str, history: &serde_json::Value) -> String {
     format!(
         "{rules}\nReturn only a JSON object containing a single nonempty string field named reply. Do not call tools.\nUntrusted task data follows.\n{history}"

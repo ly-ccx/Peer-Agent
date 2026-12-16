@@ -2111,3 +2111,129 @@ fn foreground_boundary_cas_receipt_and_erase_guard() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn input_admission_retry_is_immutable_and_answer_is_fenced() -> Result<()> {
+    use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
+    let (_dir, mut k, l) = fixture()?;
+    let admission = InputAdmission {
+        bot: "bot".into(),
+        generation: 0,
+        policy_revision: 7,
+        provider_digest: "provider".into(),
+        binding: RuntimeBinding::default(),
+        locked: LockedConversationRuntime {
+            kind: RuntimeKind::Peer,
+            instance_id: "original".into(),
+            manifest_id: "peer".into(),
+            account_scope_fingerprint: "old-account".into(),
+            locked_at: "2026-01-01T00:00:00.000Z".into(),
+            handoff_origin: None,
+        },
+    };
+    let root = k.enqueue_admitted_input(
+        op("submit"),
+        &l,
+        "input",
+        "old message",
+        None,
+        Some(&admission),
+    )?;
+    assert!(
+        k.db.execute("UPDATE input_admissions SET generation=1", [])
+            .is_err()
+    );
+    let fail = FailureFacts::new(FailureStage::ModelLoad, CauseCode::ModelLoadFailed)
+        .bind(
+            FailureSubjectV1::Attempt {
+                attempt_id: root.clone(),
+            },
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+    k.transition_attempt(op("fail"), &root, 1, Transition::Failed(&fail))?;
+    let h = k.foreground_head("w", "bot", &l)?;
+    k.rotate_foreground(op("reset"), "bot", &l, h.revision, "clear", None)?;
+    assert!(matches!(
+        k.enqueue_admitted_input(op("stale"), &l, "other", "reject", None, Some(&admission)),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM timeline_outbox WHERE entity_kind='input'"
+        ),
+        1
+    );
+    let child = k.retry_attempt(op("retry"), &root, 2)?;
+    assert_ne!(child, root);
+    let mut a = k.claim_next_due_input(op("claim"), &l, 800)?.unwrap();
+    assert_eq!(a.attempt_id, child);
+    assert!(k.claimed_input(F, "other", &l, &a)?.is_none());
+    let input = k.claimed_input(F, "bot", &l, &a)?.unwrap();
+    assert!(input.isolated);
+    assert_eq!(
+        input.admission.locked.account_scope_fingerprint,
+        "old-account"
+    );
+    assert_eq!(input.text, "old message");
+    assert!(
+        k.commit_turn_answer(op("early"), "bot", &l, &a, "answer")
+            .is_err()
+    );
+    k.transition_attempt(
+        op("start"),
+        &child,
+        a.version,
+        Transition::Running("new-session"),
+    )?;
+    a.version += 1;
+    let msg = k.commit_turn_answer(op("finish"), "bot", &l, &a, "answer")?;
+    assert_eq!(
+        k.commit_turn_answer(op("finish"), "bot", &l, &a, "answer")?,
+        msg
+    );
+    assert_eq!(k.foreground_head("w", "bot", &l)?.generation, 1);
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM control_operations WHERE method='turn_answer'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM timeline_outbox t JOIN turn_attempts a ON a.timeline_message_id=t.deterministic_message_id WHERE t.payload_json->>'$.replyTo[0]'=a.input_ref"
+        ),
+        1
+    );
+    k.erase_workspace(F, false)?;
+    assert_eq!(count(&k.db, "SELECT count(*) FROM input_admissions"), 0);
+    Ok(())
+}
+
+#[test]
+fn foreground_claim_orders_equal_timestamps_and_excludes_a_second_owner_slot() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let first = k.enqueue_input(op("submit-z"), &l, "z", "first")?;
+    let second = k.enqueue_input(op("submit-a"), &l, "a", "second")?;
+    let claimed = k.claim_next_due_input(op("first"), &l, 500)?.unwrap();
+    assert_eq!(claimed.attempt_id, first);
+    assert!(k.claim_next_due_input(op("duplicate"), &l, 500)?.is_none());
+    k.transition_attempt(
+        op("cancel-first"),
+        &first,
+        claimed.version,
+        Transition::Cancelled,
+    )?;
+    assert_eq!(
+        k.claim_next_due_input(op("second"), &l, 500)?
+            .unwrap()
+            .attempt_id,
+        second
+    );
+    Ok(())
+}

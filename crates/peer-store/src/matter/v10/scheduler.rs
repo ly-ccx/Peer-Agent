@@ -197,7 +197,9 @@ impl MatterKernelV10 {
             state='preparing',lease_owner=?1,lease_until=?2,lease_generation=lease_generation+1,version=version+1,updated_at=?3
             WHERE attempt_id=(SELECT attempt_id FROM turn_attempts JOIN logical_conversations
             USING(logical_conversation_id) WHERE workspace_id=?4 AND logical_conversation_id=?5 AND
-            state='queued' AND created_at<=?3 ORDER BY created_at,attempt_id LIMIT 1) AND state='queued'
+            state='queued' AND created_at<=?3 AND NOT EXISTS(
+              SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=?5 AND busy.state IN ('preparing','running'))
+            ORDER BY created_at,(SELECT seq FROM timeline_outbox WHERE deterministic_message_id=turn_attempts.input_ref),attempt_id LIMIT 1) AND state='queued'
             RETURNING attempt_id,input_id,input_ref,lease_generation,version",
                     params![f.owner, until, f.now, f.workspace, l],
                     |r| {
@@ -341,7 +343,7 @@ impl MatterKernelV10 {
                 Input,
                 "turn_attempts",
                 "input_due",
-                "x.state='queued'",
+                "x.state='queued' AND NOT EXISTS(SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=x.logical_conversation_id AND busy.state IN ('preparing','running'))",
                 "x.created_at",
                 input,
                 "x.logical_conversation_id",

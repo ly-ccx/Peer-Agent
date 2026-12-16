@@ -24,7 +24,7 @@ mod results;
 mod termination;
 mod transport;
 pub use termination::{HostTermination, TerminationKind};
-pub use transport::TaskTransport;
+pub use transport::{InputTransport, TaskTransport, TransportClaim};
 #[cfg(test)]
 mod tests;
 mod upgrade;

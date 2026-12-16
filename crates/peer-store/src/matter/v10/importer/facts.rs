@@ -232,6 +232,8 @@ fn attempt(db: &Connection, s: &ArchiveScope, v: &Value, key: &str) -> Result<St
             v["turn"].as_str()
         ],
     )?;
+    // An old locator is not authority to send its contents to a newly configured engine.
+    super::super::attempts::save_admission(db, &id, None)?;
     Ok(id)
 }
 fn journal(db: &Connection, s: &ArchiveScope, v: &Value, key: &str) -> Result<String> {

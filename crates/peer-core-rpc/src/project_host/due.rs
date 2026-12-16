@@ -14,6 +14,7 @@ impl Dispatcher for LiveDispatcher {
             writer_owner: Some(self.0.host.host_id().to_owned()),
             task_turns_only: true,
             sources: Some(vec![
+                Input,
                 Mail,
                 WorkerAnswer,
                 Timeline,
@@ -41,6 +42,9 @@ impl Dispatcher for LiveDispatcher {
             .host
             .lease_epoch(&workspace)
             .ok_or(VNextError::StaleEpoch)?;
+        if item.kind == Input {
+            return super::logical_input::claim(rt, k, item, now, cancel, writer, epoch);
+        }
         if item.kind == Mail {
             return super::task_turn::claim(rt, k, item, now, cancel, writer, epoch);
         }

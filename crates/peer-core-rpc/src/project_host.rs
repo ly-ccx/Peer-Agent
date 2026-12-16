@@ -11,6 +11,7 @@ mod bot_bus;
 mod due;
 mod foreground_slice;
 mod groups;
+mod logical_input;
 pub(crate) mod presence;
 mod routines;
 mod task_turn;

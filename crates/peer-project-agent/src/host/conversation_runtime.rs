@@ -161,7 +161,7 @@ impl NativeProjectHost {
         Ok((profile, id, meta))
     }
 
-    fn direct_workspace_path(&self, workspace: &str) -> Result<PathBuf, ProjectError> {
+    pub(crate) fn direct_workspace_path(&self, workspace: &str) -> Result<PathBuf, ProjectError> {
         let entry = self
             .registry
             .get(workspace)?
@@ -466,7 +466,7 @@ impl NativeProjectHost {
             })
     }
 
-    fn new_direct_runtime(
+    pub(crate) fn new_direct_runtime(
         &self,
         profile: &BotProfile,
         explicit: Option<&RuntimeBinding>,
@@ -554,7 +554,7 @@ impl NativeProjectHost {
         Ok(())
     }
 
-    fn check_direct_target(
+    pub(crate) fn check_direct_target(
         &self,
         profile: &BotProfile,
         selection: &DirectRuntimeSelection,

@@ -334,7 +334,7 @@ pub(super) fn claim(
                     let request = TaskRequest {
                         home: &runtime.data_home,
                         logical: &logical,
-                        claim,
+                        claim: db::TransportClaim::Mail(claim),
                         binding: &binding,
                         model_selection: selection.as_ref().map(|s| &s.selection),
                         prompt: &prompt,

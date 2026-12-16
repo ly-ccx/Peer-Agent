@@ -3,13 +3,13 @@
 use super::{worker::*, *};
 use crate::{CancellationToken, manifest::RuntimeInstanceStore};
 use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeFrozenIdentity};
-use peer_store::matter::v10::TaskTransport;
+use peer_store::matter::v10::TransportClaim;
 use std::path::Path;
 
 pub struct TaskRequest<'a> {
     pub home: &'a Path,
     pub logical: &'a str,
-    pub claim: TaskTransport,
+    pub claim: TransportClaim,
     pub binding: &'a RuntimeBinding,
     pub model_selection: Option<&'a serde_json::Value>,
     pub prompt: &'a str,
@@ -57,16 +57,19 @@ impl TaskRequest<'_> {
             account_scope: None,
             account_usage_revision: None,
             worktree_id: None,
-            run_id: self.claim.run.clone(),
-            turn_id: self.claim.attempt.clone(),
-            attempt_id: self.claim.attempt.clone(),
+            run_id: self.claim.run().to_owned(),
+            turn_id: match &self.claim {
+                TransportClaim::Mail(t) => t.attempt.clone(),
+                TransportClaim::Input(t) => t.turn.clone(),
+            },
+            attempt_id: self.claim.attempt().to_owned(),
         };
         let resources = ExternalLaunchResources::prepare(
             ExternalGatewayRequest {
                 home: self.home,
                 conversation: self.logical,
-                workspace: &self.claim.workspace,
-                matter: Some(&self.claim.matter),
+                workspace: self.claim.workspace(),
+                matter: self.claim.matter(),
                 role: "project_agent",
                 instance: &instance,
                 identity: &identity,

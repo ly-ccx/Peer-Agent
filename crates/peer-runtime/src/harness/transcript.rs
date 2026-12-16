@@ -9,7 +9,7 @@ pub struct HarnessTranscript {
     store: ConversationStore,
     task: Option<(
         peer_store::matter::MatterStore,
-        peer_store::matter::v10::TaskTransport,
+        peer_store::matter::v10::TransportClaim,
     )>,
     conversation: String,
     bot: String,
@@ -36,13 +36,13 @@ impl HarnessTranscript {
     pub(super) fn task(
         home: &Path,
         logical: &str,
-        t: peer_store::matter::v10::TaskTransport,
+        t: peer_store::matter::v10::TransportClaim,
     ) -> Self {
         let mut out = Self::new(
             home,
             logical,
-            &t.workspace,
-            Some(&t.matter),
+            t.workspace(),
+            t.matter(),
             super::HarnessRole::Direct,
         );
         out.task = Some((peer_store::matter::MatterStore::new(home), t));
@@ -68,17 +68,21 @@ impl HarnessTranscript {
         session: &str,
     ) -> Result<bool, &'static str> {
         if let Some((store, t)) = &self.task {
-            if f.attempt_id != t.attempt || f.run_id != t.run {
+            if f.attempt_id != t.attempt() || f.run_id != t.run() {
                 return Err("runtime_receipt_identity_conflict");
             }
             store
-                .write(&t.workspace, |tx| {
-                    tx.record_task_transport(
-                        t,
-                        session,
-                        &f.runtime_instance_id,
-                        (phase == "terminal").then_some(state),
-                    )
+                .write(t.workspace(), |tx| {
+                    use peer_store::matter::v10::TransportClaim;
+                    let terminal = (phase == "terminal").then_some(state);
+                    match t {
+                        TransportClaim::Mail(m) => {
+                            tx.record_task_transport(m, session, &f.runtime_instance_id, terminal)
+                        }
+                        TransportClaim::Input(i) => {
+                            tx.record_input_transport(i, session, &f.runtime_instance_id, terminal)
+                        }
+                    }
                 })
                 .map_err(|_| "runtime_receipt_unconfirmed")?;
             return Ok(true);

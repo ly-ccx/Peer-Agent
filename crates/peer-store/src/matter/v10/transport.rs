@@ -16,6 +16,49 @@ pub struct TaskTransport {
     pub lease_generation: i64,
     pub attempt: String,
 }
+#[derive(Clone, Serialize)]
+pub struct InputTransport {
+    pub workspace: String,
+    pub bot: String,
+    pub logical: String,
+    pub matter: Option<String>,
+    pub attempt: String,
+    pub turn: String,
+    pub version: i64,
+    pub generation: i64,
+    pub lease_generation: i64,
+}
+#[derive(Clone, Serialize)]
+pub enum TransportClaim {
+    Mail(TaskTransport),
+    Input(InputTransport),
+}
+impl TransportClaim {
+    pub fn workspace(&self) -> &str {
+        match self {
+            Self::Mail(t) => &t.workspace,
+            Self::Input(t) => &t.workspace,
+        }
+    }
+    pub fn matter(&self) -> Option<&str> {
+        match self {
+            Self::Mail(t) => Some(&t.matter),
+            Self::Input(t) => t.matter.as_deref(),
+        }
+    }
+    pub fn attempt(&self) -> &str {
+        match self {
+            Self::Mail(t) => &t.attempt,
+            Self::Input(t) => &t.attempt,
+        }
+    }
+    pub fn run(&self) -> &str {
+        match self {
+            Self::Mail(t) => &t.run,
+            Self::Input(t) => &t.turn,
+        }
+    }
+}
 impl MatterWrite<'_> {
     pub fn record_task_transport(
         &self,
@@ -33,34 +76,69 @@ impl MatterWrite<'_> {
            .exists(params![self.scope,t.bot,t.matter,t.run,t.epoch,t.version,t.seq,f.owner,t.lease_generation,f.now])? {
             return Err(E::OperationConflict)
         }
-        let session = hash(json!([driver, native]).to_string().as_bytes());
-        let fingerprint = hash(json!([t, session]).to_string().as_bytes());
         let key = hash(
             json!([t.run, t.epoch, t.seq, t.lease_generation])
                 .to_string()
                 .as_bytes(),
         );
+        self.record_episode(t, &t.matter, &t.attempt, &key, (native, driver, terminal))
+    }
+    pub fn record_input_transport(
+        &self,
+        t: &InputTransport,
+        native: &str,
+        driver: &str,
+        terminal: Option<&str>,
+    ) -> Stored<()> {
+        let f = self.fence.ok_or(E::Unavailable)?;
+        if native.is_empty()||driver.is_empty()||t.workspace!=self.scope||t.generation!=f.generation||
+          !self.db.prepare("SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
+          JOIN input_admissions i USING(logical_conversation_id,input_id) JOIN timeline_outbox o ON o.deterministic_message_id=i.input_ref
+          WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=? AND a.attempt_id=? AND a.model_turn_id=?
+          AND a.version=? AND a.state='running' AND a.lease_owner=? AND a.lease_generation=? AND a.lease_until>?
+          AND i.binding_json->>'$.locked.instanceId'=? AND o.payload_json->>'matterId' IS ?")?
+          .exists(params![self.scope,t.bot,t.logical,t.attempt,t.turn,t.version,f.owner,t.lease_generation,f.now,driver,t.matter])?{
+            return Err(E::OperationConflict)
+        }
+        let key = hash(
+            json!(["input", t.attempt, t.turn, t.lease_generation])
+                .to_string()
+                .as_bytes(),
+        );
+        self.record_episode(t, &t.attempt, &t.attempt, &key, (native, driver, terminal))
+    }
+    fn record_episode(
+        &self,
+        t: impl Serialize,
+        subject: &str,
+        attempt: &str,
+        key: &str,
+        (native, driver, terminal): (&str, &str, Option<&str>),
+    ) -> Stored<()> {
+        let f = self.fence.ok_or(E::Unavailable)?;
+        let session = hash(json!([driver, native]).to_string().as_bytes());
+        let fingerprint = hash(json!([t, session]).to_string().as_bytes());
         if let Some(state) = terminal {
             if !matches!(state, "completed" | "failed" | "interrupted") {
                 return Err(E::OperationConflict);
             }
             if self.db.execute("UPDATE control_operations SET state='committed',receipt_json=?,updated_at_ms=? WHERE scope=? AND principal='task-transport'
                  AND operation_id=? AND subject_id=? AND fingerprint=? AND state='unknown'",
-                 params![json!({"attemptId":t.attempt,"nativeSessionDigest":session,"terminal":state}).to_string(),f.now,self.scope,key,t.matter,fingerprint])?!=1 {return Err(E::OperationConflict)}
+                 params![json!({"attemptId":attempt,"nativeSessionDigest":session,"terminal":state}).to_string(),f.now,self.scope,key,subject,fingerprint])?!=1 {return Err(E::OperationConflict)}
         } else {
             // An engine that reuses a native session is rejected before the
             // request is sent, even for another mail or after a host restart.
             for (principal, operation, state, receipt) in [
                 (
                     "task-native",
-                    &session,
+                    session.as_str(),
                     "committed",
                     Some(json!({"request":key}).to_string()),
                 ),
-                ("task-transport", &key, "unknown", None),
+                ("task-transport", key, "unknown", None),
             ] {
                 if self.db.execute("INSERT INTO control_operations VALUES(?,?,?,'task_turn',?,?,?,?,?) ON CONFLICT DO NOTHING",
-                  params![self.scope,principal,operation,fingerprint,state,t.matter,receipt,f.now])?!=1{return Err(E::OperationConflict)}
+                  params![self.scope,principal,operation,fingerprint,state,subject,receipt,f.now])?!=1{return Err(E::OperationConflict)}
             }
         }
         Ok(())

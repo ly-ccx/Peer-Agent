@@ -1821,3 +1821,156 @@ async fn scoped_failure_exhausts_with_one_result_and_explicit_reopen_delivers_on
     stop.cancel();
     engine.shutdown_and_drain().await;
 }
+
+#[tokio::test]
+async fn logical_input_retry_rechecks_the_original_account_before_provider_io() {
+    use peer_project_agent::{SubmitInputRequest, matter::MatterService};
+    use peer_protocol::projection::FailureSubjectV1;
+    use peer_store::matter::v10::*;
+    for revoke in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let providers = home.path().join("llm-providers.json");
+        let config = json!({"version":2,
+            "channels":[{"id":"mock-provider","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","apiKeyConfigured":true,"baseUrl":base}],
+            "models":[{"id":"mock-entry","model":"mock-concurrent","groupId":"mock-provider","enabled":true,"apiKeyConfigured":true}]});
+        std::fs::write(&providers, config.to_string()).unwrap();
+        let engine = start_engine(
+            home.path(),
+            Some(mock_loopback_loader(format!("{base}/chat/completions"))),
+        );
+        let rt = &engine.project_host;
+        let (entry, _) = rt.host.bind_workspace(project.path(), None).unwrap();
+        let ws = &entry.workspace_id;
+        rt.host.ensure_lease(ws).unwrap();
+        rt.set_recovery_ready(ws);
+        let bot = register_scoped(rt, ws);
+        let task=MatterService::new(home.path()).create_user(ws,"create",serde_json::from_value(json!({
+            "title":"Account check","goal":"Keep the scope","doneMeans":"No provider leakage"
+        })).unwrap()).unwrap();
+        let matter = task.receipt["matterId"].as_str().unwrap();
+        let bound = rt
+            .host
+            .submit_matter_input(
+                &SubmitInputRequest {
+                    workspace_id: ws,
+                    input_id: "original",
+                    surface: "test",
+                    text: "original-input-canary",
+                    anchor_refs: vec![],
+                    quote_refs: vec![],
+                    task_refs: vec![],
+                    attachment_refs: vec![],
+                    attachments: vec![],
+                    answer_to: None,
+                    history_ref: None,
+                    history_snapshot_id: None,
+                    history_confirmed: None,
+                },
+                matter,
+            )
+            .unwrap();
+        let l = &bound.logical_conversation_id;
+        let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+        let writer = k.workspace_writer_state(ws).unwrap().unwrap();
+        let f = Fence {
+            workspace: ws,
+            owner: rt.host.host_id(),
+            generation: writer.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        let fail = FailureFacts::new(Stage::ModelLoad, Cause::ModelLoadFailed)
+            .bind(
+                FailureSubjectV1::Attempt {
+                    attempt_id: bound.attempt_id.clone(),
+                },
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+        k.transition_attempt(
+            Operation {
+                fence: f,
+                key: "fail",
+            },
+            &bound.attempt_id,
+            1,
+            Transition::Failed(&fail),
+        )
+        .unwrap();
+        let h = k.foreground_head(ws, &bot, l).unwrap();
+        k.rotate_foreground(
+            Operation {
+                fence: f,
+                key: "reset",
+            },
+            &bot,
+            l,
+            h.revision,
+            "reset",
+            None,
+        )
+        .unwrap();
+        let child = k
+            .retry_attempt(
+                Operation {
+                    fence: f,
+                    key: "retry",
+                },
+                &bound.attempt_id,
+                2,
+            )
+            .unwrap();
+        if revoke {
+            std::fs::write(home.path().join("credentials.vault.json"), "{}").unwrap();
+        }
+        let stop = engine.shutdown.child_token();
+        rt.start_due_work(stop.clone());
+        let state = || {
+            k.read_bot_projection_snapshot(ws, &bot, l, None, 32)
+                .unwrap()
+                .attempts
+                .into_iter()
+                .find(|a| a.attempt_id == child)
+                .unwrap()
+        };
+        if !revoke {
+            let (mut stream, _) = timeout(Duration::from_secs(6), listener.accept())
+                .await
+                .unwrap_or_else(|_| panic!("no request: {:?}", state().diagnostic_json))
+                .unwrap();
+            let body = read_http_request_body(&mut stream).await;
+            assert!(body.contains("original-input-canary"));
+            assert!(!body.contains("No provider leakage"));
+            write_sse_reply(&mut stream, "Confirmed answer").await;
+        }
+        timeout(Duration::from_secs(6), async {
+            while !matches!(state().state.as_str(), "failed" | "answered") {
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
+        })
+        .await
+        .unwrap();
+        let a = state();
+        if revoke {
+            assert_eq!(a.state, "failed");
+            assert!(a.model_turn_id.is_none());
+            assert_eq!(a.failure_cause_code.as_deref(), Some("MODEL_MISMATCH"));
+            assert!(!a.diagnostic_json.unwrap().contains("canary"));
+            assert!(
+                timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert_eq!(a.state, "answered");
+            assert!(a.timeline_message_id.is_some());
+        }
+        assert_eq!(k.foreground_head(ws, &bot, l).unwrap().generation, 1);
+        stop.cancel();
+        engine.shutdown.cancel();
+    }
+}

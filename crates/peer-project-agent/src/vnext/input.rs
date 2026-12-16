@@ -76,9 +76,10 @@ impl NativeProjectHost {
         };
         let fence = acquire_fence(self, &mut k, main, None)
             .map_err(|_| ProjectError::code("LEASE_REQUIRED"))?;
+        let admission = self.freeze_input(&k, main).ok();
         let key = format!("input:{}", req.input_id);
         let attempt_id = k
-            .enqueue_scoped_input(
+            .enqueue_admitted_input(
                 db::Operation { fence, key: &key },
                 &l,
                 req.input_id,
@@ -88,6 +89,7 @@ impl NativeProjectHost {
                     matter: matter_id,
                     expected_version: expected,
                 }),
+                admission.as_ref(),
             )
             .map_err(|err| {
                 ProjectError::code(match err {
@@ -108,5 +110,113 @@ impl NativeProjectHost {
             surface: req.surface.into(),
             runtime_override: None,
         })
+    }
+}
+
+use crate::{BotProfile, runtime_binding::DirectRuntimeSelection};
+use peer_protocol::{projection::CauseCode, runtime_harness::RuntimeKind};
+use peer_store::PolicyStore;
+
+impl NativeProjectHost {
+    fn input_principal(&self, w: &str, bot: &str) -> Result<(BotProfile, u64), CauseCode> {
+        let profile = self
+            .profiles()
+            .read_strict(w)
+            .map_err(|_| CauseCode::ProfileMissing)?
+            .filter(|p| p.is_active() && p.registration_id.as_deref() == Some(bot))
+            .ok_or(CauseCode::AdmissionDenied)?;
+        let policy = PolicyStore::new(self.data_home())
+            .read_existing(w)
+            .map_err(|_| CauseCode::AdmissionDenied)?;
+        if profile.agent_conversation_id.as_ref() != Some(&policy.conversation_id)
+            || policy.workspace_id != w
+        {
+            return Err(CauseCode::AdmissionDenied);
+        }
+        Ok((profile, policy.revision))
+    }
+    fn provider_identity(
+        &self,
+        p: &BotProfile,
+        binding: &RuntimeBinding,
+    ) -> Result<String, CauseCode> {
+        let role = if binding.kind == RuntimeKind::Peer {
+            let sel = peer_runtime::model_catalog::resolve_harness_model(
+                self.data_home(),
+                "project_agent",
+                p.model_policy.as_ref(),
+                binding,
+            )
+            .map_err(|_| CauseCode::ModelMismatch)?;
+            Some(serde_json::json!([
+                sel.entry.provider_id,
+                sel.entry.model_id,
+                sel.selection
+            ]))
+        } else {
+            None
+        };
+        let accounts = peer_store::usage_accounts::UsageAccounts::source_revision(self.data_home())
+            .map_err(|_| CauseCode::BindingInvalid)?;
+        Ok(crate::sha256_json(&serde_json::json!([
+            binding, role, accounts
+        ])))
+    }
+    fn freeze_input(
+        &self,
+        k: &db::MatterKernelV10,
+        main: Main<'_>,
+    ) -> Result<db::InputAdmission, CauseCode> {
+        let (profile, policy_revision) = self.input_principal(main.workspace, main.bot)?;
+        let h = k
+            .foreground_head(main.workspace, main.bot, main.logical)
+            .map_err(|_| CauseCode::BindingInvalid)?;
+        let (locked, binding) = match h.runtime {
+            Some(runtime) => (runtime.locked, runtime.binding),
+            None => {
+                let sel = self
+                    .new_direct_runtime(&profile, None, true)
+                    .map_err(|_| CauseCode::BindingInvalid)?;
+                let path = self
+                    .direct_workspace_path(main.workspace)
+                    .map_err(|_| CauseCode::AdmissionDenied)?;
+                (
+                    sel.conversation_lock(&path, crate::now_iso()),
+                    sel.exact_binding(),
+                )
+            }
+        };
+        let provider_digest = self.provider_identity(&profile, &binding)?;
+        Ok(db::InputAdmission {
+            bot: main.bot.to_owned(),
+            generation: h.generation,
+            locked,
+            binding,
+            policy_revision,
+            provider_digest,
+        })
+    }
+    /// Never use the currently selected runtime to repair a failed historical input.
+    pub fn revalidate_input(&self, w: &str, a: &db::InputAdmission) -> Result<(), CauseCode> {
+        let (profile, revision) = self.input_principal(w, &a.bot)?;
+        if revision != a.policy_revision {
+            return Err(CauseCode::AdmissionDenied);
+        }
+        let path = self
+            .direct_workspace_path(w)
+            .map_err(|_| CauseCode::AdmissionDenied)?;
+        let sel = DirectRuntimeSelection::for_locked(
+            self.data_home(),
+            &path,
+            &a.locked,
+            Some(&a.binding),
+        )
+        .map_err(|_| CauseCode::BindingInvalid)?;
+        self.check_direct_target(&profile, &sel)
+            .map_err(|_| CauseCode::AdmissionDenied)?;
+        if self.provider_identity(&profile, &a.binding)? != a.provider_digest {
+            return Err(CauseCode::ModelMismatch);
+        }
+        Ok(())
     }
 }

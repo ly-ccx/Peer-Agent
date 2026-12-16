@@ -248,3 +248,17 @@ CREATE TABLE foreground_boundaries(
  created_at INTEGER NOT NULL,
  PRIMARY KEY(logical_conversation_id,generation),
  CHECK(reason='reset' OR runtime_json IS NOT NULL)) STRICT;
+
+-- A retry inherits the original admission by (L, input), never by the active session.
+CREATE TABLE input_admissions(
+ logical_conversation_id TEXT NOT NULL,
+ input_id TEXT NOT NULL,
+ original_attempt_id TEXT NOT NULL UNIQUE,
+ input_ref TEXT NOT NULL,
+ generation INTEGER NOT NULL CHECK(generation>=0),
+ binding_json TEXT CHECK(json_valid(binding_json)),
+ PRIMARY KEY(logical_conversation_id,input_id),
+ FOREIGN KEY(logical_conversation_id,input_id,original_attempt_id)
+ REFERENCES turn_attempts(logical_conversation_id,input_id,attempt_id)) STRICT;
+CREATE TRIGGER immutable_input_admission BEFORE UPDATE ON input_admissions
+ BEGIN SELECT RAISE(ABORT,'immutable_input_admission'); END;

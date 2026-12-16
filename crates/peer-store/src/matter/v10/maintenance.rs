@@ -114,7 +114,10 @@ impl MatterKernelV10 {
           EXISTS(SELECT 1 FROM dispatch_preparations WHERE scope=?1 AND state IN ('unknown','blocked')) OR
           EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND state='unknown')  OR EXISTS(SELECT 1
           FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?1
-          AND state IN ('effect_unknown','preparing','running'))  OR EXISTS(SELECT 1 FROM matter_runs r LEFT JOIN run_resources
+          AND state IN ('effect_unknown','preparing','running')) OR EXISTS(
+          SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
+          LEFT JOIN input_admissions i USING(logical_conversation_id,input_id) WHERE l.workspace_id=?1
+          AND (i.original_attempt_id IS NULL OR a.input_ref!=i.input_ref))  OR EXISTS(SELECT 1 FROM matter_runs r LEFT JOIN run_resources
           USING(run_id) WHERE scope=?1 AND (state='effect_unknown' OR worktree_cleanup_state='unknown'))  OR
           EXISTS(SELECT 1 FROM matter_results WHERE workspace_id=?1 AND 'unknown' IN
           (execution_outcome,verification_status,finalization_status,timeline_delivery_status))  OR
