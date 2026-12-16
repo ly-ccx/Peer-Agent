@@ -414,7 +414,12 @@ async fn handoff_rpc_conflict_actions_are_scoped_and_discard_requires_confirmati
                 .iter()
                 .all(|m| m["role"] != "user")
         );
-        assert!(InputQueue::new(&home).list(&ws).unwrap().is_empty());
+        assert!(
+            peer_project_agent::InputQueue::new(&home)
+                .list(&ws)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(git(&repo, &["rev-parse", "HEAD"]), before);
         assert_eq!(git(&repo, &["status", "--porcelain"]), "");
         client.shutdown(handle).await;
@@ -732,7 +737,12 @@ async fn handoff_rpc_base_merge_closure_and_explicit_publication() {
             if mode == "detached" { "" } else { BRANCH }
         );
         assert!(posts.lock().await.is_empty());
-        assert!(InputQueue::new(&home).list(&ws).unwrap().is_empty());
+        assert!(
+            peer_project_agent::InputQueue::new(&home)
+                .list(&ws)
+                .unwrap()
+                .is_empty()
+        );
         stop.cancel();
         client.shutdown(server).await;
     }
