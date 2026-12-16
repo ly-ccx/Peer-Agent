@@ -71,11 +71,70 @@ fn v10_schema_and_upgrade() -> Result<()> {
             [doc.to_string()],
         )?;
         db.execute_batch("INSERT INTO matter_numbers VALUES('w',1); INSERT INTO matter_session_owners VALUES('w','s','m'); INSERT INTO matter_runs(matter_id,scope,session_id,follow_up_epoch,document) VALUES('m','w','s',0,'{\"role\":\"worker\",\"executionMode\":\"write\",\"state\":\"running\"}');")?;
+        if v == 9 {
+            for (number, name, mode) in [
+                (2, "explicit", "write"),
+                (3, "report", "read_only_research"),
+                (4, "review", "read_only_review"),
+            ] {
+                let mut legacy = document(name);
+                legacy["activeRunId"] = json!(name);
+                if name == "explicit" {
+                    legacy["deliveryContract"] = json!("conditional_fix")
+                }
+                db.execute(
+                    "INSERT INTO matters(matter_id,scope,number,document) VALUES(?,'w',?,?)",
+                    params![name, number, legacy.to_string()],
+                )?;
+                db.execute(
+                    "INSERT INTO matter_session_owners VALUES('w',?1,?1)",
+                    [name],
+                )?;
+                db.execute("INSERT INTO matter_runs(matter_id,scope,session_id,follow_up_epoch,document) VALUES(?1,'w',?1,0,?2)",
+                    params![name,json!({"role":"worker","executionMode":mode,"state":"running"}).to_string()])?;
+            }
+            db.execute_batch(r#"UPDATE matter_numbers SET last_number=4;
+            INSERT INTO matter_contracts VALUES('w','review','{"deliveryContract":"conditional_fix"}','digest');
+            INSERT INTO matter_activities VALUES('legacy','m',1,'created','host','','{}','old','1970-01-01T00:00:00.099Z',NULL);
+            UPDATE matters SET activity_seq=1 WHERE matter_id='m';"#)?;
+        }
         upgrade_v9_to_v10_candidate(Some(&source), &dir.path().join("candidate.sqlite"))?;
         assert_eq!(count(&db, "PRAGMA user_version"), i64::from(v));
         let k = MatterKernelV10::open_isolated(dir.path())?;
         assert_eq!(count(&k.db, "SELECT count(*) FROM matters JOIN matter_runs ON active_run_id=run_id JOIN matter_numbers
-          USING(scope)"), 1);
+          USING(scope)"), if v==9{4}else{1});
+        if v == 9 {
+            for (name, matter, run) in [
+                ("m", "code_patch", "code_patch"),
+                ("report", "research_report", "research_report"),
+                ("explicit", "conditional_fix", "conditional_fix"),
+                ("review", "research_report", "conditional_fix"),
+            ] {
+                assert!(k.db.prepare("SELECT 1 FROM matters m JOIN matter_runs r USING(matter_id) WHERE m.matter_id=? AND m.delivery_contract=? AND r.delivery_contract=?")?.exists(params![name,matter,run])?);
+            }
+            k.db.execute_batch(
+                "UPDATE workspace_writer SET owner='host',mode='active',lease_until=1000",
+            )?;
+            let mut k2 = MatterKernelV10::open_isolated(dir.path())?;
+            k2.write_tx(op("new"), "audit", Some("m"), (), |_| Ok("ref".into()))?;
+            let times =
+                k.db.prepare("SELECT created_at FROM matter_activities ORDER BY created_at")?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                times,
+                ["1970-01-01T00:00:00.099Z", "1970-01-01T00:00:00.100Z"]
+            );
+            assert_eq!(
+                time::OffsetDateTime::parse(
+                    &times[1],
+                    &time::format_description::well_known::Rfc3339
+                )
+                .unwrap()
+                .unix_timestamp_nanos(),
+                100_000_000
+            );
+        }
         k.db.execute_batch("UPDATE schema_migrations SET checksum='wrong'")?;
         assert!(matches!(
             MatterKernelV10::open_isolated(dir.path()),
@@ -265,6 +324,36 @@ fn v10_cas_fencing_and_idempotency() -> Result<()> {
         count(&k.db, "SELECT projection_seq FROM workspace_writer"),
         3
     );
+    k.db.execute_batch("UPDATE workspace_writer SET owner='host-1'")?;
+    let first = Operation {
+        key: "k",
+        fence: Fence {
+            owner: "host-1",
+            ..F
+        },
+    };
+    let receipt = k.post_notice(first, Run { version: 2, ..R }, &json!("same"))?;
+    k.db.execute_batch("UPDATE workspace_writer SET owner='host-2',generation=2")?;
+    let second = Operation {
+        key: "k",
+        fence: Fence {
+            owner: "host-2",
+            generation: 2,
+            ..F
+        },
+    };
+    assert_eq!(
+        receipt,
+        k.post_notice(second, Run { version: 2, ..R }, &json!("same"))?
+    );
+    assert!(matches!(
+        k.post_notice(second, Run { version: 2, ..R }, &json!("different")),
+        Err(Error::OperationConflict)
+    ));
+    assert!(matches!(
+        k.post_notice(first, Run { version: 2, ..R }, &json!("same")),
+        Err(Error::Fenced)
+    ));
     Ok(())
 }
 #[test]
@@ -538,4 +627,212 @@ fn v10_workspace_erasure_unknown_guard() -> Result<()> {
         assert_eq!(count(&k.db, &format!("SELECT count(*) FROM {table}")), 0);
     }
     upgrade::validate(&k.db)
+}
+
+fn finalization_sequence(failures: i64, status: &str) -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    let result = k.settle_run(op("settle"), R, evidence("a"))?;
+    let run = Run { version: 2, ..R };
+    let mut version = 1;
+    let mut fence = F;
+    for round in 0..=failures {
+        let claim_key = format!("claim{round}");
+        let receipt = k.claim_finalization(
+            Operation {
+                key: &claim_key,
+                fence,
+            },
+            run,
+            &result,
+            version,
+            fence.now + 500,
+        )?;
+        let [seq, generation, mail_version]: [i64; 3] = serde_json::from_str(&receipt)?;
+        let lease = Lease {
+            seq,
+            generation,
+            version: mail_version,
+            owner: fence.owner,
+        };
+        version += 1;
+        let done = round == failures;
+        let conclusion = Conclusion {
+            status: if done { "completed" } else { status },
+            summary: done.then_some("done"),
+            error: (!done).then(|| json!({"code":"MODEL_UNAVAILABLE"})),
+            action: (!done).then(|| ("retry", json!({}))),
+        };
+        let key = format!("commit{round}");
+        let operation = Operation { key: &key, fence };
+        assert!(
+            k.commit_finalization(
+                operation,
+                run,
+                &result,
+                version,
+                Lease {
+                    generation: generation - 1,
+                    ..lease
+                },
+                &conclusion
+            )
+            .is_err()
+        );
+        let reply = k.commit_finalization(operation, run, &result, version, lease, &conclusion)?;
+        version += 1;
+        if done {
+            assert_eq!(
+                k.commit_finalization(operation, run, &result, version - 1, lease, &conclusion)?,
+                reply
+            );
+            assert_eq!(count(&k.db, "SELECT count(*) FROM timeline_outbox"), 1);
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM matter_results JOIN timeline_outbox ON finalization_reply_message_id=deterministic_message_id WHERE finalization_status='completed'"
+                ),
+                1
+            );
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM worker_mailbox WHERE state='acked'"
+                ),
+                1
+            );
+            break;
+        }
+        let state:String=k.db.query_row("SELECT state FROM worker_mailbox WHERE lease_owner IS NULL AND lease_until IS NULL AND ack_at IS NULL",[],|row|row.get(0))?;
+        let blocked = status == "unknown" || round == 2;
+        assert_eq!(
+            state,
+            if status == "unknown" {
+                "unknown"
+            } else if blocked {
+                "dead_letter"
+            } else {
+                "pending"
+            }
+        );
+        let due = count(&k.db, "SELECT next_due_at FROM worker_mailbox");
+        assert!(due > fence.now);
+        assert!(
+            k.claim_finalization(
+                Operation {
+                    key: "early",
+                    fence
+                },
+                run,
+                &result,
+                version,
+                due + 500
+            )
+            .is_err()
+        );
+        fence.now = due;
+        if blocked {
+            assert!(
+                k.claim_finalization(
+                    Operation {
+                        key: "blocked",
+                        fence
+                    },
+                    run,
+                    &result,
+                    version,
+                    due + 500
+                )
+                .is_err()
+            );
+            if status == "unknown" {
+                assert!(matches!(
+                    k.erase_workspace(fence, false),
+                    Err(Error::Unknown)
+                ))
+            }
+            k.reopen_finalization(
+                Operation {
+                    key: "reopen",
+                    fence,
+                },
+                run,
+                &result,
+                version,
+            )?;
+            version += 1;
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT attempts FROM worker_mailbox WHERE state='pending'"
+                ),
+                0
+            );
+            assert_eq!(
+                count(
+                    &k.db,
+                    "SELECT count(*) FROM matter_results WHERE finalization_error_json IS NULL AND needs_user_action_kind IS NULL AND finalization_status='pending'"
+                ),
+                1
+            );
+        }
+    }
+    Ok(())
+}
+#[test]
+fn v10_finalization_retry_after_failure() -> Result<()> {
+    finalization_sequence(1, "failed")
+}
+#[test]
+fn v10_finalization_dead_letter_reopen() -> Result<()> {
+    finalization_sequence(3, "failed")
+}
+#[test]
+fn v10_finalization_unknown_guard_and_reopen() -> Result<()> {
+    finalization_sequence(1, "unknown")
+}
+
+#[test]
+fn v10_timeline_o1_sealed_segments() -> Result<()> {
+    let (dir, mut k, l) = fixture()?;
+    let base = dir.path().join(hash(l.as_bytes()));
+    for key in ["one", "two"] {
+        k.enqueue_input(op(key), &l, key, key)?;
+        k.commit_next_timeline_item(F, &l)?;
+    }
+    k.seal_and_rotate_segment(F, &l)?;
+    k.verify_all_segments(F, &l)?;
+    let sealed = base.join("0.jsonl");
+    let original = fs::read(&sealed)?;
+    fs::write(&sealed, b"tampered\n")?;
+    let active = base.join("1.jsonl");
+    k.enqueue_input(op("three"), &l, "three", "third")?;
+    k.commit_next_timeline_item(F, &l)?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&active)?
+        .write_all(b"partial")?;
+    k.enqueue_input(op("four"), &l, "four", "fourth")?;
+    assert!(matches!(k.append(F, &l, true), Err(Error::Unknown)));
+    drop(k);
+    let mut k = MatterKernelV10::open_isolated(dir.path())?;
+    k.commit_next_timeline_item(F, &l)?;
+    assert_eq!(fs::read_to_string(&active)?.lines().count(), 2);
+    assert!(matches!(
+        k.verify_all_segments(F, &l),
+        Err(Error::DigestConflict)
+    ));
+    fs::write(&sealed, original)?;
+    k.verify_all_segments(F, &l)?;
+    let size = fs::metadata(&active)?.len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&active)?
+        .set_len(size - 1)?;
+    k.enqueue_input(op("five"), &l, "five", "fifth")?;
+    assert!(matches!(
+        k.commit_next_timeline_item(F, &l),
+        Err(Error::DigestConflict)
+    ));
+    assert_eq!(fs::metadata(active)?.len(), size - 1);
+    Ok(())
 }

@@ -165,7 +165,22 @@ impl MatterKernelV10 {
                 {
                     return Err(Error::Conflict);
                 }
-                r.ack(db, f.now, lease, "settled")?;
+                match c.status {
+                    "failed" | "unknown" => {
+                        // Only known failures are eligible for automatic retry. Attempts count claims.
+                        let due = f.now.checked_add(1000).ok_or(Error::Invalid)?;
+                        one(db.execute(
+                            "UPDATE worker_mailbox SET state=CASE WHEN ?='unknown' THEN 'unknown'
+                               WHEN attempts>=3 THEN 'dead_letter' ELSE 'pending' END,
+                               next_due_at=?,lease_owner=NULL,lease_until=NULL,
+                               lease_generation=lease_generation+1,version=version+1
+                             WHERE run_id=? AND epoch=? AND seq=? AND kind='settled' AND state='leased'
+                               AND lease_until>? AND lease_owner=? AND lease_generation=? AND version=?",
+                            params![c.status,due,r.run,r.epoch,lease.seq,f.now,lease.owner,lease.generation,lease.version],
+                        )?)?;
+                    }
+                    _ => r.ack(db, f.now, lease, "settled")?,
+                }
                 let reply = if c.status == "completed" {
                     let l: String = db.query_row("SELECT logical_conversation_id FROM matters WHERE matter_id=?", [r.matter], |row| row.get(0))?;
                     Some(v10_timeline::enqueue(
@@ -200,6 +215,32 @@ impl MatterKernelV10 {
                 Ok(reply.unwrap_or_else(|| result.into()))
             },
         )
+    }
+    /// Explicit owner retry resets the bounded automatic claim budget.
+    pub fn reopen_finalization(
+        &mut self,
+        op: Operation,
+        r: Run,
+        result: &str,
+        version: i64,
+    ) -> Result<String> {
+        self.write_tx(op,"reopen_finalization",Some(r.matter),(r,result,version),|db|{
+            let f=op.fence;
+            if r.check(db,f.workspace)?!="settled"{return Err(Error::Conflict)}
+            one(db.execute(
+                "UPDATE matter_results SET finalization_status='pending',finalization_error_json=NULL,
+                   needs_user_action_kind=NULL,needs_user_action_json=NULL,version=version+1
+                 WHERE result_id=? AND run_id=? AND version=? AND finalization_status IN ('failed','unknown')",
+                params![result,r.run,version],
+            )?)?;
+            one(db.execute(
+                "UPDATE worker_mailbox SET state='pending',attempts=0,next_due_at=?,lease_owner=NULL,
+                   lease_until=NULL,lease_generation=lease_generation+1,version=version+1
+                 WHERE run_id=? AND epoch=? AND kind='settled' AND state IN ('pending','dead_letter','unknown')",
+                params![f.now,r.run,r.epoch],
+            )?)?;
+            Ok(result.into())
+        })
     }
     pub fn amend(
         &mut self,

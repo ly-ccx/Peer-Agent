@@ -151,3 +151,5 @@ CREATE TABLE effect_proofs(attempt_id TEXT PRIMARY KEY REFERENCES turn_attempts,
  evidence_ref TEXT NOT NULL,confirmed INTEGER NOT NULL CHECK(confirmed IN (0,1))) STRICT;
 CREATE TABLE owner_retry_resets(event_id TEXT PRIMARY KEY REFERENCES matter_events(event_id),
  matter_id TEXT NOT NULL REFERENCES matters, revision INTEGER NOT NULL, UNIQUE(matter_id,revision)) STRICT;
+CREATE INDEX timeline_unacked ON timeline_outbox(target_logical_conversation_id,seq) WHERE state!='acked';
+CREATE INDEX timeline_durable ON timeline_outbox(target_logical_conversation_id,seq) WHERE state IN ('acked','committed');

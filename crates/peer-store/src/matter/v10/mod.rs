@@ -181,14 +181,8 @@ impl MatterKernelV10 {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         f.check(&tx)?;
-        let digest = Sha256::digest(serde_json::to_vec(&(
-            f.workspace,
-            f.owner,
-            method,
-            matter,
-            args,
-        ))?)
-        .to_vec();
+        let digest =
+            Sha256::digest(serde_json::to_vec(&(f.workspace, method, matter, args))?).to_vec();
         if let Some((old, receipt)) = tx
             .query_row("SELECT fingerprint,receipt_json FROM matter_idempotency WHERE scope=? AND operation_id=?", params![f.workspace, op.key], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))
@@ -226,7 +220,7 @@ impl MatterKernelV10 {
                     },
                     json!({"ref":receipt}).to_string(),
                     op.key,
-                    f.now,
+                    crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?,
                     method,
                     m
                 ],

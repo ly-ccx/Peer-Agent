@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
 };
 
 pub fn deterministic_message_id(
@@ -113,7 +113,35 @@ pub(super) fn locked(root: &Path, l: &str) -> Result<(File, PathBuf)> {
     fs2::FileExt::lock_exclusive(&file)?;
     Ok((file, dir))
 }
-fn scan(db: &mut Connection, f: Fence, l: &str, dir: &Path) -> Result<Tail> {
+#[derive(PartialEq)]
+enum Scan {
+    Full,
+    Tail,
+}
+
+fn scan_active_tail(db: &mut Connection, f: Fence, l: &str, dir: &Path) -> Result<Tail> {
+    scan(db, f, l, dir, Scan::Tail)
+}
+
+// The unique (segment_id,end_offset) index locates the high water mark without
+// counting rows. The outbox sequence at that offset gives the contiguous prefix length.
+fn watermark(db: &Connection, segment: &str, l: &str, first: i64) -> Result<(u64, i64)> {
+    let last=db.query_row(
+        "SELECT i.end_offset,t.seq,t.target_logical_conversation_id,i.payload_digest=t.payload_digest
+         FROM message_index i JOIN timeline_outbox t ON t.deterministic_message_id=i.message_id
+         WHERE i.segment_id=? ORDER BY i.end_offset DESC LIMIT 1",
+        [segment],|r| Ok((r.get::<_,u64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))
+    ).optional()?;
+    match last {
+        None => Ok((0, first)),
+        Some((end, seq, target, true)) if target == l && seq >= first => {
+            Ok((end, seq.checked_add(1).ok_or(Error::DigestConflict)?))
+        }
+        _ => Err(Error::DigestConflict),
+    }
+}
+
+fn scan(db: &mut Connection, f: Fence, l: &str, dir: &Path, mode: Scan) -> Result<Tail> {
     f.check(db)?;
     let mut q = db.prepare("SELECT segment_no,segment_id,first_seq,last_seq,digest,state,conversation_segments.revision FROM
       conversation_segments JOIN logical_conversations USING(logical_conversation_id) WHERE
@@ -140,10 +168,35 @@ fn scan(db: &mut Connection, f: Fence, l: &str, dir: &Path) -> Result<Tail> {
         {
             return Err(Error::DigestConflict);
         }
+        if mode == Scan::Tail && state == "sealed" {
+            let last = row.get::<_, Option<i64>>(3)?.ok_or(Error::DigestConflict)?;
+            if last < first || row.get::<_, Option<String>>(4)?.is_none() {
+                return Err(Error::DigestConflict);
+            }
+            expected = last.checked_add(1).ok_or(Error::DigestConflict)?;
+            number += 1;
+            continue;
+        }
         let path = dir.join(format!("{number}.jsonl"));
         let mut end = 0;
-        if path.try_exists()? || state == "sealed" {
-            let mut reader = BufReader::new(File::open(&path)?);
+        if mode == Scan::Tail {
+            (end, expected) = watermark(db, &segment, l, first)?;
+        }
+        let length = match fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && state == "active" => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::DigestConflict);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if length < end {
+            return Err(Error::DigestConflict);
+        }
+        if length > end {
+            let mut file = File::open(&path)?;
+            file.seek(SeekFrom::Start(end))?;
+            let mut reader = BufReader::new(file);
             let mut bytes = vec![];
             loop {
                 bytes.clear();
@@ -223,9 +276,8 @@ fn scan(db: &mut Connection, f: Fence, l: &str, dir: &Path) -> Result<Tail> {
     // A persisted offset beyond EOF indicates data loss, never an empty tail.
     if db
         .prepare(
-            "SELECT 1 FROM timeline_outbox t LEFT JOIN message_index i
-        ON t.deterministic_message_id=i.message_id WHERE target_logical_conversation_id=?
-        AND seq>=? AND (i.message_id IS NOT NULL OR state IN ('acked','committed'))",
+            "SELECT 1 FROM timeline_outbox WHERE target_logical_conversation_id=?
+        AND seq>=? AND state IN ('acked','committed')",
         )?
         .exists(params![l, expected])?
     {
@@ -252,6 +304,12 @@ fn scan(db: &mut Connection, f: Fence, l: &str, dir: &Path) -> Result<Tail> {
     Ok(tail)
 }
 impl MatterKernelV10 {
+    /// Cold audit checks sealed bytes and manifests and rebuilds missing index entries.
+    pub fn verify_all_segments(&mut self, f: Fence, l: &str) -> Result<()> {
+        let (_lock, dir) = locked(&self.root, l)?;
+        scan(&mut self.db, f, l, &dir, Scan::Full)?;
+        Ok(())
+    }
     fn rotate(&mut self, f: Fence, l: &str, t: &Tail) -> Result<()> {
         if t.last < t.first {
             return Err(Error::Conflict);
@@ -285,7 +343,7 @@ impl MatterKernelV10 {
     }
     pub fn seal_and_rotate_segment(&mut self, f: Fence, l: &str) -> Result<()> {
         let (_lock, dir) = locked(&self.root, l)?;
-        let tail = scan(&mut self.db, f, l, &dir)?;
+        let tail = scan_active_tail(&mut self.db, f, l, &dir)?;
         if self.db.prepare("SELECT 1 FROM timeline_outbox WHERE target_logical_conversation_id=? AND seq<=? AND
           state!='acked'")?.exists(params![l, tail.last])? {
             return Err(Error::Conflict);
@@ -370,10 +428,15 @@ impl MatterKernelV10 {
         interrupt: bool,
     ) -> Result<()> {
         let bytes = item.line(l)?;
-        let mut tail = scan(&mut self.db, f, l, dir)?;
+        let mut tail = scan_active_tail(&mut self.db, f, l, dir)?;
         if tail.path.with_extension("manifest").try_exists()? {
             self.rotate(f, l, &tail)?;
-            tail = scan(&mut self.db, f, l, dir)?;
+            tail = scan_active_tail(&mut self.db, f, l, dir)?;
+        }
+        // An unacknowledged item before the active range is a recovery case:
+        // verify its sealed source (including aliases) before repairing the receipt.
+        if item.seq < tail.first {
+            tail = scan(&mut self.db, f, l, dir, Scan::Full)?;
         }
         let append = tail.last == item.seq - 1 && item.state == "pending";
         if append {
@@ -410,9 +473,23 @@ impl MatterKernelV10 {
         one(tx.execute("UPDATE timeline_outbox SET state='committed',version=version+1 WHERE deterministic_message_id=?
           AND version=? AND state=?", params![item.message, item.version, item.state])?)?;
         tx.commit()?;
-        let checked = scan(&mut self.db, f, l, dir)?;
-        if checked.end != tail.end || checked.last < item.seq {
-            return Err(Error::DigestConflict);
+        if item.seq >= tail.first {
+            let end:u64=self.db.query_row(
+                "SELECT end_offset FROM message_index WHERE message_id=? AND segment_id=? AND payload_digest=?",
+                params![item.message,tail.segment,item.digest],|r|r.get(0))?;
+            let start = end
+                .checked_sub(bytes.len() as u64)
+                .ok_or(Error::DigestConflict)?;
+            let mut file = File::open(&tail.path)?;
+            if file.metadata()?.len() != tail.end || end > tail.end || (append && end != tail.end) {
+                return Err(Error::DigestConflict);
+            }
+            file.seek(SeekFrom::Start(start))?;
+            let mut stored = vec![0; bytes.len()];
+            file.read_exact(&mut stored)?;
+            if stored != bytes {
+                return Err(Error::DigestConflict);
+            }
         }
         let tx = self
             .db

@@ -8,7 +8,15 @@ INSERT INTO legacy_map
 INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,
  revision,changed_at,created_at,activity_seq,waiting_json,delivery_json,cancel_json)
  SELECT m.matter_id,m.scope,l.bot_id,l.logical_conversation_id,m.number,m.brief_revision,m.document,m.status,
- coalesce(m.document->>'deliveryContract','conditional_fix'),m.revision,
+ CASE
+   WHEN m.document->>'deliveryContract' IN ('research_report','conditional_fix','code_patch')
+     THEN m.document->>'deliveryContract'
+   WHEN (m.document->>'executionMode' IN ('read_only_review','read_only_research')
+         OR EXISTS(SELECT 1 FROM legacy.matter_runs r WHERE r.matter_id=m.matter_id))
+     AND coalesce(m.document->>'executionMode','')!='write'
+     AND NOT EXISTS(SELECT 1 FROM legacy.matter_runs r WHERE r.matter_id=m.matter_id AND r.execution_mode='write')
+     THEN 'research_report'
+   ELSE 'code_patch' END,m.revision,
  round(unixepoch(m.last_effective_change_at,'subsec')*1000),round(unixepoch(m.created_at,'subsec')*1000),
  m.activity_seq,json_extract(document,'$.waiting'),json_extract(document,'$.delivery'),
  json_object('reason',cancel_reason,'settling',cancel_settling)

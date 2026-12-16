@@ -7,7 +7,13 @@ INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,a
  SELECT l.new_id,r.scope,r.matter_id,coalesce(r.document->>'briefRevision',m.brief_revision),r.session_id,r.follow_up_epoch,1,
  CASE r.execution_mode WHEN 'write' THEN 'write' ELSE 'read_only' END,
  CASE r.git_isolation WHEN 'worktree' THEN 'worktree' ELSE 'none' END,
- coalesce(c.contract->>'deliveryContract',m.delivery_contract),coalesce(c.contract,'{}'),coalesce(c.digest,sha256('{}')),
+ CASE
+   WHEN c.contract->>'deliveryContract' IN ('research_report','conditional_fix','code_patch')
+     THEN c.contract->>'deliveryContract'
+   WHEN r.execution_mode!='write' THEN 'research_report'
+   WHEN m.brief_json->>'deliveryContract' IN ('research_report','conditional_fix','code_patch')
+     THEN m.delivery_contract
+   ELSE 'code_patch' END,coalesce(c.contract,'{}'),coalesce(c.digest,sha256('{}')),
  CASE WHEN c.contract IS NULL THEN 'effect_unknown' WHEN r.ended_at IS NOT NULL THEN 'settled'
  WHEN r.state IN ('reserved','running','waiting','stopping') THEN r.state ELSE 'effect_unknown' END,
  round(unixepoch(r.started_at,'subsec')*1000),round(unixepoch(r.ended_at,'subsec')*1000)
