@@ -62,7 +62,17 @@ pub struct LegacyThreadPage {
     pub next_cursor: Option<u64>,
 }
 type ArchiveResult<T> = std::result::Result<T, ArchiveError>;
+fn check_access(root: &Path) -> ArchiveResult<()> {
+    if root
+        .parent()
+        .is_none_or(super::super::erasure::archive_blocked)
+    {
+        return Err(ArchiveError::Unauthorized);
+    }
+    Ok(())
+}
 pub fn open_read_only(root: &Path) -> ArchiveResult<LegacyArchiveReader> {
+    check_access(root)?;
     let entries = serde_json::from_slice(
         &fs::read(root.join("catalog.json")).map_err(|_| ArchiveError::Invalid)?,
     )
@@ -91,6 +101,7 @@ impl LegacyArchiveReader {
         kind: ArchiveRecordKind,
         key: &str,
     ) -> ArchiveResult<Vec<&ArchiveEntry>> {
+        check_access(&self.root)?;
         let mut parts: Vec<_> = self
             .entries
             .iter()
@@ -178,6 +189,7 @@ impl LegacyArchiveReader {
         if !found {
             return Err(missing());
         }
+        check_access(&self.root)?;
         Ok(LegacyThreadPage {
             messages,
             next_cursor,

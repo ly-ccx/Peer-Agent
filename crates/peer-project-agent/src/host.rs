@@ -888,6 +888,36 @@ impl NativeProjectHost {
         Ok((entry, profile))
     }
 
+    fn renew_writer(&self, workspace: &str, now: i64) -> Result<(), ProjectError> {
+        use peer_store::matter::{
+            MATTER_DATABASE,
+            v10::{MatterKernelV10, WorkspaceMode},
+        };
+        if !self.data_home.join(MATTER_DATABASE).exists() {
+            return Ok(());
+        }
+        let unavailable = |_| ProjectError::code("MATTER_STORE_UNAVAILABLE");
+        let mut k = MatterKernelV10::open_live(&self.data_home).map_err(unavailable)?;
+        let Some(state) = k.workspace_writer_state(workspace).map_err(unavailable)? else {
+            return Ok(());
+        };
+        if state.mode == WorkspaceMode::Paused {
+            return Ok(());
+        }
+        if state.lease_until > now && state.owner != self.host_id() {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        k.acquire_or_renew_workspace_lease(
+            workspace,
+            self.host_id(),
+            Some(state.generation),
+            now,
+            15000,
+        )
+        .map_err(unavailable)?;
+        Ok(())
+    }
+
     /// Acquire or heartbeat the per-workspace host lease (`host.lease`).
     pub fn ensure_lease(&self, workspace_id: &str) -> Result<LeaseStatus, ProjectError> {
         let archived = || {
@@ -900,6 +930,7 @@ impl NativeProjectHost {
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         if self.coordination.heartbeat(workspace_id, now_ms)? {
+            self.renew_writer(workspace_id, now_ms)?;
             if let Some(bus) = self.supervisor.scheduler().existing_bus()
                 && let Some(epoch) = self.lease_epoch(workspace_id)
             {
@@ -920,6 +951,10 @@ impl NativeProjectHost {
                 if archived() {
                     self.release_lease(workspace_id)?;
                     return Err(ProjectError::code("ARCHIVED"));
+                }
+                if let Err(error) = self.renew_writer(workspace_id, now_ms) {
+                    self.release_lease(workspace_id)?;
+                    return Err(error);
                 }
                 Ok(LeaseStatus::Acquired { took_over })
             }

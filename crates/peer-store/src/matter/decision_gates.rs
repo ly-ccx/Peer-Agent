@@ -233,7 +233,7 @@ mod tests {
             2
         );
         assert!(tx.schedule_orphan("missing", 0, 45_000).is_err());
-        tx.create("m", document("test"))?;
+        tx.seed_legacy_row("m", document("test"))?;
         let q = json!([{"questionId":"q"}]);
         let create = |id| {
             tx.create_gate(
@@ -289,7 +289,7 @@ mod tests {
                     },
                     hook: None,
                 };
-                tx.create("m", document("preserved"))?;
+                tx.seed_legacy_row("m", document("preserved"))?;
             }
             if version >= 2 {
                 db.execute_batch(include_str!("dossier.sql"))?;
@@ -308,7 +308,7 @@ mod tests {
             db.pragma_update(None, "user_version", version)?;
             drop(db);
             if version > 0 {
-                store.read("ws", |r| {
+                store.offline_read("ws", |r| {
                     let r = r.unwrap();
                     assert_eq!(r.version, version);
                     assert!(matches!(
@@ -324,7 +324,7 @@ mod tests {
                 db.execute_batch("CREATE TABLE matter_orphan_epochs (id INTEGER PRIMARY KEY);")?;
                 assert!(
                     store
-                        .write("ws", |_| Ok::<_, MatterStoreError>(()))
+                        .offline_write("ws", |_| Ok::<_, MatterStoreError>(()))
                         .is_err()
                 );
                 assert_eq!(check_version(&db)?, 7);
@@ -342,7 +342,7 @@ mod tests {
                 for _ in 0..3 {
                     scope.spawn(|| {
                         store
-                            .write("ws", |tx| {
+                            .offline_write("ws", |tx| {
                                 assert_eq!(tx.version, SCHEMA_VERSION);
                                 if version > 0 {
                                     assert_eq!(tx.get("m")?["title"], "preserved");

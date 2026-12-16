@@ -11,8 +11,10 @@ use peer_protocol::orchestration::{
     MAX_SAFE, failure, page_cursor, page_offset, selector, valid_operation,
 };
 use peer_store::matter::{
-    Activity, MatterRead, MatterStore, MatterStoreError as Error, MatterStoreResult as StoreResult,
-    MatterVersions, MatterWrite, event_waits::EventWait,
+    MatterRead, MatterStoreError as Error, MatterStoreResult as StoreResult, MatterVersions,
+    MatterWrite,
+    event_waits::EventWait,
+    v10::{WaitLedger, WaitTransaction},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -37,8 +39,14 @@ fn error(e: Error) -> Value {
         _ => unavailable(),
     }
 }
-fn store(home: &Path) -> MatterStore {
-    MatterStore::new(home).with_revision_hook(crate::orchestration::revision)
+fn store(home: &Path) -> WaitLedger<'_> {
+    WaitLedger::new(home)
+}
+fn registration(home: &Path, ws: &str) -> Option<String> {
+    crate::BotProfileStore::new(home)
+        .read(ws)
+        .filter(|p| p.is_active() && p.workspace_id == ws)
+        .and_then(|p| p.registration_id)
 }
 fn id<'a>(kind: &str, v: &'a Value) -> StoreResult<&'a str> {
     v.as_str()
@@ -57,7 +65,7 @@ fn matter(tx: &MatterRead<'_>, p: &Value) -> StoreResult<Option<String>> {
     };
     Ok(Some(doc["matterId"].as_str().ok_or(Error::Invalid)?.into()))
 }
-fn read(db: &MatterStore, ws: &str, principal: &str, method: &str, p: &Value) -> Reply {
+fn read(db: &WaitLedger<'_>, ws: &str, principal: &str, method: &str, p: &Value) -> Reply {
     db.read(ws, |tx| -> StoreResult<Value> {
         if method == "project.wait.get" {
             let key = id("wait", &p["waitId"])?;
@@ -192,7 +200,10 @@ fn command(
     normalized.sort_all_objects();
     let hash = crate::sha256_json(&json!([method, normalized]));
     let replay = |tx: &MatterRead<'_>| tx.wait_receipt(principal, op, &hash);
-    if let Some(v) = db.write(ws, |tx| replay(tx)).map_err(error)? {
+    if let Some(v) = db
+        .read(ws, |tx| tx.map_or(Ok(None), replay))
+        .map_err(error)?
+    {
         return Ok(v);
     }
     let create = method == "project.wait.create";
@@ -229,63 +240,67 @@ fn command(
         None
     };
     let receipt = db
-        .write(ws, |tx| -> Result<Value, WriteError> {
-            if let Some(v) = replay(tx)? {
-                return Ok(v);
-            }
-            let now = clock.now_ms();
-            let (w, rev) = if let Some(source) = source {
-                let parent = matter(tx, p)?;
-                if deadline.is_some_and(|d| d <= now) {
-                    return Err(Error::Invalid.into());
+        .write(
+            ws,
+            registration(home, ws).as_deref(),
+            |tx| -> Result<Value, WriteError> {
+                if let Some(v) = replay(tx)? {
+                    return Ok(v);
                 }
-                let w = EventWait {
-                    wait_id: uuid::Uuid::new_v4().to_string(),
-                    bot_id: ws.into(),
-                    conversation_id: (parent.is_none() || p.get("conversationId").is_some())
-                        .then_some(main),
-                    matter_id: parent,
-                    kind: p["kind"].as_str().ok_or(Error::Invalid)?.into(),
-                    once: true,
-                    filter_json: source.filter,
-                    source_id: source.key,
-                    cursor: source.cursor,
-                    deadline_ms: deadline,
-                    deadline_at: deadline.map(iso),
-                    status: "armed".into(),
-                    outcome_json: None,
-                    created_at: iso(now),
-                    updated_at: iso(now),
-                    version: 1,
-                };
-                tx.arm_wait(&w)?;
-                let rev = record(tx, &w, p.get("revision").map(version).transpose()?)?;
-                (w, rev)
-            } else {
-                let w = tx.wait(id("wait", &p["waitId"])?)?;
-                if w.version != version(&p["expectedVersion"])? {
-                    return Err(Error::RevisionConflict {
-                        revision: w.version,
-                        brief_revision: 0,
+                let now = clock.now_ms();
+                let (w, rev) = if let Some(source) = source {
+                    let parent = matter(tx, p)?;
+                    if deadline.is_some_and(|d| d <= now) {
+                        return Err(Error::Invalid.into());
                     }
-                    .into());
+                    let w = EventWait {
+                        wait_id: uuid::Uuid::new_v4().to_string(),
+                        bot_id: ws.into(),
+                        conversation_id: (parent.is_none() || p.get("conversationId").is_some())
+                            .then_some(main),
+                        matter_id: parent,
+                        kind: p["kind"].as_str().ok_or(Error::Invalid)?.into(),
+                        once: true,
+                        filter_json: source.filter,
+                        source_id: source.key,
+                        cursor: source.cursor,
+                        deadline_ms: deadline,
+                        deadline_at: deadline.map(iso),
+                        status: "armed".into(),
+                        outcome_json: None,
+                        created_at: iso(now),
+                        updated_at: iso(now),
+                        version: 1,
+                    };
+                    tx.arm_wait(&w)?;
+                    let rev = record(tx, &w, p.get("revision").map(version).transpose()?)?;
+                    (w, rev)
+                } else {
+                    let w = tx.wait(id("wait", &p["waitId"])?)?;
+                    if w.version != version(&p["expectedVersion"])? {
+                        return Err(Error::RevisionConflict {
+                            revision: w.version,
+                            brief_revision: 0,
+                        }
+                        .into());
+                    }
+                    if w.status != "armed" {
+                        return Err(WriteError::Terminal {
+                            status: w.status,
+                            revision: w.version,
+                        });
+                    }
+                    finish(tx, w, End::Cancel, now)?
+                };
+                let mut result =
+                    json!({"ok":true,"version":1,"operationId":op,"wait":w,"replayed":false});
+                if let Some(rev) = rev {
+                    result["matterRevision"] = rev.into();
                 }
-                if w.status != "armed" {
-                    return Err(WriteError::Terminal {
-                        status: w.status,
-                        revision: w.version,
-                    });
-                }
-                finish(tx, w, End::Cancel, now)?
-            };
-            let mut result =
-                json!({"ok":true,"version":1,"operationId":op,"wait":w,"replayed":false});
-            if let Some(rev) = rev {
-                result["matterRevision"] = rev.into();
-            }
-            tx.record_wait_receipt(principal, method, &hash, &result, now)?;
-            Ok(result)
-        })
+                tx.record_wait_receipt(principal, method, &hash, &result, now)?;
+                Ok(result)
+            },
+        )
         .map_err(|e| {
             let mut v = match e {
                 WriteError::Store(e) => error(e),
@@ -326,7 +341,7 @@ enum End {
     Deadline,
 }
 fn finish(
-    tx: &MatterWrite<'_>,
+    tx: &WaitTransaction<'_>,
     mut w: EventWait,
     end: End,
     now: i64,
@@ -361,7 +376,7 @@ fn finish(
     Ok((w, revision))
 }
 fn record(
-    tx: &MatterWrite<'_>,
+    tx: &WaitTransaction<'_>,
     w: &EventWait,
     expected: Option<u64>,
 ) -> Result<Option<u64>, WriteError> {
@@ -383,7 +398,7 @@ fn record(
         }
         return Ok(None);
     };
-    let mut doc = tx.get(id)?;
+    let doc = tx.get(id)?;
     let revision = version(&doc["revision"])?;
     let versions = MatterVersions {
         revision: expected.unwrap_or(revision),
@@ -403,28 +418,7 @@ fn record(
         }
         .into());
     }
-    let activity_id = crate::sha256_json(&json!([w.bot_id, id, reason, w.wait_id]));
-    tx.activity(
-        id,
-        &mut Activity {
-            activity_id: activity_id.clone(),
-            seq: 0,
-            kind: "status_changed".into(),
-            actor_kind: "host".into(),
-            body: reason.clone(),
-            payload: payload.clone(),
-            operation_id: format!("{}-{}", reason, w.wait_id),
-            created_at: w.updated_at.clone(),
-        },
-    )?;
-    if wake {
-        tx.enqueue(id, &activity_id, "wake_matter_thread", &payload)?;
-    }
-    doc["revision"] = (revision + 1).into();
-    doc["updatedAt"] = json!(w.updated_at);
-    doc["lastEffectiveChangeAt"] = json!(w.updated_at);
-    tx.replace(id, versions, &doc)?;
-    Ok(Some(revision + 1))
+    Ok(Some(tx.record_parent(w, revision)?))
 }
 
 #[cfg(test)]

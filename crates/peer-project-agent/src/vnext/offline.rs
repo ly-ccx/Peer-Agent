@@ -255,17 +255,12 @@ pub fn migrate(offline: &OfflineIsolation) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peer_store::{
-        ConversationStore, NewProjectConversation,
-        matter::{MatterStore, MatterStoreError},
-    };
+    use peer_store::{ConversationStore, NewProjectConversation, matter::MatterStore};
     #[test]
     fn profile_is_bound_only_after_verified_install() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        MatterStore::new(home)
-            .write::<_, MatterStoreError>("ws", |_| Ok(()))
-            .unwrap();
+        MatterStore::new(home).create_legacy_fixture().unwrap();
         let store = BotProfileStore::new(home);
         store
             .create(&crate::CreateBotProfile {

@@ -1,0 +1,236 @@
+//! Existing typed commands are admitted here. The old opener is reserved for
+//! rebuilding offline snapshots and never participates in a live transaction.
+use super::*;
+use crate::matter::{
+    MatterRead, MatterStore, MatterStoreError as E, MatterStoreResult as Stored, MatterWrite,
+    erasure,
+};
+
+fn local(e: Error) -> E {
+    match e {
+        Error::Version(found) => E::Schema {
+            found,
+            supported: 10,
+        },
+        _ => E::Unavailable,
+    }
+}
+impl MatterStore {
+    fn home(&self) -> Stored<&Path> {
+        self.path.parent().and_then(Path::parent).ok_or(E::Invalid)
+    }
+    pub(in crate::matter) fn kernel(&self) -> Stored<MatterKernelV10> {
+        MatterKernelV10::open_live(self.home()?).map_err(local)
+    }
+    fn bot(&self, scope: &str) -> Stored<Option<String>> {
+        let Some(lookup) = self.registration else {
+            return Ok(None);
+        };
+        lookup(self.home()?, scope).map(Some).ok_or(E::NotFound)
+    }
+    pub(in crate::matter) fn command<T, X: From<E>>(
+        &self,
+        scope: &str,
+        apply: impl FnOnce(&MatterWrite<'_>) -> std::result::Result<T, X>,
+    ) -> std::result::Result<T, X> {
+        let bot = self.bot(scope)?;
+        let mut k = self.kernel()?;
+        let lease = crate::HostLeaseStore::new(self.home()?)
+            .inspect(scope)
+            .map_err(|_| E::Unavailable)?
+            .filter(|l| l.pid == std::process::id())
+            .ok_or(E::Unavailable)?;
+        let state = k
+            .workspace_writer_state(scope)
+            .map_err(local)?
+            .ok_or(E::Unavailable)?;
+        let f = Fence {
+            workspace: scope,
+            owner: &lease.host_id,
+            generation: state.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        k.admit(bot.as_deref())?;
+        let tx =
+            k.db.transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(E::from)?;
+        erasure::check_pending(&tx)?;
+        f.check(&tx).map_err(local)?;
+        let started = std::time::Instant::now();
+        let before = tx.total_changes();
+        let result = apply(&MatterWrite {
+            read: MatterRead {
+                scope,
+                version: 10,
+                db: &tx,
+            },
+            hook: self.hook,
+        })?;
+        if tx.total_changes() != before {
+            Fence {
+                now: chrono::Utc::now().timestamp_millis(),
+                ..f
+            }
+            .advance(&tx)
+            .map_err(local)?;
+        }
+        tx.commit().map_err(E::from)?;
+        crate::matter::observe_write(&k.db, &self.path, started.elapsed());
+        Ok(result)
+    }
+    pub(in crate::matter) fn read_kernel<T, X: From<E>>(
+        &self,
+        k: &mut MatterKernelV10,
+        scope: &str,
+        query: impl FnOnce(Option<&MatterRead<'_>>) -> std::result::Result<T, X>,
+    ) -> std::result::Result<T, X> {
+        k.admit(self.bot(scope)?.as_deref())?;
+        let tx = k.db.transaction().map_err(E::from)?;
+        erasure::check_pending(&tx)?;
+        query(Some(&MatterRead {
+            scope,
+            version: 10,
+            db: &tx,
+        }))
+    }
+}
+impl MatterKernelV10 {
+    pub(super) fn admit(&self, bot: Option<&str>) -> Stored<()> {
+        self.db.execute_batch(include_str!("compat.sql"))?;
+        self.db.execute("DELETE FROM caller", [])?;
+        if let Some(b) = bot {
+            self.db.execute("INSERT INTO caller VALUES(?)", [b])?;
+        }
+        Ok(())
+    }
+    pub(in crate::matter) fn erasure_connection(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+}
+
+fn ms(doc: &Value, key: &str) -> Stored<i64> {
+    chrono::DateTime::parse_from_rfc3339(doc[key].as_str().ok_or(E::Invalid)?)
+        .map(|t| t.timestamp_millis())
+        .map_err(|_| E::Invalid)
+}
+fn optional(v: &Value) -> Option<String> {
+    (!v.is_null()).then(|| v.to_string())
+}
+impl MatterWrite<'_> {
+    pub(in crate::matter) fn create_live(&self, id: &str, number: u64, d: &Value) -> Stored<()> {
+        let changed = ms(d, "lastEffectiveChangeAt")?;
+        let contract = d["deliveryContract"].as_str().unwrap_or("code_patch");
+        let n=self.db.execute("INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,brief_revision,brief_json,status,delivery_contract,revision,changed_at,created_at,waiting_json,delivery_json,cancel_json)
+        SELECT ?,workspace_id,bot_id,logical_conversation_id,?,?,?,?,?,?,?,?,?,?,? FROM logical_conversations WHERE workspace_id=? AND bot_id=(SELECT bot FROM caller)",params![id,number,d["briefRevision"].as_u64(),d.to_string(),d["status"].as_str(),contract,d["revision"].as_u64(),changed,ms(d,"createdAt")?,optional(&d["waiting"]),optional(&d["delivery"]),json!({"reason":d["cancelReason"],"settling":d["cancelSettling"]}).to_string(),self.scope])?;
+        if n != 1 {
+            return Err(E::NotFound);
+        }
+        self.db.execute(
+            "INSERT INTO matter_view_meta(matter_id,title) VALUES(?,?)",
+            params![id, d["title"].as_str()],
+        )?;
+        Ok(())
+    }
+    pub(in crate::matter) fn replace_live(
+        &self,
+        id: &str,
+        v: crate::matter::MatterVersions,
+        d: &Value,
+    ) -> Stored<usize> {
+        let n=self.db.execute("UPDATE matters SET brief_json=?,revision=?,brief_revision=?,status=?,changed_at=?,waiting_json=?,delivery_json=?,cancel_json=? WHERE scope=? AND matter_id=? AND revision=? AND (? IS NULL OR brief_revision=?) AND owner_bot_id=(SELECT bot FROM caller)",params![d.to_string(),d["revision"].as_u64(),d["briefRevision"].as_u64(),d["status"].as_str(),ms(d,"lastEffectiveChangeAt")?,optional(&d["waiting"]),optional(&d["delivery"]),json!({"reason":d["cancelReason"],"settling":d["cancelSettling"]}).to_string(),self.scope,id,v.revision,v.brief_revision,v.brief_revision])?;
+        if n == 1 {
+            self.db.execute("UPDATE matter_view_meta SET title=?1,revision=revision+1 WHERE matter_id=?2 AND title<>?1",params![d["title"].as_str(),id])?;
+        }
+        Ok(n)
+    }
+}
+
+impl MatterWrite<'_> {
+    pub(in crate::matter) fn bind_worker(
+        &self,
+        id: &str,
+        session: &str,
+        epoch: u64,
+        run: &Value,
+    ) -> Stored<()> {
+        let doc = self.get(id)?;
+        let brief = doc["briefRevision"].as_u64().ok_or(E::Invalid)?;
+        if run["briefRevision"]
+            .as_u64()
+            .is_some_and(|rev| rev != brief)
+            || run["sessionId"].as_str().is_some_and(|s| s != session)
+            || run["followUpEpoch"].as_u64().is_some_and(|n| n != epoch)
+        {
+            return Err(E::Invalid);
+        }
+        let state = match run["state"].as_str() {
+            Some("queued" | "blocked") => "reserved",
+            Some("running") => "running",
+            Some("waiting") => "waiting",
+            Some("stopping") => "stopping",
+            Some("unknown") => "effect_unknown",
+            _ => return Err(E::Invalid),
+        };
+        let mode = match run["executionMode"].as_str() {
+            Some("write") => "write",
+            Some("read_only" | "read_only_review" | "read_only_research") => "read_only",
+            _ => return Err(E::Invalid),
+        };
+        let isolation = if run["git"]["isolation"] == "worktree" || run["isolation"] == "worktree" {
+            "worktree"
+        } else {
+            "none"
+        };
+        let delivery = run["deliveryContract"]
+            .as_str()
+            .or_else(|| doc["deliveryContract"].as_str())
+            .ok_or(E::Invalid)?;
+        let contract=json!({"executionMode":run["executionMode"],"isolation":isolation,"deliveryContract":delivery,"executionContract":run["executionContract"],"supersedesSessionId":run["supersedesSessionId"]}).to_string();
+        let digest = hash(contract.as_bytes());
+        let attempt = run["attemptNo"].as_u64().unwrap_or(1);
+        let existing:Option<(String,String,String)>=self.db.query_row("SELECT run_id,state,contract_digest FROM matter_runs WHERE scope=? AND matter_id=? AND session_id=? AND epoch=? AND attempt_no=?",params![self.scope,id,session,epoch,attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let key = if let Some((key, old, original)) = existing {
+            if original != digest || run["runId"].as_str().is_some_and(|id| id != key) {
+                return Err(E::OperationConflict);
+            }
+            if old != state {
+                if !matches!(
+                    (old.as_str(), state),
+                    ("reserved", "running" | "stopping")
+                        | ("running", "waiting" | "stopping" | "effect_unknown")
+                        | ("waiting", "running" | "stopping" | "effect_unknown")
+                ) {
+                    return Err(E::OperationConflict);
+                }
+                self.db.execute(
+                    "UPDATE matter_runs SET state=?,version=version+1 WHERE run_id=? AND state=?",
+                    params![state, key, old],
+                )?;
+            }
+            key
+        } else {
+            let key = run["runId"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(super::id);
+            let started = run["startedAt"]
+                .as_str()
+                .map(|_| ms(run, "startedAt"))
+                .transpose()?;
+            self.db.execute(
+                "INSERT INTO matter_runs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,NULL)",
+                params![
+                    key, self.scope, id, brief, session, epoch, attempt, mode, isolation, delivery,
+                    contract, digest, state, started
+                ],
+            )?;
+            self.db.execute("INSERT INTO run_resources(run_id,worktree_cleanup_state,resource_json) VALUES(?,?,?)",params![key,if isolation=="worktree"{"live"}else{"none"},run.to_string()])?;
+            key
+        };
+        self.db.execute(
+            "UPDATE matters SET active_run_id=? WHERE scope=? AND matter_id=? AND brief_revision=?",
+            params![key, self.scope, id, brief],
+        )?;
+        Ok(())
+    }
+}

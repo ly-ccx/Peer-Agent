@@ -59,12 +59,19 @@ pub(super) fn integrity(db: &Connection) -> Result<()> {
 }
 pub(super) fn validate(db: &Connection) -> Result<()> {
     version(db)?;
-    let expected = Connection::open_in_memory()?;
-    schema(&expected)?;
-    if signature(db)? != signature(&expected)?
+    // Only cache the fingerprint of the compiled migrations. Each actual
+    // database still undergoes signature, migration and integrity checks.
+    static EXPECTED: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    if EXPECTED.get().is_none() {
+        let expected = Connection::open_in_memory()?;
+        schema(&expected)?;
+        let _ = EXPECTED.set((signature(&expected)?, baseline()?));
+    }
+    let (schema_hash, checksum) = EXPECTED.get().ok_or(Error::Corrupt)?;
+    if signature(db)? != *schema_hash
         || !db
             .prepare("SELECT 1 FROM schema_migrations WHERE version=10 AND checksum=?")?
-            .exists([baseline()?])?
+            .exists([checksum])?
     {
         return Err(Error::Corrupt);
     }

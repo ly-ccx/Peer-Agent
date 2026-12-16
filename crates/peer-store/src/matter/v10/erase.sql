@@ -4,6 +4,7 @@ DELETE FROM effect_proofs WHERE attempt_id IN (SELECT attempt_id FROM turn_attem
 DELETE FROM turn_attempts WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM conversation_segments WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM worker_mailbox WHERE run_id IN (SELECT run_id FROM matter_runs WHERE scope=?);
+DELETE FROM finalization_failures WHERE result_id IN (SELECT result_id FROM matter_results WHERE workspace_id=?);
 DELETE FROM review_history WHERE result_id IN (SELECT result_id FROM matter_results WHERE workspace_id=?);
 DELETE FROM matter_results WHERE workspace_id=?;
 DELETE FROM run_resources WHERE run_id IN (SELECT run_id FROM matter_runs WHERE scope=?);
@@ -28,7 +29,8 @@ DELETE FROM matter_orphan_epochs WHERE scope=?;
 DELETE FROM matter_successors WHERE scope=?;
 DELETE FROM matter_dispatch_slots WHERE scope=?;
 DELETE FROM matter_delivery_candidates WHERE scope=?;
-DELETE FROM control_operations WHERE scope=?;
+DELETE FROM control_operations WHERE scope=? AND NOT (method IN ('project.wait.create','project.wait.cancel') AND EXISTS(
+ SELECT 1 FROM event_waits w WHERE w.scope=control_operations.scope AND w.wait_id=control_operations.subject_id AND w.matter_id IS NULL));
 DELETE FROM matter_idempotency WHERE scope=?;
 DELETE FROM matter_numbers WHERE scope=?;
 DELETE FROM model_breakers WHERE scope=?;

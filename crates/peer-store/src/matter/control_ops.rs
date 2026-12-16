@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn abort_only_releases_the_matching_pending_intent() {
         let home = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(home.path());
+        let store = super::super::tests::live(home.path(), &["ws"]);
         let start =
             |principal, body| store.admit_control("ws", principal, "op", "bus.send", None, &body);
         let ticket = |principal, body| {
@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn scoped_replay_or_unknown_after_restart() {
         let home = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(home.path());
+        let store = super::super::tests::live(home.path(), &["a"]);
         let start = |who, body| {
             MatterStore::new(home.path()).admit_control("a", who, "k", "bus.send", None, &body)
         };

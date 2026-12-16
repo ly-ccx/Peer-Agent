@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 mod attempts;
+mod compat;
+mod waits;
+pub(super) use waits::suppress_wait_notices;
+pub use waits::{WaitLedger, WaitTransaction};
 mod bindings;
 mod mailbox;
 mod maintenance;
@@ -71,7 +75,7 @@ fn id() -> String {
 fn valid_registration(bot: &str) -> bool {
     uuid::Uuid::parse_str(bot).is_ok_and(|u| u.get_version_num() == 4 && u.to_string() == bot)
 }
-fn version(db: &Connection) -> Result<()> {
+pub(super) fn version(db: &Connection) -> Result<()> {
     let n = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if n != 10 {
         return Err(Error::Version(n));

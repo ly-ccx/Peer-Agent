@@ -167,6 +167,8 @@ impl MatterKernelV10 {
                 }
                 match c.status {
                     "failed" | "unknown" => {
+                        db.execute("INSERT INTO finalization_failures(result_id,version,error_json,recorded_at) VALUES(?,?,?,?)",
+                            params![result,version,serde_json::to_string(&c.error)?,f.now])?;
                         // Only known failures are eligible for automatic retry. Attempts count claims.
                         let due = f.now.checked_add(1000).ok_or(Error::Invalid)?;
                         one(db.execute(

@@ -261,7 +261,7 @@ impl MatterService {
             require_active(&doc)?;
             let mut blockers = self.closing_blockers(tx, &doc, true)?;
             let activity = if let Some(reason) = force_reason {
-                tx.settle_matter_wakes(id)?;
+                tx.cancel_pending_notices(id)?;
                 let settling = tx.has_unsettled_execution(id)?;
                 doc["cancelReason"] = json!(reason);
                 doc["cancelSettling"] = json!(settling);
@@ -393,7 +393,7 @@ impl MatterService {
     ) -> Result<Activity> {
         doc["delivery"] = delivery.clone();
         let id = matter_id(doc)?;
-        tx.settle_matter_wakes(id)?;
+        tx.cancel_pending_notices(id)?;
         let activity = op.record(tx, doc, "delivered", summary, delivery.clone())?;
         tx.enqueue(
             id,

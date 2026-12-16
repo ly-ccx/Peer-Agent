@@ -829,7 +829,7 @@ fn attach_matter_to_conflict_fixture(
                 doc["revision"] = json!(versions.revision + 1);
                 tx.replace(&matter_id, versions, &doc)?;
             }
-            tx.settle_matter_wakes(&matter_id)?;
+            tx.cancel_pending_notices(&matter_id)?;
             Ok(())
         })
         .unwrap();

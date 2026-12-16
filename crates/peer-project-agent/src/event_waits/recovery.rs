@@ -39,7 +39,7 @@ pub(super) fn changed(home: &Path, ws: &str, receipt: &Value) {
             .as_str()
             .zip(receipt["matterRevision"].as_u64())
             .map(|(s, r)| (s.into(), r)),
-        wake: matches!(w["status"].as_str(), Some("expired" | "fired")),
+        wake: w["matterId"].is_null() && matches!(w["status"].as_str(), Some("expired" | "fired")),
     });
 }
 type Locks = HashMap<(PathBuf, String), Weak<Mutex<()>>>;
@@ -61,20 +61,24 @@ pub(super) fn process_exit(home: PathBuf, ws: String, generation: String, confir
     let commit = move || {
         let lock = sequence(&home, &ws);
         let Ok(_guard) = lock.lock() else { return };
-        let result = store(&home).write(&ws, |tx| -> StoreResult<Vec<_>> {
-            let mut changes = vec![];
-            for w in tx.waits(None, Some("armed"), Some(&generation), 0, -1)? {
-                if w.kind == "process_exit" {
-                    let end = if confirmed {
-                        End::Fire(json!({"reason":"process_exit"}))
-                    } else {
-                        End::Fail
-                    };
-                    changes.push(finish(tx, w, end, HostClock.now_ms())?);
+        let result = store(&home).write(
+            &ws,
+            registration(&home, &ws).as_deref(),
+            |tx| -> StoreResult<Vec<_>> {
+                let mut changes = vec![];
+                for w in tx.waits(None, Some("armed"), Some(&generation), 0, -1)? {
+                    if w.kind == "process_exit" && tx.can_process(&w) {
+                        let end = if confirmed {
+                            End::Fire(json!({"reason":"process_exit"}))
+                        } else {
+                            End::Fail
+                        };
+                        changes.push(finish(tx, w, end, HostClock.now_ms())?);
+                    }
                 }
-            }
-            Ok(changes)
-        });
+                Ok(changes)
+            },
+        );
         match result {
             Ok(changes) => publish(&home, &ws, changes),
             Err(_) => ready(&home, &ws),
@@ -99,9 +103,7 @@ pub fn reconcile(
     clock: &dyn Clock,
 ) -> StoreResult<Option<i64>> {
     let db = store(home);
-    let armed = db.read(ws, |tx| {
-        tx.map_or(Ok(vec![]), |r| r.waits(None, Some("armed"), None, 0, -1))
-    })?;
+    let armed = db.armed(ws, None)?;
     let mut next = None;
     let now = clock.now_ms();
     let mut pending = vec![];
@@ -135,13 +137,17 @@ pub fn reconcile(
 }
 fn complete(home: &Path, w: &EventWait, end: End, clock: &dyn Clock) -> StoreResult<()> {
     let ws = &w.bot_id;
-    let change = store(home).write(ws, |tx| -> StoreResult<_> {
-        let actual = tx.wait(&w.wait_id)?;
-        if actual.status != "armed" || actual.version != w.version {
-            return Ok(None);
-        }
-        finish(tx, actual, end, clock.now_ms()).map(Some)
-    })?;
+    let change = store(home).write(
+        ws,
+        registration(home, ws).as_deref(),
+        |tx| -> StoreResult<_> {
+            let actual = tx.wait(&w.wait_id)?;
+            if actual.status != "armed" || actual.version != w.version {
+                return Ok(None);
+            }
+            finish(tx, actual, end, clock.now_ms()).map(Some)
+        },
+    )?;
     if let Some(c) = change {
         publish(home, ws, vec![c]);
     }
@@ -211,7 +217,9 @@ pub fn dispatch(host: &crate::NativeProjectHost, ws: &str) -> StoreResult<bool> 
             wake = true;
             "dispatched"
         };
-        db.write(ws, |tx| tx.mark_bot_wake(id, state))?;
+        db.write(ws, registration(home, ws).as_deref(), |tx| {
+            tx.mark_bot_wake(id, state)
+        })?;
     }
     Ok(wake)
 }
@@ -235,39 +243,32 @@ pub(crate) fn recheck(
         } else {
             HashSet::new()
         };
-        store(home).write(ws, |tx| -> StoreResult<()> {
-            let pending = tx.bot_wakes()?;
-            for id in &seen {
-                tx.mark_bot_wake(id, "settled")?;
-            }
-            let active = if events
-                .iter()
-                .any(|e| e["matterOutboxId"].is_number() && e["payload"]["waitId"].is_string())
-            {
-                !matches!(
-                    tx.get(target)?["status"].as_str(),
-                    Some("cancelled" | "delivered")
-                )
-            } else {
-                false
-            };
-            events.retain(|e| {
-                if e["botWaitId"].is_string() {
-                    return e["targetConversationId"] == target
-                        && pending.iter().any(|v| {
-                            v["eventId"] == e["eventId"]
-                                && v["payload"] == e["payload"]
-                                && v["targetConversationId"] == target
-                        })
-                        && !seen.contains(e["eventId"].as_str().unwrap_or_default());
+        store(home).write(
+            ws,
+            registration(home, ws).as_deref(),
+            |tx| -> StoreResult<()> {
+                let pending = tx.bot_wakes()?;
+                for id in &seen {
+                    tx.mark_bot_wake(id, "settled")?;
                 }
-                if e["matterOutboxId"].is_number() && e["payload"]["waitId"].is_string() {
-                    return active;
-                }
-                true
-            });
-            Ok(())
-        })
+                events.retain(|e| {
+                    if e["botWaitId"].is_string() {
+                        return e["targetConversationId"] == target
+                            && pending.iter().any(|v| {
+                                v["eventId"] == e["eventId"]
+                                    && v["payload"] == e["payload"]
+                                    && v["targetConversationId"] == target
+                            })
+                            && !seen.contains(e["eventId"].as_str().unwrap_or_default());
+                    }
+                    if e["matterOutboxId"].is_number() && e["payload"]["waitId"].is_string() {
+                        return false;
+                    }
+                    true
+                });
+                Ok(())
+            },
+        )
     };
     check().map_err(|_| crate::ProjectError::code("WAIT_RECEIPT_UNAVAILABLE"))
 }

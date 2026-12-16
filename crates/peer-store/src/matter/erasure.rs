@@ -12,6 +12,37 @@ pub struct MatterErasureReceipt {
     pub domain: &'static str,
     pub covered: bool,
     pub affected_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<&'static str>,
+}
+
+// Shared snapshots are content addressed. Only offline erasure may replace
+// them and clear this durable, non-identifying rollback and read barrier.
+const BARRIER: &str = "archive-erasure.required";
+pub(super) fn archive_blocked(root: &Path) -> bool {
+    !matches!(fs::symlink_metadata(root.join(BARRIER)), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+}
+fn protect_copies(connection: &Connection) -> MatterStoreResult<()> {
+    let root = connection
+        .path()
+        .and_then(|p| Path::new(p).parent())
+        .ok_or(MatterStoreError::Unavailable)?;
+    let possible=["v9.backup","legacy_archive","cutover-manifest.json"].iter().any(|name|
+        !matches!(fs::symlink_metadata(root.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+        || connection.prepare("SELECT 1 FROM conversation_segments WHERE state<>'active' OR legacy_conversation_id IS NOT NULL UNION ALL SELECT 1 FROM legacy_map WHERE kind IN ('message','source','matter')")?.exists([])?;
+    if possible && !archive_blocked(root) {
+        let barrier = root.join(BARRIER);
+        match fs::File::create_new(barrier) {
+            Ok(file) => file.sync_all().map_err(|_| MatterStoreError::Unavailable)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(_) => return Err(MatterStoreError::Unavailable),
+        }
+        #[cfg(unix)]
+        fs::File::open(root)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| MatterStoreError::Unavailable)?;
+    }
+    Ok(())
 }
 
 fn token(scope: &MemoryScopeKey, id: &str) -> Vec<u8> {
@@ -100,39 +131,46 @@ impl MatterStore {
         if !valid_memory_id(id) {
             return Err(MatterStoreError::Invalid);
         }
-        let mut connection = self.connect(true)?.ok_or(MatterStoreError::Unavailable)?;
+        let mut k = self.kernel()?;
+        let connection = k.erasure_connection();
         let key = token(scope, id);
-        begin_erasure(&mut connection, &key)?;
-        finish_erasures(&mut connection)?;
-        let affected_count = connection.query_row(
-            "SELECT affected_count FROM matter_memory_erasures WHERE memory_token=?1 AND state='settled'",
-            [&key], |row| row.get(0),
+        begin_erasure(connection, &key)?;
+        finish_erasures(connection)?;
+        let (affected_count,covered) = connection.query_row(
+            "SELECT affected_count,state='settled' FROM matter_memory_erasures WHERE memory_token=?1",
+            [&key], |row| Ok((row.get(0)?,row.get::<_,bool>(1)?)),
         )?;
         Ok(MatterErasureReceipt {
             domain: "matter",
-            covered: true,
+            covered,
+            blocked_reason: (!covered).then_some("offline_archive_erasure_required"),
             affected_count,
         })
     }
 
     pub fn resume_memory_erasure(&self) -> MatterStoreResult<()> {
-        let Some(read) = self.connect(false)? else {
+        if !self
+            .path
+            .try_exists()
+            .map_err(|_| MatterStoreError::Unavailable)?
+        {
             return Ok(());
-        };
-        match check_pending(&read) {
+        }
+        let mut k = self.kernel()?;
+        let connection = k.erasure_connection();
+        match check_pending(connection) {
             Ok(()) => return Ok(()),
             Err(MatterStoreError::ErasurePending) => {}
             Err(error) => return Err(error),
         }
-        drop(read);
-        let mut connection = self.connect(true)?.ok_or(MatterStoreError::Unavailable)?;
-        finish_erasures(&mut connection)
+        finish_erasures(connection)
     }
 }
 
 fn begin_erasure(connection: &mut Connection, key: &[u8]) -> MatterStoreResult<()> {
+    protect_copies(connection)?;
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    check_version(&tx)?;
+    v10::version(&tx).map_err(|_| MatterStoreError::Unavailable)?;
     tx.execute(
         "INSERT OR IGNORE INTO matter_memory_erasures(memory_token,state) VALUES (?1,'pending')",
         [key],
@@ -142,9 +180,15 @@ fn begin_erasure(connection: &mut Connection, key: &[u8]) -> MatterStoreResult<(
 }
 
 fn finish_erasures(db: &mut Connection) -> MatterStoreResult<()> {
+    protect_copies(db)?;
+    let root = db
+        .path()
+        .and_then(|p| Path::new(p).parent())
+        .ok_or(MatterStoreError::Unavailable)?
+        .to_owned();
     loop {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        check_version(&tx)?;
+        v10::version(&tx).map_err(|_| MatterStoreError::Unavailable)?;
         let pending = {
             let mut query = tx
                 .prepare("SELECT memory_token FROM matter_memory_erasures WHERE state='pending'")?;
@@ -152,8 +196,23 @@ fn finish_erasures(db: &mut Connection) -> MatterStoreResult<()> {
                 .query_map([], |row| row.get::<_, Vec<u8>>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for key in pending {
-            scrub(&tx, &key)?;
+        if !pending.is_empty() {
+            // Only the authorized eraser can replace activity content. SQLite
+            // rolls DDL back with the scrub. No concurrent writer sees a gap.
+            let trigger: String = tx.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='immutable_activity'",
+                [],
+                |r| r.get(0),
+            )?;
+            let expected = "CREATE TRIGGER immutable_activity BEFORE UPDATE ON matter_activities\n BEGIN SELECT RAISE(ABORT,'immutable_activity'); END";
+            if trigger != expected {
+                return Err(MatterStoreError::Unavailable);
+            }
+            tx.execute_batch("DROP TRIGGER immutable_activity")?;
+            for key in pending {
+                scrub(&tx, &key)?;
+            }
+            tx.execute_batch(expected)?;
         }
         tx.commit()?;
         let (busy, pages, checkpointed): (i64, i64, i64) =
@@ -172,6 +231,9 @@ fn finish_erasures(db: &mut Connection) -> MatterStoreResult<()> {
             |row| row.get(0),
         )?;
         if !newly_pending {
+            if archive_blocked(&root) {
+                return Ok(());
+            }
             tx.execute(
                 "UPDATE matter_memory_erasures SET state='settled' WHERE state='scrubbed'",
                 [],
@@ -191,14 +253,20 @@ fn scrub(db: &Connection, key: &[u8]) -> MatterStoreResult<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in &ids {
         let raw: String = db.query_row(
-            "SELECT document FROM matters WHERE matter_id=?1",
+            "SELECT json_set(brief_json,'$.status',status,'$.revision',revision,'$.briefRevision',brief_revision,'$.waiting',json(waiting_json),'$.delivery',json(delivery_json)) FROM matters WHERE matter_id=?1",
             [id],
             |r| r.get(0),
         )?;
         let mut doc: Value = decode(&raw)?;
         scrub_document(&mut doc);
         db.execute(
-            "UPDATE matters SET document=?1 WHERE matter_id=?2",
+            "UPDATE matter_view_meta SET title=?,revision=revision+1 WHERE matter_id=?",
+            params![ERASED, id],
+        )?;
+        db.execute("UPDATE workspace_writer SET projection_seq=projection_seq+1 WHERE workspace_id=(SELECT scope FROM matters WHERE matter_id=?)",[id])?;
+        db.execute(
+            "UPDATE matters SET brief_json=?1,revision=revision+1,brief_revision=brief_revision+1,status=?1->>'status',
+               waiting_json=json_extract(?1,'$.waiting'),delivery_json=json_extract(?1,'$.delivery'),cancel_json=NULL WHERE matter_id=?2",
             params![encode(&doc)?, id],
         )?;
         db.execute(
@@ -208,7 +276,7 @@ fn scrub(db: &Connection, key: &[u8]) -> MatterStoreResult<()> {
             params![ERASED, id],
         )?;
         db.execute(
-            "UPDATE matter_outbox SET payload_json='{\"memoryErased\":true}',
+            "UPDATE memory_delivery_candidates SET payload_json='{\"memoryErased\":true}',
             state=CASE WHEN state='settled' THEN state ELSE 'unknown' END WHERE matter_id=?1",
             [id],
         )?;
@@ -285,7 +353,7 @@ mod tests {
     #[test]
     fn durable_pending_erasure_is_resumed_and_wal_has_no_old_bytes() {
         let home = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(home.path());
+        let store = super::super::tests::live(home.path(), &["test"]);
         let scope = MemoryScopeKey::project("test").unwrap();
         let reference = MemoryRef {
             scope_key: scope.clone(),
@@ -310,17 +378,12 @@ mod tests {
                         created_at: "date".into(),
                     },
                 )?;
-                tx.enqueue(
-                    "matter",
-                    "activity",
-                    "wake_matter_thread",
-                    &json!({"content":marker}),
-                )?;
+                tx.db.execute("INSERT INTO memory_delivery_candidates VALUES('activity','matter',?,'pending')",[json!({"content":marker}).to_string()])?;
                 Ok(())
             })
             .unwrap();
-        let mut db = store.connect(true).unwrap().unwrap();
-        begin_erasure(&mut db, &token(&scope, &reference.id)).unwrap();
+        let mut db = store.kernel().unwrap();
+        begin_erasure(db.erasure_connection(), &token(&scope, &reference.id)).unwrap();
         drop(db);
         assert!(matches!(
             store.read("test", |_| Ok::<_, MatterStoreError>(())),
@@ -337,8 +400,12 @@ mod tests {
                 assert!(!reader.get("matter")?.to_string().contains(marker));
                 assert!(reader.memory_refs()?.is_empty());
                 assert!(!reader.activities("matter", 0, 10)?[0].body.contains(marker));
-                assert_eq!(reader.outbox(10)?[0].state, "unknown");
-                assert!(!reader.outbox(10)?[0].payload.to_string().contains(marker));
+                let payload: String = reader.db.query_row(
+                    "SELECT payload_json FROM memory_delivery_candidates WHERE state='unknown'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(!payload.contains(marker));
                 Ok(())
             })
             .unwrap();
@@ -357,5 +424,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn archive_erasure_revokes_read_and_rollback_without_touching_originals() {
+        use v10::{
+            cutover::{Cutover, EffectAudit},
+            legacy_archive::*,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let store = super::super::tests::live(home.path(), &["test"]);
+        let root = store.path.parent().unwrap();
+        let archive = root.join("legacy_archive");
+        fs::create_dir(&archive).unwrap();
+        fs::write(archive.join("catalog.json"), "[]").unwrap();
+        fs::write(root.join("v9.backup"), b"shared snapshot").unwrap();
+        let old = open_read_only(&archive).unwrap();
+        let scope = MemoryScopeKey::project("test").unwrap();
+        let reference = MemoryRef {
+            scope_key: scope.clone(),
+            id: "topic-1".into(),
+            revision: MemoryRevision::from_bytes(b"v1"),
+        };
+        store
+            .write("test", |tx| -> MatterStoreResult<()> {
+                tx.create("matter", super::super::tests::document("private-marker"))?;
+                tx.link_memory("matter", std::slice::from_ref(&reference))
+            })
+            .unwrap();
+        for _ in 0..2 {
+            let receipt = store.erase_memory(&scope, &reference.id).unwrap();
+            assert!(!receipt.covered);
+            assert_eq!(
+                receipt.blocked_reason,
+                Some("offline_archive_erasure_required")
+            );
+            assert_eq!(receipt.affected_count, 1);
+            store.resume_memory_erasure().unwrap();
+        }
+        assert!(open_read_only(&archive).is_err());
+        assert!(
+            old.read_legacy_matter_thread(
+                &ArchiveScope {
+                    workspace_id: "test".into(),
+                    bot_id: "bot".into()
+                },
+                "matter",
+                None,
+                None,
+                1
+            )
+            .is_err()
+        );
+        let db = Connection::open(&store.path).unwrap();
+        assert!(
+            db.prepare("SELECT 1 FROM matter_memory_erasures WHERE state='scrubbed'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        assert!(
+            !db.prepare("SELECT 1 FROM matters WHERE instr(brief_json,'private-marker')")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        drop(db);
+        assert!(matches!(
+            Cutover::acquire(root)
+                .unwrap()
+                .rollback(EffectAudit::ProvenEmpty),
+            Err(v10::Error::Fenced)
+        ));
+        assert_eq!(
+            fs::read(root.join("v9.backup")).unwrap(),
+            b"shared snapshot"
+        );
+        assert_eq!(fs::read(archive.join("catalog.json")).unwrap(), b"[]");
     }
 }

@@ -30,14 +30,14 @@ const RUN_EVENT_SUPERSEDED: &str = "
         ) OR EXISTS (
             SELECT 1 FROM matter_runs s
             WHERE s.matter_id=e.matter_id AND s.session_id<>e.run_id
-              AND COALESCE(json_extract(s.document,'$.runId'),s.session_id)<>e.run_id
-              AND (s.supersedes_session_id=e.run_id OR (
-                    s.follow_up_epoch=0 AND julianday(s.started_at)>julianday(e.created_at)
+              AND s.run_id<>e.run_id
+              AND (json_extract(s.contract_json,'$.supersedesSessionId')=e.run_id OR (
+                    s.epoch=0 AND julianday(s.started_at/1000.0,'unixepoch')>julianday(e.created_at)
                     AND NOT EXISTS (
                         SELECT 1 FROM matter_events start
                         WHERE start.matter_id=e.matter_id
                           AND start.kind IN ('handoff_run','run_started')
-                          AND start.run_id IN (s.session_id,json_extract(s.document,'$.runId'))
+                          AND start.run_id IN (s.session_id,s.run_id)
                     )
               ))
         )
@@ -306,7 +306,7 @@ impl MatterStore {
             if let Some(epoch) = worker_epoch {
                 let run = tx.run(matter_id, run_id, epoch)?;
                 let current: u64 = tx.read.db.query_row(
-                    "SELECT MAX(follow_up_epoch) FROM matter_runs
+                    "SELECT MAX(epoch) FROM matter_runs
                      WHERE matter_id=?1 AND scope=?2 AND session_id=?3",
                     params![matter_id, scope, run_id],
                     |row| row.get(0),
@@ -423,13 +423,8 @@ impl MatterStore {
             .len() as u64)
     }
 
-    /// Reclaims expired active run leases (filtered by optional `scope` and a
-    /// caller-supplied execution evidence so this store never opens
-    /// `execution-resources.sqlite`). For any `matter_runs` row still in
-    /// `running`, atomically transitions it to `state: "unknown"` /
-    /// `hostStatus: "interrupted"` with `endedAt`, appends a host Matter event,
-    /// clears `in_progress` when no other run is active, and enqueues a
-    /// `wake_matter_thread` outbox intent.
+    /// Expiry fences the precise epoch. Without authoritative evidence the
+    /// operation stays unknown and cannot be dispatched or finalized again.
     pub fn reclaim_expired_run_leases_with_filter(
         &self,
         scope: Option<&str>,
@@ -437,16 +432,38 @@ impl MatterStore {
         ended_at: &str,
         mut classify: impl FnMut(&MatterRunLease) -> RunLeaseExpiry,
     ) -> MatterStoreResult<Vec<MatterRunLease>> {
-        self.write(scope.unwrap_or(""), |tx| {
+        let Some(workspace) = scope else {
+            let scopes=self.read("",|read|->MatterStoreResult<Vec<String>>{
+                let Some(r)=read else{return Ok(Vec::new())};
+                let mut query=r.db.prepare("SELECT DISTINCT m.scope FROM matter_run_leases l JOIN matters m USING(matter_id) WHERE l.state='active' AND l.heartbeat_at_ms+l.ttl_ms<=?")?;
+                Ok(query.query_map([now_ms],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+            })?;
+            let mut expired = Vec::new();
+            for ws in scopes {
+                expired.extend(self.reclaim_in_workspace(&ws, now_ms, ended_at, &mut classify)?);
+            }
+            return Ok(expired);
+        };
+        self.reclaim_in_workspace(workspace, now_ms, ended_at, &mut classify)
+    }
+    fn reclaim_in_workspace(
+        &self,
+        workspace: &str,
+        now_ms: i64,
+        ended_at: &str,
+        classify: &mut dyn FnMut(&MatterRunLease) -> RunLeaseExpiry,
+    ) -> MatterStoreResult<Vec<MatterRunLease>> {
+        self.write(workspace, |tx| {
+
             let candidates = {
                 let mut stmt = tx.read.db.prepare(
                     "SELECT l.run_id, l.matter_id, l.fencing_token, l.heartbeat_at_ms, l.ttl_ms, l.state, m.scope, l.follow_up_epoch
                      FROM matter_run_leases l
                      LEFT JOIN matters m ON m.matter_id = l.matter_id
                      WHERE l.state='active' AND l.heartbeat_at_ms + l.ttl_ms <= ?1
-                       AND (?2 IS NULL OR m.scope = ?2)",
+                       AND m.scope = ?2",
                 )?;
-                let rows = stmt.query_map(params![now_ms, scope], |row| {
+                let rows = stmt.query_map(params![now_ms, workspace], |row| {
                     Ok((
                         MatterRunLease {
                             run_id: row.get(0)?,
@@ -464,7 +481,7 @@ impl MatterStore {
             };
 
             let mut reclaimed = Vec::new();
-            for (mut lease, matter_scope) in candidates {
+            for (mut lease, _) in candidates {
                 let expiry = classify(&lease);
                 if expiry == RunLeaseExpiry::Live {
                     continue;
@@ -484,159 +501,23 @@ impl MatterStore {
                     continue;
                 }
 
-                let running_rows: Vec<(String, u64, String)> = {
-                    let mut stmt = tx.read.db.prepare(
-                        "SELECT scope, follow_up_epoch, document
-                         FROM matter_runs
-                         WHERE matter_id=?1 AND session_id=?2 AND state='running'
-                           AND follow_up_epoch=?3",
-                    )?;
-                    let rows = stmt.query_map(params![lease.matter_id, lease.run_id, lease.follow_up_epoch], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                let changed=tx.db.execute("UPDATE matter_runs SET state='effect_unknown',version=version+1
+                    WHERE scope=? AND matter_id=? AND (run_id=? OR session_id=?) AND epoch=? AND state IN ('running','waiting','stopping')
+                    AND run_id=(SELECT active_run_id FROM matters WHERE matter_id=?)",
+                    params![workspace,lease.matter_id,lease.run_id,lease.run_id,lease.follow_up_epoch,lease.matter_id])?;
+                if changed==1 {
+                    let key=format!("lease-expired:{}:{}:{}",lease.run_id,lease.follow_up_epoch,lease.fencing_token);
+                    let payload=json!({"reason":"run_lease_expired","runId":lease.run_id,"fencingToken":lease.fencing_token,"endedAt":ended_at});
+                    tx.append_matter_event(&lease.matter_id,MatterEventDraft{
+                        event_id:key.clone(),kind:"progress".into(),author_role:"host".into(),author_id:"host".into(),
+                        run_id:Some(lease.run_id.clone()),reply_to_event_id:None,blocking:false,body:"Worker lease expired; reconciliation required.".into(),
+                        payload_json:payload.to_string(),artifact_path:None,artifact_sha256:None,created_at:ended_at.into(),
                     })?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                };
-
-                for (run_scope, epoch, document_json) in running_rows {
-                    let mut run_doc: Value = serde_json::from_str(&document_json)?;
-                    run_doc["state"] = json!("unknown");
-                    run_doc["hostStatus"] = json!("interrupted");
-                    if run_doc.get("endedAt").is_none_or(Value::is_null) {
-                        run_doc["endedAt"] = json!(ended_at);
-                    }
-                    let encoded_run = serde_json::to_string(&run_doc)?;
-                    tx.read.db.execute(
-                        "UPDATE matter_runs
-                         SET document=?1
-                         WHERE scope=?2 AND matter_id=?3 AND session_id=?4 AND follow_up_epoch=?5",
-                        params![encoded_run, run_scope, lease.matter_id, lease.run_id, epoch],
-                    )?;
-
-                    if tx.read.version >= 3 && matter_scope.is_some() {
-                        let event_id = format!(
-                            "lease-expired-{}-{}",
-                            lease.run_id, lease.fencing_token
-                        );
-                        let exists: bool = tx.read.db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM matter_events WHERE event_id=?1)",
-                            params![event_id],
-                            |row| row.get(0),
-                        )?;
-                        if !exists {
-                            let seq: i64 = tx.read.db.query_row(
-                                "SELECT COALESCE(MAX(seq), 0) + 1 FROM matter_events WHERE matter_id=?1",
-                                params![lease.matter_id],
-                                |row| row.get(0),
-                            )?;
-                            let payload_json = json!({
-                                "reason": "run_lease_expired",
-                                "runId": lease.run_id,
-                                "fencingToken": lease.fencing_token,
-                                "endedAt": ended_at,
-                            })
-                            .to_string();
-                            tx.read.db.execute(
-                                "INSERT INTO matter_events (
-                                    matter_id, seq, event_id, kind, author_role, author_id, run_id,
-                                    reply_to_event_id, blocking, body, payload_json, artifact_path,
-                                    artifact_sha256, created_at
-                                 ) VALUES (?1,?2,?3,'progress','host','host',?4,NULL,0,?5,?6,NULL,NULL,?7)",
-                                params![
-                                    lease.matter_id,
-                                    seq,
-                                    event_id,
-                                    lease.run_id,
-                                    "Worker lease expired before completion; execution interrupted.",
-                                    payload_json,
-                                    ended_at,
-                                ],
-                            )?;
-                        }
-                    }
-
-                    let matter_row: Option<String> = tx
-                        .read
-                        .db
-                        .query_row(
-                            "SELECT document FROM matters
-                             WHERE scope=?1 AND matter_id=?2
-                               AND status NOT IN ('delivered','cancelled')",
-                            params![run_scope, lease.matter_id],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    if let Some(matter_json) = matter_row {
-                        let mut doc: Value = serde_json::from_str(&matter_json)?;
-                        if doc["activeRunId"].as_str() == Some(lease.run_id.as_str())
-                            && let Some(object) = doc.as_object_mut()
-                        {
-                            object.remove("activeRunId");
-                        }
-                        let has_other_running: bool = tx.read.db.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM matter_runs
-                             WHERE scope=?1 AND matter_id=?2 AND state='running')",
-                            params![run_scope, lease.matter_id],
-                            |row| row.get(0),
-                        )?;
-                        if doc["status"] == "in_progress" && !has_other_running {
-                            doc["status"] = json!("pending");
-                            if let Some(object) = doc.as_object_mut() {
-                                object.remove("waiting");
-                            }
-                        }
-                        let next_rev = doc["revision"].as_u64().unwrap_or(1).saturating_add(1);
-                        doc["revision"] = json!(next_rev);
-                        doc["updatedAt"] = json!(ended_at);
-                        doc["lastEffectiveChangeAt"] = json!(ended_at);
-
-                        let activity_seq: u64 = tx.read.db.query_row(
-                            "UPDATE matters
-                             SET activity_seq=activity_seq+1, document=?1
-                             WHERE scope=?2 AND matter_id=?3
-                             RETURNING activity_seq",
-                            params![serde_json::to_string(&doc)?, run_scope, lease.matter_id],
-                            |row| row.get(0),
-                        )?;
-                        let activity_id = format!(
-                            "lease-expired-{}-{}-{}",
-                            lease.run_id, epoch, lease.fencing_token
-                        );
-                        let operation_id = format!(
-                            "lease-expired:{}:{}:{}",
-                            lease.run_id, epoch, lease.fencing_token
-                        );
-                        tx.read.db.execute(
-                            "INSERT OR IGNORE INTO matter_activities (
-                                activity_id, matter_id, seq, kind, actor_kind, body,
-                                payload_json, operation_id, created_at
-                             ) VALUES (?1,?2,?3,'status_changed','host','',?4,?5,?6)",
-                            params![
-                                activity_id,
-                                lease.matter_id,
-                                activity_seq,
-                                encoded_run,
-                                operation_id,
-                                ended_at,
-                            ],
-                        )?;
-                        let wake_payload = json!({
-                            "sessionId": lease.run_id,
-                            "followUpEpoch": epoch,
-                            "status": "interrupted",
-                            "wakeKind": "worker_lease_expired",
-                            "reason": "run_lease_expired",
-                            "endedAt": ended_at,
-                        })
-                        .to_string();
-                        tx.read.db.execute(
-                            "INSERT INTO matter_outbox(matter_id, activity_id, kind, payload_json)
-                             VALUES (?1, ?2, 'wake_matter_thread', ?3)
-                             ON CONFLICT DO NOTHING",
-                            params![lease.matter_id, activity_id, wake_payload],
-                        )?;
-                    }
+                    tx.activity(&lease.matter_id,&mut super::Activity{
+                        activity_id:key.clone(),seq:0,kind:"status_changed".into(),actor_kind:"host".into(),body:String::new(),
+                        payload,operation_id:key,created_at:ended_at.into()
+                    })?;
                 }
-
                 reclaimed.push(lease);
             }
             Ok(reclaimed)

@@ -1218,3 +1218,169 @@ fn worktree_card_and_resource_commit_or_roll_back_together() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn latest_run_review_truth_is_versioned_and_bound_to_the_exact_epoch() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    let result = k.settle_run(op("settle"), R, evidence("report"))?;
+    let run = Run { version: 2, ..R };
+    let review = json!({"proof":"ref"});
+    for (idx, state) in ["infra_unavailable", "rejected", "passed"]
+        .into_iter()
+        .enumerate()
+    {
+        let v = idx as i64 + 1;
+        let key = format!("review-{v}");
+        let record = k.record_verification(op(&key), run, &result, v, state, &review)?;
+        assert_eq!(
+            k.record_verification(op(&key), run, &result, v, state, &review)?,
+            record
+        );
+        assert!(
+            k.record_verification(op("stale"), run, &result, v, "blocked", &review)
+                .is_err()
+        );
+        assert!(
+            k.record_verification(
+                op("other-epoch"),
+                Run { epoch: 1, ..run },
+                &result,
+                v + 1,
+                "blocked",
+                &review
+            )
+            .is_err()
+        );
+        assert_eq!(count(&k.db, "SELECT count(*) FROM review_history"), v);
+        assert_eq!(
+            k.db.query_row("SELECT verification_status FROM matter_results", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+            state
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM worker_mailbox WHERE kind='settled'"
+            ),
+            1
+        );
+    }
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM review_history WHERE status IN ('pending','infra_unavailable','rejected')"
+        ),
+        3
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_results WHERE execution_outcome='completed' AND finalization_status='pending'"
+        ),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn exhausted_finalization_retains_errors_and_fences_stale_manual_retries() -> Result<()> {
+    let (_dir, mut k, _) = fixture()?;
+    let result = k.settle_run(op("settle"), R, evidence("a"))?;
+    let run = Run { version: 2, ..R };
+    let mut f = F;
+    let mut v = 1;
+    for round in 1..=3 {
+        let key = format!("claim{round}");
+        let receipt = k.claim_finalization(
+            Operation {
+                key: &key,
+                fence: f,
+            },
+            run,
+            &result,
+            v,
+            f.now + 500,
+        )?;
+        let [seq, generation, version]: [i64; 3] = serde_json::from_str(&receipt)?;
+        let key = format!("fail{round}");
+        k.commit_finalization(
+            Operation {
+                key: &key,
+                fence: f,
+            },
+            run,
+            &result,
+            v + 1,
+            Lease {
+                seq,
+                generation,
+                version,
+                owner: f.owner,
+            },
+            &Conclusion {
+                status: "failed",
+                summary: None,
+                error: Some(json!({"code":"model_timeout","turn":round})),
+                action: Some(("retry", json!({}))),
+            },
+        )?;
+        v += 2;
+        f.now = count(&k.db, "SELECT next_due_at FROM worker_mailbox");
+    }
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE state='dead_letter'"
+        ),
+        1
+    );
+    assert!(
+        k.reopen_finalization(
+            Operation {
+                key: "other",
+                fence: Fence {
+                    workspace: "other",
+                    ..f
+                }
+            },
+            run,
+            &result,
+            v
+        )
+        .is_err()
+    );
+    let retry = Operation {
+        key: "manual",
+        fence: f,
+    };
+    assert_eq!(k.reopen_finalization(retry, run, &result, v)?, result);
+    assert_eq!(k.reopen_finalization(retry, run, &result, v)?, result);
+    assert!(
+        k.reopen_finalization(
+            Operation {
+                key: "stale",
+                fence: f
+            },
+            run,
+            &result,
+            v
+        )
+        .is_err()
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM finalization_failures WHERE error_json->>'code'='model_timeout' AND error_json->>'turn'=version/2"
+        ),
+        3
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE attempts=0 AND state='pending'"
+        ),
+        1
+    );
+    Ok(())
+}

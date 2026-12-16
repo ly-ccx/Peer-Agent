@@ -103,9 +103,14 @@ pub fn run(
     sources.sort();
     sources.dedup();
     db.begin_purge(&scope, id, now, &sources).map_err(err)?;
-    crate::matter::MatterService::new(home)
+    let receipt = crate::matter::MatterService::new(home)
         .erase_memory(&scope, id)
         .map_err(|_| blocked())?;
+    if !receipt.covered {
+        return Ok(
+            json!({"status":"blocked","code":"purge_blocked","covered":false,"reason":receipt.blocked_reason,"matter":receipt}),
+        );
+    }
     for sub in ["", "/_legacy/rc46", "/_legacy/.rc46-detached"] {
         let log = |name: &str| migration::checked_path(home, &format!("{base}{sub}/{name}"));
         let candidates = log("candidates.jsonl")?;

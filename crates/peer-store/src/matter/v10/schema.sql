@@ -164,3 +164,8 @@ CREATE TABLE memory_delivery_candidates(
  state TEXT NOT NULL CHECK(state IN ('pending','settled','unknown')),
  FOREIGN KEY(matter_id,activity_id) REFERENCES matter_activities(matter_id,activity_id) ON DELETE CASCADE
 ) STRICT;
+
+CREATE TABLE finalization_failures(
+ result_id TEXT NOT NULL REFERENCES matter_results, version INTEGER NOT NULL,
+ error_json TEXT NOT NULL CHECK(json_valid(error_json)), recorded_at INTEGER NOT NULL,
+ PRIMARY KEY(result_id,version)) STRICT;

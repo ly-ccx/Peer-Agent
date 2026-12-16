@@ -638,7 +638,14 @@ fn current_versions(doc: &Value) -> MatterVersions {
 impl MatterService {
     pub fn new(home: &Path) -> Self {
         Self {
-            store: MatterStore::new(home).with_revision_hook(crate::orchestration::revision),
+            store: MatterStore::new(home)
+                .with_registration(|home, w| {
+                    crate::BotProfileStore::new(home)
+                        .read(w)
+                        .filter(|p| p.is_active() && p.workspace_id == w)
+                        .and_then(|p| p.registration_id)
+                })
+                .with_revision_hook(crate::orchestration::revision),
             home: home.to_owned(),
         }
     }
@@ -1325,7 +1332,7 @@ impl MatterService {
             |tx| {
                 let mut doc = checked(tx, id, versions)?;
                 require_active(&doc)?;
-                tx.settle_matter_wakes(id)?;
+                tx.cancel_pending_notices(id)?;
                 let settling = tx.has_unsettled_execution(id)?;
                 decision_gate::clear_marker(&mut doc);
                 doc["cancelReason"] = json!(reason);

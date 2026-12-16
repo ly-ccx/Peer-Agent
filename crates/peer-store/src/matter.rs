@@ -86,6 +86,7 @@ pub type MatterStoreResult<T> = Result<T, MatterStoreError>;
 
 pub type RevisionHook = fn(&MatterWrite<'_>, &str, &Value, bool) -> MatterStoreResult<()>;
 pub struct MatterStore {
+    registration: Option<fn(&Path, &str) -> Option<String>>,
     hook: Option<RevisionHook>,
     path: PathBuf,
     read_request: Option<ReadRequest>,
@@ -112,7 +113,7 @@ impl std::ops::DerefMut for LegacyConnection {
 type DatabaseIdentity = (u64, u64);
 struct ReadRequest {
     identity: Option<DatabaseIdentity>,
-    connection: Option<std::sync::Mutex<LegacyConnection>>,
+    connection: Option<std::sync::Mutex<v10::MatterKernelV10>>,
 }
 
 fn database_identity(path: &Path) -> MatterStoreResult<Option<DatabaseIdentity>> {
@@ -169,9 +170,28 @@ impl MatterStore {
     pub fn new(data_home: &Path) -> Self {
         Self {
             path: data_home.join(MATTER_DATABASE),
+            registration: None,
             read_request: None,
             hook: None,
         }
+    }
+
+    pub fn with_registration(mut self, lookup: fn(&Path, &str) -> Option<String>) -> Self {
+        self.registration = Some(lookup);
+        self
+    }
+
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn create_legacy_fixture(&self) -> MatterStoreResult<()> {
+        if self
+            .path
+            .try_exists()
+            .map_err(|_| MatterStoreError::Unavailable)?
+        {
+            return Err(MatterStoreError::Invalid);
+        }
+        self.connect(true)?;
+        Ok(())
     }
 
     pub fn with_revision_hook(mut self, hook: RevisionHook) -> Self {
@@ -183,7 +203,7 @@ impl MatterStore {
     /// remains active between scopes. Missing databases retain lazy discovery.
     pub fn begin_read_request(&mut self) -> MatterStoreResult<()> {
         let before = database_identity(&self.path)?;
-        let db = self.connect(false)?;
+        let db = before.map(|_| self.kernel()).transpose()?;
         if database_identity(&self.path)? != before {
             return Err(MatterStoreError::Unavailable);
         }
@@ -320,32 +340,17 @@ impl MatterStore {
                 let mut conn = connection
                     .try_lock()
                     .map_err(|_| MatterStoreError::Unavailable)?;
-                Self::read_scope(&mut conn, scope, query)?
+                self.read_kernel(&mut conn, scope, query)?
             } else {
                 query(None)?
             };
             check_file()?;
             return Ok(value);
         }
-        match self.connect(false)? {
-            Some(mut conn) => Self::read_scope(&mut conn, scope, query),
-            None => query(None),
+        if database_identity(&self.path)?.is_none() {
+            return query(None);
         }
-    }
-
-    fn read_scope<T, E: From<MatterStoreError>>(
-        conn: &mut Connection,
-        scope: &str,
-        query: impl FnOnce(Option<&MatterRead<'_>>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        let tx = conn.transaction().map_err(MatterStoreError::from)?;
-        let version = check_version(&tx)?;
-        erasure::check_pending(&tx)?;
-        query(Some(&MatterRead {
-            db: &tx,
-            scope,
-            version,
-        }))
+        self.read_kernel(&mut self.kernel()?, scope, query)
     }
 
     /// Use SQLite's cross-process writer lock for sequence allocation, CAS,
@@ -387,25 +392,7 @@ impl MatterStore {
         scope: &str,
         command: impl FnOnce(&MatterWrite<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut db = self.connect(true)?.ok_or(MatterStoreError::Unavailable)?;
-        let started = std::time::Instant::now();
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(MatterStoreError::from)?;
-        let version = check_version(&tx)?;
-        erasure::check_pending(&tx)?;
-        let read = MatterRead {
-            db: &tx,
-            scope,
-            version,
-        };
-        let result = command(&MatterWrite {
-            read,
-            hook: self.hook,
-        })?;
-        tx.commit().map_err(MatterStoreError::from)?;
-        observe_write(&db, &self.path, started.elapsed());
-        Ok(result)
+        self.command(scope, command)
     }
 }
 
@@ -530,7 +517,7 @@ impl MatterGroup {
             String::new()
         };
         format!(
-            "SELECT document FROM matters WHERE scope=?1 AND {filter}{cursor_filter}
+            "SELECT document FROM matter_documents WHERE scope=?1 AND {filter}{cursor_filter}
             ORDER BY {clock} DESC,number DESC LIMIT ?2"
         )
     }
@@ -559,7 +546,7 @@ impl MatterRead<'_> {
             "SELECT matter_id, status, needs_you,
                     json_extract(document, '$.needsYouDecision.requestId'),
                     json_extract(document, '$.waiting.reason')
-               FROM matters WHERE scope=?1 AND status NOT IN ('delivered','cancelled')
+               FROM matter_documents WHERE scope=?1 AND status NOT IN ('delivered','cancelled')
                  AND (?2 IS NULL OR json_extract(document, '$.originGroupChatId') = ?2)",
         )?;
         let mut rows = statement.query(params![self.scope, group])?;
@@ -578,7 +565,7 @@ impl MatterRead<'_> {
             }
         }
         facts.completion = self.db.query_row(
-            "SELECT matter_id, delivered_at FROM matters WHERE scope=?1 AND status='delivered' AND delivered_at IS NOT NULL
+            "SELECT matter_id, delivered_at FROM matter_documents WHERE scope=?1 AND status='delivered' AND delivered_at IS NOT NULL
              AND (?2 IS NULL OR json_extract(document, '$.originGroupChatId') = ?2)
              ORDER BY delivered_at DESC, number DESC LIMIT 1",
             params![self.scope, group], |row| Ok((row.get(0)?,row.get(1)?)),
@@ -586,7 +573,7 @@ impl MatterRead<'_> {
         if let Some(group_id) = group {
             let (active_runs, blocked_runs) = self.db.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(r.state IN ('unknown','blocked')), 0)
-                   FROM matter_runs r JOIN matters m ON r.matter_id=m.matter_id AND r.scope=m.scope
+                   FROM matter_runs r JOIN matter_documents m ON r.matter_id=m.matter_id AND r.scope=m.scope
                   WHERE m.scope=?1 AND json_extract(m.document, '$.originGroupChatId')=?2
                     AND r.state IN ('queued','running','waiting','stopping','unknown','blocked')",
                 params![self.scope, group_id],
@@ -623,7 +610,7 @@ impl MatterRead<'_> {
         let doc: String = self
             .db
             .query_row(
-                "SELECT document FROM matters WHERE scope=?1 AND matter_id=?2",
+                "SELECT document FROM matter_documents WHERE scope=?1 AND matter_id=?2",
                 params![self.scope, id],
                 |r| r.get(0),
             )
@@ -634,7 +621,7 @@ impl MatterRead<'_> {
 
     pub fn last_activity_seq(&self, id: &str) -> MatterStoreResult<u64> {
         Ok(self.db.query_row(
-            "SELECT activity_seq FROM matters WHERE scope=?1 AND matter_id=?2",
+            "SELECT activity_seq FROM matter_documents WHERE scope=?1 AND matter_id=?2",
             params![self.scope, id],
             |row| row.get(0),
         )?)
@@ -644,7 +631,7 @@ impl MatterRead<'_> {
         let doc: String = self
             .db
             .query_row(
-                "SELECT document FROM matters WHERE scope=?1 AND number=?2",
+                "SELECT document FROM matter_documents WHERE scope=?1 AND number=?2",
                 params![self.scope, number],
                 |row| row.get(0),
             )
@@ -656,16 +643,16 @@ impl MatterRead<'_> {
     pub fn counts(&self) -> MatterStoreResult<(u64, u64)> {
         Ok(self.db.query_row(
             "SELECT count(*) FILTER(WHERE status NOT IN ('delivered','cancelled')),
-                    count(*) FILTER(WHERE status='cancelled') FROM matters WHERE scope=?1",
+                    count(*) FILTER(WHERE status='cancelled') FROM matter_documents WHERE scope=?1",
             [self.scope],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     }
 
     pub fn delivered_ids(&self) -> MatterStoreResult<std::collections::HashSet<String>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT matter_id FROM matters WHERE scope=?1 AND status='delivered'")?;
+        let mut stmt = self.db.prepare(
+            "SELECT matter_id FROM matter_documents WHERE scope=?1 AND status='delivered'",
+        )?;
         Ok(stmt
             .query_map([self.scope], |row| row.get(0))?
             .collect::<Result<_, _>>()?)
@@ -684,8 +671,8 @@ impl MatterRead<'_> {
             "SELECT m.matter_id,
              COALESCE((SELECT MAX(ordinal) FROM matter_activity_admissions WHERE matter_id=m.matter_id AND stream='thread'),0),
              COALESCE((SELECT MAX(ordinal) FROM matter_activity_admissions WHERE matter_id=m.matter_id AND stream='coordination'),0),
-             EXISTS(SELECT 1 FROM matter_runs r WHERE r.scope=m.scope AND r.matter_id=m.matter_id)
-             FROM matters m WHERE m.scope=?1 AND {predicate}
+             EXISTS(SELECT 1 FROM run_documents r WHERE r.scope=m.scope AND r.matter_id=m.matter_id)
+             FROM matter_documents m WHERE m.scope=?1 AND {predicate}
              AND m.status!='cancelled' AND m.cancel_settling=0 AND json_extract(m.document,'$.historyWithheld') IS NOT 1
              ORDER BY m.number"))?;
         Ok(stmt
@@ -701,7 +688,7 @@ impl MatterRead<'_> {
         limit: u32,
     ) -> MatterStoreResult<Vec<(String, u64)>> {
         let mut statement = self.db.prepare(
-            "SELECT matter_id, number FROM matters WHERE scope=?1 AND number>?2
+            "SELECT matter_id, number FROM matter_documents WHERE scope=?1 AND number>?2
              AND status!='cancelled' ORDER BY number LIMIT ?3",
         )?;
         Ok(statement
@@ -738,7 +725,7 @@ impl MatterRead<'_> {
             ("wake_source_ref=?3", "number")
         };
         let mut stmt = self.db.prepare(&format!(
-            "SELECT document FROM matters WHERE scope=?1 AND status='waiting'
+            "SELECT document FROM matter_documents WHERE scope=?1 AND status='waiting'
               AND wake_source_kind=?2 AND {predicate} ORDER BY {key}, number LIMIT 100"
         ))?;
         documents(stmt.query_map(params![self.scope, kind, reference], |row| row.get(0))?)
@@ -758,7 +745,7 @@ impl MatterRead<'_> {
             return Ok(Vec::new());
         }
         let mut q=self.db.prepare("SELECT m.document,a.activity_id,a.seq,COALESCE(a.projection_kind,a.kind),a.actor_kind,a.body,a.payload_json,a.operation_id,a.created_at
- FROM matter_activities a JOIN matters m USING(matter_id) WHERE m.scope=?1 AND a.created_at>=?2 AND a.created_at<?3
+ FROM matter_activities a JOIN matter_documents m USING(matter_id) WHERE m.scope=?1 AND a.created_at>=?2 AND a.created_at<?3
  ORDER BY a.created_at DESC,a.seq DESC,a.activity_id DESC LIMIT ?4")?;
         let mut rows = q.query(params![self.scope, start, end, limit])?;
         let mut out = Vec::new();
@@ -920,7 +907,7 @@ impl MatterRead<'_> {
         live_only: bool,
     ) -> MatterStoreResult<Vec<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT document FROM matter_runs WHERE scope=?1 AND matter_id=?2
+            "SELECT document FROM run_documents WHERE scope=?1 AND matter_id=?2
              AND (?3=0 OR state IN ('queued','running','waiting','stopping','unknown','blocked'))
              ORDER BY (?3<>0 AND state='blocked'), rowid DESC LIMIT ?4 OFFSET ?5",
         )?;
@@ -932,14 +919,14 @@ impl MatterRead<'_> {
 
     pub fn recent_project_runs(&self, limit: u32) -> MatterStoreResult<Vec<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT document FROM matter_runs WHERE scope=?1 ORDER BY rowid DESC LIMIT ?2",
+            "SELECT document FROM run_documents WHERE scope=?1 ORDER BY rowid DESC LIMIT ?2",
         )?;
         documents(stmt.query_map(params![self.scope, limit.min(101)], |row| row.get(0))?)
     }
 
     pub fn run(&self, id: &str, session: &str, epoch: u64) -> MatterStoreResult<Value> {
         let doc: String = self.db.query_row(
-            "SELECT document FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3 AND follow_up_epoch=?4",
+            "SELECT document FROM run_documents WHERE scope=?1 AND matter_id=?2 AND session_id=?3 AND follow_up_epoch=?4",
             params![self.scope, id, session, epoch], |r| r.get(0),
         ).optional()?.ok_or(MatterStoreError::NotFound)?;
         decode(&doc)
@@ -956,7 +943,7 @@ impl MatterRead<'_> {
         let doc: Option<String> = self
             .db
             .query_row(
-                "SELECT document FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND (
+                "SELECT document FROM run_documents WHERE scope=?1 AND matter_id=?2 AND (
                 session_id=?3 OR json_extract(document, '$.runId')=?3
                 OR (session_id=?4 AND json_extract(document, '$.runId') IS NULL))
              ORDER BY (session_id=?3 OR json_extract(document, '$.runId') IS ?3) DESC,
@@ -1022,7 +1009,7 @@ impl MatterRead<'_> {
             .query_row(
                 "SELECT a.seq FROM matter_activity_admissions s
              JOIN matter_activities a USING (activity_id)
-             JOIN matters m ON m.matter_id=s.matter_id
+             JOIN matter_documents m ON m.matter_id=s.matter_id
              WHERE m.scope=?1 AND s.matter_id=?2 AND s.stream=?3 AND s.source_id=?4",
                 params![self.scope, id, stream, source],
                 |row| row.get(0),
@@ -1128,19 +1115,13 @@ impl MatterRead<'_> {
     }
 
     pub fn has_unsettled_execution(&self, id: &str) -> MatterStoreResult<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND state IN
-                ('queued','running','waiting','stopping','unknown','blocked')) OR EXISTS(
-                SELECT 1 FROM matter_outbox o JOIN matters m USING(matter_id)
-                WHERE m.scope=?1 AND o.matter_id=?2 AND o.kind IN ('dispatch_run','stop_run') AND o.state<>'settled')",
-            params![self.scope, id], |r| r.get(0),
-        )?)
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM run_documents WHERE scope=?1 AND matter_id=?2 AND state!='settled') OR EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND subject_id=?2 AND method IN ('dispatch_run','stop_run') AND state!='committed')",params![self.scope,id],|r|r.get(0))?)
     }
 
     /// Active (not delivered or cancelled) Matters in this scope, oldest number first.
     pub fn open_matters(&self) -> MatterStoreResult<Vec<Value>> {
         let mut stmt = self.db.prepare(
-            "SELECT document FROM matters WHERE scope=?1 AND status NOT IN ('delivered','cancelled')
+            "SELECT document FROM matter_documents WHERE scope=?1 AND status NOT IN ('delivered','cancelled')
              ORDER BY number ASC, matter_id ASC",
         )?;
         documents(stmt.query_map(params![self.scope], |row| row.get(0))?)
@@ -1149,7 +1130,7 @@ impl MatterRead<'_> {
     /// Run count and the latest recorded host status. Latest follows insertion order.
     pub fn run_summary_signal(&self, id: &str) -> MatterStoreResult<(u64, Option<String>)> {
         let count: i64 = self.db.query_row(
-            "SELECT COUNT(*) FROM matter_runs WHERE scope=?1 AND matter_id=?2",
+            "SELECT COUNT(*) FROM run_documents WHERE scope=?1 AND matter_id=?2",
             params![self.scope, id],
             |row| row.get(0),
         )?;
@@ -1157,7 +1138,7 @@ impl MatterRead<'_> {
         let latest = self
             .db
             .query_row(
-                "SELECT json_extract(document,'$.hostStatus') FROM matter_runs
+                "SELECT json_extract(document,'$.hostStatus') FROM run_documents
              WHERE scope=?1 AND matter_id=?2 ORDER BY rowid DESC LIMIT 1",
                 params![self.scope, id],
                 |row| row.get::<_, Option<String>>(0),
@@ -1206,10 +1187,7 @@ impl MatterWrite<'_> {
         document["matterId"] = id.into();
         document["workspaceId"] = self.scope.into();
         document["number"] = number.into();
-        self.db.execute(
-            "INSERT INTO matters(matter_id,scope,number,document) VALUES (?1,?2,?3,?4)",
-            params![id, self.scope, number, encode(&document)?],
-        )?;
+        self.create_live(id, number, &document)?;
         Ok(document)
     }
 
@@ -1243,18 +1221,7 @@ impl MatterWrite<'_> {
         {
             hook(self, id, document, true)?;
         }
-        if self.db.execute(
-            "UPDATE matters SET document=?1 WHERE scope=?2 AND matter_id=?3
-             AND revision=?4 AND (?5 IS NULL OR brief_revision=?5)",
-            params![
-                encode(document)?,
-                self.scope,
-                id,
-                versions.revision,
-                versions.brief_revision
-            ],
-        )? != 1
-        {
+        if self.replace_live(id, versions, document)? != 1 {
             Self::verify(&self.get(id)?, versions)?;
             return Err(MatterStoreError::Unavailable);
         }
@@ -1356,13 +1323,7 @@ impl MatterWrite<'_> {
         if self.session_owner(session)?.as_deref() != Some(id) {
             return Err(MatterStoreError::SessionOwned);
         }
-        self.db.execute(
-            "INSERT INTO matter_runs(matter_id,scope,session_id,follow_up_epoch,document)
-            VALUES (?1,?2,?3,?4,?5) ON CONFLICT(matter_id,session_id,follow_up_epoch)
-            DO UPDATE SET document=excluded.document",
-            params![id, self.scope, session, epoch, encode(run)?],
-        )?;
-        Ok(())
+        self.bind_worker(id, session, epoch, run)
     }
 
     pub fn enqueue(
@@ -1421,19 +1382,14 @@ impl MatterWrite<'_> {
                AND follow_up_epoch=?5
                AND EXISTS (SELECT 1 FROM matter_runs
                     WHERE scope=?4 AND matter_id=?2 AND session_id=?3
-                      AND follow_up_epoch=?5 AND state='settled')",
+                      AND epoch=?5 AND state='settled')",
             params![now_ms.to_string(), id, session, self.scope, epoch],
         )?;
         Ok(())
     }
 
-    pub fn settle_matter_wakes(&self, id: &str) -> MatterStoreResult<()> {
-        self.db.execute(
-            "UPDATE matter_outbox SET state='settled'
-             WHERE matter_id IN (SELECT matter_id FROM matters WHERE scope=?1 AND matter_id=?2)
-             AND kind='wake_matter_thread' AND state='pending'",
-            params![self.scope, id],
-        )?;
+    pub fn cancel_pending_notices(&self, id: &str) -> MatterStoreResult<()> {
+        self.db.execute("UPDATE worker_mailbox SET state='cancelled',version=version+1 WHERE matter_id=?2 AND state IN ('pending','leased') AND EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND matter_id=?2)",params![self.scope,id])?;
         Ok(())
     }
 
@@ -1482,6 +1438,88 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // Only migration tests can admit a pre-cutover connection. There is no
+    // legacy switch in the live opener, even when built with test-fixtures.
+    impl MatterStore {
+        pub(super) fn offline_read<T>(
+            &self,
+            scope: &str,
+            f: impl FnOnce(Option<&MatterRead<'_>>) -> MatterStoreResult<T>,
+        ) -> MatterStoreResult<T> {
+            let Some(db) = self.connect(false)? else {
+                return f(None);
+            };
+            db.execute_batch("CREATE TEMP VIEW matter_documents AS SELECT * FROM main.matters")?;
+            f(Some(&MatterRead {
+                scope,
+                db: &db,
+                version: check_version(&db)?,
+            }))
+        }
+        pub(super) fn offline_write<T>(
+            &self,
+            scope: &str,
+            f: impl FnOnce(&MatterWrite<'_>) -> MatterStoreResult<T>,
+        ) -> MatterStoreResult<T> {
+            let mut db = self.connect(true)?.ok_or(MatterStoreError::Unavailable)?;
+            db.execute_batch("CREATE TEMP VIEW matter_documents AS SELECT * FROM main.matters")?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = f(&MatterWrite {
+                read: MatterRead {
+                    scope,
+                    db: &tx,
+                    version: check_version(&tx)?,
+                },
+                hook: None,
+            })?;
+            tx.commit()?;
+            Ok(value)
+        }
+    }
+    impl MatterWrite<'_> {
+        pub(super) fn seed_legacy_row(&self, id: &str, mut doc: Value) -> MatterStoreResult<()> {
+            let n:i64=self.db.query_row("INSERT INTO matter_numbers VALUES (?,1) ON CONFLICT(scope) DO UPDATE SET last_number=last_number+1 RETURNING last_number",[self.scope],|r|r.get(0))?;
+            doc["matterId"] = id.into();
+            doc["workspaceId"] = self.scope.into();
+            doc["number"] = n.into();
+            self.db.execute(
+                "INSERT INTO matters(matter_id,scope,number,document) VALUES(?,?,?,?)",
+                params![id, self.scope, n, doc.to_string()],
+            )?;
+            Ok(())
+        }
+    }
+
+    pub(super) fn live(home: &Path, scopes: &[&str]) -> MatterStore {
+        const BOT: &str = "a9b31a2e-96eb-45cc-959f-c496ed78c292";
+        let mut kernel = v10::MatterKernelV10::open_live(home).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let host = crate::HostIdentity::new(
+            "test-host",
+            crate::HostSurface::Tui,
+            std::process::id(),
+            "fixture",
+        )
+        .unwrap();
+        for scope in scopes {
+            crate::HostLeaseStore::new(home)
+                .acquire(scope, &host, now)
+                .unwrap();
+            kernel.register_bot(scope, BOT).unwrap();
+            let state = kernel.workspace_writer_state(scope).unwrap().unwrap();
+            kernel
+                .acquire_or_renew_workspace_lease(
+                    scope,
+                    host.host_id(),
+                    Some(state.generation),
+                    now,
+                    600_000,
+                )
+                .unwrap();
+        }
+        MatterStore::new(home).with_registration(|_, _| Some(BOT.to_owned()))
+    }
+
     pub(super) fn document(title: &str) -> Value {
         json!({"title":title,"goal":"goal","doneMeans":"done","status":"pending","revision":1,
             "briefRevision":1,"origin":{"kind":"explicit_user","ref":"op"},"needsYou":false,
@@ -1496,138 +1534,15 @@ mod tests {
     }
 
     #[test]
-    fn latest_run_review_truth() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(dir.path());
-        create(&store, "m", "op").unwrap();
-        store.write("scope",|tx| -> MatterStoreResult<()> {
-            for sql in [MatterRead::REVIEW_SQL.to_owned(),MatterRead::REVIEW_SQL.replace("MAX(r2.rowid)","r2.rowid").replace("r2.matter_id=m.matter_id)","r2.matter_id=m.matter_id ORDER BY r2.rowid DESC LIMIT 1)")] {
-                let plan=tx.db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?.query_map(["scope"],|row|row.get::<_,String>(3))?.collect::<Result<Vec<_>,_>>()?.join("\n");
-                println!("{plan}");
-                assert!(plan.contains("SEARCH r2 USING") && !plan.contains("SCAN r"));
-            }
-            let mut doc=tx.get("m")?;
-            doc["activeRunId"]=json!("s");
-            let check=|doc:&Value,expected:bool| -> MatterStoreResult<()> {
-                tx.db.execute("UPDATE matters SET document=?1",[doc.to_string()])?;
-                assert_eq!(tx.has_unclassified_candidate_review()?,expected,"{doc}");
-                Ok(())
-            };
-            let run=|epoch,host:&str|tx.link_run("m","s",epoch,&json!({"role":"worker","executionMode":"write","state":if host=="running" {"running"} else {"settled"},"hostStatus":host,"briefRevision":1,"resultRevision":epoch}));
-            for epoch in 0..=1 {
-                run(epoch,"result_ready")?;
-                let event=format!("e{epoch}");
-                tx.activity("m",&mut Activity{activity_id:event.clone(),seq:0,kind:"run_settled".into(),actor_kind:"host".into(),body:String::new(),payload:json!({}),operation_id:event.clone(),created_at:"2026-12-01T00:00:00Z".into()})?;
-                tx.enqueue("m",&event,"wake_matter_thread",&json!({"sessionId":"s","followUpEpoch":epoch,"resultRevision":epoch,"wakeRetry":{"exhausted":epoch==1}}))?;
-                check(&doc,false)?;
-                tx.set_intent_state(tx.terminal_wake_id("m",&event)?,"pending","settled")?;
-                check(&doc,true)?;
-            }
-            for state in ["running","failed","verification_failed"] {run(1,state)?;check(&doc,false)?;}
-            run(1,"result_ready")?;
-            doc["candidateReview"]=json!({"candidate":{"resultRevision":0},"phase":"awaiting_review"});
-            check(&doc,true)?;
-            doc["candidateReview"]["candidate"]["resultRevision"]=json!(1);
-            check(&doc,false)?;
-            doc["candidateReview"]["phase"]=json!("reviewing");
-            check(&doc,true)?;
-            doc["candidateReview"]["phase"]=json!("awaiting_review");
-            doc["needsYou"]=json!(true);
-            check(&doc,true)?;
-            doc["candidateReview"]["phase"]=json!("needs_owner_decision");
-            check(&doc,false)?;
-            doc["needsYou"]=json!(false);
-            tx.db.execute("UPDATE matter_outbox SET state='unknown' WHERE activity_id='e1'",[])?;
-            doc["candidateReview"]["phase"]=json!("awaiting_review");
-            check(&doc,true)?;
-            doc["candidateReview"]["phase"]=json!("review_failed");
-            check(&doc,false)
-        }).unwrap();
-    }
-    #[test]
-    fn exhausted_wake_keeps_legacy_error_and_fences_old_manual_requests() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(dir.path());
-        create(&store, "matter", "op").unwrap();
-        let id = store
-            .write("scope", |tx| -> MatterStoreResult<i64> {
-                tx.activity(
-                    "matter",
-                    &mut Activity {
-                        activity_id: "event".into(),
-                        seq: 0,
-                        kind: "run_settled".into(),
-                        actor_kind: "host".into(),
-                        body: String::new(),
-                        payload: json!({}),
-                        operation_id: "result".into(),
-                        created_at: "2026-12-10T02:00:00.000Z".into(),
-                    },
-                )?;
-                tx.enqueue(
-                    "matter",
-                    "event",
-                    "wake_matter_thread",
-                    &json!({
-                        "wakeRetry":{"exhausted":true,"attempts":3,"lastError":"model_timeout"}
-                    }),
-                )?;
-                let id = tx.terminal_wake_id("matter", "event")?;
-                tx.set_intent_state(id, "pending", "unknown")?;
-                Ok(id)
-            })
-            .unwrap();
-        let retry = |scope, manual| {
-            store
-                .write(scope, |tx| tx.retry_terminal_wake("matter", id, manual, 1))
-                .unwrap()
-        };
-        assert!(!retry("other", 0));
-        assert!(retry("scope", 0));
-        let review = json!({"phase":"review_failed","reasonCode":"model_timeout"});
-        store
-            .write("scope", |tx| {
-                tx.archive_failed_review("matter", id, &review)
-            })
-            .unwrap();
-        for at in [1, 15001, 75001] {
-            store
-                .record_wake_outbox_failure(
-                    "scope",
-                    &[id],
-                    at,
-                    "model_transport_failed",
-                    Some("turn"),
-                )
-                .unwrap();
-        }
-        assert!(!retry("scope", 0));
-        assert!(retry("scope", 1));
-        let rows = store.read("scope", |read| read.unwrap().outbox(1)).unwrap();
-        let retry = &rows[0].payload["wakeRetry"];
-        assert_eq!(retry["manualRetryCount"], 2);
-        assert_eq!(retry["history"][0]["lastError"], "model_timeout");
-        assert_eq!(retry["failedReviews"], json!([review]));
-        assert_eq!(retry["history"].as_array().unwrap().len(), 4);
-        for (entry, at) in retry["history"].as_array().unwrap()[1..]
-            .iter()
-            .zip([1, 15001, 75001])
-        {
-            assert_eq!(entry["attemptMs"], at);
-            assert_eq!(entry["turnId"], "turn");
-        }
-    }
-
-    #[test]
     fn wal_observation_preserves_integrity_and_version() {
         let dir = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(dir.path());
+        let store = live(dir.path(), &["scope"]);
         create(&store, "sample", "operation").unwrap();
-        let db = store.connect(false).unwrap().unwrap();
+        let db = Connection::open(&store.path).unwrap();
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            SCHEMA_VERSION
+            10
         );
         assert_eq!(
             db.pragma_query_value(None, "quick_check", |r| r.get::<_, String>(0))
@@ -1676,7 +1591,9 @@ mod tests {
                 if status == "delivered" {
                     doc["delivery"] = json!({"deliveredAt":at});
                 }
-                store.write(scope, |tx| tx.create(id, doc)).unwrap();
+                store
+                    .offline_write(scope, |tx| tx.seed_legacy_row(id, doc))
+                    .unwrap();
             }
             conn.execute("DELETE FROM matters WHERE matter_id='gone'", [])
                 .unwrap();
@@ -1688,7 +1605,7 @@ mod tests {
                 (MatterGroup::Cancelled, vec!["moved", "e"]),
             ] {
                 store
-                    .read("s", |read| -> MatterStoreResult<()> {
+                    .offline_read("s", |read| -> MatterStoreResult<()> {
                         let read = read.unwrap();
                         let mut cursor = None;
                         let mut ids = Vec::new();
@@ -1706,7 +1623,12 @@ mod tests {
                     .unwrap();
                 for cursor in [false, true] {
                     let mut stmt = conn
-                        .prepare(&format!("EXPLAIN QUERY PLAN {}", group.list_sql(cursor)))
+                        .prepare(&format!(
+                            "EXPLAIN QUERY PLAN {}",
+                            group
+                                .list_sql(cursor)
+                                .replace("matter_documents", "matters")
+                        ))
                         .unwrap();
                     let mut rows = if cursor {
                         stmt.query(params!["s", 1, at, 99]).unwrap()
@@ -1729,7 +1651,7 @@ mod tests {
     #[test]
     fn request_read_connections_see_scope_revocation_and_reject_replaced_database() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = MatterStore::new(dir.path());
+        let mut store = live(dir.path(), &["scope"]);
         create(&store, "mine", "create").unwrap();
         store.begin_read_request().unwrap();
         let get = |scope: &str| {
@@ -1739,7 +1661,7 @@ mod tests {
         };
         assert!(get("other").unwrap().is_empty());
         assert_eq!(get("scope").unwrap().len(), 1);
-        let writer = store.connect(true).unwrap().unwrap();
+        let writer = Connection::open(&store.path).unwrap();
         writer
             .execute(
                 "INSERT INTO matter_memory_erasures VALUES(x'11','pending',0)",
@@ -1776,11 +1698,13 @@ mod tests {
                 .unwrap()
         );
         assert!(!home.path().join(MATTER_DATABASE).exists());
+        let store = live(home.path(), &["scope"]);
         let threads: Vec<_> = (0..8)
             .map(|n| {
                 let path = home.path().to_owned();
                 std::thread::spawn(move || {
-                    let store = MatterStore::new(&path);
+                    let store =
+                        MatterStore::new(&path).with_registration(store.registration.unwrap());
                     create(&store, &format!("matter-{n}"), &format!("op-{n}"))
                         .unwrap()
                         .receipt["number"]
@@ -1797,12 +1721,13 @@ mod tests {
             create(&store, "another", "op-2"),
             Err(MatterStoreError::OperationConflict)
         ));
-        let mut db = store.connect(true).unwrap().unwrap();
+        let mut db = Connection::open(&store.path).unwrap();
         let tx = db.transaction().unwrap();
         assert!(
             tx.execute("UPDATE matters SET number=1 WHERE number=2", [])
                 .is_err()
         );
+        tx.execute("DELETE FROM matter_view_meta WHERE matter_id IN (SELECT matter_id FROM matters WHERE number=8)", []).unwrap();
         tx.execute("DELETE FROM matters WHERE number=8", [])
             .unwrap();
         tx.commit().unwrap();
@@ -1811,11 +1736,12 @@ mod tests {
             9
         );
         db.pragma_update(None, "user_version", 99).unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
         assert!(matches!(
             create(&store, "future", "op-future"),
             Err(MatterStoreError::Schema {
                 found: 99,
-                supported: SCHEMA_VERSION
+                supported: 10
             })
         ));
         assert_eq!(
@@ -1828,7 +1754,7 @@ mod tests {
     #[test]
     fn activity_targets_continue_past_the_first_page() {
         let home = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(home.path());
+        let store = live(home.path(), &["scope"]);
         for number in 1..=101 {
             create(&store, &format!("matter-{number}"), &format!("op-{number}")).unwrap();
         }
@@ -1848,7 +1774,7 @@ mod tests {
     #[test]
     fn matters_cas_fails_at_each_revision() {
         let home = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(home.path());
+        let store = live(home.path(), &["scope"]);
         let row = create(&store, "matter", "op").unwrap().receipt;
         for check in [
             MatterVersions {
@@ -1873,7 +1799,7 @@ mod tests {
     #[test]
     fn worker_lease_fences_previous_followup_epochs_and_queue_has_no_ttl() {
         let dir = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(dir.path());
+        let store = live(dir.path(), &["scope"]);
         create(&store, "matter", "create").unwrap();
         let run = |state, epoch| {
             json!({
@@ -1896,7 +1822,8 @@ mod tests {
         ));
         store
             .write("scope", |tx| -> MatterStoreResult<()> {
-                tx.link_run("matter", "run", 0, &run("settled", 0))?;
+                // Simulate a completed epoch and verify its lease cannot release its successor.
+                tx.db.execute("UPDATE matter_runs SET state='settled',version=version+1 WHERE session_id='run' AND epoch=0",[])?;
                 tx.release_settled_run_lease("matter", "run", 0, 120_010)?;
                 tx.link_run("matter", "run", 1, &run("queued", 1))?;
                 Ok(())
@@ -1978,7 +1905,7 @@ mod tests {
         }
         drop(old);
         store
-            .write("scope", |tx| {
+            .offline_write("scope", |tx| {
                 assert_eq!(tx.version, 9);
                 assert_eq!(tx.get("kept")?["claim"]["executionEpoch"], 73);
                 assert!(tx.consume_repair("turn")?);
@@ -1988,7 +1915,7 @@ mod tests {
             })
             .unwrap();
         store
-            .write("scope", |tx| {
+            .offline_write("scope", |tx| {
                 assert!(!tx.consume_repair("turn")?);
                 assert!(tx.advance_successor("run", "handoff", "stopping_old", None)?);
                 assert!(tx.advance_successor("run", "handoff", "activated", Some("next"))?);
@@ -2001,7 +1928,7 @@ mod tests {
                 threads.spawn({
                     let db = &store;
                     move || {
-                        db.write("scope", |tx| tx.reserve_dispatch("anchor", op, "same"))
+                        db.offline_write("scope", |tx| tx.reserve_dispatch("anchor", op, "same"))
                             .unwrap()
                     }
                 })
@@ -2021,7 +1948,7 @@ mod tests {
         for version in [1_i64, 2, 3, 4] {
             let (_home, store) = seed_legacy(version);
             store
-                .read("scope", |r| {
+                .offline_read("scope", |r| {
                     let r = r.unwrap();
                     assert!(matches!(
                         r.armed_wait_count("kept"),
@@ -2035,7 +1962,7 @@ mod tests {
                 .unwrap();
             std::thread::scope(|scope| {
                 for _ in 0..4 {
-                    scope.spawn(||store.write("scope", |tx| {
+                    scope.spawn(||store.offline_write("scope", |tx| {
                         assert_eq!(tx.version,SCHEMA_VERSION);
                         assert_eq!(tx.get("kept")?["claim"],json!({"outcome":"unknown","executionEpoch":73}));
                         if version==4 {
@@ -2046,58 +1973,62 @@ mod tests {
                 }
             });
             let row = store
-                .append_matter_event(
-                    "scope",
-                    "kept",
-                    MatterEventDraft {
-                        event_id: "evt-1".into(),
-                        kind: "progress".into(),
-                        author_role: "host".into(),
-                        author_id: "host".into(),
-                        run_id: None,
-                        reply_to_event_id: None,
-                        blocking: false,
-                        body: "still here".into(),
-                        payload_json: "{}".into(),
-                        artifact_path: None,
-                        artifact_sha256: None,
-                        created_at: "2026-12-08T00:00:00Z".into(),
-                    },
-                )
+                .offline_write("scope", |tx| {
+                    tx.append_matter_event(
+                        "kept",
+                        MatterEventDraft {
+                            event_id: "evt-1".into(),
+                            kind: "progress".into(),
+                            author_role: "host".into(),
+                            author_id: "host".into(),
+                            run_id: None,
+                            reply_to_event_id: None,
+                            blocking: false,
+                            body: "still here".into(),
+                            payload_json: "{}".into(),
+                            artifact_path: None,
+                            artifact_sha256: None,
+                            created_at: "2026-12-08T00:00:00Z".into(),
+                        },
+                    )
+                })
                 .unwrap();
             assert_eq!(row.seq, 1);
             let second = store
-                .append_matter_event(
-                    "scope",
-                    "kept",
-                    MatterEventDraft {
-                        event_id: "evt-2".into(),
-                        kind: "question".into(),
-                        author_role: "worker".into(),
-                        author_id: "worker".into(),
-                        run_id: Some("run-1".into()),
-                        reply_to_event_id: None,
-                        blocking: true,
-                        body: "need a path".into(),
-                        payload_json: "{}".into(),
-                        artifact_path: Some("context/note.md".into()),
-                        artifact_sha256: None,
-                        created_at: "2026-12-08T00:00:01Z".into(),
-                    },
-                )
+                .offline_write("scope", |tx| {
+                    tx.append_matter_event(
+                        "kept",
+                        MatterEventDraft {
+                            event_id: "evt-2".into(),
+                            kind: "question".into(),
+                            author_role: "worker".into(),
+                            author_id: "worker".into(),
+                            run_id: Some("run-1".into()),
+                            reply_to_event_id: None,
+                            blocking: true,
+                            body: "need a path".into(),
+                            payload_json: "{}".into(),
+                            artifact_path: Some("context/note.md".into()),
+                            artifact_sha256: None,
+                            created_at: "2026-12-08T00:00:01Z".into(),
+                        },
+                    )
+                })
                 .unwrap();
             assert_eq!(second.seq, 2);
-            let listed = store.list_matter_events("scope", "kept", 1, 10).unwrap();
+            let listed = store
+                .offline_read("scope", |tx| tx.unwrap().list_matter_events("kept", 1, 10))
+                .unwrap();
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].event_id, "evt-2");
             let doc = store
-                .read("scope", |read| read.unwrap().get("kept"))
+                .offline_read("scope", |read| read.unwrap().get("kept"))
                 .unwrap();
             assert_eq!(doc["title"], "kept");
         }
         let (home, store) = seed_legacy(2);
         store
-            .read("scope", |read| {
+            .offline_read("scope", |read| {
                 let read = read.unwrap();
                 assert!(read.list_matter_events("kept", 0, 10)?.is_empty());
                 assert_eq!(read.get("kept")?["title"], "kept");
@@ -2124,7 +2055,7 @@ mod tests {
     #[test]
     fn run_lease_expires_without_touching_execution_resources() {
         let home = tempfile::tempdir().unwrap();
-        let store = MatterStore::new(home.path());
+        let store = live(home.path(), &["scope"]);
         create(&store, "matter", "create").unwrap();
         let other = home
             .path()

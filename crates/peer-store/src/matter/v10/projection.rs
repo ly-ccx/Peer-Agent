@@ -266,6 +266,7 @@ impl MatterKernelV10 {
         max: usize,
     ) -> Result<TaskTurnContextSnapshot> {
         let tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
         let generation = scheduler::writer(&tx, w)?.ok_or(Error::Fenced)?.generation;
         let run = tx.query_row(
             "SELECT * FROM matter_runs WHERE scope=? AND matter_id=? AND run_id=? AND epoch=?",
@@ -320,6 +321,7 @@ impl MatterKernelV10 {
         limit: usize,
     ) -> Result<BotProjectionDbSnapshot> {
         let tx = self.db.unchecked_transaction()?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
         if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?.exists(params![w, b, l])? {
             return Err(Error::Fenced);
         }
@@ -390,6 +392,9 @@ impl MatterKernelV10 {
         message: &str,
         ordinal: Option<i64>,
     ) -> Result<LegacyAnchorResolution> {
+        if super::super::erasure::archive_blocked(&self.root) {
+            return Err(Error::Fenced);
+        }
         use LegacyAnchorResolution::*;
         let mut q=self.db.prepare("SELECT
             l.logical_conversation_id,t.seq,t.deterministic_message_id,s.segment_no,a.proof_json,a.disposition
@@ -443,6 +448,7 @@ impl MatterKernelV10 {
         before: Option<i64>,
         limit: usize,
     ) -> Result<LogicalTimelinePage> {
+        super::super::erasure::check_pending(&self.db).map_err(|_| Error::Fenced)?;
         let tx = &self.db;
         if !tx.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=? AND logical_conversation_id=?")?.exists(params![w, l])? {
             return Err(Error::Fenced);

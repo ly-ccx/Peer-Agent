@@ -398,7 +398,7 @@ mod tests {
         );
         assert!(tx.edit_worktree_ref("w", 1, "url:key", None).is_err());
         assert!(tx.edit_worktree_ref("w", 2, "url:key", None).is_ok());
-        tx.create("m", super::super::tests::document("matter"))
+        tx.seed_legacy_row("m", super::super::tests::document("matter"))
             .unwrap();
         db.execute("INSERT INTO matter_session_owners VALUES('ws','s','m')", [])
             .unwrap();
@@ -521,7 +521,7 @@ mod tests {
             db.pragma_update(None, "user_version", source).unwrap();
             drop(db);
             store
-                .read("ws", |r| {
+                .offline_read("ws", |r| {
                     if let Some(read) = r {
                         assert_eq!(read.version, source);
                         assert!(matches!(
@@ -547,7 +547,7 @@ mod tests {
             }
             std::thread::scope(|scope| {
                 for _ in 0..3 {
-                    scope.spawn(||store.write("ws",|tx|{
+                    scope.spawn(||store.offline_write("ws",|tx|{
                         assert_eq!(tx.version,SCHEMA_VERSION);
                         if source>0 {assert_eq!(fingerprint(&tx.get("kept")?)?,fingerprint(&doc)?);}
                         if source>=4 {assert_eq!(tx.db.query_row("SELECT follow_up_epoch FROM matter_run_leases WHERE run_id='old'",[],|r|r.get::<_,i64>(0))?,77);}

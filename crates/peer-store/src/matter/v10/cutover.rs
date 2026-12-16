@@ -206,6 +206,9 @@ impl Cutover {
         self.recover()
     }
     pub fn rollback(&self, audit: EffectAudit) -> Result<Phase> {
+        if super::super::erasure::archive_blocked(&self.root) {
+            return Err(Error::Fenced);
+        }
         let mut m = self.manifest()?;
         if m.phase == Phase::Prepared && self.recover()? == Phase::Prepared {
             clean(&self.candidate())?;
