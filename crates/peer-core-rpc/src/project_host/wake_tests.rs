@@ -34,7 +34,7 @@ async fn wait_terminal(home: &Path, input: &str) {
     .await
     .unwrap_or_else(|_| panic!("stalled: {:?}", attempt(home, input)));
 }
-fn schedule(engine: &Arc<CoreEngine>, workspaces: &[&str]) {
+pub(crate) fn schedule(engine: &Arc<CoreEngine>, workspaces: &[&str]) {
     let rt = &engine.project_host;
     for ws in workspaces {
         rt.host.ensure_lease(ws).unwrap();
@@ -42,7 +42,7 @@ fn schedule(engine: &Arc<CoreEngine>, workspaces: &[&str]) {
     }
     rt.start_due_work(engine.shutdown.child_token());
 }
-pub(super) fn start_engine(home: &Path, model_loader: Option<ModelLoader>) -> Arc<CoreEngine> {
+pub(crate) fn start_engine(home: &Path, model_loader: Option<ModelLoader>) -> Arc<CoreEngine> {
     let mut config = CoreServerConfig::new("0.1.0-test", home.to_owned());
     config.model_loader = model_loader;
     let engine = CoreEngine::new(config, CancellationToken::new(), None).unwrap();
@@ -1260,7 +1260,7 @@ for raw in sys.stdin:
     engine.shutdown_and_drain().await;
 }
 
-pub(super) fn mock_loopback_loader(endpoint: String) -> ModelLoader {
+pub(crate) fn mock_loopback_loader(endpoint: String) -> ModelLoader {
     use crate::ResolvedTurnModel;
     use peer_runtime::model::{ModelConfig, wire::Wire};
 
@@ -1287,7 +1287,7 @@ pub(super) fn mock_loopback_loader(endpoint: String) -> ModelLoader {
     })
 }
 
-async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {
+pub(crate) async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {
     use tokio::io::AsyncReadExt;
 
     let mut buf = Vec::new();
@@ -1312,7 +1312,7 @@ async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {
     String::from_utf8_lossy(&buf[body_start..body_start + content_len]).into_owned()
 }
 
-async fn write_sse_reply(stream: &mut tokio::net::TcpStream, reply_text: &str) {
+pub(crate) async fn write_sse_reply(stream: &mut tokio::net::TcpStream, reply_text: &str) {
     let sse = format!(
         "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
         json!(reply_text)
@@ -1389,7 +1389,7 @@ async fn worker_abort_preserves_checkout_and_fences_replacement() {
     assert_eq!(sup.read_plan("plan-crash").unwrap()["status"], "running");
 }
 
-pub(super) fn register_scoped(rt: &ProjectHostRuntime, ws: &str) -> String {
+pub(crate) fn register_scoped(rt: &ProjectHostRuntime, ws: &str) -> String {
     let policies = PolicyStore::new(&rt.data_home);
     policies
         .initialize(
@@ -1407,7 +1407,12 @@ pub(super) fn register_scoped(rt: &ProjectHostRuntime, ws: &str) -> String {
         .unwrap()
 }
 
-fn scoped_settlement(rt: &ProjectHostRuntime, ws: &str, bot: &str, subject: &str) -> String {
+pub(crate) fn scoped_settlement(
+    rt: &ProjectHostRuntime,
+    ws: &str,
+    bot: &str,
+    subject: &str,
+) -> String {
     use peer_store::matter::v10::*;
     let mut k = MatterKernelV10::open_live(&rt.data_home).unwrap();
     let logical = k.logical_for_bot(ws, bot).unwrap().unwrap();

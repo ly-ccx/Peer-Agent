@@ -577,8 +577,17 @@ pub fn read_archived_matter(
     main: Main<'_>,
     matter: &str,
     message: Option<&str>,
+    cursor: Option<&str>,
+    limit: usize,
 ) -> Result<db::legacy_archive::LegacyThreadPage> {
     use db::legacy_archive::*;
+    if !(1..=200).contains(&limit) {
+        return Err(Error::Incompatible);
+    }
+    let cursor = cursor
+        .map(str::parse::<u64>)
+        .transpose()
+        .map_err(|_| Error::Incompatible)?;
     reader
         .read_legacy_matter_thread(
             &ArchiveScope {
@@ -587,8 +596,8 @@ pub fn read_archived_matter(
             },
             matter,
             message,
-            None,
-            1,
+            cursor,
+            limit,
         )
         .map_err(|e| match e {
             ArchiveError::Unauthorized => Error::PermissionDenied,

@@ -432,3 +432,442 @@ async fn bound_submit_uses_one_logical_timeline_and_rejects_physical_writes() {
     }
     engine.shutdown_and_drain().await;
 }
+
+#[tokio::test]
+async fn archived_matter_pages_and_legacy_version_errors() {
+    use peer_store::matter::{MATTER_DATABASE, v10::legacy_archive::*};
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let engine = crate::CoreEngine::new(
+        crate::CoreServerConfig::new("test", home.path().into()),
+        peer_runtime::CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    let ctx = engine.context_for_client(1);
+    let host = ctx.project_host.host();
+    let (w, p) = host.bind_workspace(repo.path(), Some("Archive")).unwrap();
+    let logical = host.logical_main(&p).unwrap();
+    let scope = ArchiveScope {
+        workspace_id: w.workspace_id,
+        bot_id: p.registration_id.unwrap(),
+    };
+    let mut q = json!({"workspaceId":scope.workspace_id,"botId":scope.bot_id,"logicalConversationId":logical,"matterId":"old"});
+    let root = home.path().join("project-runtime/legacy_archive");
+    fs::create_dir_all(&root).unwrap();
+    let rows = (0..52)
+        .map(|id| format!("{}\n", json!({"id":id.to_string()})))
+        .collect::<String>();
+    let digest = format!("{:x}", Sha256::digest(rows.as_bytes()));
+    fs::write(root.join(&digest), &rows).unwrap();
+    let entry = ArchiveEntry {
+        scope,
+        kind: ArchiveRecordKind::MatterThread,
+        legacy_key: "old".into(),
+        citation: "source".into(),
+        summary: "archive".into(),
+        digest,
+        bytes: rows.len() as u64,
+        line_boundary: 52,
+        chunks: vec![],
+        generation: 1,
+        authorized: true,
+    };
+    fs::write(
+        root.join("catalog.json"),
+        serde_json::to_vec(&[entry]).unwrap(),
+    )
+    .unwrap();
+    let (_, read) = crate::project_io::operation("project.bot.readArchivedMatter", &q).unwrap();
+    let first = read(&ctx, q.clone()).unwrap();
+    assert_eq!(first["messages"].as_array().unwrap().len(), 50);
+    assert_eq!(first["messages"][49]["id"], "49");
+    assert!(first["nextCursor"].is_string());
+    q["cursor"] = first["nextCursor"].clone();
+    q["limit"] = json!(1);
+    let next = read(&ctx, q.clone()).unwrap();
+    assert_eq!(next["messages"], json!([{"id":"50"}]));
+    q["cursor"] = next["nextCursor"].clone();
+    q["limit"] = json!(200);
+    assert_eq!(
+        read(&ctx, q.clone()).unwrap(),
+        json!({"messages":[{"id":"51"}],"nextCursor":null})
+    );
+    for (field, values) in [
+        (
+            "cursor",
+            vec![
+                json!(""),
+                json!(" ".repeat(2)),
+                json!("x".repeat(513)),
+                json!(1),
+                json!("bad"),
+                Value::Null,
+            ],
+        ),
+        (
+            "limit",
+            vec![
+                json!(-1),
+                json!(0),
+                json!(201),
+                json!(1.5),
+                json!("1"),
+                Value::Null,
+            ],
+        ),
+    ] {
+        for bad in values {
+            let mut invalid = q.clone();
+            invalid[field] = bad;
+            assert_eq!(read(&ctx, invalid).unwrap_err().code, -32602);
+        }
+    }
+
+    let db = rusqlite::Connection::open(home.path().join(MATTER_DATABASE)).unwrap();
+    db.pragma_update(None, "user_version", 9).unwrap();
+    drop(db);
+    for err in [
+        read(&ctx, q).unwrap_err(),
+        crate::project_bot_read::handle_bot_list(&ctx, json!({})).unwrap_err(),
+    ] {
+        assert_eq!(
+            err.data,
+            Some(json!({"code":"offline_cutover_required","userVersion":9}))
+        );
+    }
+}
+
+// Initialize a real connection so the test observes the same invalidations as a client.
+async fn exchange(
+    client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+    id: i32,
+    method: &str,
+    params: Value,
+    committed: bool,
+) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::time::{Duration, timeout};
+    let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    client
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut changed = false;
+    let mut conversation = false;
+    let mut response = None;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let mut line = String::new();
+            assert_ne!(client.read_line(&mut line).await.unwrap(), 0);
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == id {
+                if committed {
+                    assert_eq!(frame["result"]["status"], "committed", "{frame}");
+                }
+                response = Some(frame);
+            } else if frame["method"] == "project.bot.changed" {
+                assert!(committed, "unexpected change: {frame}");
+                assert_eq!(
+                    frame["params"]["workspaceIds"],
+                    json!([params["workspaceId"]])
+                );
+                changed = true;
+            } else if frame["method"] == "project.bot.conversationChanged" {
+                assert!(committed, "unexpected invalidation: {frame}");
+                assert_eq!(frame["params"]["workspaceId"], params["workspaceId"]);
+                assert_eq!(
+                    frame["params"]["conversationId"],
+                    params["logicalConversationId"]
+                );
+                conversation = true;
+            }
+            if (!committed || changed && conversation)
+                && let Some(frame) = response.take()
+            {
+                return frame;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{method} did not return and invalidate both scopes"))
+}
+
+#[tokio::test]
+async fn committed_actions_resume_idle_scheduler_and_invalidate_both_scopes() {
+    for case in ["direct", "bound", "gate", "reopen", "replay", "pending"] {
+        exercise_action(case).await;
+    }
+}
+
+async fn exercise_action(case: &str) {
+    use crate::project_host::wake_tests::*;
+    use peer_project_agent::matter::MatterService;
+    use peer_protocol::projection::{CauseCode as Cause, FailureFacts, FailureStage as Stage};
+    use peer_store::matter::v10::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::time::{Duration, sleep, timeout};
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    catalog(home.path(), "mock-concurrent");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine = start_engine(
+        home.path(),
+        Some(mock_loopback_loader(format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        ))),
+    );
+    let rt = &engine.project_host;
+    let host = rt.host();
+    let (entry, _) = host.bind_workspace(repo.path(), None).unwrap();
+    let w = &entry.workspace_id;
+    host.ensure_lease(w).unwrap();
+    let bot = register_scoped(rt, w);
+    let mut k = MatterKernelV10::open_live(home.path()).unwrap();
+    let l = k.logical_for_bot(w, &bot).unwrap().unwrap();
+    let writer_generation = k.workspace_writer_state(w).unwrap().unwrap().generation;
+    let fence = || Fence {
+        workspace: w,
+        owner: host.host_id(),
+        generation: writer_generation,
+        now: chrono::Utc::now().timestamp_millis(),
+    };
+    let service = MatterService::new(home.path());
+    let create = || {
+        service
+            .create_user(
+                w,
+                "create",
+                serde_json::from_value(
+                    json!({"title":"Check","goal":"Inspect","doneMeans":"Confirmed"}),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .receipt["matterId"]
+            .clone()
+    };
+    let method = match case {
+        "direct" | "bound" | "pending" => {
+            if case == "bound" {
+                host.submit_matter_input(
+                    &peer_project_agent::SubmitInputRequest {
+                        workspace_id: w,
+                        input_id: "original",
+                        surface: "test",
+                        text: "retry me",
+                        anchor_refs: vec![],
+                        quote_refs: vec![],
+                        task_refs: vec![],
+                        attachment_refs: vec![],
+                        attachments: vec![],
+                        answer_to: None,
+                        history_ref: None,
+                        history_snapshot_id: None,
+                        history_confirmed: None,
+                    },
+                    create().as_str().unwrap(),
+                )
+                .unwrap();
+            } else {
+                host.submit_user_input(w, "original", "retry me", None)
+                    .unwrap();
+            }
+            let row = k
+                .read_bot_projection_snapshot(w, &bot, &l, None, 32)
+                .unwrap()
+                .attempts
+                .remove(0);
+            let failure = FailureFacts::new(Stage::ModelLoad, Cause::ModelLoadFailed)
+                .bind(
+                    peer_protocol::projection::FailureSubjectV1::Attempt {
+                        attempt_id: row.attempt_id.clone(),
+                    },
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap();
+            k.transition_attempt(
+                Operation {
+                    fence: fence(),
+                    key: "interrupt",
+                },
+                &row.attempt_id,
+                row.version,
+                if case == "pending" {
+                    Transition::EffectUnknown
+                } else {
+                    Transition::Failed(&failure)
+                },
+            )
+            .unwrap();
+            if case == "pending" {
+                "project.bot.reconcileEffectUnknown"
+            } else {
+                "project.bot.retryAttempt"
+            }
+        }
+        "gate" => {
+            service.owner_gate("project.matter.ask_gate",&json!({
+                "version":1,"workspaceId":w,"matterId":create(),"operationId":"ask","revision":1,
+                "contextMd":"Release","questions":[{"questionId":"q","prompt":"Which version?",
+                "options":[{"id":"a","label":"Stable","recommended":true},{"id":"b","label":"Preview"}]}]
+            })).unwrap();
+            "project.bot.answerDecisionGate"
+        }
+        "reopen" | "replay" => {
+            let result = scoped_settlement(rt, w, &bot, "subject");
+            let run = Run {
+                matter: "subject",
+                run: "subject",
+                epoch: 0,
+                version: 2,
+            };
+            let op = |key| Operation {
+                key,
+                fence: fence(),
+            };
+            // Exhaust the retry budget on this claim so a timer cannot mask a missed wake.
+            if case == "reopen" {
+                let db = rusqlite::Connection::open(
+                    home.path().join(peer_store::matter::MATTER_DATABASE),
+                )
+                .unwrap();
+                assert_eq!(db.execute("UPDATE worker_mailbox SET attempts=2 WHERE run_id=? AND kind='settled' AND state='pending'",[run.run]).unwrap(),1);
+            }
+            let receipt = k
+                .claim_finalization(op("claim"), run, &result, 2, fence().now + 5000)
+                .unwrap();
+            let [seq, generation, version]: [i64; 3] = serde_json::from_str(&receipt).unwrap();
+            let message = k
+                .commit_finalization(
+                    op("end"),
+                    run,
+                    &result,
+                    3,
+                    Lease {
+                        seq,
+                        generation,
+                        version,
+                        owner: host.host_id(),
+                    },
+                    &Conclusion {
+                        status: if case == "reopen" {
+                            "failed"
+                        } else {
+                            "completed"
+                        },
+                        summary: (case == "replay").then_some("signed"),
+                        error: (case == "reopen").then(|| json!({"code":"MODEL_UNAVAILABLE"})),
+                        action: None,
+                    },
+                )
+                .unwrap();
+            if case == "replay" {
+                // Inject a failed transport only. The immutable result, segment and payload remain intact.
+                let mut db = rusqlite::Connection::open(
+                    home.path().join(peer_store::matter::MATTER_DATABASE),
+                )
+                .unwrap();
+                let tx = db.transaction().unwrap();
+                assert_eq!(tx.execute("UPDATE timeline_outbox SET state='dead_letter',version=version+1 WHERE deterministic_message_id=?",[message]).unwrap(),1);
+                assert_eq!(tx.execute("UPDATE matter_results SET timeline_delivery_status='dead_letter',version=version+1 WHERE result_id=?",[result]).unwrap(),1);
+                tx.commit().unwrap();
+                "project.bot.reconcileEffectUnknown"
+            } else {
+                "project.bot.reopenFinalization"
+            }
+        }
+        _ => unreachable!(),
+    };
+    if case != "replay" {
+        while k.commit_next_timeline_item(fence(), &l).unwrap().is_some() {}
+    }
+    let snap = || {
+        k.read_bot_projection_snapshot(w, &bot, &l, None, 32)
+            .unwrap()
+    };
+    let baseline = snap().timeline.len();
+    if case == "reopen" {
+        assert_eq!(snap().mailbox[0].state, "dead_letter");
+    }
+    // Start only the due reactor. No heartbeat, explicit wake or poll drives the action.
+    schedule(&engine, &[w]);
+    let (client, server) = tokio::io::duplex(65536);
+    let (r, t) = tokio::io::split(server);
+    let conn = tokio::spawn(crate::serve_connection(engine.clone(), r, t));
+    let mut client = BufReader::new(client);
+    let init=exchange(&mut client,1,"core.initialize",json!({"protocolVersion":crate::PROTOCOL_VERSION,"client":{"name":"test","version":"1.0.0"}}),false).await;
+    assert_eq!(init["result"]["protocolVersion"], crate::PROTOCOL_VERSION);
+    let mut q = json!({"workspaceId":w,"botId":bot,"logicalConversationId":l});
+    let mut query = q.clone();
+    query["locale"] = json!("en");
+    query["limit"] = json!(32);
+    let view = exchange(&mut client, 2, "project.bot.readProjectionV1", query, false).await;
+    let action = &view["result"]["actions"][0];
+    assert!(action["enabled"] == true, "{case}: {view}");
+    q["actionId"] = action["actionId"].clone();
+    q["operationId"] = json!("apply");
+    q["expectedVersion"] = action["version"].clone();
+    if case == "gate" {
+        q["answers"] = json!([{"questionId":"q","optionId":"a"}]);
+    }
+    let mut bad = q.clone();
+    bad["expectedVersion"] = json!(999);
+    let rejected = exchange(&mut client, 3, method, bad, false).await;
+    assert_eq!(rejected["error"]["code"], -32009, "{case}: {rejected}");
+    let quiet = async |client: &mut BufReader<tokio::io::DuplexStream>| {
+        let mut line = String::new();
+        assert!(
+            timeout(Duration::from_millis(100), client.read_line(&mut line))
+                .await
+                .is_err(),
+            "unexpected event for {case}: {line}"
+        );
+    };
+    quiet(&mut client).await;
+    let response = exchange(&mut client, 4, method, q, case != "pending").await;
+    if case == "pending" {
+        assert_eq!(
+            response["result"]["status"], "pending_reconciliation",
+            "{response}"
+        );
+        quiet(&mut client).await;
+        assert_eq!(snap().attempts[0].state, "effect_unknown");
+    } else {
+        if matches!(case, "direct" | "bound" | "reopen") {
+            let (mut stream, _) = timeout(Duration::from_secs(6), listener.accept())
+                .await
+                .unwrap_or_else(|_| panic!("no model request for {case}"))
+                .unwrap();
+            let _ = read_http_request_body(&mut stream).await;
+            write_sse_reply(&mut stream, "Confirmed answer").await;
+        }
+        timeout(Duration::from_secs(6), async {
+            loop {
+                let s = snap();
+                let done = match case {
+                    "direct" | "bound" => s.attempts.iter().any(|a| {
+                        a.state == "answered" && a.attempt_id == response["result"]["receipt"]
+                    }),
+                    "gate" => s.gates[0].status == "answered" && s.timeline.len() > baseline,
+                    _ => s.results[0].timeline_delivery_status == "acked",
+                };
+                if done && s.timeline.iter().all(|t| t.state == "acked") {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no scheduled completion for {case}"));
+    }
+    drop(client);
+    conn.await.unwrap().unwrap();
+    engine.shutdown_and_drain().await;
+}

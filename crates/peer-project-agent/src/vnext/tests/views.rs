@@ -212,8 +212,14 @@ fn vnext_projection_legacy_anchors() {
         ));
         assert_ne!(anchor("a"), anchor("b"));
         let reader = open_read_only(&root.join("legacy_archive")).unwrap();
+        for limit in [0, 201] {
+            assert!(matches!(
+                projection::read_archived_matter(&reader, main, "m", None, None, limit),
+                Err(super::super::VNextError::Incompatible)
+            ));
+        }
         assert_eq!(
-            projection::read_archived_matter(&reader, main, "m", None)
+            projection::read_archived_matter(&reader, main, "m", None, None, 50)
                 .unwrap()
                 .messages[0]["text"],
             "M"

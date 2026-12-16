@@ -3,19 +3,23 @@ use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{BotListItem, is_valid_workspace_id, quiet_feed::QuietFeedProjector};
 use peer_store::matter::MATTER_DATABASE;
 
+fn open_kernel(ctx: &ServerContext) -> Result<MatterKernelV10, RpcError> {
+    MatterKernelV10::open_live(&ctx.config.data_home).map_err(|error| match error {
+        peer_store::matter::v10::Error::Version(version @ 0..=9) => RpcError {
+            data: Some(json!({"code":"offline_cutover_required","userVersion":version})),
+            ..RpcError::internal_error("offline_cutover_required")
+        },
+        _ => RpcError::internal_error("Projection unavailable"),
+    })
+}
+
 pub(crate) fn attach(ctx: &ServerContext, items: &mut [BotListItem]) -> Result<(), RpcError> {
     if !items.iter().any(|i| i.bot_id.is_some())
         || !ctx.config.data_home.join(MATTER_DATABASE).is_file()
     {
         return Ok(());
     }
-    let kernel = match MatterKernelV10::open_live(&ctx.config.data_home) {
-        Ok(k) => k,
-        Err(peer_store::matter::v10::Error::Version(0..=9)) => {
-            return Err(RpcError::internal_error("offline_cutover_required"));
-        }
-        Err(_) => return Err(RpcError::internal_error("Projection unavailable")),
-    };
+    let kernel = open_kernel(ctx)?;
     for item in items {
         if let Some(bot) = &item.bot_id {
             item.logical_conversation_id = kernel
@@ -95,8 +99,7 @@ fn authorized(
     if !home.join(MATTER_DATABASE).is_file() {
         return Err(denied());
     }
-    let mut k = MatterKernelV10::open_live(home)
-        .map_err(|_| RpcError::internal_error("Projection unavailable"))?;
+    let mut k = open_kernel(ctx)?;
     let l = k
         .logical_for_bot(&profile.workspace_id, bot)
         .map_err(|_| RpcError::internal_error("Projection unavailable"))?
@@ -140,6 +143,15 @@ pub(crate) fn history(ctx: &ServerContext, p: Value, archive: bool) -> Result<Va
                 data: Some(json!({"code":"HistoricalSourceUnavailable"})),
             };
             if archive {
+                let cursor = p
+                    .get("cursor")
+                    .map(|_| required(&p, "cursor"))
+                    .transpose()?;
+                let limit = p.get("limit").map_or(Ok(50), |v| {
+                    v.as_u64()
+                        .filter(|n| (1..=200).contains(n))
+                        .ok_or_else(|| RpcError::invalid_params("Invalid limit"))
+                })?;
                 let reader = LegacyArchiveReader::open_read_only(
                     &ctx.config.data_home.join("project-runtime/legacy_archive"),
                 )
@@ -153,6 +165,8 @@ pub(crate) fn history(ctx: &ServerContext, p: Value, archive: bool) -> Result<Va
                     main,
                     required(&p, "matterId")?,
                     message,
+                    cursor,
+                    limit as usize,
                 )
                 .map_err(|e| match e {
                     VNextError::PermissionDenied => RpcError {
@@ -160,9 +174,12 @@ pub(crate) fn history(ctx: &ServerContext, p: Value, archive: bool) -> Result<Va
                         message: "Permission denied".into(),
                         data: Some(json!({"code":"PermissionDenied"})),
                     },
+                    VNextError::Incompatible => RpcError::invalid_params("Invalid archive page"),
                     _ => missing(),
                 })?;
-                return Ok(json!({"messages":page.messages,"nextCursor":page.next_cursor}));
+                return Ok(
+                    json!({"messages":page.messages,"nextCursor":page.next_cursor.map(|n| n.to_string())}),
+                );
             }
             let ordinal = p
                 .get("originalOrdinal")
@@ -211,16 +228,27 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
         &q.bot_id,
         &q.logical_conversation_id,
         |k, main| {
-            actions::execute(ctx.project_host.host(), k, main, kind, &q).map_err(|e| match e {
-                VNextError::PermissionDenied => denied(),
-                VNextError::Incompatible => RpcError::invalid_params("Invalid projection action"),
-                VNextError::Conflict | VNextError::StaleEpoch => RpcError {
-                    code: -32009,
-                    message: "Stale action".into(),
-                    data: Some(json!({"code":"VERSION_CONFLICT"})),
+            let value = actions::execute(ctx.project_host.host(), k, main, kind, &q).map_err(
+                |e| match e {
+                    VNextError::PermissionDenied => denied(),
+                    VNextError::Incompatible => {
+                        RpcError::invalid_params("Invalid projection action")
+                    }
+                    VNextError::Conflict | VNextError::StaleEpoch => RpcError {
+                        code: -32009,
+                        message: "Stale action".into(),
+                        data: Some(json!({"code":"VERSION_CONFLICT"})),
+                    },
+                    _ => RpcError::internal_error("Action unavailable"),
                 },
-                _ => RpcError::internal_error("Action unavailable"),
-            })
+            )?;
+            if value["status"] == "committed" {
+                ctx.project_host
+                    .emit_conversation_changed(&q.workspace_id, Some(&q.logical_conversation_id));
+                // Both bound and ordinary retries are Input jobs on the due reactor.
+                ctx.project_host.emit_changed(vec![q.workspace_id.clone()]);
+            }
+            Ok(value)
         },
     )
 }
