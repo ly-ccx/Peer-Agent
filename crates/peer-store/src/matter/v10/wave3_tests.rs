@@ -724,3 +724,52 @@ fn unknown_outbox_kind_blocks_candidate_publication() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn legacy_effects_separate_memory_control_and_timeline() -> Result<()> {
+    use super::super::{MATTER_DATABASE, MatterStore, tests::document};
+    let home = tempfile::tempdir()?;
+    let mut src = sample(home.path(), "w", 1)?;
+    let db = MatterStore::new(home.path())
+        .connect(true)
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "INSERT INTO matters(matter_id,scope,number,document,activity_seq) VALUES('m','w',1,?,1)",
+        [document("review").to_string()],
+    )?;
+    db.execute_batch("INSERT INTO matter_activities VALUES('a','m',1,'comment','host','','{}','op','1970-01-01T00:00:00.020Z',NULL);
+      INSERT INTO matter_outbox VALUES(1,'m','a','memory_delivery_candidate','pending','{}'),
+      (2,'m','a','dispatch_run','dispatched','{}'),(3,'m','a','stop_run','pending','{}'),
+      (4,'m','a','emit_delivery_light_card','pending','{}')")?;
+    drop(db);
+    src.database = Some(home.path().join(MATTER_DATABASE));
+    let root = home.path().join("candidate");
+    for _ in 0..2 {
+        import_snapshot(&src, &root, &options())?;
+        let k = MatterKernelV10::open_isolated(&root)?;
+        for (sql, n) in [
+            (
+                "SELECT count(*) FROM memory_delivery_candidates WHERE activity_id='a' AND state='pending'",
+                1,
+            ),
+            (
+                "SELECT count(*) FROM control_operations WHERE principal='legacy-migration' AND state IN ('pending','unknown')",
+                2,
+            ),
+            (
+                "SELECT count(*) FROM timeline_outbox WHERE entity_kind='legacy_receipt' AND state='pending'",
+                1,
+            ),
+            ("SELECT count(*) FROM legacy_map WHERE kind='wake'", 0),
+            ("SELECT count(*) FROM worker_mailbox", 0),
+        ] {
+            assert_eq!(k.db.query_row(sql, [], |r| r.get::<_, i64>(0))?, n, "{sql}");
+        }
+        let report = k.verify_shadow(&src)?.remove(0);
+        assert!(report.quarantined());
+        assert_eq!(report.unknown, 2);
+        assert_eq!(report.business_diff, 0, "{report:?}");
+    }
+    Ok(())
+}

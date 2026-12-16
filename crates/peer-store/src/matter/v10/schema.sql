@@ -155,3 +155,12 @@ CREATE INDEX timeline_unacked ON timeline_outbox(target_logical_conversation_id,
 CREATE INDEX timeline_durable ON timeline_outbox(target_logical_conversation_id,seq) WHERE state IN ('acked','committed');
 CREATE INDEX run_expiry ON matter_run_leases(state,heartbeat_at_ms+ttl_ms);
 CREATE INDEX legacy_anchor ON legacy_map(workspace_id,proof_json->>'bot_id',proof_json->>'source_legacy_conversation_id',proof_json->>'original_message_id') WHERE kind='message';
+
+-- Memory collection never participates in the Bot due-work queue.
+CREATE TABLE memory_delivery_candidates(
+ activity_id TEXT PRIMARY KEY,
+ matter_id TEXT NOT NULL,
+ payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+ state TEXT NOT NULL CHECK(state IN ('pending','settled','unknown')),
+ FOREIGN KEY(matter_id,activity_id) REFERENCES matter_activities(matter_id,activity_id) ON DELETE CASCADE
+) STRICT;

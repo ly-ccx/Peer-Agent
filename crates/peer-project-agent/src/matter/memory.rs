@@ -271,8 +271,57 @@ impl MatterService {
         scope: &str,
         intent: &peer_store::matter::OutboxIntent,
     ) -> Result<bool> {
+        let refs = self.read(scope, |read| {
+            Ok(read
+                .ok_or(MatterStoreError::NotFound)?
+                .memory_refs_for(&intent.matter_id)?)
+        })?;
+        self.persist_candidate(
+            scope,
+            &intent.matter_id,
+            &intent.activity_id,
+            &intent.payload,
+            refs,
+        )
+    }
+
+    pub fn collect_memory_deliveries(
+        &self,
+        k: &mut peer_store::matter::v10::MatterKernelV10,
+        fence: peer_store::matter::v10::Fence,
+        bot: &str,
+    ) -> Result<usize> {
+        let unavailable = |_| MatterError::Rejected("CHANNEL_B_UNAVAILABLE");
+        let pending = k
+            .pending_memory_deliveries(fence, bot)
+            .map_err(unavailable)?;
+        let mut count = 0;
+        for item in pending {
+            self.admits_memory(&item.refs)?;
+            if self.persist_candidate(
+                fence.workspace,
+                &item.matter,
+                &item.activity,
+                &item.payload,
+                item.refs.clone(),
+            )? {
+                k.acknowledge_memory_delivery(fence, bot, &item)
+                    .map_err(unavailable)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn persist_candidate(
+        &self,
+        scope: &str,
+        matter: &str,
+        activity: &str,
+        payload: &Value,
+        refs: Vec<MemoryRef>,
+    ) -> Result<bool> {
         use peer_store::memory_governance::{CandidateChannel, CandidateRecord, CandidateState};
-        let payload = &intent.payload;
         if !matches!(payload["trust"].as_str(), Some("verified" | "stated")) {
             return Ok(true);
         }
@@ -281,12 +330,7 @@ impl MatterService {
             return Ok(true);
         }
         let key = crate::bot_memory_scope(&self.home, scope).map_err(|_| invalid())?;
-        let refs = self.read(scope, |read| {
-            Ok(read
-                .ok_or(MatterStoreError::NotFound)?
-                .memory_refs_for(&intent.matter_id)?)
-        })?;
-        let id = format!("matter-{}", intent.activity_id);
+        let id = format!("matter-{}", activity);
         let error = || MatterError::Rejected("CHANNEL_B_UNAVAILABLE");
         let db =
             crate::memory::migration::open_memory_governance(&self.home).map_err(|_| error())?;
@@ -301,7 +345,7 @@ impl MatterService {
             scope:key, id, revision:1, user_key:"local-user".into(), preference_key:None,
             channel:CandidateChannel::Verification, state:CandidateState::Queued,
             payload:Some(json!({
-                "sourceKind":"matter_delivery","policyEpoch":policy.policy_epoch,"matterId":intent.matter_id,"activityId":intent.activity_id,
+                "sourceKind":"matter_delivery","policyEpoch":policy.policy_epoch,"matterId":matter,"activityId":activity,
                 "trust":payload["trust"],"summary":payload["summary"], "evidenceRefs":payload["evidenceRefs"],
                 "sessionId":payload["sessionId"], "followUpEpoch":payload["followUpEpoch"],
                 "briefRevision":payload["briefRevision"], "targetVersion":payload["targetVersion"],

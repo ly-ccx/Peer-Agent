@@ -257,15 +257,7 @@ CREATE TEMP TABLE sources(w TEXT,k TEXT PRIMARY KEY,l TEXT,p TEXT,d TEXT,proof T
         {
             "unknown"
         } else if let Some(old) = physical.get(&f.physical_id) {
-            if old
-                == &(
-                    l,
-                    &f.conversation,
-                    &e.digest,
-                    e.bytes,
-                    e.line_boundary,
-                )
-            {
+            if old == &(l, &f.conversation, &e.digest, e.bytes, e.line_boundary) {
                 "alias"
             } else {
                 db.execute(
@@ -277,13 +269,7 @@ CREATE TEMP TABLE sources(w TEXT,k TEXT PRIMARY KEY,l TEXT,p TEXT,d TEXT,proof T
         } else {
             physical.insert(
                 &f.physical_id,
-                (
-                    l,
-                    &f.conversation,
-                    &e.digest,
-                    e.bytes,
-                    e.line_boundary,
-                ),
+                (l, &f.conversation, &e.digest, e.bytes, e.line_boundary),
             );
             match stage(db, l.ok_or(Error::Unknown)?, &archive.join(&e.digest), f, e) {
                 Ok(()) => "mapped",
@@ -581,6 +567,7 @@ pub fn import_snapshot(
             conversation_segments(logical_conversation_id,segment_no,segment_id,manifest_ref,first_seq,state)
             VALUES(?,?,?,'manifest',?,'active')", params![l, no, id(), first])?;
                 import_facts(&tx, s, &archive, src, &entries)?;
+                receipts::reconcile(&tx, s, &l, opt.now_ms)?;
             } else {
                 tx.execute(
                     "UPDATE logical_conversations SET next_seq=? WHERE logical_conversation_id=?",
@@ -605,4 +592,5 @@ pub fn import_snapshot(
     Ok(progress)
 }
 mod facts;
+mod receipts;
 use facts::import_facts;

@@ -8,6 +8,8 @@ mod attempts;
 mod bindings;
 mod mailbox;
 mod maintenance;
+mod memory;
+pub use memory::MemoryDelivery;
 mod results;
 #[cfg(test)]
 mod tests;
