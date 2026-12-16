@@ -27,6 +27,7 @@ const MATTER_CLOCK_INDEX: &str = "CREATE INDEX IF NOT EXISTS matter_active_clock
 pub mod control_ops;
 pub mod decision_gates;
 pub mod event_waits;
+pub mod v10;
 mod verification;
 pub mod worktree_fences;
 

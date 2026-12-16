@@ -144,7 +144,7 @@ pub(crate) fn layout(path: &Path) -> Result<Option<Layout>> {
         version,
     }))
 }
-fn digest(path: &Path, size: u64) -> Result<String> {
+pub(crate) fn digest(path: &Path, size: u64) -> Result<String> {
     let (mut file, meta) = files::open(path, size)?.ok_or(BAD)?;
     let mut hash = Sha256::new();
     if io::copy(&mut file, &mut hash).map_err(err)? != size
