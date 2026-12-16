@@ -1,0 +1,122 @@
+//! Fenced foreground context epochs. Conversation sequence numbers never reset.
+use super::*;
+use peer_protocol::runtime_harness::{
+    ContextHandoffPack, LockedConversationRuntime, RuntimeBinding,
+};
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrozenRuntime {
+    pub locked: LockedConversationRuntime,
+    pub binding: RuntimeBinding,
+    pub pack: Option<ContextHandoffPack>,
+}
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForegroundHead {
+    pub revision: i64,
+    pub next_seq: i64,
+    pub generation: i64,
+    pub first_seq: i64,
+    pub boundary_id: Option<String>,
+    pub runtime: Option<FrozenRuntime>,
+    pub created_at: Option<i64>,
+}
+fn head(db: &Connection, w: &str, bot: &str, l: &str) -> Result<ForegroundHead> {
+    let (mut h, raw) = db.query_row(
+        "SELECT l.revision,coalesce(b.generation,0),coalesce(b.first_seq,1),
+      b.boundary_id,b.created_at,b.runtime_json,l.next_seq FROM logical_conversations l
+      LEFT JOIN foreground_boundaries b USING(logical_conversation_id)
+      WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=?
+      ORDER BY b.generation DESC LIMIT 1",
+        params![w, bot, l],
+        |r| {
+            Ok((
+                ForegroundHead {
+                    revision: r.get(0)?,
+                    next_seq: r.get(6)?,
+                    generation: r.get(1)?,
+                    first_seq: r.get(2)?,
+                    boundary_id: r.get(3)?,
+                    created_at: r.get(4)?,
+                    runtime: None,
+                },
+                r.get::<_, Option<String>>(5)?,
+            ))
+        },
+    )?;
+    h.runtime = raw.map(|s| serde_json::from_str(&s)).transpose()?;
+    Ok(h)
+}
+impl MatterKernelV10 {
+    pub fn foreground_head(&self, w: &str, bot: &str, l: &str) -> Result<ForegroundHead> {
+        head(&self.db, w, bot, l)
+    }
+    pub fn foreground_receipt(
+        &self,
+        op: Operation,
+        bot: &str,
+        l: &str,
+        digest: &str,
+    ) -> Result<Option<ForegroundHead>> {
+        op.fence.check(&self.db)?;
+        let row=self.db.query_row("SELECT b.request_digest,m.receipt_json FROM foreground_boundaries b
+            JOIN logical_conversations l USING(logical_conversation_id) JOIN matter_idempotency m ON m.scope=l.workspace_id
+            WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=? AND b.operation_key=? AND m.operation_id=?",
+            params![op.fence.workspace,bot,l,op.scoped(),op.key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+        let Some((key, json)) = row else {
+            return Ok(None);
+        };
+        if key != digest {
+            return Err(Error::OperationConflict);
+        }
+        Ok(Some(serde_json::from_str(
+            &serde_json::from_str::<String>(&json)?,
+        )?))
+    }
+    /// A stale preview, an unconfirmed tool effect or any live input blocks rotation.
+    pub fn rotate_foreground(
+        &mut self,
+        op: Operation,
+        bot: &str,
+        l: &str,
+        expected: i64,
+        digest: &str,
+        target: Option<&FrozenRuntime>,
+    ) -> Result<ForegroundHead> {
+        let w = op.fence.workspace;
+        if digest.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let receipt=self.write_tx(op,"rotate_foreground",None,(bot,l,expected,digest,target),|db|{
+            let mut old=head(db,w,bot,l)?;
+            if old.revision!=expected || db.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?
+                AND state IN ('queued','preparing','running','effect_unknown')")?.exists([l])?{
+                return Err(Error::Conflict)
+            }
+            let reason=match target{
+                Some(t) if t.pack.is_some()=>"handoff",
+                Some(_)=>"admission",
+                None=>{
+                    if let Some(runtime)=&mut old.runtime{
+                        runtime.pack=None;
+                        runtime.locked.handoff_origin=None;
+                    }
+                    "reset"
+                }
+            };
+            let at=crate::lease::stamp(op.fence.now).map_err(|_|Error::Invalid)?;
+            let boundary=v10_timeline::enqueue(db,op.fence,l,"boundary",&op.scoped(),reason,
+               &json!({"kind":peer_protocol::CONTEXT_BOUNDARY_KIND,"createdAt":at,"generation":old.generation+1,"reason":reason}))?;
+            let runtime=target.or(old.runtime.as_ref()).map(serde_json::to_string).transpose()?;
+            db.execute("INSERT INTO foreground_boundaries(logical_conversation_id,generation,boundary_id,first_seq,
+                reason,runtime_json,operation_key,request_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                params![l,old.generation+1,boundary,old.next_seq+1,reason,runtime,op.scoped(),digest,op.fence.now])?;
+            // The continuation is stored only once. Receipts carry the target identity.
+            let mut receipt=head(db,w,bot,l)?;
+            if let Some(r)=&mut receipt.runtime{r.pack=None;}
+            Ok(serde_json::to_string(&receipt)?)
+        })?;
+        Ok(serde_json::from_str(&receipt)?)
+    }
+}

@@ -2074,3 +2074,40 @@ fn answer_consumption_and_resume_are_distinct_fenced_facts() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn foreground_boundary_cas_receipt_and_erase_guard() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let initial = k.foreground_head("w", "bot", &l)?;
+    let first = k.rotate_foreground(op("reset"), "bot", &l, initial.revision, "a", None)?;
+    assert_eq!(first.generation, 1);
+    assert_eq!(
+        first.boundary_id,
+        k.foreground_receipt(op("reset"), "bot", &l, "a")?
+            .unwrap()
+            .boundary_id
+    );
+    assert!(matches!(
+        k.foreground_receipt(op("reset"), "bot", &l, "b"),
+        Err(Error::OperationConflict)
+    ));
+    assert!(matches!(
+        k.rotate_foreground(op("stale"), "bot", &l, initial.revision, "c", None),
+        Err(Error::Conflict)
+    ));
+    assert!(k.foreground_head("w", "other", &l).is_err());
+    k.enqueue_input(op("queued"), &l, "i", "hello")?;
+    let h = k.foreground_head("w", "bot", &l)?;
+    assert!(matches!(
+        k.rotate_foreground(op("busy"), "bot", &l, h.revision, "d", None),
+        Err(Error::Conflict)
+    ));
+    k.claim_next_due_input(op("claim"), &l, 500)?.unwrap();
+    assert!(matches!(k.erase_workspace(F, false), Err(Error::Unknown)));
+    k.erase_workspace(F, true)?;
+    assert_eq!(
+        count(&k.db, "SELECT count(*) FROM foreground_boundaries"),
+        0
+    );
+    Ok(())
+}

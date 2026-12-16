@@ -277,23 +277,8 @@ pub fn handle_new_conversation(ctx: &ServerContext, params: Value) -> Result<Val
         return Ok(ok_fail("INVALID_WORKSPACE"));
     };
     if params["separateThread"] == true {
-        let target = match params.get("targetInstanceId") {
-            None | Some(Value::Null) => None,
-            Some(value) => match value.as_str() {
-                Some(id) => Some(id),
-                None => return Ok(ok_fail("INVALID_INPUT")),
-            },
-        };
-        let result = ctx
-            .project_host
-            .host()
-            .create_direct_thread(workspace, target)
-            .unwrap_or_else(conversation_runtime_error);
-        if result["ok"] == true {
-            ctx.project_host.emit_conversation_changed(workspace, None);
-            ctx.project_host.emit_changed(vec![workspace.to_owned()]);
-        }
-        return Ok(result);
+        // A caller expecting an independent transcript must not reset the live L.
+        return Ok(ok_fail("UPGRADE_REQUIRED"));
     }
     match ctx.project_host.host().new_conversation(workspace) {
         Ok(result) => {

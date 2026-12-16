@@ -234,3 +234,17 @@ CREATE VIEW authorized_run_slots AS
  SELECT 1 FROM frozen_review_pairs p WHERE p.scope=r.scope AND p.matter_id=r.matter_id AND p.brief_revision=r.brief_revision
  AND p.primary_run=m.active_run_id AND p.review_run=r.run_id AND p.review_session=r.session_id
  AND p.review_epoch=r.epoch AND p.review_attempt=r.attempt_no);
+
+-- A context boundary changes the native session, never the logical address.
+CREATE TABLE foreground_boundaries(
+ logical_conversation_id TEXT NOT NULL REFERENCES logical_conversations,
+ generation INTEGER NOT NULL CHECK(generation>0),
+ boundary_id TEXT NOT NULL UNIQUE,
+ first_seq INTEGER NOT NULL CHECK(first_seq>0),
+ reason TEXT NOT NULL CHECK(reason IN ('reset','handoff','admission')),
+ runtime_json TEXT CHECK(json_valid(runtime_json)),
+ operation_key TEXT NOT NULL UNIQUE,
+ request_digest TEXT NOT NULL,
+ created_at INTEGER NOT NULL,
+ PRIMARY KEY(logical_conversation_id,generation),
+ CHECK(reason='reset' OR runtime_json IS NOT NULL)) STRICT;

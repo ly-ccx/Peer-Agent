@@ -329,7 +329,7 @@ impl NativeProjectHost {
             policies.read_existing(&entry.workspace_id)?;
             return Ok(GlobalBotBootstrap {
                 workspace_id: entry.workspace_id.clone(),
-                profile: profile.clone(),
+                profile: self.bind_logical_bot(profile.clone())?,
                 created: false,
             });
         }
@@ -443,6 +443,7 @@ impl NativeProjectHost {
             return Err(identity_conflict());
         }
         lock.check_owned()?;
+        let profile = self.bind_logical_bot(profile)?;
         record.complete = true;
         let body = serde_json::to_vec(&record).map_err(|_| identity_conflict())?;
         crate::atomic_write_guarded(&journal_path(&home), &body, || Ok(lock.check_owned()?))?;

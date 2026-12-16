@@ -1351,7 +1351,7 @@ mod tests {
             )
             .unwrap();
         let active = host
-            .create_direct_thread(&target.workspace_id, None)
+            .seed_legacy_sibling(&target.workspace_id, None)
             .unwrap();
         let active = active["conversationId"].as_str().unwrap();
         let old_at = "2026-12-05T12:00:00.000Z";

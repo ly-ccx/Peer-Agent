@@ -44,8 +44,18 @@ impl LiveSource {
             LocalAccessLevel::FullLocal => auth::Access::FullLocal,
             _ => auth::Access::Read,
         };
-        let binding = p.runtime_binding.unwrap_or_default();
-        let identity = digest(json!([binding, p.model_policy, self.bot]).to_string());
+        let k = db::MatterKernelV10::open_live(&self.rt.data_home)?;
+        let l = k
+            .logical_for_bot(w, &self.bot)?
+            .ok_or(Error::PermissionDenied)?;
+        let head = k.foreground_head(w, &self.bot, &l)?;
+        let binding = head
+            .runtime
+            .map(|r| r.binding)
+            .or(p.runtime_binding)
+            .unwrap_or_default();
+        let identity =
+            digest(json!([binding, p.model_policy, self.bot, head.generation]).to_string());
         Ok((binding, policy.revision, identity, access))
     }
 }

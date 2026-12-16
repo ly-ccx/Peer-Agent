@@ -1,4 +1,5 @@
 //! Core-owned routing and transfer of direct Bot conversations.
+use super::foreground::Foreground;
 use super::*;
 use crate::runtime_binding::{direct_conversation_owned, same_runtime_target};
 use peer_protocol::{
@@ -15,7 +16,7 @@ use peer_runtime::{
     },
     model_catalog::{RoutedRoleTarget, resolve_role_target},
 };
-use peer_store::HistorySnapshot;
+use peer_store::matter::v10 as db;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -136,19 +137,27 @@ impl NativeProjectHost {
             .read_strict(workspace)?
             .filter(BotProfile::is_active)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        // None stays on the immutable root. Callers that want the live sibling
-        // pass its id, or read `active_conversation_id` after resolution.
-        let id = conversation
-            .or(profile.agent_conversation_id.as_deref())
-            .filter(|id| crate::is_valid_workspace_id(id))
-            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?
-            .to_owned();
-        let meta = self
-            .conversations
-            .read_metadata(&id)?
-            .metadata
-            .filter(|meta| direct_conversation_owned(&profile, &id, meta))
+        let fg = Foreground::open(self, &profile)?;
+        let id = profile
+            .agent_conversation_id
+            .as_deref()
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        if conversation.is_some_and(|c| c != id && c != fg.logical) {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        let mut meta = self
+            .conversations
+            .read_metadata(id)?
+            .metadata
+            .filter(|m| direct_conversation_owned(&profile, id, m))
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        meta["logicalConversationId"] = json!(fg.logical);
+        meta["nativeSessionGeneration"] = json!(fg.head.generation);
+        if let Some(runtime) = fg.head.runtime {
+            meta["lockedRuntime"] = json!(runtime.locked);
+            meta["runtimeCandidate"] = json!(runtime.binding);
+        }
+        let id = id.to_owned();
         Ok((profile, id, meta))
     }
 
@@ -313,30 +322,33 @@ impl NativeProjectHost {
         binding: &RuntimeBinding,
     ) -> Result<Value, ProjectError> {
         binding.validate().map_err(ProjectError::code)?;
-        let (profile, id, meta) = self.direct_scope(workspace, conversation)?;
+        let (profile, id, _) = self.direct_scope(workspace, conversation)?;
+        let mut fg = Foreground::open(self, &profile)?;
         let workspace_path = self.direct_workspace_path(workspace)?;
-        let target = thread_target(&profile, &id);
-        let queued = self.inputs.list(workspace)?;
-        let state = self.thread_runtime(&id, &target, &meta, &queued)?;
         let selection = DirectRuntimeSelection::resolve_or_discovered(&self.data_home, binding)?;
         self.check_direct_target(&profile, &selection)?;
         let selection = selection.persist_discovered(&self.data_home)?;
-        let exact = selection.exact_binding();
-        if matches!(state, RuntimeState::Empty)
-            && meta.get("lockedRuntime").is_none_or(Value::is_null)
-        {
-            self.conversations
-                .set_conversation_runtime(&id, None, Some(&exact))?;
-        } else {
-            let next_lock = selection.conversation_lock(&workspace_path, now_iso());
-            self.conversations
-                .set_conversation_runtime(&id, Some(&next_lock), Some(&exact))?;
+        let frozen = db::FrozenRuntime {
+            locked: selection.conversation_lock(&workspace_path, now_iso()),
+            binding: selection.exact_binding(),
+            pack: None,
+        };
+        if !fg.head.runtime.as_ref().is_some_and(|r| {
+            r.binding == frozen.binding
+                && r.locked.account_scope_fingerprint == frozen.locked.account_scope_fingerprint
+        }) {
+            let digest = crate::sha256_json(&json!([fg.logical, fg.head.revision, frozen.binding]));
+            let key = format!("runtime:{digest}");
+            self.inputs.with_idle_main(workspace, || {
+                if self.conversation_busy(&id) {
+                    return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
+                }
+                fg.rotate(self, workspace, &key, &digest, Some(&frozen))
+            })?;
         }
-        Ok(json!({
-            "ok": true,
-            "conversationId": id,
-            "threadRuntime": self.direct_thread_projection(workspace, Some(&id))?,
-        }))
+        Ok(
+            json!({"ok":true,"conversationId":fg.logical,"threadRuntime":self.direct_thread_projection(workspace,Some(&id))?}),
+        )
     }
 
     pub(super) fn submit_locked_conversation_input(
@@ -564,7 +576,8 @@ impl NativeProjectHost {
         Ok(())
     }
 
-    pub fn create_direct_thread(
+    #[cfg(test)]
+    pub(crate) fn seed_legacy_sibling(
         &self,
         workspace: &str,
         instance: Option<&str>,
@@ -605,6 +618,7 @@ impl NativeProjectHost {
         Ok(json!({"ok":true,"created":true,"conversationId":id}))
     }
 
+    #[cfg(test)]
     fn remember_active_direct_conversation(
         &self,
         workspace: &str,
@@ -624,19 +638,6 @@ impl NativeProjectHost {
         profile.active_conversation_id = Some(conversation_id.to_owned());
         self.profiles.save(profile)?;
         Ok(())
-    }
-
-    fn activate_handoff_receipt(
-        &self,
-        workspace: &str,
-        receipt: Value,
-    ) -> Result<Value, ProjectError> {
-        if receipt["ok"] == true
-            && let Some(id) = receipt["conversationId"].as_str()
-        {
-            self.remember_active_direct_conversation(workspace, id)?;
-        }
-        Ok(receipt)
     }
 
     fn admit_target(
@@ -848,7 +849,7 @@ impl HandoffFacts {
 }
 
 struct HandoffSource {
-    snapshot: HistorySnapshot,
+    foreground: Foreground,
     pack: Option<ContextHandoffPack>,
     blockers: Vec<&'static str>,
     truncated: bool,
@@ -918,6 +919,7 @@ impl NativeProjectHost {
         active: bool,
         discard_queued_inputs: bool,
     ) -> Result<HandoffSource, ProjectError> {
+        let foreground = Foreground::open(self, profile)?;
         let (facts, snapshot) =
             self.conversations
                 .fold_committed(id, HandoffFacts::default, |facts, row, _| {
@@ -998,10 +1000,15 @@ impl NativeProjectHost {
         };
         let pack = build_context_handoff(drafts.clone()).ok();
         let truncated = facts.omitted || pack.as_ref().is_some_and(|pack| pack != &drafts);
-        let revision = crate::sha256_json(&json!([snapshot.source_revision, pack]));
+        let revision = crate::sha256_json(&json!([
+            snapshot.source_revision,
+            foreground.logical,
+            foreground.head.revision,
+            pack
+        ]));
         Ok(HandoffSource {
             revision,
-            snapshot,
+            foreground,
             pack,
             blockers,
             truncated,
@@ -1088,10 +1095,8 @@ impl NativeProjectHost {
             .ok_or_else(|| ProjectError::code("INVALID_INPUT"))?;
         let (profile, id, _) =
             self.direct_scope(workspace, Some(&request.source_conversation_id))?;
-        let target_id = format!(
-            "handoff-{}",
-            crate::sha256_json(&json!([workspace, operation]))
-        );
+        let key = format!("handoff:{operation}");
+        let mut fg = Foreground::open(self, &profile)?;
         let request_key = crate::sha256_json(&json!([
             workspace,
             id,
@@ -1102,22 +1107,21 @@ impl NativeProjectHost {
             request.target_effort,
             request.discard_queued_inputs,
         ]));
-        let receipt = || -> Result<Option<Value>, ProjectError> {
-            let target = self.conversations.read_metadata(&target_id)?.metadata;
-            target
-                .map(|target| {
-                    if direct_conversation_owned(&profile, &target_id, &target)
-                        && target["handoffRequestKey"] == request_key
-                    {
-                        Ok(handoff_receipt(&target))
-                    } else {
-                        Err(ProjectError::code("HANDOFF_OPERATION_CONFLICT"))
-                    }
-                })
+        let receipt = |fg: &mut Foreground| -> Result<Option<Value>, ProjectError> {
+            let fence = fg.fence(self, workspace)?;
+            fg.kernel
+                .foreground_receipt(
+                    db::Operation { fence, key: &key },
+                    &fg.bot,
+                    &fg.logical,
+                    &request_key,
+                )
+                .map_err(super::foreground::error)?
+                .map(|h| handoff_receipt(&fg.logical, h))
                 .transpose()
         };
-        if let Some(receipt) = receipt()? {
-            return self.activate_handoff_receipt(workspace, receipt);
+        if let Some(value) = receipt(&mut fg)? {
+            return Ok(value);
         }
         let thread = thread_target(&profile, &id);
         // Slow runtime probes run outside the source's input and turn fences.
@@ -1140,8 +1144,8 @@ impl NativeProjectHost {
         let source = match preflight {
             Ok(source) => source,
             Err(error) => {
-                if let Some(committed) = receipt()? {
-                    return self.activate_handoff_receipt(workspace, committed);
+                if let Some(committed) = receipt(&mut fg)? {
+                    return Ok(committed);
                 }
                 return Err(error);
             }
@@ -1153,7 +1157,7 @@ impl NativeProjectHost {
         let committed = self
             .inputs
             .with_thread_snapshot(workspace, &thread, |access| {
-                if let Some(receipt) = receipt()? {
+                if let Some(receipt) = receipt(&mut fg)? {
                     return Ok(receipt);
                 }
                 let (profile, _, meta) = self.direct_scope(workspace, Some(&id))?;
@@ -1166,7 +1170,7 @@ impl NativeProjectHost {
                         &id
                     }),
                 )?;
-                let source = self.inspect_handoff(
+                let mut source = self.inspect_handoff(
                     &profile,
                     &id,
                     &meta,
@@ -1199,33 +1203,22 @@ impl NativeProjectHost {
                 {
                     lock.check_owned()?;
                 }
-                let root = profile
-                    .agent_conversation_id
-                    .as_deref()
-                    .ok_or_else(|| ProjectError::code("CONVERSATION_REQUIRED"))?;
-                let target = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
+                let frozen = db::FrozenRuntime {
+                    locked,
+                    binding: target.exact_binding(),
+                    pack: Some(pack),
+                };
+                let head = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
                     .with_revision(target.instance.revision, || {
-                        self.conversations.create_direct_conversation(
-                            &NewProjectConversation {
-                                id: Some(&target_id),
-                                title,
-                                workspace_id: workspace,
-                                workspace_path: path.to_str(),
-                                role: "project_agent",
-                                mode: "project_agent",
-                                parent_conversation_id: None,
-                                created_at: &at,
-                            },
-                            root,
-                            &target.exact_binding(),
-                            Some((&source.snapshot, &locked, &pack, &request_key)),
-                        )
+                        source
+                            .foreground
+                            .rotate(self, workspace, &key, &request_key, Some(&frozen))
                     })
                     .map_err(|error| ProjectError::new("HANDOFF_TARGET_CHANGED", error.code))??;
                 access.settle(&thread, &source.settle_ids, source.abandon_unread)?;
-                Ok(handoff_receipt(&target))
+                handoff_receipt(&source.foreground.logical, head)
             })?;
-        self.activate_handoff_receipt(workspace, committed)
+        Ok(committed)
     }
 }
 
@@ -1235,11 +1228,14 @@ fn pack_bytes(pack: &ContextHandoffPack) -> usize {
         .len()
 }
 
-fn handoff_receipt(target: &Value) -> Value {
-    json!({
-        "ok":true, "version":1,
-        "conversationId":target["id"], "lockedRuntime":target["lockedRuntime"],
-    })
+fn handoff_receipt(l: &str, h: db::ForegroundHead) -> Result<Value, ProjectError> {
+    let runtime = h
+        .runtime
+        .ok_or_else(|| ProjectError::code("CONVERSATION_RUNTIME_INVALID"))?;
+    Ok(
+        json!({"ok":true,"version":1,"conversationId":l,"logicalConversationId":l,
+        "nativeSessionGeneration":h.generation,"lockedRuntime":runtime.locked}),
+    )
 }
 
 #[cfg(test)]
@@ -1315,7 +1311,7 @@ mod tests {
     }
 
     #[test]
-    fn matter_wake_and_input_inherit_the_active_thread_runtime() {
+    fn scoped_input_uses_registered_logical_runtime_without_a_physical_thread() {
         let (data, _workspace, host, profile) = bind();
         let scope = &profile.workspace_id;
         let main = profile.agent_conversation_id.as_deref().unwrap();
@@ -1338,28 +1334,14 @@ mod tests {
             .unwrap();
         let matter = item.receipt["matterId"].as_str().unwrap();
         host.assert_no_physical_task(scope, matter).unwrap();
-        let metadata = host
-            .conversations
-            .read_metadata(matter)
-            .unwrap()
-            .metadata
-            .unwrap();
-        assert!(crate::runtime_binding::external_conversation_owned(
-            &profile, matter, &metadata
-        ));
-        let mut foreign = metadata;
-        foreign["parentConversationId"] = json!("another-bot");
-        assert!(!crate::runtime_binding::external_conversation_owned(
-            &profile, matter, &foreign
-        ));
-        let selected = host
-            .resolve_conversation_runtime_selection(scope, matter)
-            .unwrap();
-        assert_eq!(selected.binding, codex);
+        let fg = Foreground::open(&host, &profile).unwrap();
+        assert_eq!(fg.head.runtime.unwrap().binding, codex);
+        assert!(host.direct_scope(scope, Some(matter)).is_err());
         let queued = host
             .submit_matter_input(&input(scope, "matter-follow", "Follow up"), matter)
             .unwrap();
-        assert_eq!(queued.runtime_override, Some(codex));
+        assert_eq!(queued.logical_conversation_id, fg.logical);
+        assert!(queued.runtime_override.is_none());
     }
 
     #[test]
@@ -1422,8 +1404,7 @@ mod tests {
             "primaryTarget":{"runtimeId":"codex-default","modelId":"gpt-5.5","reasoningEffort":"high"}
         }}}}).to_string()).unwrap();
 
-        let thread = host.create_direct_thread(workspace, None).unwrap();
-        let id = thread["conversationId"].as_str().unwrap();
+        let id = profile.agent_conversation_id.as_deref().unwrap();
         let first = host
             .submit_locked_conversation_input(
                 &input(workspace, "route-first", "one"),
@@ -1455,11 +1436,11 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let new_thread = host.create_direct_thread(workspace, None).unwrap();
+
         let explicit = host
             .submit_locked_conversation_input(
                 &input(workspace, "route-explicit", "new"),
-                new_thread["conversationId"].as_str(),
+                Some(id),
                 Some(&RuntimeBinding::default()),
                 false,
             )
@@ -1670,30 +1651,27 @@ mod tests {
         );
         fs::write(directory.path().join("main.rs"), "fn main() {}").unwrap();
         let receipt = host.commit_conversation_handoff(&receipt_request).unwrap();
-        let new_id = receipt["conversationId"].as_str().unwrap();
-        assert_ne!(source, new_id);
+        let logical = Foreground::open(&host, &profile).unwrap().logical;
+        assert_eq!(receipt["conversationId"], logical);
+        assert_eq!(receipt["nativeSessionGeneration"], 1);
         assert_eq!(
             host.commit_conversation_handoff(&receipt_request).unwrap(),
             receipt
         );
-        assert_eq!(
-            host.direct_thread_projection(workspace, Some(source))
-                .unwrap()["handoffDestinationId"],
-            new_id
-        );
-        assert_eq!(
-            host.direct_thread_projection(workspace, Some(new_id))
-                .unwrap()["lockedRuntime"]["instanceId"],
-            "codex-default"
-        );
-        // Historical handed-off source threads are no longer sealed read-only.
-        let unsealed = host
-            .submit_user_input_full(&input(workspace, "reopened", "continue on source"))
-            .unwrap();
-        assert_eq!(unsealed.locked_runtime.unwrap().kind, RuntimeKind::Peer);
+        assert_eq!(fs::read(&index_path).unwrap(), index_before);
+        for alias in [source, logical.as_str()] {
+            let projection = host
+                .direct_thread_projection(workspace, Some(alias))
+                .unwrap();
+            assert!(projection["handoffDestinationId"].is_null());
+            assert_eq!(projection["lockedRuntime"]["instanceId"], "codex-default");
+        }
         let stored = host.profiles().read(workspace).unwrap();
-        assert_eq!(stored.agent_conversation_id.as_deref(), Some(source));
-        assert_eq!(stored.active_conversation_id.as_deref(), Some(new_id));
+        assert_eq!(stored.agent_conversation_id, profile.agent_conversation_id);
+        assert_eq!(
+            stored.active_conversation_id,
+            profile.active_conversation_id
+        );
         let archived = host
             .conversations
             .read_committed(source, None, 1024 * 1024)
@@ -1708,7 +1686,13 @@ mod tests {
         let restarted = NativeProjectHost::new(data.path(), "restart", Some(1)).unwrap();
         let stored = restarted.profiles().read(workspace).unwrap();
         assert_eq!(stored.agent_conversation_id.as_deref(), Some(source));
-        assert_eq!(stored.active_conversation_id.as_deref(), Some(new_id));
+        assert_eq!(
+            stored.active_conversation_id,
+            profile.active_conversation_id
+        );
+        let fg = Foreground::open(&restarted, &stored).unwrap();
+        assert_eq!(fg.logical, logical);
+        assert_eq!(fg.head.runtime.unwrap().locked.kind, RuntimeKind::Codex);
     }
 
     #[cfg(unix)]
@@ -1731,10 +1715,7 @@ mod tests {
         let workspace = global.workspace_id.clone();
         let root = host.direct_workspace_path(&workspace).unwrap();
         assert!(crate::global_bot::non_git_sandbox(data.path(), &root));
-        let created = host
-            .create_direct_thread(&workspace, Some("codex-default"))
-            .unwrap();
-        let thread = created["conversationId"].as_str().unwrap().to_owned();
+        let thread = global.profile.agent_conversation_id.clone().unwrap();
         let locked = host
             .submit_conversation_input(
                 &input(&workspace, "external", "Review the sandbox notes."),
@@ -1810,11 +1791,11 @@ mod tests {
     }
 
     #[test]
-    fn create_direct_thread_persists_the_active_conversation_without_moving_the_root() {
+    fn seed_legacy_sibling_persists_the_active_conversation_without_moving_the_root() {
         let (data, _workspace, host, profile) = bind();
         let root = profile.agent_conversation_id.clone().unwrap();
         let workspace = profile.workspace_id.clone();
-        let created = host.create_direct_thread(&workspace, None).unwrap();
+        let created = host.seed_legacy_sibling(&workspace, None).unwrap();
         assert_eq!(created["ok"], true);
         let new_id = created["conversationId"].as_str().unwrap();
         assert_ne!(new_id, root);
@@ -1950,19 +1931,18 @@ mod tests {
             "doneMeans": [{"id": "root", "text": "Parent remains the root conversation"}]
         }))
         .unwrap();
+        host.ensure_lease(&workspace).unwrap();
         let created = crate::matter::MatterService::new(data.path())
             .create_user(&workspace, "create-matter", brief)
             .unwrap();
         let matter = created.receipt["matterId"].as_str().unwrap();
         host.assert_no_physical_task(&workspace, matter).unwrap();
-        let matter_meta = host
-            .conversations
-            .read_metadata(matter)
-            .unwrap()
-            .metadata
+        let fg = Foreground::open(&host, &profile).unwrap();
+        let command = host
+            .submit_matter_input(&input(&workspace, "bound", "Continue"), matter)
             .unwrap();
-        assert_eq!(matter_meta["role"], "matter_thread");
-        assert_eq!(matter_meta["parentConversationId"], root);
+        assert_eq!(command.logical_conversation_id, fg.logical);
+        assert!(host.direct_scope(&workspace, Some("conv-3")).is_err());
         let stored = host.profiles().read(&workspace).unwrap();
         assert_eq!(stored.agent_conversation_id.as_deref(), Some(root.as_str()));
         assert!(stored.active_conversation_id.is_none());
@@ -2487,7 +2467,7 @@ mod tests {
         assert_eq!(after.depth, 0, "{after:?}");
         assert_eq!(
             host.preview_conversation_handoff(&request).unwrap()["blockers"],
-            json!(["already_handed_off"])
+            json!([])
         );
     }
 
@@ -2767,6 +2747,15 @@ mod tests {
                 .unwrap();
         }
 
+        assert_eq!(
+            host.set_direct_thread_runtime(&workspace, Some(&conv), &acp)
+                .unwrap_err()
+                .code,
+            "BOT_TURN_IN_FLIGHT"
+        );
+        host.inputs
+            .mark_executed(&workspace, &["t1-peer".into()], &[], true)
+            .unwrap();
         // Explicit in-place switch persists across projection reads before any new message is sent.
         let persisted = host
             .set_direct_thread_runtime(&workspace, Some(&conv), &acp)

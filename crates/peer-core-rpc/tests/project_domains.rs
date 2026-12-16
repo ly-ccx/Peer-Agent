@@ -3222,69 +3222,51 @@ async fn browser_capsules_recheck_identity_hashes_and_grants_on_single_and_batch
 }
 
 #[tokio::test]
-async fn new_direct_thread_persists_the_active_conversation_and_refreshes_the_bot_list() {
+async fn separate_thread_is_rejected_without_changing_profile_or_history() {
     let home = TempDir::new().unwrap();
     let checkout = home.path().join("checkout");
     fs::create_dir(&checkout).unwrap();
+    // Seed before the subscription starts so a create notification cannot race the rejection.
+    let seed = peer_project_agent::NativeProjectHost::new(home.path(), "seed", None).unwrap();
+    let workspace = seed
+        .bind_workspace(&checkout, Some("peer-dev"))
+        .unwrap()
+        .0
+        .workspace_id;
+    drop(seed);
     let (mut client, server) = spawn_server(home.path()).await;
-    let created = client
-        .call(
-            "project.bot.create",
-            json!({
-                "workspacePath": checkout,
-                "displayName": "peer-dev",
-                "startFamiliarize": false,
-            }),
-        )
-        .await;
-    assert_eq!(created["result"]["ok"], true, "{created}");
-    let workspace = created["result"]["workspaceId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let root = created["result"]["profile"]["agentConversationId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let home = home.path();
+    let profile = home.join("projects").join(&workspace).join("profile.json");
+    let snapshot = || {
+        let mut files = fs::read_dir(home.join("conversations"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect::<Vec<_>>();
+        files.sort();
+        (fs::read(&profile).unwrap(), files)
+    };
+    let before = snapshot();
     client.notifications.clear();
-    let thread = client
-        .call(
-            "project.bot.newConversation",
-            json!({ "workspaceId": workspace, "separateThread": true }),
-        )
-        .await;
-    assert_eq!(thread["result"]["ok"], true, "{thread}");
-    let new_id = thread["result"]["conversationId"].as_str().unwrap();
-    assert_ne!(new_id, root);
-    let got = client
-        .call("project.bot.get", json!({ "workspaceId": workspace }))
-        .await;
-    assert_eq!(got["result"]["ok"], true, "{got}");
-    assert_eq!(got["result"]["profile"]["agentConversationId"], root);
-    assert_eq!(got["result"]["profile"]["activeConversationId"], new_id);
-    assert_eq!(
-        got["result"]["item"]["profile"]["activeConversationId"],
-        new_id
-    );
-    let listed = client.call("project.bot.list", json!({})).await;
-    let row = listed["result"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["workspaceId"] == workspace)
-        .unwrap();
-    assert_eq!(row["profile"]["agentConversationId"], root);
-    assert_eq!(row["profile"]["activeConversationId"], new_id);
-    let notified = client.notifications.iter().any(|notice| {
-        notice["method"] == "project.bot.changed"
-            && notice["params"]["workspaceIds"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id == &workspace))
-    });
+    for target in [Value::Null, json!("codex-default")] {
+        let thread = client
+            .call(
+                "project.bot.newConversation",
+                json!({
+                   "workspaceId":workspace,"separateThread":true,"targetInstanceId":target
+                }),
+            )
+            .await;
+        assert_eq!(thread["result"]["code"], "UPGRADE_REQUIRED", "{thread}");
+        assert_eq!(thread["result"]["ok"], false);
+        assert_eq!(before, snapshot());
+    }
     assert!(
-        notified,
-        "bot list was not refreshed: {:?}",
-        client.notifications
+        !client
+            .notifications
+            .iter()
+            .any(|n| n["method"] == "project.bot.changed")
     );
     let shutdown = client.call("core.shutdown", json!({})).await;
     assert_eq!(shutdown["result"]["ok"], true);

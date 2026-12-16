@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 mod attempts;
+mod foreground;
+pub use foreground::{ForegroundHead, FrozenRuntime};
 mod compat;
 mod effects;
 mod preparation;

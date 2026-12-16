@@ -6,6 +6,7 @@
 
 pub(crate) mod conversation_runtime;
 mod delivery;
+mod foreground;
 mod matter_pump;
 pub use conversation_runtime::ConversationHandoffRequest;
 
@@ -1049,9 +1050,32 @@ impl NativeProjectHost {
             if let Some(lock) = &admission.process_lock {
                 lock.check_owned()?;
             }
-            self.conversations
-                .append_context_boundary(conversation, &now_iso(), crate::is_visible_bot_message)
-                .map_err(ProjectError::from)
+            let mut fg = foreground::Foreground::open(self, &profile)?;
+            let changed = fg.head.next_seq > fg.head.first_seq;
+            let head = if changed {
+                let key = format!("reset:{}:{}", fg.logical, fg.head.revision);
+                fg.rotate(self, workspace, &key, &key, None).map_err(|e| {
+                    if e.code == "HANDOFF_SOURCE_CHANGED" {
+                        ProjectError::code("BOT_TURN_IN_FLIGHT")
+                    } else {
+                        e
+                    }
+                })?
+            } else {
+                fg.head
+            };
+            Ok(ContextBoundaryCommit {
+                boundary_id: head.boundary_id,
+                created: changed,
+                revision: head.revision as u64,
+                timestamp: head
+                    .created_at
+                    .and_then(|ms| {
+                        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+                            .ok()
+                    })
+                    .and_then(crate::format_iso),
+            })
         })
     }
 
@@ -2365,6 +2389,17 @@ impl NativeProjectHost {
             .map(|entry| PathBuf::from(entry.real_path))
             .ok_or_else(|| ProjectError::code("WORKSPACE_NOT_FOUND"))?;
         let main_conv = profile.agent_conversation_id.as_deref();
+        let fg = foreground::Foreground::open(self, &profile)?;
+        if (main_conv == Some(conversation_id) || conversation_id == fg.logical)
+            && let Some(runtime) = fg.head.runtime
+        {
+            return DirectRuntimeSelection::for_locked(
+                &self.data_home,
+                &ws_path,
+                &runtime.locked,
+                Some(&runtime.binding),
+            );
+        }
         let meta = self.conversations.read_metadata(conversation_id)?.metadata;
         let candidate: Option<peer_protocol::runtime_harness::RuntimeBinding> = meta
             .as_ref()
@@ -2397,12 +2432,8 @@ impl NativeProjectHost {
         }
         if meta.as_ref().is_some_and(|meta| {
             crate::runtime_binding::matter_conversation_owned(&profile, conversation_id, meta)
-        }) && let Some(parent) =
-            crate::runtime_binding::resolve_active_direct_conversation_id(&profile, |id| {
-                self.conversations.read_metadata(id).ok()?.metadata
-            })
-        {
-            return self.resolve_conversation_runtime_selection(workspace_id, &parent);
+        }) {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
         }
         DirectRuntimeSelection::resolve(
             &self.data_home,
@@ -4480,7 +4511,7 @@ impl NativeProjectHost {
         self.ensure_registered_bot(&entry, managed, display_name)
     }
 
-    fn bind_logical_bot(&self, profile: BotProfile) -> Result<BotProfile, ProjectError> {
+    pub(crate) fn bind_logical_bot(&self, profile: BotProfile) -> Result<BotProfile, ProjectError> {
         use peer_store::matter::v10::{Error, MatterKernelV10};
         let mut k = MatterKernelV10::open_live(&self.data_home).map_err(|err| match err {
             Error::Version(0..=9) => ProjectError::code("offline_cutover_required"),
