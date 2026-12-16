@@ -2282,7 +2282,6 @@ impl MatterService {
         let prior = plan["delegationOrigin"]["followUpEpoch"]
             .as_u64()
             .unwrap_or_default();
-        let prior_status = crate::supervisor::derive_session_status(&plan);
         let prior_unknown = self.read(scope, |read| {
             let Some(read) = read else {
                 return Ok(false);
@@ -2345,34 +2344,10 @@ impl MatterService {
                 .find_plan_by_session(scope, next_session)
                 .ok_or(MatterStoreError::NotFound)?;
             self.with_doc(scope, matter_id, |tx, doc| {
-                // Retire the replaced prior epoch atomically with linking its
-                // successor so execution_admitted never sees two active writers.
-                match tx.run(matter_id, &run_id, prior) {
-                    Ok(mut previous) => {
-                        if previous["state"] == "unknown" {
-                            return Err(MatterError::Rejected("RUN_CLOSED"));
-                        }
-                        if !matches!(previous["state"].as_str(), Some("settled" | "cancelled")) {
-                            let settled_at = now();
-                            previous["state"] = json!("settled");
-                            if matches!(
-                                prior_status.as_str(),
-                                "result_ready" | "accepted" | "failed" | "cancelled" | "superseded"
-                            ) {
-                                previous["hostStatus"] = json!(prior_status);
-                            } else if next_session != &run_id {
-                                previous["hostStatus"] = json!("superseded");
-                            }
-                            if previous.get("endedAt").is_none_or(Value::is_null) {
-                                previous["endedAt"] = json!(settled_at);
-                            }
-                            previous["updatedAt"] = json!(settled_at);
-                            tx.link_run(matter_id, &run_id, prior, &previous)?;
-                        }
-                        tx.release_settled_run_lease(matter_id, &run_id, prior, now_ms())?;
-                    }
-                    Err(MatterStoreError::NotFound) => {}
-                    Err(error) => return Err(error.into()),
+                // A follow-up cannot settle the previous execution or manufacture
+                // a stop receipt. Both are preconditions of the preparation CAS.
+                if tx.run(matter_id, &run_id, prior)?["state"] != "settled" {
+                    return Err(MatterError::Rejected("RUN_CLOSED"));
                 }
                 let reserved = tx.run(matter_id, next_session, next_epoch)?;
                 if !next_plan["checkpointRun"].is_string()
@@ -2381,8 +2356,8 @@ impl MatterService {
                 {
                     return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
                 }
-                if doc["activeRunId"] == run_id {
-                    activate_run(doc, next_session)?;
+                if doc["activeRunId"] == reserved["runId"] {
+                    activate_run(doc, reserved["runId"].as_str().ok_or_else(invalid)?)?;
                 }
                 Ok(())
             })?;
@@ -2921,9 +2896,6 @@ impl MatterService {
             event_id: &started_id,
         };
         let mut started_row = None;
-        let previous_meta_epoch = previous
-            .as_deref()
-            .and_then(|previous_id| self.meta(matter_id, previous_id)["epoch"].as_u64());
         self.with_doc(scope, matter_id, |tx, doc| {
             if previous.is_none() {
                 doc["initialExecutionContract"] = json!(frozen);
@@ -2961,31 +2933,9 @@ impl MatterService {
                 doc["pendingHandoff"]["pack"] = pack.clone();
                 doc["pendingHandoff"]["next"] = json!(session_id);
                 doc["pendingHandoff"]["baseSha"] = json!(base_sha);
-                let prior_runs = Self::live_runs_for_session(tx, matter_id, previous_id)?;
-                if prior_runs.iter().any(|prior| prior["state"] == "unknown") {
-                    return Err(MatterError::Rejected("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
-                }
-                let settled_at = now();
-                let settled_ms = now_ms();
-                let mut released_epochs = HashSet::new();
-                for mut prior in prior_runs {
-                    let prior_epoch = prior["followUpEpoch"].as_u64().unwrap_or_default();
-                    prior["state"] = json!("settled");
-                    prior["hostStatus"] = json!("cancelled");
-                    prior["phase"] = json!("cancelled");
-                    prior["updatedAt"] = json!(settled_at);
-                    if prior.get("endedAt").is_none_or(Value::is_null) {
-                        prior["endedAt"] = json!(settled_at);
-                    }
-                    tx.link_run(matter_id, previous_id, prior_epoch, &prior)?;
-                    tx.release_settled_run_lease(matter_id, previous_id, prior_epoch, settled_ms)?;
-                    released_epochs.insert(prior_epoch);
-                }
-                if let Some(meta_epoch) = previous_meta_epoch
-                    && !released_epochs.contains(&meta_epoch)
-                {
-                    tx.release_settled_run_lease(matter_id, previous_id, meta_epoch, settled_ms)?;
-                }
+                // Never infer a cancelled Worker from a handoff request.
+                // Only the terminal ledger can close the old execution.
+                tx.activate_prepared_successor(matter_id, previous_id, operation, session_id)?;
             }
             let mut run = super::execution::run_fact(
                 plan,
@@ -2999,12 +2949,21 @@ impl MatterService {
                 doc["candidateReview"]["phase"] =
                     json!(peer_protocol::project_matter::MatterReviewPhase::RevisionRequested);
             }
-            activate_run(doc, session_id)?;
+            let reserved = tx.run(matter_id, session_id, epoch)?;
+            let blocked = reserved["state"] == "blocked"
+                && plan["checkpointRun"].is_null()
+                && reserved["planId"] == plan["planId"]
+                && reserved["preparationAttempt"] == plan["preparationAttempt"];
+            if !blocked {
+                if reserved["state"] != "queued" || reserved["runId"] != plan["checkpointRun"] {
+                    return Err(MatterError::Rejected("handoff_conflict"));
+                }
+                activate_run(doc, reserved["runId"].as_str().ok_or_else(invalid)?)?;
+            }
             let started_exists = tx.matter_event(matter_id, &started_id)?.is_some();
-            if !started_exists {
+            if !blocked && !started_exists {
                 started_row = Some(tx.append_matter_event(matter_id, started.into())?);
             }
-            tx.link_run(matter_id, session_id, epoch, &run)?;
             super::execution::record_run_blocker(tx, matter_id, &run, None)?;
             if !started_exists && run["state"] == "blocked" {
                 let op = Operation {

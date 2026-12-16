@@ -244,14 +244,16 @@ impl SessionSupervisor {
             )
             .map_err(|_| unconfirmed())?;
             plan["delegationOrigin"]["runtimeOutcome"] = json!("unknown");
-            return self.write_plan(plan);
+            return Ok(());
         }
         if origin["runtimeOutcome"] != "unknown" && external_worker::external(plan) {
             crate::matter::MatterService::new(&self.data_home)
                 .close_external_session_meta(matter, session, epoch as u64)
                 .map_err(|_| unconfirmed())?;
         }
-        self.write_plan(plan)
+        // The kernel already committed the outcome and may have retired the
+        // slot. Its checkpoint is frozen, even when the host restarts here.
+        Ok(())
     }
 }
 

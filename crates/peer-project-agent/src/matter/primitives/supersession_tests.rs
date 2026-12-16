@@ -223,6 +223,11 @@ fn stale_reply_and_revision_are_audit_only() {
     fixture.fail(&fixture.run);
     let next = fixture.handoff();
     let run = next["runId"].as_str().unwrap();
+    fixture
+        .service
+        .store
+        .acquire_worker_run_lease(&fixture.scope, &fixture.matter, run, 0, now_ms())
+        .unwrap();
     let mut plan = fixture.plan(run);
     plan["status"] = json!("executing");
     plan["delegationOrigin"]["phase"] = json!("running");

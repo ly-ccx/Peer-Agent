@@ -393,7 +393,11 @@ impl MatterService {
                 &doc["pendingHandoff"],
             );
         }
-        let previous = match doc["activeRunId"].as_str().map(str::to_owned) {
+        let previous = match doc["pendingHandoff"]["request"]["previous"]
+            .as_str()
+            .or_else(|| doc["activeRunId"].as_str())
+            .map(str::to_owned)
+        {
             Some(active) => Some(active),
             None => self.read(turn.scope, |read| {
                 let run = read

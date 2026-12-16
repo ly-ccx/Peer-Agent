@@ -279,41 +279,11 @@ impl MatterService {
             crate::orchestration::workbench::check_plan(read, id, plan)?;
             let doc = read.get(id)?;
             require_active(&doc)?;
-            if doc["pendingHandoff"]["phase"] == "stopping_old"
-                && doc["pendingHandoff"]["request"]["previous"] == session
-            {
+            let Some(run) = plan["checkpointRun"].as_str() else {
                 return Ok(false);
-            }
-            let run = read.run(
-                id,
-                session,
-                origin["followUpEpoch"].as_u64().unwrap_or_default(),
-            )?;
-            if !matches!(
-                run["state"].as_str(),
-                Some("queued" | "running" | "waiting")
-            ) {
-                return Ok(false);
-            }
-            let mode = run["executionMode"].as_str().unwrap_or_default();
-            if mode == "read_only_research" {
-                return Ok(true);
-            }
+            };
             let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
-            let admitted = read.runs(id, 0, 100, true)?.into_iter().all(|other| {
-                if other["state"] == "blocked"
-                    || other["sessionId"] == session && other["followUpEpoch"] == epoch
-                    || other["executionMode"] == "read_only_research" && other["state"] != "unknown"
-                {
-                    return true;
-                }
-                other["executionMode"] != mode
-                    && other["state"] != "unknown"
-                    && other["liveIsolationLost"] != true
-                    && other["git"]["isolation"] == "worktree"
-                    && run["git"]["isolation"] == "worktree"
-            });
-            Ok(admitted)
+            Ok(read.is_live_worker_slot(id, session, epoch, run)?)
         })
         .unwrap_or(false)
     }

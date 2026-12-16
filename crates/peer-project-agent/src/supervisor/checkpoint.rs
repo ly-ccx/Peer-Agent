@@ -148,16 +148,26 @@ fn project(row: Value) -> Value {
             origin[k] = v.clone()
         }
     }
+    if row["successor"].is_string() {
+        origin["supersededBy"] = row["successor"].clone();
+    }
     let binding = if selected {
         run["deliveryBinding"].clone()
     } else {
         json!({"requestedIsolation":resume["requestedIsolation"],"isolationDiagnostic":row["diagnostic"]})
     };
-    let runner = if selected {
+    let mut runner = if selected {
         progress["runner"].clone()
     } else {
         json!({"status":phase,"blockedReason":row["diagnostic"]["reasonCode"]})
     };
+    if matches!(run["state"].as_str(), Some("settled" | "unknown")) {
+        runner["status"] = json!(status);
+        runner["endedAt"] = run["endedAt"].clone();
+        if run["state"] == "unknown" {
+            origin["runtimeOutcome"] = json!("unknown");
+        }
+    }
     let approval = resume["approvalRequired"] == true || resume["planApprovalId"].is_string();
     json!({"planId":row["planId"],"conversationId":row["sessionId"],"title":row["title"],"goal":resume["instruction"],
         "createdAt":resume["createdAt"],"updatedAt":progress.get("updatedAt").unwrap_or(&resume["createdAt"]),

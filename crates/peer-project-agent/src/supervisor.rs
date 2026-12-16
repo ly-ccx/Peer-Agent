@@ -3185,7 +3185,10 @@ impl SessionSupervisor {
         self.finish_parent_dispatch(&mut plan)?;
 
         // A predecessor only leaves the current list after its successor is durable.
-        if let Some(ref old_sid) = req.supersedes
+        // Bound predecessors are immutable. Only the activated kernel
+        // successor relation may retire them in a session projection.
+        if matter.is_none()
+            && let Some(ref old_sid) = req.supersedes
             && let Some(mut old_plan) = self.find_plan_by_session(&req.workspace_id, old_sid)
             && fresh_followup_attachments.is_none()
             && (retry.is_some()

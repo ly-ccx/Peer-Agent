@@ -110,7 +110,9 @@ impl MatterKernelV10 {
                     AND EXISTS(SELECT 1 FROM authorized_run_slots WHERE run_id=?) RETURNING logical_conversation_id",
                     params![f.now,f.workspace,r.matter,r.run],|row|row.get(0))?
             } else {
-                db.query_row("UPDATE matters SET active_run_id=NULL,revision=revision+1,changed_at=?,
+                db.query_row("UPDATE matters SET active_run_id=CASE WHEN EXISTS(
+                      SELECT 1 FROM matter_successors s WHERE s.scope=matters.scope AND s.previous=matters.active_run_id AND s.phase='stopping_old'
+                      AND s.previous=matters.brief_json->>'$.pendingHandoff.request.previous') THEN active_run_id END,revision=revision+1,changed_at=?,
                     status=CASE WHEN status='cancelled' THEN status ELSE 'pending' END,waiting_json=NULL
                     WHERE scope=? AND matter_id=? AND active_run_id=? RETURNING logical_conversation_id",
                     params![f.now,f.workspace,r.matter,r.run],|row|row.get(0))?

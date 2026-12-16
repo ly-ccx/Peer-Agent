@@ -296,6 +296,20 @@ impl MatterWrite<'_> {
 }
 
 impl MatterRead<'_> {
+    pub fn is_live_worker_slot(
+        &self,
+        matter: &str,
+        session: &str,
+        epoch: u64,
+        run: &str,
+    ) -> Stored<bool> {
+        Ok(self.db.prepare("SELECT 1 FROM authorized_run_slots r JOIN worker_plan_heads h USING(run_id)
+             JOIN matter_documents m USING(scope,matter_id)
+             WHERE r.scope=? AND r.matter_id=? AND r.session_id=? AND r.epoch=? AND r.run_id=?
+               AND r.state IN ('reserved','running','waiting') AND m.status IN ('in_progress','waiting')
+               AND coalesce(m.document->>'$.pendingHandoff.phase','')!='stopping_old'")?
+             .exists(params![self.scope,matter,session,epoch,run])?)
+    }
     /// A supervised cancellation may have consumed exactly one revision before
     /// the outer command resumes. Never accept an intervening user mutation.
     pub fn reservation_cancelled_at(&self, id: &str, run: &str, revision: u64) -> Stored<bool> {
