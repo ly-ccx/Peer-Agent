@@ -117,6 +117,10 @@ impl MatterKernelV10 {
           EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND state='unknown')  OR EXISTS(SELECT 1
           FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?1
           AND state IN ('effect_unknown','preparing','running')) OR EXISTS(
+          SELECT 1 FROM foreground_answers q JOIN logical_conversations l USING(logical_conversation_id)
+          LEFT JOIN input_admissions i USING(logical_conversation_id,input_id)
+          LEFT JOIN timeline_outbox o ON o.deterministic_message_id=i.input_ref AND o.target_logical_conversation_id=l.logical_conversation_id
+          WHERE l.workspace_id=?1 AND (o.payload_json->>'questionId' IS NOT q.question_id OR o.payload_json->>'input' IS NOT q.input_id)) OR EXISTS(
           SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
           LEFT JOIN input_admissions i USING(logical_conversation_id,input_id) WHERE l.workspace_id=?1
           AND (i.original_attempt_id IS NULL OR a.input_ref!=i.input_ref))  OR EXISTS(SELECT 1 FROM matter_runs r LEFT JOIN run_resources

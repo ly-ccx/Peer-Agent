@@ -281,3 +281,14 @@ CREATE VIEW current_gate_run AS
  JOIN matters m ON m.scope=r.scope AND m.matter_id=r.matter_id
  WHERE g.status='answered' AND m.status IN ('pending','waiting','in_progress')
  AND r.state IN ('running','waiting');
+
+-- A reply closes a foreground question at admission, before a host consumes it.
+CREATE TABLE foreground_answers(
+ logical_conversation_id TEXT NOT NULL,
+ question_id TEXT NOT NULL CHECK(length(question_id)>0),
+ input_id TEXT NOT NULL,
+ PRIMARY KEY(logical_conversation_id,question_id),
+ UNIQUE(logical_conversation_id,input_id),
+ FOREIGN KEY(logical_conversation_id,input_id) REFERENCES input_admissions) STRICT;
+CREATE TRIGGER immutable_foreground_answer BEFORE UPDATE ON foreground_answers
+ BEGIN SELECT RAISE(ABORT,'immutable_foreground_answer'); END;

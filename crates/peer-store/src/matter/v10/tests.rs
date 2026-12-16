@@ -2308,3 +2308,59 @@ fn gate_continuation_is_fenced_to_creator_and_never_acks_worker_mail() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn dormant_foreground_admission_is_atomic_and_cannot_claim_a_lease() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let submit = |k: &mut MatterKernelV10, input: &str, generation: i64| {
+        k.admit_foreground(ForegroundSubmission {
+            workspace: "w",
+            bot: "bot",
+            logical: &l,
+            generation,
+            input,
+            text: "answer",
+            question: Some("q"),
+            admission: None,
+            now: 101,
+        })
+    };
+    let before = k.workspace_writer_state("w")?.unwrap();
+    let root = submit(&mut k, "i", 0)?;
+    assert_eq!(submit(&mut k, "i", 0)?, root);
+    assert!(matches!(submit(&mut k, "dup", 0), Err(Error::Conflict)));
+    assert!(matches!(submit(&mut k, "stale", 1), Err(Error::Fenced)));
+    let after = k.workspace_writer_state("w")?.unwrap();
+    assert_eq!(
+        (before.owner, before.generation, before.lease_until),
+        (after.owner, after.generation, after.lease_until)
+    );
+    assert_eq!(
+        k.foreground_answer("w", "bot", &l, "q")?.as_deref(),
+        Some("i")
+    );
+    assert!(k.foreground_answer("w", "other", &l, "q")?.is_none());
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM turn_attempts WHERE state='queued'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM timeline_outbox WHERE state='pending'"
+        ),
+        1
+    );
+    assert_eq!(count(&k.db, "SELECT count(*) FROM message_index"), 0);
+    assert_eq!(count(&k.db, "SELECT count(*) FROM worker_mailbox"), 0);
+    assert_eq!(count(&k.db, "SELECT revision FROM matters"), 1);
+    k.db.execute("UPDATE workspace_writer SET mode='paused'", [])?;
+    assert!(matches!(submit(&mut k, "i", 0), Err(Error::Fenced)));
+    k.db.execute("UPDATE workspace_writer SET mode='active'", [])?;
+    k.erase_workspace(F, true)?;
+    assert_eq!(count(&k.db, "SELECT count(*) FROM foreground_answers"), 0);
+    Ok(())
+}

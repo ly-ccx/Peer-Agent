@@ -29,14 +29,26 @@ pub(super) fn enqueue(
     purpose: &str,
     payload: &Value,
 ) -> Result<String> {
+    enqueue_pending(db, (f.workspace, f.now), l, kind, entity, purpose, payload)
+}
+
+pub(super) fn enqueue_pending(
+    db: &Connection,
+    (workspace, now): (&str, i64),
+    l: &str,
+    kind: &str,
+    entity: &str,
+    purpose: &str,
+    payload: &Value,
+) -> Result<String> {
     let (bot, seq): (String, i64) = db.query_row(
         "UPDATE logical_conversations SET next_seq=next_seq+1,revision=revision+1 WHERE
       logical_conversation_id=? AND workspace_id=? AND next_seq<9007199254740991 RETURNING
       bot_id,next_seq-1",
-        params![l, f.workspace],
+        params![l, workspace],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let message = deterministic_message_id(f.workspace, &bot, l, kind, entity, purpose);
+    let message = deterministic_message_id(workspace, &bot, l, kind, entity, purpose);
     let body = payload.to_string();
     db.execute(
         "INSERT INTO
@@ -51,7 +63,7 @@ pub(super) fn enqueue(
             seq,
             body,
             hash(body.as_bytes()),
-            f.now
+            now
         ],
     )?;
     Ok(message)

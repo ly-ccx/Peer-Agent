@@ -2,6 +2,7 @@ DELETE FROM foreground_boundaries WHERE logical_conversation_id IN (SELECT logic
 DELETE FROM message_index WHERE segment_id IN (SELECT segment_id FROM conversation_segments JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?);
 DELETE FROM timeline_outbox WHERE target_logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM effect_proofs WHERE attempt_id IN (SELECT attempt_id FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?);
+DELETE FROM foreground_answers WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM input_admissions WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM turn_attempts WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM conversation_segments WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
