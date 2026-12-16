@@ -1,11 +1,7 @@
 use super::{spec_files, *};
 use crate::{NativeProjectHost, SpawnSessionRequest};
-use peer_protocol::{
-    ConversationDispatchPhase, ConversationExecutionPhase,
-    runtime_harness::{ContextHandoffPack, RuntimeKind, WorkerRuntimeSpec},
-};
+use peer_protocol::runtime_harness::{ContextHandoffPack, RuntimeKind, WorkerRuntimeSpec};
 use peer_runtime::context_handoff::build_context_handoff;
-use peer_store::ConversationStore;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,7 +112,13 @@ impl MatterService {
         supervisor
             .guard_handoff_plan(&source_plan)
             .map_err(|error| MatterError::Rejected(error.code))?;
-        self.guard_handoff_thread(id)?;
+        if let Some(unknown) = tx.blocking_task_command(id)? {
+            return Err(MatterError::Rejected(if unknown {
+                "HANDOFF_BLOCKED_UNKNOWN_OUTCOME"
+            } else {
+                "HANDOFF_BLOCKED_ACTIVE_RUN"
+            }));
+        }
         let criteria = execution::criteria_from_brief(doc)?;
         let source_identity = crate::session_projection::frozen_runtime_identity(&source_plan)
             .ok_or(MatterError::Rejected("HANDOFF_SOURCE_UNAVAILABLE"))?;
@@ -303,9 +305,9 @@ impl MatterService {
             .map_err(|error| MatterError::Rejected(error.code))?
             .filter(crate::BotProfile::is_active)
             .ok_or(MatterStoreError::NotFound)?;
-        let parent = profile
-            .agent_conversation_id
-            .ok_or(MatterStoreError::NotFound)?;
+        let parent = host
+            .logical_main(&profile)
+            .map_err(|e| MatterError::Rejected(e.code))?;
         let supervisor = host.supervisor();
         let mut prepared = None;
         let reserve = {
@@ -475,26 +477,5 @@ impl MatterService {
             .ok_or(MatterStoreError::NotFound)?;
         let run = execution::run_fact(&plan, &summary, mode, brief_revision);
         self.finish_dispatch(scope, &operation, id, intent, &activity, (&plan, &run))
-    }
-
-    fn guard_handoff_thread(&self, id: &str) -> Result<()> {
-        if let Some(execution) = ConversationStore::new(&self.home)
-            .read_conversation_execution(id)
-            .map_err(|_| MatterStoreError::Unavailable)?
-            && !execution.permits_new_run()
-        {
-            let unknown = execution.phase == ConversationExecutionPhase::RecoveryRequired
-                || execution.unknown_usage
-                || execution
-                    .pending_tools
-                    .iter()
-                    .any(|tool| tool.phase == ConversationDispatchPhase::OutcomeUnknown);
-            return Err(MatterError::Rejected(if unknown {
-                "HANDOFF_BLOCKED_UNKNOWN_OUTCOME"
-            } else {
-                "HANDOFF_BLOCKED_ACTIVE_RUN"
-            }));
-        }
-        Ok(())
     }
 }

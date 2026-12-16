@@ -25,6 +25,7 @@ SELECT r.*,r.rowid AS rowid,r.epoch AS follow_up_epoch,
    '$.isolation',r.isolation,'$.deliveryContract',r.delivery_contract,
    '$.state',CASE r.state WHEN 'reserved' THEN 'queued' WHEN 'effect_unknown' THEN 'unknown'
        ELSE r.state END,
+   '$.supersedesSessionId',coalesce(c.resume_json->>'supersedes',x.resource_json->>'supersedesSessionId'),
    '$.workerEvents',json(coalesce(c.progress_json->'workerEvents','[]')),
    '$.liveIsolationLost',json(CASE WHEN x.worktree_cleanup_state='cleaned' THEN 'true' ELSE 'false' END),
    '$.engine',coalesce(c.resume_json->>'$.workerRuntimeSelection.manifestId',x.resource_json->>'engine'),

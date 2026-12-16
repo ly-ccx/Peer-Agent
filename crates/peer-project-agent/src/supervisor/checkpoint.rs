@@ -201,6 +201,9 @@ pub(crate) fn project(row: Value) -> Value {
             .and_then(|o| o.remove("verifierReceipt"))
             && receipt["verifierRunId"].is_string()
         {
+            if let Some(verifier) = receipt["verifierConversationId"].as_str() {
+                plan["delegationOrigin"]["verifierConversationId"] = json!(verifier);
+            }
             let runs = &mut plan["runner"]["verifierRuns"];
             if !runs.is_array() {
                 *runs = json!([]);

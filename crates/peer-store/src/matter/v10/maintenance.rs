@@ -26,6 +26,7 @@ impl MaintenanceWriter {
                 Read {
                     table_name: "external_protocol_approvals"
                         | "secondary_read_approvals"
+                        | "worker_question_gates"
                         | "foreground_approvals"
                         | "foreground_execution_state"
                         | "foreground_artifacts"
@@ -174,6 +175,7 @@ impl MatterKernelV10 {
             AND NOT EXISTS(SELECT 1 FROM worker_plan_heads h JOIN matter_runs n USING(run_id)
               WHERE h.plan_id=c.plan_id AND n.scope=r.scope AND n.matter_id=r.matter_id AND n.session_id=r.session_id
               AND (n.run_id=r.run_id OR (n.epoch>r.epoch AND r.state='settled')))) OR
+          EXISTS(SELECT 1 FROM worker_question_gates q JOIN decision_gates g USING(gate_id) WHERE q.scope=?1 AND (g.status='open' OR (g.status='answered' AND NOT EXISTS(SELECT 1 FROM worker_mailbox a WHERE a.run_id=q.run_id AND a.epoch=q.epoch AND a.reply_to_seq=q.question_seq AND a.kind='answer')))) OR
           EXISTS(SELECT 1 FROM gate_continuation c JOIN matters m USING(matter_id)
              WHERE m.scope=?1 AND c.state IN ('leased','unknown','pending')) OR
           EXISTS(SELECT 1 FROM dispatch_preparations WHERE scope=?1 AND state IN ('unknown','blocked')) OR

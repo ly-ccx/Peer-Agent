@@ -46,6 +46,9 @@ fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.trim() == s && safe_single_line(s)
 }
 fn questions(p: &Value) -> MatterStoreResult<Value> {
+    validate_questions(p, 4)
+}
+pub(crate) fn validate_questions(p: &Value, max_options: usize) -> MatterStoreResult<Value> {
     let mut list: Vec<Question> =
         serde_json::from_value(p["questions"].clone()).map_err(|_| MatterStoreError::Invalid)?;
     let mut keys = HashSet::new();
@@ -61,7 +64,7 @@ fn questions(p: &Value) -> MatterStoreResult<Value> {
             || !keys.insert(q.question_id.clone())
             || !safe_single_line(&q.prompt)
             || !(1..=140).contains(&q.prompt.trim().chars().count())
-            || !(2..=4).contains(&q.options.len())
+            || !(2..=max_options).contains(&q.options.len())
             || q.options.iter().filter(|o| o.recommended).count() != 1
         {
             return Err(MatterStoreError::Invalid);

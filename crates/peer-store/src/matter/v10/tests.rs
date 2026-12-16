@@ -3960,3 +3960,77 @@ fn private_result_pending_blocks_erase_and_committed_file_is_removed() -> Result
     assert_eq!(count(&k.db, "SELECT count(*) FROM foreground_artifacts"), 0);
     Ok(())
 }
+
+#[test]
+fn worker_question_gate_is_single_use_and_bound_to_the_waiting_attempt() -> Result<()> {
+    for stopped in [false, true] {
+        let (_dir, mut k, _) = fixture()?;
+        k.post_question(op("question"), R, 1, &json!("choose"))?;
+        let r = Run { version: 2, ..R };
+        k.claim_due_mail(op("lease"), r, 200)?;
+        let q = json!([{"questionId":"choice","prompt":"Which?","options":[{"id":"a","label":"alpha"}],"allowFreeText":false}]);
+        for wrong in [Run { epoch: 1, ..r }, Run { run: "other", ..r }] {
+            assert!(
+                k.escalate_question(op("wrong"), wrong, LEASE, "bot", &q)
+                    .is_err()
+            );
+            assert!(
+                k.post_answer(op("wrong"), wrong, LEASE, &json!("x"))
+                    .is_err()
+            );
+        }
+        let gate = k.escalate_question(op("emit"), r, LEASE, "bot", &q)?;
+        assert_eq!(k.escalate_question(op("emit"), r, LEASE, "bot", &q)?, gate);
+        assert!(k.post_answer(op("late"), r, LEASE, &json!("x")).is_err());
+        assert!(k.escalate_question(op("dup"), r, LEASE, "bot", &q).is_err());
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM worker_mailbox WHERE kind='answer'"
+            ),
+            0
+        );
+        assert!(
+            k.answer_decision_gate(
+                op("bad"),
+                &gate,
+                1,
+                &json!([{"questionId":"choice","optionId":"fake"}])
+            )
+            .is_err()
+        );
+        k.answer_decision_gate(
+            op("owner"),
+            &gate,
+            1,
+            &json!([{"questionId":"choice","optionId":"a"}]),
+        )?;
+        let c = k.claim_gate(op("continue"), "bot", &gate, 200)?.unwrap();
+        if stopped {
+            k.db.execute(
+                "UPDATE matter_runs SET state='stopping',version=version+1",
+                [],
+            )?;
+        }
+        k.finish_gate_turn(op("close"), &c, Some("untrusted"))?;
+        assert!(
+            k.finish_gate_turn(op("again"), &c, Some("untrusted"))
+                .is_err()
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM worker_mailbox WHERE kind='answer'"
+            ),
+            i64::from(!stopped)
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM worker_mailbox WHERE kind='answer' AND reply_to_seq=1 AND payload_json->>'answer'='alpha'"
+            ),
+            i64::from(!stopped)
+        );
+    }
+    Ok(())
+}

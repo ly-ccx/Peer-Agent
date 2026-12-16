@@ -13,6 +13,10 @@ use peer_protocol::{
 };
 use peer_store::matter::v10 as db;
 
+enum TaskOutput {
+    Text(String),
+    Decision(Value),
+}
 struct LiveSource {
     rt: Arc<ProjectHostRuntime>,
     bot: String,
@@ -156,7 +160,9 @@ impl Claimed {
                 revoked: false,
                 access,
             },
-            policy_allowed: answer.is_none() || !matches!(access, auth::Access::Read),
+            policy_allowed: !matches!(access, auth::Access::Read)
+                || (answer.is_none()
+                    && !matches!(&self.subject,Subject::Gate(g) if g.worker_question)),
             now_ms: now,
             target: r,
             session_id: &self.run.session_id,
@@ -177,7 +183,7 @@ impl Claimed {
         k: &mut db::MatterKernelV10,
         turn: &TaskTurn,
         now: i64,
-        outcome: Result<String, Option<FailureFacts>>,
+        outcome: Result<TaskOutput, Option<FailureFacts>>,
     ) -> TurnResult<()> {
         let rt = &self.source.rt;
         let scope = &self.run.scope;
@@ -205,9 +211,15 @@ impl Claimed {
             .request(now, None)
             .and_then(|req| auth::authorize(k, req, audit));
         if let Subject::Gate(g) = &self.subject {
-            let result = outcome.ok().filter(|_| {
-                authorized.is_ok() && turn.context().revalidate(k, t, &self.source, now).is_ok()
-            });
+            let result = outcome
+                .ok()
+                .and_then(|o| match o {
+                    TaskOutput::Text(t) => Some(t),
+                    _ => None,
+                })
+                .filter(|_| {
+                    authorized.is_ok() && turn.context().revalidate(k, t, &self.source, now).is_ok()
+                });
             k.finish_gate_turn(op, g, result.as_deref())?;
             rt.emit_changed(vec![scope.clone()]);
             return Ok(());
@@ -215,14 +227,17 @@ impl Claimed {
         authorized?;
         if self.question() {
             match outcome {
-                Ok(text) => {
-                    turn.answer(
-                        k,
-                        self.request(now, Some(&key))?,
-                        &self.source,
-                        &json!({"answer":text}),
-                        audit,
-                    )?;
+                Ok(command) => {
+                    let mut req = self.request(now, Some(&key))?;
+                    let body = match command {
+                        TaskOutput::Text(text) => json!({"answer":text}),
+                        TaskOutput::Decision(args) => {
+                            req.action = auth::Action::EmitDecisionGate;
+                            req.grant.capability = req.action.capability();
+                            args
+                        }
+                    };
+                    turn.answer(k, req, &self.source, &body, audit)?;
                 }
                 Err(f) => {
                     k.fail_question_turn(op, t.run, self.lease()?, f.is_none())?;
@@ -231,7 +246,8 @@ impl Claimed {
         } else {
             let parsed;
             let reply = match &outcome {
-                Ok(text) => {
+                Ok(TaskOutput::Decision(_)) => return Err(Error::PermissionDenied),
+                Ok(TaskOutput::Text(text)) => {
                     parsed = peer_project_agent::parse_quiet_reply(text);
                     let visible = parsed.leading_text.trim();
                     if visible.is_empty() {
@@ -368,13 +384,16 @@ pub(super) fn claim(
             attempt,
         }),
     };
+    let question = task.question();
     rt.spawner
         .spawn(move |guard| {
             tokio::task::spawn_local(async move {
                 let _guard = guard;
                 let result = if binding.kind == RuntimeKind::Peer {
                     runtime
-                        .generate_task_reply(&workspace, &binding, rules, &history, &cancel)
+                        .generate_task_reply(
+                            &workspace, &binding, rules, &history, &cancel, question,
+                        )
                         .await
                         .map_err(Some)
                 } else {
@@ -420,7 +439,7 @@ pub(super) fn claim(
                         Duration::from_secs(85)
                     };
                     match tokio::time::timeout(limit, request.execute(&local)).await {
-                        Ok(Ok(text)) => Ok(text),
+                        Ok(Ok(text)) => Ok(TaskOutput::Text(text)),
                         Ok(Err(TaskFailure::Unavailable)) => {
                             Err(Some(fault(Cause::AdmissionDenied, ())))
                         }
@@ -454,7 +473,8 @@ impl ProjectHostRuntime {
         rules: &str,
         history: &Value,
         cancel: &CancellationToken,
-    ) -> Result<String, FailureFacts> {
+        question: bool,
+    ) -> Result<TaskOutput, FailureFacts> {
         let mut prepared = None;
         let expected = binding.model.as_deref().unwrap_or("policy");
         vnext::host::prepare(cancel.clone(), MODEL_PREPARATION_TIMEOUT, expected, async {
@@ -475,7 +495,14 @@ impl ProjectHostRuntime {
         })
         .await?;
         let model = prepared.ok_or_else(|| fault(Cause::ModelLoadFailed, ()))?;
-        let tools = json!([]);
+        let projection = question
+            .then(auth::question::projection)
+            .transpose()
+            .map_err(|_| fault(Cause::AdmissionDenied, ()))?;
+        let tools = projection
+            .as_ref()
+            .map(|p| p.definitions())
+            .unwrap_or_else(|| json!([]));
         let answer = tokio::time::timeout(
             Duration::from_secs(60),
             model.turn(rules, history, &tools, cancel),
@@ -484,9 +511,33 @@ impl ProjectHostRuntime {
         .map_err(|_| fault(Cause::PreparationTimeout, ()))?
         .map_err(|_| fault(Cause::ModelLoadFailed, ()))?;
         let text = answer.content.trim();
+        if let [call] = answer.calls.as_slice()
+            && let Some(projected) = projection
+        {
+            let args = &call.arguments;
+            let invalid = || fault(Cause::HelperInvalidReply, ());
+            if args.as_object().is_none_or(|a| a.len() != 1) || args.to_string().len() > 16384 {
+                return Err(invalid());
+            }
+            return match projected.capability(&call.name) {
+                Some("answer_worker") => Ok(TaskOutput::Text(
+                    args["answer"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(invalid)?
+                        .to_owned(),
+                )),
+                Some("emit_decision_gate")
+                    if args["questions"].as_array().is_some_and(|q| q.len() == 1) =>
+                {
+                    Ok(TaskOutput::Decision(args.clone()))
+                }
+                _ => Err(invalid()),
+            };
+        }
         if !answer.calls.is_empty() || text.is_empty() || text.len() > 16384 {
             return Err(fault(Cause::HelperInvalidReply, ()));
         }
-        Ok(text.to_owned())
+        Ok(TaskOutput::Text(text.to_owned()))
     }
 }

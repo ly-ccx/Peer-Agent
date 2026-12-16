@@ -19,6 +19,7 @@ DELETE FROM background_admissions WHERE logical_conversation_id IN (SELECT logic
 DELETE FROM execution_turns WHERE attempt_id IN (SELECT attempt_id FROM turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE workspace_id=?);
 DELETE FROM turn_attempts WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
 DELETE FROM conversation_segments WHERE logical_conversation_id IN (SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=?);
+DELETE FROM worker_question_gates WHERE scope=?;
 DELETE FROM gate_continuation WHERE matter_id IN (SELECT matter_id FROM matters WHERE scope=?);
 DELETE FROM worker_mailbox WHERE run_id IN (SELECT run_id FROM matter_runs WHERE scope=?);
 DELETE FROM finalization_failures WHERE result_id IN (SELECT result_id FROM matter_results WHERE workspace_id=?);

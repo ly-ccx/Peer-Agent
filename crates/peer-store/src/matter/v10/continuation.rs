@@ -123,7 +123,9 @@ impl MatterKernelV10 {
         let f = op.fence;
         let (matter,session):(String,String)=self.db.query_row("SELECT r.matter_id,r.session_id FROM authorized_run_slots r JOIN matters m USING(scope,matter_id) WHERE r.scope=? AND m.owner_bot_id=? AND r.run_id=? AND r.epoch=?",params![f.workspace,bot,run,epoch],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::Conflict)?;
         self.write_tx(op,"worker_answer_received",Some(&matter),(bot,key),|db|{
-            let (text,version,external):(String,i64,bool)=db.query_row("SELECT a.payload_json->>'answer',c.version,c.resume_json->>'matterWaitEventId' IS NOT NULL
+            let (text,version,external):(String,i64,bool)=db.query_row("SELECT CASE WHEN EXISTS(SELECT 1 FROM worker_question_gates x JOIN gate_continuation g USING(gate_id)
+              WHERE x.run_id=a.run_id AND x.epoch=a.epoch AND x.question_seq=a.reply_to_seq AND x.gate_id=a.payload_json->>'gateId' AND g.state='committed')
+              THEN 'Recorded user decision: ' || (a.payload_json->>'answer') ELSE a.payload_json->>'answer' END,c.version,c.resume_json->>'matterWaitEventId' IS NOT NULL
               FROM worker_mailbox a JOIN worker_mailbox q ON q.run_id=a.run_id AND q.epoch=a.epoch AND q.seq=a.reply_to_seq
               JOIN authorized_run_slots r ON r.run_id=a.run_id AND r.epoch=a.epoch AND r.matter_id=a.matter_id
               JOIN matters m ON m.matter_id=r.matter_id JOIN worker_plan_heads h ON h.run_id=r.run_id

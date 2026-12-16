@@ -189,6 +189,9 @@ impl SessionSupervisor {
             selection.binding.model = Some(model.to_owned());
             frozen.model = Some(model.to_owned());
         }
+        if let (Some(spec), Some(control)) = (&spec, &mut control) {
+            control.bind_worker_spec(spec.revision, &spec.artifact.sha256);
+        }
         let mut providers = vec![provider];
         crate::runner::external_launch::ControlProjection::include(
             control.as_ref(),
@@ -394,12 +397,8 @@ impl SessionSupervisor {
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
         };
-        if let (Some(spec), Some(control)) = (&spec, &mut control) {
-            control.bind_worker_spec(
-                spec.revision,
-                &spec.artifact.sha256,
-                lease_token.map(|token| (epoch, token)),
-            );
+        if let (Some(_), Some(control), Some(token)) = (&spec, &control, lease_token) {
+            control.bind_worker_lease(epoch, token)?;
         }
         let publish = |event: WorkerEvent<'_>| {
             if owns() && !local_cancel.is_cancelled() {
@@ -727,8 +726,10 @@ impl SessionSupervisor {
             return Err(ProjectError::code("session_state_changed"));
         }
         mark_unknown(&mut latest);
-        self.write_plan(&latest)?;
-        if latest["delegationOrigin"]["matterId"].is_null() {
+        if latest["delegationOrigin"]["matterId"].is_string() {
+            self.persist_matter_terminal(&mut latest, None)?;
+        } else {
+            self.write_plan(&latest)?;
             self.emit_event(
                 workspace,
                 "worker_runtime_outcome_unknown",

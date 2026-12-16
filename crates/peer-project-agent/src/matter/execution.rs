@@ -433,6 +433,46 @@ impl MatterService {
         request: Dispatch,
         registered_spec: Option<String>,
     ) -> Result<MatterCommit> {
+        let initial = |doc: &Value| {
+            doc["status"] == "pending"
+                && doc["cancelSettling"] != true
+                && doc["deliveryHistory"].as_array().is_none_or(Vec::is_empty)
+        };
+        let first = state.logical.clone().filter(|t| t.task.is_some());
+        let fingerprint = if let Some(t) = &first {
+            let fp = json!([
+                "matter_start_run",
+                id,
+                versions.revision,
+                versions.brief_revision,
+                request
+            ]);
+            let existing = self.read(op.scope, |r| {
+                let r = r.ok_or(MatterStoreError::NotFound)?;
+                if let Some(commit) = r.replay(op.id, &json!([op.actor.name(), fp]))? {
+                    return Ok(Some(commit));
+                }
+                let doc = checked(r, id, versions)?;
+                if !initial(&doc)
+                    || t.task.as_ref().is_none_or(|(target, brief)| {
+                        target != id || Some(*brief) != versions.brief_revision
+                    })
+                {
+                    return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"));
+                }
+                r.require_first_dispatch(id)?;
+                Ok(None)
+            })?;
+            if let Some(commit) = existing {
+                if commit.receipt["run"].is_null() {
+                    return Err(MatterError::Rejected("DISPATCH_OUTCOME_UNKNOWN"));
+                }
+                return Ok(commit);
+            }
+            fp
+        } else {
+            json!(["dispatch", id, versions.revision, request])
+        };
         spec_files::validate_artifact_text(&request.instruction, "instruction")?;
         let coordination_parent = supervisor
             .matter_parent(op.scope, id, &state.conversation_id)
@@ -544,19 +584,24 @@ impl MatterService {
         } else {
             request.instruction.clone()
         };
+        let publish = || {
+            spec_files::publish_spec(&self.home, op.scope, &current, &instruction)
+                .map(|spec| spec.relative_path)
+        };
         let spec_path = match registered_spec {
-            Some(path) => path,
-            None => {
-                spec_files::publish_spec(&self.home, op.scope, &current, &instruction)?
-                    .relative_path
-            }
+            None if first.is_none() => Some(publish()?),
+            other => other,
         };
         let mut criteria = Vec::new();
         let mut retry_blocked = false;
         let mut review_repo = None;
         let mut admitted = None;
-        let reserve = self.mutate(op, &json!(["dispatch",id,versions.revision,request]), |tx| {
+        let reserve = self.mutate(op, &fingerprint, |tx| {
             let mut doc = checked(tx, id, versions)?;
+            if let Some(t)=&first{
+                if !initial(&doc){return Err(MatterError::Rejected("MATTER_TARGET_FROZEN"))}
+                tx.require_start_command(id,&t.input_ref,t.token())?;
+            }
             crate::orchestration::workbench::guard_matter(tx,id)?;
             require_active(&doc)?;
             if doc["needsYou"] == true || tx.has_dispatch_intent(id)? {
@@ -619,6 +664,20 @@ impl MatterService {
             return Ok(reserve);
         }
         let (intent, doc) = admitted.ok_or(MatterStoreError::NotFound)?;
+        // A rejected or replayed bound command must never publish a specification.
+        let spec_path = match spec_path {
+            Some(path) => path,
+            None => match publish() {
+                Ok(path) => path,
+                Err(error) => {
+                    self.store.write(op.scope, |tx| -> Result<()> {
+                        tx.set_intent_state(intent, "dispatched", "unknown")?;
+                        Ok(())
+                    })?;
+                    return Err(error);
+                }
+            },
+        };
         let brief_revision = doc["briefRevision"].as_u64().ok_or_else(invalid)?;
         let activity_id = reserve.receipt["activityId"].as_str().ok_or_else(invalid)?;
         let binding = RunBinding {

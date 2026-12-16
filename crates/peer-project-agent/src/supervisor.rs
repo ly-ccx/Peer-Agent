@@ -3268,15 +3268,15 @@ impl SessionSupervisor {
             json!({"planId": plan_id, "title": req.title, "phase": plan["delegationOrigin"]["phase"]}),
         );
         }
-        if let Some(handoff) = runtime_handoff {
-            if plan["delegationOrigin"]["matterId"].is_null() {
-                self.emit_event(&req.workspace_id, "runtime_handoff", &session_id, json!({
+        if let Some(handoff) = runtime_handoff
+            && plan["delegationOrigin"]["matterId"].is_null()
+        {
+            self.emit_event(&req.workspace_id, "runtime_handoff", &session_id, json!({
                 "sourceSessionId":handoff.source_session, "sourceAttemptId":handoff.pack.source_attempt_id,
                 "sourceRuntimeInstanceId":handoff.pack.source_runtime_instance_id,
                 "targetRuntimeInstanceId":plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["instanceId"],
                 "runId":plan_id, "attemptId":plan["delegationOrigin"]["initialAttemptId"],
             }));
-            }
         }
         Ok(self.summarize(&plan))
     }

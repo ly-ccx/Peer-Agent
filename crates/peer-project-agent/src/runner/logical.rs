@@ -121,7 +121,7 @@ impl LogicalTurn {
         LOGICAL.sync_scope(self, run)
     }
 
-    fn token(&self) -> db::ForegroundExecution<'_> {
+    pub(crate) fn token(&self) -> db::ForegroundExecution<'_> {
         db::ForegroundExecution {
             fence: db::Fence {
                 workspace: &self.workspace,

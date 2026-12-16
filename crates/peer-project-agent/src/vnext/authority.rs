@@ -1,3 +1,4 @@
+pub mod question;
 use super::{Result, VNextError as Error, db};
 #[derive(Clone, Copy)]
 pub enum CallerKind<'a> {
@@ -213,11 +214,33 @@ pub fn answer_worker(
         if f.workspace != request.principal_workspace_id
             || f.now != request.now_ms
             || f.owner != claim.lease.owner
-            || !matches!(request.action, Action::AnswerWorker { .. })
+            || !matches!(
+                request.action,
+                Action::AnswerWorker { .. } | Action::EmitDecisionGate
+            )
         {
             return Err(Error::PermissionDenied);
         }
         check(k, request)?;
+        if request.action == Action::EmitDecisionGate {
+            let questions = crate::matter::decision_gate::validate_questions(
+                &serde_json::json!({"questions":body["questions"],"contextMd":""}),
+                5,
+            )
+            .map_err(|_| Error::PermissionDenied)?;
+            return k
+                .escalate_question(
+                    db::Operation {
+                        key: claim.operation_key,
+                        fence: f,
+                    },
+                    request.target,
+                    claim.lease,
+                    request.principal_bot_id,
+                    &questions,
+                )
+                .map_err(Into::into);
+        }
         k.post_answer(
             db::Operation {
                 key: claim.operation_key,

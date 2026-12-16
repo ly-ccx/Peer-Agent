@@ -503,3 +503,17 @@ CREATE TRIGGER external_only_park BEFORE INSERT ON foreground_approvals
 CREATE TRIGGER external_only_read BEFORE INSERT ON secondary_read_approvals
  WHEN EXISTS(SELECT 1 FROM external_protocol_approvals WHERE attempt_id=NEW.attempt_id OR approval_id=NEW.approval_id)
  BEGIN SELECT RAISE(ABORT,'external approval cannot use secondary read'); END;
+
+CREATE TABLE worker_question_gates(
+ gate_id TEXT PRIMARY KEY REFERENCES decision_gates,
+ scope TEXT NOT NULL, bot_id TEXT NOT NULL, logical_conversation_id TEXT NOT NULL,
+ matter_id TEXT NOT NULL, brief_revision INTEGER NOT NULL, run_id TEXT NOT NULL,
+ session_id TEXT NOT NULL, epoch INTEGER NOT NULL, attempt_no INTEGER NOT NULL,
+ question_seq INTEGER NOT NULL, writer_generation INTEGER NOT NULL CHECK(writer_generation>0),
+ UNIQUE(run_id,epoch,question_seq),
+ FOREIGN KEY(scope,bot_id,logical_conversation_id) REFERENCES logical_conversations(workspace_id,bot_id,logical_conversation_id),
+ FOREIGN KEY(scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no)
+ REFERENCES matter_runs(scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no),
+ FOREIGN KEY(run_id,epoch,question_seq) REFERENCES worker_mailbox(run_id,epoch,seq)) STRICT;
+CREATE TRIGGER freeze_question_gate BEFORE UPDATE ON worker_question_gates
+ BEGIN SELECT RAISE(ABORT,'immutable question gate'); END;

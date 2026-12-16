@@ -351,7 +351,7 @@ impl ExternalTurn<'_> {
             matter_id: self.matter.map(str::to_owned),
             run_id,
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global,
             steward: self.steward.clone(),
             matter_host,
@@ -516,14 +516,17 @@ pub(crate) struct ControlProjection {
 }
 
 impl ControlProjection {
-    pub(crate) fn bind_worker_spec(
-        &mut self,
-        revision: u64,
-        sha: &str,
-        authority: Option<(u64, i64)>,
-    ) {
+    pub(crate) fn bind_worker_spec(&mut self, revision: u64, sha: &str) {
         self.provider.spec_binding = Some((revision, sha.to_owned()));
-        self.provider.delivery_authority = authority;
+    }
+
+    // The provider is cloned during reserved preflight. Publish the execution
+    // fence to those exact projections once, after winning the lease CAS.
+    pub(crate) fn bind_worker_lease(&self, epoch: u64, token: i64) -> Result<(), ProjectError> {
+        self.provider
+            .delivery_authority
+            .set((epoch, token))
+            .map_err(|_| ProjectError::code("LEASE_REQUIRED"))
     }
 
     pub(crate) fn has_matter_submit(&self) -> bool {

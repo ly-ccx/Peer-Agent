@@ -138,7 +138,7 @@ pub(crate) struct ExternalControlProvider {
     pub matter_id: Option<String>,
     pub run_id: String,
     pub spec_binding: Option<(u64, String)>,
-    pub delivery_authority: Option<(u64, i64)>,
+    pub delivery_authority: std::sync::Arc<std::sync::OnceLock<(u64, i64)>>,
     pub is_global: bool,
     pub steward: Option<GlobalSteward>,
     pub matter_host: Option<MatterControlHost>,
@@ -836,6 +836,8 @@ impl ControlEffect {
                             "worker",
                             self.host
                                 .delivery_authority
+                                .get()
+                                .copied()
                                 .map(|(epoch, token)| (self.host.run_id.as_str(), epoch, token)),
                         )
                         .map_err(|error| ProjectError::code(error_code(&error)))
@@ -844,9 +846,12 @@ impl ControlEffect {
             Effect::MatterSubmit => {
                 self.bound()?;
                 let service = MatterService::new(&self.home);
-                match self.host.delivery_authority {
+                match self.host.delivery_authority.get().copied() {
                     Some((epoch, token)) => {
                         service.stage_worker_delivery(workspace, &self.args, epoch, token)
+                    }
+                    None if self.host.spec_binding.is_some() => {
+                        return Err(ProjectError::code("LEASE_REQUIRED"));
                     }
                     None => service.matter_submit(workspace, &self.args, false),
                 }
@@ -1660,7 +1665,7 @@ mod tests {
             matter_id: None,
             run_id: "mcp-355".into(),
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global: true,
             steward: Some(GlobalSteward {
                 supervisor: tools.supervisor,
@@ -1857,7 +1862,7 @@ mod tests {
             matter_id: Some(matter.to_owned()),
             run_id: session.to_owned(),
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global: false,
             steward: None,
             matter_host: None,
@@ -2008,7 +2013,7 @@ mod tests {
             matter_id: None,
             run_id: "run-global".into(),
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global: true,
             steward: Some(steward),
             matter_host: None,
@@ -2130,7 +2135,7 @@ mod tests {
             matter_id: None,
             run_id: "run-global".into(),
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global: true,
             steward: Some(steward),
             matter_host: None,
@@ -2347,7 +2352,7 @@ mod tests {
             matter_id: None,
             run_id: "force-cleanup-test".into(),
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global: false,
             steward: None,
             matter_host: Some(MatterControlHost {
@@ -2799,7 +2804,7 @@ mod tests {
             matter_id: None,
             run_id: "run-dispatch-admission".into(),
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global: false,
             steward: None,
             matter_host: Some(MatterControlHost {
@@ -3157,7 +3162,7 @@ mod tests {
             matter_id: None,
             run_id: "run-direct-a".into(),
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global: false,
             steward: None,
             matter_host: Some(MatterControlHost {
@@ -4065,7 +4070,7 @@ mod tests {
             matter_id: None,
             run_id: "run-direct-a".into(),
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global: false,
             steward: None,
             matter_host: Some(MatterControlHost {
@@ -4426,7 +4431,7 @@ mod tests {
             matter_id: None,
             run_id: "run-lead-promo".into(),
             spec_binding: None,
-            delivery_authority: None,
+            delivery_authority: Default::default(),
             is_global: false,
             steward: None,
             matter_host: Some(MatterControlHost {

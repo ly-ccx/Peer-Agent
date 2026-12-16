@@ -978,7 +978,11 @@ impl CapabilityProvider for ProjectCapabilityProvider {
             ));
         }
         manifests.push(Self::manifest("memory_read_topic","local.memory.read_topic","Read a governed Markdown topic by stable identity and optional revision.",json!({"type":"object","required":["topic_id"],"properties":{"topic_id":{"type":"string"},"revision":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false})));
-        manifests.extend(crate::matter::tools::manifests());
+        let bound = self
+            .state
+            .lock()
+            .is_ok_and(|state| state.logical.as_ref().is_some_and(|t| t.task.is_some()));
+        manifests.extend(crate::matter::tools::projected_manifests(bound));
         manifests.extend(crate::orchestration::services::manifests());
         manifests.extend(crate::routine_tools::manifests());
         // host_lease_status already has a shared ADR 160 manifest.

@@ -188,6 +188,8 @@ async fn adr145_main_and_matter_share_the_actual_fixed_tool_and_system_prefixes(
         let names = tool_names_from_request(first);
         let matter_names = tool_names_from_request(second);
         assert!(matter_names.iter().any(|n| n == "update_matter"));
+        assert!(matter_names.iter().any(|n| n == "matter_start_run"));
+        assert!(!names.iter().any(|n| n == "matter_start_run"));
         assert!(names.iter().any(|n| n == "matter_create"));
         for excluded in [
             "create_matter",
@@ -734,4 +736,67 @@ async fn adr145_long_mcp_inventory_projects_an_omitted_alias_on_demand() {
         request_text_for_role(&requests[0], "system"),
         request_text_for_role(&requests[1], "system")
     );
+}
+
+#[tokio::test]
+async fn bound_start_run_checks_revision_and_replays_only_the_original_receipt() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    seed_injected_model(home.path());
+    let host = NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (entry, _) = host
+        .bind_workspace(workspace.path(), Some("First Worker"))
+        .unwrap();
+    let w = &entry.workspace_id;
+    PolicyStore::new(home.path())
+        .initialize(
+            LocalAccessLevel::FullLocal,
+            &peer_project_agent::now_iso(),
+            None,
+        )
+        .unwrap();
+    host.ensure_lease(w).unwrap();
+    let id = new_matter(&host, home.path(), w);
+    let service = MatterService::new(home.path());
+    let read = || service.get(w, &id, &Default::default()).unwrap();
+    let revision = read()["matter"]["revision"].as_u64().unwrap();
+    let request = json!({"matterId":id,"expectedRevision":revision,"operationId":"initial-run","run":{"instruction":"Inspect the project","isolation":"none","executionMode":"read_only_research","deliveryContract":"research_report"}});
+    let mut invalid = request.clone();
+    invalid["expectedRevision"] = json!(revision + 1);
+    let mut another = request.clone();
+    another["operationId"] = json!("another-run");
+    let mut script: Vec<ScriptHandler> = vec![];
+    for (call, args) in [
+        ("bad-version", invalid),
+        ("initial", request.clone()),
+        ("duplicate", request),
+        ("another", another),
+    ] {
+        script.push(Box::new(move |_| {
+            sse_tool_call(call, "matter_start_run", &args)
+        }));
+    }
+    script.push(Box::new(|_| sse_text("Reviewed.")));
+    let mock = start_mock_server(script);
+    host.tick_foreground(
+        w,
+        &mock_model(&mock.endpoint),
+        json!({}),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let requests = mock.requests.lock().unwrap();
+    let results: Vec<_> = requests.iter().skip(1).map(last_tool_result_json).collect();
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert_eq!(read()["runs"].as_array().unwrap().len(), 1, "{results:?}");
+    let first = results[1].as_ref().unwrap();
+    assert!(first["run"].is_object(), "{results:?}");
+    assert_eq!(results[1], results[2]);
+    for i in [0, 3] {
+        assert!(
+            results[i].as_ref().is_none_or(|v| v["run"].is_null()),
+            "{results:?}"
+        );
+    }
 }
