@@ -323,30 +323,76 @@ pub async fn load_session_model(
     context: Option<&crate::model_catalog::ContextSelection>,
     cancel: &CancellationToken,
 ) -> Result<NativeModel, ModelError> {
+    let mut failure = peer_protocol::projection::FailureFacts::new(
+        peer_protocol::projection::FailureStage::ModelLoad,
+        peer_protocol::projection::CauseCode::ModelLoadFailed,
+    );
+    load_prepared(home, selected, context, cancel, &mut failure).await
+}
+
+pub async fn load_model_diagnosed(
+    home: &Path,
+    selected: &Value,
+    cancel: &CancellationToken,
+) -> Result<NativeModel, peer_protocol::projection::FailureFacts> {
+    use peer_protocol::projection::{CauseCode as C, FailureFacts, FailureStage as S};
+    use sha2::{Digest, Sha256};
+    let started = std::time::Instant::now();
+    let mut facts = FailureFacts::new(S::ModelLoad, C::ModelLoadFailed);
+    load_prepared(home, selected, None, cancel, &mut facts)
+        .await
+        .map_err(|_| {
+            facts.duration_ms = started.elapsed().as_millis() as u64;
+            facts.provider_digest = selected["modelProviderId"].as_str().map(|id| {
+                let mut digest = [0; 16];
+                digest.copy_from_slice(&Sha256::digest(id.as_bytes())[..16]);
+                digest
+            });
+            facts
+        })
+}
+
+async fn load_prepared(
+    home: &Path,
+    selected: &Value,
+    context: Option<&crate::model_catalog::ContextSelection>,
+    cancel: &CancellationToken,
+    failure: &mut peer_protocol::projection::FailureFacts,
+) -> Result<NativeModel, ModelError> {
+    use peer_protocol::projection::{CauseCode as C, FailureFacts, FailureStage as S};
+    let mut classify = |error: ModelError, facts: FailureFacts| {
+        *failure = facts;
+        error
+    };
     if let Some(model) = crate::model_catalog::environment::selected(selected)? {
         if context.is_some() {
             return Err(ModelError::new("model_context_selection_unavailable"));
         }
         return Ok(model.with_provider_id(selected["modelProviderId"].as_str()));
     }
-    let config = read(&home.join("llm-providers.json"))?;
-    let mut resolved = resolve_with_context(&config, selected, context)?;
+    let config = read(&home.join("llm-providers.json"))
+        .map_err(|e| classify(e, FailureFacts::new(S::Config, C::ConfigReadFailed)))?;
+    let mut resolved = resolve_with_context(&config, selected, context)
+        .map_err(|e| classify(e, FailureFacts::new(S::Selection, C::BindingInvalid)))?;
     let oauth = if resolved.auth_method != "api_key" {
         let oauth = crate::model_oauth::ModelOAuth::load(
             home,
             &resolved.credential_key,
             &resolved.auth_method,
-            ModelBinding::new(home, &config, selected)?,
+            ModelBinding::new(home, &config, selected)
+                .map_err(|e| classify(e, FailureFacts::new(S::Config, C::BindingInvalid)))?,
             cancel,
         )
-        .await?;
+        .await
+        .map_err(|e| classify(e, FailureFacts::new(S::Oauth, C::OauthFailed)))?;
         let base = crate::model_oauth::endpoints(
             home,
             &resolved.auth_method,
             crate::model_oauth::provider(&resolved.auth_method).unwrap()["baseUrl"]
                 .as_str()
                 .unwrap(),
-        )?
+        )
+        .map_err(|e| classify(e, FailureFacts::new(S::Oauth, C::OauthFailed)))?
         .0;
         if resolved.auth_method == "oauth_chatgpt"
             && let Some(entry) =
@@ -367,23 +413,24 @@ pub async fn load_session_model(
         None
     };
     let secret = if resolved.auth_method == "api_key" && resolved.key_configured {
-        let helper = if let Some(path) = std::env::var_os("PEER_CREDENTIAL_HELPER_PATH") {
-            std::path::PathBuf::from(path)
-        } else {
-            std::env::current_exe()
-                .map_err(|_| ModelError::new("credential_helper_unavailable"))?
-                .parent()
-                .ok_or(ModelError::new("credential_helper_unavailable"))?
-                .join("peer-credential-helper")
-        };
-        let client = HelperClient::new(&helper, home, Duration::from_secs(10))
-            .map_err(|_| ModelError::new("credential_helper_unavailable"))?;
+        let client = HelperClient::for_home(home)
+            .map_err(|facts| classify(ModelError::new("credential_helper_unavailable"), facts))?;
         Some(
             client
                 .get(&resolved.credential_key, cancel)
                 .await
-                .map_err(|_| ModelError::new("model_credential_unavailable"))?
-                .ok_or(ModelError::new("model_credential_missing"))?,
+                .map_err(|e| {
+                    classify(
+                        ModelError::new("model_credential_unavailable"),
+                        client.failure_facts(Some(e)),
+                    )
+                })?
+                .ok_or_else(|| {
+                    classify(
+                        ModelError::new("model_credential_missing"),
+                        client.failure_facts(None),
+                    )
+                })?,
         )
     } else {
         None

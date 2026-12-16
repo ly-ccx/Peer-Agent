@@ -11,6 +11,7 @@ use peer_store::ConversationStore;
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeHandoffInput {
     pub target_runtime: WorkerRuntimeSpec,
+    pub delivery_contract: Option<contract::DeliveryContract>,
     pub instruction: Option<String>,
     pub operation_id: Option<String>,
 }
@@ -228,6 +229,12 @@ impl MatterService {
             input.target_runtime,
             input.instruction
         ]);
+        if let Some(value) = input.delivery_contract {
+            fingerprint
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .push(json!(value));
+        }
         if let Some(r) = revision {
             fingerprint
                 .as_array_mut()
@@ -335,6 +342,27 @@ impl MatterService {
                     criteria,
                     ..
                 } = prepared_handoff;
+                let mut frozen: contract::ExecutionContract =
+                    match tx.execution_contract(&source_session)? {
+                        Some(value) => parse(value)?,
+                        None => contract::ExecutionContract::root(
+                            read_only,
+                            if handoff_commit.is_some() {
+                                "worktree"
+                            } else {
+                                "none"
+                            },
+                            &operation,
+                        )?,
+                    };
+                let delivery = frozen.delivery();
+                if input.delivery_contract.is_some_and(|d| d != delivery)
+                    || read_only != frozen.read_only
+                {
+                    return Err(MatterError::Rejected("delivery_contract_frozen"));
+                }
+                frozen.delivery_contract = Some(delivery);
+                frozen.validate_delivery(handoff_commit.is_some())?;
                 let pack_bytes = preview["handoffPackBytes"].clone();
                 let activity = op.record(
                     tx,
@@ -347,7 +375,7 @@ impl MatterService {
                 )?;
                 tx.enqueue(id, &activity.activity_id, "dispatch_run", &json!({
                     "briefRevision":expected.brief_revision, "executionMode":execution_mode,
-                    "operationId":operation,
+                    "operationId":operation, "executionContract":frozen,
                     "runtimeHandoff":{
                         "sourceRuntimeInstanceId":pack.source_runtime_instance_id,
                         "sourceRuntimeKind":pack.source_runtime_kind,
@@ -383,7 +411,7 @@ impl MatterService {
                     kind: if read_only { "research" } else { "code" }.into(),
                     read_only,
                     resource_tags: Vec::new(),
-                    required_capabilities: Vec::new(),
+                    required_capabilities: frozen.capability_ceiling.iter().cloned().collect(),
                     success_criteria: criteria,
                     priority: "normal".into(),
                     depends_on: Vec::new(),

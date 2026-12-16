@@ -24,7 +24,7 @@ impl Fixture {
         host.ensure_lease(&scope).unwrap();
         let result=MatterService::new(home.path()).dispatch_supervised(host.supervisor(),&LiveDispatch{
             scope:&scope,workspace:workspace.path(),conversation_id:profile.agent_conversation_id.as_deref().unwrap(),anchors:&["input".into()],holds_lease:true
-        },&json!({"operationId":"dispatch","title":"Check","goal":"Verify work","doneMeans":"Verified","specBody":"Check work","isolation":"none"})).unwrap();
+        },&json!({"operationId":"dispatch","title":"Check","goal":"Verify work","doneMeans":"Verified","deliveryContract":"research_report","specBody":"Check work","isolation":"none"})).unwrap();
         let id = result["matterId"].as_str().unwrap().to_owned();
         let mut plan = host
             .supervisor()

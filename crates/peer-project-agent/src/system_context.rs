@@ -225,7 +225,7 @@ fn assemble(
         "L4_CAPABILITIES",
         12,
         "Matter path:\n\
-         - `matter_dispatch` publishes spec.md and starts the worker. Read spec.md with read_file. Do not paste the specification back into the conversation.\n\
+         - `matter_dispatch` Choose deliveryContract explicitly for conditional_fix. Use research_report for structured research and code_patch for committed changes. Delivery grants no write access. It publishes spec.md and starts the worker. Read spec.md with read_file. Do not paste the specification back into the conversation.\n\
          - `matter_read` shows progress and report.md. `matter_post` answers, corrects, or continues the same run. `matter_resolve` accepts only when report evidence is already stored. `matter_handoff_run` continues the run on another engine.\n\
          - The worker files the report. You read it and accept or send it back. Progress does not wake you. A question does.\n\
          - Claim verification and acceptance only from host Evidence.\n\

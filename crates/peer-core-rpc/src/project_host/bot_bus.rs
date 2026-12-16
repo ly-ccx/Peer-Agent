@@ -232,7 +232,9 @@ impl ProjectHostRuntime {
                                 Err(e) => (false, Some(e.code.into())),
                             }
                         }
-                        Ok(Err(super::RoleLoadFailure::Model(detail))) => (false, Some(detail)),
+                        Ok(Err(super::RoleLoadFailure::Model(_))) => {
+                            (false, Some("MODEL_UNAVAILABLE".into()))
+                        }
                         Ok(Err(super::RoleLoadFailure::Runtime(denied))) => {
                             (false, Some(denied.code.into()))
                         }

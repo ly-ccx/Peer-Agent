@@ -137,7 +137,13 @@ impl MatterService {
         if args["isolation"] == "worktree" {
             return Err(MatterError::Rejected("SUPERVISED_WORKTREE_REQUIRED"));
         }
-        let fingerprint = json!({
+        let delivery = args
+            .get("deliveryContract")
+            .cloned()
+            .map(serde_json::from_value::<DeliveryContract>)
+            .transpose()
+            .map_err(|_| invalid())?;
+        let mut fingerprint = json!({
             "title": request.title,
             "goal": request.goal,
             "constraints": request.constraints,
@@ -149,9 +155,18 @@ impl MatterService {
             "baseRef": request.base_ref,
             "baseSha": request.base_sha,
         });
+        if let Some(contract) = delivery {
+            fingerprint["deliveryContract"] = json!(contract);
+        }
         if let Some(receipt) = self.replay(scope, request.operation_id, &fingerprint)? {
             return Ok(receipt);
         }
+        let read_only = request.workspace_mode == "read_only" || args["isolation"] == "read_only";
+        let mut frozen = ExecutionContract::root(read_only, "none", request.operation_id)?;
+        if delivery.is_some() {
+            frozen.delivery_contract = delivery;
+        }
+        frozen.validate_delivery(false)?;
         let brief = Brief {
             title: request.title.to_owned(),
             goal: request.goal.to_owned(),
@@ -166,14 +181,14 @@ impl MatterService {
         let run_id = run_id_for(request.operation_id);
         let session_id = format!("s-{run_id}");
         let files = MatterFiles::new(&self.home);
-        let spec = render_spec(&request);
+        let spec = render_spec(&request, frozen.delivery());
         let written = files.write_spec(&matter_id, 1, &spec).map_err(file_error)?;
         self.register(scope, &matter_id, "spec", "", 1, &written)?;
         let worktree = request
             .target_repo
             .filter(|path| Path::new(path).is_dir())
             .map(str::to_owned);
-        let execution_mode = if request.workspace_mode == "read_only" {
+        let execution_mode = if read_only {
             "read_only_research"
         } else {
             "write"
@@ -182,7 +197,7 @@ impl MatterService {
             "runId": run_id,
             "sessionId": session_id,
             "epoch": 0,
-            "executionMode": execution_mode,
+            "executionMode": execution_mode,"deliveryContract":frozen.delivery(),
             "closed": false,
             "unknownOutcome": false,
             "externalSessionAlive": false,
@@ -707,6 +722,9 @@ impl MatterService {
     }
 
     pub fn matter_submit(&self, scope: &str, args: &Value, auto: bool) -> Result<Value> {
+        if args.get("deliveryContract").is_some() || args.get("delivery_contract").is_some() {
+            return Err(MatterError::Rejected("delivery_contract_frozen"));
+        }
         let id = required_text(args, "matterId")?;
         let operation = required_text(args, "operationId")?;
         validate_key(operation)?;
@@ -851,6 +869,9 @@ impl MatterService {
         epoch: u64,
         token: i64,
     ) -> Result<Value> {
+        if args.get("deliveryContract").is_some() || args.get("delivery_contract").is_some() {
+            return Err(MatterError::Rejected("delivery_contract_frozen"));
+        }
         let id = required_text(args, "matterId")?;
         let run = required_text(args, "runId")?;
         validate_key(required_text(args, "operationId")?)?;
@@ -873,6 +894,9 @@ impl MatterService {
         fencing_token: Option<i64>,
         auto: bool,
     ) -> Result<Value> {
+        if args.get("deliveryContract").is_some() || args.get("delivery_contract").is_some() {
+            return Err(MatterError::Rejected("delivery_contract_frozen"));
+        }
         let id = required_text(args, "matterId")?;
         let run = required_text(args, "runId")?;
         let operation = required_text(args, "operationId")?;
@@ -1180,7 +1204,13 @@ impl MatterService {
         }
         let brief = required_text(args, "brief")?;
         validate_artifact_text(brief, "brief")?;
-        let fingerprint = json!(["handoff", id, brief]);
+        let mut fingerprint = json!(["handoff", id, brief]);
+        if let Some(value) = args.get("deliveryContract") {
+            fingerprint
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .push(value.clone());
+        }
         if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
             return Ok(receipt);
         }
@@ -1193,8 +1223,23 @@ impl MatterService {
                     .map(str::to_owned)
             })
             .ok_or(MatterError::Rejected("contract_missing"))?;
+        let mut delivery = if mode == "write" {
+            DeliveryContract::CodePatch
+        } else {
+            DeliveryContract::ResearchReport
+        };
         if let Some(previous) = &previous {
             let mut meta = self.meta(id, previous);
+            if let Some(value) = meta.get("deliveryContract") {
+                delivery = parse(value.clone())?;
+            }
+            if args
+                .get("deliveryContract")
+                .is_some_and(|v| *v != json!(delivery))
+            {
+                return Err(MatterError::Rejected("delivery_contract_frozen"));
+            }
+
             if meta["unknownOutcome"] == true {
                 return Err(MatterError::Rejected("RUN_CLOSED"));
             }
@@ -1232,7 +1277,7 @@ impl MatterService {
             "runId": run_id,
             "sessionId": session_id,
             "epoch": 0,
-            "executionMode": mode,
+            "executionMode": mode,"deliveryContract":delivery,
             "closed": false,
             "unknownOutcome": false,
             "externalSessionAlive": false,
@@ -1986,6 +2031,12 @@ impl MatterService {
         if required.len() > 24 {
             return Err(invalid());
         }
+        let delivery = args
+            .get("deliveryContract")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| invalid())?;
         let mut fingerprint = json!({
             "parallel_split":args["parallel_split"],"subgoalId":args["subgoalId"],"title": request.title,
             "goal": request.goal,
@@ -2000,6 +2051,9 @@ impl MatterService {
             "isolation": args["isolation"].as_str().unwrap_or("auto"),
             "runtimeSpec": args.get("runtimeSpec").cloned().unwrap_or(Value::Null),
         });
+        if let Some(value) = delivery {
+            fingerprint["deliveryContract"] = json!(value);
+        }
         if !required.is_empty() {
             fingerprint["requiredCapabilities"] = json!(required);
         }
@@ -2030,6 +2084,15 @@ impl MatterService {
             .map_err(MatterError::RuntimeRejected)?;
         let expects_worktree = worktree_target.is_some();
         let mut root = ExecutionContract::root(read_only, isolation, request.operation_id)?;
+        if delivery.is_some() {
+            root.delivery_contract = delivery;
+        }
+        root.validate_delivery(expects_worktree)?;
+        root.isolation = if expects_worktree {
+            Isolation::Worktree
+        } else {
+            Isolation::None
+        };
         root.capability_ceiling.extend(required.iter().cloned());
         let contract = build_contract(None, ContractRequest::Dispatch(root), turn.holds_lease)?;
         let key = crate::sha256_json(&json!([
@@ -2040,6 +2103,7 @@ impl MatterService {
                 .or(request.target_repo)
                 .unwrap_or("<none>"),
             contract.get().kind,
+            contract.get().delivery(),
             args["subgoalId"].as_str(),
             (args["parallel_split"] == true || turn.anchors.is_empty())
                 .then_some(request.operation_id)
@@ -2075,7 +2139,11 @@ impl MatterService {
             .to_owned();
         let files = MatterFiles::new(&self.home);
         let written = files
-            .write_spec(&matter_id, 1, &render_spec(&request))
+            .write_spec(
+                &matter_id,
+                1,
+                &render_spec(&request, contract.get().delivery()),
+            )
             .map_err(file_error)?;
         self.register(turn.scope, &matter_id, "spec", "", 1, &written)?;
         let doc = self.store.read(turn.scope, |read| {
@@ -2095,7 +2163,10 @@ impl MatterService {
             .collect();
         let absolute = files.managed_path(&matter_id, &written.relative_path).ok();
         let brief = super::spec_files::specification_brief(
-            &instruction,
+            &format!(
+                "deliveryContract={}\n{instruction}",
+                json!(contract.get().delivery())
+            ),
             &written.relative_path,
             &written.sha256,
             absolute.as_deref(),
@@ -2779,7 +2850,13 @@ impl MatterService {
         let mut frozen = contract.get().clone();
         if previous.is_none() {
             frozen.target_repo = binding["repoKey"].as_str().map(str::to_owned);
-            frozen.base_ref = base_sha.clone();
+            frozen.base_ref = base_sha.clone().or_else(|| {
+                let root = Path::new(binding["executionRoot"].as_str()?);
+                root.join(".git")
+                    .exists()
+                    .then(|| head_sha(root))
+                    .filter(|v| !v.is_empty())
+            });
             if binding["executionIsolation"] == "worktree" {
                 frozen.isolation = Isolation::Worktree
             }
@@ -2801,7 +2878,7 @@ impl MatterService {
             None
         };
         let digest = crate::sha256_json(&json!(frozen));
-        let meta = json!({"executionContract":frozen,"contractDigest":digest,"parentContractDigest":parent_digest,
+        let meta = json!({"deliveryContract":frozen.delivery(),"executionContract":frozen,"contractDigest":digest,"parentContractDigest":parent_digest,
             "runId": session_id,
             "sessionId": session_id,
             "epoch": plan["delegationOrigin"]["followUpEpoch"].as_u64().unwrap_or(0),
@@ -3317,10 +3394,14 @@ pub(crate) fn auto_submit_external_bound(
     Ok(ExternalDelivery::Submitted)
 }
 
-fn render_spec(request: &DispatchRequest<'_>) -> String {
+fn render_spec(request: &DispatchRequest<'_>, delivery: DeliveryContract) -> String {
     let mut spec = format!(
-        "# {}\n\n{}\n\n{}",
-        request.title, request.goal, request.spec_body
+        "deliveryContract: {}\n{}\n\n# {}\n\n{}\n\n{}",
+        json!(delivery),
+        super::contract::REPORT_FORMAT,
+        request.title,
+        request.goal,
+        request.spec_body
     );
     if let Some(instruction) = request.instruction {
         spec.push_str("\n\n");
@@ -3587,7 +3668,7 @@ mod tests {
             "goal": "Hand the full specification to the worker.",
             "constraints": ["Keep the old tools."],
             "doneMeans": ["The report and diff are on disk."],
-            "specBody": spec,
+            "specBody": spec,"deliveryContract":"research_report",
             "workspaceMode": "worktree",
         })
     }
@@ -3603,6 +3684,12 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let service = MatterService::new(home.path());
         let first = dispatch(&service, "op-dispatch", "Full specification.\n");
+        let mut changed = args("op-dispatch", "Full specification.\n");
+        changed["deliveryContract"] = json!("conditional_fix");
+        assert!(matches!(
+            service.matter_dispatch(SCOPE, &changed),
+            Err(MatterError::Store(MatterStoreError::OperationConflict))
+        ));
         let second = dispatch(&service, "op-dispatch", "Full specification.\n");
         assert_eq!(first["matterId"], second["matterId"]);
         assert_eq!(first["runId"], second["runId"]);
@@ -4403,7 +4490,10 @@ mod tests {
     fn report_and_spec_pages_reassemble_at_utf8_boundaries_and_end_at_eof() {
         let home = tempfile::tempdir().unwrap();
         let service = MatterService::new(home.path());
-        let heading = "# Ship the bus\n\nHand the full specification to the worker.\n\n";
+        let heading = format!(
+            "deliveryContract: \"research_report\"\n{}\n\n# Ship the bus\n\nHand the full specification to the worker.\n\n",
+            super::super::contract::REPORT_FORMAT
+        );
         let boundary = MATTER_PREVIEW_BYTES as usize - 2;
         let tail = format!("🦀中文{}🦀", "后续".repeat(1300));
         let spec_body = format!("{}{}", "s".repeat(boundary - heading.len()), tail);

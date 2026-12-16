@@ -1,4 +1,5 @@
 //! Native Helper v1 port. The renderer never receives secrets or invokes this.
+use peer_protocol::projection::{FailureFacts, HelperLookupSource};
 use peer_protocol::{JsonLimits, decode_json_bounded};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -30,6 +31,11 @@ pub enum CredentialError {
     ResponseInvalid,
     ResponseLimit,
     HelperRejected,
+    Denied,
+    NotFound,
+    SpawnFailed,
+    Signal,
+    Nonzero,
     SecureStorageUnavailable,
     MasterKeyMissing,
     MasterKeyInvalid,
@@ -49,6 +55,11 @@ impl std::fmt::Display for CredentialError {
             Self::Busy => "credential_helper_busy",
             Self::ResponseInvalid => "credential_helper_response_invalid",
             Self::ResponseLimit => "credential_helper_response_limit",
+            Self::Denied => "credential_helper_denied",
+            Self::NotFound => "credential_helper_missing",
+            Self::SpawnFailed => "credential_helper_spawn_failed",
+            Self::Signal => "credential_helper_signal",
+            Self::Nonzero => "credential_helper_nonzero",
             Self::HelperRejected => "credential_helper_failed",
             Self::SecureStorageUnavailable => "secure_storage_unavailable",
             Self::MasterKeyMissing => "vault_master_key_missing",
@@ -89,6 +100,7 @@ fn valid_revision(revision: &str) -> bool {
 }
 
 pub struct HelperClient {
+    lookup_source: HelperLookupSource,
     executable: PathBuf,
     data_home: PathBuf,
     deadline: Duration,
@@ -156,16 +168,41 @@ impl std::io::Write for RequestWriter {
 }
 
 impl HelperClient {
-    pub(crate) fn for_home(home: &Path) -> Result<Self, CredentialError> {
-        let path = match std::env::var_os("PEER_CREDENTIAL_HELPER_PATH") {
-            Some(path) => PathBuf::from(path),
-            None => std::env::current_exe()
-                .map_err(|_| CredentialError::Unavailable)?
-                .parent()
-                .ok_or(CredentialError::Unavailable)?
-                .join("peer-credential-helper"),
+    pub(crate) fn for_home(home: &Path) -> Result<Self, FailureFacts> {
+        Self::lookup(
+            home,
+            std::env::var_os("PEER_CREDENTIAL_HELPER_PATH").map(PathBuf::from),
+            std::env::current_exe().ok().as_deref(),
+        )
+    }
+
+    fn lookup(
+        home: &Path,
+        override_path: Option<PathBuf>,
+        executable: Option<&Path>,
+    ) -> Result<Self, FailureFacts> {
+        use peer_protocol::projection::{CauseCode, FailureStage, HelperExitKind};
+        let mut missing = FailureFacts::new(FailureStage::HelperLookup, CauseCode::HelperNotFound);
+        missing.exit = Some(HelperExitKind::Missing);
+        let (path, source) = if let Some(path) = override_path {
+            (path, HelperLookupSource::VerifiedOverride)
+        } else {
+            let dir = executable.and_then(Path::parent).ok_or(missing)?;
+            let source = if dir.ends_with("Resources/bin") {
+                HelperLookupSource::BundleSibling
+            } else {
+                HelperLookupSource::NativeSibling
+            };
+            (dir.join("peer-credential-helper"), source)
         };
-        Self::new(&path, home, Duration::from_secs(10))
+        missing.source = source;
+        let mut client = Self::new(&path, home, Duration::from_secs(10)).map_err(|_| missing)?;
+        client.lookup_source = source;
+        if matches!(path.try_exists(), Ok(false)) {
+            missing.exists = Some(false);
+            return Err(missing);
+        }
+        Ok(client)
     }
     /// The host resolves the existing explicit-path/adjacent executable policy.
     /// Absolute paths avoid searching PATH or invoking a shell.
@@ -183,6 +220,7 @@ impl HelperClient {
         }
         Ok(Self {
             executable: executable.to_owned(),
+            lookup_source: HelperLookupSource::None,
             data_home: data_home.to_owned(),
             deadline,
             permits: Semaphore::new(4),
@@ -401,7 +439,13 @@ impl HelperClient {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| CredentialError::Unavailable)?;
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    CredentialError::NotFound
+                } else {
+                    CredentialError::SpawnFailed
+                }
+            })?;
         let mut stdin = child.stdin.take().ok_or(CredentialError::Unavailable)?;
         let stdout = child.stdout.take().ok_or(CredentialError::Unavailable)?;
         let stderr = child.stderr.take().ok_or(CredentialError::Unavailable)?;
@@ -439,6 +483,9 @@ impl HelperClient {
             let _ = child.wait().await;
         }
         let (output, status) = outcome?;
+        if status.code().is_none() {
+            return Err(CredentialError::Signal);
+        }
         let decoded = decode_json_bounded(
             &output,
             JsonLimits {
@@ -448,8 +495,22 @@ impl HelperClient {
                 string_bytes: MAX_RESPONSE,
             },
         )
-        .map_err(|_| CredentialError::ResponseInvalid)?;
+        .map_err(|_| {
+            if status.success() {
+                CredentialError::ResponseInvalid
+            } else {
+                CredentialError::Nonzero
+            }
+        })?;
         let mut response = decoded.value;
+        if !status.success()
+            && !(response["version"] == 1
+                && response["ok"] == false
+                && response["error"]["code"].is_string())
+        {
+            scrub(&mut response);
+            return Err(CredentialError::Nonzero);
+        }
         if response["version"].as_u64() != Some(1) || !response["ok"].is_boolean() {
             scrub(&mut response);
             return Err(CredentialError::ResponseInvalid);
@@ -457,6 +518,11 @@ impl HelperClient {
         if response["ok"] != true {
             // Error bodies and stderr are untrusted; neither is exposed or logged.
             let error = match response["error"]["code"].as_str() {
+                Some(
+                    "credential_key_namespace_denied"
+                    | "credential_access_denied"
+                    | "credential_helper_denied",
+                ) => CredentialError::Denied,
                 Some("secure_storage_unavailable") => CredentialError::SecureStorageUnavailable,
                 Some("vault_master_key_missing") => CredentialError::MasterKeyMissing,
                 Some("vault_master_key_invalid") => CredentialError::MasterKeyInvalid,
@@ -466,6 +532,7 @@ impl HelperClient {
                     CredentialError::VaultAuthenticationFailed
                 }
                 Some("credential_oauth_refresh_pending") => CredentialError::OAuthRefreshPending,
+                _ if !status.success() => CredentialError::Nonzero,
                 _ => CredentialError::HelperRejected,
             };
             scrub(&mut response);
@@ -621,4 +688,185 @@ fn daemon_sources_require_an_owned_private_regular_file() {
     std::fs::remove_file(&file).unwrap();
     symlink(&alias, &file).unwrap();
     assert!(load().is_none());
+}
+
+impl HelperClient {
+    pub(crate) fn failure_facts(
+        &self,
+        error: Option<CredentialError>,
+    ) -> peer_protocol::projection::FailureFacts {
+        use CredentialError::*;
+        use peer_protocol::projection::{
+            CauseCode as C, FailureFacts, FailureStage as S, HelperExitKind as E,
+        };
+        let (stage, cause, exit) = match error {
+            Some(NotFound) => (S::HelperLookup, C::HelperNotFound, Some(E::Missing)),
+            Some(SpawnFailed) => (S::HelperSpawn, C::HelperExitFailed, None),
+            Some(Denied) => (S::HelperGet, C::HelperDenied, Some(E::Denied)),
+            Some(Timeout) => (S::HelperGet, C::HelperTimeout, Some(E::Timeout)),
+            Some(Signal) => (S::HelperGet, C::HelperExitFailed, Some(E::Signal)),
+            Some(Nonzero) => (S::HelperGet, C::HelperExitFailed, Some(E::Nonzero)),
+            Some(Cancelled) => (S::HelperGet, C::HelperExitFailed, Some(E::Cancelled)),
+            Some(ResponseInvalid | ResponseLimit | InvalidSecret) => {
+                (S::HelperGet, C::HelperInvalidReply, Some(E::InvalidReply))
+            }
+            None => (S::HelperGet, C::CredentialMissing, Some(E::Empty)),
+            _ => (S::HelperGet, C::HelperExitFailed, None),
+        };
+        FailureFacts {
+            provider_digest: None,
+            stage,
+            cause,
+            source: self.lookup_source,
+            exists: if error == Some(NotFound) {
+                Some(false)
+            } else {
+                self.executable.try_exists().ok()
+            },
+            exit,
+            duration_ms: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use peer_protocol::projection::{
+        CauseCode as C, FailureFacts, FailureStage as S, FailureSubjectV1, HelperExitKind as E,
+    };
+    #[test]
+    fn missing_helper_preserves_selected_route_without_paths() {
+        use HelperLookupSource::*;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sk-CANARY-SECRET-999");
+        for (explicit, relative, expected) in [
+            (Some(dir.join("override")), "peer-native", VerifiedOverride),
+            (Option::None, "peer-native", NativeSibling),
+            (Option::None, "Resources/bin/peer-native", BundleSibling),
+        ] {
+            let facts = HelperClient::lookup(home.path(), explicit, Some(&dir.join(relative)))
+                .err()
+                .unwrap();
+            assert_eq!(
+                (facts.stage, facts.cause),
+                (S::HelperLookup, C::HelperNotFound)
+            );
+            assert_eq!(
+                (facts.source, facts.exists, facts.exit),
+                (expected, Some(false), Some(E::Missing))
+            );
+            let diagnostic = facts
+                .bind(
+                    FailureSubjectV1::Attempt {
+                        attempt_id: "a1".into(),
+                    },
+                    Option::None,
+                    true,
+                    true,
+                )
+                .unwrap();
+            let wire = serde_json::to_string(&diagnostic).unwrap();
+            for secret in ["CANARY", home.path().to_str().unwrap()] {
+                assert!(!wire.contains(secret) && !format!("{facts:?}").contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn helper_failure_is_honest_and_canaries_never_cross_wire_or_log() {
+        let home = tempfile::tempdir().unwrap();
+        let client = HelperClient::new(
+            &home.path().join("sk-CANARY-SECRET-999"),
+            home.path(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut cases = vec![];
+        for (error, cause, exit) in [
+            (
+                Some(CredentialError::NotFound),
+                C::HelperNotFound,
+                E::Missing,
+            ),
+            (Some(CredentialError::Denied), C::HelperDenied, E::Denied),
+            (
+                Some(CredentialError::Nonzero),
+                C::HelperExitFailed,
+                E::Nonzero,
+            ),
+            (
+                Some(CredentialError::Signal),
+                C::HelperExitFailed,
+                E::Signal,
+            ),
+            (Some(CredentialError::Timeout), C::HelperTimeout, E::Timeout),
+            (
+                Some(CredentialError::ResponseInvalid),
+                C::HelperInvalidReply,
+                E::InvalidReply,
+            ),
+            (None, C::CredentialMissing, E::Empty),
+        ] {
+            let f = client.failure_facts(error);
+            assert_eq!((f.cause, f.exit), (cause, Some(exit)));
+            cases.push(f);
+        }
+        for (stage, cause) in [
+            (S::Config, C::ConfigReadFailed),
+            (S::Frozen, C::ModelMismatch),
+            (S::Oauth, C::OauthFailed),
+            (S::ModelLoad, C::PreparationTimeout),
+            (S::Verification, C::VerifierUnavailable),
+        ] {
+            cases.push(FailureFacts::new(stage, cause));
+        }
+        for facts in cases {
+            let subject = FailureSubjectV1::Attempt {
+                attempt_id: "turn-123".into(),
+            };
+            for raw in [
+                "sk-CANARY-SECRET-999",
+                "/Users/secret/path/vault.json",
+                "Bearer CANARY_TOKEN",
+                "stderr: CANARY",
+                "HTTP 500: CANARY",
+                "ghp_CANARY",
+            ] {
+                assert!(facts.bind(subject.clone(), Some(raw), true, true).is_err());
+                let failure = facts.bind(subject.clone(), None, true, true).unwrap();
+                let json = serde_json::to_string(&failure).unwrap();
+                assert!(!format!("{facts:?} {failure:?} {json}").contains(raw));
+            }
+        }
+    }
+    #[tokio::test]
+    async fn config_read_failure_has_only_opaque_provider_identity() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("llm-providers.json"), "HTTP 500: CANARY").unwrap();
+        let facts = crate::model_config::load_model_diagnosed(
+            home.path(),
+            &json!({"modelProviderId":"sk-CANARY-SECRET-999"}),
+            &CancellationToken::new(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!((facts.stage, facts.cause), (S::Config, C::ConfigReadFailed));
+        let wire = serde_json::to_string(
+            &facts
+                .bind(
+                    FailureSubjectV1::Attempt {
+                        attempt_id: "a".into(),
+                    },
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(wire.contains("provider-"));
+        assert!(!wire.contains("CANARY"));
+    }
 }

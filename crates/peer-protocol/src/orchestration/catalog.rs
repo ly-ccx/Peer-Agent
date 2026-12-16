@@ -214,6 +214,9 @@ fn schema(fields: &str) -> Value {
             required.push(key);
         }
         props[key] = match key {
+            "deliveryContract" => {
+                json!({"type":"string","enum":["research_report","conditional_fix","code_patch"]})
+            }
             "targetRuntime" | "runtimeSpec" => crate::runtime_harness::worker_runtime_spec_schema(),
             "brief" => {
                 json!({"type":"object","additionalProperties":false,"required":["title","goal","doneMeans"],
@@ -476,7 +479,7 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "matter_handoff_run",
             "matter",
             "write cas !input",
-            "!targetRuntime instruction",
+            "!targetRuntime instruction deliveryContract",
         ),
         control(
             "worker list",
@@ -508,7 +511,7 @@ pub static CONTROL: LazyLock<Vec<Descriptor>> = LazyLock::new(|| {
             "worker_start",
             "",
             "write cas !matter !input",
-            "!specRef runtimeSpec",
+            "!specRef runtimeSpec deliveryContract",
         ),
         control(
             "worker stop",

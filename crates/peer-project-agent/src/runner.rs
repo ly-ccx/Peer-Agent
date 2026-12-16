@@ -4394,7 +4394,7 @@ impl ProjectAgentRunner {
                 Arc::clone(&turn_state),
             )
             .with_reply_model(model.clone())
-            .with_verifier_model(verifier_model.unwrap_or(model).clone())
+            .with_verifier_model(verifier_model.cloned())
             .with_memory_epoch(memory_epoch)
             .with_routine_hooks(
                 self.routine_hooks

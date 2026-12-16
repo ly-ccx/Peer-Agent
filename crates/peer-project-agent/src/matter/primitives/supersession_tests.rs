@@ -35,7 +35,7 @@ impl Fixture {
                 },
                 &json!({"operationId":"dispatch", "title":"Check the specification",
                 "goal":"Verify the assigned work", "doneMeans":"Verification complete",
-                "specBody":"The specification is available here.", "isolation":"none"}),
+                "deliveryContract":"research_report","specBody":"The specification is available here.", "isolation":"none"}),
             )
             .unwrap();
         Self {
@@ -197,7 +197,7 @@ fn fresh_dispatch_clears_the_failed_run_question() {
     let result = fixture.service.dispatch_run(
         fixture.supervisor(), &mut turn, &op, &fixture.matter,
         current_versions(&fixture.document()),
-        parse(json!({"executionMode":"write", "instruction":"Verify the replacement.", "isolation":"none"})).unwrap(),
+        parse(json!({"executionMode":"write", "instruction":"Verify the replacement.","deliveryContract":"research_report", "isolation":"none"})).unwrap(),
     ).unwrap();
     let run = &result.receipt["run"]["sessionId"];
     assert_ne!(run, &json!(fixture.run));
@@ -1022,7 +1022,7 @@ fn same_anchor_replays_and_research_handoff_keeps_read_only() {
         anchors: &["input".into()],
         holds_lease: true,
     };
-    let request = |op: &str, mode: &str| json!({"operationId":op,"title":"Review","goal":"Inspect the task","doneMeans":"Review complete","specBody":"Inspect the task.","isolation":mode});
+    let request = |op: &str, mode: &str| json!({"operationId":op,"title":"Review","goal":"Inspect the task","doneMeans":"Review complete","deliveryContract":"research_report","specBody":"Inspect the task.","isolation":mode});
     let dispatch = |op: &str, mode: &str| {
         f.service
             .dispatch_supervised(f.supervisor(), &turn, &request(op, mode))
@@ -1546,7 +1546,31 @@ fn six_changing_diffs_hit_absolute_limit_without_counting_replays() {
 #[test]
 fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
     use peer_protocol::LocalAccessLevel::*;
-    for level in [RestrictedLocal, AskBeforeLocal, SessionLocal, FullLocal] {
+    for (level, parent, requested, expected) in [
+        (RestrictedLocal, "conditional_fix", None, "conditional_fix"),
+        (AskBeforeLocal, "conditional_fix", None, "conditional_fix"),
+        (SessionLocal, "conditional_fix", None, "conditional_fix"),
+        (FullLocal, "conditional_fix", None, "conditional_fix"),
+        (FullLocal, "research_report", None, "code_patch"),
+        (
+            SessionLocal,
+            "research_report",
+            Some("conditional_fix"),
+            "conditional_fix",
+        ),
+        (
+            FullLocal,
+            "research_report",
+            Some("code_patch"),
+            "code_patch",
+        ),
+        (
+            SessionLocal,
+            "conditional_fix",
+            Some("code_patch"),
+            "code_patch",
+        ),
+    ] {
         let f = Fixture::new();
         for args in [
             vec!["init", "-q"],
@@ -1571,13 +1595,16 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
             );
         }
         let turn = f.retry_turn();
-        let opened=f.service.dispatch_supervised(f.supervisor(),&turn,&json!({"operationId":"research","title":"Inspect","goal":"Read the project","doneMeans":"Report","specBody":"Review the code.","isolation":"read_only"})).unwrap();
+        let opened=f.service.dispatch_supervised(f.supervisor(),&turn,&json!({"deliveryContract":parent,"operationId":"research","title":"Inspect","goal":"Read the project","doneMeans":"Report","specBody":"Review the code.","isolation":"read_only"})).unwrap();
         let old = opened["runId"].as_str().unwrap();
         let policy = crate::verifier::delegated_access(f.home.path(), &f.scope).unwrap();
         peer_store::PolicyStore::new(f.home.path())
             .update_existing(&f.scope, policy.snapshot().unwrap().1, level, &now())
             .unwrap();
-        let args = json!({"operationId":"write-upgrade","matterId":opened["matterId"],"brief":"Apply the edit.","upgradeToWrite":{"targetRepo":"."}});
+        let mut args = json!({"operationId":"write-upgrade","matterId":opened["matterId"],"brief":"Apply the edit.","upgradeToWrite":{"targetRepo":"."}});
+        if let Some(target) = requested {
+            args["deliveryContract"] = json!(target);
+        }
         let call = |args: &Value| f.service.handoff_supervised(f.supervisor(), &turn, args);
         let mut invalid = args.clone();
         invalid["narrow"] = json!({});
@@ -1599,6 +1626,13 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
             assert_ne!(f.plan(old)["status"], "cancelled");
             continue;
         }
+        let mut downgrade = args.clone();
+        downgrade["deliveryContract"] = json!("research_report");
+        assert!(matches!(
+            call(&downgrade),
+            Err(MatterError::Rejected("delivery_contract_frozen"))
+        ));
+        assert_ne!(f.plan(old)["status"], "cancelled");
         let result = call(&args).unwrap();
         let new = result["runId"].as_str().unwrap();
         let contract = f
@@ -1607,6 +1641,7 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
             .read(&f.scope, |r| r.unwrap().execution_contract(new))
             .unwrap()
             .unwrap();
+        assert_eq!(contract["deliveryContract"], expected);
         assert_eq!(contract["execution_mode"], "write");
         assert_eq!(contract["read_only"], false);
         assert_eq!(contract["isolation"], "worktree");
@@ -1626,6 +1661,17 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
         let replay = call(&args).unwrap();
         assert_eq!(replay["deduped"], true);
         assert_eq!(replay["runId"], new);
+        for lower in ["research_report", "conditional_fix"] {
+            if lower == expected {
+                continue;
+            }
+            let change = json!({"operationId":"downgrade","matterId":opened["matterId"],"brief":"Continue","deliveryContract":lower});
+            assert!(matches!(
+                call(&change),
+                Err(MatterError::Rejected("delivery_contract_frozen"))
+            ));
+            assert_ne!(f.plan(new)["status"], "cancelled");
+        }
         let mut again = args.clone();
         again["operationId"] = json!("again");
         assert!(matches!(
@@ -1633,4 +1679,40 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
             Err(MatterError::Rejected("invalid_upgrade"))
         ));
     }
+}
+
+#[test]
+fn live_delivery_replay_conflict_and_illegal_patch_precede_effects() {
+    let f = Fixture::new();
+    let turn = f.retry_turn();
+    let mut request = json!({"operationId":"delivery-op","title":"Check","goal":"Inspect","specBody":"Read source","doneMeans":"Report","isolation":"none"});
+    assert!(matches!(
+        f.service
+            .dispatch_supervised(f.supervisor(), &turn, &request),
+        Err(MatterError::Rejected(
+            "delivery_requires_authorized_worktree"
+        ))
+    ));
+    request["deliveryContract"] = json!("conditional_fix");
+    request["workspaceMode"] = json!("read_only");
+    let opened = f
+        .service
+        .dispatch_supervised(f.supervisor(), &turn, &request)
+        .unwrap();
+    request["deliveryContract"] = json!("research_report");
+    assert!(matches!(
+        f.service
+            .dispatch_supervised(f.supervisor(), &turn, &request),
+        Err(MatterError::Store(MatterStoreError::OperationConflict))
+    ));
+    let handoff = json!({"matterId":opened["matterId"],"operationId":"no-downgrade","brief":"Continue","deliveryContract":"research_report"});
+    assert!(matches!(
+        f.service
+            .handoff_supervised(f.supervisor(), &turn, &handoff),
+        Err(MatterError::Rejected("delivery_contract_frozen"))
+    ));
+    assert_ne!(
+        f.plan(opened["runId"].as_str().unwrap())["status"],
+        "cancelled"
+    );
 }

@@ -36,7 +36,7 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
     let args = json!({
         "operationId":"managed-worker", "title":"Managed worker", "goal":"Edit the note",
         "instruction":"Read spec.md and edit the note", "doneMeans":["Note updated"],
-        "specBody":"managed authoritative content", "isolation":"none"
+        "specBody":"managed authoritative content", "isolation":"none", "deliveryContract":"research_report"
     });
     let dispatch = service
         .dispatch_supervised(host.supervisor(), &turn, &args)
@@ -72,7 +72,8 @@ async fn managed_worker_reads_bound_spec_and_edits_its_workspace() {
             sse_tool_call(&format!("managed-{i}"), tool, &args)
         }));
     }
-    script.push(Box::new(|_| sse_text("Note updated.")));
+    script.push(Box::new(|_| sse_text(r#"Note updated.
+{"scope":"managed note","method":"edit_file","evidence":"task-123456789.txt","counterexamples":"none","uncovered":"none"}"#)));
     let server = start_mock_server(script);
     let outcome = host
         .run_promoted_session(

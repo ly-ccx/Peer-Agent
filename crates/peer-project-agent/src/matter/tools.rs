@@ -128,7 +128,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
                     "reviewCommit":text,
                     "requireIndependentVerifier":{"type":"boolean"},
                     "runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),
-                    "isolation":{"type":"string","enum":["auto","none","worktree"],"default":"auto"},
+                    "deliveryContract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},"isolation":{"type":"string","enum":["auto","none","worktree"],"default":"auto"},
                     "targetRepo":{"type":"string","description":"Host-authorized checkout key from the candidate list."},
                     "baseRef":{"type":"string","description":"Locally available named Git ref for a write run. Defaults to the selected checkout HEAD."}
                 }
@@ -156,7 +156,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_dispatch",
             "Open one Matter, publish spec.md, and start one Run. Same operationId and same request replay the original matterId and runId. Read spec.md by path; do not paste it back.",
-            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"requiredCapabilities":{"type":"array","items":text,"maxItems":24},"parallel_split":{"type":"boolean"},"subgoalId":text,"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":{"type":"string","description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."}}),
+            json!({"operationId":text,"title":text,"goal":text,"constraints":{"type":"array","items":text,"maxItems":16},"doneMeans":{"anyOf":[text,{"type":"array","items":text}]},"specBody":text,"instruction":text,"requiredCapabilities":{"type":"array","items":text,"maxItems":24},"parallel_split":{"type":"boolean"},"subgoalId":text,"deliveryContract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},"workspaceMode":{"enum":["worktree","read_only"]},"targetRepo":{"type":"string","description":"Authorized direct-child Git repository relative to the workspace. Required for worktree isolation when the workspace root is a multi-repository parent."},"baseRef":text,"baseSha":text,"runtimeSpec":peer_protocol::runtime_harness::worker_runtime_spec_schema(),"isolation":{"type":"string","enum":["auto","none","worktree","shared_workspace","read_only"],"description":"Use worktree for a managed Git checkout, shared_workspace (alias of none) for authorized in-place execution, or read_only for research."}}),
             &["operationId", "title", "goal", "doneMeans", "specBody"],
         ),
         (
@@ -192,7 +192,7 @@ pub(crate) fn manifests() -> Vec<(String, Value)> {
         (
             "matter_handoff_run",
             "After the previous process tree has stopped, start the next Run and publish a pointer pack for spec.md, report.md, diff.json and run-brief.md.",
-            json!({"matterId":text,"operationId":text,"brief":text,"upgradeToWrite":{"type":"object","additionalProperties":false,"description":"Upgrade a read-only research Run into an isolated Git worktree write Run with FullLocal or SessionLocal authorization. Mutually exclusive with narrow.","properties":{"targetRepo":text,"baseRef":text}},"narrow":{"type":"object","additionalProperties":false,"properties":{"force_read_only":{"type":"boolean"},"drop_capabilities":{"type":"array","items":text}},"required":["force_read_only","drop_capabilities"]},"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
+            json!({"matterId":text,"operationId":text,"brief":text,"deliveryContract":{"type":"string","enum":["research_report","conditional_fix","code_patch"]},"upgradeToWrite":{"type":"object","additionalProperties":false,"description":"Upgrade a read-only research Run into an isolated Git worktree write Run with FullLocal or SessionLocal authorization. Mutually exclusive with narrow.","properties":{"targetRepo":text,"baseRef":text}},"narrow":{"type":"object","additionalProperties":false,"properties":{"force_read_only":{"type":"boolean"},"drop_capabilities":{"type":"array","items":text}},"required":["force_read_only","drop_capabilities"]},"targetRuntime":peer_protocol::runtime_harness::worker_runtime_spec_schema()}),
             &["matterId", "operationId", "brief"],
         ),
         (

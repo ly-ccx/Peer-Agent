@@ -1,0 +1,546 @@
+//! Offline wire contracts. No RPC registration.
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+pub fn is_opaque_reference(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    (1..=96).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && !["sk-", "ghp_", "github_pat_", "bearer", "xoxb-", "akia"]
+            .iter()
+            .any(|v| lower.contains(v))
+}
+fn identifier<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    is_opaque_reference(&s)
+        .then_some(s)
+        .ok_or_else(|| serde::de::Error::custom("invalid reference"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryContract {
+    ResearchReport,
+    ConditionalFix,
+    CodePatch,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureStage {
+    Profile,
+    Frozen,
+    Admission,
+    Selection,
+    Config,
+    Oauth,
+    HelperLookup,
+    HelperSpawn,
+    HelperGet,
+    ModelLoad,
+    Verification,
+    Timeline,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CauseCode {
+    ProfileMissing,
+    BindingInvalid,
+    AdmissionDenied,
+    OauthFailed,
+    ModelLoadFailed,
+    VerifierUnavailable,
+    TimelineFailed,
+    HelperInvalidReply,
+    HelperExitFailed,
+    ConfigReadFailed,
+    ModelMismatch,
+    HelperNotFound,
+    HelperDenied,
+    HelperTimeout,
+    CredentialMissing,
+    PreparationTimeout,
+    Unknown,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperLookupSource {
+    BundleSibling,
+    VerifiedOverride,
+    NativeSibling,
+    None,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperExitKind {
+    Missing,
+    Denied,
+    Timeout,
+    Signal,
+    Nonzero,
+    InvalidReply,
+    Empty,
+    Cancelled,
+    Ok,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+    Unknown,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionStatus {
+    Pending,
+    Blocked,
+    Passed,
+    Rejected,
+    InfraUnavailable,
+    Skipped,
+    Unknown,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionValidity {
+    Valid,
+    Incomplete,
+    ErrorStubRejected,
+    Missing,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateState {
+    Pending,
+    Blocked,
+    Passed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    Passed,
+    Rejected,
+    InfraUnavailable,
+    Skipped,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalizationState {
+    Pending,
+    Running,
+    Completed,
+    NoReply,
+    Failed,
+    Unknown,
+    Superseded,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineState {
+    None,
+    Pending,
+    Acked,
+    DeadLetter,
+    Unknown,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptState {
+    Queued,
+    Preparing,
+    Running,
+    Answered,
+    Failed,
+    Cancelled,
+    EffectUnknown,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum FailureSubjectV1 {
+    Attempt {
+        #[serde(deserialize_with = "identifier")]
+        attempt_id: String,
+    },
+    ResultMail {
+        #[serde(deserialize_with = "identifier")]
+        result_id: String,
+        mail_seq: u64,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum ActionSubject {
+    Gate { gate_id: String },
+    Attempt { attempt_id: String },
+    Result { result_id: String },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct VersionOne;
+impl TryFrom<u8> for VersionOne {
+    type Error = &'static str;
+    fn try_from(n: u8) -> Result<Self, Self::Error> {
+        (n == 1).then_some(Self).ok_or("unsupported projection")
+    }
+}
+impl From<VersionOne> for u8 {
+    fn from(_: VersionOne) -> u8 {
+        1
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FailureFields {
+    subject: FailureSubjectV1,
+    failure_stage: FailureStage,
+    cause_code: CauseCode,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    provider_ref: Option<String>,
+    helper_lookup_source: HelperLookupSource,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    helper_exists: Option<bool>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    helper_exit_kind: Option<HelperExitKind>,
+    duration_ms: u64,
+    retryable: bool,
+    diagnostic_id: String,
+    user_safe_message: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "FailureFields")]
+pub struct FailureV1(FailureFields);
+impl TryFrom<FailureFields> for FailureV1 {
+    type Error = &'static str;
+    fn try_from(f: FailureFields) -> Result<Self, Self::Error> {
+        if !is_opaque_reference(&f.diagnostic_id)
+            || f.provider_ref
+                .as_deref()
+                .is_some_and(|v| !is_opaque_reference(v))
+            || ![true, false].iter().any(|zh| {
+                user_safe_message(f.failure_stage, f.cause_code, *zh) == f.user_safe_message
+            })
+        {
+            return Err("invalid diagnostic");
+        }
+        Ok(Self(f))
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailureFacts {
+    pub provider_digest: Option<[u8; 16]>,
+    pub stage: FailureStage,
+    pub cause: CauseCode,
+    pub source: HelperLookupSource,
+    pub exists: Option<bool>,
+    pub exit: Option<HelperExitKind>,
+    pub duration_ms: u64,
+}
+impl FailureFacts {
+    pub fn default_retryable(&self) -> bool {
+        !matches!(
+            self.cause,
+            CauseCode::AdmissionDenied | CauseCode::BindingInvalid | CauseCode::ProfileMissing
+        )
+    }
+
+    pub fn new(stage: FailureStage, cause: CauseCode) -> Self {
+        Self {
+            stage,
+            cause,
+            provider_digest: None,
+            source: HelperLookupSource::None,
+            exists: None,
+            exit: None,
+            duration_ms: 0,
+        }
+    }
+    pub fn bind(
+        self,
+        subject: FailureSubjectV1,
+        provider: Option<&str>,
+        retryable: bool,
+        zh: bool,
+    ) -> Result<FailureV1, &'static str> {
+        if !is_opaque_reference(match &subject {
+            FailureSubjectV1::Attempt { attempt_id } => attempt_id,
+            FailureSubjectV1::ResultMail { result_id, .. } => result_id,
+        }) {
+            return Err("invalid subject");
+        }
+        FailureV1::try_from(FailureFields {
+            subject,
+            failure_stage: self.stage,
+            cause_code: self.cause,
+            provider_ref: provider.map(String::from).or_else(|| {
+                self.provider_digest
+                    .map(|d| format!("provider-{:032x}", u128::from_be_bytes(d)))
+            }),
+            helper_lookup_source: self.source,
+            helper_exists: self.exists,
+            helper_exit_kind: self.exit,
+            duration_ms: self.duration_ms,
+            retryable,
+            diagnostic_id: ulid::Ulid::new().to_string(),
+            user_safe_message: user_safe_message(self.stage, self.cause, zh).into(),
+        })
+    }
+}
+pub fn user_safe_message(_stage: FailureStage, cause: CauseCode, zh: bool) -> &'static str {
+    let messages = match cause {
+        CauseCode::ProfileMissing => ("缺少助手配置", "Profile missing."),
+        CauseCode::BindingInvalid => ("绑定无效", "Binding invalid."),
+        CauseCode::AdmissionDenied => ("运行权限不足", "Admission denied."),
+        CauseCode::OauthFailed => ("授权失败", "Oauth failed."),
+        CauseCode::ModelLoadFailed => ("模型加载失败", "Model load failed."),
+        CauseCode::VerifierUnavailable => ("核验服务暂不可用", "Verifier unavailable."),
+        CauseCode::TimelineFailed => ("消息入轴失败", "Timeline failed."),
+        CauseCode::HelperInvalidReply => ("凭据助手响应无效", "Helper invalid reply."),
+        CauseCode::HelperExitFailed => ("凭据助手执行失败", "Helper exit failed."),
+        CauseCode::ConfigReadFailed => ("未能读取模型配置", "Config read failed."),
+        CauseCode::ModelMismatch => ("模型与绑定不匹配", "Model mismatch."),
+        CauseCode::HelperNotFound => ("找不到凭据助手", "Helper not found."),
+        CauseCode::HelperDenied => ("凭据助手拒绝访问", "Helper denied."),
+        CauseCode::HelperTimeout => ("凭据助手超时", "Helper timeout."),
+        CauseCode::CredentialMissing => ("缺少凭据", "Credential missing."),
+        CauseCode::PreparationTimeout => ("准备超时", "Preparation timeout."),
+        CauseCode::Unknown => ("操作未完成", "Unknown."),
+    };
+    if zh { messages.0 } else { messages.1 }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectionDisplay {
+    pub zh: String,
+    pub en: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectionVerification {
+    pub status: ProjectionStatus,
+    pub delivery_validity: ProjectionValidity,
+    pub l1: GateState,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub l2: Option<ReviewState>,
+    pub reason_codes: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectionFinalization {
+    pub status: FinalizationState,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub reply_ref: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub summary: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub failure: Option<FailureV1>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectionTimeline {
+    pub status: TimelineState,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub message_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub read_at: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatterProjectionV2 {
+    pub matter_id: String,
+    pub number: u64,
+    pub brief_revision: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub run_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub epoch: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub result_id: Option<String>,
+    pub version: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub execution_outcome: Option<ProjectionOutcome>,
+    pub verification: ProjectionVerification,
+    pub finalization: ProjectionFinalization,
+    pub timeline: ProjectionTimeline,
+    pub resource_availability: String,
+    pub action_ids: Vec<String>,
+    pub semantic_code: String,
+    pub display: ProjectionDisplay,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnAttemptProjection {
+    pub input_id: String,
+    pub attempt_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub parent_attempt_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub superseded_by_attempt_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub replacement_state: Option<String>,
+    pub state: AttemptState,
+    pub version: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub failure: Option<FailureV1>,
+    pub retryable: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub message_id: Option<String>,
+    pub action_ids: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuietRailProjection {
+    pub event_id: String,
+    pub source: String,
+    pub sort_key: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub result_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub attempt_id: Option<String>,
+    pub semantic_code: String,
+    pub display: ProjectionDisplay,
+    pub actor_label: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub folded_into_message_id: Option<String>,
+    pub deep_link: String,
+    pub pinned: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NeedsYouActionProjection {
+    pub action_id: String,
+    pub subject: ActionSubject,
+    pub version: u64,
+    pub kind: String,
+    pub display: ProjectionDisplay,
+    pub target: String,
+    pub enabled: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub blocked_reason: Option<String>,
+    pub priority: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadProjectionV1Request {
+    pub workspace_id: String,
+    pub bot_id: String,
+    pub logical_conversation_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub after_seq: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub cursor: Option<String>,
+    pub limit: u64,
+    pub locale: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadProjectionV1Response {
+    pub schema_version: VersionOne,
+    pub generation: u64,
+    pub snapshot_seq: u64,
+    pub logical_conversation_id: String,
+    pub segment_no: u64,
+    pub source_watermarks: BTreeMap<String, u64>,
+    pub items: Vec<MatterProjectionV2>,
+    pub attempts: Vec<TurnAttemptProjection>,
+    pub rail: Vec<QuietRailProjection>,
+    pub actions: Vec<NeedsYouActionProjection>,
+    pub tombstones: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub next_cursor: Option<String>,
+    pub reset_required: bool,
+}

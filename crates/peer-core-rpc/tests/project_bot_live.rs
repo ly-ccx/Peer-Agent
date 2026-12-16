@@ -346,7 +346,7 @@ async fn spawn_mock_sse_queue(
 }
 
 fn make_test_loader(endpoint: String) -> ModelLoader {
-    Arc::new(move |_home, _provider_id, effort, _fast, _cancel| {
+    Arc::new(move |_home, provider_id, effort, _fast, _cancel| {
         let ep = endpoint.clone();
         Box::pin(async move {
             let model = NativeModel::new(
@@ -366,7 +366,7 @@ fn make_test_loader(endpoint: String) -> ModelLoader {
             )
             .map_err(|e| peer_core_rpc::RpcError::internal_error(e.code))?;
             Ok(ResolvedTurnModel {
-                provider_id: model.provider_id().to_owned(),
+                provider_id: provider_id.unwrap_or_else(|| model.provider_id().to_owned()),
                 effort: effort.unwrap_or_else(|| "default".into()),
                 model,
             })

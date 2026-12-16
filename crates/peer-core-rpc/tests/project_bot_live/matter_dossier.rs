@@ -131,6 +131,7 @@ async fn exercise_matter_workers(large_index: bool) {
     }).to_string()).unwrap();
     let usage = home.path().join("usage");
     let _blocked = large_index.then(|| seed_accounting_failure(home.path()));
+    const REVIEW: &str = r#"{"scope":"baseline","method":"inspect files","evidence":"fixture","counterexamples":"none","uncovered":"none"}"#;
     let workers = [
         ("peer", "peer-builtin", &[][..]),
         (
@@ -180,7 +181,7 @@ async fn exercise_matter_workers(large_index: bool) {
             return sse_text_response("NO_REPLY");
         }
         if body["messages"].to_string().contains("Delegated Task: Review with peer-builtin") {
-            return sse_text_response("I inspected the native Worker fixture.");
+            return sse_text_response(&format!("I inspected the native Worker fixture.\n{REVIEW}"));
         }
         sse_text_response(r#"{"passed":false,"summary":"The independent verifier observed no artifact proving this read-only candidate.","failedCriteria":["Missing artifact proof"],"missingEvidence":[],"risks":[],"evidenceRefs":[]}"#)
     }).await;
@@ -192,6 +193,9 @@ async fn exercise_matter_workers(large_index: bool) {
         }
         let binary = binaries.path().join(instance);
         if manifest == "claude_code" {
+            let script = std::str::from_utf8(script)
+                .unwrap()
+                .replace("result=result,", &format!(r#"result=result+'\n{REVIEW}',"#));
             fs::write(binaries.path().join("worker-claude.py"), script).unwrap();
             fs::write(
                 &binary,
@@ -211,8 +215,20 @@ exec /usr/bin/env python3 -I -S "${0%/*}/worker-claude.py" "$@"
         with urlopen(Request("{endpoint}", json.dumps(model_request).encode()), timeout=5) as response:
             assert b"External worker received" in response.read()
         prompt = user_prompt(params"#));
+                let script = script.replace(
+                    r#"text_reply("Verified fixture Worker reply")"#,
+                    &format!(r#"text_reply('Verified fixture Worker reply\n{REVIEW}')"#),
+                );
                 fs::write(&binary, script).unwrap();
             } else {
+                let script = std::str::from_utf8(script).unwrap().replace(
+                    r#"pathlib.Path("fixture-effect.txt").write_text("applied")"#,
+                    r#"pathlib.Path("fixture-effect.txt").write_text("applied")
+            import subprocess
+            subprocess.run(["git", "add", "fixture-effect.txt"], check=True)
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], check=True)
+            assert pathlib.Path("fixture-effect.txt").read_text() == "applied""#
+                ).replace(r#""text": "Fixture reply""#,&format!(r#""text": "Verified the fixture write." if mode == "allow" else '{REVIEW}'"#));
                 fs::write(&binary, script).unwrap();
             }
         }
@@ -1327,7 +1343,11 @@ async fn adr147_isolated_run_decision_review_acceptance_delivery() {
             if history.contains("Recorded user decision") {
                 if let Some(receipt) = tool_output(body, "worker-write") {
                     assert_ne!(receipt["ok"], false, "{receipt}");
-                    return sse_text_response("I wrote result.txt with choice 5.");
+                    if let Some(commit) = tool_output(body, "worker-commit") {
+                        assert!(commit["commitSha"].is_string(), "{commit}");
+                        return sse_text_response("I wrote result.txt with choice 5 and checked the result.");
+                    }
+                    return call("worker-commit", "commit_task_changes", json!({"paths":["result.txt"],"message":"Record choice"}));
                 }
                 return call("worker-write", "write_file", json!({
                     "path":"result.txt","content":"Recorded choice 5"
@@ -2040,7 +2060,8 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
         if !git_workspace && tool_available(body, "request_parent_input") {
             if let Some(result) = tool_output(body, "worker-write") {
                 assert_ne!(result["ok"], false, "{result}");
-                return sse_text_response("Wrote the requested canary in the plain workspace.");
+                return sse_text_response(r#"Wrote the requested canary in the plain workspace.
+{"scope":"canary","method":"write and inspect","evidence":"handoff-canary.txt","counterexamples":"none","uncovered":"none"}"#);
             }
             return call("worker-write", "write_file", json!({
                 "path":"handoff-canary.txt","content":"Item 381 verified authoritative specification\n",
@@ -2074,6 +2095,7 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
             {
                 return call("item-381-start", "dispatch_matter_run", json!({
                     "matterId":id,"revision":matter["revision"],"run":{
+                        "deliveryContract":if scenario == "non-Git" {"research_report"} else {"code_patch"},
                         "executionMode":"write","instruction":if scenario == "non-Git" {"Write the non-Git canary in place."} else {"Fail the source Run without reporting."},
                         "isolation":if scenario == "non-Git" {"none"} else {"worktree"},"requireIndependentVerifier":true,
                         "runtimeSpec":if scenario == "non-Git" {
@@ -2709,6 +2731,8 @@ async fn verify_worker_matter_delivery(git_workspace: bool) {
                 "ALREADY_TERMINAL"
             ))
         ));
+        // The delivery gate now requires a clean commit. Simulate a later user edit.
+        fs::write(checkout.join("handoff-canary.txt"), "post-delivery change").unwrap();
         let dirty = cancel("dirty-422", true).unwrap();
         assert_eq!(dirty["worktree"]["reason"], "dirty_worktree", "{dirty}");
         assert_eq!(dirty["revision"], revision);

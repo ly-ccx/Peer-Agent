@@ -59,6 +59,27 @@ fn current_verifier_run(plan: &Value) -> Option<&str> {
     plan["runner"]["verifierRuns"].as_array()?.last()?["verifierRunId"].as_str()
 }
 
+/// Prefer the admitted attempt. Before admission the session and epoch identify
+/// the preflight attempt without introducing a second persistence path.
+pub(super) fn attempt_failure(
+    plan: &Value,
+    facts: peer_protocol::projection::FailureFacts,
+) -> Option<peer_protocol::projection::FailureV1> {
+    let origin = &plan["delegationOrigin"];
+    let session = origin["sessionId"].as_str()?;
+    let attempt_id = origin["runtimeAdmission"]["identity"]["attemptId"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            crate::sha256_json(&json!([
+                session,
+                origin["followUpEpoch"],
+                origin["executionGeneration"]
+            ]))
+        });
+    Some(crate::host::bind_attempt_failure(facts, &attempt_id))
+}
+
 impl SessionSupervisor {
     pub(super) fn register_verification<'a, F: Fn() -> bool>(
         &'a self,
@@ -369,6 +390,12 @@ impl SessionSupervisor {
         ) {
             p["delegationOrigin"]["independentVerifier"] = json!("infra_unavailable");
             p["verificationReport"] = json!({"error":json!(v)["error_code"]});
+            use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage};
+            let facts =
+                FailureFacts::new(FailureStage::Verification, CauseCode::VerifierUnavailable);
+            if let Some(failure) = attempt_failure(p, facts) {
+                p["verificationReport"]["failure"] = json!(failure);
+            }
         }
         if p["verificationV2"].is_object() {
             p["verificationV2"]["semantic_verification"] = json!(v);
@@ -453,7 +480,7 @@ impl SessionSupervisor {
                     cancel,
                 )
                 .await
-                .map_err(|error| ProjectError::code(error.code))?;
+                .map_err(|_| ProjectError::code("VERIFIER_UNAVAILABLE"))?;
                 *resolved_model = Some(loaded.model_id().to_owned());
                 Some(loaded)
             }
@@ -465,7 +492,7 @@ impl SessionSupervisor {
         let model = model
             .as_ref()
             .or(legacy)
-            .ok_or_else(|| ProjectError::code("VERIFIER_MODEL_UNAVAILABLE"))?;
+            .ok_or_else(|| ProjectError::code("VERIFIER_UNAVAILABLE"))?;
         Box::pin(run_independent_verifier_with_interactive(
             &self.data_home,
             plan,
@@ -1302,7 +1329,8 @@ mod tests {
         crate::matter::record_worker_delivery(
             home.path(),
             &mut plan,
-            "README.md verified on disk.",
+            r#"README.md verified on disk.
+{"scope":"README","method":"file-exists","evidence":"README.md","counterexamples":"none","uncovered":"none"}"#,
         );
         sup.save_plan_json(&plan).unwrap();
 

@@ -680,7 +680,7 @@ fn matter_deliver_run_message_preserves_parent_bot_vs_owner_sender_metadata() {
                 "title": "Check sender metadata",
                 "goal": "Verify parent vs owner message metadata",
                 "doneMeans": "Both sender roles are persisted accurately",
-                "specBody": "Verify senderRole and senderKind for parent_bot and owner.",
+                "deliveryContract":"research_report","specBody": "Verify senderRole and senderKind for parent_bot and owner.",
                 "isolation": "none",
             }),
         )
