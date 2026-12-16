@@ -1463,11 +1463,7 @@ impl BotDirectory {
         ) {
             Ok(reader) => {
                 #[cfg(test)]
-                INTERACTION_READ_INTERLEAVE.with(|slot| {
-                    if let Some(write) = slot.borrow_mut().take() {
-                        write();
-                    }
-                });
+                interleave_read();
                 Ok(Some(reader))
             }
             Err(StoreError::NotFound) => Ok(None),
@@ -1520,6 +1516,34 @@ impl BotDirectory {
         Ok(stamp)
     }
 
+    fn logical_summary(&self, profile: &BotProfile) -> Result<Option<Vec<Value>>, ProjectError> {
+        let Some(bot) = profile.registration_id.as_deref() else {
+            return Ok(None);
+        };
+        let unavailable = || ProjectError::code("MATTER_STORE_UNAVAILABLE");
+        let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+            .map_err(|_| unavailable())?;
+        let w = &profile.workspace_id;
+        let l = k
+            .logical_for_bot(w, bot)
+            .map_err(|_| unavailable())?
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        // The directory only needs the tail. Historical pages are loaded
+        // through an explicit cursor, never by walking every sealed segment.
+        let page = k
+            .read_conversation_window(w, bot, &l, None, 100)
+            .map_err(|_| unavailable())?;
+        #[cfg(test)]
+        interleave_read();
+        page.messages
+            .into_iter()
+            .map(|m| {
+                crate::vnext::conversation::message(w, m)
+                    .ok_or_else(|| ProjectError::code("INCOMPATIBLE_PROJECTION"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
     fn summary_messages_for_profile(&self, profile: &BotProfile) -> Vec<Value> {
         self.summary_messages(profile, self.conversations.indexed_full_message_reader())
     }
@@ -1529,6 +1553,11 @@ impl BotDirectory {
         profile: &BotProfile,
         read: impl FnOnce(&str) -> Result<Option<Vec<Value>>, StoreError>,
     ) -> Vec<Value> {
+        match self.logical_summary(profile) {
+            Ok(Some(messages)) => return messages,
+            Err(_) => return Vec::new(),
+            Ok(None) => {}
+        }
         let presented = self.presented_profile(profile.clone());
         let Some(conv_id) = Self::summary_conversation_id(&presented) else {
             return Vec::new();
@@ -1757,12 +1786,20 @@ impl BotDirectory {
         let snapshot = self.active_profile_snapshot(workspace_id)?;
         let presented = self.presented_profile(snapshot.profile.clone());
         let read_profile = Self::profile_for_summary_read(&presented);
-        let reader = self.interaction_reader(&read_profile)?;
-        let latest = reader
-            .as_ref()
-            .map(|reader| reader.latest_visible())
-            .transpose()?
-            .flatten();
+        let logical = self.logical_summary(&read_profile)?;
+        let reader = if logical.is_none() {
+            self.interaction_reader(&read_profile)?
+        } else {
+            None
+        };
+        let latest = match logical {
+            Some(messages) => messages.into_iter().rev().find(is_directory_summary),
+            None => reader
+                .as_ref()
+                .map(|r| r.latest_visible())
+                .transpose()?
+                .flatten(),
+        };
         snapshot.check()?;
         let last = latest.as_ref();
         let message_id = last
@@ -1954,6 +1991,9 @@ impl BotDirectory {
                 },
                 &mut quiet,
             );
+            #[cfg(test)]
+            interleave_read();
+            snapshot.check()?;
             let source_version = page["sourceVersion"]
                 .as_str()
                 .ok_or_else(|| ProjectError::code("HistoricalSourceUnavailable"))?
@@ -2149,6 +2189,10 @@ impl BotDirectory {
     fn interaction_card_facts(&self, workspace_id: &str) -> Result<Vec<Value>, ProjectError> {
         retry_version_changed(|| {
             let snapshot = self.active_profile_snapshot(workspace_id)?;
+            if let Some(messages) = self.logical_summary(&snapshot.profile)? {
+                snapshot.check()?;
+                return Ok(messages);
+            }
             let reader = self.interaction_reader(&snapshot.profile)?;
             let facts = reader
                 .map(|reader| reader.card_facts())
@@ -2848,6 +2892,11 @@ impl BotDirectory {
             if crate::global_bot::bootstrap_incomplete(&self.data_home, &workspace) {
                 continue;
             }
+            if profile.registration_id.is_some() {
+                let messages = self.summary_messages_for_profile(&profile);
+                rows.push(self.project_row(profile, &messages, sessions_by_workspace, now_ms));
+                continue;
+            }
             let profile = self.presented_profile(profile);
             let id = Self::summary_conversation_id(&profile).unwrap_or("");
             let key = (workspace.clone(), id.to_owned());
@@ -2998,6 +3047,15 @@ impl BotDirectory {
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         let presented = self.presented_profile(snapshot.profile.clone());
         let read_profile = Self::profile_for_summary_read(&presented);
+        if let Some(messages) = self.logical_summary(&read_profile)? {
+            snapshot.check()?;
+            let row = self.project_row(presented.clone(), &messages, sessions_by_workspace, now_ms);
+            return Ok(BotDetail {
+                item: row.item,
+                path: self.workspace_path(workspace_id),
+                profile: presented,
+            });
+        }
         let reader = self.interaction_reader(&read_profile)?;
         let facts = reader
             .as_ref()
@@ -3109,6 +3167,15 @@ impl BotDirectory {
             }
         }
     }
+}
+
+#[cfg(test)]
+fn interleave_read() {
+    INTERACTION_READ_INTERLEAVE.with(|slot| {
+        if let Some(write) = slot.borrow_mut().take() {
+            write();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -3509,29 +3576,32 @@ mod tests {
         let workspace_id = workspace.workspace_id;
         let conversation = profile.agent_conversation_id.clone().unwrap();
         let profiles = BotProfileStore::new(home.path());
-        let conversations = ConversationStore::new(home.path());
         let directory = BotDirectory::new(home.path());
-        let at = "2026-11-19T02:00:00.000Z";
+        let bot = profile.registration_id.clone().unwrap();
+        let logical = host.logical_main(&profile).unwrap();
         let append = |generation| {
-            conversations
-                .append_message_idempotent(
-                    &conversation,
-                    &json!({
-                        "id": format!("reply-{generation}"), "role": "assistant",
-                        "kind": "agent_reply", "content": format!("Reply {generation}"),
-                        "createdAt": at
-                    }),
-                    at,
-                    None,
-                )
-                .unwrap();
+            use peer_store::matter::v10 as db;
+            let mut k = db::MatterKernelV10::open_live(home.path()).unwrap();
+            let main = crate::vnext::projection::Main {
+                workspace: &workspace_id,
+                bot: &bot,
+                logical: &logical,
+            };
+            let f = crate::vnext::actions::acquire_fence(&host, &mut k, main, None).unwrap();
+            let date = format!("2026-{:02}-{:02}", 1 + generation / 28, 1 + generation % 28);
+            let msg = json!({"id":format!("digest:{workspace_id}:{date}"),"kind":"agent_reply","role":"assistant","content":format!("Reply {generation}"),"createdAt":format!("{date}T02:00:00.000Z"),"meta":{"surfacing":"digest","digestDate":date}});
+            k.enqueue_digest(f, &bot, &logical, &msg).unwrap();
+            k.commit_next_timeline_item(f, &logical).unwrap().unwrap();
         };
         append(0);
 
         std::thread::scope(|scope| {
             let (request, writes) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<()>>();
             scope.spawn(move || {
-                for (generation, done) in (1..=WRITES).zip(writes) {
+                for generation in 1..=WRITES {
+                    let done = writes
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .expect("reader stopped before completing the scheduled interleave");
                     profile.display_name = format!("Bot {generation}");
                     profile = profiles.save(profile.clone()).unwrap();
                     append(generation);
@@ -3567,7 +3637,19 @@ mod tests {
                 let page = directory.read_interactions(&workspace_id, 3, None).unwrap();
                 assert_eq!(page.messages.len(), 3);
                 for (row, generation) in page.messages.iter().zip(generation - 1..=generation + 1) {
-                    assert_eq!(row["id"], format!("reply-{generation}"));
+                    let date =
+                        format!("2026-{:02}-{:02}", 1 + generation / 28, 1 + generation % 28);
+                    assert_eq!(
+                        row["id"],
+                        peer_store::matter::v10::deterministic_message_id(
+                            &workspace_id,
+                            &bot,
+                            &logical,
+                            "digest",
+                            &format!("{logical}:digest:{workspace_id}:{date}"),
+                            "summary"
+                        )
+                    );
                     assert_eq!(row["content"], format!("Reply {generation}"));
                 }
             }
